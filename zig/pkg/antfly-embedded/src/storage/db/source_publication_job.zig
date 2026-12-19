@@ -17,7 +17,7 @@
 //! scheduling/polling, never the lifetime of an already admitted export.
 const std = @import("std");
 const builtin = @import("builtin");
-const DB = @import("db.zig").DB;
+const DB = @import("selected_root.zig").db.DB;
 const Scope = @import("online_source_contract.zig").Scope;
 const Certificate = @import("../source_snapshot.zig").Certificate;
 const Cancellation = @import("types.zig").CancellationToken;
@@ -132,7 +132,7 @@ test "relational index system source publication job survives polling deadlines 
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/publisher", .{tmp.sub_path});
     defer alloc.free(path);
-    const options: @import("db.zig").OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    const options: @import("selected_root.zig").db.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
     var scope: Scope = undefined;
     var certificate: Certificate = undefined;
     {

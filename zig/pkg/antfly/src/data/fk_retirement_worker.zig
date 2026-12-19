@@ -20,6 +20,8 @@ const std = @import("std");
 const fs = @import("antfly_runtime_fs").fs_paths;
 const contract = @import("../metadata/fk_initial_retirement_contract.zig");
 const auth = @import("../metadata/fk_initial_retirement_auth.zig");
+const wire = @import("../metadata/fk_initial_retirement_wire.zig");
+const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
 const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
 
@@ -100,6 +102,58 @@ pub const RecoveryCursor = struct {
     }
 };
 
+/// Only the active metadata policy selects a signer. Staging a key locally
+/// does not change the wire format, and recovery must never generate a key.
+pub fn loadAckSigner(alloc: std.mem.Allocator, io: std.Io, root_dir: []const u8, root: u128, pin: ?[32]u8) !?signing.PqIdentity {
+    const expected = pin orelse return null;
+    var signer = (try signing.loadPqIdentity(alloc, io, root_dir, root)) orelse return error.InitialFkRetirementSigningKeyUnavailable;
+    errdefer std.crypto.secureZero(u8, &signer.seed);
+    if (!std.meta.eql(signer.key_id, expected)) return error.StoreRootEnrollmentChanged;
+    return signer;
+}
+
+/// Only the serialized retirement round touches this pin. The catalog can
+/// activate retirement independently of other store-root proof families.
+pub const PageAuth = struct {
+    pin: ?[32]u8 = null,
+
+    pub fn fetch(self: *@This(), a: std.mem.Allocator, io: std.Io, root_dir: []const u8, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest, signer: *?signing.PqIdentity) !std.json.Parsed(wire.PageResponse) {
+        if (self.pin == null) {
+            if (read(a, group, source, context, request)) |page| {
+                // The active verifier must authorize both discovery and the
+                // subsequent ACK. Never act on an unbound pin advertisement.
+                if (page.value.ack_pq_key_id == null) return page;
+                page.deinit();
+            } else |err| {
+                if (err != error.Forbidden) return err;
+            }
+        }
+        try context.ensureActive();
+        const root = request.identity.root_incarnation;
+        signer.* = if (self.pin != null)
+            try loadAckSigner(a, io, root_dir, root, self.pin)
+        else
+            (try signing.loadPqIdentity(a, io, root_dir, root)) orelse return error.InitialFkRetirementSigningKeyUnavailable;
+        const pq = &signer.*.?;
+        var signed = request;
+        try signed.countersign(group, pq);
+        const page = try read(a, group, source, context, signed);
+        errdefer page.deinit();
+        if (!std.meta.eql(page.value.ack_pq_key_id, @as(?[32]u8, pq.key_id))) return error.StoreRootEnrollmentChanged;
+        self.pin = pq.key_id;
+        return page;
+    }
+
+    fn read(a: std.mem.Allocator, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest) !std.json.Parsed(wire.PageResponse) {
+        const bytes = try source.systemCatalog(a, context, .{ .fk_initial_retirement_signed_page = request });
+        defer a.free(bytes);
+        const page = try std.json.parseFromSlice(wire.PageResponse, a, bytes, .{ .allocate = .alloc_always });
+        errdefer page.deinit();
+        try page.value.validate(group, request.page);
+        return page;
+    }
+};
+
 pub const Worker = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -109,6 +163,7 @@ pub const Worker = struct {
     reporter_incarnation: u64,
     metadata_incarnation: [32]u8,
     root: signing.State,
+    ack_signer: ?*const signing.PqIdentity = null,
     callbacks: Callbacks,
     continue_work: ?struct { ptr: *anyopaque, check: *const fn (*anyopaque) bool } = null,
     recovery_cursor: ?*RecoveryCursor = null,
@@ -163,7 +218,11 @@ pub const Worker = struct {
         acquired = false;
         if (!self.canContinue()) return error.InitialFkRetirementSliceExpired;
         const receipt = try contract.Receipt.fromUnlinkedIntent(intent.?, self.reporter_incarnation);
-        try self.callbacks.acknowledge(self.callbacks.ptr, try auth.SignedReceipt.sign(self.root, receipt));
+        const signed = if (self.ack_signer) |pq|
+            try auth.SignedReceipt.signHybrid(self.root, pq, receipt)
+        else
+            try auth.SignedReceipt.sign(self.root, receipt);
+        try self.callbacks.acknowledge(self.callbacks.ptr, signed);
         try self.hit(.acknowledged);
         // O(1) proof lookup when enumerating actual trash. Publish this before
         // removing pending work, so a crash cannot strand unindexed garbage.
@@ -596,6 +655,7 @@ const TestOwner = struct {
     held: bool = false,
     ack_count: usize = 0,
     last_reporter: u64 = 0,
+    ack_verifier: ?*const signing.PqPublicKey = null,
     fail_at: ?FaultPoint = null,
 
     fn acquire(ptr: *anyopaque, _: Ticket) !void {
@@ -637,7 +697,7 @@ const TestOwner = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try std.testing.expect(!self.held);
         try std.testing.expect(!self.catalog_present or self.root_generation != signed.receipt.ticket.replica.root_generation);
-        try signed.verify(self.worker.root.public_key);
+        try signed.verifyEnrolled(self.worker.root.public_key, self.ack_verifier);
         self.ack_count += 1;
         self.last_reporter = signed.receipt.reporter_incarnation;
     }
@@ -711,6 +771,74 @@ fn testWorker(alloc: std.mem.Allocator, io: std.Io, root: []const u8, owner: *Te
     };
 }
 
+test "FK retirement worker selects only the negotiated staged ACK signer" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    const identity = try signing.loadOrCreate(alloc, io, root);
+    try std.testing.expectError(error.InitialFkRetirementSigningKeyUnavailable, loadAckSigner(alloc, io, root, identity.root_incarnation, @splat(2)));
+    const staged = try signing.preparePqIdentity(alloc, io, root);
+    try std.testing.expect(try loadAckSigner(alloc, io, root, identity.root_incarnation, null) == null);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, loadAckSigner(alloc, io, root, identity.root_incarnation, @splat(2)));
+    const selected = (try loadAckSigner(alloc, io, root, identity.root_incarnation, staged.key_id)).?;
+    try std.testing.expectEqualDeep(staged, selected);
+}
+
+test "FK retirement worker negotiates the discovery signer and never downgrades" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const root = try signing.loadOrCreate(a, io, path);
+    const request = try wire.SignedPageRequest.sign(.{
+        .metadata_incarnation = @splat('7'),
+        .node_id = 1,
+        .store_id = 2,
+        .root_incarnation = root.root_incarnation,
+        .public_key = root.public_key,
+    }, 4, .{ .store_id = 2, .root_incarnation = root.root_incarnation }, root.seed);
+
+    const Source = struct {
+        verifier: ?*const signing.PqPublicKey = null,
+        calls: usize = 0,
+        reply_pin: ?[32]u8 = null,
+
+        pub fn systemCatalog(self: *@This(), alloc: std.mem.Allocator, _: RequestContext, call: anytype) ![]u8 {
+            self.calls += 1;
+            try call.fk_initial_retirement_signed_page.verifyEnrolled(1, self.verifier);
+            return std.json.Stringify.valueAlloc(alloc, wire.PageResponse{ .items = &.{}, .ack_pq_key_id = self.reply_pin }, .{});
+        }
+    };
+    var source: Source = .{};
+    var state: PageAuth = .{};
+    var signer: ?signing.PqIdentity = null;
+    defer if (signer) |*pq| std.crypto.secureZero(u8, &pq.seed);
+    const staged = try signing.preparePqIdentity(a, io, path);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(staged.seed)).public_key.toBytes();
+    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
+    try std.testing.expect(signer == null);
+    try std.testing.expectEqual(1, source.calls);
+    source.verifier = &public;
+    source.reply_pin = staged.key_id;
+    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
+    try std.testing.expectEqual(3, source.calls);
+    try std.testing.expectEqualDeep(staged, signer.?);
+    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
+    try std.testing.expectEqual(4, source.calls);
+    source.reply_pin = @splat(9);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    source.reply_pin = null;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    source.verifier = null;
+    try std.testing.expectError(error.Forbidden, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    try std.testing.expectEqual(7, source.calls);
+}
+
 test "FK retirement worker recovers every durable unlink and ACK crash boundary" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
@@ -733,6 +861,12 @@ test "FK retirement worker recovers every durable unlink and ACK crash boundary"
         // Restart retains only the durable journal/trash and physical catalog;
         // the reporter's process incarnation changes, root signing key does not.
         owner.fail_at = null;
+        // Metadata activated hybrid ACKs while this process was down.
+        const seed: [32]u8 = @splat(17);
+        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+        const signer: signing.PqIdentity = .{ .root_incarnation = worker.root.root_incarnation, .seed = seed, .key_id = signing.pqKeyId(&public) };
+        worker.ack_signer = &signer;
+        owner.ack_verifier = &public;
         worker.reporter_incarnation += 1;
         try std.testing.expectEqual(@as(usize, 1), try worker.recover(8));
         try std.testing.expectEqual(@as(u64, 32), owner.last_reporter);

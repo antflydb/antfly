@@ -103,9 +103,10 @@ const PublicationReceipt = struct {
         if (!std.mem.eql(u8, &digest, bytes[body_size..])) return error.InvalidSourceSnapshot;
         return .{ .certificate = try snapshot.Certificate.decode(bytes[0..certificate_size]), .seal_digest = bytes[certificate_size..][0..32].*, .inode = std.mem.readInt(u64, bytes[certificate_size + 32 ..][0..8], .little), .size = std.mem.readInt(u64, bytes[certificate_size + 40 ..][0..8], .little), .mtime_ns = std.mem.readInt(i128, bytes[certificate_size + 48 ..][0..16], .little) };
     }
-    fn verifyFile(self: PublicationReceipt, io: std.Io, path: []const u8, digest: [32]u8) !void {
+    fn verifyFile(self: PublicationReceipt, db: *DB, scope: ledger.Scope, io: std.Io, path: []const u8, digest: [32]u8) !void {
         const stat = try backup.statRegularFile(io, path);
         if (!std.mem.eql(u8, &self.seal_digest, &digest) or self.inode != stat.inode or self.size != stat.size or self.mtime_ns != stat.mtime.toNanoseconds()) return error.BackupSealSourceChanged;
+        _ = try @import("source_artifact_file.zig").logicalSize(db.alloc, io, path, db.core.primary_store_owner.storageMount(), scope.pin());
     }
 };
 
@@ -137,7 +138,7 @@ fn exists(io: std.Io, path: []const u8) !bool {
     };
     return true;
 }
-fn verifyInventory(alloc: Allocator, io: std.Io, root: []const u8, handle: seal.Handle, applied_index: u64, cancellation: Cancellation) !void {
+fn verifyInventory(alloc: Allocator, io: std.Io, root: []const u8, handle: seal.Handle, applied_index: u64, cancellation: Cancellation) !u32 {
     var opened = try seal.open(alloc, io, root, handle);
     defer opened.deinit();
     if (!std.mem.eql(u8, opened.parsed.value.primary.artifact_format, "antfly-lsm-checkpoint") or opened.parsed.value.projections.len != 0) return error.InvalidBackupSeal;
@@ -149,6 +150,7 @@ fn verifyInventory(alloc: Allocator, io: std.Io, root: []const u8, handle: seal.
         const stat = try backup.statRegularFile(io, path);
         if (stat.inode != file.inode or stat.size != file.size or stat.mtime.toNanoseconds() != file.mtime_ns) return error.BackupSealSourceChanged;
     }
+    return opened.parsed.value.primary.artifact_version;
 }
 
 /// Caller holds the DB apply lock. The normal path never exposes prepared
@@ -174,7 +176,7 @@ pub fn ensureAssumeApply(db: *DB, scope: ledger.Scope) !void {
     if (try exists(io, root)) {
         handle = try seal.readHandle(alloc, io, root, scope.fence);
         if (progress.snapshot_phase != .prepared and !std.mem.eql(u8, &handle.digest, &progress.local_seal_digest)) return error.SourceSnapshotCutMismatch;
-        try verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, .none);
+        _ = try verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, .none);
     } else {
         if (progress.snapshot_phase != .prepared) return error.OnlineSourcePinMissing;
         {
@@ -255,7 +257,7 @@ pub fn publicationCertificateIfPresent(db: *DB, scope: ledger.Scope, cancellatio
     try verifyCut(scope, progress, receipt.certificate);
     const artifact_path = try std.fmt.allocPrint(alloc, "{s}/source.afb2", .{root});
     defer alloc.free(artifact_path);
-    try receipt.verifyFile(io, artifact_path, progress.local_seal_digest);
+    try receipt.verifyFile(db, scope, io, artifact_path, progress.local_seal_digest);
     try cancellation.check();
     if ((try db.onlineSourceStatus(scope)).phase == .released) return null;
     return receipt.certificate;
@@ -296,7 +298,7 @@ pub fn preparePublication(db: *DB, scope: ledger.Scope, cancellation: Cancellati
         defer alloc.free(receipt);
         const publication = try PublicationReceipt.decode(receipt);
         try verifyCut(scope, progress, publication.certificate);
-        try publication.verifyFile(io, artifact_path, progress.local_seal_digest);
+        try publication.verifyFile(db, scope, io, artifact_path, progress.local_seal_digest);
         try cancellation.check();
         if ((try db.onlineSourceStatus(scope)).phase == .released) return error.OnlineSourceScopeChanged;
         return publication.certificate;
@@ -306,27 +308,30 @@ pub fn preparePublication(db: *DB, scope: ledger.Scope, cancellation: Cancellati
     // having serialized it before the publisher dies. Rebuild only from that
     // verified immutable seal; verifyCut below also requires the replicated
     // publication certificate. Never capture the owner's later live rows.
-    verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, cancellation) catch |err| {
+    const artifact_version = verifyInventory(alloc, io, root, handle, progress.admitted_applied_index, cancellation) catch |err| {
         if (err == error.FileNotFound and progress.snapshot_phase == .published) return error.OnlineSourcePinMissing;
         return err;
     };
     const primary_path = try std.fmt.allocPrint(alloc, "{s}/primary-lsm", .{root});
     defer alloc.free(primary_path);
-    var backend = try @import("../lsm_backend.zig").Backend.open(alloc, primary_path, .{ .backend = .{ .read_only = true }, .read_runtime = @import("../lsm_backend/storage_io.zig").ReadRuntime.init(io) });
+    var backend = try db.core.primary_store_owner.openSealedPrimary(alloc, io, primary_path, artifact_version);
     defer backend.close();
     var store = try @import("../docstore.zig").DocStore.openRuntime(alloc, try backend.runtimeStore(alloc, .{ .name = "docs" }));
     defer store.close();
     const file = try std.Io.Dir.cwd().createFile(io, artifact_path, .{ .read = true, .truncate = true });
     defer file.close(io);
-    var buffer: [256 * 1024]u8 = undefined;
-    var writer = file.writer(io, &buffer);
+    const storage = @import("source_artifact_file.zig");
+    var archive = try storage.Artifact.init(alloc, io, file, db.core.primary_store_owner.storageMount(), scope.pin(), .create);
+    defer archive.deinit();
+    var buffer: [64 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var writer = storage.Writer.init(&archive, &buffer);
     var certificate: ?snapshot.Certificate = null;
-    try portable.exportPortableToWriterWithOptions(alloc, &store, &writer.interface, .{ .cancellation = cancellation, .source_copy = .{ .scope = scope, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .source_certificate = .{ .cut = .{ .namespace = scope.fence.namespace, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .output = &certificate } });
-    try writer.end();
-    try file.sync(io);
+    portable.exportPortableToWriterWithOptions(alloc, &store, &writer.interface, .{ .cancellation = cancellation, .source_copy = .{ .scope = scope, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .source_certificate = .{ .cut = .{ .namespace = scope.fence.namespace, .applied_index = progress.admitted_applied_index, .retained_start = progress.start }, .output = &certificate } }) catch |err| return writer.failure orelse err;
+    try writer.finish();
     const result = certificate orelse return error.InvalidSourceSnapshot;
     try verifyCut(scope, progress, result);
-    try portable.verifySourceCertificateFile(alloc, io, file, (try file.stat(io)).size, result, cancellation);
+    try portable.verifySourceCertificateReader(alloc, archive.reader(), result, cancellation);
     try cancellation.check();
     const receipt_staging = try std.fmt.allocPrint(alloc, "{s}.staging", .{receipt_path});
     defer alloc.free(receipt_staging);
@@ -819,7 +824,9 @@ test "relational index system source pin prepared crash blocks markers then reop
     for ([_]FailurePoint{ .after_prepare, .after_seal }, 0..) |point, trial| {
         const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/source-{d}", .{ tmp.sub_path, trial });
         defer alloc.free(path);
-        const options: db_mod.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+        var wal_scope = @import("../lsm_backend.zig").WalProtection.initForStore(std.testing.io, &@splat(0x37), @splat(2));
+        defer wal_scope.deinit();
+        const options: db_mod.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .primary_backend = .{ .lsm = .{ .wal_protection = if (point == .after_seal) &wal_scope else null } }, .start_index_workers = false, .start_optional_runtimes = false };
         const graph_key = try @import("../internal_keys.zig").graphEdgeArtifactKeyAlloc(alloc, "a", "g", "links", "neighbor");
         defer alloc.free(graph_key);
         const graph_value = try @import("enrichment/artifact_codec.zig").encodeGraphEdgeAlloc(alloc, null, 1, 1, 0, 0, "");

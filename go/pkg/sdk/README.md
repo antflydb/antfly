@@ -22,6 +22,51 @@ and inference).
 go get github.com/antflydb/antfly/go/pkg/sdk
 ```
 
+## Require hybrid post-quantum TLS
+
+Use `NewHybridTLSHTTPClient` when the API endpoint must negotiate
+X25519MLKEM768 or SecP384r1MLKEM1024. The client requires HTTPS and
+TLS 1.3, verifies the endpoint certificate and hostname, and refuses
+plaintext redirects. Pass a trusted certificate pool for a private CA
+or `nil` to use the system roots.
+
+```go
+httpClient := sdk.NewHybridTLSHTTPClient(nil)
+defer httpClient.CloseIdleConnections()
+
+client, err := sdk.NewClient(sdk.Config{
+    BaseURL:    "https://db.example.com",
+    HTTPClient: httpClient,
+})
+if err != nil {
+    return err
+}
+defer client.Close()
+```
+
+Both database and inference requests use this transport. Any separate
+inference endpoint also needs hybrid TLS support.
+
+Use `NewMLKEM1024TLSHTTPClient` in the same configuration to require
+`SecP384r1MLKEM1024` on every connection. Both constructors apply Go's
+certificate and hostname verification.
+
+With Go 1.27 or later, use
+`sdk.NewMLKEM1024MLDSA87TLSHTTPClient(roots)` as `Config.HTTPClient`
+to require both SecP384r1MLKEM1024 and an ML-DSA-87 server identity.
+Pass the CA pool for your post-quantum PKI. The client requires an
+ML-DSA-87 public key at every level of a verified chain and an
+ML-DSA-87 signature on every link to the trust anchor.
+
+Test the handshake with the TLS implementation deployed at your
+endpoint. Go 1.27.4 and 1.27.5 can fail to negotiate an all-ML-DSA
+chain with OpenSSL 3.5 under the default authentication policy.
+For affected deployments, Go 1.27.5 and later support
+`GODEBUG=tlsauth=pq`, which restricts authentication for every Go TLS
+connection in the process. This setting was verified with OpenSSL 3.5
+and an ML-DSA-87 chain.
+[Go TLS authentication policy](https://go.dev/doc/godebug#go-128)
+
 ## Usage
 
 Reuse one client to share its HTTP connections. Set `Config.RequestAdmission` to bound

@@ -249,7 +249,13 @@ class AuthApi:
 
 class StandaloneAuthServer:
     def __init__(
-        self, binary: str, host: str, port: int, *, storage_engine: str | None = None
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        storage_engine: str | None = None,
+        root_parent: Path | None = None,
     ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
@@ -257,7 +263,9 @@ class StandaloneAuthServer:
             port = self.port_reservations.reserve_requested(port)
             self.url = f"http://{host}:{port}"
             self.api_url = antfly_public_api_url(self.url)
-            self.tempdir = tempfile.TemporaryDirectory(prefix="antfly-zig-auth-e2e-")
+            self.tempdir = tempfile.TemporaryDirectory(
+                prefix="antfly-zig-auth-e2e-", dir=root_parent
+            )
             setup.callback(self.tempdir.cleanup)
             root = Path(self.tempdir.name)
             self.root = root
@@ -362,8 +370,12 @@ class StandaloneAuthServer:
 
 
 class SplitAuthServer:
-    def __init__(self, binary: str, host: str, port: int):
-        self._server = StatefulAntflyServer(binary, host, port, auth_enabled=True)
+    def __init__(
+        self, binary: str, host: str, port: int, *, root_parent: Path | None = None
+    ):
+        self._server = StatefulAntflyServer(
+            binary, host, port, auth_enabled=True, root_parent=root_parent
+        )
         self.url = self._server.url
         self.api_url = self._server.api_url
         if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
@@ -375,6 +387,11 @@ class SplitAuthServer:
 
     def debug_logs(self) -> str:
         return self._server.debug_logs()
+
+    def restart(self) -> None:
+        self._server.restart()
+        if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
+            raise RuntimeError(self.debug_logs())
 
     def stop(self) -> None:
         self._server.stop()

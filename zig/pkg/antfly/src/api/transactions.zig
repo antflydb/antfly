@@ -4528,11 +4528,15 @@ pub const OpenedSessionStore = struct {
     lease: SessionLeaseStore,
 
     pub fn open(alloc: std.mem.Allocator, path: []const u8) !OpenedSessionStore {
+        return openWithOptions(alloc, path, .{});
+    }
+
+    pub fn openWithOptions(alloc: std.mem.Allocator, path: []const u8, options: docstore_mod.DocStoreOptions) !OpenedSessionStore {
         const path_z = try alloc.dupeSentinel(u8, path, 0);
         errdefer alloc.free(path_z);
         const docstore = try alloc.create(docstore_mod.DocStore);
         errdefer alloc.destroy(docstore);
-        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, .{});
+        docstore.* = try docstore_mod.DocStore.open(alloc, path_z, options);
         errdefer docstore.close();
         return .{
             .alloc = alloc,
@@ -17169,7 +17173,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         try std.testing.expectEqual(live_cursor.rows, partial.rows);
         try std.testing.expectError(error.InvalidRestoreStaging, tally.accept(receipt, 1, stream.manifest.source_rows));
         try std.testing.expectError(error.InvalidRestoreStaging, partial.accept(receipt, 2, stream.manifest.source_rows + 1));
-        const metadata = @import("../metadata/storage/raft_apply_store.zig");
+        const metadata = @import("../metadata/storage/apply_store.zig");
         const protocol = @import("../metadata/topology_protocol.zig");
         var metadata_dir = std.testing.tmpDir(.{});
         defer metadata_dir.cleanup();

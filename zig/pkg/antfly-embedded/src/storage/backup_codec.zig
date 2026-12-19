@@ -73,6 +73,8 @@ pub const BlockType = enum(u8) {
     source_proof_batch = 0x1D,
     /// Exact versioned relationship artifact keys and portable edge values.
     graph_relationship_batch = 0x1E,
+    /// Output-bound lineage staged as evidence, without restoring a grant.
+    artifact_lineage_batch = 0x1F,
     blob_header = 0x20,
     blob_chunk = 0x21,
     footer_index = 0x22,
@@ -338,14 +340,24 @@ pub const SliceReader = struct {
     }
 };
 
+pub const ArchiveScratch = @import("antfly_platform").scratch.TemporaryFile(64 * 1024);
+
 /// Positional portable reader for bounded-memory server restores. The file is
 /// borrowed and may be shared by multiple sequential passes because reads do
 /// not mutate its descriptor offset.
 pub const FileReader = struct {
     pub const Fingerprint = [Blake3.digest_length]u8;
+    pub const View = struct {
+        context: *anyopaque,
+        read: *const fn (*anyopaque, []u8, u64) anyerror!usize,
+    };
 
     io: std.Io,
     file: std.Io.File,
+    encrypted: ?*@import("encrypted_backup.zig").IndexedFile = null,
+    view: ?View = null,
+    /// Offset of the payload after the most recent verified uncompressed frame.
+    plain_payload_offset: ?u64 = null,
     size: u64,
     pos: u64 = 0,
     hasher: Blake3 = Blake3.init(.{}),
@@ -355,6 +367,36 @@ pub const FileReader = struct {
 
     pub fn init(io: std.Io, file: std.Io.File, size: u64) FileReader {
         return .{ .io = io, .file = file, .size = size };
+    }
+
+    /// Borrow an immutable scratch generation for the entire inspection.
+    pub fn initScratch(io: std.Io, source: *ArchiveScratch) FileReader {
+        const Adapter = struct {
+            fn read(ctx: *anyopaque, out: []u8, offset: u64) !usize {
+                const scratch: *ArchiveScratch = @ptrCast(@alignCast(ctx));
+                if (offset >= scratch.length) return 0;
+                const pos: usize = @intCast(offset);
+                const n = @min(out.len, scratch.length - pos);
+                try scratch.read(pos, out[0..n]);
+                return n;
+            }
+        };
+        return .{
+            .io = io,
+            .file = source.backing.file,
+            .size = source.length,
+            .view = .{ .context = source, .read = Adapter.read },
+        };
+    }
+
+    pub fn initEncrypted(source: *@import("encrypted_backup.zig").IndexedFile) FileReader {
+        return .{ .io = source.io, .file = source.file, .size = source.size, .encrypted = source };
+    }
+
+    pub fn readAt(self: *const FileReader, out: []u8, offset: u64) !usize {
+        if (self.view) |view| return view.read(view.context, out, offset);
+        if (self.encrypted) |source| return source.readAt(out, offset);
+        return self.file.readPositionalAll(self.io, out, offset);
     }
 
     pub fn reset(self: *FileReader) void {
@@ -374,7 +416,7 @@ pub const FileReader = struct {
 
     fn readExact(self: *FileReader, out: []u8) !void {
         if (out.len > self.size -| self.pos) return error.EndOfStream;
-        const n = try self.file.readPositionalAll(self.io, out, self.pos);
+        const n = try self.readAt(out, self.pos);
         if (n != out.len) return error.EndOfStream;
         self.pos += out.len;
         self.hasher.update(out);
@@ -477,6 +519,7 @@ pub const FileReader = struct {
     }
 
     fn readFrame(self: *FileReader, alloc: Allocator, max_bytes: usize, plain_kind: ?BlockType) !Block {
+        self.plain_payload_offset = null;
         const limit = @min(max_bytes, self.max_block_bytes);
         var env: [6]u8 = undefined;
         try self.readExact(&env);
@@ -507,6 +550,7 @@ pub const FileReader = struct {
             alloc.free(payload);
             return .{ .block_type = block_type, .payload = decompressed };
         }
+        self.plain_payload_offset = self.pos - @sizeOf(u32) - payload_len;
         return .{ .block_type = block_type, .payload = payload };
     }
 
@@ -617,7 +661,9 @@ pub fn encodeDocumentBatch(alloc: Allocator, entries: []const DocumentEntry) ![]
 }
 
 pub fn encodeKeyValueBatch(alloc: Allocator, entries: []const KeyValueEntry) ![]u8 {
-    var buf: ArrayList(u8) = .empty;
+    var size: usize = 4;
+    for (entries) |entry| size +|= 8 +| entry.key.len +| entry.value.len;
+    var buf = try ArrayList(u8).initCapacity(alloc, size);
     errdefer buf.deinit(alloc);
 
     try appendU32LE(&buf, alloc, @intCast(entries.len));
@@ -700,11 +746,71 @@ pub fn decodeKeyValueBatch(alloc: Allocator, data: []const u8) ![]KeyValueEntry 
     return entries.toOwnedSlice(alloc);
 }
 
-pub fn decodeDocumentBatch(alloc: Allocator, data: []const u8) ![]DocumentEntry {
-    const count = try documentBatchEntryCount(data);
-    var off: usize = 4;
+/// Borrow records from one immutable block. Preflight every boundary before
+/// exposing the first record, including optional source timestamps.
+pub const DocumentBatchReader = struct {
+    data: []const u8,
+    offset: usize = 4,
+    remaining: u32,
 
-    var entries = try ArrayList(DocumentEntry).initCapacity(alloc, count);
+    pub fn init(data: []const u8) !@This() {
+        if (data.len < 4) return error.BatchTooShort;
+        const count = std.mem.readInt(u32, data[0..4], .little);
+        if (count > (data.len - 4) / 17) return error.Truncated;
+        const reader: @This() = .{ .data = data, .remaining = count };
+        var validation = reader;
+        while (try validation.next()) |_| {}
+        return reader;
+    }
+
+    fn take(self: *@This(), len: usize) ![]const u8 {
+        if (len > self.data.len - self.offset) return error.Truncated;
+        const bytes = self.data[self.offset..][0..len];
+        self.offset += len;
+        return bytes;
+    }
+
+    fn integer(self: *@This(), comptime T: type) !T {
+        const size = @sizeOf(T);
+        return std.mem.readInt(T, (try self.take(size))[0..size], .little);
+    }
+
+    pub fn next(self: *@This()) !?DocumentEntry {
+        if (self.remaining == 0) {
+            if (self.offset != self.data.len) return error.TrailingData;
+            return null;
+        }
+        const key = try self.take(try self.integer(u32));
+        const flags = try self.integer(u8);
+        const value = try self.take(try self.integer(u32));
+        const timestamp = try self.integer(u64);
+        const source = if (flags & doc_value_flag_ttl_source != 0) try self.integer(i128) else null;
+        self.remaining -= 1;
+        return .{ .key = key, .value_flags = flags, .value = value, .timestamp_ns = timestamp, .ttl_source_ns = source };
+    }
+
+    /// Preserve the original row bytes. A single-page batch can be borrowed
+    /// in full through the cache transaction, including an empty batch.
+    pub fn takePage(self: *@This(), arena: Allocator, limit: u32) ![]const u8 {
+        if (limit == 0) return error.InvalidBackupRequest;
+        const start = self.offset;
+        const count = @min(self.remaining, limit);
+        if (start == 4 and count == self.remaining) {
+            self.offset = self.data.len;
+            self.remaining = 0;
+            return self.data;
+        }
+        for (0..count) |_| _ = try self.next();
+        const page = try arena.alloc(u8, 4 + (self.offset - start));
+        std.mem.writeInt(u32, page[0..4], count, .little);
+        @memcpy(page[4..], self.data[start..self.offset]);
+        return page;
+    }
+};
+
+pub fn decodeDocumentBatch(alloc: Allocator, data: []const u8) ![]DocumentEntry {
+    var reader = try DocumentBatchReader.init(data);
+    var entries = try ArrayList(DocumentEntry).initCapacity(alloc, reader.remaining);
     errdefer {
         for (entries.items) |entry| {
             alloc.free(entry.key);
@@ -712,142 +818,27 @@ pub fn decodeDocumentBatch(alloc: Allocator, data: []const u8) ![]DocumentEntry 
         }
         entries.deinit(alloc);
     }
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        // documentBatchEntryCount already validated every boundary. Keep the
-        // checks here so this decoder remains independently robust if its
-        // preflight changes.
-        if (data.len - off < 4) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-
-        if (key_len > data.len - off) return error.Truncated;
-        const entry = blk: {
-            const key = try alloc.dupe(u8, data[off..][0..key_len]);
-            errdefer alloc.free(key);
-            off += key_len;
-
-            if (data.len - off < 1 + 4) return error.Truncated;
-            const value_flags = data[off];
-            off += 1;
-
-            const value_len = std.mem.readInt(u32, data[off..][0..4], .little);
-            off += 4;
-            if (value_len > data.len - off) return error.Truncated;
-            const value = try alloc.dupe(u8, data[off..][0..value_len]);
-            errdefer alloc.free(value);
-            off += value_len;
-
-            if (data.len - off < 8) return error.Truncated;
-            const timestamp_ns = std.mem.readInt(u64, data[off..][0..8], .little);
-            off += 8;
-            const ttl_source_ns: ?i128 = if (value_flags & doc_value_flag_ttl_source != 0) source: {
-                if (data.len - off < 16) return error.Truncated;
-                const source = std.mem.readInt(i128, data[off..][0..16], .little);
-                off += 16;
-                break :source source;
-            } else null;
-
-            break :blk DocumentEntry{
-                .key = key,
-                .value_flags = value_flags,
-                .value = value,
-                .timestamp_ns = timestamp_ns,
-                .ttl_source_ns = ttl_source_ns,
-            };
-        };
-
-        entries.appendAssumeCapacity(entry);
+    while (try reader.next()) |entry| {
+        var copy = entry;
+        copy.key = try alloc.dupe(u8, entry.key);
+        errdefer alloc.free(copy.key);
+        copy.value = try alloc.dupe(u8, entry.value);
+        entries.appendAssumeCapacity(copy);
     }
-
     return entries.toOwnedSlice(alloc);
 }
 
-/// Decode only the entry directory while borrowing key/value bytes from the
-/// verified block payload. The minimum encoded entry size bounds `count` before
-/// allocation, so malformed input cannot turn a tiny block into a large
-/// allocation request. Restore can then validate and commit each block without
-/// duplicating its complete contents in memory.
+/// Materialize the directory only for callers needing random access.
 pub fn decodeDocumentBatchBorrowed(alloc: Allocator, data: []const u8) ![]DocumentEntry {
-    if (data.len < 4) return error.BatchTooShort;
-    const count = std.mem.readInt(u32, data[0..4], .little);
-    const minimum_entry_len = 4 + 1 + 4 + 8;
-    if (count > (data.len - 4) / minimum_entry_len) return error.Truncated;
-    const entries = try alloc.alloc(DocumentEntry, count);
+    var reader = try DocumentBatchReader.init(data);
+    const entries = try alloc.alloc(DocumentEntry, reader.remaining);
     errdefer alloc.free(entries);
-
-    var off: usize = 4;
-    for (entries) |*entry| {
-        if (data.len - off < 4) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (key_len > data.len - off) return error.Truncated;
-        const key = data[off..][0..key_len];
-        off += key_len;
-
-        if (data.len - off < 1 + 4) return error.Truncated;
-        const value_flags = data[off];
-        off += 1;
-        const value_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (value_len > data.len - off) return error.Truncated;
-        const value = data[off..][0..value_len];
-        off += value_len;
-
-        if (data.len - off < 8) return error.Truncated;
-        const timestamp_ns = std.mem.readInt(u64, data[off..][0..8], .little);
-        off += 8;
-        const ttl_source_ns: ?i128 = if (value_flags & doc_value_flag_ttl_source != 0) source: {
-            if (data.len - off < 16) return error.Truncated;
-            const source = std.mem.readInt(i128, data[off..][0..16], .little);
-            off += 16;
-            break :source source;
-        } else null;
-
-        entry.* = .{
-            .key = key,
-            .value_flags = value_flags,
-            .value = value,
-            .timestamp_ns = timestamp_ns,
-            .ttl_source_ns = ttl_source_ns,
-        };
-    }
-    if (off != data.len) return error.TrailingData;
+    for (entries) |*entry| entry.* = (try reader.next()).?;
     return entries;
 }
 
-/// Validates a document batch and returns its entry count without allocating.
-/// Decoders use this bounded preflight before materializing keys and values.
 pub fn documentBatchEntryCount(data: []const u8) !u32 {
-    if (data.len < 4) return error.BatchTooShort;
-    const count = std.mem.readInt(u32, data[0..4], .little);
-    var off: usize = 4;
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (data.len - off < 4) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (key_len > data.len - off) return error.Truncated;
-        off += key_len;
-
-        if (data.len - off < 1 + 4) return error.Truncated;
-        const value_flags = data[off];
-        off += 1;
-        const value_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (value_len > data.len - off) return error.Truncated;
-        off += value_len;
-
-        if (data.len - off < 8) return error.Truncated;
-        off += 8;
-        if (value_flags & doc_value_flag_ttl_source != 0) {
-            if (data.len - off < 16) return error.Truncated;
-            off += 16;
-        }
-    }
-    if (off != data.len) return error.TrailingData;
-    return count;
+    return (try DocumentBatchReader.init(data)).remaining;
 }
 
 pub fn encodeEmbeddingBatch(alloc: Allocator, index_name: []const u8, dimension: u16, entries: []const EmbeddingEntry) ![]u8 {
@@ -871,65 +862,144 @@ pub fn encodeEmbeddingBatch(alloc: Allocator, index_name: []const u8, dimension:
     return buf.toOwnedSlice(alloc);
 }
 
+const ArtifactWire = struct {
+    rest: []const u8,
+    fn take(self: *@This(), len: usize) ![]const u8 {
+        if (len > self.rest.len) return error.Truncated;
+        const bytes = self.rest[0..len];
+        self.rest = self.rest[len..];
+        return bytes;
+    }
+
+    fn integer(self: *@This(), comptime T: type) !T {
+        const size = @sizeOf(T);
+        return std.mem.readInt(T, (try self.take(size))[0..size], .little);
+    }
+
+    fn field(self: *@This()) ![]const u8 {
+        return self.take(try self.integer(u32));
+    }
+};
+
+pub const EdgeBatchReader = struct {
+    wire: ArtifactWire,
+    index_name: []const u8,
+    remaining: u32,
+
+    pub fn init(data: []const u8) !@This() {
+        if (data.len < 4) return error.BatchTooShort;
+        var wire: ArtifactWire = .{ .rest = data };
+        const name = try wire.field();
+        const count = try wire.integer(u32);
+        if (count > wire.rest.len / 16) return error.Truncated;
+        const reader: @This() = .{ .wire = wire, .index_name = name, .remaining = count };
+        var validation = reader;
+        while (try validation.next()) |_| {}
+        return reader;
+    }
+
+    pub fn next(self: *@This()) !?EdgeEntry {
+        if (self.remaining == 0) {
+            if (self.wire.rest.len != 0) return error.TrailingData;
+            return null;
+        }
+        const source = try self.wire.field();
+        const target = try self.wire.field();
+        const edge_type = try self.wire.field();
+        const value = try self.wire.field();
+        self.remaining -= 1;
+        return .{ .source_key = source, .target_key = target, .edge_type = edge_type, .value = value };
+    }
+};
+
+/// Preflight the entire immutable block before exposing any vector. Values
+/// and indices borrow unaligned little-endian words from the archive.
+pub const VectorBatchReader = struct {
+    wire: ArtifactWire,
+    index_name: []const u8 = "",
+    dimension: ?u16 = null,
+    remaining: u32 = 0,
+
+    pub const Entry = struct {
+        doc_key: []const u8,
+        hash_id: u64,
+        indices: ?[]const u8,
+        values: []const u8,
+
+        pub fn copyValues(self: Entry, out: []f32) void {
+            std.debug.assert(out.len == self.values.len / 4);
+            for (out, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, self.values[i * 4 ..][0..4], .little));
+        }
+    };
+
+    pub fn init(kind: BlockType, data: []const u8) !@This() {
+        if (data.len < 4) return error.BatchTooShort;
+        var reader: @This() = .{ .wire = .{ .rest = data } };
+        reader.index_name = try reader.wire.field();
+        switch (kind) {
+            .embedding_batch => reader.dimension = try reader.wire.integer(u16),
+            .sparse_batch => {},
+            else => return error.InvalidBackupRequest,
+        }
+        reader.remaining = try reader.wire.integer(u32);
+        if (reader.remaining > reader.wire.rest.len / 12) return error.Truncated;
+        var validation = reader;
+        while (try validation.next()) |_| {}
+        return reader;
+    }
+
+    pub fn next(self: *@This()) !?Entry {
+        if (self.remaining == 0) {
+            if (self.wire.rest.len != 0) return error.TrailingData;
+            return null;
+        }
+        const key = try self.wire.field();
+        const hash = try self.wire.integer(u64);
+        const count: usize = if (self.dimension) |d| d else try self.wire.integer(u32);
+        if (count > self.wire.rest.len / 4) return error.Truncated;
+        const indices = if (self.dimension == null) try self.wire.take(count * 4) else null;
+        const values = try self.wire.take(count * 4);
+        self.remaining -= 1;
+        return .{ .doc_key = key, .hash_id = hash, .indices = indices, .values = values };
+    }
+};
+
+fn ownedVectors(comptime T: type, alloc: Allocator, reader: *VectorBatchReader) ![]T {
+    var entries = try ArrayList(T).initCapacity(alloc, reader.remaining);
+    errdefer {
+        for (entries.items) |entry| {
+            alloc.free(entry.doc_key);
+            if (T == SparseEntry) {
+                alloc.free(entry.indices);
+                alloc.free(entry.values);
+            } else alloc.free(entry.vector);
+        }
+        entries.deinit(alloc);
+    }
+    while (try reader.next()) |entry| {
+        const key = try alloc.dupe(u8, entry.doc_key);
+        errdefer alloc.free(key);
+        const values = try alloc.alloc(f32, entry.values.len / 4);
+        errdefer alloc.free(values);
+        entry.copyValues(values);
+        if (T == SparseEntry) {
+            const indices = try alloc.alloc(u32, values.len);
+            for (indices, 0..) |*v, i| v.* = std.mem.readInt(u32, entry.indices.?[i * 4 ..][0..4], .little);
+            entries.appendAssumeCapacity(.{ .doc_key = key, .hash_id = entry.hash_id, .indices = indices, .values = values });
+        } else entries.appendAssumeCapacity(.{ .doc_key = key, .hash_id = entry.hash_id, .vector = values });
+    }
+    return entries.toOwnedSlice(alloc);
+}
+
 pub fn decodeEmbeddingBatch(alloc: Allocator, data: []const u8) !struct {
     index_name: []const u8,
     dimension: u16,
     entries: []EmbeddingEntry,
 } {
-    if (data.len < 4) return error.BatchTooShort;
-    var off: usize = 0;
-
-    const name_len = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-    if (off + name_len > data.len) return error.Truncated;
-    const index_name = try alloc.dupe(u8, data[off..][0..name_len]);
-    off += name_len;
-
-    if (off + 2 > data.len) return error.Truncated;
-    const dimension = std.mem.readInt(u16, data[off..][0..2], .little);
-    off += 2;
-
-    if (off + 4 > data.len) return error.Truncated;
-    const count = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-
-    var entries = try ArrayList(EmbeddingEntry).initCapacity(alloc, count);
-    errdefer entries.deinit(alloc);
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (off + 4 > data.len) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + key_len > data.len) return error.Truncated;
-        const doc_key = try alloc.dupe(u8, data[off..][0..key_len]);
-        off += key_len;
-
-        if (off + 8 > data.len) return error.Truncated;
-        const hash_id = std.mem.readInt(u64, data[off..][0..8], .little);
-        off += 8;
-
-        const vec_bytes = @as(usize, dimension) * 4;
-        if (off + vec_bytes > data.len) return error.Truncated;
-        const vec = try alloc.alloc(f32, dimension);
-        for (0..dimension) |j| {
-            const bits = std.mem.readInt(u32, data[off..][0..4], .little);
-            vec[j] = @bitCast(bits);
-            off += 4;
-        }
-
-        try entries.append(alloc, .{
-            .doc_key = doc_key,
-            .hash_id = hash_id,
-            .vector = vec,
-        });
-    }
-
-    return .{
-        .index_name = index_name,
-        .dimension = dimension,
-        .entries = try entries.toOwnedSlice(alloc),
-    };
+    var reader = try VectorBatchReader.init(.embedding_batch, data);
+    const name = try alloc.dupe(u8, reader.index_name);
+    errdefer alloc.free(name);
+    return .{ .index_name = name, .dimension = reader.dimension.?, .entries = try ownedVectors(EmbeddingEntry, alloc, &reader) };
 }
 
 pub fn encodeSparseBatch(alloc: Allocator, index_name: []const u8, entries: []const SparseEntry) ![]u8 {
@@ -982,65 +1052,10 @@ pub fn decodeSparseBatch(alloc: Allocator, data: []const u8) !struct {
     index_name: []const u8,
     entries: []SparseEntry,
 } {
-    if (data.len < 4) return error.BatchTooShort;
-    var off: usize = 0;
-
-    const name_len = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-    if (off + name_len > data.len) return error.Truncated;
-    const index_name = try alloc.dupe(u8, data[off..][0..name_len]);
-    off += name_len;
-
-    if (off + 4 > data.len) return error.Truncated;
-    const count = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-
-    var entries = try ArrayList(SparseEntry).initCapacity(alloc, count);
-    errdefer entries.deinit(alloc);
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (off + 4 > data.len) return error.Truncated;
-        const key_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + key_len > data.len) return error.Truncated;
-        const doc_key = try alloc.dupe(u8, data[off..][0..key_len]);
-        off += key_len;
-
-        if (off + 8 > data.len) return error.Truncated;
-        const hash_id = std.mem.readInt(u64, data[off..][0..8], .little);
-        off += 8;
-
-        if (off + 4 > data.len) return error.Truncated;
-        const nnz = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-
-        if (off + nnz * 4 > data.len) return error.Truncated;
-        const indices = try alloc.alloc(u32, nnz);
-        for (0..nnz) |j| {
-            indices[j] = std.mem.readInt(u32, data[off..][0..4], .little);
-            off += 4;
-        }
-
-        if (off + nnz * 4 > data.len) return error.Truncated;
-        const values = try alloc.alloc(f32, nnz);
-        for (0..nnz) |j| {
-            values[j] = @bitCast(std.mem.readInt(u32, data[off..][0..4], .little));
-            off += 4;
-        }
-
-        try entries.append(alloc, .{
-            .doc_key = doc_key,
-            .hash_id = hash_id,
-            .indices = indices,
-            .values = values,
-        });
-    }
-
-    return .{
-        .index_name = index_name,
-        .entries = try entries.toOwnedSlice(alloc),
-    };
+    var reader = try VectorBatchReader.init(.sparse_batch, data);
+    const name = try alloc.dupe(u8, reader.index_name);
+    errdefer alloc.free(name);
+    return .{ .index_name = name, .entries = try ownedVectors(SparseEntry, alloc, &reader) };
 }
 
 pub fn decodeShardHeader(alloc: Allocator, data: []const u8) !ShardHeaderEntry {
@@ -1589,27 +1604,15 @@ test "cross-backend AFB fixture from Go" {
                 total_sparse += result.entries.len;
             },
             .edge_batch => {
-                const result = try decodeEdgeBatch(alloc, block.payload);
-                defer {
-                    alloc.free(result.index_name);
-                    for (result.entries) |e| {
-                        alloc.free(e.source_key);
-                        alloc.free(e.target_key);
-                        alloc.free(e.edge_type);
-                        alloc.free(e.value);
-                    }
-                    alloc.free(result.entries);
-                }
-
-                try std.testing.expectEqualStrings("links", result.index_name);
-
-                for (result.entries) |e| {
+                var edges = try EdgeBatchReader.init(block.payload);
+                try std.testing.expectEqualStrings("links", edges.index_name);
+                total_edges += edges.remaining;
+                while (try edges.next()) |e| {
                     // source and target should be non-empty
                     try std.testing.expect(e.source_key.len > 0);
                     try std.testing.expect(e.target_key.len > 0);
                     try std.testing.expect(e.edge_type.len > 0);
                 }
-                total_edges += result.entries.len;
             },
             .shard_footer => {
                 shard_footers_seen += 1;
@@ -1631,71 +1634,6 @@ test "cross-backend AFB fixture from Go" {
     try std.testing.expect(got_cluster_manifest);
     try std.testing.expect(got_table_manifest);
     try std.testing.expect(got_file_footer);
-}
-
-// Reuse the edge batch decoder from portable_backup.zig for the cross-backend test.
-fn decodeEdgeBatch(alloc: Allocator, data: []const u8) !struct {
-    index_name: []const u8,
-    entries: []EdgeEntry,
-} {
-    if (data.len < 4) return error.BatchTooShort;
-    var off: usize = 0;
-
-    const name_len = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-    if (off + name_len > data.len) return error.Truncated;
-    const index_name = try alloc.dupe(u8, data[off..][0..name_len]);
-    off += name_len;
-
-    if (off + 4 > data.len) return error.Truncated;
-    const count = std.mem.readInt(u32, data[off..][0..4], .little);
-    off += 4;
-
-    var entries = try ArrayList(EdgeEntry).initCapacity(alloc, count);
-    errdefer entries.deinit(alloc);
-
-    var i: u32 = 0;
-    while (i < count) : (i += 1) {
-        if (off + 4 > data.len) return error.Truncated;
-        const src_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + src_len > data.len) return error.Truncated;
-        const source_key = try alloc.dupe(u8, data[off..][0..src_len]);
-        off += src_len;
-
-        if (off + 4 > data.len) return error.Truncated;
-        const tgt_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + tgt_len > data.len) return error.Truncated;
-        const target_key = try alloc.dupe(u8, data[off..][0..tgt_len]);
-        off += tgt_len;
-
-        if (off + 4 > data.len) return error.Truncated;
-        const et_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + et_len > data.len) return error.Truncated;
-        const edge_type = try alloc.dupe(u8, data[off..][0..et_len]);
-        off += et_len;
-
-        if (off + 4 > data.len) return error.Truncated;
-        const val_len = std.mem.readInt(u32, data[off..][0..4], .little);
-        off += 4;
-        if (off + val_len > data.len) return error.Truncated;
-        const value = try alloc.dupe(u8, data[off..][0..val_len]);
-        off += val_len;
-
-        try entries.append(alloc, .{
-            .source_key = source_key,
-            .target_key = target_key,
-            .edge_type = edge_type,
-            .value = value,
-        });
-    }
-
-    return .{
-        .index_name = index_name,
-        .entries = try entries.toOwnedSlice(alloc),
-    };
 }
 
 test "relationship key value decoding releases truncated and failed allocations" {

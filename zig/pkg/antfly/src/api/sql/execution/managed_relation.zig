@@ -1,0 +1,1487 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! SQL binding and reads and writes through the enrolled relational owner.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const catalog = local.sql_catalog;
+const domain = local.system_catalog_domain;
+const Adapter = @import("execution.zig").Adapter;
+const A = std.mem.Allocator;
+const birth = @import("../../../metadata/managed_table_birth.zig");
+const PointRouteRequest = birth.PointRouteRequest;
+const ManagedOperation = local.storage_managed_operation;
+const protected = local.storage_lite_protected_documents;
+const row_log = @import("../../../data/managed_row_log.zig");
+const range_wire = @import("../../managed_range_operations.zig");
+
+/// Direct projections and filter operands in a top-level SELECT request
+/// plaintext independently. Even count(*) can consume a private input.
+pub fn configurePlaintextRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+    if (configureJoinedRead(root, statement)) return;
+    if (!directRead(statement)) return;
+    const select = statement.select;
+    root.managed_plaintext_projections = select.columns;
+    root.managed_group_keys = select.group_by;
+    root.managed_having = select.having;
+    root.managed_distinct_keys = select.distinct;
+    root.managed_plaintext_order = select.order_by;
+    root.managed_plaintext_predicate = select.predicate;
+}
+
+/// Blocking plans may decline pull execution. Bind their managed inputs
+/// identically on the buffered path so the retained authority includes
+/// hidden partition keys as well as columns returned to the client.
+pub fn configureMaterializedRead(root: *Adapter, statement: local.sql_ast.Statement) void {
+    if (statement == .select and (statement.select.count_all or statement.select.having != null or statement.select.distinct != null or statement.select.group_by.len != 0 or hasAggregate(statement.select.columns) or hasExpressionOrder(statement.select.order_by))) {
+        configurePlaintextRead(root, statement);
+    } else {
+        _ = configureJoinedRead(root, statement);
+    }
+}
+
+// GROUP BY and DISTINCT ON can consume hidden input keys. Admit direct
+// references, positions and bounded predicates before aggregate lowering.
+fn directKeys(keys: []const *const local.sql_ast.Scalar) bool {
+    for (keys) |key| switch (key.*) {
+        .column => {},
+        .literal => |value| if (value != .integer) return false,
+        .binary, .unary, .case_when, .in_list, .call => ScalarInputs.visit(null, key, false, 32) catch return false,
+        else => return false,
+    };
+    return true;
+}
+
+// Use the same bounded walk at admission and when collecting private
+// inputs. An aggregate FILTER sees the input row, never another aggregate.
+const ScalarInputs = struct {
+    fn conditional(name: []const u8) bool {
+        for ([_][]const u8{ "coalesce", "nullif", "greatest", "least" }) |builtin| {
+            if (std.mem.eql(u8, name, builtin)) return true;
+        }
+        return false;
+    }
+
+    source: ?*const local.sql_ast.Relation,
+    target: domain.Target,
+    names: []const []const u8,
+    selected: *PrivateColumns,
+
+    // SQL lowers simple filters to Predicate and keeps column comparisons
+    // as Scalar. Validate the same branches that collect decrypt grants,
+    // including operands hidden behind short-circuiting and negation.
+    fn visitFilter(inputs: ?ScalarInputs, predicate: *const local.sql_ast.Predicate, depth: usize) error{Forbidden}!void {
+        if (depth == 0) return error.Forbidden;
+        switch (predicate.*) {
+            inline .comparison, .is_null => |condition| if (inputs) |binding| {
+                selectInputKey(binding.source, binding.target, binding.names, condition.field, binding.selected);
+            },
+            .conjunction, .disjunction => |pair| {
+                try visitFilter(inputs, pair.left, depth - 1);
+                try visitFilter(inputs, pair.right, depth - 1);
+            },
+            .negation => |child| try visitFilter(inputs, child, depth - 1),
+            .scalar => |expr| try visit(inputs, expr, false, depth),
+        }
+    }
+
+    // A projected predicate discloses its operands through the result.
+    // Apply the same bounded row walk even if a public branch is true.
+    // Keep aggregate calls top-level for materialization and spill checks.
+    fn visitProjection(inputs: ?ScalarInputs, expr: *const local.sql_ast.Scalar) error{Forbidden}!void {
+        switch (expr.*) {
+            .call => try visit(inputs, expr, true, 32),
+            .binary, .unary, .case_when, .in_list => try visit(inputs, expr, false, 32),
+            else => return error.Forbidden,
+        }
+    }
+
+    fn visit(inputs: ?ScalarInputs, node: *const local.sql_ast.Scalar, allow_aggregate: bool, depth: usize) error{Forbidden}!void {
+        if (depth == 0) return error.Forbidden;
+        switch (node.*) {
+            .literal => {},
+            .column => |field| if (inputs) |binding| {
+                selectInputKey(binding.source, binding.target, binding.names, field, binding.selected);
+            },
+            .binary => |pair| switch (pair.op) {
+                .eq, .neq, .lt, .lte, .gt, .gte, .@"and", .@"or", .is_distinct, .is_not_distinct => {
+                    try visit(inputs, pair.left, allow_aggregate, depth - 1);
+                    try visit(inputs, pair.right, allow_aggregate, depth - 1);
+                },
+                else => return error.Forbidden,
+            },
+            .unary => |term| switch (term.op) {
+                .not,
+                .is_null,
+                .is_not_null,
+                .is_true,
+                .is_not_true,
+                .is_false,
+                .is_not_false,
+                .is_unknown,
+                .is_not_unknown,
+                => try visit(inputs, term.operand, allow_aggregate, depth - 1),
+                else => return error.Forbidden,
+            },
+            // Bind every branch before opening a scan. A public condition
+            // or an earlier matching list entry cannot waive a decrypt grant.
+            .case_when => |choice| {
+                for (choice.branches) |branch| {
+                    try visit(inputs, branch.condition, allow_aggregate, depth - 1);
+                    try visit(inputs, branch.value, allow_aggregate, depth - 1);
+                }
+                if (choice.otherwise) |other| try visit(inputs, other, allow_aggregate, depth - 1);
+            },
+            .in_list => |list| {
+                try visit(inputs, list.operand, allow_aggregate, depth - 1);
+                for (list.values) |value| try visit(inputs, value, allow_aggregate, depth - 1);
+            },
+            .call => |call| {
+                if (call.operator or call.aggregate != null or call.window != null or
+                    call.subquery != null or call.within_group != null) return error.Forbidden;
+                if (conditional(call.name)) {
+                    if (call.star or call.distinct or call.filter != null or call.args.len == 0 or
+                        (std.mem.eql(u8, call.name, "nullif") and call.args.len != 2)) return error.Forbidden;
+                    // Bind all operands, even after a non-null COALESCE input.
+                    // Aggregates remain top-level for materialization and spill.
+                    for (call.args) |arg| try visit(inputs, arg, false, depth - 1);
+                    return;
+                }
+                if (!allow_aggregate) return error.Forbidden;
+                if (call.star) {
+                    if (call.distinct or call.args.len != 0 or !std.mem.eql(u8, call.name, "count")) return error.Forbidden;
+                } else {
+                    if (call.args.len != 1) return error.Forbidden;
+                    // Even numeric outputs can disclose private conditions,
+                    // for example SUM(CASE WHEN notes = $1 THEN 1 ELSE 0 END).
+                    for ([_][]const u8{ "count", "bool_and", "bool_or", "sum", "min", "max", "avg" }) |name| {
+                        if (std.mem.eql(u8, call.name, name)) break;
+                    } else return error.Forbidden;
+                    try visit(inputs, call.args[0], false, depth - 1);
+                }
+                if (call.filter) |filter| try visit(inputs, filter, false, depth - 1);
+            },
+            else => return error.Forbidden,
+        }
+    }
+};
+
+fn directHaving(having: ?*const local.sql_ast.Scalar) bool {
+    if (having) |expr| ScalarInputs.visit(null, expr, true, 32) catch return false;
+    return true;
+}
+
+fn directAggregate(node: *const local.sql_ast.Scalar) bool {
+    return node.* == .call and !ScalarInputs.conditional(node.call.name) and directHaving(node);
+}
+
+fn hasAggregate(columns: []const local.sql_ast.Projection) bool {
+    for (columns) |column| if (column.expression) |expr| {
+        if (directAggregate(expr)) return true;
+    };
+    return false;
+}
+
+/// Direct streaming scans do not need disk. Grouping, DISTINCT, ordering and joins
+/// may spill through the runtime's authenticated managed-page path.
+pub fn requiresInMemoryRead(root: *const Adapter) bool {
+    return root.managed_plaintext_projections.len != 0 and root.managed_join == null and
+        root.managed_plaintext_order.len == 0 and root.managed_distinct_keys == null and
+        root.managed_having == null and root.managed_group_keys.len == 0 and !hasAggregate(root.managed_plaintext_projections);
+}
+
+fn hasExpressionOrder(orders: []const local.sql_ast.Order) bool {
+    for (orders) |order| if (order.expression != null) return true;
+    return false;
+}
+
+fn directOrder(orders: []const local.sql_ast.Order) bool {
+    for (orders) |order| if (order.expression) |expr| {
+        if (order.position != null) return false;
+        ScalarInputs.visitProjection(null, expr) catch return false;
+    };
+    return true;
+}
+
+/// Projections, ordering and direct equijoin operands all participate in
+/// the same table-specific grant checks.
+pub fn configureJoinedRead(root: *Adapter, statement: local.sql_ast.Statement) bool {
+    if (statement != .select) return false;
+    const select = statement.select;
+    const source = select.source orelse return false;
+    if (source.* != .join or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
+        select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
+        !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
+        select.locking != null or !directJoin(source, 32)) return false;
+    if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, 32) catch return false;
+    for (select.columns) |column| {
+        // The binder expands stars over public columns only, even when
+        // the ON predicate or another output requires a private key.
+        if (column.wildcard) continue;
+        if (column.expression) |expr| {
+            ScalarInputs.visitProjection(null, expr) catch return false;
+            continue;
+        }
+        if (column.field.len == 0) return false;
+    }
+    root.managed_join = source;
+    root.managed_group_keys = select.group_by;
+    root.managed_having = select.having;
+    root.managed_distinct_keys = select.distinct;
+    root.managed_plaintext_order = select.order_by;
+    root.managed_plaintext_projections = select.columns;
+    root.managed_plaintext_predicate = select.predicate;
+    return true;
+}
+
+fn directJoin(source: *const local.sql_ast.Relation, depth: usize) bool {
+    if (depth == 0) return false;
+    switch (source.*) {
+        .table => |t| return t.search == null and t.graph == null and t.graph_search == null and !t.prepared_rows and !t.mutation_target,
+        .join => |join| {
+            if (join.membership != null or join.demand != null or join.single_row) return false;
+            if (!directJoin(join.left, depth - 1) or !directJoin(join.right, depth - 1)) return false;
+            visitJoinKeys(source, null) catch return false;
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn containsTable(source: *const local.sql_ast.Relation, target: domain.Target, qualifier: ?[]const u8) bool {
+    switch (source.*) {
+        .table => |t| {
+            if (!std.mem.eql(u8, t.name.table, target.table)) return false;
+            if (t.name.namespace) |ns| if (!std.mem.eql(u8, ns, target.namespace)) return false;
+            if (t.name.database) |db| if (!std.mem.eql(u8, db, target.database)) return false;
+            return qualifier == null or std.mem.eql(u8, qualifier.?, t.alias orelse t.name.table);
+        },
+        .join => |join| return containsTable(join.left, target, qualifier) or containsTable(join.right, target, qualifier),
+        else => return false,
+    }
+}
+
+const PrivateColumns = std.StaticBitSet(protected.definition.max_protected_fields);
+
+// A column equality must hold for every match. An equality buried
+// inside OR or NOT cannot serve as the join key. The executor evaluates
+// residual conditions before deciding whether to emit an unmatched row.
+fn hasJoinEquality(node: *const local.sql_ast.Scalar, depth: usize) bool {
+    if (depth == 0 or node.* != .binary) return false;
+    const term = node.binary;
+    return switch (term.op) {
+        .@"and" => hasJoinEquality(term.left, depth - 1) or hasJoinEquality(term.right, depth - 1),
+        .eq => term.left.* == .column and term.right.* == .column,
+        else => false,
+    };
+}
+
+fn visitJoinKeys(source: *const local.sql_ast.Relation, selection: ?ScalarInputs) !void {
+    const join = source.join;
+    switch (join.keys) {
+        .none => {
+            const on = join.condition orelse return error.UnsupportedSqlExecution;
+            if (!hasJoinEquality(on, 32)) return error.UnsupportedSqlExecution;
+            // Walk every branch, including hidden inputs in disjunctions.
+            // Resolve aliases against this join, not an enclosing USING.
+            try ScalarInputs.visit(selection, on, false, 32);
+        },
+        .natural => {
+            if (join.condition != null or join.kind == .cross or join.left.* != .table or join.right.* != .table)
+                return error.UnsupportedSqlExecution;
+            // Only a root NATURAL join can use the direct peer schema lookup.
+            if (selection != null) return error.Forbidden;
+        },
+        .using => |names| {
+            if (names.len == 0 or join.condition != null or join.kind == .cross) return error.UnsupportedSqlExecution;
+            const policy = selection orelse return;
+            // Resolve each USING name on both inputs before the binder
+            // merges them. A sibling join cannot request this table's keys.
+            if (!containsTable(source, policy.target, null)) return;
+            for (names) |name| {
+                const ordinal = columnOrdinal(policy.names, name) orelse continue;
+                policy.selected.set(ordinal);
+            }
+        },
+    }
+}
+
+// Resolve the peer under the same prepared identities, search path and
+// catalog revision as the actual read. Probe only column names. No scan,
+// projection or decrypt grant is inherited from this temporary binding.
+fn selectNaturalKeys(root: *Adapter, a: A, source: *const local.sql_ast.Relation, target: domain.Target, id: u64, revision: u64, names: []const []const u8, selected: *PrivateColumns) !u64 {
+    const join = source.join;
+    const left = containsTable(join.left, target, null);
+    const right = containsTable(join.right, target, null);
+    if (!left and !right) return error.Forbidden;
+    if (left and right) {
+        // A partially qualified name can also match a different schema.
+        const l = join.left.table.name;
+        const r = join.right.table.name;
+        if ((l.database == null) != (r.database == null) or (l.namespace == null) != (r.namespace == null))
+            return error.UnsupportedSqlExecution;
+        for (0..names.len) |i| selected.set(i);
+        return id;
+    }
+    const other = if (left) join.right else join.left;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var probe = root.*;
+    probe.revision = revision;
+    probe.collect_prepared_bindings = null;
+    probe.managed_natural_probe = true;
+    probe.managed_join = null;
+    probe.managed_plaintext_projections = &.{};
+    probe.managed_plaintext_order = &.{};
+    probe.managed_plaintext_predicate = null;
+    probe.managed_group_keys = &.{};
+    probe.managed_distinct_keys = null;
+    probe.managed_having = null;
+    const backend = probe.backend();
+    const peer = try backend.vtable.resolve(backend.ptr, arena.allocator(), other.table.name, .read);
+    if (peer.private_generation != null or peer.partition_family != null or peer.external_base_source != null)
+        return error.UnsupportedSqlExecution;
+    for (names, 0..) |name, i| {
+        if (columnOrdinal(peer.managed_private_columns, name) != null) selected.set(i);
+        for (peer.columns) |column| {
+            if (std.mem.eql(u8, column.name, name)) selected.set(i);
+        }
+    }
+    return peer.id;
+}
+
+fn selectJoinKeys(source: *const local.sql_ast.Relation, target: domain.Target, protected_names: []const []const u8, selected: *PrivateColumns) !void {
+    if (source.* != .join) return;
+    try visitJoinKeys(source, .{
+        .source = source,
+        .target = target,
+        .names = protected_names,
+        .selected = selected,
+    });
+    try selectJoinKeys(source.join.left, target, protected_names, selected);
+    try selectJoinKeys(source.join.right, target, protected_names, selected);
+}
+
+// DISTINCT ON and ORDER BY both resolve a complete output alias before
+// looking up an input column. Projections already carry their own grants.
+fn selectReadKey(root: *const Adapter, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) void {
+    for (root.managed_plaintext_projections) |projection| {
+        if (projection.wildcard) continue;
+        if (std.mem.eql(u8, projection.alias orelse projection.field, field)) return;
+    }
+    selectInputKey(root.managed_join, target, names, field, selected);
+}
+
+// GROUP BY and aggregate arguments resolve input names before output
+// aliases. A public projection alias must never mask a protected input.
+fn selectInputKey(join: ?*const local.sql_ast.Relation, target: domain.Target, names: []const []const u8, field: []const u8, selected: *PrivateColumns) void {
+    const ordinal = columnOrdinal(names, unqualified(field)) orelse return;
+    if (join) |source| {
+        // Include every in-scope candidate for a bare name. Omitting a
+        // private candidate could silently bind the name to a public peer.
+        // The SQL binder resolves merged keys and rejects ambiguities once
+        // each managed input has checked its own grants.
+        const qualifier = if (std.mem.lastIndexOfScalar(u8, field, 0)) |end| field[0..end] else null;
+        if (!containsTable(source, target, qualifier)) return;
+    }
+    selected.set(ordinal);
+}
+
+fn directRead(statement: local.sql_ast.Statement) bool {
+    if (statement != .select) return false;
+    const select = statement.select;
+    if (select.table == null or select.source != null or select.ctes.len != 0 or !directKeys(select.distinct orelse &.{}) or
+        select.set_operation != null or select.values_arms.len != 0 or select.windows.len != 0 or
+        (!select.count_all and select.columns.len == 0) or !directKeys(select.group_by) or !directHaving(select.having) or !directOrder(select.order_by) or
+        select.locking != null) return false;
+    if (select.predicate) |predicate| ScalarInputs.visitFilter(null, predicate, 32) catch return false;
+    for (select.columns) |column| {
+        if (column.wildcard) return false;
+        if (column.expression) |expr| {
+            ScalarInputs.visitProjection(null, expr) catch return false;
+        } else if (column.field.len == 0) return false;
+    }
+    return true;
+}
+
+fn unqualified(field: []const u8) []const u8 {
+    const at = std.mem.lastIndexOfScalar(u8, field, 0) orelse return field;
+    return field[at + 1 ..];
+}
+
+pub const PointWrite = ManagedOperation.Ticket.Action;
+const api = @import("../../http_server.zig").ApiHttpServer;
+
+pub const TrackedExecution = struct {
+    ticket: api.ManagedOperationTicketInput,
+    row_key: []const u8,
+};
+
+pub const TrackedParameters = union(enum) {
+    json: []const std.json.Value,
+    prepared: struct {
+        values: []const std.json.Value,
+        descriptors: []const local.sql_scalar.Type,
+    },
+    typed: struct {
+        values: []const local.sql_scalar.Datum,
+        types: []const @import("../../../pgwire/backend.zig").Type,
+    },
+
+    fn len(self: TrackedParameters) usize {
+        return switch (self) {
+            .json => |values| values.len,
+            inline .prepared, .typed => |frame| frame.values.len,
+        };
+    }
+
+    fn key(self: TrackedParameters, ordinal: usize) ![]const u8 {
+        switch (self) {
+            .typed => |frame| {
+                const value = try frame.values[ordinal].demand();
+                if (frame.types[ordinal] == .string and !value.sql_null and value.value == .string)
+                    return value.value.string;
+            },
+            else => {
+                const values = if (self == .prepared) self.prepared.values else self.json;
+                const value = values[ordinal];
+                if (value == .string) return value.string;
+            },
+        }
+        return error.InvalidSqlParameters;
+    }
+};
+
+fn exactKey(predicate: ?*const local.sql_ast.Predicate) bool {
+    const comparison = switch ((predicate orelse return false).*) {
+        .comparison => |comparison| comparison,
+        else => return false,
+    };
+    return comparison.op == .eq and std.mem.eql(u8, comparison.field, "_id") and
+        (comparison.value == .string or comparison.value == .parameter);
+}
+
+fn constantAssignment(expression: *const local.sql_ast.Scalar) bool {
+    return switch (expression.*) {
+        .literal => true,
+        .cast => |cast| constantAssignment(cast.operand),
+        else => false,
+    };
+}
+
+pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
+    switch (statement) {
+        .delete => |delete| return if (delete.source == null and delete.returning == null and delete.ctes.len == 0 and exactKey(delete.predicate)) .delete else null,
+        .update => |update| {
+            if (update.source != null or update.returning != null or update.ctes.len != 0 or !exactKey(update.predicate)) return null;
+            for (update.assignments) |assignment| {
+                if (assignment.use_default or assignment.capture_ordinal != null or assignment.capture_expression != null or assignment.deferred_scalar) return null;
+                if (assignment.expression) |expression| if (!constantAssignment(expression)) return null;
+            }
+            return .update;
+        },
+        .insert => {},
+        else => return null,
+    }
+    const insert = statement.insert;
+    if (insert.source != null or insert.rows.len != 1 or insert.conflict != null or insert.returning != null or
+        insert.overriding != .none or insert.implicit_columns) return null;
+    var has_key = false;
+    for (insert.columns, 0..) |column, i| {
+        if (insert.isDefault(0, i)) return null;
+        has_key = has_key or std.mem.eql(u8, column, "_id");
+    }
+    return if (has_key) .insert else null;
+}
+
+pub const TrackedWrite = struct {
+    binding: catalog.Table,
+    lookup: PointRouteRequest,
+    row_key: []const u8,
+    action: PointWrite,
+    intent_digest: [32]u8,
+
+    pub fn prepare(self: TrackedWrite, root: *Adapter, a: A) !ManagedOperation.Ticket.Encoded {
+        const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+        return root.server.prepareManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, self.intent_digest, root.context);
+    }
+
+    pub fn observe(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !ManagedOperation.QualifiedObservation {
+        const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+        return root.server.readManagedRelationalOperation(a, identity, self.lookup, self.binding.id, self.binding.physical_name, self.binding.managed_relational.?, self.action, .{
+            .token = token,
+            .intent_digest = self.intent_digest,
+        }, root.context);
+    }
+
+    /// Recover an earlier result before the executor sees a changed preimage.
+    /// Only an operation still inside its retained window can enter execution.
+    pub fn admit(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?ManagedOperation.Observation {
+        root.managed_operation = null;
+        const result = try self.observe(root, a, token);
+        switch (result.observation) {
+            .unknown => root.managed_operation = .{
+                .ticket = .{ .token = token, .intent_digest = self.intent_digest },
+                .row_key = self.row_key,
+            },
+            .expired => return error.ManagedOperationIdExpired,
+            .intent_conflict => return error.ManagedOperationIdConflict,
+            .committed => return result.observation,
+        }
+        return null;
+    }
+
+    pub fn resultCount(receipt: ManagedOperation.Observation) !u64 {
+        const written = @import("../../managed_point_operations.zig").WriteReceipt.fromObservation(receipt) catch |err| switch (err) {
+            error.ManagedWriteOutcomeUnknown => return error.InvalidManagedReadResult,
+            error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
+            else => return err,
+        };
+        return written.rows_affected.?;
+    }
+};
+
+/// Preparation and receipt lookup resolve the same managed relation and
+/// key without fetching a row or evaluating its mutation expressions.
+pub fn bindTrackedWrite(root: *Adapter, a: A, compiled: *const local.sql_compiler.Compiled, text: []const u8, parameters: TrackedParameters) !TrackedWrite {
+    if (root.session_id != null or root.active_transaction != null or root.staged != null or
+        (parameters == .prepared and root.connection_id != null) or
+        (parameters == .json and (root.connection_id != null or root.ddl_search_path != null)))
+        return error.UnsupportedSqlExecution;
+    if (parameters.len() != compiled.parameter_count) return error.InvalidSqlParameters;
+    if (parameters == .typed and parameters.typed.types.len != parameters.typed.values.len) return error.InvalidSqlParameters;
+    if (parameters == .prepared and parameters.prepared.descriptors.len != parameters.prepared.values.len)
+        return error.InvalidSqlParameters;
+    const action = pointWrite(compiled.statement) orelse return error.UnsupportedSqlExecution;
+    const name, const value = switch (compiled.statement) {
+        .insert => |insert| blk: {
+            if (insert.expressions.len != 0) for (insert.expressions[0]) |cell| {
+                if (cell) |expression| if (!constantAssignment(expression)) return error.UnsupportedSqlExecution;
+            };
+            for (insert.columns, insert.rows[0], 0..) |column, cell, i| {
+                if (!std.mem.eql(u8, column, "_id")) continue;
+                if (insert.expressions.len != 0 and insert.expressions[0][i] != null) return error.UnsupportedSqlExecution;
+                break :blk .{ insert.table, cell };
+            }
+            return error.UnsupportedSqlExecution;
+        },
+        .update => |update| .{ update.table, update.predicate.?.comparison.value },
+        .delete => |delete| .{ delete.table, delete.predicate.?.comparison.value },
+        else => unreachable,
+    };
+    const key = switch (value) {
+        .string => |key| key,
+        .parameter => |position| if (position != 0 and position <= parameters.len())
+            try parameters.key(position - 1)
+        else
+            return error.InvalidSqlParameters,
+        else => return error.UnsupportedSqlExecution,
+    };
+    const intent_digest = switch (parameters) {
+        .json => |values| try trackedJsonIntent(text, values, null),
+        .prepared => |frame| try trackedJsonIntent(text, frame.values, frame.descriptors),
+        .typed => |frame| try trackedTypedIntent(text, frame),
+    };
+    const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
+    const previous = root.managed_point_write;
+    root.managed_point_write = action;
+    errdefer root.managed_point_write = previous;
+    const backend = root.backend();
+    const binding = try backend.vtable.resolve(backend.ptr, a, name, if (action == .insert) .write else .read_write);
+    if (binding.managed_relational == null) return error.UnsupportedSqlExecution;
+    const scope = binding.scope orelse return error.InvalidSqlBackendResponse;
+    return .{
+        .binding = binding,
+        .lookup = .{
+            .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+            .key_hex = key_hex,
+        },
+        .row_key = key,
+        .action = action,
+        .intent_digest = intent_digest,
+    };
+}
+
+fn trackedJsonIntent(text: []const u8, parameters: []const std.json.Value, descriptors: ?[]const local.sql_scalar.Type) ![32]u8 {
+    var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
+    var size: [8]u8 = undefined;
+    std.mem.writeInt(u64, &size, text.len, .big);
+    try writer.writer.writeAll(if (descriptors != null)
+        "antfly/managed-sql-intent/prepared-json/v1\x00"
+    else
+        "antfly/managed-sql-intent/json/v1\x00");
+    try writer.writer.writeAll(&size);
+    try writer.writer.writeAll(text);
+    var json: std.json.Stringify = .{ .writer = &writer.writer };
+    try json.beginArray();
+    if (descriptors) |types| try json.write(types);
+    for (parameters) |value| {
+        switch (value) {
+            .array, .object => return error.InvalidSqlParameters,
+            else => {},
+        }
+        try json.beginArray();
+        try json.write(@tagName(value));
+        try json.write(value);
+        try json.endArray();
+    }
+    try json.endArray();
+    var digest: [32]u8 = undefined;
+    writer.hasher.final(&digest);
+    return digest;
+}
+
+/// Use decoded pgwire types and values so text and binary representations of
+/// the same parameter have identical identity. BYTEA enters the hash as raw
+/// bytes, including empty values and embedded zeros.
+fn trackedTypedIntent(text: []const u8, frame: @FieldType(TrackedParameters, "typed")) ![32]u8 {
+    if (frame.values.len != frame.types.len) return error.InvalidSqlParameters;
+    var writer = std.Io.Writer.Hashing(std.crypto.hash.Blake3).initHasher(std.crypto.hash.Blake3.init(.{}), &.{});
+    try writer.writer.writeAll("antfly/managed-sql-intent/pgwire/v1\x00");
+    try writer.writer.writeInt(u64, text.len, .big);
+    try writer.writer.writeAll(text);
+    try writer.writer.writeInt(u64, frame.values.len, .big);
+    for (frame.values, frame.types) |param, kind| {
+        const value = try param.demand();
+        try value.validateCarrier();
+        if (value.missing) return error.InvalidSqlParameters;
+        try writer.writer.writeAll(@tagName(kind));
+        try writer.writer.writeByte(0);
+        try writer.writer.writeByte(@intFromBool(value.sql_null));
+        if (value.sql_null) continue;
+        if (kind != .bytea and (value.extension_kind != .none or value.numeric != null or value.array != null))
+            return error.InvalidSqlParameters;
+        switch (kind) {
+            .bytea, .string, .uuid => {
+                const bytes = if (kind == .bytea)
+                    value.bytes() orelse return error.InvalidSqlParameters
+                else if (value.value == .string)
+                    value.value.string
+                else
+                    return error.InvalidSqlParameters;
+                try writer.writer.writeInt(u64, bytes.len, .big);
+                try writer.writer.writeAll(bytes);
+            },
+            .integer => if (value.value == .integer)
+                try writer.writer.writeInt(i64, value.value.integer, .big)
+            else
+                return error.InvalidSqlParameters,
+            .boolean => if (value.value == .bool)
+                try writer.writer.writeByte(@intFromBool(value.value.bool))
+            else
+                return error.InvalidSqlParameters,
+            else => return error.InvalidSqlParameters,
+        }
+    }
+    var digest: [32]u8 = undefined;
+    writer.hasher.final(&digest);
+    return digest;
+}
+
+pub fn bind(root: *Adapter, a: A, target: domain.Target, table: domain.ResolvedTable, revision: u64, action: catalog.Action) !catalog.Table {
+    const definition = table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    const authority = root.sql_authority orelse return error.Forbidden;
+    const operation = if (action == .read) null else root.managed_point_write orelse return error.UnsupportedSqlExecution;
+    const reading = operation != .insert;
+    if (reading) {
+        for (authority.roles) |role| {
+            if (std.mem.eql(u8, &role.instance, &definition.reader)) break;
+        } else return error.Forbidden;
+    }
+
+    const identity = root.identity.* orelse return error.Forbidden;
+    const manager = identity.live_user_manager orelse return error.Forbidden;
+    const user = identity.user_instance_id orelse return error.Forbidden;
+    if (identity.is_internal_service or identity.row_filter.len != 0 or manager != root.server.cfg.user_manager or
+        !authority.principal.eql(.{ .kind = .user, .instance = user })) return error.Forbidden;
+    const logical = try target.resourceNameAlloc(a);
+    defer a.free(logical);
+    const access = local.system_catalog_privileges.Access;
+    const required = if (operation) |write| switch (write) {
+        .insert => access.bit(.insert),
+        .update => access.bit(.update) | access.bit(.select),
+        .delete => access.bit(.delete) | access.bit(.select),
+    } else access.bit(.select);
+    if (!try manager.sqlCredentialPermits(identity.username, user, identity.credential_principal, logical, required))
+        return error.Forbidden;
+
+    const legacy_column = [1][]const u8{definition.protected_column};
+    const protected_names = definition.protected_columns orelse &legacy_column;
+    if (protected_names.len == 0 or protected_names.len > protected.definition.max_protected_fields)
+        return error.InvalidSqlBackendResponse;
+    const separate_roles = definition.column_decryptors;
+    if (separate_roles) |roles| {
+        if (definition.protected_columns == null or definition.decryptor != null or roles.len != protected_names.len)
+            return error.InvalidSqlBackendResponse;
+    }
+    var selected: PrivateColumns = .empty;
+    const inputs: ScalarInputs = .{ .source = root.managed_join, .target = target, .names = protected_names, .selected = &selected };
+    if (action == .read) if (root.managed_having) |having| try ScalarInputs.visit(inputs, having, true, 32);
+    if (action == .read) if (root.managed_plaintext_predicate) |predicate|
+        try ScalarInputs.visitFilter(inputs, predicate, 32);
+    var natural_peer_id: ?u64 = null;
+    if (action == .read) if (root.managed_join) |source| {
+        if (source.join.keys == .natural) {
+            natural_peer_id = try selectNaturalKeys(root, a, source, target, table.table_id, revision, protected_names, &selected);
+        } else try selectJoinKeys(source, target, protected_names, &selected);
+    };
+    if (action == .read) for (root.managed_plaintext_projections) |projection| {
+        if (projection.wildcard) continue;
+        if (projection.expression) |expr| {
+            try ScalarInputs.visitProjection(inputs, expr);
+            continue;
+        }
+        selectInputKey(root.managed_join, target, protected_names, projection.field, &selected);
+    };
+    if (action == .read) {
+        for (root.managed_group_keys) |key| {
+            try ScalarInputs.visit(inputs, key, false, 32);
+        }
+        for (root.managed_distinct_keys orelse &.{}) |key| {
+            if (key.* == .column) {
+                selectReadKey(root, target, protected_names, key.column, &selected);
+            } else try ScalarInputs.visit(inputs, key, false, 32);
+        }
+        for (root.managed_plaintext_order) |order| {
+            // An expression can disclose private values through rank alone.
+            // Only a complete bare key can resolve to an output alias.
+            if (order.expression) |expr| {
+                try ScalarInputs.visitProjection(inputs, expr);
+            } else if (order.position == null) {
+                selectReadKey(root, target, protected_names, order.field, &selected);
+            }
+        }
+    }
+    var required_decryptions = selected.iterator(.{});
+    while (required_decryptions.next()) |ordinal| {
+        if (root.context.forbid_managed_field_decryption) return error.Forbidden;
+        const decryptor = if (separate_roles) |roles| roles[ordinal] else definition.decryptor orelse return error.Forbidden;
+        for (authority.roles) |role| {
+            if (std.mem.eql(u8, &role.instance, &decryptor)) break;
+        } else return error.Forbidden;
+    }
+
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const schema = try protected.column_schema.parseColumns(scratch.allocator(), definition.schema_json, protected_names);
+    const writing = operation == .insert or operation == .update;
+    const visible_private = if (writing) schema.private_count else selected.count();
+    const columns = try a.alloc(catalog.Column, schema.columns.count() - schema.private_count + visible_private);
+    var i: usize = 0;
+    for (schema.columns.keys(), schema.columns.values()) |name, kind| {
+        const column_type: local.sql_ast.ColumnType = switch (kind) {
+            .keyword => .string,
+            .integer => .integer,
+            .boolean => .boolean,
+            .blob => kind: {
+                const ordinal = columnOrdinal(protected_names, name) orelse return error.InvalidSqlBackendResponse;
+                if (!writing and !selected.isSet(ordinal)) continue;
+                break :kind .bytea;
+            },
+        };
+        const field = try a.dupe(u8, name);
+        columns[i] = .{ .name = field, .path = field, .type = column_type, .nullable = false };
+        i += 1;
+    }
+    const named_columns: [][]const u8 = if (definition.protected_columns != null or root.managed_natural_probe) try a.alloc([]const u8, protected_names.len) else &.{};
+    for (named_columns, protected_names[0..named_columns.len]) |*slot, name| slot.* = try a.dupe(u8, name);
+    const projections = try a.alloc([]const u8, selected.count());
+    var selected_iter = selected.iterator(.{});
+    var projection_index: usize = 0;
+    while (selected_iter.next()) |ordinal| : (projection_index += 1) {
+        projections[projection_index] = try a.dupe(u8, protected_names[ordinal]);
+    }
+    const binding: catalog.Table = .{
+        .managed_relational = definition.version,
+        .managed_private_projections = projections,
+        .managed_natural_peer_id = natural_peer_id,
+        .managed_private_columns = named_columns,
+        .id = table.table_id,
+        .physical_name = table.name,
+        .schema_version = 1,
+        .schema_json = definition.schema_json,
+        .storage_mode = if (operation != null) .relational else .document,
+        .columns = columns,
+        .scope = .{ .database = target.database, .namespace = target.namespace, .name = target.table, .revision = revision },
+    };
+    try root.recordPreparedBinding(a, binding);
+    return binding;
+}
+
+fn columnOrdinal(names: []const []const u8, name: []const u8) ?usize {
+    for (names, 0..) |candidate, ordinal| {
+        if (std.mem.eql(u8, name, candidate)) return ordinal;
+    }
+    return null;
+}
+
+pub fn mutatePoint(root: *Adapter, a: A, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
+    const operation = root.managed_point_write orelse return error.UnsupportedSqlExecution;
+    if (root.session_id != null or root.active_transaction != null or root.staged != null or input.len > 1)
+        return error.UnsupportedSqlExecution;
+    if (input.len == 0) {
+        const tracked = root.managed_operation orelse return .committed;
+        return commitPoint(root, a, table, tracked.row_key, null, switch (operation) {
+            .insert => return error.InvalidSqlBackendResponse,
+            .update => .no_match_update,
+            .delete => .no_match_delete,
+        });
+    }
+    const mutation = input[0];
+    if ((mutation.expected_version == 0) != (operation == .insert) or mutation.unique_absence != (operation == .insert) or
+        (mutation.row == null) != (operation == .delete) or mutation.predicate_only or mutation.expected_content_digest != null or
+        mutation.expected_mutation_revision != null or mutation.conflict_guard != null or mutation.previous != null)
+        return error.UnsupportedSqlExecution;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const temp = scratch.allocator();
+    var public: std.json.ObjectMap = .empty;
+    var legacy_base64: ?[]const u8 = null;
+    const private_names = table.managed_private_columns;
+    var private_values: [protected.definition.max_protected_fields]?[]const u8 = @splat(null);
+    var private_count: usize = 0;
+    if (mutation.row) |body| {
+        if (body != .object) return error.InvalidManagedRowCommand;
+        for (table.columns) |column| {
+            if (column.type == .bytea) {
+                const value = body.object.get(column.path) orelse continue;
+                if (value != .string) return error.InvalidManagedRowCommand;
+                if (private_names.len != 0) {
+                    const ordinal = columnOrdinal(private_names, column.path) orelse return error.InvalidManagedRowCommand;
+                    private_values[ordinal] = value.string;
+                } else legacy_base64 = value.string;
+                private_count += 1;
+            } else try public.put(temp, column.path, body.object.get(column.path) orelse return error.InvalidManagedRowCommand);
+        }
+        if (body.object.count() != public.count() + private_count) return error.InvalidManagedRowCommand;
+    }
+    if (operation == .insert and private_count != @max(@as(usize, 1), private_names.len)) return error.InvalidManagedRowCommand;
+    const framed_base64 = if (private_names.len != 0 and private_count != 0)
+        try encodePrivateColumns(temp, private_names, private_values[0..private_names.len])
+    else
+        null;
+    defer if (framed_base64) |bytes| std.crypto.secureZero(u8, bytes);
+    const private = if (framed_base64) |bytes| bytes else legacy_base64 orelse "";
+    const private_size = std.base64.standard.Decoder.calcSizeForSlice(private) catch return error.InvalidManagedRowCommand;
+    if (private_size > row_log.max_private_value) return error.SqlProgramLimitExceeded;
+    const condition: row_log.Condition = switch (operation) {
+        .insert => .absent,
+        .delete => .{ .version = mutation.expected_version },
+        .update => if (private_count == 0)
+            .{ .preserve_private = mutation.expected_version }
+        else if (private_names.len != 0)
+            .{ .replace_private_columns = mutation.expected_version }
+        else
+            .{ .version = mutation.expected_version },
+    };
+    return commitPoint(root, temp, table, mutation.key, if (mutation.row != null) .{
+        .json = try std.json.Stringify.valueAlloc(temp, std.json.Value{ .object = public }, .{}),
+        .private_base64 = @constCast(private),
+    } else null, condition);
+}
+
+fn encodePrivateColumns(a: A, names: []const []const u8, values: []const ?[]const u8) ![]u8 {
+    var selected: [protected.definition.max_protected_fields][]const u8 = undefined;
+    var decoded: [protected.definition.max_protected_fields][]const u8 = undefined;
+    var count: usize = 0;
+    var bytes_left: usize = row_log.max_private_value;
+    defer for (decoded[0..count]) |value| {
+        std.crypto.secureZero(u8, @constCast(value));
+        a.free(value);
+    };
+    const decoder = std.base64.standard.Decoder;
+    for (names, values) |name, maybe_value| {
+        const value = maybe_value orelse continue;
+        const size = decoder.calcSizeForSlice(value) catch return error.InvalidManagedRowCommand;
+        if (size > bytes_left) return error.SqlProgramLimitExceeded;
+        bytes_left -= size;
+        const buffer = try a.alloc(u8, size);
+        selected[count] = name;
+        decoded[count] = buffer;
+        count += 1;
+        decoder.decode(buffer, value) catch return error.InvalidManagedRowCommand;
+    }
+    const frame = protected.column_values.encode(a, selected[0..count], decoded[0..count]) catch |err|
+        return if (err == error.ProtectedFieldTooLarge) error.SqlProgramLimitExceeded else err;
+    defer {
+        std.crypto.secureZero(u8, frame);
+        a.free(frame);
+    }
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try a.alloc(u8, encoder.calcSize(frame.len));
+    _ = encoder.encode(encoded, frame);
+    return encoded;
+}
+
+fn commitPoint(root: *Adapter, a: A, table: catalog.Table, key: []const u8, row: @FieldType(@import("../../managed_point_operations.zig").WriteRequest, "row"), condition: row_log.Condition) !catalog.MutationOutcome {
+    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+    const scope = table.scope orelse return error.InvalidSqlBackendResponse;
+    const version = table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    const key_hex = try PointRouteRequest.keyHexAlloc(a, key);
+    defer a.free(key_hex);
+    const receipt = root.server.writeManagedRelationalPointWithOperation(a, identity, .{
+        .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+        .key_hex = key_hex,
+    }, table.id, table.physical_name, version, row, condition, if (root.managed_operation) |tracked| tracked.ticket else null, root.context) catch |err| switch (err) {
+        error.ManagedWriteOutcomeUnknown => return error.SqlMutationOutcomeUnknown,
+        error.ManagedWriteTooLarge, error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
+        else => return err,
+    };
+    root.managed_operation_affected = receipt.rows_affected;
+    return .committed;
+}
+
+const Point = struct {
+    alloc: A,
+    result: ?@import("../../managed_point_client.zig").OwnedRow,
+    key: []const u8,
+    columns: []const catalog.Column,
+    private_names: []const []const u8,
+    public_preimage: bool,
+    condition_arena: std.heap.ArenaAllocator,
+    conditions: []const PublicCondition,
+    cursor: catalog.Cursor,
+
+    const PublicCondition = struct {
+        column: []const u8,
+        op: catalog.Condition.Op,
+        operand: local.sql_scalar.Datum,
+
+        fn matches(self: PublicCondition, row: std.json.ObjectMap) !bool {
+            const cell = local.sql_scalar.Datum.fromJson(row.get(self.column) orelse return error.InvalidManagedReadResult);
+            switch (self.op) {
+                .is_null => return cell.sql_null,
+                .is_not_null => return !cell.sql_null,
+                else => {},
+            }
+            if (cell.sql_null or self.operand.sql_null) return false;
+            const order = try local.sql_scalar.compareDatums(cell, self.operand);
+            return switch (self.op) {
+                .eq => order == .eq,
+                .neq => order != .eq,
+                .lt => order == .lt,
+                .lte => order != .gt,
+                .gt => order == .gt,
+                .gte => order != .lt,
+                .is_null, .is_not_null => unreachable,
+            };
+        }
+    };
+
+    fn close(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.result) |*result| result.deinit();
+        self.condition_arena.deinit();
+        self.alloc.free(self.key);
+        self.alloc.destroy(self);
+    }
+
+    fn closeCursor(_: *anyopaque) void {}
+
+    fn next(raw: *anyopaque, alloc: A, limit: u32) !catalog.Page {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (limit == 0 or self.result == null) return .{ .rows = &.{} };
+        const row = self.result.?.row;
+        var owned = std.heap.ArenaAllocator.init(alloc);
+        errdefer owned.deinit();
+        const a = owned.allocator();
+        const value = try decodePublicRow(a, self.columns, row.json, row.private_value != null or self.public_preimage);
+        for (self.conditions) |condition| {
+            if (!try condition.matches(value.object)) {
+                self.result.?.deinit();
+                self.result = null;
+                owned.deinit();
+                return .{ .rows = &.{} };
+            }
+        }
+        const rows = try a.alloc(catalog.Row, 1);
+        var private_copies: std.ArrayList([]u8) = .empty;
+        errdefer erasePrivateCopies(private_copies.items);
+        rows[0] = try materializeRow(a, self.columns, self.private_names, self.key, row.version orelse return error.InvalidManagedReadResult, value, row.private_value, &private_copies);
+        self.result.?.deinit();
+        self.result = null;
+        return .{ .rows = rows, .owned_arena = owned, .sensitive_bytes = private_copies.items };
+    }
+};
+
+fn decodePublicRow(a: A, columns: []const catalog.Column, json: []const u8, permits_private_columns: bool) !std.json.Value {
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .allocate = .alloc_always });
+    var public_count: usize = 0;
+    for (columns) |column| {
+        if (column.type != .bytea) public_count += 1;
+    }
+    if (value != .object or value.object.count() != public_count) return error.InvalidManagedReadResult;
+    for (columns) |column| {
+        if (column.type == .bytea) {
+            if (!permits_private_columns or value.object.contains(column.path)) return error.InvalidManagedReadResult;
+            continue;
+        }
+        const stored = value.object.get(column.path) orelse return error.InvalidManagedReadResult;
+        const valid = switch (column.type) {
+            .string => stored == .string,
+            .integer => stored == .integer,
+            .boolean => stored == .bool,
+            else => unreachable,
+        };
+        if (!valid) return error.InvalidManagedReadResult;
+    }
+    return value;
+}
+
+fn erasePrivateCopies(bytes: []const []u8) void {
+    for (bytes) |copy| std.crypto.secureZero(u8, copy);
+}
+
+fn materializeRow(a: A, columns: []const catalog.Column, private_names: []const []const u8, key: []const u8, version: u64, value: std.json.Value, private: ?[]const u8, copies: *std.ArrayList([]u8)) !catalog.Row {
+    var row: catalog.Row = .{ .id = try a.dupe(u8, key), .version = version, .value = value };
+    if (private) |bytes| {
+        var private_cells: [protected.definition.max_protected_fields]?[]const u8 = undefined;
+        if (private_names.len != 0)
+            protected.column_values.decodeSubset(bytes, private_names, private_cells[0..private_names.len]) catch return error.InvalidManagedReadResult;
+        const scalar = local.sql_scalar;
+        const values = try a.alloc(catalog.Row.Cell, columns.len);
+        const names = try a.alloc([]const u8, columns.len);
+        for (columns, values, names) |column, *cell, *name| {
+            name.* = try a.dupe(u8, column.path);
+            if (column.type == .bytea) {
+                const binary = try a.create(scalar.ByteaValue);
+                const cell_bytes = if (private_names.len != 0)
+                    private_cells[columnOrdinal(private_names, column.path) orelse return error.InvalidManagedReadResult] orelse return error.Forbidden
+                else
+                    bytes;
+                try copies.ensureUnusedCapacity(a, 1);
+                const copy = try a.dupe(u8, cell_bytes);
+                copies.appendAssumeCapacity(copy);
+                binary.* = .{ .bytes = copy };
+                cell.* = scalar.Datum.typedBytes(binary);
+            } else cell.* = scalar.Datum.fromJson(value.object.get(column.path).?);
+        }
+        row.typed_cells = .{ .values = values, .layout = try catalog.Row.TypedLayout.init(a, names) };
+        row.value = .null;
+    }
+    return row;
+}
+
+const Range = struct {
+    alloc: A,
+    admitted: api.ManagedSqlRange,
+    context: local.api_operation.RequestContext,
+    columns: []const catalog.Column,
+    private_names: []const []const u8,
+    captures: []range_wire.Client.Capture,
+    initialized: usize = 0,
+    shard: usize = 0,
+    sequence: u64 = 0,
+    last_key: [PointRouteRequest.max_key_bytes]u8 = undefined,
+    last_len: usize = 0,
+    cursor: catalog.Cursor,
+    failed: bool = false,
+
+    const PageBuilder = struct {
+        owner: *Range,
+        alloc: A,
+        rows: []catalog.Row,
+        count: usize = 0,
+        copies: std.ArrayList([]u8) = .empty,
+
+        fn append(raw: *anyopaque, row: range_wire.Row) !void {
+            const self: *PageBuilder = @ptrCast(@alignCast(raw));
+            const owner = self.owner;
+            const last = if (self.count != 0) self.rows[self.count - 1].id else owner.last_key[0..owner.last_len];
+            if (self.count == self.rows.len or (last.len != 0 and std.mem.order(u8, last, row.key) != .lt))
+                return error.InvalidManagedReadResult;
+            const value = try decodePublicRow(self.alloc, owner.columns, row.json, row.private_value != null);
+            self.rows[self.count] = try materializeRow(self.alloc, owner.columns, owner.private_names, row.key, row.version, value, row.private_value, &self.copies);
+            self.count += 1;
+        }
+    };
+
+    fn close(raw: *anyopaque) void {
+        const self: *Range = @ptrCast(@alignCast(raw));
+        self.release(cleanupContext());
+    }
+
+    fn cleanupContext() local.api_operation.RequestContext {
+        // Cleanup is best effort under a shared deadline. The shard lease
+        // expires even if the coordinator or network has already stopped.
+        const time = @import("antfly_platform").time;
+        return .{ .deadline_ns = time.monotonicNs() +| 250 * std.time.ns_per_ms };
+    }
+
+    fn release(self: *Range, cleanup: local.api_operation.RequestContext) void {
+        for (self.captures[self.shard..self.initialized], self.shard..) |capture, shard|
+            self.admitted.closeShard(shard, capture, cleanup) catch {};
+        if (self.admitted.input.lower) |bound| self.alloc.free(bound.key_hex);
+        if (self.admitted.input.upper) |bound| self.alloc.free(bound.key_hex);
+        self.admitted.deinit();
+        self.alloc.free(self.captures);
+        self.alloc.destroy(self);
+    }
+
+    fn next(raw: *anyopaque, alloc: A, limit: u32) !catalog.Page {
+        const self: *Range = @ptrCast(@alignCast(raw));
+        if (self.failed) return error.SqlStatementSnapshotRequired;
+        if (limit == 0 or self.shard == self.initialized) return .{ .rows = &.{} };
+        errdefer self.failed = true;
+        var owned = std.heap.ArenaAllocator.init(alloc);
+        errdefer owned.deinit();
+        const a = owned.allocator();
+        const page_rows = @min(limit, range_wire.page_rows);
+        var page: PageBuilder = .{ .owner = self, .alloc = a, .rows = try a.alloc(catalog.Row, page_rows) };
+        errdefer erasePrivateCopies(page.copies.items);
+
+        while (self.shard < self.initialized) {
+            const more = self.admitted.readPage(
+                self.shard,
+                self.captures[self.shard],
+                self.sequence,
+                page_rows,
+                .{ .ptr = &page, .row = PageBuilder.append },
+                self.context,
+            ) catch |err| {
+                traceManagedReadFailure("page", err);
+                return err;
+            };
+            if (more) {
+                self.sequence += 1;
+            } else {
+                self.shard += 1;
+                self.sequence = 0;
+            }
+            if (page.count != 0) {
+                const last = page.rows[page.count - 1].id;
+                @memcpy(self.last_key[0..last.len], last);
+                self.last_len = last.len;
+                return .{
+                    .rows = page.rows[0..page.count],
+                    .owned_arena = owned,
+                    .sensitive_bytes = page.copies.items,
+                    .after = if (self.shard < self.initialized) last else null,
+                };
+            }
+        }
+        owned.deinit();
+        return .{ .rows = &.{} };
+    }
+};
+
+fn projectionAuthority(table: catalog.Table) !api.ManagedSqlDecryption {
+    var projected: api.ManagedSqlDecryption.Fields = .empty;
+    for (table.managed_private_projections) |name| {
+        const ordinal = if (table.managed_private_columns.len == 0) 0 else columnOrdinal(table.managed_private_columns, name) orelse return error.InvalidSqlBackendResponse;
+        if (ordinal >= projected.capacity()) return error.InvalidSqlBackendResponse;
+        projected.set(ordinal);
+    }
+    return if (projected.count() == 0) .none else .{ .selected = projected };
+}
+
+fn encodePrimaryBound(a: A, maybe: ?catalog.Scan.ManagedPrimaryBounds.Bound) !?birth.RangePlanRequest.Bound {
+    const bound = maybe orelse return null;
+    // SQL operands can lie outside the managed physical key domain. The
+    // executor still evaluates those comparisons against the returned rows.
+    const hex = PointRouteRequest.keyHexAlloc(a, bound.key) catch |err| switch (err) {
+        error.InvalidCatalogMutation => return null,
+        else => return err,
+    };
+    return .{ .key_hex = hex, .inclusive = bound.inclusive };
+}
+
+// Keep stage and error class local. The SQL diagnostic intentionally combines
+// multiple consistency errors and must not expose grants, keys or predicates.
+fn traceManagedReadFailure(comptime stage: []const u8, err: anyerror) void {
+    if (@import("builtin").mode == .debug)
+        std.log.warn("managed_read_failure stage={s} class={s}", .{ stage, @errorName(err) });
+}
+
+fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_server.zig").AuthenticatedIdentity, entry: catalog.StatementScan, expected_revision: ?u64) !*Range {
+    if (entry.request.include_primary_digest or root.managed_point_write != null) return error.UnsupportedSqlExecution;
+    const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
+    const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    const budget = local.sql_memory_budget;
+    const alloc = budget.reclaimingAllocator(a);
+    const range = owned: {
+        const lower = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.lower);
+        errdefer if (lower) |bound| alloc.free(bound.key_hex);
+        const upper = try encodePrimaryBound(alloc, entry.request.managed_primary_bounds.upper);
+        errdefer if (upper) |bound| alloc.free(bound.key_hex);
+        const value = try alloc.create(Range);
+        errdefer alloc.destroy(value);
+        const admitted = try root.server.admitManagedSqlRange(alloc, identity, .{
+            .lower = lower,
+            .upper = upper,
+            .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+            .table_id = entry.table.id,
+            .physical_table = entry.table.physical_name,
+            .expected_policy = expected,
+            .decrypt = try projectionAuthority(entry.table),
+            .private_columns = entry.table.managed_private_projections,
+        }, root.context);
+        value.* = .{
+            .alloc = alloc,
+            .admitted = admitted,
+            .context = root.context,
+            .columns = entry.table.columns,
+            .private_names = entry.table.managed_private_columns,
+            .captures = &.{},
+            .cursor = .{ .ptr = value, .next = Range.next, .close = Point.closeCursor },
+        };
+        break :owned value;
+    };
+    errdefer Range.close(range);
+    if (expected_revision) |revision| {
+        if (range.admitted.plan().catalog_revision != revision) return error.CatalogGenerationChanged;
+    }
+    range.captures = try alloc.alloc(range_wire.Client.Capture, range.admitted.plan().shards.len);
+
+    const conditions = try alloc.alloc(range_wire.Request.Condition, entry.request.conditions.len);
+    defer alloc.free(conditions);
+    for (entry.request.conditions, conditions) |condition, *slot| {
+        const column = for (entry.table.columns) |column| {
+            if (std.mem.eql(u8, column.path, condition.column)) break column;
+        } else return error.InvalidSqlBackendResponse;
+        if (column.type == .bytea) return error.Forbidden;
+        const datum = condition.datum();
+        slot.* = .{
+            .column = column.path,
+            .op = switch (condition.op) {
+                .neq => .ne,
+                inline else => |op| @field(@FieldType(range_wire.Request.Condition, "op"), @tagName(op)),
+            },
+            .value = if (datum.sql_null) .null else switch (datum.value) {
+                .integer, .bool, .string => datum.value,
+                else => return error.UnsupportedSqlExecution,
+            },
+        };
+    }
+    for (range.captures, 0..) |*capture, i| {
+        capture.* = try range.admitted.captureShard(i, conditions, root.context);
+        range.initialized += 1;
+    }
+    return range;
+}
+
+fn confirmRange(range: *Range) !void {
+    for (range.captures, 0..) |capture, i|
+        try range.admitted.confirmShard(i, capture.proof, range.context);
+}
+
+const RangeSet = struct {
+    alloc: A,
+    cursors: []catalog.Cursor,
+    managed: [64]*Range = undefined,
+    initialized: usize = 0,
+    native: ?catalog.StatementRead = null,
+
+    fn close(raw: *anyopaque) void {
+        const self: *RangeSet = @ptrCast(@alignCast(raw));
+        if (self.native) |native| native.close(native.ptr);
+        const cleanup = Range.cleanupContext();
+        for (self.managed[0..self.initialized]) |range| range.release(cleanup);
+        self.alloc.free(self.cursors);
+        self.alloc.destroy(self);
+    }
+};
+
+// The range encoder may discard an out-of-domain inequality bound. An
+// exact key must always bind both ends or fail before acquiring a cursor.
+fn asRange(entry: catalog.StatementScan) !catalog.StatementScan {
+    const key = entry.request.primary_key orelse return entry;
+    if (key.len == 0 or key.len > PointRouteRequest.max_key_bytes or key[0] == 0) return error.UnsupportedSqlExecution;
+    const bound: catalog.Scan.ManagedPrimaryBounds.Bound = .{ .key = key, .inclusive = true };
+    var scan = entry;
+    scan.request.managed_primary_bounds = .{ .lower = bound, .upper = bound };
+    scan.request.primary_key = null;
+    return scan;
+}
+
+// A retained equality range can evaluate the public conjunction on the
+// owner's snapshot before opening any protected cells. Keep plain points
+// and predicates outside the range wire limits on the point protocol.
+fn filterBeforeDecryption(entry: catalog.StatementScan) bool {
+    const conditions = entry.request.conditions;
+    if (entry.table.managed_private_projections.len == 0 or conditions.len == 0 or conditions.len > 256) return false;
+    var bytes: usize = 0;
+    for (conditions) |condition| {
+        const datum = condition.datum();
+        bytes +|= condition.column.len;
+        if (!datum.sql_null) switch (datum.value) {
+            .integer, .bool => {},
+            .string => |value| bytes +|= value.len,
+            else => return false,
+        };
+    }
+    // Reserve space for JSON escaping, route, grant and typed condition metadata.
+    return bytes <= range_wire.max_request_bytes / 12;
+}
+
+/// Capture every participating shard before confirming any of them. The
+/// shared data cut lies between the last capture and first confirmation.
+/// A point lookup must also retain a snapshot until that barrier.
+pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementScan) !catalog.StatementRead {
+    if (entries.len == 1) return open(root, a, entries[0]);
+    if (entries.len == 0 or entries.len > 64) return error.SqlProgramLimitExceeded;
+    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+    if (root.managed_point_write != null) return error.UnsupportedSqlExecution;
+    const revision = (entries[0].table.scope orelse return error.SqlStatementSnapshotRequired).revision;
+    var native_count: usize = 0;
+    var private_join = false;
+    for (entries) |entry| {
+        if (entry.table.managed_relational == null) {
+            const t = entry.table;
+            if (root.dynamic_snapshot != null or t.scope == null or t.private_generation != null or
+                t.graph != null or t.external_base_source != null or t.partition_family != null or
+                entry.request.search != null or entry.request.graph != null)
+                return error.SqlStatementSnapshotRequired;
+            if (t.scope.?.revision != revision) return error.CatalogGenerationChanged;
+            native_count += 1;
+            continue;
+        }
+        if (entry.table.managed_private_projections.len != 0) {
+            if (root.managed_join == null) return error.UnsupportedSqlExecution;
+            private_join = true;
+        }
+        if ((entry.table.scope orelse return error.InvalidSqlBackendResponse).revision != revision) return error.CatalogGenerationChanged;
+        _ = try validateScan(root, entry);
+    }
+    const alloc = local.sql_memory_budget.reclaimingAllocator(a);
+    const set = try alloc.create(RangeSet);
+    set.* = .{ .alloc = alloc, .cursors = &.{} };
+    errdefer RangeSet.close(set);
+    set.cursors = try alloc.alloc(catalog.Cursor, entries.len);
+    const natives = try alloc.alloc(catalog.StatementScan, native_count);
+    defer alloc.free(natives);
+    var n: usize = 0;
+    for (entries, set.cursors) |entry, *cursor| {
+        if (entry.table.managed_relational == null) {
+            natives[n] = entry;
+            n += 1;
+            continue;
+        }
+        const scan = try asRange(entry);
+        const range = captureRange(root, a, identity, scan, revision) catch |err| {
+            traceManagedReadFailure("capture", err);
+            return err;
+        };
+        cursor.* = range.cursor;
+        set.managed[set.initialized] = range;
+        set.initialized += 1;
+    }
+    // The native owner takes a single coordinated snapshot inside the
+    // overlap of all managed retention intervals. Keep its cursors borrowed
+    // until both confirmation and consumption have finished.
+    if (natives.len != 0) {
+        set.native = Adapter.openStatement(root, a, natives) catch |err| {
+            traceManagedReadFailure("native", err);
+            return err;
+        };
+        const borrowed = set.native.?.cursors;
+        if (borrowed.len != natives.len) return error.InvalidSqlBackendResponse;
+        n = 0;
+        for (entries, set.cursors) |entry, *cursor| {
+            if (entry.table.managed_relational != null) continue;
+            cursor.* = borrowed[n];
+            // A probe filter can carry exact values from the other side
+            // of a join. Keep decrypted keys inside the local executor.
+            if (private_join) {
+                cursor.set_dynamic_filter = null;
+                cursor.wants_exact_filter = null;
+            }
+            n += 1;
+        }
+    }
+    for (set.managed[0..set.initialized]) |range| confirmRange(range) catch |err| {
+        traceManagedReadFailure("confirm", err);
+        return err;
+    };
+    return .{ .ptr = set, .cursors = set.cursors, .close = RangeSet.close };
+}
+
+fn validateScan(root: *Adapter, entry: catalog.StatementScan) !bool {
+    if (root.active_transaction != null or root.staged != null or root.read_requirements.after_write != null or entry.table.read_authority != null)
+        return error.SqlStatementSnapshotRequired;
+    const request = entry.request;
+    const mutation_preimage = request.include_primary_digest and entry.table.storage_mode == .relational and
+        (root.managed_point_write == .update or root.managed_point_write == .delete);
+    if ((request.conditions.len != 0 and root.managed_point_write != null) or request.index_equality != null or request.index_range != null or
+        request.search != null or request.graph != null or request.text_predicate != null or
+        (request.include_primary_digest and !mutation_preimage) or request.include_document or request.row_refs != null or
+        request.physical_selection != null or request.after != null or request.before != null)
+        return error.UnsupportedSqlExecution;
+    return mutation_preimage;
+}
+
+fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRead {
+    const mutation_preimage = try validateScan(root, entry);
+    const request = entry.request;
+    const identity = if (root.identity.*) |*value| value else return error.Forbidden;
+    if (request.primary_key == null or (!mutation_preimage and filterBeforeDecryption(entry))) {
+        const range = try captureRange(root, a, identity, try asRange(entry), null);
+        errdefer Range.close(range);
+        try confirmRange(range);
+        return .{ .ptr = range, .cursors = @as(*const [1]catalog.Cursor, &range.cursor), .close = Range.close };
+    }
+    const key = request.primary_key.?;
+    const scope = entry.table.scope orelse return error.InvalidSqlBackendResponse;
+    const expected = entry.table.managed_relational orelse return error.InvalidSqlBackendResponse;
+    var condition_arena = std.heap.ArenaAllocator.init(a);
+    errdefer condition_arena.deinit();
+    const condition_alloc = condition_arena.allocator();
+    const conditions = try condition_alloc.alloc(Point.PublicCondition, request.conditions.len);
+    for (request.conditions, conditions) |condition, *bound| {
+        const column = for (entry.table.columns) |column| {
+            if (std.mem.eql(u8, column.path, condition.column)) break column;
+        } else return error.UnsupportedSqlExecution;
+        if (column.type == .bytea) return error.Forbidden;
+        bound.* = .{
+            .column = try condition_alloc.dupe(u8, column.path),
+            .op = condition.op,
+            .operand = try local.sql_operators.cloneDatum(condition_alloc, condition.datum()),
+        };
+    }
+    const wire = @import("../../../metadata/managed_table_birth.zig").PointRouteRequest;
+    const key_hex = try wire.keyHexAlloc(a, key);
+    defer a.free(key_hex);
+    const owned_key = try a.dupe(u8, key);
+    errdefer a.free(owned_key);
+    const point = try a.create(Point);
+    errdefer a.destroy(point);
+    const lookup: wire = .{
+        .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
+        .key_hex = key_hex,
+    };
+    const row = if (mutation_preimage) try root.server.readManagedRelationalPreimage(a, identity, lookup, entry.table.id, entry.table.physical_name, expected, if (root.managed_point_write == .update) .update else .delete, root.context) else try root.server.readManagedRelationalPoint(
+        a,
+        identity,
+        lookup,
+        entry.table.id,
+        entry.table.physical_name,
+        expected,
+        0,
+        try projectionAuthority(entry.table),
+        root.context,
+    );
+    point.* = .{
+        .alloc = a,
+        .result = row,
+        .key = owned_key,
+        .columns = entry.table.columns,
+        .private_names = entry.table.managed_private_columns,
+        .public_preimage = mutation_preimage and root.managed_point_write == .update,
+        .condition_arena = condition_arena,
+        .conditions = conditions,
+        .cursor = .{ .ptr = point, .next = Point.next, .close = Point.closeCursor, .order_satisfied = true },
+    };
+    return .{ .ptr = point, .cursors = @as(*const [1]catalog.Cursor, &point.cursor), .close = Point.close };
+}

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import hashlib
+import io
+import json
+import zipfile
+from urllib.parse import unquote
+
+import pytest
+
+import verify_gcs_native_copies as native
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fixture(fault):
+    rows = {
+        "manifest.json": b"private metadata",
+        "objects/a": b"private content" * 80000,
+    }
+    bundle = io.BytesIO()
+    with zipfile.ZipFile(bundle, "w") as archive:
+        for name, value in rows.items():
+            if fault == "missing_entry" and name == "objects/a":
+                continue
+            if fault == "changed_entry":
+                value = bytes(len(value))
+            archive.writestr(
+                name,
+                value,
+                compress_type=zipfile.ZIP_DEFLATED
+                if fault == "compressed"
+                else zipfile.ZIP_STORED,
+            )
+        if fault == "extra_entry":
+            archive.writestr("unlisted", b"other")
+
+    def pin(n, data):
+        return dict(
+            generation=str(n),
+            metageneration="2",
+            size_bytes=len(data),
+            sha256=digest(data),
+            kms_key_name="projects/project/locations/us/keyRings/test/cryptoKeys/cloud/cryptoKeyVersions/2"
+            if n == 1
+            else None,
+        )
+
+    plan = dict(
+        version=1,
+        project_number="81234",
+        bucket="cloud-backups",
+        organization_id="d11419bc-07df-4ef9-aa9b-a6c4ce01ade5",
+        instance_id="0d2c6dbf-7916-453b-a854-9f0ad61caa3b",
+        record_id="4550a23e-37ab-4ddf-94ba-9c3f9df69fb0",
+        backup_id="native-4",
+        objects={name: pin(i, data) for i, (name, data) in enumerate(rows.items(), 1)},
+        zip=pin(3, bundle.getvalue()),
+    )
+    prefix, download = native.layout(plan)
+    assert (
+        prefix
+        == f"orgs/{plan['organization_id']}/instances/{plan['instance_id']}/backups/{plan['record_id']}/"
+    )
+    assert (
+        download
+        == prefix.split("/backups/")[0] + "/downloads/" + plan["record_id"] + ".zip"
+    )
+    data = {prefix + k: v for k, v in rows.items()} | {download: bundle.getvalue()}
+    pins = {prefix + k: v for k, v in plan["objects"].items()} | {download: plan["zip"]}
+    return plan, prefix, download, data, pins
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "short",
+        "long",
+        "change",
+        "folder",
+        "role",
+        "retention",
+        "owner",
+        "extra",
+        "missing",
+        "stale",
+        "rotated",
+        "customer",
+        "fingerprint",
+        "record",
+        "wrong_zip",
+        "missing_entry",
+        "changed_entry",
+        "compressed",
+        "extra_entry",
+        "changed_bucket",
+        "changed_after",
+        "replaced_pin",
+        "invalid_name",
+    ],
+)
+def test_native_copies(tmp_path, monkeypatch, capsys, fault):
+    plan, prefix, download, data, pins = fixture(fault)
+    root = "/storage/v1/b/" + plan["bucket"]
+    calls = []
+
+    def meta(name):
+        key = pins[name]["kms_key_name"]
+        obj = dict(
+            name=name,
+            bucket=plan["bucket"],
+            generation=pins[name]["generation"],
+            metageneration="2",
+            size=str(len(data[name])),
+        )
+        if key:
+            obj["kmsKeyName"] = key
+        return obj
+
+    def get(path, params):
+        if path == root:
+            return dict(
+                name=plan["bucket"],
+                projectNumber="99" if fault == "owner" else plan["project_number"],
+                metageneration="4" if calls and fault == "changed_bucket" else "3",
+                timeCreated="2026-01-01T00:00:00Z",
+                iamConfiguration=dict(
+                    uniformBucketLevelAccess={"enabled": fault != "folder"},
+                    publicAccessPrevention="inherited"
+                    if fault == "role"
+                    else "enforced",
+                ),
+                softDeletePolicy={
+                    "retentionDurationSeconds": "10"
+                    if fault == "retention"
+                    else "604800"
+                },
+            )
+        if path == root + "/o":
+            assert params["prefix"] == prefix
+            if "pageToken" not in params:
+                return dict(
+                    items=[meta(prefix + "manifest.json")], nextPageToken="next"
+                )
+            assert params["pageToken"] == "next"
+            obj = meta(prefix + "objects/a")
+            if fault == "invalid_name":
+                obj["name"] = 42
+            if fault == "extra":
+                return {"items": [obj, meta(prefix + "manifest.json")]}
+            if fault == "missing":
+                return {}
+            if fault == "stale":
+                obj["generation"] = "42"
+            if calls and fault == "changed_after":
+                obj["metageneration"] = "42"
+            if fault == "rotated":
+                obj["kmsKeyName"] = pins[prefix + "manifest.json"]["kms_key_name"]
+            if fault == "customer":
+                obj["customerEncryption"] = {"encryptionAlgorithm": "AES256"}
+            return {"items": [obj]}
+        assert unquote(path) == root + "/o/" + download
+        location = f"gs://{plan['bucket']}/{prefix}\n{plan['backup_id']}"
+        return dict(
+            **meta(download),
+            contentType="application/zip",
+            metadata={
+                "backup_record_id": "unknown"
+                if fault == "record"
+                else plan["record_id"],
+                "backup_source_sha256": "bad"
+                if fault == "fingerprint"
+                else digest(location.encode()),
+            },
+        )
+
+    def media(token, path, params, *, media, timeout):
+        assert media and timeout == 300 and token == "fixture"
+        name = unquote(path).removeprefix(root + "/o/")
+        if fault == "replaced_pin":
+            mirror = tmp_path / "new.json"
+            mirror.write_bytes(inventory.read_bytes())
+            mirror.replace(inventory)
+        calls.append(name)
+        generation = pins[name]["generation"]
+        assert params == dict(
+            generation=generation,
+            ifGenerationMatch=generation,
+            ifMetagenerationMatch="2",
+            alt="media",
+        )
+        value = data[name]
+        if fault == "short":
+            value = value[:-1]
+        if fault == "long":
+            value += b"x"
+        if fault == "change":
+            value = bytes(len(value))
+        if fault == "wrong_zip" and name == download:
+            value = bytes(len(value))
+        return io.BytesIO(value)
+
+    monkeypatch.setattr(native, "gcs_access_token", lambda: "fixture")
+    monkeypatch.setattr(native, "gcs_client", lambda token: get)
+    monkeypatch.setattr(native, "gcs_response", media)
+    inventory = tmp_path / "plan.json"
+    inventory.write_text(json.dumps(plan))
+    status = native.main(
+        ["--inventory", str(inventory), "--scratch-dir", str(tmp_path)]
+    )
+    out = capsys.readouterr().out
+    assert all(
+        v not in out
+        for v in ("private", plan["organization_id"], plan["bucket"], "manifest.json")
+    )
+    assert list(tmp_path.iterdir()) == [inventory]
+    report = json.loads(out)
+    if fault:
+        assert status == 2 and report["status"] == "unverified"
+        assert "inventory_sha256" not in report
+    else:
+        assert status == 0 and report["status"] == "verified"
+        assert report["inventory_sha256"] == digest(inventory.read_bytes())
+        assert report["native_objects"] == 2
+        assert (
+            report["objects_with_kms_key"] == 1
+            and report["objects_without_kms_key"] == 2
+        )
+        assert calls == list(pins)
+
+
+@pytest.mark.parametrize(
+    "name", ["", "/outside", "x/..", "x//y", "../a", "a\\b", "./x", "a\0b"]
+)
+def test_reject_noncanonical_members(name):
+    plan, *_ = fixture(None)
+    plan["objects"][name] = plan["objects"].pop("manifest.json")
+    with pytest.raises(ValueError):
+        native.layout(plan)

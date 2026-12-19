@@ -720,6 +720,17 @@ pub const Adapter = struct {
     revision: ?u64 = null,
     missing_target_epoch: ?@import("antfly_local_sources").system_catalog_relation_reconciliation.Epoch = null,
     target: ?system_catalog.Target = null,
+    managed_plaintext_projections: []const ast.Projection = &.{},
+    managed_plaintext_order: []const ast.Order = &.{},
+    managed_having: ?*const ast.Scalar = null,
+    managed_group_keys: []const *const ast.Scalar = &.{},
+    managed_distinct_keys: ?[]const *const ast.Scalar = null,
+    managed_plaintext_predicate: ?*const ast.Predicate = null,
+    managed_join: ?*const ast.Relation = null,
+    managed_natural_probe: bool = false,
+    managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
+    managed_operation: ?@import("managed_relation.zig").TrackedExecution = null,
+    managed_operation_affected: ?u8 = null,
     outcome_transaction_id: ?[32]u8 = null,
     reports_existing_commit: bool = false,
     durable_http_session: bool = false,
@@ -830,8 +841,10 @@ pub const Adapter = struct {
         return null;
     }
 
-    pub fn execute(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !@import("antfly_local_sources").sql_runtime.Result {
+    pub fn execute(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, request_limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !@import("antfly_local_sources").sql_runtime.Result {
+        const limits = self.server.cfg.sqlLimits(request_limits);
         self.admitted_mutation = null;
+        self.managed_operation_affected = null;
         if (@import("../session/ephemeral_command.zig").needed(self, compiled.statement))
             return @import("../session/ephemeral_command.zig").execute(self, alloc, compiled, parameters, limits, guarded_backend);
         const previous_graph_parameters = self.graph_parameters;
@@ -844,10 +857,20 @@ pub const Adapter = struct {
             return @import("../copy/server.zig").execute(self, alloc, compiled, parameters, limits, guarded_backend);
         self.result_ddl_notices = &.{};
         defer self.releaseExecutionOwners();
-        var result = self.executeInner(alloc, compiled, parameters, limits, guarded_backend) catch |err| {
+        var result = (self.executeInner(alloc, compiled, parameters, limits, guarded_backend) catch |err| {
             return self.finishFailure(err);
+        }) orelse {
+            // Only the pre-execution binding probe can request a command.
+            // Unwind its catalog and policy owners before binding under the
+            // loan. An execution failure can never cause statement replay.
+            self.releaseExecutionOwners();
+            return @import("../session/ephemeral_command.zig").execute(self, alloc, compiled, parameters, limits, guarded_backend);
         };
         errdefer result.deinit();
+        if (self.managed_operation_affected) |count| {
+            result.output.rows_affected = count;
+            result.output.completion_rows = count;
+        }
         try @import("sequence_execution.zig").flush(self);
         if (self.result_ddl_notices.len != 0) result.output.notices = self.result_ddl_notices;
         if (self.routine_owner) |owner| {
@@ -881,7 +904,7 @@ pub const Adapter = struct {
         self.routine_owner = null;
     }
 
-    fn executeInner(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !@import("antfly_local_sources").sql_runtime.Result {
+    fn executeInner(self: *Adapter, alloc: std.mem.Allocator, compiled: *const @import("antfly_local_sources").sql_compiler.Compiled, parameters: []const std.json.Value, limits: @import("antfly_local_sources").sql_runtime.Limits, guarded_backend: ?catalog.Backend) !?@import("antfly_local_sources").sql_runtime.Result {
         // One statement cut precedes cursor selection, snapshot admission and
         // materializing fallback. The source remains borrowed from this owner.
         const statement_source: catalog.Clock.Source = .{ .io = self.server.embedding_provider_runtime.io };
@@ -1126,7 +1149,7 @@ pub const Adapter = struct {
         // whether this command needs the existing transaction-owned read set.
         // Resolve through the same authenticated/prepared-name backend used
         // by describe; no candidate/default/VM effect occurs before admission.
-        const protected_mutation = admission: {
+        const mutation_coordination = admission: {
             var probe = std.heap.ArenaAllocator.init(alloc);
             defer probe.deinit();
             const previous_target = self.target;
@@ -1152,19 +1175,26 @@ pub const Adapter = struct {
                 self.sql_authority = previous_authority;
                 self.collect_prepared_bindings = previous_collector;
             }
-            break :admission @import("antfly_local_sources").sql_describe.requiresMutationCoordination(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement) catch |err| {
+            break :admission @import("antfly_local_sources").sql_describe.mutationCoordination(probe.allocator(), guarded_backend orelse self.backend(), compiled.statement) catch |err| {
                 zig017_return_error = err;
                 return err;
             };
         };
+        const protected_mutation = mutation_coordination.required;
+        const managed_point_mutation = mutation_coordination.managed_relational and self.managed_point_write != null and session.transaction_id == null;
         const captured_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.capture_count != 0;
         const deferred_conflict = compiled.statement == .insert and compiled.statement.insert.conflict != null and compiled.statement.insert.conflict.?.deferred_count != 0;
         const versioned_returning = ast.returningWriteVersion(compiled.statement);
-        const scoped_mutation = self.context.sql_command_fence != null and switch (compiled.statement) {
+        const scoped_mutation = self.context.sql_command_fence != null and !managed_point_mutation and switch (compiled.statement) {
             .insert, .update, .delete, .merge, .effect_block => true,
             else => false,
         };
         const implicit_guarded = (protected_mutation or scoped_mutation or compiled.statement == .effect_block or compiled.statement == .merge or captured_conflict or deferred_conflict or versioned_returning) and session.transaction_id == null;
+        // A native participant cannot be the durable decision owner for
+        // multi-table integrity work. Borrow the metadata coordinator before
+        // BEGIN, retaining direct owner writes for simple native statements.
+        if (mutation_coordination.native and (implicit_guarded or mutation_coordination.outgoing_fk) and
+            @import("../session/ephemeral_command.zig").eligible(self)) return null;
         if (implicit_guarded) {
             if (!supportsRangeGuards(self.server)) return zig017_failure: {
                 zig017_return_error = error.SqlRangeTrackingRequired;
@@ -1224,7 +1254,9 @@ pub const Adapter = struct {
         statement_backend.transaction_start = statement_instant;
         statement_backend.decision_provider = self.decision_provider;
         if (compiled.uses_current_setting and statement_backend.setting_capture == null) statement_backend.setting_capture = self.settingCapture();
-        return self.executeImplicit(alloc, compiled, parameters, limits, statement_backend, &advisory_scope) catch |err| {
+        var statement_limits = limits;
+        if (managed_point_mutation) statement_limits.spill_bytes = 0;
+        return self.executeImplicit(alloc, compiled, parameters, statement_limits, statement_backend, &advisory_scope) catch |err| {
             // This owner has either proved cleanup or retained its exact
             // uncertain decision. Do not run a second statement-failure effect.
             statement_failure_handled = true;
@@ -1493,7 +1525,7 @@ pub const Adapter = struct {
         // and fallback execution within that scope share the receipt budget.
         self.receipt_wait_budget = .{};
         self.lock_provider.ptr = self;
-        return .{ .index_attribution = .{ .ptr = self, .bind = bindIndexAttribution }, .distributed_join = self.server.cfg.distributed_sql_join, .distributed_context = self.context, .notification_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .stage = @import("../notifications/execution.zig").stage } else null, .locking_provider = if (self.context.sql_command_fence != null) &self.lock_provider else null, .prepare_definition_copy = .{ .ptr = self, .prepare = @import("../catalog/definition_copy.zig").prepare }, .named_type_resolver = if (self.server.source.vtable.supports_sql_types) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindCast } else null, .resolve_declared_types = if (self.server.source.vtable.supports_sql_types) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindDeclaredColumns } else null, .validate_persisted_expressions = .{ .ptr = self, .validate = @import("persisted_expressions.zig").validate }, .copy_filter = self.copy_filter, .notice_sink = self.notice_sink, .procedure_resolver = if (self.server.source.vtable.supports_sql_routines) .{ .ptr = self, .resolve = @import("routine_execution.zig").bindProcedure } else null, .routine_resolver = if (self.server.source.vtable.supports_sql_routines) .{ .ptr = self, .resolve = @import("routine_execution.zig").bind, .resolve_operator = @import("routine_execution.zig").bindOperator, .resolve_aggregate = @import("routine_execution.zig").bindAggregate, .resolve_cast = @import("routine_execution.zig").bindCast } else null, .sequence_resolver = if (self.server.source.vtable.supports_sql_sequences) .{ .ptr = self, .resolve = @import("sequence_execution.zig").bind } else null, .advisory_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .invoke = @import("../session/advisory_execution.zig").invoke } else null, .sequence_provider = if (self.server.source.vtable.supports_sql_sequences) .{ .ptr = self, .invoke = @import("sequence_execution.zig").invoke, .flush = @import("sequence_execution.zig").flush } else null, .write_version = self.active_write_version, .execution_binding_validator = if (self.read_requirements.after_write != null or self.pending_transaction_cut != null) .{ .ptr = self, .validate = validatePreparedExecution } else null, .scalar_control = .{ .ptr = self, .checkpoint = scalarCheckpoint }, .execution_io = self.server.embedding_provider_runtime.io, .ptr = self, .decision_provider = self.decision_provider, .temporary_relation_owner = self.temporaryLookupOwner(), .supports_native_partition_membership = true, .supports_native_relation_lifetimes = @import("../../../metadata/topology_protocol.zig").current_version >= @import("../../../metadata/topology_protocol.zig").sql_relation_persistence_version, .supports_graph_relations = true, .supports_text_predicates = true, .supports_expression_access_hints = self.staged == null or self.staged.?.tables.len == 0, .predicate_only_mutations = true, .statement_mutations = if (self.active_transaction != null and self.range_reads != null) .{ .ptr = self, .begin = beginCommand } else null, .atomic_statement_read_set = self.active_transaction != null and self.range_reads != null, .coordinated_point_reads = self.active_transaction != null and self.range_reads != null, .coordinated_index_reads = self.dynamic_snapshot == null and self.pending_transaction_cut == null and self.active_transaction != null and self.range_reads != null and (self.staged == null or self.staged.?.tables.len == 0), .dynamic_statement_read_set = self.dynamic_snapshot != null or self.pending_transaction_cut != null, .vtable = if (self.server.source.vtable.supports_sql_views) &view_vtable else &table_vtable };
+        return .{ .index_attribution = .{ .ptr = self, .bind = bindIndexAttribution }, .distributed_join = self.server.cfg.distributed_sql_join, .distributed_context = self.context, .notification_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .stage = @import("../notifications/execution.zig").stage } else null, .locking_provider = if (self.context.sql_command_fence != null) &self.lock_provider else null, .prepare_definition_copy = .{ .ptr = self, .prepare = @import("../catalog/definition_copy.zig").prepare }, .named_type_resolver = if (self.server.source.vtable.supports_sql_types) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindCast } else null, .resolve_declared_types = if (self.server.source.vtable.supports_sql_types) .{ .ptr = self, .resolve = @import("../catalog/type_schema.zig").bindDeclaredColumns } else null, .validate_persisted_expressions = .{ .ptr = self, .validate = @import("persisted_expressions.zig").validate }, .copy_filter = self.copy_filter, .notice_sink = self.notice_sink, .procedure_resolver = if (self.server.source.vtable.supports_sql_routines) .{ .ptr = self, .resolve = @import("routine_execution.zig").bindProcedure } else null, .routine_resolver = if (self.server.source.vtable.supports_sql_routines) .{ .ptr = self, .resolve = @import("routine_execution.zig").bind, .resolve_operator = @import("routine_execution.zig").bindOperator, .resolve_aggregate = @import("routine_execution.zig").bindAggregate, .resolve_cast = @import("routine_execution.zig").bindCast } else null, .sequence_resolver = if (self.server.source.vtable.supports_sql_sequences) .{ .ptr = self, .resolve = @import("sequence_execution.zig").bind } else null, .advisory_provider = if (self.context.sql_command_fence != null) .{ .ptr = self, .invoke = @import("../session/advisory_execution.zig").invoke } else null, .sequence_provider = if (self.server.source.vtable.supports_sql_sequences) .{ .ptr = self, .invoke = @import("sequence_execution.zig").invoke, .flush = @import("sequence_execution.zig").flush } else null, .write_version = self.active_write_version, .execution_binding_validator = if (self.read_requirements.after_write != null or self.pending_transaction_cut != null) .{ .ptr = self, .validate = validatePreparedExecution } else null, .scalar_control = .{ .ptr = self, .checkpoint = scalarCheckpoint }, .execution_io = self.server.embedding_provider_runtime.io, .ptr = self, .decision_provider = self.decision_provider, .temporary_relation_owner = self.temporaryLookupOwner(), .supports_managed_table_enrollment = self.server.cfg.sql_catalog_session_authority and self.server.cfg.managed_grant_secret != null, .supports_native_partition_membership = true, .supports_native_relation_lifetimes = @import("../../../metadata/topology_protocol.zig").current_version >= @import("../../../metadata/topology_protocol.zig").sql_relation_persistence_version, .supports_graph_relations = true, .supports_text_predicates = true, .supports_expression_access_hints = self.staged == null or self.staged.?.tables.len == 0, .predicate_only_mutations = true, .statement_mutations = if (self.active_transaction != null and self.range_reads != null) .{ .ptr = self, .begin = beginCommand } else null, .atomic_statement_read_set = self.active_transaction != null and self.range_reads != null, .coordinated_point_reads = self.active_transaction != null and self.range_reads != null, .coordinated_index_reads = self.dynamic_snapshot == null and self.pending_transaction_cut == null and self.active_transaction != null and self.range_reads != null and (self.staged == null or self.staged.?.tables.len == 0), .dynamic_statement_read_set = self.dynamic_snapshot != null or self.pending_transaction_cut != null, .vtable = if (self.server.source.vtable.supports_sql_views) &view_vtable else &table_vtable };
     }
 
     pub fn lockingFrame(self: *Adapter) !@import("../session/advisory_execution.zig").Frame {
@@ -1713,6 +1745,8 @@ pub const Adapter = struct {
                 return @import("population.zig").executeRefresh(self, allocators, bound);
             return @import("../catalog/catalog.zig").executeWithAllocators(self.server, self.identity.*, self.context, self.database, self.namespace, allocators, .{ .populate = bound }, self.ddl_search_path);
         }
+        if (input == .create_table and input.create_table.managed_enrollment and self.active_transaction != null)
+            return error.SqlDdlInsideTransaction;
         if (input == .create_table and self.active_transaction != null) {
             return (try @import("private_relation.zig").create(self, allocators, input.create_table)) orelse return error.SqlDdlInTransaction;
         }
@@ -1837,6 +1871,10 @@ pub const Adapter = struct {
                 self.missing_target_epoch = snapshot.source_epoch;
                 return error.TableNotFound;
             };
+            if (table.managed_relational != null) {
+                binding.* = try self.bindResolvedTable(alloc, target, table, snapshot.revision, action);
+                continue;
+            }
             const logical = try target.resourceNameAlloc(alloc);
             const native_rights = @import("authorization_runtime.zig").admittedNativeRights(self.identity.*, logical);
             const privileges = @import("antfly_local_sources").system_catalog_privileges.Access;
@@ -1984,7 +2022,7 @@ pub const Adapter = struct {
             }
             return error.TableNotFound;
         };
-        if (!native_allowed) {
+        if (!native_allowed and table.managed_relational == null) {
             const granted = table.sql_access orelse return error.Forbidden;
             if (self.table_privileges != 0) {
                 if (granted.rights & self.table_privileges != self.table_privileges) return error.Forbidden;
@@ -2048,11 +2086,17 @@ pub const Adapter = struct {
     }
 
     fn bindResolvedTableImpl(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, table: system_catalog.ResolvedTable, revision: u64, action: catalog.Action, capture_prepared: bool) !catalog.Table {
+        if (table.managed_relational != null) {
+            if (!capture_prepared or self.copy_input or action == .admin or
+                (action != .read and self.managed_point_write == null)) return error.UnsupportedSqlExecution;
+            return @import("managed_relation.zig").bind(self, alloc, target, table, revision, action);
+        }
         try table.requireRequestAccess(self.context.native_service, self.context.sql_relation_owner);
         const logical = try target.resourceNameAlloc(alloc);
         const definition = table.query_definition orelse return error.InvalidSqlBackendResponse;
         if (table.table_id == 0 or definition.table_id != table.table_id) return error.InvalidSqlBackendResponse;
         var binding = try self.server.sql_schema_cache.resolve(self.server.sqlPlanCacheIo(), alloc, definition.schema_json, table.table_id, table.name);
+        if (self.managed_natural_probe) return binding;
         if (binding.is_partition_parent and (action == .admin or self.copy_input)) return error.SqlPartitionRoutingRequired;
         binding.schema_json = definition.schema_json;
         binding.logical_relation_id = table.logical_relation_id;
@@ -2547,7 +2591,7 @@ pub const Adapter = struct {
             return .{ .ptr = wrapper, .next = SingleStatementCursor.next, .close = SingleStatementCursor.close };
         }
         if (table.external_base_source != null) return try self.openLakeScan(alloc, table, request);
-        if (table.partition_family != null or self.range_reads != null) {
+        if (table.managed_relational != null or table.partition_family != null or self.range_reads != null) {
             const statement = try openStatement(ptr, alloc, &.{.{ .table = table, .request = request }});
             errdefer statement.close(statement.ptr);
             const wrapper = try alloc.create(SingleStatementCursor);
@@ -2917,6 +2961,8 @@ pub const Adapter = struct {
 
     fn openLakeStatement(self: *Adapter, alloc: std.mem.Allocator, requests: []const catalog.StatementScan) !catalog.StatementRead {
         if (requests.len == 0 or requests.len > 64) return error.SqlProgramLimitExceeded;
+        for (requests) |request| if (request.table.managed_relational != null)
+            return error.SqlStatementSnapshotRequired;
         const owner = try alloc.create(LakeStatement);
         const cursors = alloc.alloc(catalog.Cursor, requests.len) catch |err| {
             alloc.destroy(owner);
@@ -4094,6 +4140,7 @@ pub const Adapter = struct {
         defer generation.release();
         for (requests, result) |request, *estimate| {
             try self.context.ensureActive();
+            if (request.table.managed_relational != null) continue;
             try self.verify(alloc, request.table);
             // Native status cannot price a lake inventory or a ranked search.
             if (request.table.external_base_source != null or request.request.search != null or request.request.graph != null) continue;
@@ -4109,6 +4156,9 @@ pub const Adapter = struct {
 
     pub fn openStatement(ptr: *anyopaque, alloc: std.mem.Allocator, requests: []const catalog.StatementScan) anyerror!catalog.StatementRead {
         const self: *Adapter = @ptrCast(@alignCast(ptr));
+        for (requests) |request| if (request.table.managed_relational != null) {
+            return @import("managed_relation.zig").openStatement(self, alloc, requests);
+        };
         if (try @import("private_relation.zig").openStatement(self, alloc, requests)) |read| return read;
         const has_family = for (requests) |request| {
             if (request.table.partition_family != null) break true;
@@ -4174,6 +4224,8 @@ pub const Adapter = struct {
         errdefer alloc.free(cursors);
         self.statistics_reads_started = true;
         const native = read_source.openRelationalStatement(alloc, scans, .read_index) catch |err| blk: {
+            if (@import("builtin").mode == .debug and err != error.SqlRangeTrackingRequired)
+                std.log.warn("managed_read_failure stage=admission class={s}", .{@errorName(err)});
             if (err != error.SqlRangeTrackingRequired or self.range_reads == null) return physicalReadAdmissionError(self.context, err);
             const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
             // Activation is a replicated, idempotent capability transition.
@@ -4515,6 +4567,10 @@ pub const Adapter = struct {
         if (table.materialized_view_id != null) return error.MaterializedViewReadOnly;
         if (table.read_authority != null) return error.Forbidden;
         const self: *Adapter = @ptrCast(@alignCast(ptr));
+        if (table.managed_relational != null) {
+            if (already_prepared) return error.UnsupportedSqlExecution;
+            return @import("managed_relation.zig").mutatePoint(self, alloc, table, raw_input);
+        }
         if (table.partition_family != null) return self.insertPartitions(alloc, scratch, table, raw_input);
         if (raw_input.len != 0) self.notePopulationTransactionalEffect();
         try self.verify(alloc, table);

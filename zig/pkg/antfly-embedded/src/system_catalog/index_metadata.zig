@@ -39,6 +39,72 @@ pub fn isValidIndexName(name: []const u8) bool {
         !std.mem.eql(u8, name, "..") and !isReservedEntry(name);
 }
 
+/// Read declarations from an authenticated archive without resolving
+/// providers that may be absent on the recovery host. The caller owns the names.
+pub fn contextProducerNamesFromIndexesJson(alloc: std.mem.Allocator, indexes_json: []const u8) ![][]const u8 {
+    if (indexes_json.len == 0) return alloc.alloc([]const u8, 0);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
+    defer parsed.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (names.items) |name| alloc.free(name);
+        names.deinit(alloc);
+    }
+    try appendContextProducerNames(alloc, parsed.value, &names);
+    return names.toOwnedSlice(alloc);
+}
+
+fn appendContextProducerNames(alloc: std.mem.Allocator, value: std.json.Value, names: *std.ArrayList([]const u8)) (std.mem.Allocator.Error || error{InvalidEnrichmentConfig})!void {
+    switch (value) {
+        .object => |object| {
+            if (object.get("enrichments")) |enrichments| {
+                if (enrichments == .array) for (enrichments.array.items) |item| {
+                    if (item != .object) continue;
+                    const public = item.object.get("context_sources") orelse .null;
+                    const stored = item.object.get("context_sources_json") orelse .null;
+                    if (public == .null and (stored == .null or (stored == .string and stored.string.len == 0))) continue;
+                    const name = item.object.get("name") orelse return error.InvalidEnrichmentConfig;
+                    if (name != .string or name.string.len == 0) return error.InvalidEnrichmentConfig;
+                    const copy = try alloc.dupe(u8, name.string);
+                    errdefer alloc.free(copy);
+                    try names.append(alloc, copy);
+                };
+            }
+            var fields = object.iterator();
+            while (fields.next()) |field| {
+                if (std.mem.eql(u8, field.key_ptr.*, "enrichments") or isOpaqueEntry(field.key_ptr.*)) continue;
+                try appendContextProducerNames(alloc, field.value_ptr.*, names);
+            }
+        },
+        .array => |array| for (array.items) |item| try appendContextProducerNames(alloc, item, names),
+        else => {},
+    }
+}
+
+test "restore reads context declarations without resolving the archived provider" {
+    const alloc = std.testing.allocator;
+    const names = try contextProducerNamesFromIndexesJson(alloc,
+        \\{
+        \\  "vector":{"type":"embeddings","embedder":{"provider":"retired-provider"},"enrichments":[
+        \\    {"name":"summary","context_sources":{"related":{}}},
+        \\    {"name":"plain","context_sources_json":""}
+        \\  ]},
+        \\  "enrichments":[{"name":"stored","context_sources_json":"{\"sources\":{}}"}],
+        \\  "_privacy":{"enrichments":[{"name":"evidence","context_sources":{"related":{}}}]}
+        \\}
+    );
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    try std.testing.expectEqual(2, names.len);
+    try std.testing.expectEqualStrings("stored", names[0]);
+    try std.testing.expectEqualStrings("summary", names[1]);
+    try std.testing.expectError(error.InvalidEnrichmentConfig, contextProducerNamesFromIndexesJson(alloc,
+        \\{"enrichments":[{"context_sources":{"related":{}}}]}
+    ));
+}
+
 test "native index names reject metadata slots and path traversal without restricting Unicode components" {
     for ([_][]const u8{ "indexes", "resolvers", "enrichments", "_resolver_record_store", "_curation_proposals", "_index_aliases", "_index_alias_receipts", "_index_alias_epoch", "../outside", "a/b", "a\\b", ".", "..", "", "a\x00b" }) |name| try std.testing.expect(!isValidIndexName(name));
     for ([_][]const u8{ "status_fts", "quoted index", "索引", "index.v2", "index-v3" }) |name| try std.testing.expect(isValidIndexName(name));

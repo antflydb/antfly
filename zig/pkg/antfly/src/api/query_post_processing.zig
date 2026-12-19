@@ -455,6 +455,10 @@ pub fn applyReranker(
     defer alloc.free(slots);
     for (candidates, 0..) |hit, i| {
         if ((i & 31) == 0) try inference_context.check();
+        // Custom templates may resolve remote media using protected fields.
+        if (cfg.template.len != 0) {
+            if (req.derived_release) |release| try release.revalidate();
+        }
         if (try documents.appendHit(req, cfg, doc_template, hit, render_config)) slots[documents.initialized - 1] = i;
     }
     const content = documents.content();
@@ -475,6 +479,11 @@ pub fn applyReranker(
         },
         .execution_context = inference_context,
     };
+    // Admission, rendering and remote fetches may have blocked. Keep this
+    // check outside provider error handling so denial cannot trigger fallback.
+    if (content.texts.len != 0) {
+        if (req.derived_release) |release| try release.revalidate();
+    }
     const scores: anyerror![]f32 = if (content.texts.len == 0)
         &.{}
     else

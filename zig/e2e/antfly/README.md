@@ -161,18 +161,43 @@ ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest \
 ```
 
 The same three-by-three fixture can launch dedicated server executables and
-use the focused CLI to enroll store roots. For example, from the Zig directory:
+use the focused CLI to enroll store roots. From the Zig directory:
 
 ```bash
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=cli
+
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
   ANTFLY_E2E_DATA_BIN=zig-out/bin/antfly-data \
   ANTFLY_CLI_BIN=zig-out/bin/antfly-cli \
   uv run --project e2e/antfly pytest \
-    e2e/antfly/test_backup_restore.py -k automatically_splits_oversized_shard
+    e2e/antfly/test_backup_restore.py \
+    e2e/antfly/test_online_merge_recovery.py \
+    e2e/antfly/test_relational_integrity_recovery.py \
+    -k 'mixed_relational_restore_survives or cold_donor_after_cutover or row_policy_publishes_to_every_shard'
 ```
 
+The mixed restore tests cover portable and native snapshots after coordinator
+and data-owner crashes. The online merge test restarts every data process after
+cutover and drops the first successful donor-release reply. The same checks run
+against both backends. The row-policy test uses authenticated document reads and
+writes across three shards. It checks enforcement before and after a cold data
+restart, then disables the policy and verifies that the original rows become
+visible again.
+
 Roles without overrides use the executable selected by `ANTFLY_BIN`.
+
+`test_replication_recovery.py` runs the same public document workload as
+`test_standby_streams_public_writes_restarts_and_rejects_writes`. The workload
+inserts two rows, confirms both are readable, then updates one row, deletes
+the other, and inserts a third. Raft and QuePaxa verify the changes and the
+original catalog identity on both surviving voters after cold metadata and
+data quorum restarts. Hot standby waits for remote apply and verifies the
+same state after a fenced promotion. A separate force-promotion case verifies
+that the applied prefix survives while a locally committed write awaiting
+remote acknowledgement stays absent.
 
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory
@@ -232,6 +257,130 @@ export GOOGLE_CLOUD_PROJECT=my-project
 ```
 
 When these envs are absent, the remote backup tests skip cleanly.
+
+### Strict post-quantum S3 recovery
+
+With MinIO and the AWS CLI on PATH, run the self-contained test from
+`zig/`. It uses disposable credentials, a loopback bucket and a fresh
+test CA. Each rejected proxy must receive a ClientHello and no HTTP
+request. The controls cover P-384, X25519MLKEM768 and an ECDSA leaf
+under the same CA. The successful proxy uses SecP384r1MLKEM1024 and
+ML-DSA-87. Its upstream to MinIO is local HTTP.
+
+```sh
+go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
+export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+uv run --project e2e/antfly pytest -q -rs e2e/antfly/test_local_s3_transport.py
+```
+
+For a manual key exchange check, run the loopback MinIO fixture through
+two instances of the [TLS proxy](../fixtures/s3_tls_proxy/main.go). Build
+it with Go 1.27 or later. Give both instances the same ML-DSA-87 server
+certificate and private key. The certificate must cover `localhost` and
+chain to the test CA. Use a seed-only PKCS#8 ML-DSA private key with Go.
+Run these commands from the repository root.
+
+```sh
+go build -o zig/zig-out/s3-tls-proxy zig/e2e/fixtures/s3_tls_proxy/main.go
+zig/zig-out/s3-tls-proxy --upstream "$MINIO_HTTP_URL" --cert "$CERT" --key "$KEY"
+zig/zig-out/s3-tls-proxy --upstream "$MINIO_HTTP_URL" --cert "$CERT" --key "$KEY" --classical
+```
+
+Start the proxies in separate terminals. Set `AWS_ENDPOINT_URL` and
+`ANTFLY_S3_CLASSICAL_TLS_TEST_ENDPOINT` to the URLs they print. Set
+`ANTFLY_S3_TEST_CONTROL_ENDPOINT` to the direct MinIO URL for AWS CLI
+verification. Start the restore test with
+`ANTFLY_S3_TLS_KEY_EXCHANGE=require_mlkem1024_mldsa87` and
+`ANTFLY_S3_TLS_CA_FILE` pointing to the CA PEM file. Select
+`test_bundle_restore_to_s3[afe]`. The test requires
+the plaintext and classical endpoints to leave the destination
+unpublished before the strict endpoint recovers the table. The proxies
+log the TLS group for each request that reaches HTTP.
+
+### Packaged transport and recovery qualification
+
+Run the combined check from the repository root with the Python environment
+for `zig/e2e/antfly`. Build the Go proxy as described above and install the
+tools listed below. Use the extracted released plaintext CLI for this platform
+and its independently verified executable SHA-256, not the package digest.
+The candidate defaults to `zig/zig-out/bin/antfly`. Use `--binary` or
+`--proxy` to select other builds.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256" \
+  > zig/zig-out/local-recovery.json
+```
+
+The runner selects all 15 transport cases below, six cache key rotations,
+eight lake cold recovery cases including a released plaintext upgrade,
+and one packaged archive restore. It launches the embedded tests separately
+and uses fresh local identities. It rejects skipped, repeated, missing and
+unexpected cases. Accept the report only when the command exits successfully.
+The JSON lists the 30 passed cases, UTC timestamps and executable digests.
+This is unsigned local test evidence. It cannot satisfy a deployment inventory
+or authenticate the release digest supplied by the caller.
+
+### Combined local transport qualification
+
+From `zig/`, use the stripped CLI and the Go proxy built above. Install
+HAProxy with ML-KEM support, OpenSSL 3.5+, PostgreSQL 17+ psql, MinIO
+and the AWS CLI on PATH. Set `ANTFLY_HAPROXY`, `ANTFLY_PQ_OPENSSL` or
+`ANTFLY_PSQL` to select specific binaries. Leave the KMS certificate
+overrides unset so the fixture generates its own CA and both leaf types.
+Check free space before starting. On large filesystems standalone
+fixtures require at least 16 GiB plus 256 MiB of free space.
+
+```sh
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+export ANTFLY_E2E_QUEPAXA=1
+export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_KMS_TEST_TLS_PROXY="$ANTFLY_S3_TEST_TLS_PROXY"
+uv run --project e2e/antfly pytest -q -rs \
+  e2e/antfly/test_post_quantum_ingress.py \
+  e2e/antfly/test_standby.py::test_standby_requires_hybrid_tls_with_private_ca \
+  e2e/antfly/test_local_s3_transport.py \
+  e2e/antfly/test_lake_sql.py::test_lake_kms_mount_reuses_authenticated_unwrap
+```
+
+Require 15 passes and zero skips. The suite exercises ingress and relay,
+Raft, cold and rolling QuePaxa starts, standby replication, local object
+storage and lake key unwrap. Run the KMS rotation and archive checks
+below for recovery coverage. Keep the embedded Python tests in their
+own pytest invocation so they load the correct fixtures. These loopback
+tests do not establish which groups or certificates hosted hops use.
+
+### Strict post-quantum KMS recovery
+
+Use the same Go 1.27 proxy with the signed loopback KMS fixture. From
+`zig/`, with a stripped CLI installed in `zig-out/bin`, run
+
+```sh
+go build -o zig-out/s3-tls-proxy e2e/fixtures/s3_tls_proxy/main.go
+export ANTFLY_KMS_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+export ANTFLY_BINARY="$ANTFLY_BIN"
+export ANTFLY_E2E_QUEPAXA=1
+uv run --project e2e/antfly pytest -q -rs \
+  e2e/antfly/test_lake_sql.py::test_lake_cache_kms_rotation \
+  e2e/antfly/test_lake_sql.py::test_lake_kms_mount_reuses_authenticated_unwrap
+uv run --project e2e/antfly pytest -q -rs \
+  ../py/packages/embedded/tests/test_kms_encryption.py::test_packaged_kms_strict_pq_archive_cold_recovery
+```
+
+Expect eight lake cases and one archive case with no skips. Each strict
+test uses a fresh ML-DSA-87 CA and a one-hour localhost certificate.
+The key exchange controls share the server identity. The archive case
+also checks a classical leaf issued by the generated CA. Supplying an
+external identity omits that leaf control. The fixture removes the
+generated files when the proxies stop.
+To supply an existing test identity, set `ANTFLY_KMS_TEST_TLS_CERT`,
+`ANTFLY_KMS_TEST_TLS_KEY` and `ANTFLY_KMS_TEST_TLS_CA` together.
+
+The strict checks cover the connection between Antfly and the TLS proxy.
+The proxy forwards signed requests over loopback HTTP to a synthetic KMS.
+Qualify the production endpoint, permissions and network path separately.
 
 ## Extension Runtime Qualification
 

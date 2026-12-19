@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const runtime_status_protocol = @import("runtime_status_protocol.zig");
 const snapshot_transfer = @import("snapshot_transfer.zig");
 const store_report_update = @import("store_report_update.zig");
 const system_catalog = @import("antfly_local_sources").system_catalog_domain;
@@ -330,7 +331,11 @@ pub const MetadataHttpClient = struct {
         while (true) {
             const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
             defer self.alloc.free(body);
-            var response = try self.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = body, .content_type = "application/json", .timeout_ms = default_request_timeout_ms }, budget);
+            const headers = [_]http_common.RequestHeader{.{
+                .name = runtime_status_protocol.snapshot_profile_header,
+                .value = std.fmt.comptimePrint("{d}", .{runtime_status_protocol.current_record_version}),
+            }};
+            var response = try self.executeWithRetryBudget(.{ .method = .POST, .uri = uri, .body = body, .content_type = "application/json", .headers = &headers, .timeout_ms = default_request_timeout_ms }, budget);
             defer response.deinit(self.alloc);
             if (response.status == 413) return error.ResourceRequestTooLarge;
             if (response.status == 503 and response.header(http_common.metadata_not_leader_header) == null) {
@@ -628,6 +633,15 @@ pub const MetadataHttpClient = struct {
         };
     }
 
+    pub fn fetchRaftSnapshotPolicy(self: *MetadataHttpClient, base_uri: []const u8, group: u64, budget: ?RequestBudget) !std.json.Parsed(metadata_api.RaftSnapshotPolicy) {
+        const body = try std.json.Stringify.valueAlloc(self.alloc, .{ .group_id = group }, .{});
+        defer self.alloc.free(body);
+        var parsed = try self.fetchCatalogReadAt(metadata_api.RaftSnapshotPolicy, base_uri, .POST, routes.Routes.internal_raft_snapshot_policy, body, budget);
+        errdefer parsed.deinit();
+        try parsed.value.validate(group);
+        return parsed;
+    }
+
     pub fn fetchPrivacyPolicyBinding(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, budget: ?RequestBudget) !std.json.Parsed(metadata_api.PrivacyPolicyBinding) {
         const body = try std.json.Stringify.valueAlloc(self.alloc, metadata_api.CatalogTableRoutingSnapshotRequest{ .table_name = table_name }, .{});
         defer self.alloc.free(body);
@@ -658,7 +672,7 @@ pub const MetadataHttpClient = struct {
             .method = method,
             .uri = uri,
             .timeout_ms = default_request_timeout_ms,
-            .max_response_bytes = if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
+            .max_response_bytes = if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.RaftSnapshotPolicy or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
         };
         if (method == .POST) {
             request.body = body orelse "{}";
@@ -933,7 +947,12 @@ pub const MetadataHttpClient = struct {
     /// Zero selects the baseline registration when the route is unavailable on
     /// a released peer. Transient failures and malformed replies remain errors.
     pub fn storeRootActivatedVersion(self: *MetadataHttpClient, base_uri: []const u8) !u16 {
-        return self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version);
+        return self.storeRootActivatedVersionWithBudget(base_uri, null);
+    }
+
+    pub fn storeRootActivatedVersionWithBudget(self: *MetadataHttpClient, base_uri: []const u8, budget: ?RequestBudget) !u16 {
+        const ready = (try self.decoderReadiness(metadata_api.StoreDecoderReadiness, base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version, budget)) orelse return 0;
+        return ready.activated_version;
     }
 
     /// Separate authenticated v18 admission. Old leaders do not expose this
@@ -954,26 +973,40 @@ pub const MetadataHttpClient = struct {
         return version != 0;
     }
 
+    pub fn graphPublicationJournalReadiness(self: *MetadataHttpClient, base_uri: []const u8, budget: ?RequestBudget) !?metadata_api.GraphPublicationJournalReadiness {
+        return self.decoderReadiness(metadata_api.GraphPublicationJournalReadiness, base_uri, routes.Routes.internal_graph_publication_journal_readiness, topology_protocol.graph_publication_journal_version, budget);
+    }
+
     fn storeDecoderReadiness(self: *MetadataHttpClient, base_uri: []const u8, route: []const u8, required_version: u16) !u16 {
+        const ready = (try self.decoderReadiness(metadata_api.StoreDecoderReadiness, base_uri, route, required_version, null)) orelse return 0;
+        return ready.activated_version;
+    }
+
+    fn decoderReadiness(self: *MetadataHttpClient, comptime Result: type, base_uri: []const u8, route: []const u8, required_version: u16, budget: ?RequestBudget) !?Result {
+        const max_response_bytes = 1024;
         const uri = try join(self.alloc, base_uri, route);
         defer self.alloc.free(uri);
-        var response = try self.executeWithRetry(.{
+        var response = self.executeWithRetryBudget(.{
             .method = .POST,
             .uri = uri,
             .body = "",
             .content_type = "application/json",
             .timeout_ms = default_request_timeout_ms,
-        });
+            .max_response_bytes = max_response_bytes,
+        }, budget) catch |err| switch (err) {
+            error.ResponseTooLarge => return error.InvalidStoreRootReadinessResponse,
+            else => return err,
+        };
         defer response.deinit(self.alloc);
-        if (response.status == 404 or response.status == 405 or response.status == 426) return 0;
+        if (response.status == 404 or response.status == 405 or response.status == 426) return null;
         if (response.status != 200) return error.StoreRootReadinessUnavailable;
-        if (response.body.len > 1024) return error.InvalidStoreRootReadinessResponse;
-        var parsed = parseJson(struct { activated_version: u16 }, self.alloc, response.body) catch
+        if (response.body.len > max_response_bytes) return error.InvalidStoreRootReadinessResponse;
+        var parsed = parseJson(Result, self.alloc, response.body) catch
             return error.InvalidStoreRootReadinessResponse;
         defer parsed.deinit();
         if (parsed.value.activated_version < required_version)
             return error.InvalidStoreRootReadinessResponse;
-        return parsed.value.activated_version;
+        return parsed.value;
     }
 
     pub fn requestNodeShutdown(
@@ -1433,7 +1466,9 @@ pub const MetadataHttpClient = struct {
         const budget_ms = @min(remaining_ms, raft_mutation_forwarding.max_remaining_ms);
         if (budget_ms == 0) return error.Timeout;
         if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
-        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{
+            .emit_null_optional_fields = input != .managed_checkpoint_authority,
+        });
         defer self.alloc.free(body);
         if (body.len > system_catalog.max_command_bytes) return error.CatalogCommandTooLarge;
         const uri = try join(self.alloc, base_uri, "/internal/v1/system-catalog");
@@ -1477,11 +1512,17 @@ pub const MetadataHttpClient = struct {
             if (response.status == 405 and std.mem.eql(u8, response.body, "ExtensionOwnedObject")) return error.ExtensionOwnedObject;
         }
         if (input.isRelationalIndexOwnerCall()) if (@import("relational_index/publication.zig").ownerAckHttpFailure(response.status, response.body)) |err| return err;
+        // v0.3.9 understands report updates but predates the canonical
+        // basis lookup used after a conflict. Keep the original conflict so
+        // the publisher discards its cursor and collects a fresh full report.
+        // Never infer a committed cursor or acknowledge the disputed write.
+        if (input == .store_report_basis and response.status == 400 and std.mem.eql(u8, response.body, "invalid catalog request"))
+            return error.StoreReportBaseMismatch;
         if (response.status != 200) return switch (response.status) {
             // Older peers reject an unknown private Call tag before dispatch.
             // Only this exact response permits the authoritative legacy read;
             // permission, identity and ordinary validation failures stay errors.
-            400 => if ((input == .lake_source_owner_read or input == .policy_definition_read or (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) or (input == .resolve_many and input.resolve_many.include_source_epoch)) and std.mem.eql(u8, response.body, "invalid catalog request"))
+            400 => if ((input == .lake_source_owner_read or input == .policy_definition_read or input == .managed_checkpoint_authority or input == .native_primary_point_route or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_drop_target or input == .native_primary_retirement_route or input == .native_primary_canceled_restore_range or input == .native_primary_canceled_restore_mount or input == .native_primary_writer_resume_cut or input == .native_primary_canceled_restore_reclaim_cut or input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .verify_native_primary_retirement_support or input == .published_table_listing or (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) or (input == .resolve_many and input.resolve_many.include_source_epoch)) and std.mem.eql(u8, response.body, "invalid catalog request"))
                 error.UnsupportedOperation
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
                 input == .relational_index_owner_decision or
@@ -1493,8 +1534,16 @@ pub const MetadataHttpClient = struct {
                 error.InvalidCatalogName,
             404 => error.CatalogNotFound,
             403 => error.Forbidden,
-            409 => if ((input == .store_root_enrollment_status or input == .fk_initial_retirement_signed_page) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            409 => if ((input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_writer_resume_cut or input == .native_primary_canceled_restore_mount or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .observe_native_restore_publication) and std.mem.eql(u8, response.body, "NativePrimaryRetired"))
+                error.NativePrimaryRetired
+            else if (input == .observe_native_restore_publication and std.mem.eql(u8, response.body, "CatalogAlreadyExists"))
+                error.CatalogAlreadyExists
+            else if ((input == .native_primary_restore_route or input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_writer_resume_cut) and std.mem.eql(u8, response.body, "RestoreJobFenced"))
+                error.RestoreJobFenced
+            else if ((input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .native_primary_canceled_restore_reclaim_cut or input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
+            else if (input == .managed_checkpoint_authority and std.mem.eql(u8, response.body, "CheckpointActivationChanged"))
+                error.CheckpointActivationChanged
             else if (input == .policy_publication_status and std.mem.eql(u8, response.body, "RowPolicyCatalogChanged"))
                 error.RowPolicyCatalogChanged
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
@@ -1513,7 +1562,9 @@ pub const MetadataHttpClient = struct {
                 error.CatalogGenerationChanged,
             413 => error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
-            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+            503 => if ((input == .native_primary_drain_scope or input == .native_primary_backup_route or input == .native_primary_backup_plan or input == .native_primary_restore_route) and std.mem.eql(u8, response.body, "StorageOwnerAdmissionPending"))
+                error.StorageOwnerAdmissionPending
+            else if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
                 error.CatalogPublicationProofPending
             else if (std.mem.eql(u8, response.body, @errorName(error.UnsupportedOperation)))
                 error.UnsupportedOperation
@@ -1527,6 +1578,11 @@ pub const MetadataHttpClient = struct {
         const incarnation: metadata_api.MetadataClusterIncarnation = raw_incarnation[0..32].*;
         if (!@import("antfly_local_sources").metadata_incarnation.isValid(incarnation)) return error.InvalidMetadataIncarnation;
         const group_id = std.fmt.parseInt(u64, group, 10) catch return error.MetadataGroupMismatch;
+        if (input == .managed_checkpoint_authority) {
+            const ticket = input.managed_checkpoint_authority.ticket;
+            if (group_id != ticket.metadata_group) return error.MetadataGroupMismatch;
+            if (!std.mem.eql(u8, &incarnation, &ticket.identity.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        }
         if (input.schemaValidationLookup()) |lookup| {
             if (group_id != lookup.group) return error.MetadataGroupMismatch;
             if (!std.mem.eql(u8, &incarnation, &lookup.metadata_incarnation)) return error.MetadataIncarnationMismatch;
@@ -1874,6 +1930,12 @@ pub const MetadataHttpClient = struct {
         };
         defer response.deinit(self.alloc);
         const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
+            // httpx sends this response when it rejects a request before
+            // dispatching the handler. Preserve that proof across forwarding.
+            if (response.status == 503 and std.mem.eql(u8, response.body, "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}")) {
+                possible_submission = false;
+                return error.RaftMutationRequestNotSent;
+            }
             if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
             return error.MetadataMutationOutcomeUnknown;
         };
@@ -1885,6 +1947,23 @@ pub const MetadataHttpClient = struct {
         }
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
+        if (input == .prepare_native_primary_create or input == .prepare_native_primary_mounts or input == .publish_native_primary_routes or input == .confirm_native_restore_range or input == .publish_native_restore_table) {
+            inline for (.{ error.StorageOwnerAdmissionPending, error.StoreRootEnrollmentChanged, error.InvalidNativePrimaryReadiness, error.RestoreJobFenced }) |err| {
+                if (response.status == system_catalog.httpStatus(err) and std.mem.eql(u8, response.body, @errorName(err)))
+                    return err;
+            }
+        }
+        if (input == .start_managed_checkpoint_policy and response.status == 503 and
+            std.mem.eql(u8, response.body, "CheckpointLeaderUnavailable")) return error.CheckpointLeaderUnavailable;
+        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy) and response.status == 400) {
+            if (std.mem.eql(u8, response.body, "InvalidCheckpointVerifier")) return error.InvalidCheckpointVerifier;
+            if (std.mem.eql(u8, response.body, "InvalidCheckpointActivation")) return error.InvalidCheckpointActivation;
+        }
+        if ((input == .start_managed_checkpoint_policy or input == .activate_managed_checkpoint_policy) and response.status == 409) {
+            if (std.mem.eql(u8, response.body, "CheckpointActivationChanged")) return error.CheckpointActivationChanged;
+            if (std.mem.eql(u8, response.body, "CheckpointPolicyAlreadyActivated")) return error.CheckpointPolicyAlreadyActivated;
+            if (std.mem.eql(u8, response.body, "IncompleteCheckpointActivation")) return error.IncompleteCheckpointActivation;
+        }
         // Older catalog handlers reported the same definite loss as a 500
         // with this body and a not-proposed acknowledgement.
         if (response.status == 500 and std.mem.eql(u8, response.body, "MetadataMutationNotApplied")) return error.MetadataMutationNotApplied;
@@ -1922,7 +2001,7 @@ pub const MetadataHttpClient = struct {
                 error.ConstraintRetirementRequired
             else if (std.mem.eql(u8, response.body, "TableTransitionActive"))
                 error.TableTransitionActive
-            else if ((input == .store_root_enroll or input == .store_root_enrollment_status) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            else if ((input == .store_root_enroll or input == .store_root_enrollment_status or input == .managed_table_file) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else
                 error.CatalogGenerationChanged,
@@ -2372,6 +2451,10 @@ pub const MetadataHttpClient = struct {
         index_name: []const u8,
         index_json: []const u8,
     ) !void {
+        return self.createIndexWithBudget(base_uri, table_name, index_name, index_json, null);
+    }
+
+    pub fn createIndexWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, index_name: []const u8, index_json: []const u8, budget: ?RequestBudget) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
@@ -2379,7 +2462,7 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestIndexMutation(base_uri, path, .PUT, index_json, error.TableNotFound);
+        try self.requestIndexMutation(base_uri, path, .PUT, index_json, error.TableNotFound, budget);
     }
 
     pub fn dropIndex(
@@ -2388,6 +2471,10 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         index_name: []const u8,
     ) !void {
+        return self.dropIndexWithBudget(base_uri, table_name, index_name, null);
+    }
+
+    pub fn dropIndexWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, index_name: []const u8, budget: ?RequestBudget) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
@@ -2395,23 +2482,29 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound);
+        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound, budget);
     }
 
-    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror) !void {
+    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror, budget: ?RequestBudget) !void {
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
-        var response = self.executeWithRetryPolicy(.{
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        const request = try applyRequestBudget(.{
             .method = method,
             .uri = uri,
             .body = body orelse "",
             .content_type = if (body != null) "application/json" else null,
             .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
+            .delivery_tracker = &delivery,
+        }, budget);
+        var response = internal_service_auth.executeRequest(self.alloc, self.executor, request, self.internal_service) catch |err| {
+            const state = delivery.load();
+            if (state == .not_sent or (state == .unknown and err == error.ConnectionRefused))
+                return error.RaftMutationRequestNotSent;
+            return error.MetadataMutationOutcomeUnknown;
         };
         defer response.deinit(self.alloc);
+        if (isMetadataMutationNotAdmittedResponse(response)) return error.NotLeader;
         if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
         mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
@@ -4412,14 +4505,18 @@ fn consumerTests() type {
         test "metadata http client preserves transport ambiguity for forwarded table mutations" {
             const DroppingExecutor = struct {
                 attempts: usize = 0,
+                not_sent: bool = false,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
                 }
 
-                fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.attempts += 1;
+                    if (request.delivery_tracker) |delivery| {
+                        if (self.not_sent) delivery.markNotSent() else delivery.markMayHaveBeenSent();
+                    }
                     return error.ConnectionResetByPeer;
                 }
             };
@@ -4431,6 +4528,17 @@ fn consumerTests() type {
                 client.createTableForwarded("http://127.0.0.1:9000", "docs", "{}"),
             );
             try std.testing.expectEqual(@as(usize, 1), dropping.attempts);
+            try std.testing.expectError(
+                error.MetadataMutationOutcomeUnknown,
+                client.dropIndex("http://127.0.0.1:9000", "docs", "dense"),
+            );
+            try std.testing.expectEqual(@as(usize, 2), dropping.attempts);
+            dropping.not_sent = true;
+            try std.testing.expectError(
+                error.RaftMutationRequestNotSent,
+                client.createIndex("http://127.0.0.1:9000", "docs", "dense", "{}"),
+            );
+            try std.testing.expectEqual(@as(usize, 3), dropping.attempts);
         }
 
         test "metadata http client classifies a provably unsent table mutation" {
@@ -5467,6 +5575,43 @@ test "store-root enrollment status is a body-bound admin read and preserves abse
     try std.testing.expectError(error.StoreRootEnrollmentChanged, client.readSystemCatalog("http://metadata.invalid", .{ .store_root_enrollment_status = identity }, 25, null));
 }
 
+test "metadata http client bounds graph publication readiness and requires a versioned identity" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 426,
+        body: []const u8 = "",
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(.POST, request.method);
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.internal_graph_publication_journal_readiness));
+            try std.testing.expectEqual(@as(?usize, 1024), request.max_response_bytes);
+            if (self.body.len > request.max_response_bytes.?) return error.ResponseTooLarge;
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const endpoint = "http://metadata.invalid";
+    try std.testing.expect((try client.graphPublicationJournalReadiness(endpoint, null)) == null);
+
+    executor.status = 200;
+    const incarnation = "0123456789abcdef0123456789abcdef";
+    executor.body = "{\"activated_version\":282,\"metadata_group_id\":7,\"metadata_incarnation\":\"" ++ incarnation ++ "\"}";
+    try std.testing.expectError(error.InvalidStoreRootReadinessResponse, client.graphPublicationJournalReadiness(endpoint, null));
+    executor.body = "{\"activated_version\":283,\"metadata_group_id\":7}";
+    try std.testing.expectError(error.InvalidStoreRootReadinessResponse, client.graphPublicationJournalReadiness(endpoint, null));
+    executor.body = "{\"activated_version\":283,\"metadata_group_id\":7,\"metadata_incarnation\":\"" ++ incarnation ++ "\"}";
+    const result = (try client.graphPublicationJournalReadiness(endpoint, null)).?;
+    try std.testing.expectEqual(@as(u16, 283), result.activated_version);
+    try std.testing.expectEqual(@as(u64, 7), result.metadata_group_id);
+    try std.testing.expectEqualStrings(incarnation, &result.metadata_incarnation);
+
+    const oversized: [1025]u8 = @splat(' ');
+    executor.body = &oversized;
+    try std.testing.expectError(error.InvalidStoreRootReadinessResponse, client.graphPublicationJournalReadiness(endpoint, null));
+}
+
 test "system catalog index prepare unsupported owner returns after one request" {
     const a = std.testing.allocator;
     const Executor = struct {
@@ -5962,6 +6107,33 @@ fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call
         .schema_validation_prepare => @import("schema_validation/admission.zig").max_wire_bytes,
         .scope_retirement_work => 8192,
         .store_report_basis => 4096,
+        .managed_file_work_page => |work| @as(usize, @min(work.limit, @import("managed_table_file.zig").max_work_page_items)) * 512 + 128,
+        .managed_file_offer_assignment => @import("managed_table_file.zig").max_offer_bytes,
+        .advance_managed_table => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes + 64,
+        .reserve_managed_cohort_files => 256,
+        .assemble_managed_replica_cohort => @import("managed_replica_cohort.zig").max_bytes,
+        .managed_cohort_attestation_scope => @import("managed_replica_cohort.zig").max_attestation_bytes,
+        .native_primary_preparation_cut, .native_primary_writer_cut, .native_primary_writer_resume_cut, .native_primary_canceled_restore_mount => @import("native_primary_birth.zig").max_cut_bytes,
+        .native_primary_reclaim_cut => @import("native_primary_birth.zig").Retirement.ReclaimCut.max_encoded_bytes,
+        .native_primary_canceled_restore_reclaim_cut => @import("native_primary_birth.zig").max_cut_bytes,
+        .prepare_native_primary_create, .prepare_native_primary_mounts => 64 * 1024,
+        .publish_native_primary_routes, .confirm_native_canceled_restore_drained_voter, .confirm_native_restore_range, .publish_native_restore_table, .observe_native_restore_publication, .begin_native_primary_retirement, .fence_native_primary_range, .release_native_primary_name, .native_primary_drop_target, .drop_native_primary_table, .verify_native_primary_retirement_support => 1024,
+        .advance_native_primary_retirement => @import("native_primary_birth.zig").Retirement.Progress.max_encoded_bytes,
+        .drain_native_primary_table => @import("native_primary_birth.zig").Retirement.DrainProgress.max_encoded_bytes,
+        .native_primary_retirement_route => @import("native_primary_birth.zig").Retirement.Route.max_encoded_bytes,
+        .native_primary_canceled_restore_range, .advance_native_canceled_restore_range => @import("native_primary_birth.zig").CanceledRestoreRange.max_encoded_bytes,
+        .native_primary_drain_scope => @import("native_primary_birth.zig").Retirement.DrainScope.max_encoded_bytes,
+        .native_primary_backup_plan => @import("native_primary_birth.zig").BackupPlan.max_encoded_bytes,
+        .native_primary_restore_route => @import("native_primary_birth.zig").RestoreRoute.max_encoded_bytes,
+        .native_primary_point_route, .native_primary_backup_route => @import("native_primary_birth.zig").PointRoute.max_encoded_bytes,
+        .managed_file_provision_ticket => @import("managed_table_file.zig").max_ticket_bytes,
+        .managed_raft_bootstrap_ticket => @import("managed_table_file.zig").max_bootstrap_ticket_bytes,
+        .start_managed_checkpoint_policy => @import("managed_checkpoint_rollout.zig").StartResult.max_wire_bytes,
+        .managed_checkpoint_authority => @import("managed_checkpoint_policy.zig").Authority.max_wire_bytes,
+        .managed_table_file, .managed_table_readiness, .seal_managed_table, .advance_managed_table_grants, .publish_managed_table => 768,
+        .managed_table_enrollment_status => @import("managed_table_birth.zig").EnrollmentStatus.max_encoded_bytes,
+        .managed_table_point_route => @import("managed_table_birth.zig").PointRoute.max_encoded_bytes,
+        .managed_table_range_plan => @import("managed_table_birth.zig").RangePlan.max_encoded_bytes,
         .quepaxa_replica_admission => @import("initial_placement.zig").Admission.max_wire_bytes,
         .sql_relation_boot_read => |query| if (query.recovery_capture != null) @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes else 64 * 1024,
         .sql_relation_boot_submit => 64 * 1024,
@@ -6505,6 +6677,40 @@ test "SQL command fence remains bound to the authenticated internal HTTP body" {
     try std.testing.expectEqual(@as(usize, 1), executor.calls);
 }
 
+test "system catalog mutation distinguishes pre-dispatch rejection from an ambiguous response" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 503,
+        body: []const u8 = "{\"error\":\"REQUEST_DISPATCH_UNAVAILABLE\",\"message\":\"request was not dispatched\"}",
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("sequence-test-secret", "sequence-test");
+    const input: @import("../system_catalog/server_call.zig").Call = .{ .sql_sequence_mutate = .{
+        .admission = .{ .nonce = @splat(1), .head = 0 },
+        .incarnation = @splat(2),
+        .target = .{ .table = "counter" },
+        .namespace_id = 2,
+        .operation = .{ .create = .{ .options = .{} } },
+    } };
+    const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 0, .campaign_allowed = false };
+    var submitted = false;
+    try std.testing.expectError(error.RaftMutationRequestNotSent, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(!submitted);
+    executor.status = 500;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+    executor = .{ .body = "service unavailable" };
+    submitted = false;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, true, &submitted));
+    try std.testing.expect(submitted);
+}
+
 test "SQL policy publication HTTP preserves definite native refusal only with nonadmission evidence" {
     const a = std.testing.allocator;
     const Executor = struct {
@@ -6787,6 +6993,80 @@ test "metadata changefeed state transport validates replies and never replays un
     try std.testing.expectEqual(@as(usize, 6), executor.calls);
 }
 
+test "managed checkpoint authority retains the ordinary wire shape and rejects foreign metadata" {
+    const a = std.testing.allocator;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        metadata_group: []const u8 = "21",
+        incarnation: []const u8 = "0123456789abcdef0123456789abcdef",
+        discovery: bool = false,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
+            try authority.verify("checkpoint-secret", "checkpoint-issuer", .admin, request.body, @intCast(now), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqual(self.discovery, std.mem.indexOf(u8, request.body, "include_activation_intent") != null);
+            try std.testing.expect(std.mem.indexOf(u8, request.body, "\"activation\"") == null);
+
+            const headers = try alloc.alloc(http_common.Header, 2);
+            headers[0] = .{ .name = try alloc.dupe(u8, "x-antfly-catalog-metadata-group"), .value = try alloc.dupe(u8, self.metadata_group) };
+            headers[1] = .{ .name = try alloc.dupe(u8, "x-antfly-catalog-metadata-incarnation"), .value = try alloc.dupe(u8, self.incarnation) };
+            return .{ .status = 200, .headers = headers, .body = try alloc.dupe(u8, "{}") };
+        }
+    };
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    client.setting_authority_secret = "checkpoint-secret";
+    client.setting_authority_issuer = "checkpoint-issuer";
+    var input: Call = .{ .managed_checkpoint_authority = .{
+        .ticket = .{
+            .identity = .{ .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .node_id = 7, .store_id = 8, .root_incarnation = 17, .public_key = @splat(6) },
+            .metadata_group = 21,
+            .range_group = 401,
+            .reporter = 1,
+        },
+        .peer = 9,
+        .cohort = @splat(3),
+    } };
+    const reply = try client.readSystemCatalog("http://metadata.invalid", input, 25, null);
+    reply.deinit(a);
+    executor.discovery = true;
+    input.managed_checkpoint_authority.include_activation_intent = true;
+    executor.metadata_group = "22";
+    try std.testing.expectError(error.MetadataGroupMismatch, client.readSystemCatalog("http://metadata.invalid", input, 25, null));
+    executor.metadata_group = "21";
+    executor.incarnation = "1123456789abcdef0123456789abcdef";
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.readSystemCatalog("http://metadata.invalid", input, 25, null));
+}
+
+test "store report basis preserves the conflict only for the released unknown selector response" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 400,
+        body: []const u8 = "invalid catalog request",
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("report-basis-test-secret", "report-basis-test");
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .store_report_basis = 20 };
+    const uri = "http://metadata.invalid";
+    try std.testing.expectError(error.StoreReportBaseMismatch, client.readSystemCatalog(uri, call, 25, null));
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog(uri, .snapshot, 25, null));
+    executor.status = 403;
+    try std.testing.expectError(error.Forbidden, client.readSystemCatalog(uri, call, 25, null));
+    executor.status = 400;
+    executor.body = "InvalidCatalogName";
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog(uri, call, 25, null));
+    executor.status = 200;
+    executor.body = "null";
+    try std.testing.expectError(error.MetadataIncarnationUnavailable, client.readSystemCatalog(uri, call, 25, null));
+}
+
 test "metadata.lake index owner projection read negotiates older peers without weakening grants" {
     const a = std.testing.allocator;
     const authority = @import("../system_catalog/setting_authority.zig");
@@ -6806,7 +7086,9 @@ test "metadata.lake index owner projection read negotiates older peers without w
     client.setting_authority_secret = "owner-read-secret";
     client.setting_authority_issuer = "owner-read-issuer";
     const owner: @import("../system_catalog/server_call.zig").Call = .{ .lake_source_owner_read = 4 };
+    const writer: @TypeOf(owner) = .{ .native_primary_writer_resume_cut = 31 };
     try std.testing.expectError(error.UnsupportedOperation, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));
+    try std.testing.expectError(error.UnsupportedOperation, client.readSystemCatalog("http://metadata.invalid", writer, 25, null));
     const lock_types = @import("../system_catalog/lock_authority.zig");
     const scope: lock_types.Query = .{
         .incarnation = @splat(1),
@@ -6823,9 +7105,17 @@ test "metadata.lake index owner projection read negotiates older peers without w
     executor.body = "InvalidCatalogName";
     try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", .{ .sql_lock_read = combined }, 25, null));
     try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", writer, 25, null));
     executor.status = 403;
     try std.testing.expectError(error.Forbidden, client.readSystemCatalog("http://metadata.invalid", .{ .sql_lock_read = combined }, 25, null));
     try std.testing.expectError(error.Forbidden, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));
+    try std.testing.expectError(error.Forbidden, client.readSystemCatalog("http://metadata.invalid", writer, 25, null));
+    executor.status = 409;
+    executor.body = "RestoreJobFenced";
+    try std.testing.expectError(error.RestoreJobFenced, client.readSystemCatalog("http://metadata.invalid", writer, 25, null));
+    executor.body = "NativePrimaryRetired";
+    try std.testing.expectError(error.NativePrimaryRetired, client.readSystemCatalog("http://metadata.invalid", writer, 25, null));
+
     executor.status = 503;
     executor.body = "NotLeader";
     try std.testing.expectError(error.NotLeader, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));

@@ -63,6 +63,14 @@ capability-scoped connection:
 }
 ```
 
+Set `external_io.sse_kms_key_id` on an HTTPS S3 connection to request a
+specific KMS key for new objects. Use a full key ARN when writers and the
+bucket belong to different accounts. Antfly signs the encryption headers
+on single-object writes and when starting a multipart upload. Omitting the
+setting uses the bucket's encryption default. Changing the setting applies
+to future uploads. Keep recovery access to keys protecting retained versions.
+[PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html) · [CreateMultipartUpload](https://docs.aws.amazon.com/AmazonS3/latest/API/API_CreateMultipartUpload.html)
+
 The root location supplies defaults. Each lane can override `connection`,
 `bucket`, or `prefix`:
 
@@ -80,6 +88,23 @@ durability classes without duplicating clients unnecessarily.
 Connection bucket allowlists and prefix boundaries are validated at startup.
 Missing named connections, incompatible capabilities, malformed explicit
 environment overrides, and disallowed buckets fail closed.
+
+## TLS key exchange
+
+Set `ANTFLY_S3_TLS_KEY_EXCHANGE=require_hybrid` on each native process that
+reads or writes S3 objects to require TLS 1.3 with X25519MLKEM768 or
+SecP384r1MLKEM1024. Set `require_mlkem1024` when the endpoint supports
+SecP384r1MLKEM1024 and the deployment requires that group. For endpoints
+whose server certificate is issued directly by a locally trusted ML-DSA-87
+CA, `require_mlkem1024_mldsa87` also requires ML-DSA-87 server
+authentication. These minimums require HTTPS and certificate verification.
+Set `ANTFLY_S3_TLS_CA_FILE` to the absolute path of a PEM CA bundle for a
+private endpoint. The explicit bundle replaces the system roots for native
+S3 clients that use it. The default,
+`compatible`, offers hybrid groups and accepts classical handshakes.
+Restart existing processes after changing the policy. Qualify both
+backup and restore with the configured endpoint and verify the negotiated
+group in S3 data events. [AWS hybrid TLS](https://docs.aws.amazon.com/AmazonS3/latest/userguide/UsingEncryptionInTransit.PQ-TLS.html)
 
 ## Credentials
 
@@ -151,6 +176,1373 @@ for local development and controlled test environments.
 At minimum, a storage connection needs object read/write/list/delete access
 within its configured bucket and prefix. Narrow separate lane credentials when
 organizational or retention boundaries warrant it.
+
+### Verify an AWS deployment
+
+Run the following checks from the repository root with AWS CLI v2. On a fresh
+deployment and after node replacement, run the EBS check for each metadata
+and data instance. It enumerates every attached EBS volume, checks the KMS key
+and verifies the attachment to that instance. Save the JSON output with the
+deployment evidence. It records each volume ID, its EC2 device name and its
+observed KMS key ARN. Repeat `--key-arn` if the node
+uses different approved keys for data, logs or scratch. Check the host mount
+configuration separately for instance store, network filesystems and volumes
+outside EBS. [EC2 volume metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Volume.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs --instance-id "$INSTANCE" --key-arn "$VOLUME_KEY_ARN"
+```
+
+After restoring an EBS snapshot, check that EC2 records the retained snapshot
+as the source of the volume attached to the running recovery instance. The
+check compares the device reported by both EC2 APIs and rechecks the instance
+mapping before reporting success. Supply the
+snapshot owner's AWS account ID and the expected primary KMS key ARN for each
+resource. A replacement volume can have a different key. Run the command in
+the region of the snapshot used to create the volume. For a cross-region copy,
+use the copy's ID and owner. Save the JSON with the restore drill and open the
+database on the replacement instance to verify application recovery.
+[EC2 snapshot metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Snapshot.html) · [EC2 volume metadata](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_Volume.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs-restore --snapshot-id "$SNAPSHOT" --snapshot-owner "$BACKUP_ACCOUNT" \
+  --snapshot-key-arn "$BACKUP_KEY_ARN" --volume-id "$RESTORED_VOLUME" \
+  --volume-key-arn "$VOLUME_KEY_ARN" --instance-id "$RECOVERY_INSTANCE"
+```
+
+### Reconciling EBS keys before retirement
+
+Run the read-only `ebs-retirement` check for each AWS account and Region
+in the rollout. Supply the independently maintained version 1 inventory
+with top-level `version`, `account_id`, `region`, `volumes` and `snapshots`
+fields. Each volume entry has a `volume_id` and `kms_key_arn`. Each
+snapshot entry has a `snapshot_id`, `kms_key_arn`, and an optional
+`associated_kms_key_arns` list. Use full key ARNs and JSON `null` for an
+unencrypted resource. Include unattached volumes and owned snapshots in
+both standard and archive storage tiers. [Describe EBS volumes](https://docs.aws.amazon.com/cli/latest/reference/ec2/describe-volumes.html) · [Associated snapshot keys](https://docs.aws.amazon.com/ebs/latest/userguide/associated-kms-keys.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  ebs-retirement --account-id "$ACCOUNT_ID" --inventory "$EBS_RETENTION_INVENTORY" \
+  --retiring-key "$RETIRED_KEY_ARN"
+```
+
+The command matches the inventory to EC2 twice under the same audit
+identity. It includes service-managed volumes, checks all primary and
+associated snapshot keys, and checks the Region's default EBS key. It
+returns 1 when one or more listed keys are still required, and 2 when the
+evidence is incomplete or changes during the audit. Recycle Bin entries
+also return 2 because the listings do not expose enough key evidence.
+The command leaves those resources untouched. [EBS default keys](https://docs.aws.amazon.com/ebs/latest/userguide/encryption-by-default.html) · [Snapshot Recycle Bin metadata](https://docs.aws.amazon.com/cli/latest/reference/ec2/list-snapshots-in-recycle-bin.html) · [Volume Recycle Bin metadata](https://docs.aws.amazon.com/cli/latest/reference/ec2/list-volumes-in-recycle-bin.html)
+
+An exit status of 0 clears the selected keys for the verified EC2
+inventory. Reconcile copies in other accounts and Regions, AWS Backup
+vaults, S3 archives, and Antfly's internal key dependencies before
+retiring a key. Keep resource lifecycle and key policy changes paused
+while collecting the evidence and applying the decision. Separately run
+the recovery drill to verify that the replacement instance can open the
+restored database. [AWS Backup vaults](https://docs.aws.amazon.com/aws-backup/latest/devguide/backup-vaults.html)
+
+### Reconciling AWS Backup vault keys before retirement
+
+Run `backup-vault-retirement` against the account that owns the vaults,
+in every Region that holds retained copies. Supply an independently
+maintained version 1 inventory with `version`, `account_id`, `region`
+and `vaults`. Each vault entry has a `vault_arn`, `kms_key_arn` and
+a `recovery_points` list. Each point has a `recovery_point_arn` and
+its own `kms_key_arn`. Use full key ARNs and JSON `null` for an
+unencrypted recovery point or a point explicitly protected by an AWS-owned
+key with no exposed ARN. Include the configured key on empty vaults.
+[Vault metadata](https://docs.aws.amazon.com/cli/latest/reference/backup/describe-backup-vault.html) · [Recovery point metadata](https://docs.aws.amazon.com/cli/latest/reference/backup/list-recovery-points-by-backup-vault.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  backup-vault-retirement --account-id "$ACCOUNT_ID" --inventory "$VAULT_INVENTORY" \
+  --retiring-key "$RETIRED_KEY_ARN"
+```
+
+The audit lists owned vaults and recovery points twice and separately
+enumerates each composite parent's registered children. Standard and
+logically air-gapped vaults are covered. A restore-access vault is a view
+of the source vault. Record its `source_vault_arn`, a null key and an
+empty `recovery_points` list, and verify the source vault from its own
+account and Region. Vault types whose encryption evidence is unsupported
+leave the audit unverified.
+[Logically air-gapped vaults and restore views](https://docs.aws.amazon.com/aws-backup/latest/devguide/logicallyairgappedvault.html)
+
+The audit identity needs `backup:ListBackupVaults`,
+`backup:DescribeBackupVault`, and `backup:ListRecoveryPointsByBackupVault`.
+Pause and drain backup, copy and lifecycle work before taking the inventory.
+The command returns 0 when the verified owned-vault scope is clear of the
+selected keys, 1 when a vault or point still requires a selected key, and 2
+when evidence is incomplete or changes. Reconcile this report with the
+EBS audit, including associated snapshot keys, and record a restore
+drill under the production recovery identity before retiring a key.
+
+### Inspecting retained S3 versions
+
+Use the S3 check on a newly written object in each artifact, manifest, WAL,
+progress and catalog destination, and on a retained backup version. Supply the
+full KMS key ARNs recorded in the bucket configuration and object metadata.
+These can differ after rotation. The audit profile reads the bucket default.
+The recovery credentials read one byte of the pinned object version.
+Supply the recovery role's unique IAM `RoleId` from the deployment inventory.
+The verifier checks the assumed role before reading S3 and checks that the
+same session identity is still in use afterward. The report records the
+observed caller ARN, role ID, bucket owner, object key, version, ETag, and
+KMS key ARNs. Repeat for each replica destination. A full Antfly restore
+also tests archive integrity and application recovery keys.
+[IAM unique role identifiers](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_identifiers.html) · [S3 bucket encryption](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketEncryption.html) · [S3 object retrieval](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3 --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --object-key "$OBJECT" \
+  --version-id "$VERSION" --bucket-key-arn "$CURRENT_KEY_ARN" \
+  --object-key-arn "$RETAINED_KEY_ARN" --recovery-profile recovery \
+  --recovery-role-id "$RECOVERY_ROLE_ID"
+```
+
+From the recovery workload, use `--ambient-recovery` in place of
+`--recovery-profile` to exercise its credential chain. Keep the role ID
+check enabled. For a retained version, correlate the report with the
+CloudTrail GetObject data event using its exact recovery caller ARN and
+version ID. Pass the report's version to `s3-tls --recovery-version-id` so
+every matching read, including range requests and retries, must select
+the retained version. Use a fresh object key and supply logs for all
+attempts by the drill principals. The report lists additional attempts
+separately. Parts from an earlier upload get a TLS check but cannot
+satisfy the selected upload's part count.
+[CloudTrail data events for S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-logging-s3-info.html)
+
+### Restoring a retained portable backup
+
+Run `s3-restore` inside the isolated recovery workload with an encrypted
+scratch volume and the production recovery role. Colony supplies the S3
+version, ciphertext size and SHA-256 from the retained backup inventory.
+The operator supplies an Antfly binary, the archive recovery keyring,
+the destination Lite file keyring, and the expected digest for a known
+document from the backup. Compute the document digest from the trusted
+expected JSON object with Python's
+`json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`
+encoded as UTF-8.
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3-restore --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --object-key "$OBJECT" \
+  --version-id "$VERSION" --bucket-key-arn "$CURRENT_KEY_ARN" \
+  --object-key-arn "$RETAINED_KEY_ARN" --recovery-role-id "$RECOVERY_ROLE_ID" \
+  --archive-size "$ARCHIVE_BYTES" --archive-sha256 "$ARCHIVE_SHA256" \
+  --antfly "$ANTFLY_BIN" --archive-keyring "$ARCHIVE_KEYRING" \
+  --file-keyring "$LITE_FILE_KEYRING" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --document-key "$CANARY_KEY" --document-sha256 "$CANARY_SHA256"
+```
+
+The command authenticates the exact S3 version, restores its single-table
+AFE archive to an encrypted Lite file, and checks that the file requires
+its keyring and contains the expected document. It then scans the full
+closed file with the destination keyring and records the archive stream
+and file protection evidence. Both restore modes recheck the bucket key,
+pinned version metadata and original recovery IAM session. Mount distinct
+archive and destination keyring files directly. Changes to the staged
+archive or keyrings during the drill invalidate the result. Save the JSON report with
+the recovery drill. The command removes its staged files on exit.
+Use the separate cluster restore drill for native repositories and
+clustered recovery. Correlate the pinned S3 read and any KMS unwrap with
+the provider event checks when collecting post-quantum transport evidence.
+
+For S3 and GCS archive restores, `--timeout-seconds` covers provider
+checks, download and local recovery together. Size the budget for the
+largest archive and its verification probes. S3 retirement starts a fresh
+budget for each retained version. Blocking calls can delay timeout
+reporting, but the verifier rejects results returned after the deadline.
+
+### Recovering managed rows from a retained S3 archive
+
+Run `s3-managed-restore` from the deployed recovery workload for an
+embedded AFE archive with managed document fields or relational columns.
+Use the version, archive size and SHA-256 recorded at retention. The command
+authenticates that exact version, restores it into a temporary encrypted
+directory, and cold-opens it with the recovery directory keyring. It checks
+the ordinary and managed table inventory before reading protected rows.
+Use a compatible `antfly_embedded` SDK and native library. The operator
+secret file contains the raw authority secret of 32 to 4096 bytes.
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3-managed-restore --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" \
+  --object-key "$OBJECT" --version-id "$VERSION" \
+  --bucket-key-arn "$CURRENT_BUCKET_KEY" --object-key-arn "$RETAINED_OBJECT_KEY" \
+  --archive-size "$ARCHIVE_SIZE" --archive-sha256 "$ARCHIVE_SHA256" \
+  --recovery-role-id "$RECOVERY_ROLE_ID" --antfly "$ANTFLY_BIN" \
+  --archive-keyring "$ARCHIVE_KEYRING" --directory-keyring "$RECOVERY_DIRECTORY_KEYRING" \
+  --directory-owner "$RECOVERY_DIRECTORY_OWNER" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --managed-options "$HISTORICAL_AUTHORITY" --managed-operator-secret "$OPERATOR_SECRET_FILE" \
+  --checks "$RECOVERY_CHECKS"
+```
+
+Keep a trusted version 1 checks file with `version`, `tables` (managed
+table names), `ordinary_tables` (ordinary named tables, if present), and
+`probes`. Include a probe for each managed table. Each probe has `table`,
+`key`, `proof_file`, `public_sha256`, `decrypted_json_sha256`, and
+`private_columns_sha256`. The proof file contains the raw bytes of a
+short-lived read and decrypt proof issued by the enrolled authority.
+Its path can be relative to the checks file. Provide the expected digests
+independently of the downloaded archive. Hash JSON encoded as UTF-8 with
+sorted keys, ASCII escaping, and no whitespace between tokens. Set
+`private_columns_sha256` to null for a document, or to an object mapping
+each expected binary column name to the SHA-256 of its raw bytes. Include
+only columns authorized by that probe's proof. Distinct proofs can check
+different grants on the same row.
+
+The receipt records the pinned version, recovery identity, archive and
+checks digests, managed key dependencies, and the verified probe count.
+It omits proof contents and recovered values. A wrong digest, a proof
+that lacks decrypt permission, or changes to the recovery credentials
+invalidate the drill. Temporary recovery files are removed after each run.
+
+### Auditing portable backup versions before key retirement
+
+Run `s3-retirement` for each versioned S3 prefix dedicated to AFE
+archives, including replication destinations. Use a version 1 JSON
+inventory that Colony maintains from trusted backup records. Set the
+top-level fields `version`, `bucket`, `bucket_owner`, `prefix`, and
+`copies`. Use the AWS account ID as a string and a prefix that ends in
+`/`. Each entry in `copies` contains the exact `object_key`, immutable
+`version_id`, ciphertext `size_bytes`, lowercase hexadecimal `sha256`,
+and full SSE-KMS `kms_key_arn`. Include every readable data version,
+including versions behind a delete marker. Use an empty `copies` array
+only for a scope with no retained data versions. Keep writers, replication,
+policy changes, and lifecycle actions that affect the prefix paused while
+collecting evidence and until the retirement decision takes effect.
+[Amazon S3 version listing](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectVersions.html)
+
+The S3 audit records one entry in `latest_versions` for every listed key,
+including keys whose current version is a delete marker. Each entry
+contains `object_key`, `version_id` and the boolean `delete_marker`.
+Refresh older S3 retirement reports that lack this evidence before
+running fleet reconciliation. The inventory schema stays unchanged.
+
+Overlapping prefix audits in the same bucket must agree on each current
+object version. A missing current object in one scope also blocks
+retirement. For GCS this comparison uses live generations. For S3 it
+includes the latest delete markers. Retained versions behind a marker
+continue to count toward recovery key dependencies.
+
+Use an Antfly CLI that reports the authenticated `payload_format`. For
+an embedded archive containing managed tables, add `"format": "managed_afe"`,
+`tables` with all managed table names, `ordinary_tables` with any ordinary
+named tables, and `recovery_profile` to that archive's inventory entry.
+The profile comes from an independently trusted JSON file passed as
+`--managed-recovery-profiles`. Each named profile supplies
+`archive_keyring`, `options` and `operator_secret` file paths, absolute
+or relative to the profile file. Run the managed audit with a compatible
+`antfly_embedded` SDK and native library. Supply `--archive-keyring`
+when the inventory includes ordinary AFE entries.
+[Managed archive recovery profiles](backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+
+The audit profile needs permission to inspect bucket encryption and
+versioning and list all versions under the prefix. Run the command in the
+isolated recovery workload with encrypted scratch space. Its ambient
+role needs permissions to read each exact S3 version and decrypt it with
+the historical SSE-KMS and Antfly archive keys. Size encrypted scratch
+for the largest downloaded archive and its temporary restored database.
+[Amazon S3 versioned object reads](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+
+```sh
+python3 scripts/verify_aws_storage_encryption.py --region "$REGION" --profile audit \
+  s3-retirement --bucket "$BUCKET" --bucket-owner "$ACCOUNT_ID" --prefix "$ARCHIVE_PREFIX" \
+  --bucket-key-arn "$CURRENT_KEY_ARN" --inventory "$S3_RETENTION_INVENTORY" \
+  --recovery-role-id "$RECOVERY_ROLE_ID" --antfly "$ANTFLY_BIN" \
+  --archive-keyring "$ARCHIVE_KEYRING" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --retiring-key "$RETIRED_KEY_ARN" --retiring-archive-cipher xchacha20-poly1305
+```
+
+Select the keys, archive ciphers, or both that are under review. Use full
+KMS key ARNs and exact Antfly key IDs. The command compares the inventory
+to both S3 version listings and fully authenticates each pinned archive
+in between. For managed archives it cold-opens the restored database,
+verifies the exact table inventory, and checks the table file and field
+wrapping keys and file ciphers alongside the S3 and archive wrappers.
+It checks the bucket default key separately and rejects evidence if the
+inventory or recovery credentials change during the audit. Exit 0 means
+the verified prefix is clear of the selected dependencies, exit 1 means
+at least one dependency remains, and exit 2 means that the evidence is
+incomplete. Keep the JSON report with the retirement record. Continue
+to qualify restoration with `s3-restore` and reconcile the separate
+evidence for native repositories, local replicas, EBS snapshots, and
+other copies before retiring a key.
+
+### Reconciling retirement evidence across storage scopes
+
+For upgraded readers, pass `--require-key-descriptors`
+to `scripts/verify_retained_backup_keys.py`. Pin `"key_dependency_version": 1`
+on each applicable local, S3 or GCS archive scope in a version 3 or later
+plan. The pin makes a missing descriptor fail reconciliation. The verifier
+also checks any descriptor present without a pin. It compares the wrapping
+key and cipher against the flat report, verifies the role and scope, and
+checks the member against the independently expected directory owner
+or archive stream ID. Ordinary Raft snapshot descriptors cover the
+outer envelope. For retained Raft cohort snapshots, rotation
+captures and selections, the verifier checks every wrapper against its
+role and the corresponding member derived from the pinned artifact
+identity. For local physical generations and ordinary Raft state, each
+wrapper must match the pinned role and path, including repeated roles
+from different snapshot cuts. Managed primary evidence includes both the
+provider wrapping the file key and the provider wrapping the field key.
+The file descriptor binds the inner `scope_cipher` and the page suite
+revision. A partial set of descriptors fails even without a version pin.
+Keep the payload cipher checks independent.
+
+The descriptor covers the authenticated envelope. A provider key version
+can remain unknown for opaque IDs, and protected tables can have additional
+field and file keys. Always reconcile the complete inventory, including
+provider resources and any multi-key receipts, before retirement.
+
+For fleet key retirement, prepare a trusted JSON plan with `version: 3`, a UTC `not_before` and
+`valid_until`, and an explicit `scopes` array. Include every relevant EC2
+account and Region, owned backup vault inventory, Compute Engine project,
+S3 and GCS prefix, and local retention inventory. Keep the planned inventory digests independent of
+the reports. Collect each required report within the window using audit
+commands that emit the audit type, inventory digest and timestamps. Keep
+the files in a trusted evidence location. The verifier rechecks the plan,
+reports, inventories and any resume checkpoint after computing the decision.
+An expired window or a clock reading earlier than the preceding observation
+blocks clearance and publication of restart progress.
+
+Each scope has an `id`, `audit`, `scope`, `inventory`, `inventory_sha256`,
+`report`, `retiring_keys` and `retiring_archive_ciphers`. Both `inventory`
+and `report` are file paths and can be relative to the plan. Preserve the
+exact inventory bytes supplied to the auditor, including any final newline.
+Compute `inventory_sha256` from those bytes before collecting the report.
+Use an empty list for a target category that does
+not apply to that scope. Record the key identifiers used by that storage
+scope, including exact KMS ARNs and historical Antfly key IDs as applicable.
+
+Set the top-level `fleet_retiring_keys` array to the exact union of all
+scopes’ `retiring_keys` and any GCS `retiring_archive_keys`. Include at
+least one key. Use stable, unique IDs across the fleet and the same ID wherever a key is reused. The verifier
+checks every listed key against every verified inventory. For example,
+a local replica that still references a key selected only in an S3 scope
+blocks retirement even if both individual audits were clear.
+
+Version 3 recomputes each inventory digest and checks the report against
+the original list of retained resources. A report that omits a copy while
+repeating the right digest fails verification. The verifier compares
+EBS volume and snapshot keys, AWS Backup vault ownership and recovery
+point keys, S3 version metadata and managed table lists, and GCS
+generation identities including state and restore token. For local
+copies it checks references, formats, digests, destruction dispositions
+and recovery profile names. It also checks managed table names,
+native primary groups and physical Raft generation descriptors when
+applicable. Each retained Raft snapshot, selection, rotation capture and
+managed primary must match its inventory identity. The verifier checks
+directory artifact positions and envelope digests and reconciles each
+index control record with its committed WAL extents and segments. A
+missing member makes the scope unverified even if both the report and
+the inventory omitted it.
+
+Across local scopes, copies of the same directory envelope must agree
+on the owner, authenticated store ID and wrapping key ID. Conflicting
+reports make all scopes containing that envelope unverified. Different
+envelope digests for one store are expected after rewrapping. For native
+primary archives, the verifier compares each inner envelope digest, owner
+and wrapping key with other retained copies. The same primary inside two
+differently wrapped archives still requires the same historical key.
+Inventory
+each retained generation separately. Keep the inventories and reports
+stable through reconciliation.
+The verifier checks their file generations again before publishing the result.
+
+Rewrapping a directory can leave the same encrypted files under different
+envelopes. For identical WAL segments, manifest files, controls and index
+artifacts, the verifier compares the authenticated store ID, position,
+reported cipher evidence and index metadata across inventories. Matching
+controls must describe the same committed extents and segments. Keep the
+original and replacement envelope dependencies until each copy is retired.
+Empty WALs have no authenticated frames to compare and can occur in
+unrelated stores.
+
+For identical Raft artifacts, the verifier compares the inventory
+identity and the wrapping key assigned to each role and snapshot path.
+Reordering the entries is safe. Swapping keys between roles blocks
+retirement even when the set of key IDs stays the same. Copies of a
+native repository manifest must also agree on each member's path,
+content digest and stream ID. Across different manifests and independent
+local and S3 copies, identical encrypted blobs must agree on the stream
+ID, wrapping key and reported cipher. For managed archives this includes
+each table's reported file cipher. The verifier compares the cipher for
+each role in a standalone Raft artifact as well.
+
+Version 3 through 8 plans require local and S3 archive reports to include
+the authenticated stream ID in `object_id` as 32 lowercase hexadecimal
+digits. Rerun audits that predate this field and use the updated reports.
+Rewrapping can preserve the stream ID while changing the ciphertext.
+Keep both generations in the inventory as long as both are retained.
+
+For Compute Engine, add one `gcp-disk-retirement` scope per project to a
+version 3 through 8 plan. Use the
+[Compute Engine audit](backup-preflight.md#check-compute-engine-disks-and-snapshots-before-cloud-kms-retirement)
+and pin the SHA-256 digest of the exact report bytes as well as the independent
+inventory digest. The example shows the shape for a project with one region
+in its region listing. Include `global` and **every listed region**, including
+regions with zero snapshots. Obtain the expected region list independently
+of the audit. Set both policy flags to match the required audit options.
+
+```json
+{
+  "id": "tenant-a-compute",
+  "audit": "gcp-disk-retirement",
+  "scope": {
+    "project": "tenant-a",
+    "require_cmek": true,
+    "require_key_versions": true,
+    "completed_snapshot_scopes": ["global", "regions/us-west1"]
+  },
+  "inventory": "compute-inventory.json",
+  "inventory_sha256": "<SHA-256 of the inventory bytes>",
+  "report": "compute-retirement.json",
+  "report_sha256": "<SHA-256 of the report bytes>",
+  "retiring_keys": ["projects/123/locations/us/keyRings/r/cryptoKeys/data/cryptoKeyVersions/1"],
+  "retiring_archive_ciphers": []
+}
+```
+
+The verifier checks project-relative paths and immutable disk and snapshot
+IDs. It compares each reported key with all Cloud KMS retirement targets,
+including keys selected only in other projects or GCS scopes. A possible
+project ID versus project number alias blocks clearance. An instant snapshot
+or a missing snapshot scope also blocks clearance. This scope only verifies
+metadata. Versions 6 and 7 also require a separate restore receipt and
+mounted directory audit for every listed global and regional snapshot.
+
+For a version 3 through 8 local scope with destroyed copies, include
+`destruction_records` relative to the plan and pin the registry digest
+independently in `destruction_records_sha256`. The fleet verifier matches
+each destroyed copy and its confirmation time against the registry, then
+hashes the receipt relative to the registry directory. Keep both files
+stable until verification finishes. The local auditor still checks that
+the copy is physically absent.
+
+Use **version 4** to gate retirement on cold recovery of live directory
+stores as well. Keep the version 3 fields and add a top-level
+`voter_recovery` object. Its `roster` comes from the authoritative
+deployment inventory. Include every affected voter, even when a quorum
+alone could serve reads. Use a unique rollout ID for each rotation.
+The following fragment shows one voter in a cluster.
+
+```json
+{
+  "voter_recovery": {
+    "path": "operator-recovery.json",
+    "sha256": "<SHA-256 of the exact operator report bytes>",
+    "retained_directories": {"data-local": ["archived-wal-4", "offline-primary-7"]},
+    "roster": [
+      {
+        "cluster": "tenant-a-incarnation-9",
+        "voter": "4",
+        "rollout": "rotation-42",
+        "scope_id": "data-local",
+        "stores": {"primary-4": "table-next", "changes-4": "table-next"}
+      }
+    ]
+  }
+}
+```
+
+The keys in `stores` are local inventory references. Each must identify
+a live `directory_key` under a verified `directory_envelope_roots` path.
+The values are expected replacement wrapping key IDs.
+
+For versions 4 through 8, account for every surviving `directory_key` in
+every local inventory exactly once. Include live stores in the roster.
+Classify every other envelope in the trusted plan's `retained_directories`
+map, keyed by local scope ID. Each value is a nonempty list of inventory
+references for historical copies such as archived journals, offline disks
+and retained generations. Include scopes containing only retained copies.
+Omit the map when every directory envelope is live. A retained copy still
+counts toward key dependencies and must stay listed after rewrap until
+its destruction is independently confirmed. A QuePaxa history archive
+must be in the retained list even if its wrapping key matches a live
+voter's. Include its [sealed history replay evidence](backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
+in the local audit.
+
+The verifier rejects missing, duplicate, unknown or overlapping classifications.
+It checks root coverage even in scopes without live voters. A successful
+`fleet.voter_recovery` reports the number of recovered live stores in
+`store_count` and the number of retained envelopes in
+`retained_directory_count`. Check each key's dependency list separately.
+
+After the local audit, the operator must cold-start each affected voter
+with the replacement keys, check a direct local read, and verify quorum
+health before advancing. Collect a trusted JSON report with
+`version: 1` and a `voters` array. Each entry repeats the planned
+`cluster`, `voter`, `rollout` and `scope_id` strings and supplies these fields.
+
+| Field | Required evidence |
+| --- | --- |
+| `inventory_sha256` | Digest of the audited inventory for this scope |
+| `recovered_at` | UTC time in `YYYY-MM-DDTHH:MM:SSZ` format, at or after audit completion and within the plan window |
+| `cold_reopen`, `local_read`, `quorum_healthy` | All three must be JSON `true` |
+| `stores` | Map from each planned reference to an object with `store_id`, `envelope_sha256` and `wrapping_key_id` from the recovered envelope |
+
+Pin the operator report digest independently in the trusted plan. The
+report path is relative to the plan. Inspect `fleet.voter_recovery` for
+the recovery verdict. Missing voters, duplicate store identities or
+mismatched keys make the result unverified. A retained dependency still
+blocks retirement after every voter recovers. The verifier relies on
+the operator for actual recovery and the plan owner for correct classification.
+It cannot discover an entire storage location omitted from the trusted
+scope plan and all inventories.
+
+For a rolling rotation, include `rolling` under `voter_recovery` in the
+trusted plan (version 4 or later). Pin the digest of the authoritative
+membership export and the restart order for each cluster. List every
+consensus group with the quorum required to serve traffic throughout
+the restart. Each quorum must exceed half the group's voters and remain
+achievable with one voter offline. Use one rollout ID per cluster.
+
+```json
+{
+  "rolling": {
+    "tenant-a-incarnation-9": {
+      "membership_sha256": "<SHA-256 of the membership export>",
+      "order": ["4", "5", "6"],
+      "keyrings": {
+        "4": ["table-next", "wal-4-next"],
+        "5": ["table-next", "wal-5-next"],
+        "6": ["table-next", "wal-6-next"]
+      },
+      "groups": {
+        "catalog": {"voters": ["4", "5", "6"], "quorum": 2},
+        "shard-7": {"voters": ["4", "5", "6"], "quorum": 2}
+      }
+    }
+  }
+}
+```
+
+Use operator report version 2 with this plan. Keep the version 1 voter
+fields and add a `restart` object to each voter. For voter 4 it might
+look like this.
+
+```json
+{
+  "restart": {
+    "membership_sha256": "<same membership digest>",
+    "started_at": "2026-12-14T13:10:00Z",
+    "ready_before": ["4", "5", "6"],
+    "ready_during": ["5", "6"],
+    "ready_after": ["4", "5", "6"],
+    "available_keys": ["table-next", "wal-4-next"]
+  }
+}
+```
+
+For exact keyring verification, add a `keyrings` map beside `groups`
+in each rolling cluster plan. Use every voter ID exactly once.
+Before recommending the first restart, the verifier checks every pinned
+ring for all required store keys and rejects retiring or unresolved keys.
+The next step lists the exact `expected_available_keys`. Each restart
+receipt must report that set, including any approved shared keys.
+Omitting `keyrings` allows extra keys that pass the retirement checks.
+
+Record all available key identifiers, including Cloud KMS versions.
+Every planned replacement key must be available and every retiring
+key absent. Start after the corresponding audit completes. Record only
+voters continuously ready throughout the outage in `ready_during`.
+Stop if membership changes or any group loses quorum. Verify all voters
+ready before and after each restart. The next restart must begin
+strictly later than the preceding `recovered_at` in that cluster.
+
+After the last recovery, test a direct read on each voter again. Add a
+top-level `final` map to the report keyed by cluster. Each value must
+include the matching `membership_sha256` and `rollout`, a later UTC
+`verified_at`, and the full voter ID lists `ready` and `local_reads`.
+Check `fleet.voter_recovery.rolling` for cluster and group counts. The
+verifier checks operator evidence. The operator performs the restarts
+and health checks. Verification never changes or destroys keys.
+
+#### Resuming rolling recovery checks
+
+After rewrapping and auditing **all** planned voter stores, use
+`--rotation-progress` to verify the recovery sequence one restart at a time.
+The verifier reads evidence offline. The operator owns live membership
+and readiness checks, restart scheduling, durable checkpoints and cancellation.
+
+Start the version 2 voter report with `{"version":2,"voters":[],"final":{}}`.
+Pin its digest under `voter_recovery.sha256` in the trusted plan. All other
+evidence required by that plan version must already be present. On each
+update append completed voter receipts, then add each final cluster record
+after verifying all of its local reads. Refresh only the voter report digest
+in the plan through the trusted approval process.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress --checkpoint-out first.json "$PLAN"
+python3 scripts/verify_key_retirement_evidence.py --rotation-progress --resume-from first.json --checkpoint-out next.json "$PLAN"
+```
+
+**Exit 3** with status `rotation_progress` means the submitted evidence is
+consistent so far. Store each successful JSON result in trusted operator
+storage and pass the latest one to the next invocation. Use distinct files
+for input and output. Exit 2 means stop and investigate. Keep the previous
+checkpoint on failure. A progress report never authorizes key removal.
+
+Use `--checkpoint-out` in a trusted operator directory on a filesystem
+supporting hard links and directory sync. It creates a private file,
+syncs its contents, publishes the new name without replacing any existing
+file and syncs the directory. Before acknowledging publication it verifies
+the private file contents and confirms that the requested path still names
+the same file, even if the containing directory moved during sync.
+The JSON on stdout remains available.
+If the process is interrupted or the final sync fails, the new name may
+already exist. Continue from the last acknowledged checkpoint. Choose
+a fresh output name or repeat the same command with `--retry-checkpoint`.
+A retry checks the plan and current evidence again. It accepts an existing
+output only if it is a private, single-link file owned by the operator
+and its bytes match the recomputed progress exactly. It syncs the file
+and directory again and checks that the file did not change. A mismatch
+leaves the existing file untouched. The output must always be distinct
+from the resume input. Only accept a checkpoint after exit 3. Operators
+using a separate durable store can omit the flag and persist stdout
+after checking the exit status.
+
+Version 3 progress checkpoints include `voter_key_index`. Look up a
+successor wrapping key ID to see every live voter store that needs it.
+Each entry identifies the cluster, voter, inventory scope, copy reference,
+store ID and envelope digest. Resolve its zero-based `restart_index` in
+`clusters[cluster]`. If the index is below the length of `completed`, the
+matching `receipt_sha256` entry identifies the verified restart. Otherwise
+that voter is pending. The verifier rechecks the entire index on resume.
+Regenerate checkpoints from earlier PR builds using the approved plan and
+receipt history.
+
+Use `retirement_blockers.keys` to locate copies that still depend on
+each retiring key across scopes and `retirement_blockers.archive_ciphers`
+to locate uses of the ciphers selected in each scope. Each list names
+the audit scope and retained resource, including the version or generation
+for a cloud object. The verifier rechecks these lists on resume and at
+final verification. Even empty lists give no retirement approval during
+rotation. Use the full dependency manifest for all live and retained keys.
+
+Each cluster advances independently in its pinned order.
+
+| `next_check` | Operator action |
+|---|---|
+| `before_restart` | Reconcile any interrupted work on the indicated voter. Confirm current membership, readiness, successor keys and per-group quorum before starting or resuming the restart. |
+| `final_local_reads` | Verify readiness and direct reads on all voters, then pin the final record. |
+| `verify_retirement` | When every cluster reaches this stage, run full verification with the completed checkpoint. |
+
+The verifier checks the entire voter roster, including pending stores.
+It rejects gaps, lost quorums, overlapping restarts, changed receipts
+and rollback of a final record. The `rotation_sha256` binds the stable
+plan and scope audit digests. A changed plan or audit requires a new
+review. The checkpoint hashes cannot authenticate an untrusted checkpoint
+or establish which checkpoint is latest.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --resume-from "$COMPLETED_CHECKPOINT" --dependency-manifest "$PLAN"
+```
+
+Without `--rotation-progress`, the verifier checks every required recovery
+and demands an exact match to the supplied completed checkpoint.
+A retained dependency can persist throughout the restart sequence.
+Only the full check can return `verified_clear` (exit 0). A remaining
+dependency returns exit 1, and unverified evidence returns exit 2.
+
+#### Verifying retained backup recovery
+
+Use **version 5** when retiring keys for a fleet with live directory
+stores and retained local, S3 or GCS archives. Keep all version 4
+fields, including the voter recovery report.
+
+For a separate decision about retained archives alone, use **version 3**
+with `backup_recovery`. Pin the exact audit file digest as `report_sha256`
+on each scope alongside its inventory digest. Include only local backup
+formats, S3 versions or GCS generations. GCS requires per-generation
+`archive_recoveries`. Use an empty `directory_envelope_roots` list on
+local scopes. This plan checks the listed archives only. If a key also
+protects live voters or snapshots, include those scopes and their recovery
+reports in a version 5 or later plan before retiring the key.
+
+For either choice, add this top-level field to the trusted plan.
+
+```json
+{
+  "backup_recovery": {
+    "path": "backup-recovery.json",
+    "sha256": "<SHA-256 of the exact recovery report bytes>",
+    "recovery_identity": "tenant-a-recovery"
+  }
+}
+```
+
+After the corresponding inventory audit, restore each retained backup
+into an isolated target using the designated recovery identity. Restart
+the target from its restored storage and read known data. Record success
+only after checking the data against an independent expectation. Pin the
+completed report separately from the voter report. Its path is relative
+to the plan. A report for one local backup looks like this.
+
+```json
+{
+  "version": 1,
+  "recovery_identity": "tenant-a-recovery",
+  "copies": [
+    {
+      "scope_id": "data-local",
+      "inventory_sha256": "<SHA-256 of the local inventory>",
+      "source": {"ref": "retained-portable:1"},
+      "sha256": "<SHA-256 of the retained archive>",
+      "recovered_at": "2026-12-14T13:40:00Z",
+      "restored": true,
+      "cold_reopen": true,
+      "data_verified": true
+    }
+  ]
+}
+```
+
+For an S3 scope without pinned drills in a non-rolling plan, replace
+`source` with an object containing the exact `object_key`,
+`version_id` and `recovery_role_id` from the audited scope and version.
+Use the digest of the downloaded archive. For local copies, supply the
+inventory reference and digest for every retained `afe`, `managed_afe`,
+`native_primary_afe`, `aflite` and `native_repository` entry. One repository
+receipt covers a full restore from the named manifest and uses the
+manifest digest. Include separate observations for byte-identical
+copies. Exclude confirmed destructions. The verifier derives the required
+set from the audited inventories and rejects an empty set, duplicates,
+omissions, extra receipts and times outside the interval from audit
+completion through verification within the plan window.
+
+For every live signed `native_repository` in a plan with backup recovery, add
+`backup_recovery.native_probes` keyed by scope ID and then inventory
+reference. Use the same independently approved [native probe](backup-preflight.md#record-native-recovery-evidence)
+as the local controller. Resolve its report path relative to the fleet
+plan. The following example shows the additional field inside
+`backup_recovery`.
+
+```json
+{
+  "native_probes": {
+    "data-local": {
+      "signed:1": {
+        "report": "observations/signed-1.json",
+        "report_sha256": "<SHA-256 of the exact controller report bytes>",
+        "table_name": "recovered",
+        "idempotency_key": "restore-20261216-01",
+        "destination_primary_key_policy_id": "<32 lowercase hex digits>",
+        "manifest_policy_generation": 1,
+        "voters": ["metadata-1", "metadata-2", "metadata-3", "data-1", "data-2", "data-3"],
+        "document_key": "row",
+        "document_sha256": "<SHA-256 of the expected document>"
+      }
+    }
+  }
+}
+```
+
+The local receipt includes `native_report_sha256` for each such reference.
+Fleet reconciliation replays the controller report, compares the signed
+backup ID, policy generation and object count with the retention audit,
+and checks the server job timestamps against the audit and cold read.
+Synchronize the controller and server clocks. Re-run older audits that
+omit the backup ID and regenerate any summary-only native receipts.
+Omit `native_probes` when there are no live native repository copies.
+
+Inspect `fleet.backup_recovery` alongside `fleet.voter_recovery`. A missing
+or inconsistent recovery result makes all key decisions unverified.
+A successful restore that used an old key still leaves the dependency
+in force. Keep the key until every dependent copy has been replaced or
+retired and the inventories and recovery evidence have been refreshed.
+
+**Generating local recovery receipts**
+
+Run [the local recovery drill](../../scripts/verify_local_backup_recovery.py)
+under the designated recovery account after the inventory audit. Use an
+isolated encrypted scratch volume. The operator verifies the account and
+protects the plan, probes and report. The `recovery_identity` value records
+the operator's label. The script cannot attest the host identity.
+
+The plan below covers two retained backups. Use a probe for each live
+backup reference in every listed inventory. Supply the digest of the
+original inventory file from the audit. Resolve inventory and credential
+paths relative to this plan, and retained paths relative to each inventory.
+
+```json
+{
+  "version": 1,
+  "recovery_identity": "tenant-a-recovery",
+  "scopes": {
+    "data-local": {
+      "inventory": "inventory.json",
+      "inventory_sha256": "<approved inventory SHA-256>",
+      "probes": {
+        "nightly": {
+          "archive_keyring": "keys/archive.json",
+          "file_keyring": "keys/fresh-destination.json",
+          "document_key": "record",
+          "document_sha256": "<expected source SHA-256>"
+        },
+        "snapshot": {
+          "file_keyring": "keys/snapshot.json",
+          "document_key": "record",
+          "document_sha256": "<expected source SHA-256>"
+        }
+      }
+    }
+  }
+}
+```
+
+```sh
+python3 scripts/verify_local_backup_recovery.py local-drill.json \
+  --antfly "$ANTFLY_BIN" --scratch-dir "$RECOVERY_SCRATCH" \
+  --timeout-seconds 900 >local-recovery.json
+```
+
+The `afe` probe restores to a new encrypted Lite database. The `aflite`
+probe reads an isolated copy using the snapshot's file key. Both require
+a cold document read and a complete inspection. Compute the document
+digest with `recovery.drills.document_digest` on the independently known
+source object. For `managed_afe`, use `archive_keyring`, `directory_keyring`,
+`directory_owner`, `managed_options`, `managed_operator_secret` and `checks`
+instead of the Lite probe. Use the same checks file as for
+[managed S3 recovery](#recovering-managed-rows-from-a-retained-s3-archive).
+The drill checks the table inventory and a protected read per managed
+table after reopening.
+
+Only exit 0 produces a complete local report. Exit 2 withholds all
+receipts, including earlier successes. The timeout applies per copy.
+For a signed `native_repository`, provide the [cold restore observations](backup-preflight.md#record-native-recovery-evidence)
+from an isolated recovery controller. This command verifies that pinned
+report offline and preserves its original recovery timestamp. Standalone
+`native_primary_afe` archives still require a separate drill. Where additional
+scopes require receipts, combine the verified observations under the same
+recovery identity and pin the digest of the complete report before fleet
+verification.
+
+The verifier reads operator evidence offline. For a rolling rotation
+with backup recovery (versions 5–8), pin a successful restore report for
+every audited S3 version and GCS generation. Version 3 and later plans
+can also opt in per scope. The [GCS recovery procedure](backup-preflight.md#reconcile-gcs-archive-recoveries-with-fleet-keys)
+covers GCS generations. Soft-deleted generations block that check.
+
+For S3, run `s3-retirement` first. Then run `s3-restore` for each Lite
+archive or `s3-managed-restore` for each managed archive using the same
+recovery role. A new STS session for that role is permitted. Keep each
+successful JSON report intact and pin its digest in the corresponding
+`s3-retirement` scope. The example shows two retained versions.
+
+```json
+{
+  "archive_recoveries": [
+    {
+      "object_key": "vault/lite.afe",
+      "version_id": "version-one",
+      "document_sha256": "<expected canonical document digest>",
+      "report": "lite-restore.json",
+      "report_sha256": "<SHA-256 of lite-restore.json>"
+    },
+    {
+      "object_key": "vault/managed.afe",
+      "version_id": "version-two",
+      "managed_checks_sha256": "<SHA-256 of the trusted checks file>",
+      "probe_count": 2,
+      "report": "managed-restore.json",
+      "report_sha256": "<SHA-256 of managed-restore.json>"
+    }
+  ]
+}
+```
+
+Use the independently approved canary digest or checks file and probe
+count. The S3 inventory supplies the size, ciphertext digest, KMS key and
+table names. The audit and restore reports must include matching version 1
+key descriptors. Regenerate older reports that omit these fields or the
+restore timestamps. The verifier checks the recovery role, bucket owner,
+region, bucket default key, object version, archive identity, ciphers and
+managed table generations. It rejects missing or duplicate version reports.
+
+Omit those S3 versions from the generic backup report. If all backup
+copies have pinned cloud reports, keep the designated recovery identity
+and use `"copies": []`. The verifier reports `s3_archive_count` and
+`gcs_archive_count` separately from the generic `copy_count`.
+
+EBS, AWS Backup, Raft generations and individual
+directory artifacts remain in the dependency audit and require separate recovery drills. Version 5
+does not require individual restore receipts for those resources.
+
+Use **version 6** for Compute Engine snapshots, EBS snapshots or AWS
+Backup recovery points containing Antfly directory stores. A fleet may
+use either provider or both. Keep the version 5 fields
+and add a separate top-level pin for the snapshot report.
+
+```json
+{
+  "snapshot_recovery": {
+    "path": "snapshot-recovery.json",
+    "sha256": "<SHA-256 of the exact snapshot recovery report bytes>",
+    "recovery_identity": "tenant-a-snapshot-recovery"
+  }
+}
+```
+
+After the cloud inventory audit, restore each snapshot or recovery point
+to its own isolated location. Record the restore time. Before opening or
+rewrapping the restored stores, inventory the mounted copy and run the
+local retirement audit. Add a dedicated local scope for that copy to
+the plan, include all its directory roots and classify every surviving
+`directory_key` reference in that scope under
+`voter_recovery.retained_directories`. Each restore needs independent
+coverage. Use disjoint root paths for the restored copies and the live
+stores. Cold-open the restored data and verify a known read after the
+local audit. Include each copy once, even if two copies share a digest.
+
+```json
+{
+  "version": 1,
+  "recovery_identity": "tenant-a-snapshot-recovery",
+  "copies": [
+    {
+      "scope_id": "ebs-west",
+      "inventory_sha256": "<SHA-256 of the EBS inventory>",
+      "source": {"snapshot_id": "snap-0123456789abcdef0"},
+      "kms_key_arn": "<snapshot KMS key ARN>",
+      "associated_kms_key_arns": [],
+      "restored_at": "2026-12-14T13:30:00Z",
+      "local_scope_id": "mounted-snapshot-1",
+      "local_inventory_sha256": "<SHA-256 of the restored directory inventory>",
+      "recovered_at": "2026-12-14T13:40:00Z",
+      "restored": true,
+      "cold_reopen": true,
+      "data_verified": true
+    }
+  ]
+}
+```
+
+For Compute Engine, use the project audit's scope ID and inventory
+digest. Replace the AWS `source`, `kms_key_arn` and
+`associated_kms_key_arns` fields in each receipt with the following
+fields. Keep the restore timestamps, local scope, inventory digest
+and all three checks.
+
+```json
+{
+  "source": {
+    "project": "tenant-a",
+    "resource": "regions/us-west1/snapshots/replica-1",
+    "id": "1234567890123456789"
+  },
+  "kms_key_name": "projects/123/locations/us/keyRings/r/cryptoKeys/data/cryptoKeyVersions/2"
+}
+```
+
+For a global snapshot use `global/snapshots/NAME`. Preserve the immutable
+ID as a string and copy the exact audited Cloud KMS name, including any
+version. Use JSON null only when the audited resource uses Google-managed
+encryption and the plan permits it. Live disks remain in the provider
+inventory. Instant snapshots still block verification.
+
+For EBS copy the complete audited list of associated KMS key ARNs.
+For AWS Backup use the owning vault scope and inventory digest, set
+`source` to an object with `vault_arn` and `recovery_point_arn`, use the
+point's KMS key ARN and leave the associated list empty. Restore-access
+views require the source vault audit. Live EBS volumes remain in the
+provider key dependency inventory.
+
+Audit each restored directory before rewrapping keys. When the same
+snapshot appears in multiple inventories, including both EBS and AWS
+Backup, versions 6 through 8 compare every surviving inventory entry by format,
+payload SHA-256 and separate envelope SHA-256 when present. Each combination
+must appear the same number of times. Local references and inventory order
+can differ. Matching directory keys alone cannot establish that a WAL segment,
+index, checkpoint or artifact tree was restored. A mismatch blocks fleet
+clearance and preserves known key dependencies.
+
+Use disjoint paths for each restore, including repository roots, individually
+listed payloads and their envelopes. Resolve relative paths against the
+inventory directory and avoid parent traversal. A restored path cannot
+equal, contain or sit beneath a path in another local scope. By default the
+verifier compares paths offline. The operator must establish physical
+independence separately when the verifier cannot see the mounts.
+
+When all local inventories are accessible on one POSIX host, add
+`"verify_mounted_files": true` inside the trusted plan's `snapshot_recovery`
+object. Stop writers and keep the audited trees mounted and unchanged
+through verification. Use canonical absolute paths for coverage roots.
+Each local inventory's surviving files, envelopes and repository roots
+must also be accessible. Run the same fleet verifier against that plan.
+
+The verifier walks the local trees, including unlisted descendants, and
+compares device and inode numbers across scopes. It rejects symbolic links,
+special files, repeated directory identities, shared restore files and
+unaccounted hard links. Raft may retain multiple names for the same file
+inside one restore if the scan accounts for every link. The walk checks up
+to 2,097,152 files and directories in total. It rehashes each restored
+`directory.key`, requires an exact match to the audited envelope set and
+rehashes individually pinned payload files, including WAL and index files.
+For a native repository it checks the manifest and each referenced blob,
+rejecting unexpected members. Each hashed file must retain its identity
+through the read. After building the dependency index or verifying a
+rolling checkpoint, the verifier checks the physical roots and every
+observed file and directory generation again before issuing the decision.
+A replacement, removal or new directory entry invalidates the result.
+Keep the trees quiescent through the operation. This metadata check does
+not lock the mounts or provide an atomic filesystem snapshot.
+
+For `directory_primary_checkpoint` and `directory_index_checkpoint`, run the
+local inventory audit with a CLI that reports `run_ids` in authenticated
+manifest order. The order can differ from numeric and filesystem order.
+Mounted verification streams the encrypted files and recomputes the
+checkpoint digest using the envelope, manifest, run IDs and run digests.
+An index checkpoint also binds the LSM scope and index name. Reaudit old
+reports missing `run_ids` before requesting mounted verification, even for
+a checkpoint with no runs. Offline reconciliation remains available for
+older reports.
+
+For `artifact_root` and `pgwire_spool`, the scan recomputes the native
+inventory digest over relative paths and ciphertext digests, including
+the envelope, empty lock and operational metadata. It checks the pinned
+envelope digest, file count and total physical bytes. Include every root
+under a restored tree in the local inventory. Unlisted artifact keys
+block retirement. Keep the independent recovery read in every drill.
+
+An ordinary Raft audit covers `raft-log`, `managed-apply` and `snapshots`.
+Inventory the primary, rotation captures and physical generations separately.
+Mounted verification replays the native generation digest in byte order
+by relative path, including member sizes and file digests. It excludes
+only the operational lock paths excluded by the native audit. Rotation
+captures bind `rotation.json`, `cohort.manifest`, `projection.afe` and
+`primary.afe` in that order. The scan also rehashes individual managed
+primaries, cohort snapshots, selections and lake cache envelopes.
+An unlisted `encrypted-v1/lake-range.key` blocks clearance.
+
+Check `fleet.snapshot_recovery.mounted_files` for `checked_entries`,
+`verified_envelopes` and `verified_payloads`. The report also includes
+`verified_checkpoints`, `verified_artifact_roots`, `verified_raft_generations`
+and `verified_rotation_captures` for the corresponding inventories.
+A failed scan blocks retirement and withholds the dependency manifest. A successful scan establishes local filesystem
+identity only. The operator must still verify the provider volume,
+attachment and snapshot provenance, including any storage shared beneath
+the filesystem.
+
+Versions 6 and 7 require at least one snapshot or recovery point. If there are
+no local backup payloads or S3 versions, pin an empty `copies` array in
+the separate backup report. In that case `fleet.backup_recovery.status`
+is `not_applicable`. Check `fleet.snapshot_recovery` for the verified
+copy and directory envelope counts. A missing drill blocks all keys.
+Successful drills still preserve dependencies on both provider keys
+and database keys found inside the restored copies. The operator is
+responsible for the actual cloud restore, the provenance of each mounted
+copy, and the read result. The verifier checks the supplied evidence
+offline and never disables keys.
+
+#### Fleet dependency manifest
+
+To inventory observed keys across a fleet, use a plan of version 3 or
+later and request the version 1 dependency manifest. Each scope must pin
+an independent inventory. Keep the JSON with the approved plan and reports
+because it contains resource names and key identifiers.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py --dependency-manifest "$TRUSTED_RETIREMENT_PLAN"
+```
+
+Read the top-level `status` before using `dependency_manifest`. Both
+`verified_clear` (exit 0) and `retirement_dependency` (exit 1) include the
+manifest. An `unverified` result (exit 2) withholds it. A dependency
+blocks retirement even when its inventory is complete.
+
+- Match `plan_sha256` to the approved plan. Each element of `scopes`
+  carries its ID, audit type, inventory digest, report digest and resources.
+  Use the scope ID to look up the original account, bucket or repository.
+- Each resource lists observed `components`, including keys outside the
+  retirement list. Preserve repeated key references across roles and
+  members. A single S3 object version can require the provider key, an
+  archive key and separate file and field keys for each managed table.
+  An empty component list indicates no named key was observed.
+- To find all copies requiring a key, look up its `key_reference` and
+  `key_version` in `dependency_manifest.key_index`. A null version means
+  the evidence did not identify a version. Each entry in `resources`
+  identifies a scope by `scope_id`, a zero-based `resource_index` within
+  that scope and zero-based `component_indices` within the resource.
+  Resolve these positions only against the same manifest. Copies with
+  identical digests still have separate entries. Older v1 manifests may
+  omit the index, in which case scan every scope's components.
+- Use each component's `matched_retiring_keys` to identify which roles
+  require action. For example, two table field keys in one archive can
+  both match the same target. The fleet verdict counts the archive once
+  for that target. A versioned Cloud KMS reference can match both its
+  exact version and its parent key. An empty match list says only that
+  this use did not match a target in the approved plan.
+- Cloud KMS components separate the key family and version. Application
+  key references retain their exact spelling. An object generation, Raft
+  index or envelope revision never supplies a missing key version.
+  `envelope` contains the authenticated descriptor when available. Pin
+  `key_dependency_version` to 1 on eligible scopes to require descriptors.
+- When the plan verifies voter recovery, every audited directory key
+  carries `directory_use`. For `live_voter`, match the `voter_recovery`
+  report digest, cluster, voter, rollout and store ID to the restart
+  observation. The envelope digest is the resource's `sha256`.
+  `recovered_at` records that voter's cold reopen. Rolling plans also
+  record the pinned `membership_sha256` and the cluster's final
+  `verified_at` time after all voters passed their local reads.
+  A `retained` directory still contributes its key dependencies. The
+  classification alone says nothing about whether it was restored.
+- With artifact recovery enabled, each filesystem artifact root and
+  PostgreSQL wire replication spool has an `artifact_recovery` link.
+  Use its `report_sha256` and `recovered_at` with the scope ID, reference
+  and content digest to locate the verified cold-open observation.
+  Mirrors have separate observations even when they share a digest.
+- `provider_only` marks scopes without an application audit. For GCS,
+  include generation restore receipts to collect application keys. For
+  volume snapshots, each verified restored directory scope includes
+  `restored_from`. Match its `scope_id` and `resource` to the provider
+  scope and resource. Check `snapshot_recovery_sha256` against the
+  pinned report. The `restored_at` and `recovered_at` times bracket
+  the local inventory audit. The local components identify database keys
+  inside that snapshot.
+- A null `cipher_scope_complete` means the audit selected keys only.
+  `directory_ciphers` lists aggregate suites without assigning them to
+  individual keys. Component `recovery_checks` describe required backup
+  checks. Consult the fleet recovery results for evidence they passed.
+- A resource with a verified backup receipt carries a `backup_recovery`
+  object. Match its `report_sha256` to the pinned report. For method
+  `backup_recovery`, find the observation by scope ID and local reference
+  or S3 object key and version. Its `recovered_at` is the observation time.
+  Signed native receipts include a nested `native_restore` link with the
+  controller report digest, restore job ID, verifier policy generation
+  and destination primary key policy ID. The nested digest identifies
+  the cold restart observations. The outer digest identifies the
+  aggregate fleet recovery report.
+  For `gcs-restore`, `s3-restore` and `s3-managed-restore`, match the
+  generation or version in the scope's archive recovery pins. The time is
+  the drill's completion time. On GCS the link is on the application
+  resource, alongside the archive digest. For Lite drills,
+  `lite_restore.documents` counts documents verified by a full scan.
+  For managed drills, compare `managed_restore.checks_sha256` and
+  `verified_probe_count` with the approved checks file and its probe count.
+  The same object reports `managed_table_count` and `ordinary_table_count`.
+  A probe verifies selected values. It does not establish that every row
+  was read. Older manifests can omit these details. A temporary destination
+  file from a restore drill does not add a retained key dependency.
+  A missing link gives no evidence of recovery. Older inventory-only
+  plans can still list the resource without one. Identical ciphertext at
+  two locations requires a separate observation for each location.
+
+The manifest covers the plan's observed resources. A missing scope or
+unlisted copy cannot be ruled out from the manifest alone.
+
+#### Recovering filesystem artifacts and replication spools
+
+Use **version 7** when the fleet also retains encrypted filesystem
+artifact roots or logical replication spools. Keep the version 6 fields
+and add the following pin. Plans using versions 3 through 6 can add the
+same pin independently, including deployments without volume snapshots.
+
+```json
+{
+  "artifact_recovery": {
+    "path": "artifact-recovery.json",
+    "sha256": "<SHA-256 of the exact recovery report bytes>",
+    "recovery_identity": "tenant-a-recovery"
+  }
+}
+```
+
+After the local inventory audit, restore each surviving `artifact_root`
+and `pgwire_spool` copy into a separate, isolated directory. Leave writers
+stopped. Create a trusted mount file with one entry per local scope that
+contains these roots. Use the scope IDs and inventory digests from the
+retirement plan and the copy references from each inventory. Paths are
+absolute or relative to the mount file.
+
+```json
+{
+  "version": 1,
+  "scopes": {
+    "data-local": {
+      "inventory": "inventory.json",
+      "inventory_sha256": "<SHA-256 of the exact inventory bytes>",
+      "roots": {
+        "previous-index": {
+          "path": "/restored/index-old",
+          "keyring": "/run/keys/index-old.json"
+        },
+        "current-index": {
+          "path": "/restored/index-current",
+          "keyring": "/run/keys/index-current.json"
+        },
+        "cdc": {
+          "path": "/restored/spool",
+          "keyring": "/run/keys/spool.json"
+        }
+      }
+    }
+  }
+}
+```
+
+Under the recovery identity, run the following command. Write its output
+outside the restored directories. Only pin the output after a successful
+exit.
+
+```sh
+python3 scripts/verify_artifact_recovery.py mounts.json \
+  --antfly /usr/local/bin/antfly --recovery-identity tenant-a-recovery \
+  > artifact-recovery.json
+```
+
+The command runs the appropriate [root verification command](backup-preflight.md#filesystem-artifact-and-logical-replication-roots)
+on every restored copy, with a default limit of 64 GiB and a 300-second
+CLI timeout per root. Use `--max-input-bytes` and `--timeout` to adjust
+these limits. It rejects reused directories and missing or extra root
+references. If an original directory is visible to the recovery host,
+the verifier also compares its device and inode against every restored
+directory to detect bind mounts of the original.
+
+Restore each file with its own inode. Every regular file in a restored
+tree must have a link count of one, including the envelope and lock files.
+The verifier checks this during the initial scan and again before emitting
+the report. Avoid hard-link copies such as `cp -al`. Ordinary retention
+audits still count shared files as key dependencies. Exit 2 means
+verification failed. Discard the output and correct the recovery inputs
+before retrying.
+
+Include one row per scope and copy reference, even for identical mirrors.
+Pin the completed report relative to the plan. The verifier checks its
+identity and digest, audit times, inventory pins, tree and envelope hashes,
+namespace, wrapping key, cipher counts and sizes. Empty, missing, stale or
+inconsistent evidence marks all fleet keys unverified. A successful drill
+keeps dependencies on older keys visible in `fleet.keys`. Check
+`fleet.artifact_recovery.copy_count` against the expected copy count.
+
+The operator establishes the identity and provenance of each restored
+mount. This includes verifying isolation from inaccessible source roots
+and accounting for shared storage underneath filesystem snapshots or
+clones. The offline verifier relies on those attestations. A successful
+file scan alone cannot establish query results or replication progress.
+
+#### Checking retained standby verifiers
+
+Use **version 8** for a fleet that requires the version 7 checks and
+retains metadata checkpoints with store-root enrollments. Versions 3
+through 7 can opt into the same check independently. Add this field to
+the trusted retirement plan. List every retained seed reference once.
+Obtain that roster independently from the retained seed catalog.
+
+```json
+{
+  "standby_recovery": {
+    "path": "retained/standbys.json",
+    "sha256": "<SHA-256 of the inventory file>",
+    "antfly_sha256": "<SHA-256 of the approved Antfly executable>",
+    "refs": ["orders-2026-12-14"]
+  }
+}
+```
+
+Keep the pinned inventory relative to the plan. Resolve checkpoint and
+archive paths relative to the inventory file. At trusted capture time,
+record the original `standalone_metadata.sha256` from `TOPOLOGY.json`.
+Use the [public verifier archive command](../../zig/ENCRYPTION.md#archiving-public-verifiers-for-a-metadata-standby-checkpoint)
+to obtain the archive digest and counts. Use lowercase hexadecimal
+SHA-256 values throughout. For example, a seed with one hybrid enrollment
+would have the following inventory.
+
+```json
+{
+  "version": 1,
+  "copies": [
+    {
+      "ref": "orders-2026-12-14",
+      "checkpoint": "orders/content/standalone-metadata.bin",
+      "checkpoint_sha256": "<trusted original checkpoint SHA-256>",
+      "archive": "verifiers/orders.afver",
+      "archive_sha256": "<archive output_sha256>",
+      "enrollments": 1,
+      "pq_verifiers": 1
+    }
+  ]
+}
+```
+
+Mount the copies read-only on an encrypted recovery host. Keep the
+approved executable in a trusted, immutable location. Supply its path
+explicitly on each reconciliation, including rotation progress and resume.
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN" \
+  --antfly "$ANTFLY_BIN" --dependency-manifest
+```
+
+Inspect `fleet.standby_recovery`. Each reference requires distinct files.
+The verifier checks the pinned executable and archive, then streams the
+checkpoint through `verify-checkpoint-verifiers`. The result must match
+the original digest, current size and both enrollment counts. Even a
+recoverable absence blocks clearance when `restored_rows` is nonzero.
+Repair into a new file and validate the complete seed before submitting
+fresh evidence. The check cannot discover seeds omitted from the plan,
+prove independent storage failure domains, or replace a restore and
+promotion drill. Continue to audit the volumes and backup objects holding
+these files for their encryption key dependencies.
+
+#### Earlier plan versions
+
+Version 2 plans omit the `inventory` path. They retain the fleet key check
+and trust the auditor’s assertion of inventory coverage. Version 1 plans
+check only each scope’s own targets and remain available for cipher-only
+reviews. Neither version can clear a `native_repository` entry. Use
+version 3 or later with a pinned inventory and [complete repository
+coverage](backup-preflight.md#check-full-repository-coverage) for those
+entries, including a root whose last manifest was destroyed. Plans with
+`backup_recovery` also check signed restore observations. Cipher targets remain specific
+to each scope in all versions.
+
+Inspect `fleet.keys` for dependencies and unresolved references by key
+and `fleet.unverified_scopes` for gaps. A scope’s `audit_status` preserves
+its original verdict when fleet reconciliation changes it. Require an
+overall clear result before proceeding. The verifier cannot discover
+omitted scopes or identify the same key under unrelated IDs.
+
+| Audit | Required scope fields |
+| --- | --- |
+| `ebs-retirement` or `backup-vault-retirement` | `account_id`, `region`, and expected `audit_principal` ARN |
+| `s3-retirement` | `bucket`, `bucket_owner`, `region`, `prefix`, and expected `recovery_role_id` |
+| `gcs-retirement` | `project_number`, `bucket` and `prefix` from the [GCS generation audit](backup-preflight.md#audit-retained-gcs-generations-before-retiring-a-cloud-kms-key) |
+| `gcp-disk-retirement` | `project`, `require_cmek`, `require_key_versions`, `completed_snapshot_scopes` and a separate `report_sha256` on the entry |
+| `retained-backup-keys` | `repository_roots` and `directory_envelope_roots`, each with the expected absolute paths or an empty list |
+
+```sh
+python3 scripts/verify_key_retirement_evidence.py "$TRUSTED_RETIREMENT_PLAN"
+```
+
+The command verifies the scope, inventory digest, targets and audit
+timestamps for each report. For local copies it recalculates dependencies
+from reported wrapper IDs, cipher suites and component counts. It checks
+Raft wrapper roles and paths, native repository object counts, and
+destruction receipts against the report's completion time. Local scopes
+also accept `chacha20-poly1305` for historical runs and manifest frames.
+Incomplete native cipher coverage can establish a dependency but cannot
+clear a copy. A contradiction between the components and the reported
+status makes the scope unverified. This check requires trusted reports
+and does not authenticate the stored bytes a second time.
+
+For each managed S3 archive, it checks that
+the file and field wrapping keys cover every managed table in the
+inventory exactly once. A restore-access vault requires an owning-vault
+report covering the same target keys. Exit 0 means all
+planned scopes are clear, 1 means a verified dependency remains, and 2
+means some evidence is missing, stale, inconsistent or changed during
+reconciliation. The JSON includes the plan and report digests and
+preserves each scope's result. Keep the inventories, reports, plan and
+verifier output together. The scope plan and reports come from trusted sources. This
+reconciliation complements production recovery drills and applies only
+to the scopes listed in the plan.
 
 ## Running
 

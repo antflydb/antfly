@@ -48,6 +48,13 @@ pub const Descriptor = struct {
     restore_ha_replay: bool = false,
     table_storage: ?@import("antfly_local_sources").common_table_storage.Settings = null,
     restore: ?@import("restore_identity.zig").Identity = null,
+
+    pub fn requireRaftLocalPrimary(self: Descriptor) !void {
+        if (self.table_storage) |settings| {
+            try settings.requireServerPrimaryAvailable();
+            if (settings.engine != .local) return error.InvalidReplicatedBatch;
+        }
+    }
 };
 
 pub fn cloneInitialRange(alloc: @import("std").mem.Allocator, range: ?@import("antfly_local_sources").storage_byte_range.ByteRange) !?@import("antfly_local_sources").storage_byte_range.ByteRange {

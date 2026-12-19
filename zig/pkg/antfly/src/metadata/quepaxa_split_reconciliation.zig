@@ -64,10 +64,10 @@ pub const Reconciler = struct {
         const intents = try group.store.listShardPlacementIntents(a, cut.group, record.source_group_id);
         const source = (try admittedAssignment(a, group.store, cut.group, record.source_group_id, null, intents)) orelse return;
         const table = record.table_contract.table_id;
-        if (source.genesis.table_id != table or source.genesis.members.len != 3) return;
+        if (source.genesis.table_id != table or !placement.supportsHostedVoterCount(source.genesis.members.len)) return;
 
         const source_voters = try activeVoters(a, group.store, cut.group, source.genesis);
-        if (countVoters(source_voters) < 2) return;
+        if (countVoters(source_voters) < majority(source_voters.len)) return;
         const observation = (try observeSource(client, source_voters, record)) orelse return;
         const status = observation.value.status;
         const decision = controller.planSplit(record, observation.value);
@@ -80,12 +80,12 @@ pub const Reconciler = struct {
         const destination_voters = if (needs_destination) voters: {
             const destination_intents = try group.store.listShardPlacementIntents(a, cut.group, record.destination_group_id);
             const destination = (try admittedAssignment(a, group.store, cut.group, record.destination_group_id, reservation, destination_intents)) orelse return;
-            if (destination.genesis.table_id != table or destination.genesis.members.len != 3 or
+            if (destination.genesis.table_id != table or destination.genesis.members.len != source_voters.len or
                 !std.meta.eql(destination.genesis.split_reservation, @as(?placement.SplitReservation, reservation))) return;
             const voters = try activeVoters(a, group.store, cut.group, destination.genesis);
-            if (countVoters(voters) < 2) return;
+            if (countVoters(voters) < majority(voters.len)) return;
             break :voters voters;
-        } else @as([3]?Voter, @splat(null));
+        } else &.{};
 
         if (decision.next_phase == .finalizing or status.phase == .finalized) {
             if (source.source_epoch != null) {
@@ -96,7 +96,7 @@ pub const Reconciler = struct {
             }
             // Enroll before the source can finalize so a surviving metadata
             // quorum can publish even if one voter later becomes unavailable.
-            try group.ensureSplitCutoverReady(source.source_epoch);
+            try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
             const floor = topology.lake_index_catalog_version;
             const activation = try group.store.topologyActivation(cut.group);
             if (activation == null or activation.?.version < floor) {
@@ -139,8 +139,8 @@ pub const Reconciler = struct {
             .sequence = status.dest_delta_sequence,
             .source_epoch = source.source_epoch,
         };
-        const source_quorum = (try collect(client, source_voters, .{ .scope = scope, .role = .source })) orelse return;
-        const destination_quorum = (try collect(client, destination_voters, .{ .scope = scope, .role = .destination })) orelse return;
+        const source_quorum = (try collect(a, client, source_voters, .{ .scope = scope, .role = .source })) orelse return;
+        const destination_quorum = (try collect(a, client, destination_voters, .{ .scope = scope, .role = .destination })) orelse return;
         const bytes = try std.json.Stringify.valueAlloc(a, cutover.Command{
             .scope = scope,
             .source = source_quorum,
@@ -180,7 +180,7 @@ pub fn admitAutomatic(group: anytype, work: jobs.WorkToken, client: *ApiHttpClie
     var arena = std.heap.ArenaAllocator.init(planner.alloc);
     defer arena.deinit();
     const source = (try admittedAssignment(arena.allocator(), group.store, cut.?.group, admission.record.source_group_id, null, snapshot.placement_intents)) orelse return;
-    try group.ensureSplitCutoverReady(source.source_epoch);
+    try group.ensureSplitCutoverReady(source.source_epoch, source.genesis.members.len);
     const entropy: std.Random.IoSource = .{ .io = group.peer.io };
     const receipt = try group.publishWorkAfter(work, cut.?, entropy.interface().int(u128) | 1, .{ .admit_split_transition = .{
         .expected_source_epoch = admission.expected_source_epoch,
@@ -210,7 +210,12 @@ fn MedianLookup(comptime Group: type) type {
                 reserved.deinit();
                 return null;
             }
-            if (source.genesis.members.len != 3) return null;
+            const count = source.genesis.members.len;
+            if (!placement.supportsHostedVoterCount(count) or (count == 5 and !self.group.allow_five_voter_shards)) return null;
+            const table = for (snapshot.tables) |table| {
+                if (table.table_id == source.genesis.table_id) break table;
+            } else return null;
+            if (table.desired_replica_count != count) return null;
             const voters = try activeVoters(arena.allocator(), self.group.store, metadata_group, source.genesis);
             if (source.source_epoch != null and !try readinessQuorum(self.client, group_id, voters, source.readiness(self.cut))) return null;
             for (voters) |candidate| {
@@ -251,9 +256,10 @@ fn admittedAssignment(a: std.mem.Allocator, store: anytype, group: u64, shard: u
     return null;
 }
 
-fn activeVoters(arena: std.mem.Allocator, store: anytype, group: u64, genesis: placement.Genesis) ![3]?Voter {
-    var result: [3]?Voter = @splat(null);
-    for (genesis.members, &result) |member, *voter| {
+fn activeVoters(arena: std.mem.Allocator, store: anytype, group: u64, genesis: placement.Genesis) ![]const ?Voter {
+    const result = try arena.alloc(?Voter, genesis.members.len);
+    @memset(result, null);
+    for (genesis.members, result) |member, *voter| {
         const header = (try store.readStore(arena, group, member.store_id, false)) orelse continue;
         if (header.store_id == member.store_id and header.node_id == member.node_id and
             header.replica_root_incarnation == member.root_incarnation and
@@ -263,13 +269,17 @@ fn activeVoters(arena: std.mem.Allocator, store: anytype, group: u64, genesis: p
     return result;
 }
 
-fn countVoters(voters: [3]?Voter) usize {
+fn majority(count: usize) usize {
+    return count / 2 + 1;
+}
+
+fn countVoters(voters: []const ?Voter) usize {
     var count: usize = 0;
     for (voters) |voter| count += @intFromBool(voter != null);
     return count;
 }
 
-fn readinessQuorum(client: anytype, group: u64, voters: [3]?Voter, request: cutover.Readiness) !bool {
+fn readinessQuorum(client: anytype, group: u64, voters: []const ?Voter, request: cutover.Readiness) !bool {
     var ready: usize = 0;
     for (voters) |candidate| {
         const voter = candidate orelse continue;
@@ -279,7 +289,7 @@ fn readinessQuorum(client: anytype, group: u64, voters: [3]?Voter, request: cuto
             error.Canceled, error.Cancelled, error.OutOfMemory => return err,
             else => false,
         }) ready += 1;
-        if (ready == 2) return true;
+        if (ready == majority(voters.len)) return true;
     }
     return false;
 }
@@ -289,7 +299,7 @@ const SourceObservation = struct {
     value: transitions.SplitObservation,
 };
 
-fn observeSource(client: anytype, voters: [3]?Voter, record: transitions.SplitTransitionRecord) !?SourceObservation {
+fn observeSource(client: anytype, voters: []const ?Voter, record: transitions.SplitTransitionRecord) !?SourceObservation {
     for (voters) |candidate| {
         const voter = candidate orelse continue;
         const reply = client.fetchGroupShardObserveSplit(voter.endpoint, record.source_group_id, record) catch |err| switch (@as(anyerror, err)) {
@@ -301,8 +311,9 @@ fn observeSource(client: anytype, voters: [3]?Voter, record: transitions.SplitTr
     return null;
 }
 
-fn collect(client: anytype, voters: [3]?Voter, request: cutover.Request) !?cutover.Quorum {
-    var seen: [3]cutover.Observation = undefined;
+fn collect(a: std.mem.Allocator, client: anytype, voters: []const ?Voter, request: cutover.Request) !?cutover.Quorum {
+    var seen: [placement.max_hosted_voters]cutover.Observation = undefined;
+    const needed = majority(voters.len);
     var count: usize = 0;
     for (voters) |candidate| {
         const voter = candidate orelse continue;
@@ -311,12 +322,16 @@ fn collect(client: anytype, voters: [3]?Voter, request: cutover.Request) !?cutov
             else => continue,
         };
         reply.receipt.verify(request.scope, request.role, reply.cut, voter.member) catch continue;
-        for (seen[0..count]) |previous| {
-            if (reply.receipt.node_id != previous.receipt.node_id and std.meta.eql(reply.cut, previous.cut))
-                return .{ .cut = reply.cut, .receipts = .{ previous.receipt, reply.receipt } };
-        }
         seen[count] = reply;
         count += 1;
+        var matching: [majority(placement.max_hosted_voters)]cutover.Receipt = undefined;
+        var matched: usize = 0;
+        for (seen[0..count]) |previous| {
+            if (!std.meta.eql(reply.cut, previous.cut)) continue;
+            matching[matched] = previous.receipt;
+            matched += 1;
+            if (matched == needed) return .{ .cut = reply.cut, .receipts = try a.dupe(cutover.Receipt, matching[0..matched]) };
+        }
     }
     return null;
 }

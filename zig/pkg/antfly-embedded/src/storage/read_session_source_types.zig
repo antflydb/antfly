@@ -21,6 +21,7 @@ pub const table_catalog = @import("db/table_catalog.zig");
 pub const store = @import("docstore.zig");
 pub const schema_registry = @import("db/schema_registry.zig");
 pub const internal = @import("internal_keys.zig");
+pub const apply_receipts = @import("db/apply_receipts.zig");
 pub const ttl = @import("ttl.zig");
 pub const graph = @import("db/query/graph_exec.zig");
 pub const document = @import("../sql/document_row.zig");

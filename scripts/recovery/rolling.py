@@ -1,0 +1,431 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Validate rolling recovery receipts and derive the next evidence boundary."""
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+
+from recovery.evidence import file_generation, string_set, timestamp
+from recovery.retirement_targets import RetirementTargets
+
+
+def digest(value):
+    return hashlib.sha256(
+        json.dumps(
+            value, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+    ).hexdigest()
+
+
+def _verify_publication(directory, path, stream, expected, resume_from, *, retry):
+    """Confirm the open file is still the private checkpoint at the requested path."""
+    info = os.fstat(stream.fileno())
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_mode & 0o077
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or info.st_size != len(expected)
+        or (resume_from is not None and os.path.samestat(info, resume_from.stat()))
+    ):
+        raise ValueError("expected distinct private rotation checkpoint")
+    generation = file_generation(info)
+    stream.seek(0)
+    if stream.read(len(expected) + 1) != expected:
+        raise ValueError("checkpoint differs from verified rotation progress")
+    if retry:
+        os.fsync(stream.fileno())
+    os.fsync(directory)
+    # Check through the caller's path too. The open directory can outlive
+    # its name, and a replacement can even contain identical progress.
+    if (
+        file_generation(os.fstat(stream.fileno())) != generation
+        or file_generation(path.lstat()) != generation
+    ):
+        raise ValueError("checkpoint changed during sync")
+
+
+def _confirm_checkpoint(directory, path, expected, resume_from):
+    """Retry an uncertain publication only after reconciling the original evidence."""
+    try:
+        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected regular rotation checkpoint")
+    fd = os.open(
+        path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+    )
+    with os.fdopen(fd, "rb") as existing:
+        if file_generation(os.fstat(fd)) != file_generation(info):
+            raise ValueError("checkpoint changed before sync")
+        _verify_publication(
+            directory, path, existing, expected, resume_from, retry=True
+        )
+    return True
+
+
+def publish_checkpoint(path, progress, *, retry=False, resume_from=None):
+    """Durably publish one complete progress record without replacing a prior cut."""
+    if progress["status"] != "rotation_progress":
+        raise ValueError("only verified progress can be checkpointed")
+    if not hasattr(os, "O_DIRECTORY"):
+        raise OSError("checkpoint publication requires directory sync support")
+    expected = (json.dumps(progress, sort_keys=True, allow_nan=False) + "\n").encode()
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if retry and _confirm_checkpoint(directory, path, expected, resume_from):
+            return
+        # A same-directory hard link gives atomic create-if-absent semantics,
+        # including when a concurrent operator publishes to the same name.
+        name = ".rotation-" + secrets.token_hex(16)
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "w+b") as pending:
+            try:
+                pending.write(expected)
+                pending.flush()
+                os.fsync(fd)
+                os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                os.unlink(name, dir_fd=directory)
+            _verify_publication(
+                directory, path, pending, expected, resume_from, retry=False
+            )
+    finally:
+        os.close(directory)
+
+
+def rotation_digest(plan, results):
+    """Only the pinned voter report can advance between progress checks."""
+    recovery = dict(plan["voter_recovery"])
+    del recovery["sha256"]
+    return digest(
+        {
+            "plan": dict(plan, voter_recovery=recovery),
+            "audits": {name: row["report_sha256"] for name, row in results.items()},
+        }
+    )
+
+
+def rotation_blockers(keys, reports):
+    """Identify blockers without publishing any clearance on a partial cut."""
+    by_cipher = {}
+    for scope, (_, _, scan) in reports.items():
+        for cipher, resource in scan.cipher_matches:
+            by_cipher.setdefault(cipher, []).append({"scope_id": scope, **resource})
+    return {
+        "keys": {
+            row["key"]: row["dependencies"] for row in keys if row["dependencies"]
+        },
+        "archive_ciphers": by_cipher,
+    }
+
+
+def rotation_step(cluster, pin, planned, receipts, final_sha256):
+    """Project one verified receipt prefix onto the pinned restart plan."""
+    order = pin["order"]
+    count = len(receipts)
+    step = {
+        "rollout": planned[cluster, order[0]]["rollout"],
+        "membership_sha256": pin["membership_sha256"],
+        "completed": order[:count],
+        "receipt_sha256": receipts,
+        "final_sha256": final_sha256,
+        "voter_count": len(order),
+    }
+    if count < len(order):
+        if final_sha256 is not None:
+            raise ValueError("premature final verification")
+        voter = order[count]
+        member = planned[cluster, voter]
+        step.update(
+            next_check="before_restart",
+            voter=voter,
+            scope_id=member["scope_id"],
+            required_keys=sorted(set(member["stores"].values())),
+            required_ready=sorted(order),
+            group_quorums={
+                name: group["quorum"] for name, group in pin["groups"].items()
+            },
+        )
+        if "keyrings" in pin:
+            step["expected_available_keys"] = sorted(pin["keyrings"][voter])
+    elif final_sha256 is None:
+        step.update(next_check="final_local_reads", required_ready=sorted(order))
+    else:
+        step["next_check"] = "verify_retirement"
+    return step
+
+
+def require_continuation(previous, current, recovery):
+    """The operator supplies its trusted previous output, never a voter claim."""
+    if (
+        not isinstance(previous, dict)
+        or previous.keys() != current.keys()
+        or type(previous["version"]) is not int
+        or previous["version"] != current["version"]
+        or previous["status"] != current["status"]
+        or previous["rotation_sha256"] != current["rotation_sha256"]
+        or digest(previous["voter_key_index"]) != digest(current["voter_key_index"])
+        or digest(previous["retirement_blockers"])
+        != digest(current["retirement_blockers"])
+        or previous["retained_dependency"] is not current["retained_dependency"]
+        or any(
+            not isinstance(previous[key], str)
+            or not re.fullmatch("[0-9a-f]{64}", previous[key])
+            for key in ("plan_sha256", "report_sha256")
+        )
+        or not isinstance(previous["clusters"], dict)
+        or previous["clusters"].keys() != current["clusters"].keys()
+    ):
+        raise ValueError("rotation plan, audit or checkpoint changed")
+    planned = voter_rows(recovery["roster"], observed=False, rolling=True)
+    for cluster, row in previous["clusters"].items():
+        step = current["clusters"][cluster]
+        if not isinstance(row, dict) or not isinstance(row.get("completed"), list):
+            raise ValueError("invalid rolling checkpoint")
+        count = len(row["completed"])
+        # Reconstruct the earlier decision even when multiple restarts have
+        # since completed. Every field, including key requirements, scope and
+        # quorum, must match the verified prefix and the approved roster.
+        expected = rotation_step(
+            cluster,
+            recovery["rolling"][cluster],
+            planned,
+            step["receipt_sha256"][:count],
+            step["final_sha256"] if row.get("final_sha256") is not None else None,
+        )
+        if digest(row) != digest(expected):
+            raise ValueError("rolling checkpoint history changed")
+
+    # The trusted plan pins the exact voter report, which in turn fixes all
+    # receipts and final reads. Reusing either digest cannot advance a cut,
+    # even if the substituted checkpoint describes an otherwise valid prefix.
+    # Re-encoding a plan or report can change its digest without advancing.
+    same_plan = previous["plan_sha256"] == current["plan_sha256"]
+    same_report = previous["report_sha256"] == current["report_sha256"]
+    if same_plan and not same_report:
+        raise ValueError("rolling checkpoint report changed under the same plan")
+    if same_report and digest(previous["clusters"]) != digest(current["clusters"]):
+        raise ValueError("rolling checkpoint history changed under the same report")
+
+
+def voter_rows(rows, *, observed, rolling=False):
+    """Index a trusted plan roster or the operator's cold recovery results."""
+    fields = {"cluster", "voter", "rollout", "scope_id", "stores"}
+    if observed:
+        if rolling:
+            fields.add("restart")
+        fields |= {
+            "inventory_sha256",
+            "recovered_at",
+            "cold_reopen",
+            "local_read",
+            "quorum_healthy",
+        }
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("expected a nonempty voter roster")
+    members = {}
+    rollouts = {}
+    for row in rows:
+        if (
+            not isinstance(row, dict)
+            or row.keys() != fields
+            or any(
+                not isinstance(row[k], str) or not row[k].strip()
+                for k in ("cluster", "voter", "rollout", "scope_id")
+            )
+            or not isinstance(row["stores"], dict)
+            or not row["stores"]
+        ):
+            raise ValueError("invalid voter recovery member")
+        if rollouts.setdefault(row["cluster"], row["rollout"]) != row["rollout"]:
+            raise ValueError("mixed rollout IDs in one cluster")
+        identity = (row["cluster"], row["voter"])
+        if identity in members:
+            raise ValueError("duplicate voter recovery member")
+        members[identity] = row
+    return members
+
+
+def check_rolling_recovery(
+    pins,
+    final,
+    planned,
+    observed,
+    reports,
+    targets,
+    now,
+    *,
+    progress=False,
+    record_steps=False,
+):
+    """Verify serial restarts against every pinned consensus group in each cluster."""
+    clusters = {}
+    for cluster, voter in planned:
+        clusters.setdefault(cluster, set()).add(voter)
+    if (
+        not isinstance(pins, dict)
+        or pins.keys() != clusters.keys()
+        or not isinstance(final, dict)
+        or not final.keys() <= clusters.keys()
+        or (not progress and final.keys() != clusters.keys())
+        or not observed.keys() <= planned.keys()
+    ):
+        raise ValueError("incomplete rolling recovery coverage")
+
+    retiring = RetirementTargets(targets)
+    group_count = 0
+    steps = {}
+    for cluster, voters in clusters.items():
+        pin = pins[cluster]
+        if (
+            not isinstance(pin, dict)
+            or pin.keys() - {"keyrings"} != {"membership_sha256", "order", "groups"}
+            or not re.fullmatch("[0-9a-f]{64}", pin["membership_sha256"])
+            or string_set(pin["order"]) != voters
+            or not isinstance(pin["groups"], dict)
+            or not pin["groups"]
+        ):
+            raise ValueError("invalid rolling cluster plan")
+        # A pinned ring describes the entire approved set, including KMS
+        # versions and any shared keys. Check pending voters before advising
+        # the first restart, not only when their receipts eventually arrive.
+        if "keyrings" in pin:
+            rings = pin["keyrings"]
+            if not isinstance(rings, dict) or rings.keys() != voters:
+                raise ValueError("incomplete voter keyring coverage")
+            for voter, ring in rings.items():
+                approved = string_set(ring)
+                used, unknown = retiring.application(approved)
+                required = set(planned[cluster, voter]["stores"].values())
+                if used or unknown or not required <= approved:
+                    raise ValueError("invalid successor keyring for voter")
+        groups = []
+        covered = set()
+        for name, group in pin["groups"].items():
+            if (
+                not name.strip()
+                or not isinstance(group, dict)
+                or group.keys() != {"voters", "quorum"}
+            ):
+                raise ValueError("invalid consensus group")
+            members = string_set(group["voters"])
+            quorum = group["quorum"]
+            if type(quorum) is not int or not len(members) // 2 < quorum < len(members):
+                raise ValueError("invalid quorum for one-at-a-time rotation")
+            groups.append((members, quorum))
+            covered.update(members)
+        if covered != voters:
+            raise ValueError("consensus membership differs from voter roster")
+        group_count += len(groups)
+
+        previous = None
+        completed_count = 0
+        for voter in pin["order"]:
+            if (cluster, voter) not in observed:
+                if not progress:
+                    raise ValueError("missing voter recovery")
+                break
+            completed_count += 1
+            row = observed[cluster, voter]
+            restart = row["restart"]
+            if (
+                not isinstance(restart, dict)
+                or restart.keys()
+                != {
+                    "membership_sha256",
+                    "started_at",
+                    "ready_before",
+                    "ready_during",
+                    "ready_after",
+                    "available_keys",
+                }
+                or restart["membership_sha256"] != pin["membership_sha256"]
+            ):
+                raise ValueError("missing restart evidence or changed membership")
+            started = timestamp(restart["started_at"])
+            recovered = timestamp(row["recovered_at"])
+            completed = timestamp(reports[row["scope_id"]][1]["completed_at"])
+            if not completed <= started < recovered or (
+                previous is not None and started <= previous
+            ):
+                raise ValueError("stale, overlapping or out-of-order voter restart")
+            previous = recovered
+            available = string_set(restart["available_keys"])
+            if "keyrings" in pin and available != set(pin["keyrings"][voter]):
+                raise ValueError("observed voter keyring differs from approved keys")
+            used, unknown = retiring.application(available)
+            if (
+                used
+                or unknown
+                or not set(planned[cluster, voter]["stores"].values()) <= available
+            ):
+                raise ValueError("incomplete successor-only recovery key set")
+            before, during, after = (
+                string_set(restart[field])
+                for field in ("ready_before", "ready_during", "ready_after")
+            )
+            # A global majority can hide an unavailable shard. Use the voters
+            # continuously ready during the whole outage for each group.
+            if (
+                before != voters
+                or after != voters
+                or not during <= voters - {voter}
+                or any(len(during & members) < quorum for members, quorum in groups)
+            ):
+                raise ValueError("incomplete readiness or lost group quorum")
+
+        if progress or record_steps:
+            order = pin["order"]
+            if any((cluster, v) in observed for v in order[completed_count:]):
+                raise ValueError("recovery observations skip a planned voter")
+            steps[cluster] = rotation_step(
+                cluster,
+                pin,
+                planned,
+                [digest(observed[cluster, v]) for v in order[:completed_count]],
+                digest(final[cluster]) if cluster in final else None,
+            )
+            if cluster not in final:
+                continue
+
+        result = final[cluster]
+        if (
+            not isinstance(result, dict)
+            or result.keys()
+            != {
+                "membership_sha256",
+                "rollout",
+                "verified_at",
+                "ready",
+                "local_reads",
+            }
+            or result["membership_sha256"] != pin["membership_sha256"]
+            or result["rollout"] != planned[cluster, pin["order"][0]]["rollout"]
+            or not previous < timestamp(result["verified_at"]) <= now
+            or string_set(result["ready"]) != voters
+            or string_set(result["local_reads"]) != voters
+        ):
+            raise ValueError("incomplete or stale final cluster verification")
+    summary = {"cluster_count": len(clusters), "group_count": group_count}
+    if progress or record_steps:
+        summary["steps"] = steps
+    return summary

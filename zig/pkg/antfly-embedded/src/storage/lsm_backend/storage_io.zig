@@ -275,6 +275,13 @@ pub const ColdSequentialReader = struct {
     }
 };
 
+/// A windowed reader whose logical length and contents belong to a single
+/// immutable generation. It holds no persistent descriptor permit.
+pub const PinnedWindowedFile = struct {
+    reader: ColdSequentialReader,
+    length: u64,
+};
+
 pub const RangeReadFuture = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -614,8 +621,12 @@ pub const Storage = struct {
     pub const FreshMappingCachePolicy = enum { preserve_cached, evict_cached };
 
     pub const VTable = struct {
-        /// Physical directory for private build files; null disables filesystem staging.
+        /// The owner may supply a physical staging directory or decline staging.
+        /// An explicit decision always wins, including a denial.
         private_scratch_directory: ?*const fn (*anyopaque) ?[]const u8 = null,
+        /// Only adapters whose paths already address the staging I/O namespace
+        /// may use the caller's directory. Virtual paths are private by default.
+        allow_scratch_fallback: bool = false,
         /// Exact immutable native checkpoint, owned by the returned buffer.
         /// Providers pin the complete primary/projection generation and expose
         /// authenticated remote extents; mutable or partial views return null.
@@ -625,6 +636,8 @@ pub const Storage = struct {
         map_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         /// Mapping pins the existing backing file without copying it to scratch.
         direct_immutable_mapping: bool = false,
+        /// The provider authenticates every range against an immutable file identity.
+        authenticated_immutable_ranges: bool = false,
         /// Bypasses cached descriptors and resolves the current pathname.
         map_fresh_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8, FreshMappingCachePolicy) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         open_immutable_source: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").Source = null,
@@ -651,6 +664,9 @@ pub const Storage = struct {
         append_file_absolute: ?*const fn (*anyopaque, []const u8, []const u8, bool) anyerror!void = null,
         begin_atomic_write: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!AtomicWriteSink = null,
         begin_cold_sequential_read: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!ColdSequentialReader = null,
+        /// A cursor with no persistent file-descriptor permit. An immutable
+        /// mapping may supply this directly and survive pathname replacement.
+        open_pinned_windowed_file: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!PinnedWindowedFile = null,
         begin_cold_random_read: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!ColdSequentialReader = null,
         try_begin_cold_random_reads: ?*const fn (*anyopaque, Allocator, []const []const u8) anyerror!?[]ColdSequentialReader = null,
         cold_sequential_reader_capacity: ?*const fn (*anyopaque) usize = null,
@@ -688,7 +704,7 @@ pub const Storage = struct {
 
     pub fn privateScratchDirectory(self: Storage, fallback: []const u8) ?[]const u8 {
         if (self.vtable.private_scratch_directory) |directory| return directory(self.ptr);
-        return fallback;
+        return if (self.vtable.allow_scratch_fallback) fallback else null;
     }
 
     pub fn nativeCheckpointReferenceAlloc(self: Storage, a: Allocator) !?[]u8 {
@@ -807,6 +823,11 @@ pub const Storage = struct {
             };
             return .{ .artifact = artifact, .reader = reader };
         }
+    }
+
+    pub fn supportsProtectedRuns(self: Storage, read_only: bool) bool {
+        return (self.vtable.direct_immutable_mapping and self.vtable.map_fresh_immutable_artifact != null) or
+            (read_only and self.vtable.authenticated_immutable_ranges and self.vtable.open_leased_immutable_source != null);
     }
 
     pub fn openLeasedImmutableSource(self: Storage, allocator: Allocator, path: []const u8) !@import("../../segment_source.zig").Source {
@@ -930,11 +951,17 @@ pub const Storage = struct {
         return try GenericColdSequentialReader.create(allocator, self, path);
     }
 
+    pub fn openPinnedWindowedFile(self: Storage, allocator: Allocator, path: []const u8) !?PinnedWindowedFile {
+        const open = self.vtable.open_pinned_windowed_file orelse return null;
+        return try BoundaryAbi.call("open_pinned_windowed_file", self.boundary_dispatch, open, .{ self.ptr, allocator, path });
+    }
+
     /// A cursor over an immutable path pinned by the caller's run snapshot.
     /// Private cold descriptors live only for one read window, never across
     /// admission for another input or the output writer. Unlike a stable file
     /// lease, this must not be used for replaceable WAL or CURRENT paths.
     pub fn beginWindowedColdRead(self: Storage, allocator: Allocator, path: []const u8) !ColdSequentialReader {
+        if (try self.openPinnedWindowedFile(allocator, path)) |file| return file.reader;
         return try GenericColdSequentialReader.createWithPolicy(allocator, self, path, self.coldSequentialReaderCapacity() != 0);
     }
 
@@ -1166,6 +1193,7 @@ pub const IoStorage = struct {
     }
 
     const vtable: Storage.VTable = .{
+        .allow_scratch_fallback = true,
         .create_dir_path = createDirPath,
         .read_file_alloc = readFileAlloc,
         .read_file_range_alloc = readFileRangeAlloc,
@@ -2598,6 +2626,7 @@ const EventedNativeStorage = struct {
     state: *NativeStorageState,
 
     const native_vtable: Storage.VTable = .{
+        .allow_scratch_fallback = true,
         .create_dir_path = createDirPath,
         .read_file_alloc = readFileAlloc,
         .read_file_range_alloc = readFileRangeAlloc,
@@ -2905,6 +2934,7 @@ const ThreadedNativeStorage = struct {
     };
 
     const threaded_only_vtable: Storage.VTable = .{
+        .allow_scratch_fallback = true,
         .acquire_lease = acquireErasedLease,
         .map_immutable_artifact = if (supports_posix_fd_cache) NativeMappedArtifact.create else null,
         .direct_immutable_mapping = supports_posix_fd_cache,
@@ -3609,7 +3639,22 @@ fn closeFd(fd: std.posix.fd_t) void {
 pub const NativeFileIdentity = struct {
     device: u64,
     inode: u64,
+
+    pub fn verifyLink(self: NativeFileIdentity, io: std.Io, path: []const u8) !void {
+        if (comptime !supports_posix_fd_cache) return error.MappedArtifactUnsupported;
+        const stat = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+        if (stat.kind != .file or !std.meta.eql(self, try nativePathIdentity(path))) return error.SourceFileChanged;
+    }
 };
+
+/// Identity of the descriptor that supplied the mapping, retained across
+/// rename and replacement. Only the native mapping owner carries this proof.
+pub fn mappedFileIdentity(mapping: @import("../../segment_source.zig").MappedArtifact) !NativeFileIdentity {
+    if (comptime !supports_posix_fd_cache) return error.MappedArtifactUnsupported;
+    if (mapping.release != NativeMappedArtifact.release or mapping.context == null) return error.MappedArtifactUnsupported;
+    const pinned: *NativeMappedArtifact = @ptrCast(@alignCast(mapping.context.?));
+    return pinned.identity;
+}
 
 pub fn nativeFileIdentity(fd: std.posix.fd_t) !NativeFileIdentity {
     if (comptime builtin.os.tag == .linux) {
@@ -4595,12 +4640,7 @@ fn lockAtomic(mutex: *std.atomic.Mutex) bool {
     return true;
 }
 
-fn memoryScratchDirectory(_: *anyopaque) ?[]const u8 {
-    return null;
-}
-
 const memory_vtable: Storage.VTable = .{
-    .private_scratch_directory = memoryScratchDirectory,
     .create_dir_path = memoryCreateDirPath,
     .read_file_alloc = memoryReadFileAlloc,
     .read_file_range_alloc = memoryReadFileRangeAlloc,
@@ -4618,6 +4658,38 @@ const memory_vtable: Storage.VTable = .{
     .now_ns = memoryNowNs,
     .rename_is_atomic = true,
 };
+
+test "private scratch requires a staging decision from the storage owner" {
+    var memory = MemoryStorage.init(std.testing.allocator);
+    defer memory.deinit();
+    var adapter = memory_vtable;
+    const storage: Storage = .{ .ptr = &memory, .vtable = &adapter };
+    adapter.supports_native_path_locks = true;
+    adapter.supports_host_path_generation_publication = true;
+    try std.testing.expect(storage.privateScratchDirectory("virtual") == null);
+
+    const Owner = struct {
+        fn sibling(_: *anyopaque) ?[]const u8 {
+            return "approved";
+        }
+        fn deny(_: *anyopaque) ?[]const u8 {
+            return null;
+        }
+    };
+    adapter.private_scratch_directory = Owner.sibling;
+    try std.testing.expectEqualStrings("approved", storage.privateScratchDirectory("virtual").?);
+    adapter.allow_scratch_fallback = true;
+    adapter.private_scratch_directory = Owner.deny;
+    try std.testing.expect(storage.privateScratchDirectory("virtual") == null);
+
+    var io = IoStorage.init(std.testing.io);
+    try std.testing.expectEqualStrings("host", io.storage().privateScratchDirectory("host").?);
+    if (comptime builtin.os.tag != .freestanding) {
+        var native = try NativeStorage.init(std.testing.allocator, .threaded);
+        defer native.deinit();
+        try std.testing.expectEqualStrings("host", native.storage().privateScratchDirectory("host").?);
+    }
+}
 
 test "native path locking does not imply host generation publication" {
     var lock_only_vtable = memory_vtable;

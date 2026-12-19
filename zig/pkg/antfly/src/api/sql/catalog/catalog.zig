@@ -23,13 +23,7 @@ const tables = @import("../../tables.zig");
 const restore_jobs = @import("../../restore_jobs.zig");
 
 pub fn newReceipt(alloc: std.mem.Allocator, target: domain.Target, table_id: u64, version: u32) !catalog.DdlReceipt {
-    const database = try alloc.dupe(u8, target.database);
-    errdefer alloc.free(database);
-    const namespace = try alloc.dupe(u8, target.namespace);
-    errdefer alloc.free(namespace);
-    const table = try alloc.dupe(u8, target.table);
-    errdefer alloc.free(table);
-    return .{ .database = database, .namespace = namespace, .table = table, .table_id = try std.fmt.allocPrint(alloc, "{d}", .{table_id}), .schema_version = version, .state = .pending };
+    return catalog.DdlReceipt.initPending(alloc, target.database, target.namespace, target.table, table_id, version);
 }
 
 pub const RelationAdmission = struct { table: domain.ResolvedTable, guard: domain.RelationMutationGuard };
@@ -1562,6 +1556,8 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     const alter_path_lookup = input == .catalog_ddl and input.catalog_ddl.action == .alter_schema and
         path != null and name.namespace == null and name.database == null;
     if (!alter_path_lookup and !table_path_mutation) if (identity) |authenticated| if (!server_mod.permissionsAllow(authenticated.permissions, permission_kind, resource, .admin)) return error.Forbidden;
+    if (input == .create_table and input.create_table.managed_enrollment)
+        return @import("managed_create.zig").execute(server, identity, context, allocators, target, input.create_table, if (bound) |guard| guard.parent_id else null);
     // Capture the native host only after authorizing the requested logical
     // scope. Metadata independently rejoins this boot during publication.
     const lifetime = if (input == .create_table)
@@ -2319,7 +2315,7 @@ test "SQL sequence intent cannot fall back to physical resource creation before 
 
 const SequenceProducerFixture = struct {
     const seq = @import("../../../system_catalog/sequence_catalog.zig");
-    const Reply = enum { success, rejected, lost, malformed, invalid_identity, missing };
+    const Reply = enum { success, rejected, not_applied, lost, malformed, invalid_identity, missing };
     existing: enum { absent, sequence, other } = .absent,
     reply: Reply = .success,
     observed: Reply = .success,
@@ -2346,6 +2342,7 @@ const SequenceProducerFixture = struct {
     }
     fn result(a: std.mem.Allocator, request: seq.Mutation, reply: Reply) ![]u8 {
         return switch (reply) {
+            .not_applied => error.MetadataMutationNotApplied,
             .lost => error.OutOfMemory,
             .malformed => a.dupe(u8, "{\"success\":"),
             .missing => a.dupe(u8, "null"),
@@ -2543,6 +2540,13 @@ test "SQL sequence intent producer rejects unauthenticated denied expired and ca
     try std.testing.expectError(error.Canceled, source.run("CREATE SEQUENCE counter"));
     try std.testing.expectEqual(@as(usize, 0), source.reads);
     try std.testing.expectEqual(@as(usize, 0), source.writes);
+}
+
+test "SQL sequence intent producer propagates definite non-admission without observing" {
+    var source: SequenceProducerFixture = .{ .reply = .not_applied };
+    try std.testing.expectError(error.MetadataMutationNotApplied, source.run("CREATE SEQUENCE counter"));
+    try std.testing.expectEqual(@as(usize, 1), source.writes);
+    try std.testing.expectEqual(@as(usize, 0), source.observations);
 }
 
 test "SQL sequence intent producer observes ambiguous admissions once without replay" {
@@ -3274,7 +3278,7 @@ test "SQL catalog DDL authorizes before lookup and handles atomic conditional ou
 
 test "SQL UUID prepared CREATE TABLE commits and replays catalog topology only on execute" {
     // sql-0004: exact original PREPARE/EXECUTE, then metadata and owner recovery.
-    const metadata_store = @import("../../../metadata/storage/raft_apply_store.zig");
+    const metadata_store = @import("../../../metadata/storage/apply_store.zig");
     const table_manager = @import("../../../metadata/table_manager.zig");
     const Source = struct {
         store: *metadata_store.RaftApplyStore,

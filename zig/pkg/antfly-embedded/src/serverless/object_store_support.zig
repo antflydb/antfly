@@ -21,6 +21,7 @@ const remote_uri = @import("remote_uri.zig");
 
 const Allocator = std.mem.Allocator;
 pub const Transport = struct {
+    artifact_kms_mount: ?*@import("../common/secret_keyring.zig").KmsMount = null,
     io: ?std.Io = null,
     requests: ?*@import("httpx").RequestLimit = null,
     query_requests: ?*@import("httpx").RequestLimit = null,
@@ -31,6 +32,7 @@ const AwsCredentialContext = @import("aws_credential_context.zig").AwsCredential
 
 pub const S3Options = struct {
     endpoint: ?[]const u8 = null,
+    sse_kms_key_id: ?[]const u8 = null,
     region: ?[]const u8 = null,
     access_key_id: ?[]const u8 = null,
     secret_access_key: ?[]const u8 = null,
@@ -57,7 +59,7 @@ pub const GcsOptions = struct {
 
 pub fn s3ConfigAlloc(alloc: Allocator, options: ?S3Options) !object_storage.S3.Config {
     const opts = options orelse S3Options{};
-    return try object_storage.S3.fromEnvAlloc(
+    var config = try object_storage.S3.fromEnvAlloc(
         alloc,
         opts.endpoint,
         opts.use_ssl,
@@ -67,6 +69,9 @@ pub fn s3ConfigAlloc(alloc: Allocator, options: ?S3Options) !object_storage.S3.C
         opts.region,
         opts.addressing_style,
     );
+    errdefer config.deinit(alloc);
+    try config.setSseKmsKeyId(alloc, opts.sse_kms_key_id);
+    return config;
 }
 
 pub fn gcsConfigAlloc(alloc: Allocator, maybe_options: ?GcsOptions) !object_storage.Gcs.JsonApiConfig {
@@ -147,6 +152,7 @@ pub const OpenedObjectStore = struct {
 
     pub const OpenOptions = struct {
         ensure_bucket: bool = true,
+        collect_plaintext: bool = false,
         /// Borrowed runtime; it must outlive the opened provider client.
         io: ?std.Io = null,
         requests: ?*@import("httpx").RequestLimit = null,
@@ -225,10 +231,17 @@ pub const OpenedObjectStore = struct {
     ) !OpenedObjectStore {
         const path = try remote_uri.filePathFromUriAlloc(alloc, uri);
         defer alloc.free(path);
+        const manifest = std.mem.endsWith(u8, path, ".parquet-manifest.json");
+        return initFileRoot(alloc, if (manifest) std.fs.path.dirname(path) orelse "." else path, bucket, if (manifest) std.fs.path.basename(path) else "", options, null);
+    }
+
+    pub fn initFileRoot(alloc: Allocator, root: []const u8, bucket: []const u8, prefix: []const u8, options: OpenOptions, key: ?*const [32]u8) !OpenedObjectStore {
         const fs = try alloc.create(object_storage.FilesystemObjectStorage);
         errdefer alloc.destroy(fs);
-        const manifest = std.mem.endsWith(u8, path, ".parquet-manifest.json");
-        fs.* = try object_storage.FilesystemObjectStorage.init(alloc, if (manifest) std.fs.path.dirname(path) orelse "." else path);
+        fs.* = if (options.collect_plaintext) collect: {
+            if (key != null or options.ensure_bucket or prefix.len != 0) return error.InvalidArtifactStoreOptions;
+            break :collect try object_storage.FilesystemObjectStorage.initForCollection(alloc, root, bucket);
+        } else if (key) |mounted| try object_storage.FilesystemObjectStorage.initProtected(alloc, root, @import("../common/authenticated_pages.zig"), mounted) else try object_storage.FilesystemObjectStorage.init(alloc, root);
 
         var owned_client = fs.client();
         errdefer owned_client.deinit();
@@ -240,7 +253,7 @@ pub const OpenedObjectStore = struct {
             .client = owned_client,
             .fs_client = fs,
             .bucket = owned_bucket,
-            .prefix = try alloc.dupe(u8, if (manifest) std.fs.path.basename(path) else ""),
+            .prefix = try alloc.dupe(u8, prefix),
         };
     }
 
@@ -339,6 +352,7 @@ pub const OpenedObjectStore = struct {
 
     pub const S3Overrides = struct {
         endpoint: ?[]const u8 = null,
+        sse_kms_key_id: ?[]const u8 = null,
         use_ssl: bool = true,
         access_key_id: ?[]const u8 = null,
         secret_access_key: ?[]const u8 = null,
@@ -360,6 +374,7 @@ pub const OpenedObjectStore = struct {
     ) !OpenedObjectStore {
         return try initS3UriWithS3AndOpenOptions(alloc, bucket, prefix, .{
             .endpoint = overrides.endpoint,
+            .sse_kms_key_id = overrides.sse_kms_key_id,
             .region = overrides.region,
             .access_key_id = overrides.access_key_id,
             .secret_access_key = overrides.secret_access_key,

@@ -25,7 +25,19 @@ const http_routes = @import("metadata/http_routes.zig");
 const http_server = @import("metadata/http_server.zig");
 
 test {
+    _ = @import("api/schema_validation/plan_builder.zig");
+    _ = @import("metadata/schema_validation/plan.zig");
+    _ = @import("metadata/schema_validation/attestation.zig");
+    _ = @import("metadata/schema_validation/bootstrap.zig");
+    _ = @import("api/logical_replication_publisher_attestation.zig");
+    _ = @import("system_catalog/replication/installation.zig");
+    _ = @import("api/store_root_enrollment_http.zig");
+    _ = @import("metadata/hybrid_proof.zig");
     _ = @import("metadata/schema_reader_wire.zig");
+    _ = @import("metadata/topology_protocol.zig");
+    _ = @import("metadata/quepaxa_catalog.zig");
+    _ = @import("metadata/quepaxa_catalog_host.zig");
+    _ = @import("system_catalog/operations.zig");
     _ = service;
     _ = @import("system_catalog/server_call.zig");
     _ = @import("metadata/relation_reconciliation_worker.zig");

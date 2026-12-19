@@ -265,6 +265,21 @@ Every open/create call accepts `storage` (`Storage.Lite`, the default, or
   storage is created by opening a missing path with `open`/`openWithOptions`;
   `create`/`createWithOptions` only create `.aflite` files.
 
+To encrypt directory primary storage, pass the same owner and wrapping-key
+file on each open. Each named table gets its own primary data key.
+
+```ts
+const db = await openWithOptions("./orders", {
+  storage: Storage.Directory,
+  directoryOwner: "billing/orders",
+  directoryKeyring: "/run/secrets/antfly-directory-keys.json",
+});
+```
+
+Restore encrypted data into an empty keyed handle with `db.importBackup()`
+or `db.importEncryptedFile()`. Use encrypted volumes for secondary indexes,
+artifacts, and scratch files. [Directory encryption](../../../zig/CAPI.md#encrypted-directory-primaries)
+
 A portable `.afb` backup (`backup()`) round-trips across storage kinds: it
 restores into either kind with the module-level `restore`/`restoreFile`, and
 imports into an *empty* database of either kind with `importBackup()`.

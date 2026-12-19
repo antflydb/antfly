@@ -81,7 +81,7 @@ pub fn Store(comptime Group: type) type {
             if (required > catalog.table_topology_version) {
                 const active = (try group.store.topologyActivation(token.group)) orelse
                     return error.TableTopologyProtocolUpgradeRequired;
-                if (required > catalog.restore_topology_version or !active.satisfies(group.topologyActivation(required)))
+                if (catalog.restoreTopologyDecoderVersion(required) == null or !active.satisfies(group.topologyActivation(required)))
                     return error.TableTopologyProtocolUpgradeRequired;
             }
             const entropy: std.Random.IoSource = .{ .io = group.peer.io };

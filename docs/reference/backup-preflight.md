@@ -4,8 +4,9 @@
 creating a table, connecting to a server, fetching media, rendering helpers, or
 running producers. Input detection uses bytes, so the filename suffix is not
 significant. Supported sources are closed/stable Lite databases, full portable
-AFB1/AFB2 archives, and supported full native AFB2 table archives, including
-multiple shards. Deltas require a base and are not admitted by this interface.
+AFB1/AFB2 archives, and full AFB2 server table bundles containing native or
+portable shards. For a portable shard bundle, inspection checks each file against the table
+manifest and scans all ranges under one logical-byte budget. Deltas require a base and are not admitted by this interface.
 
 ```sh
 antfly backup inspect --input snapshot.aflite \
@@ -23,6 +24,1357 @@ This is source inspection, rather than a dry run of a restore request. It does
 not initialize a server client or read server credentials. Restore target,
 connection and catalog-scope flags are not accepted. The draft
 `restore --preflight` spelling has been replaced by `backup inspect`.
+
+## Encrypted Lite files
+
+Inspect a closed encrypted database with its database keyring. The inspector
+reads the table inventory and historical schemas from a read-only mount.
+
+```sh
+antfly backup inspect --input snapshot.aflite --file-keyring /run/keys/db.json
+```
+
+Inspection reports `file_key_required` when the database keyring is omitted
+and `file_key_unavailable` when the provider cannot load the referenced key.
+In either case the inventory is incomplete. Portable encrypted backup archives
+use the separate `--keyring` option below.
+
+A complete, stable scan returns `source.file_protection.file_id` (32 lowercase
+hex characters), `source.file_protection.wrapping_key_id`, the page cipher
+in `source.file_protection.cipher` and the authenticated file-key envelope
+cipher in `source.file_protection.envelope_cipher`. The wrapping key ID identifies
+the key that opened this copy, even if the keyring now has a different active
+key. Record these fields, `source.sha256`, and the immutable
+storage location or object version for each retained copy. A physical rewrap
+preserves the file ID and changes the wrapping key and digest. A rekey also
+generates a new file ID. Incomplete scans and plaintext inputs have a null
+`source.file_protection`.
+
+## Encrypted backup exports
+
+For a server table backup on a shared filesystem, add `--out snapshot.afe
+--keyring /run/keys/backup.json` to the backup or `--export-existing` command.
+The client streams the export into a new encrypted file. A portable export
+includes its companion manifest inside that file. A native export encloses
+the full bundle. The original server backup and its retention policy still
+apply. Provision encrypted volumes or bucket encryption for the repository.
+
+To protect a previously exported archive and its adjacent companion, run:
+
+```sh
+antfly backup encrypt --input snapshot.afb --out snapshot.afe --keyring /run/keys/backup.json
+antfly backup inspect --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work
+antfly restore --input snapshot.afe --keyring /run/keys/backup.json --staging-dir /secure/work \
+  --table recovered --connection backups --location file:///srv/backups
+```
+
+Mount a recovery keyring readable only by the backup or recovery identity.
+Its JSON object has an `active` key ID and a `keys` array. Each entry has an
+`id` and a `key` containing 64 hexadecimal digits from 32 random bytes.
+New exports use the active key. Retain older entries for archives that
+reference them. To change the wrapping key on a retained archive, use
+`antfly backup rewrap --input snapshot.afe --out rotated.afe --keyring OLD --new-keyring NEW`.
+It verifies every frame while copying the encrypted payload and wraps the
+same archive data key for the new recovery identity. Verify the rotated
+archive under that identity before retiring either the original or its key.
+To replace the archive data key itself, use
+`antfly backup rekey --input snapshot.afe --out fresh.afe --keyring OLD --new-keyring NEW`.
+It streams authenticated plaintext frames in memory into a fresh archive with a new
+ID and data key. The original archive and any copies still use the old data key.
+Back up the keyring separately from the encrypted archive.
+
+Inspection and server input restore read portable AFBs directly from the
+authenticated archive. For a multi-shard bundle they verify the complete
+blob inventory and footer before reading the logical shards. Server restore
+writes the portable shards and manifest to the configured backup repository.
+Server input restore of a full native bundle inside AFE checks the shard trees
+directly from the authenticated archive and writes the files to that repository.
+Protect the repository with filesystem or object-store encryption.
+
+Lite promotion and server restore of an ordinary single-file portable AFB
+use encrypted temporary storage. Each attempt keeps its own key in memory.
+Use `--staging-dir` to choose a private directory with enough free space
+for the export plus a 16-byte tag per full 64 KiB page. The published AFB
+and table manifest still require encryption at the destination.
+
+For full native AFB2 bundles, with or without AFE, inspection validates shard trees and reads
+ordinary and managed physical checkpoints and table definitions directly from
+the authenticated archive. It also reads legacy logical shard images directly from AFE and
+decodes one shard at a time into a temporary database. A fresh in-memory key
+protects that database's journal, manifest, and runs. Choose a private
+`--staging-dir` for those temporary databases.
+
+Inspection and server input restore read full native AFB2 bundles without
+extracting a temporary file tree. For plaintext input the verifier keeps
+page digests in memory to detect changes when it rereads a range. Use a
+trusted archive source. These digests cannot authenticate the sender.
+Protect the source and destination with storage encryption.
+
+The archive keyring authenticates the enclosing AFE stream. The inspector
+reports the authenticated inner source and companion identities. A missing
+keyring argument produces an incomplete report with `backup_key_required`.
+Damaged authenticated data or a wrong key produces `encrypted_input_invalid`.
+
+### Inspect managed native primaries
+
+Native checkpoints with a managed directory key require the primary recovery
+keyring and the expected directory owner for each protected shard. The archive
+keyring opens the surrounding AFE stream independently.
+
+```sh
+antfly backup inspect --input snapshot.afe --keyring /run/keys/backup.json \
+  --native-primary-keyring /run/keys/table-primary.json \
+  --native-primary-owners /run/recovery/native-primary-owners.json
+```
+
+Supply the owner bindings from a trusted recovery catalog or the source
+deployment's recorded owner assignments. Each `group_id` identifies the
+original backup shard. Use the owner of the captured primary, which can vary
+between voters of a group.
+
+```json
+{"version":1,"shards":[{"group_id":9,"owner":"recorded-owner-for-shard-9"}]}
+```
+
+An incomplete report carries `native_checkpoint_key_required` if a protected
+shard needs its keyring or owner binding, `native_checkpoint_key_unavailable`
+if the provider cannot load the referenced key, or
+`native_checkpoint_key_invalid` if the expected owner or key cannot
+authenticate the checkpoint. The inspector rejects owner bindings that refer
+to absent or plaintext shards. It counts primary documents and relational
+rows in the inventory. Retained secondary indexes and artifacts still need
+restore verification before the recovered table serves traffic.
+
+A complete scan with the native-primary arguments reports
+`source.native_primary_protection`, which lists each authenticated shard's
+`group_id`, `wrapping_key_id`, and `envelope_sha256`, along with its
+envelope and manifest ciphers, the number of runs per cipher, and
+`projection_ciphers` counts for classified artifacts. Coverage includes
+enrolled text catalog and WAL checkpoints, text segments, sparse and
+dense compatibility LSM checkpoints, LEANN graphs, posting segments,
+and exact and source vector blocks. It also authenticates the captured
+`CURRENT` controls for exact vectors, source vectors, and posting segments,
+then checks each active or sealed WAL extent through its recorded commit
+boundary. The report counts each extent once and totals the authenticated
+records by cipher under `projection_ciphers.wal_ciphers`. Antfly verifies the
+shard tree against the table bundle and authenticates file formats under
+their mounted directory and index scopes. For AFE input it also
+reports `source.archive_protection`, including the wrapping key, archive
+cipher, stream ID, and SHA-256 and size of the exact ciphertext. The existing
+`source.sha256` still identifies the inner source. Incomplete scans return
+null for both key evidence fields.
+
+### Verify a retained encrypted archive
+
+Run this check under the recovery identity for each retained copy.
+
+```sh
+antfly backup verify --input snapshot.afe --keyring /run/keys/recovery.json
+```
+
+The command reads the ciphertext once, authenticates the key envelope,
+companion manifest, every data frame, the terminal frame and physical EOF.
+It writes no decrypted files. On success its JSON records the ciphertext
+SHA-256 and size, authenticated stream ID and wrapping key ID, and the
+manifest and payload byte counts. The `payload_format` field recognizes
+embedded database payloads as `embedded`, `managed_embedded` or
+`unknown_embedded`. It reports `other` for payloads outside that format.
+Rewrapping changes the ciphertext digest
+and preserves the stream ID. Rekeying generates a new stream ID. Record the
+result with the storage object's version or immutable location when assessing
+which retained copies still require an old key. Use a restore drill to
+verify engine and destination compatibility.
+
+The default input limit is 64 GiB and the default combined manifest and
+payload limit is 128 GiB. Use `--max-input-bytes` and `--max-expanded-bytes`
+to select limits for the archive being checked.
+
+### Resume observation of an admitted restore
+
+Use a stable `--idempotency-key` for retries of the same restore request.
+For automation, submit without `--wait` and save the returned `job_id`
+alongside the verified archive identity. Pass the ID as a string without
+converting it to a number. Query the job or wait for its terminal state by
+adding `--wait` or `--wait-timeout`.
+
+```sh
+antfly --no-agent --output json restore --job-id "$JOB_ID" --url "$CLUSTER_URL"
+```
+
+This command reads the existing job. It needs access to the cluster API.
+A wait timeout after admission exits with an error and prints the job
+record known at the start of the wait. Fetch the job again to get current
+progress. For an isolated drill, check `phase`, the expected
+`published_table_count` and `completed_table_count`, and that
+`durability_pending_table_count` is zero before recording recovery as
+verified. Staged restores report their final counts after the generation
+is durably published and the job succeeds. Keep each job associated with
+the immutable archive version or ciphertext digest verified separately.
+
+### Check a retention inventory before retiring a wrapping key
+
+Export the list of surviving versions from your retention catalog, including
+off-site copies and replicas. Stage those versions read-only. Supply a version
+1 JSON inventory with a nonempty `copies` array. Each entry contains a unique
+`ref` identifying the immutable version, its local `path` (relative to the
+inventory or absolute), `format` (`aflite`, `afe`, `managed_afe`, `directory_key`,
+`artifact_root`, `pgwire_spool`, `lake_cache_key`,
+`directory_primary_checkpoint`, `directory_wal_segment`, `directory_manifest_artifact`,
+`directory_index_artifact`, `raft_cohort_snapshot`, `raft_cohort_selection`,
+`raft_rotation_capture`, `raft_physical_generation`, `raft_ordinary_state`,
+`raft_managed_primary`, `native_primary_afe` or `native_repository`), and the lowercase
+`sha256` recorded when the copy
+entered retention. Keep the catalog
+and its digests independently of the files being checked. For a retained
+`directory.key`, also supply the directory's enrolled `owner` from the
+catalog. Record each independently wrapped directory, including shard owners.
+
+Keep recovery keyrings, signature sets and policies fixed until the audit
+finishes, including those outside the staged roots. After the repository
+and directory scans, the verifier rechecks each copy's inputs. A changed
+input produces `source_changed` and blocks retirement. Repeat the audit
+with a consistent set of inputs before acting on its results.
+
+For AFE, AFLite, artifact roots, replication spools, lake caches or directory envelope copies that need different keyrings,
+set `recovery_profile` on each inventory entry and supply a trusted
+`--keyring-profiles` JSON file. Each named profile contains `keyring` with an
+absolute path or a path relative to the profile file. An unknown profile
+makes the copy unverified. Entries without a profile still use the keyring
+specified for their format on the command line.
+
+Keep confirmed destructions in the inventory with `disposition` set to
+`destroyed`. Supply a separately trusted `--destruction-records` JSON
+file keyed by inventory `ref`. Each record contains the copy's `format`
+and `sha256`, a UTC `confirmed_at` timestamp such as `2026-12-10T08:00:00Z`,
+the `receipt` file path relative to the records file or absolute, and the
+`receipt_sha256` of that file. The operator provisions records after verifying
+the provider's confirmation for the exact immutable copy. The audit checks
+the pinned receipt bytes and that the staged copy is absent. For a native
+repository entry it checks absence of the named manifest within the
+repository. A missing copy with no valid record remains unverified even
+after the retention deadline. The report records both the receipt digest and
+the digest of the supplied records file.
+
+#### Filesystem artifact and logical replication roots
+
+Stop the writers or take a consistent immutable snapshot. Include the whole
+directory, including hidden files and the empty `artifact.key.lock`. Supply
+the namespace from provisioning and the keyring authorized for this copy.
+The native commands take a shared lock against envelope rotation. They do
+not stop publishers or fence collection.
+
+```sh
+antfly storage verify-artifacts /retained/indexes "$INDEX_NAMESPACE" /keys/indexes.json
+antfly storage verify-pgwire-spool /retained/spool "$SPOOL_NAMESPACE" /keys/replication.json
+```
+
+At capture time, record `format`, `namespace`, `sha256` and
+`envelope_sha256` from each JSON result alongside its `ref` and `path`.
+Keep these pins in an independently trusted inventory. Use `artifact_root`
+for the provisioned filesystem object directory and `pgwire_spool` for the
+replication spool. Pinning an already incomplete directory cannot detect
+a prior deletion. Confirm the required publications and slots against the
+catalog before accepting a recovery copy.
+
+```sh
+python3 scripts/verify_retained_backup_keys.py /retained/inventory.json \
+  --artifact-keyring /keys/indexes.json --spool-keyring /keys/replication.json \
+  --retiring-key "$OLD_KEY_ID"
+```
+
+To retire a root data key, copy the entire `data_key_id` from the
+verification report into `--retiring-key`. You can repeat the option with
+the old `wrapping_key_id` to check both targets. Include both exact strings
+in the scope's `retiring_keys` and the fleet's `fleet_retiring_keys` for
+a combined plan. Inspect each key's dependencies in `fleet.keys`.
+
+The data-key ID starts with `artifact-data:v1:` followed by the lowercase
+hex HMAC-SHA-256 of the ASCII string `antfly/artifact-data-key-id/v1`
+under the root key. This lets operators correlate copies without exporting
+the key. Rewrapping preserves this ID. A fully rekeyed artifact root has a
+different ID. A changed spool namespace alone cannot establish a key
+change because the namespace also incorporates the inventory incarnation.
+Rerun older root audits and recovery drills that lack `data_key_id` before
+using them in retirement plans. The on-disk format and inventory pins
+are unchanged.
+
+The verifier authenticates the envelope, checks its namespace, reads every
+object through authenticated pages and compares its logical SHA-256 to
+the stored ETag or spool identity. It hashes all regular files, including
+the envelope, locks and upload inventory. For each file the leaf is
+SHA-256 over its relative path bytes followed by the 32-byte file digest.
+The tree digest is SHA-256 over `antfly/artifact-inventory/v1`, a zero byte
+and the sorted binary leaf hashes. No keys or decrypted payloads are
+included in the report. Empty directories do not affect this digest.
+
+For fleet retirement, [pin a recovery report](s3-storage.md#recovering-filesystem-artifacts-and-replication-spools)
+from an independent restore of every retained root, including older
+generations that still use the previous wrapping key.
+
+The default input bound is 64 GiB of files per root. Use
+`--max-input-bytes` for larger snapshots. The scan supports up to 2,097,152
+files per root. It rejects symlinks, unknown payload paths and unfinished
+object uploads. The audit reads ciphertext separately from payload
+verification. The local verifier scans metadata before and after native
+verification and again before issuing the final report. It retains one
+fingerprint per root covering names, file and directory identities, sizes
+and modification and change times. The scan sorts child hashes within
+each directory, so wide directories require more temporary memory.
+This local fingerprint is separate from the portable tree digest.
+Keep evidence for each independent copy. A rewrap changes both digests.
+A previously captured copy still depends on its own envelope.
+
+`--retiring-archive-cipher` checks both the envelope cipher and the
+authenticated per-object cipher counts. A matching key or cipher returns
+exit 1 and incomplete verification returns exit 2. A clear result applies
+only to the inventoried copies. Check recovery of the catalog, upload
+fences, publication references and replication slots separately.
+
+#### Disposable lake range caches
+
+For each reader using an external cache keyring, stop the reader and run
+`antfly storage verify-lake-cache-key "$root" "$ring"` at the original
+configured cache root. The command needs exclusive access to the existing
+`encrypted-v1/OWNER.lock`. Moving a cache changes its owner identity.
+
+At enrollment, record a distinct `ref` per reader, `format` of
+`lake_cache_key`, the configured root as `path`, and the returned `owner`
+and `sha256` in a trusted inventory. The digest covers
+`encrypted-v1/lake-range.key`. Pin the inventory in the fleet plan.
+Readers on different hosts can share a path and owner digest while using
+different envelopes.
+
+```sh
+python3 scripts/verify_retained_backup_keys.py /retained/readers.json \
+  --lake-cache-keyring "$ring" --retiring-key "$OLD_KEY_ID"
+```
+
+A retained cache blocks retirement of its wrapping key. Rewrap it and
+record the verified replacement digest through the trusted catalog update
+process, or discard the disposable cache and record its destruction.
+An outdated digest makes the audit unverified even with the correct new
+keyring. The fleet check requires no backup replay for a disposable cache.
+
+The audit authenticates the envelope. Readers authenticate individual
+ranges on demand. Rewrap may change `envelope_cipher`. The v1 format
+still requires `xchacha20-poly1305` for ranges and the restart inventory,
+so `--retiring-archive-cipher xchacha20-poly1305` continues to report a
+dependency while that cache is retained.
+
+#### Directory envelopes
+
+A single directory envelope can be checked directly with
+`antfly storage verify-directory-key <directory.key> <owner-id> <keyring>`.
+The JSON report includes the authenticated store ID, wrapping key ID, index
+format and digest of the exact envelope bytes.
+
+For a named table in an embedded directory, use the root owner ID and
+append `--table-id N` to derive the table owner from its stable numeric
+catalog ID. Take the ID from the independent catalog. Check the physical
+primary path separately. A rename preserves the ID. For example, to rotate
+table 2 with its writer stopped, verify its envelope before and after the
+change and compare `store_id` and `wrapping_key_id`.
+
+```sh
+primary=/secure/patients/embedded/tables/2
+antfly storage verify-directory-key "$primary/directory.key" cluster-83 /keys/current.json --table-id 2
+antfly storage rewrap-directory-primary "$primary" cluster-83 /keys/current.json /keys/next.json --table-id 2
+antfly storage verify-directory-key "$primary/directory.key" cluster-83 /keys/next.json --table-id 2
+```
+
+Repeat for every named table. For the root primary omit `--table-id`.
+A root rewrap leaves named table envelopes and retained copies unchanged.
+During a partial rotation, use a keyring containing both recipients to
+reopen the store. Retry interrupted commands with the same replacement
+recipient. Cold-open the root and all named tables with only the new key
+before retiring the old key, and reconcile retained copies separately.
+
+For a closed, immutable QuePaxa predecessor archive, verify the sealed
+history before and after changing the WAL wrapping key. Supply the SHA-256
+of the exact `archive.v1.json` bytes from a trusted retention record and the
+independently saved catalog ready cut for the same transition. Computing
+a fresh digest from an untrusted restore would lose the binding to the
+original voter. For compacted history, provide the historical peer key in
+`ANTFLY_QUEPAXA_PEER_KEY` through the recovery environment.
+
+```sh
+antfly storage verify-quepaxa-history "$archive" /keys/wal.json "$manifest_sha256" < ready-cut.json
+```
+
+The command opens the encrypted journal read-only, checks the group,
+predecessor epoch, cut index and hash, and replays the successor decision
+against the approved plan digest. It also verifies the snapshot for compacted
+history. Compare the reported voter and envelope store ID against inventory.
+After rewrap, repeat with a keyring containing only the replacement and
+check the wrapping key ID. A successful report covers one three- or
+five-voter group's archived voter. Recovery of the active cluster and
+application data still needs a separate cold restore drill.
+
+For every surviving `directory_key` with a `quepaxa-history-archive/`
+owner, stage the entire archive and set `path` to its
+`wal/directory.key`. Include a `quepaxa_history` object in the inventory.
+Record `node` (predecessor voter ID), `voters` (3 or 5), `compacted`
+(boolean), `manifest_sha256` (the retention pin) and `ready` (the
+original ready-cut JSON object including the successor plan digest).
+Keep `sha256` on the parent entry bound to the envelope. Rewrap changes
+that digest while preserving the manifest pin and catalog cut.
+
+The local audit independently opens the envelope for the inventoried
+owner and runs the history verifier with the same WAL keyring. Both
+reports must identify the same envelope. The audit watches the archive
+tree through the end of the scan and rejects links, unexpected additional
+envelopes and changing files. Keep each archive under a separate immutable
+root. For compacted archives the audit process needs the historical peer
+key in its environment. Never put that key in the inventory or report.
+If different peer keys are required, use separate local audits with the
+appropriate recovery environment for each. The fleet verifier compares
+the replay evidence to the pinned inventory. A successful envelope check
+alone cannot clear an archived voter.
+
+For fleet plans with independent inventories (version 3 or later), use
+the exact directory owner recorded by the voter. For a given catalog
+incarnation, group and predecessor epoch, all archived voters must agree
+on the application ID, voter count, successor plan digest, cut index and
+cut hash. Voters can have different manifests and compaction states.
+Copies of one manifest must agree on the owner, including the node ID,
+and on compaction. Conflicting scopes remain unverified and known key
+dependencies stay visible. These checks compare the supplied archives
+and cannot detect a voter omitted from every inventory.
+
+For an AFE export of managed native primaries, use `native_primary_afe`.
+Pin the exact ciphertext digest in `sha256` and supply
+`native_primary_owners` as an array of `{"group_id":9,"owner":"recorded-owner"}`
+bindings from the catalog. Use `--archive-keyring` for the export wrapper
+and `--directory-keyring` for the primary envelopes, or select independent
+named keyrings with `recovery_profile` and `primary_recovery_profile`.
+One authenticated inspection checks the archive and every recorded primary
+through direct reads from AFE. Legacy logical shards use an encrypted temporary
+database in the configured `--staging-dir`. A match on either
+layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
+This entry covers wrapping keys for the archive and native primaries.
+For `--retiring-archive-cipher`, the audit also checks the archive payload
+and key envelope, primary envelopes, each primary manifest and run, and the classified
+projection and vector artifacts, including committed WAL records named
+by authenticated controls. Backup inspection reports the HBC posting
+`AUTHORITY` marker under `projection_ciphers.cipher_free_controls` after
+verifying its MAC with the captured directory key. A native shard with a
+coordinator export receipt reports `export_receipt_verified` when that
+receipt has the expected format and accounts for the extra bytes in the
+verified shard tree. The receipt has no payload cipher. A listed cipher found
+in any checked component blocks retirement even when other artifacts remain
+unclassified. If the scan finds no listed cipher and some artifacts remain
+unclassified, the copy is unverified. The report includes
+`cipher_scope_complete` and `native_unclassified_artifacts`. Inventory
+separate indexes, artifacts, and copies with their corresponding verifiers.
+Use independent evidence for field and column policies and for the
+cryptography inside external key providers.
+
+For cipher retirement, rerun any native primary audit that omits a
+checkpoint, projection or WAL counter. Retain explicit zeros, including
+`cipher_free_controls`, `wal_extents` and both counts under `wal_ciphers`.
+A positive WAL record count still identifies a dependency when the extent
+count is missing or inconsistent. For identical archives, compare the
+envelope cipher, per-shard checkpoint and projection summaries, and total
+unclassified artifacts across mirrors. Correct any conflicting evidence
+before retirement. A key-only audit cannot substitute for cipher coverage.
+
+For a signed `native_repository` copy, set `path` to the local repository
+directory and `sha256` to the retained manifest digest. Set `policy` and
+`signature_set` to the paths of the independently trusted verifier policy
+and retained signature set. Supply `--manifest-openssl-library`,
+`--native-catalog-keyring` and `--archive-keyring`. The audit opens the
+manifest by digest and verifies both signatures. It authenticates the
+catalog and every named shard object using the repository's immutable
+blob paths. The per-copy `wrappers` array lists the key ID and stream ID
+for each object. The report records the verifier policy generation and the
+number of objects checked. Each retained manifest and signature set is
+verified independently. When they reference the same unchanged blob, the
+audit can reuse its verification under the same unchanged keyring. This
+checks archive wrappers. Use an actual restore to qualify the table data
+and any field keys inside the archive.
+
+#### Stage a signed native restore
+
+Use [stage_native_recovery.py](../../scripts/stage_native_recovery.py)
+to prepare full native generations on a private encrypted scratch volume.
+Start from a read-only repository snapshot and an independently
+approved inventory digest. The destination must be a new directory under
+a trusted parent. Run the command with the recovery identity.
+
+```sh
+python3 scripts/stage_native_recovery.py inventory.json \
+  --inventory-sha256 "$APPROVED_INVENTORY_SHA256" --ref "$INVENTORY_REF" \
+  --destination "$RECOVERY_SCRATCH/repository" --antfly "$ANTFLY_BIN" \
+  --manifest-openssl-library "$LIBCRYPTO" \
+  --native-catalog-keyring "$CATALOG_KEYRING" --archive-keyring "$SHARD_KEYRING"
+```
+
+Select the inventory entry by its `ref`. The signed manifest supplies the
+repository backup ID. For entries with a named recovery profile, pass
+`--native-recovery-profiles` with the same profiles file as the retention
+audit. If the live ref has advanced, pass the original retained ref with
+`--reference-file`. Keep that file and the matching completion seal when
+archiving a generation. A manifest and its blobs alone cannot be restored.
+
+Repeat `--ref` to stage multiple backup IDs from the same repository,
+for example `--ref daily:1 --ref weekly:1`. The command copies shared
+blobs once. It authenticates each manifest separately and reuses an
+object verification only under the same unchanged recovery keyring.
+For historical generations that share a backup ID, use separate
+destinations and one `--reference-file` per invocation.
+
+The command checks each ref and seal against its pinned manifest,
+streams the selected objects into the new directory and verifies both
+signatures and every encrypted object there. Use `--max-input-bytes` and
+`--max-expanded-bytes` to bound individual archive objects. It publishes
+the entire refs directory in one rename after checking every generation.
+Only exit 0 and a JSON status of `staged` qualify the copy for a restore
+attempt. A multi-generation response includes a distinct `blob_count`
+and a `generations` array in request order. Pass each array element to
+its own recovery drill and keep one observation per inventory reference.
+Discard an interrupted staging directory and start with a new one.
+The command leaves keyrings and verifier policy outside the repository.
+
+For the drill, configure a fresh cluster with the historical verifier,
+the archive recovery keys and a fresh destination primary policy. Restore
+the reported backup ID through the staged filesystem connection. After
+the job commits, detach the repository and archive keys, restart the
+voters and check known source values. Verify that a new write survives
+another cold restart. Record those results separately for fleet recovery.
+Staging alone provides no cold-recovery receipt or key retirement approval.
+
+### Record native recovery evidence
+
+After the inventory audit, run [the native drill](../../scripts/recovery/native.py)
+in the trusted recovery controller. Pass the staging JSON as `staged`, the
+plan's recovery identity and scope ID, and the known document key. The
+controller supplies four callbacks.
+
+- `restore()` submits the restore with a unique idempotency key, waits for
+  that job ID and returns its terminal JSON from `GET /restore/jobs/{job_id}`.
+- `voters()` maps every expected voter name to a unique process incarnation
+  such as a pod UID. Use host-qualified process start IDs on multiple hosts.
+- `read(key)` returns the document and integer `X-Antfly-Version` from the
+  restored table.
+- `detach_and_restart()` takes the staged repository and archive keys
+  offline and cold restarts every metadata and data voter.
+
+Protect the resulting JSON and pin its exact file digest in the
+[local recovery plan](s3-storage.md). Each native probe supplies
+`report` (path relative to the plan), `report_sha256`, `table_name`,
+`idempotency_key`, `destination_primary_key_policy_id`,
+`manifest_policy_generation`, `voters` (the expected voter names),
+`document_key` and `document_sha256`. Choose the expected values
+independently before recovery. Compute the document digest with
+`recovery.drills.document_digest`. Pin the historical verifier generation
+that signed the selected manifest.
+
+The verifier compares the job's admitted manifest digest with the staging
+report and inventory, checks durable publication and requires the same
+document digest and version across disjoint process incarnations. The
+controller remains responsible for isolation, identity, key detachment
+and authentic observation collection. A file digest only binds those
+observations to the trusted plan. Add the same probe to the
+[fleet plan](s3-storage.md#verifying-retained-backup-recovery). Fleet
+reconciliation checks the original job ran after the audit and finished
+by the recorded cold read, even when the summary is assembled later.
+
+### Check full repository coverage
+
+Fleet retirement requires a pinned inventory and complete coverage for
+each local native repository. Audit an immutable copy of the entire
+repository with `--require-complete-native-repositories`. Pin its absolute
+path in `scope.repository_roots`. A separately retained export has its
+own root and cannot establish coverage of the writer's repository.
+Keep both in the plan while both exist. Include every
+retained manifest under `manifests/` as a `native_repository` entry. Every
+file under `blobs/sha256/` must be covered by an authenticated manifest or by
+an independently verified `afe` entry. For an unreferenced encrypted blob,
+use its exact repository path and trusted SHA-256 digest in that entry. Use
+the same repository path spelling for the manifest and standalone blob
+entries. The `repository_coverage` report records coverage separately
+from matching keys and ciphers. Empty repository publication locks
+are permitted. An omitted member, unexpected file type, or change to
+the repository inventory during verification returns exit 2.
+
+#### Directory-backed replica storage
+
+For directory-backed replica storage, use a stopped replica or an
+immutable volume snapshot. Pass its physical path with
+`--directory-envelope-root`. Repeat the flag for each directory tree
+in scope. Include exactly one `directory_key` entry with the trusted
+owner and SHA-256 for every `directory.key` in the tree. Supply the
+keyring that can authenticate each envelope, or use named recovery
+profiles when the journal, projection, table, and retained copies use
+different keyrings.
+
+The `directory_envelope_coverage` report records stable enrollment
+coverage separately from retirement matches. A QuePaxa table enrollment
+marker requires both the primary and change-journal envelopes. An empty
+tree, a symlink, an omitted or duplicate envelope, or a change during
+the audit makes coverage unverified. Exit 1 identifies a verified
+historical key dependency when coverage is complete. Exit 2 identifies
+incomplete or unverified coverage. Include backup copies and other
+wrapped formats in the same inventory using their respective formats.
+
+```sh
+python3 scripts/verify_retained_backup_keys.py retention.json \
+  --retiring-key old-table-key --keyring-profiles /run/keys/profiles.json \
+  --directory-envelope-root /mnt/recovery/voter-4 \
+  --directory-envelope-root /mnt/recovery/voter-5
+```
+
+To audit copies across repository rotations, set `recovery_profile` on each
+copy that needs its own credentials. Keep `signature_set` in the inventory and
+put `policy`, `catalog_keyring` and `shard_keyring` in the named profile in
+the independently trusted `--native-recovery-profiles` JSON file. Use absolute
+paths or paths relative to that file. The policy must come from the selected
+profile. An unknown profile makes the copy unverified. The shared
+`--manifest-openssl-library` option still applies. Copies without a profile
+continue to use their inventory policy and the command-line keyrings.
+
+Use `managed_afe` for any embedded `.afe` export containing managed tables,
+including a full database archive that also contains ordinary tables.
+Set `tables` to the complete list of managed table names and
+`ordinary_tables` to the complete list of ordinary named tables. Omit
+`ordinary_tables` for a managed-only export. The implicit `default` table
+does not need an inventory entry. A plain `afe` inventory entry covers
+the archive wrapper alone. Use a CLI that reports the authenticated
+`payload_format`. The plain AFE audit rejects managed payloads and fails
+closed on missing or unknown format evidence. Native repository blob audits
+also require authenticated non-managed payload evidence.
+
+Run with a compatible `antfly_embedded` SDK and native library,
+`--archive-keyring` for the outer archive, and `--managed-options` for the
+trusted JSON options used by `configure_protected_tables`. File and field
+keyring paths in those options are relative to the options file or
+absolute. Supply the raw operator secret of 32 to 4096 bytes through
+`--managed-operator-secret` as a file path. Set `--staging-dir` to private
+scratch on an encrypted volume since ordinary rows may be materialized
+there during verification.
+
+The audit verifies the archive digest, restores and cold-opens a
+temporary database, and checks the exact named table inventory. It opens
+ordinary tables through the generic API, which rejects protected tables.
+For each managed table the audit authenticates both the file and field
+key envelopes and reports their key IDs, the file ID and the policy ID.
+Missing keys, omitted tables and incorrect table classifications make
+the copy unverified. The audit removes its temporary database on normal
+completion or restore timeout.
+
+For copies that need different keyrings or operator identities, set the
+copy's `recovery_profile` to a name from `--managed-recovery-profiles`.
+Keep this trusted JSON file separate from the retention catalog. Each
+profile names an `archive_keyring`, `options` and `operator_secret` file.
+Use absolute paths or paths relative to the profile file. An unknown profile
+leaves the copy unverified. Entries without a profile use the command-line
+credentials.
+
+```json
+{"historical": {"archive_keyring": "archive.json", "options": "tables.json", "operator_secret": "operator.bin"}}
+```
+
+```sh
+python3 scripts/verify_retained_backup_keys.py retention.json \
+  --retiring-key old-key --file-keyring /run/keys/db.json \
+  --archive-keyring /run/keys/archive.json --directory-keyring /run/keys/directory.json \
+  --staging-dir /secure/work
+```
+
+Run the check under the recovery identity while historical keys are still
+available. Set `--max-input-bytes`, `--max-expanded-bytes` or `--timeout` for
+copies that exceed the default limits. The check binds its native evidence
+to the inventory's SHA-256 digest. The managed restore shares the time budget
+with its preceding archive verification. Exit 0 means every listed copy
+either authenticated without a dependency on the retirement list or had
+a verified record of destruction.
+Exit 1 means at least one verified
+copy still needs a listed retiring key. Exit 2 means the inventory is invalid
+or at least one copy could not be verified. The check revalidates each
+verified copy and its recovery files before reporting. A change to the
+copy or its keyring during the audit makes the result unverified even if
+the native scan succeeded. This applies to keyrings supplied on the
+command line or through a recovery profile.
+The per-copy results preserve known dependencies even when another copy
+fails. Repeat `--retiring-key` to check multiple key IDs or known aliases
+in a single inventory scan. A single-ID report contains `retiring_key`.
+A report for multiple distinct IDs contains `retiring_keys`. Each ID is
+compared exactly. Use a distinct ID for each offline wrapping key and
+include any aliases still referenced by older copies.
+
+Use `--retiring-archive-cipher aes256-gcm` or
+`--retiring-archive-cipher xchacha20-poly1305` to check the authenticated
+payload and key-envelope ciphers of each AFE object, including the catalog
+and shards in a signed native repository backup. For a physical `aflite`
+copy the audit checks the page and key-envelope ciphers. The local
+retention report calls these fields `archive_cipher` and `envelope_cipher`.
+The CLI reports them as `cipher` and `envelope_cipher` in `backup verify`
+and in native inspection's `source.archive_protection`. A rewrap can
+change the envelope while preserving all frames or pages. Either match
+blocks retirement. Rescan older copies if the verifier omitted either suite.
+For a `managed_afe` copy, the audit also checks each recovered table's
+pages (`file_cipher`), Lite envelope (`file_envelope_cipher`), nested
+table binding (`file_scope_cipher`), field key record
+(`field_envelope_cipher`) and required field codec (`field_value_cipher`).
+The current field format always requires XChaCha20-Poly1305. This
+dependency applies even to an empty table and survives a key rewrap.
+A missing suite leaves a cipher audit unverified. This option can run on its own or with
+`--retiring-key`. When selected, exit 1 also covers a verified copy that
+uses a listed cipher. The report includes the matching ciphers even when
+a wrapping key also matches. Older Lite inspectors and managed SDKs that
+omit the cipher return exit 2 in a cipher audit. A `directory_key` entry
+blocks retirement when its authenticated `envelope_cipher` matches.
+Otherwise the envelope alone leaves coverage incomplete and returns
+exit 2. The envelope verifier reports `required_wal_cipher` when the
+directory enrolled an exact writer suite. A directory can contain
+WAL records written under different suites after a restart. Establish the
+historical contents of a retained directory from its files.
+
+For a sealed native primary checkpoint, use a
+`directory_primary_checkpoint` inventory entry with its enrolled `owner`
+and the checkpoint's digest. At retention time, capture that digest from
+`antfly storage verify-directory-checkpoint <sealed-primary-directory> <owner-id> <keyring>`.
+It covers the encrypted envelope, manifest and the exact contents of
+every run in authenticated manifest order. Audits reopen the retained
+cut with its historical keyring. They authenticate the manifest and all
+pages in each run, and report the manifest cipher and a count of runs per
+cipher. Use `--retiring-archive-cipher chacha20-poly1305` to check older
+ChaCha20 runs. The primary checkpoint format covers one sealed LSM
+primary. Account for WAL, independently stored indexes and other
+artifacts separately.
+
+Directory checkpoint, WAL, manifest, index and control receipts report
+the authenticated `envelope_cipher` separately from the data ciphers.
+For example, AES-GCM runs can still require XChaCha20-Poly1305 to
+unwrap their directory key. A rewrap changes this dependency even if
+the data bytes stay identical. Refresh receipts missing this field before
+a cipher audit. Fleet verification compares the wrapping cipher across
+copies with the same envelope digest.
+
+The retention auditor also records the SHA-256 digest of the primary
+checkpoint's embedded `directory.key`. Refresh older version 3 through 7
+reports that include primary checkpoints before evaluating retirement.
+The fleet verifier compares matching envelopes across live stores,
+checkpoints and retained archives. Conflicting owners, store IDs or
+wrapping keys block retirement. Keep each reported dependency until
+the conflicting copies have been reconciled and audited again.
+
+For a sealed index LSM checkpoint, run
+`antfly storage verify-directory-index-checkpoint <sealed-index-directory> <parent-directory.key> <owner-id> <keyring> --lsm-scope S --index-name N`.
+Use a `directory_index_checkpoint` inventory entry with `owner`,
+`envelope`, `envelope_sha256`, `lsm_scope`, `index_name` and the reported
+`sha256`. Supported scopes are `text_catalog`, `text_wal`, `sparse`,
+`hbc_compatibility`, `graph_forward`, `graph_reverse` and `change_journal`. The keyring must open the retained parent envelope.
+The verifier binds the scope and name to the evidence and authenticates
+the manifest and every run. A historically mixed cut can report an
+XChaCha20-Poly1305 manifest alongside AES-256-GCM runs.
+
+Capture a retained directory's WAL files from an immutable storage copy.
+For each physical segment, run
+`antfly storage verify-directory-wal-segment <segment-file> <directory.key> <owner-id> <keyring> <main|changefeed> <segment>`.
+The verifier authenticates complete records at their exact lane, segment
+and byte offset. It hashes the original ciphertext as it reads and reports
+counts for AES-GCM and XChaCha20-Poly1305. Include a
+`directory_wal_segment` entry for each retained segment. Supply the
+usual fields and its `owner`, `lane`, numeric `segment`, `envelope` path,
+and `envelope_sha256`. Take both digests from the verified copy at
+retention time. The audit rechecks both files and treats an incomplete or
+damaged record as unverified. Include retained segments that are older
+than the checkpoint as long as their ciphertext is still present on the
+copy. Segment evidence covers the physical log files named in the
+inventory.
+
+For an encrypted exact-vector, source-vector or native HBC `CURRENT` file, run
+`antfly storage verify-directory-index-control <control-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting>`.
+Supply `--index-name N` for HBC. Record the control itself as a
+`directory_index_control` inventory entry with `kind`, `owner`,
+`envelope`, both reported digests and, for HBC, `index_name`. The
+verifier reports the control cipher and the authenticated generation and
+committed byte count for each sealed extent and the active extent. It
+also reports every immutable segment generation and its descriptor
+checksum. Vector descriptors include the shard and authenticated
+plaintext length.
+
+For a nonempty exact-vector, source-vector or native HBC posting WAL extent, run
+`antfly storage verify-directory-index-wal <extent-file> <parent-directory.key> <owner-id> <keyring> <exact_vector|source_vector|hbc_posting> <generation> <committed-bytes>`.
+Add `--index-name N` for an HBC posting extent. Use the physical WAL
+generation and committed plaintext byte count reported by the retained
+control verifier. Record a
+`directory_index_wal` inventory entry with `kind`, `generation`,
+`committed_bytes`, `owner`, `envelope`, both reported digests and, for
+HBC, `index_name`. Set `control_ref` to the corresponding control's
+inventory `ref`. Retirement requires exactly one verified WAL entry
+for each nonempty committed extent in that control, with matching
+length, generation, store, envelope and index identity. Verify any
+remaining historical extents independently without a `control_ref`.
+The verifier authenticates every frame at its
+logical offset and requires the entire file to end at the supplied
+commit length. A torn or extra tail fails verification.
+
+For a retained source-vector maintenance control, run
+`antfly storage verify-directory-source-control <file> <parent-directory.key> <owner-id> <keyring> <SOURCE_CHECKPOINT|SOURCE_DIRECTORY|GC_DEADLINE>`.
+Use the original control name even if the backup stores the file under a
+different path. Record a `directory_source_control` inventory entry with
+`owner`, `envelope`, both reported digests and `control_name`. The
+verifier authenticates the entire encrypted control under its original
+name and reports the cipher without returning the payload.
+
+For a complete retained encrypted online source file, run
+`antfly storage verify-directory-source-artifact <file> <directory.key> <owner-id> <keyring> <source-pin>`.
+Use the original source scope's 64-character lowercase hexadecimal pin.
+A receiving replica has its own envelope and ciphertext digest, even
+when the transfer uses the same logical certificate. Inventory each
+copy as `directory_source_artifact` with its `owner`, `envelope`,
+`source_pin`, `sha256` and `envelope_sha256`. The verifier authenticates
+the local file and reports its cipher and logical byte count. Compare
+the physical digest to the trusted inventory. A partial transfer cannot
+clear retirement. Complete the transfer or account for its removal before
+retrying the audit.
+
+For each retained live manifest journal or live manifest checkpoint, run
+`antfly storage verify-directory-manifest <manifest-file> <directory.key> <owner-id> <keyring> <journal|checkpoint> <id> <sequence>`.
+A journal's sequence is the first edit sequence from its retained segment
+header. A checkpoint's sequence comes from the descriptor recorded when
+the checkpoint was published. The verifier authenticates the journal
+header and all edit pages, or every checkpoint page bound to its ID and
+sequence. It hashes the original ciphertext and reports frame counts by
+cipher. Use a `directory_manifest_artifact` entry with both verified
+digests and its enrolled `owner`, `envelope` path, `kind`, numeric
+`manifest_id` and numeric `sequence`. Include historical files that
+remain on the retained copy after a rollover.
+
+For a retained full-text segment, LEANN graph, exact-vector block,
+source-vector block or HBC posting segment, run
+`antfly storage verify-directory-index-artifact` with
+the artifact path, `directory.key`, owner, keyring, kind, artifact ID and
+index name or shard. Use the kind `text_segment`, `leann_graph`,
+`exact_vector_block`, `source_vector_block` or `hbc_posting_segment`,
+respectively. Use the segment ID for full-text, the generation ID for vector blocks and HBC
+postings, and zero for a standalone LEANN graph or one for a replicated
+LEANN graph. The verifier uses the writer's key derivation and
+authenticates every page. Store its two digests in a
+`directory_index_artifact` entry with `owner`, `envelope`, `kind`,
+`artifact_id` and `index_name` or `shard`. Retain the logical name from
+the catalog for named indexes and the numeric shard for vector blocks.
+Set `control_ref` to the `CURRENT` entry's `ref` for each immutable
+segment it lists. The audit requires one verified file for every listed
+generation and shard, and checks the descriptor checksum and vector
+block plaintext byte count against `CURRENT`. Historical HBC descriptors
+can carry a whole-segment checksum in place of the index and footer
+checksum. Historical segments outside the checkpoint
+remain separate inventory entries. Audit index catalogs and other artifact formats
+according to their own storage paths.
+
+For a retained graph, inventory both `forward` and `reverse` under the
+same logical index name. Select `graph_forward` for the outgoing
+checkpoint and `graph_reverse` for the incoming checkpoint. The two
+directions have independent keys even when their file names match.
+
+For WAL segments and live manifests belonging to an index LSM, add
+`--lsm-scope <text_catalog|text_wal|sparse|hbc_compatibility|graph_forward|graph_reverse>` and
+`--index-name <logical-index-name>` to the relevant verifier command.
+Include `lsm_scope` and `index_name` in the retention entry. To audit a
+retained run from one of those stores, use `verify-directory-index-artifact`
+with kind `lsm_run`, its run ID and logical index name, and the same
+`--lsm-scope`. The key derivation binds the selected store and name to
+the retained artifact. The HBC compatibility LSM scope covers that
+store's ordinary LSM files. The native HBC posting transaction log and
+exact-vector transaction log have separate formats.
+
+For a change journal that inherits its primary's protection, supply the
+primary envelope and owner. Use `--lsm-scope change_journal --index-name
+change_journal` for a WAL segment, manifest or sealed child checkpoint.
+For a run, pass `lsm_run <run-id> change_journal --lsm-scope change_journal`.
+In all four inventory formats, set both `lsm_scope` and `index_name` to
+`change_journal`. The name is fixed by the key derivation. If a replica
+wraps its journal independently, verify its WAL and manifests using the
+journal's own envelope and owner and omit both selectors.
+
+For an ordinary `raft_snapshot`, supply the trusted `transfer_scope`
+and `--snapshot-transfer-keyring` in addition to the WAL recovery key.
+The local receipt separates the WAL's `envelope_cipher` from its frame
+`cipher`. Without the transfer scope, those two suites can block retirement
+but the scan cannot establish clearance. With a scope, `transfer_ciphers`
+also records the payload envelope and frame ciphers, the witness cipher,
+and the primary and frozen store envelope, manifest and run suites. A
+missing store or witness has a null entry. The audit authenticates the
+transfer and each run footer in one pass. It does not replay the inner
+tables or independently decrypt every sorted-run page. Regenerate old
+receipts before running a cipher audit.
+
+For a retained managed Raft snapshot file, run
+`antfly storage verify-raft-cohort-snapshot SNAPSHOT OWNER WAL_KEYRING TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE`.
+Take the storage owner, committed group, term and index, donor node ID,
+cohort digest and transfer scope from the trusted capture record. Supply
+`COHORT` as 64 lowercase hexadecimal digits and `SCOPE` as 32. Use
+`--max-input-bytes N` to bound the ciphertext read. A successful scan
+authenticates the local snapshot, its transfer manifest and both nested
+archives through their final frames. It returns the SHA-256 digest of the
+exact encrypted file and the observed wrapping key and cipher for each
+of the four components. The scan streams the file without writing scratch
+data. A separate cold-restore drill qualifies data and schema recovery.
+
+Use a `raft_cohort_snapshot` inventory entry with `owner`, numeric
+`group`, `term`, `index` and `donor`, plus `cohort`, `scope` and the
+retained `sha256`. The audit uses `--directory-keyring` for the local
+snapshot and `--snapshot-transfer-keyring` for the nested components.
+For independently keyed copies, use `recovery_profile` and
+`transfer_recovery_profile` to select the two keyrings from the trusted
+`--keyring-profiles` file. The audit checks every reported wrapper
+against the retirement list. For snapshot, projection and primary
+streams it checks both `envelope_cipher` and `cipher`. These suites can
+differ after rewrapping. The same rule applies to the projection and
+primary in a rotation capture and to snapshots inside retained generations.
+
+For each retained `cohort-selection.afse`, run
+`antfly storage verify-raft-cohort-selection RECORD KEYRING GROUP ENROLLMENT COHORT FILE_ID`.
+Take the group, enrolled store-root identity digest, cohort digest and
+original enrolled file ID from trusted metadata. Supply both digests as
+64 lowercase hexadecimal digits and the original file ID as 32. Use a
+`raft_cohort_selection` entry with `group`, `enrollment`, `cohort`,
+`file_id` and the returned `sha256`. The audit uses
+`--directory-keyring` or the entry's `recovery_profile`. A fenced record
+can still need a predecessor wrapper. The verifier authenticates the
+record and checks the fence before reporting its actual wrapping key
+and whether the record is fenced. Metadata approval of a pending
+cutover comes from the independently verified rotation ticket.
+
+For each retained local rotation capture directory, run
+`antfly storage verify-raft-rotation-capture DIR TRANSFER_KEYRING GROUP TERM INDEX DONOR COHORT SCOPE SEQUENCE`.
+Use the trusted cohort cut and rotation sequence from the capture
+inventory. Use a `raft_rotation_capture` entry with the same cut fields
+as a managed Raft snapshot except `owner`, plus numeric `sequence` and
+the returned `sha256`. Supply `--snapshot-transfer-keyring` or use
+`recovery_profile` on the entry. The digest is SHA-256 over the
+`antfly/raft/retained-rotation-capture/v1` prefix, one zero byte, then
+the four raw 32-byte SHA-256 digests of `rotation.json`,
+`cohort.manifest`, `projection.afe` and `primary.afe` in that order.
+The verifier checks the intent against the expected
+cut and sealed manifest, then authenticates both archive streams. It
+reports the three actual transfer wrappers. The successor IDs named in
+the intent describe the storage that cutover will select.
+
+For a stopped physical cohort generation, pass its trusted descriptor on
+standard input. Use the descriptor and the returned `sha256` in a
+`raft_physical_generation` inventory entry. Pin the digest from a trusted
+copy at retention time.
+
+```sh
+antfly storage verify-raft-physical-generation GENERATION DIRECTORY_KEYRING \
+  FIELD_KEYRING TRANSFER_KEYRING < descriptor.json
+```
+
+The descriptor contains the numeric `group`, the consensus directory's
+`wal_owner`, the 32-digit hex `apply_scope`, the 64-digit hex
+`primary_binding`, the 32-digit hex `file_id`, and the primary table
+`kind` (`document` or `relational`). Also supply the 64-digit hex
+`cohort`, the 32-digit hex transfer `scope`, and a `base_cut` containing
+numeric `term`, `index`, and `donor`. List every snapshot as a
+`snapshots` entry containing its relative `path` and own `cut` with those
+three numeric fields. Use the identities recorded by the enrollment and
+checkpoint workflow. Snapshot paths use `snapshots/state-INDEX-TERM.snap`
+or `snapshots/retained/HASH.snap`.
+
+Use `--directory-keyring`, `--field-keyring`, and
+`--snapshot-transfer-keyring` in the inventory audit. The corresponding
+entry overrides are `recovery_profile`, `field_recovery_profile`, and
+`transfer_recovery_profile` in `--keyring-profiles`. The audit reports all
+three directory wrappers, both primary wrappers, the base manifest
+wrapper, and all four wrappers for each snapshot.
+
+The generation digest covers recognized regular files in lexical
+relative-path order. SHA-256 starts with the domain
+`antfly/raft/retained-physical-generation/v1` and one zero byte. Each
+member contributes a four-byte big-endian path length, an eight-byte
+big-endian file size, the relative path bytes and the raw 32-byte
+SHA-256 of that file. Coordination lock files are excluded. Unexpected
+files, symlinks, and incomplete snapshot lists fail the audit.
+
+This evidence checks wrapping-key dependencies and pins the retained
+ciphertext bytes. Use a cold recovery drill to verify WAL replay and
+protected reads. Pass `--audit-wal-ciphers` to either Raft generation
+verifier to authenticate each retained WAL record in the consensus, apply
+sentinel, and apply-group directories. The `wal_ciphers` report counts
+segments and records encrypted with AES-256-GCM or XChaCha20-Poly1305.
+A damaged or incomplete WAL frame fails that scan. When you select
+`--retiring-archive-cipher`, the inventory tool requests all three scans
+together and combines their results with each authenticated wrapper's
+cipher. The physical generation also includes all five managed primary
+requirements. The aggregate file counters span all three owners.
+
+Pass `--audit-manifest-ciphers` to authenticate the live manifest pointer,
+its current checkpoint and first journal, and every retained journal and
+rollover link under those owners. When the owner still has the
+standalone manifest from a sealed transfer, the audit authenticates its
+envelope and counts it under `sealed_manifests`. The `manifest_ciphers`
+report distinguishes AES-256-GCM, ChaCha20-Poly1305 journal and checkpoint
+frames, and XChaCha20-Poly1305 sealed manifests. Each verified checkpoint
+counts once. Regenerate older reports that combined the ChaCha variants.
+
+For either Raft descriptor, supply historical checkpoint sequences from
+your retention inventory when the current pointer no longer names them.
+For example, merge this object into the descriptor.
+
+```json
+{
+  "historical_checkpoints": [
+    {"path": "raft-log/state-wal/manifest-7.checkpoint", "sequence": 5}
+  ]
+}
+```
+
+Paths are relative to the retained directory and must match a historical
+checkpoint in one of its three storage owners. The scan authenticates the
+file with the supplied sequence. Duplicate paths, unused entries and wrong
+sequences fail verification. Omit the member if no sequences are available.
+An unlisted historical checkpoint stays in the digest and increments
+`unverified_checkpoints`. The audit reports `cipher_scope_complete: false`
+and cannot clear an unmatched cipher. A verified match still blocks retirement.
+
+Pass `--audit-run-ciphers` to authenticate the footer and every protected
+page of each retained sorted run in the three owners' `runs/` directories.
+The verifier binds each immutable file to its owning directory key and
+the run ID in its filename. The `run_ciphers` report counts files by their
+authenticated AES-256-GCM or ChaCha20-Poly1305 cipher. The generation
+digest and wrapping-key list are the same with or without this option.
+
+For an ordinary managed replica, account for both locations beneath the
+store's replica root. Consensus, apply data and local snapshots are under
+`group-GROUP/node-NODE/`. The original protected primary is under
+`managed-tables/group-GROUP/primary.aflite`. Rotation installs the
+successor under the Raft directory's `cohort-rotation/` tree. The
+original primary can retain its predecessor wrapper after selection.
+
+For a stopped copy of this primary, verify both the file and field
+wrappers without mounting the Raft group.
+
+```sh
+antfly storage verify-raft-managed-primary PRIMARY DIRECTORY_KEYRING \
+  FIELD_KEYRING KIND PRIMARY_BINDING FILE_ID
+```
+
+Use the returned ciphertext SHA-256 and the independently trusted
+`kind`, `primary_binding` and `file_id` for a
+`raft_managed_primary` inventory entry. Supply the same directory and
+field keyring flags or per-copy profiles as for a physical generation.
+The `primary_file` entry reports the page and redo cipher (`cipher`),
+Lite envelope (`envelope_cipher`) and scoped key record (`scope_cipher`).
+The `primary_field` entry reports the field-key envelope (`cipher`) and
+required field codec (`value_cipher`). A standalone primary audit with
+`--retiring-archive-cipher` checks all five. Older reports with only the
+two original ciphers can support key-only checks. Regenerate them before
+cipher retirement. Include the ordinary Raft and apply data separately in
+the retirement inventory. A standalone check cannot clear either tree.
+Audit the ordinary node's consensus WAL, apply state, and local snapshots
+under a stopped node copy.
+
+```sh
+antfly storage verify-raft-ordinary-state NODE DIRECTORY_KEYRING \
+  TRANSFER_KEYRING < descriptor.json
+```
+
+Use a `raft_ordinary_state` inventory entry with the returned `sha256`.
+The descriptor contains `group`, `wal_owner`, `apply_scope`, and the
+complete `snapshots` list of relative paths and cuts. For retained cohort
+snapshots, supply the trusted transfer `scope` and `cohort` identity.
+Use `-` in place of the transfer keyring if the snapshot list is empty.
+The digest uses the generation file framing above and the domain
+`antfly/raft/retained-ordinary-state/v1`. It covers `raft-log/`,
+`managed-apply/`, and `snapshots/`. Include each retained snapshot path
+even when its contents match another snapshot. The wrapping-key audit
+reports the snapshot, manifest, projection and primary wrappers for
+each path. Exit status 1 means a verified copy still uses a retiring
+wrapping key. Exit status 2 means the inventory is incomplete or a copy
+could not be verified. Ordinary Raft directories support the same combined
+cipher scan as physical generations. With a cipher selected, exit status 1
+also identifies a matching suite. Check `matched_archive_ciphers` for the
+exact matches. A key-only audit omits the file counters.
+
+The original primary, selection records, captured transfers, and
+installed cohort generations each require their own inventory entries.
+
+An AFE entry checks the archive wrapper, an AFLite entry checks the file
+wrapper, and a directory entry checks the store key envelope. Before
+retirement, account for additional field keys, unlisted versions, running
+databases, volume snapshots and object-store encryption. A recovery drill
+should exercise access to protected data inside the restored database.
+[Embedded recovery API](../../zig/CAPI.md#encrypted-lite-connections)
+
+### Audit retained GCS generations before retiring a Cloud KMS key
+
+Use the audit workload's Google Application Default Credentials. It needs
+`storage.buckets.get` and `storage.objects.list` for the target scope and
+`storage.buckets.list` on the owning project to check for soft-deleted
+buckets. Hold backup writes, rewrites, and deletions in the scope during
+inventory reconciliation.
+
+Supply a trusted inventory with exact object names and generations from
+the backup catalog and retention records. Run the audit for every retained
+repository and download prefix, or use an empty prefix for the whole
+bucket. Record the state of each generation as `live`, `noncurrent`, or
+`soft_deleted`. Include the provider's `restoreToken` as `restore_token`
+when present.
+
+```json
+{
+  "version": 1,
+  "project_number": "123456789",
+  "bucket": "tenant-backups",
+  "prefix": "tenant-a/",
+  "copies": [
+    {"name": "tenant-a/backup.afe", "generation": "1746201600000000", "state": "live"},
+    {"name": "tenant-a/backup.afe", "generation": "1746115200000000", "state": "soft_deleted"}
+  ]
+}
+```
+
+```sh
+python3 scripts/verify_gcs_retirement.py "$TRUSTED_GCS_INVENTORY" \
+  --retiring-key "$CLOUD_KMS_KEY_OR_VERSION_RESOURCE" > gcs-evidence.json
+```
+
+The read-only audit verifies the bucket project number and reconciles
+separate paginated listings of ordinary and soft-deleted generations.
+A retiring key on any retained generation or as the bucket default
+blocks whole-key retirement. An object that reports only a key resource
+leaves a selected version of that key unverified. A failed soft-delete
+listing or a retained soft-deleted incarnation of the bucket also leaves
+the scope unverified. The report preserves dependencies already observed.
+Exit 0 means coverage in this inventory is clear, 1 means a verified
+dependency remains, and 2 means the audit lacks sufficient evidence.
+
+Use the report as a `gcs-retirement` scope in the shared retirement plan.
+This scope checks provider key metadata. Run the Antfly archive audit for
+wrapping keys inside the files and the [pinned restore drill](#recover-a-retained-gcs-generation-to-encrypted-lite)
+with the deployed recovery identity.
+[Retirement evidence reconciliation](s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
+· [GCS object listing](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/list)
+· [GCS soft-deleted buckets](https://docs.cloud.google.com/storage/docs/use-soft-deleted-buckets)
+
+### Recover a retained GCS generation to encrypted Lite
+
+Run this drill from the recovery workload with its Google Application
+Default Credentials. It needs `storage.buckets.get` for the owning bucket
+and `storage.objects.get` for the selected generation. Use a single-table
+portable AFE backup that can be restored by `antfly lite restore`. Provide
+an encrypted scratch volume with space for the archive and restored database.
+Use separate keyring files for the archive and Lite destination.
+
+Pin the bucket's project number, object generation, expected Cloud KMS
+resource, archive size and ciphertext digest from the recovery catalog.
+Pin a known document by hashing its source JSON with keys sorted, separators
+`(",", ":")` and ASCII escapes for non-ASCII characters.
+
+```sh
+python3 scripts/verify_gcs_backup_recovery.py \
+  --antfly "$ANTFLY_BIN" --project-number "$PROJECT_NUMBER" \
+  --bucket "$BUCKET" --object "$OBJECT" --generation "$GENERATION" \
+  --kms-key "$CLOUD_KMS_KEY_OR_VERSION_RESOURCE" \
+  --archive-size "$ARCHIVE_SIZE" --archive-sha256 "$ARCHIVE_SHA256" \
+  --archive-keyring "$ARCHIVE_KEYS" --file-keyring "$LITE_KEYS" \
+  --document-key "$CANARY_KEY" --document-sha256 "$CANARY_SHA256" \
+  --scratch-dir "$ENCRYPTED_SCRATCH" > gcs-restore.json
+```
+
+The drill streams the pinned generation to private scratch, verifies the
+archive before restore, and checks the document after reopening the Lite file.
+It verifies that the restored file rejects an unkeyed open, then scans the
+entire closed file with the destination keyring. The report records the
+file ID, digest, page cipher, envelope cipher, wrapping key ID and document
+count under `lite_restore.file_protection`. Rerun drills whose reports
+omit either cipher before using them for retirement. Reports for identical
+Lite bytes must agree on both suites. The temporary destination's key and
+ciphers do not become dependencies of the retained archive. The drill returns
+exit 0 with the authenticated archive and document evidence or exit 2 with
+an unverified result. Retain the recovery workload's identity evidence
+alongside the report. The Cloud Storage media API reads live and noncurrent
+generations. Recovering a soft-deleted generation requires a separate
+provider restore and a new pinned generation. [Cloud Storage object reads](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get)
+
+### Recover managed tables from a retained GCS generation
+
+Use the same project, bucket, generation, Cloud KMS and ciphertext pins
+as the Lite drill. For a managed embedded archive, supply a recovery
+directory keyring distinct from the archive keyring, historical table
+authority, and a trusted checks file. Install the matching
+`antfly_embedded` Python SDK and native library in the recovery workload.
+Use the [version 1 managed checks format](s3-storage.md#recovering-managed-rows-from-a-retained-s3-archive)
+shared with S3. Include every managed and ordinary table name and at least
+one authorized probe per managed table. Keep the operator secret and
+short-lived proofs in mounted files.
+
+```sh
+python3 scripts/verify_gcs_backup_recovery.py \
+  --antfly "$ANTFLY_BIN" --project-number "$PROJECT_NUMBER" \
+  --bucket "$BUCKET" --object "$OBJECT" --generation "$GENERATION" \
+  --kms-key "$CLOUD_KMS_KEY_OR_VERSION_RESOURCE" \
+  --archive-size "$ARCHIVE_SIZE" --archive-sha256 "$ARCHIVE_SHA256" \
+  --archive-keyring "$ARCHIVE_KEYS" --scratch-dir "$ENCRYPTED_SCRATCH" \
+  --directory-keyring "$RECOVERY_DIRECTORY_KEYRING" \
+  --directory-owner "$RECOVERY_DIRECTORY_OWNER" \
+  --managed-options "$HISTORICAL_AUTHORITY" \
+  --managed-operator-secret "$OPERATOR_SECRET_FILE" \
+  --checks "$RECOVERY_CHECKS" > gcs-managed-restore.json
+```
+
+The worker restores the authenticated stream to a temporary encrypted
+directory, closes it and reopens it read-only. It compares the inventory,
+checks public and decrypted reads and reports file and field key
+dependencies for each managed table. The report omits proof contents,
+row keys and recovered values. The drill deletes its temporary directory.
+Keep the report with the recovery workload's identity evidence.
+
+### Reconcile GCS archive recoveries with fleet keys
+
+For a dedicated prefix of portable AFE backups, version 3 through 8
+retirement plans can check the Antfly archive wrapping keys alongside
+the Cloud KMS keys. Run the generation audit first, then the restore
+drill above for each live and noncurrent generation. Keep the prefix
+stable throughout. Use the expected archive size, ciphertext digest
+and either a document digest or managed checks from independent retention records. Pin the
+exact bytes of each successful JSON report in the trusted plan.
+
+When only the Antfly wrapping key is being retired, collect bucket and
+generation evidence without selecting a Cloud KMS target.
+
+```sh
+python3 scripts/verify_gcs_retirement.py "$TRUSTED_GCS_INVENTORY" \
+  --inventory-only > gcs-evidence.json
+```
+
+A successful listing in this mode returns `inventory_verified`. The
+fleet verifier decides whether the wrapping key is clear. In the plan
+set the GCS scope's `retiring_keys` to an empty array for inventory-only
+mode. For a simultaneous provider retirement, use `--retiring-key`
+instead and list each selected Cloud KMS resource in `retiring_keys`.
+
+Add these fields to the `gcs-retirement` scope, alongside `scope`,
+`inventory`, `report` and the other required fields. Include the selected
+wrapping IDs in the plan's `fleet_retiring_keys`. The report path is
+relative to the plan. The example assumes one retained generation.
+
+```json
+{
+  "retiring_archive_keys": ["archive-2025"],
+  "archive_recoveries": [
+    {
+      "name": "tenant-a/backup.afe",
+      "generation": "1746201600000000",
+      "archive_size": 1048576,
+      "archive_sha256": "<SHA-256 of the encrypted archive>",
+      "document_sha256": "<SHA-256 of the expected canonical document>",
+      "report": "gcs-restore.json",
+      "report_sha256": "<SHA-256 of the exact report bytes>"
+    }
+  ]
+}
+```
+
+For a managed generation, replace `document_sha256` in the corresponding
+`archive_recoveries` entry with the following four fields. Pin the digest
+of the exact trusted checks file bytes. Set `probe_count` to the length
+of its `probes` array. Use an empty array for `ordinary_tables` when
+there are none.
+
+```json
+{
+  "managed_checks_sha256": "<SHA-256 of the checks file>",
+  "probe_count": 2,
+  "tables": ["reports", "vitals"],
+  "ordinary_tables": ["ordinary"]
+}
+```
+
+Managed recovery requires version 1 descriptors for the archive and both
+key records on every managed table. The verifier includes the scoped file
+and field keys and their cipher requirements in retirement decisions.
+A temporary directory key does not become a retained archive dependency.
+
+For Lite recoveries, the verifier matches the bucket creation time, bucket and object
+metagenerations, project, name, generation, Cloud KMS resource, size,
+ciphertext digest and restored document digest. The report must show
+that the recovery file required its own key. It checks the authenticated
+archive wrapping key against every fleet target and compares stream IDs,
+ciphers and wrapping keys across byte-identical archives. Inspect
+`archive_recovery_count` and the status of the scope. A missing,
+duplicate, stale or inconsistent report blocks clearance. A soft-deleted
+generation leaves this check unverified even if a readable copy exists.
+Retain its keys pending separate recovery and disposition.
+
+To check archive ciphers in the same plan, set the GCS scope's
+`retiring_archive_ciphers` to the suites being retired, choosing from
+`aes256-gcm` and `xchacha20-poly1305`. Each generation needs a pinned
+restore report because the provider listing cannot establish the AFE
+payload and envelope ciphers. Inspect `archive_cipher_dependencies` on
+that scope for one entry per distinct matching suite per generation. A match blocks retirement even when all selected keys are
+clear. An incomplete recovery leaves the scope unverified and preserves
+known cipher dependencies.
+
+Use this check for archives that restore directly to encrypted Lite.
+The CLI can report `other` for a portable Lite payload. The restore
+and known-document read are still required. Managed embedded payloads,
+native repository objects and downloadable ZIP files need their own
+recovery workflows. Omitting `archive_recoveries` retains the provider-only
+check. An Application Default Credentials report does not independently
+establish which workload ran the drill. Keep the deployment identity
+evidence with the plan.
+
+## Verify a Colony native backup and its downloadable ZIP
+
+Run the read-only check under the isolated recovery workload using Google
+Application Default Credentials. Supply an independently recorded inventory
+from retention time. Use private encrypted scratch with room for the entire
+ZIP. The verifier streams native files and reads the ZIP without extracting it.
+
+```sh
+python3 scripts/verify_gcs_native_copies.py --inventory "$NATIVE_INVENTORY" \
+  --scratch-dir "$ENCRYPTED_SCRATCH"
+```
+
+Use this version 1 JSON shape with real object pins. Use canonical lowercase
+UUIDs, the native backup ID and the numeric Google Cloud project number as
+a string. Include every native object relative to the backup prefix.
+
+```json
+{
+  "version": 1,
+  "bucket": "example-recovery",
+  "project_number": "123456789012",
+  "organization_id": "11111111-1111-4111-8111-111111111111",
+  "instance_id": "22222222-2222-4222-8222-222222222222",
+  "record_id": "33333333-3333-4333-8333-333333333333",
+  "backup_id": "example-backup",
+  "objects": {
+    "manifest.json": {
+      "generation": "1780000000000001",
+      "metageneration": "1",
+      "size_bytes": 1234,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "kms_key_name": null
+    }
+  },
+  "zip": {
+    "generation": "1780000000000002",
+    "metageneration": "1",
+    "size_bytes": 1374,
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "kms_key_name": null
+  }
+}
+```
+
+Set `kms_key_name` to the precise Cloud KMS resource returned on each object,
+or null when absent. The verifier requires uniform bucket-level access,
+enforced public access prevention and at least seven days of soft deletion.
+It compares the live object set and metadata before and after reading the
+pinned generations. It verifies the ZIP record and source fingerprint,
+the whole ZIP digest and each uncompressed member against the native pins.
+
+Keep the report with the workload identity and trusted inventory. A pass
+establishes byte agreement for those live copies. Inventory noncurrent and
+soft-deleted generations separately. Restore the native repository into an
+isolated cluster with the intended recovery keys and verify known records
+before treating the backup as recoverable.
 
 ## Report version 1
 
@@ -51,6 +1403,9 @@ connection and catalog-scope flags are not accepted. The draft
   limitation even when no destination capability file was supplied. A
   portable companion that carries an active schema migration reports
   `unsupported_schema_migration` for independent restore.
+  A mounted table with unique or foreign-key constraints can have a complete
+  inventory and still report `coordinated_portable_export_required`. An
+  independent portable export cannot carry the coordinated constraint cut.
 
 The default library limits are 64 GiB input, 128 GiB scratch/expansion admission,
 4,096 selectors and requirement groups, 16 MiB per metadata key or value,
@@ -81,8 +1436,8 @@ normalization without depending on the process call-stack depth.
 
 The inspector uses the restore format readers and schema decoders. It validates
 all portable records, primes metadata before visiting rows, and decodes
-relational rows with their historical schema. Lite uses the existing read-only
-snapshot/export path and enumerates the embedded table directory or the
+relational rows with their historical schema. Lite reads each primary and its
+historical schemas in a single read transaction. It enumerates the embedded table directory or the
 standalone metadata owner's authoritative tables and ranges. Standalone index
 and replication definitions are inspected alongside each table's physical
 catalog and records, including definitions not yet reconciled into that table.
@@ -97,10 +1452,10 @@ Lite layouts use `unsupported_lite_layout`. An embedded-only library reader
 also returns this code for a standalone-owned file, whose catalog requires the
 server inspector.
 
-Native archives are authenticated into private scratch;
-every shard is opened read-only and exported through the same bounded portable
-visitor. No target table or enrichment runtime is started. Scratch uses
-`TMPDIR`, then `TEMP`, then `/tmp`, and is removed on normal completion/error.
+The inspector opens native primaries read-only and scans them with the same
+bounded visitor as Lite. For plain native inputs, scratch defaults to `TMPDIR`, then `TEMP`, then
+`/tmp`. For encrypted native archives it defaults to the working directory.
+Supply `--staging-dir` to select the volume.
 Process death can leave native/export scratch; durable orphan cleanup is a
 separate responsibility. Cancellation is checked while hashing, extracting,
 copying, exporting and visiting blocks/records.
@@ -297,3 +1652,62 @@ metadata operation, retaining idempotent retries only for the same admitted
 job/source. Test concurrent create versus restore, two restore jobs targeting
 the same name, and recovery after reservation/publication. This preflight slice
 does not change restore admission semantics.
+
+## Check Compute Engine disks and snapshots before Cloud KMS retirement
+
+Run `scripts/verify_gcp_disk_retirement.py` separately for every Google Cloud
+project holding disks or snapshots. Use an independently maintained deployment
+and retention inventory. Include every resource in the project, including
+detached disks, replacement voters, restored copies, and snapshots of deleted
+disks. Freeze resource and key changes during the check. Record each
+project-relative resource path and immutable provider ID as a string. The
+following inventory describes one project with four resources.
+
+```json
+{
+  "version": 1,
+  "project": "tenant-a",
+  "copies": [
+    {"resource": "zones/us-west1-b/disks/data", "id": "123"},
+    {"resource": "regions/us-west1/disks/replica", "id": "124"},
+    {"resource": "global/snapshots/archive", "id": "125"},
+    {"resource": "regions/us-west1/snapshots/backup", "id": "126"}
+  ]
+}
+```
+
+Use a read-only identity with project-wide list access to Compute Engine
+regions, disks, snapshots and instant snapshots, and get access to the disks
+and snapshots. The verifier obtains an application-default token through
+`gcloud`. Select the full Cloud KMS CryptoKey path to check its entire family
+or append `/cryptoKeyVersions/N` for one version. Repeat `--retiring-key` for
+additional targets.
+
+```sh
+python3 scripts/verify_gcp_disk_retirement.py compute-inventory.json \
+  --retiring-key projects/123/locations/us/keyRings/r/cryptoKeys/data/cryptoKeyVersions/1 \
+  --require-cmek --require-key-versions > compute-retirement.json
+```
+
+The audit paginates [zonal and regional disks](https://cloud.google.com/compute/docs/reference/rest/v1/disks/aggregatedList),
+[instant snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/instantSnapshots/aggregatedList),
+[global snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/snapshots/list)
+and [regional snapshots](https://cloud.google.com/compute/docs/reference/rest/v1/regionSnapshots/list)
+in each listed region. It reads each disk and standard or archive snapshot
+individually to resolve its current encryption key. `--require-cmek` rejects
+resources without a customer-managed key. `--require-key-versions` requires
+the exact version for every customer-managed key. Even without these flags,
+an ambiguous project alias or missing version that could match a retirement
+target prevents clearance.
+
+Exit code 0 means `verified_clear` for this inventory and target set.
+Code 1 means `retirement_dependency`. Code 2 means `unverified`, including
+incomplete listings, changed IDs, inaccessible or unstable resources, and
+instant snapshots that lack independent key evidence. Keep the keys if any
+check fails. Pin the JSON and inventory digests in the
+[fleet plan](s3-storage.md#reconciling-retirement-evidence-across-storage-scopes)
+alongside GCS evidence. The check
+covers Compute Engine storage metadata only. For a version 6 or 7 fleet plan,
+restore every global and regional snapshot and supply an independent local
+directory audit and cold-read receipt in the fleet snapshot report. Verify
+machine images, backup vaults and other projects separately before retirement.

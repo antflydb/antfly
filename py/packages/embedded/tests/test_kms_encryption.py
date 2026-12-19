@@ -1,0 +1,564 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Exercise the native AWS KMS wire protocol through an encrypted database."""
+
+import hashlib
+import json
+import os
+import secrets
+import shutil
+import ssl
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from kms_fixture import BACKUP, RECOVERY, WRITER, kms_server
+from test_file_encryption import write_ring
+from test_protected_tables import _proof
+
+import antfly_embedded as af
+
+
+@pytest.fixture
+def kms_reject():
+    return []
+
+
+@pytest.fixture
+def kms(tmp_path, monkeypatch, request, kms_reject):
+    with kms_server(tmp_path, monkeypatch, kms_reject, getattr(request, "param", None)) as fixture:
+        yield fixture
+
+
+@pytest.mark.parametrize("kms", [ssl.TLSVersion.TLSv1_2], indirect=True)
+def test_kms_requires_hybrid_before_sending_keys(require_native, tmp_path, kms):
+    ring, calls, *_ = kms
+    keyring = ring("writer", WRITER)
+    config = json.loads(keyring.read_text())
+    kms_options = config["keys"][0]["aws_kms"]
+    kms_options["tls_key_exchange"] = "compatible"
+    keyring.write_text(json.dumps(config))
+    existing = tmp_path / "existing.aflite"
+    with af.create(existing, file_keyring=keyring):
+        pass
+    assert ("TrentService.Encrypt", WRITER) in calls
+
+    kms_options["tls_key_exchange"] = "require_hybrid"
+    keyring.write_text(json.dumps(config))
+    before = list(calls)
+    with pytest.raises(af.errors.AntflyError):
+        af.open(existing, file_keyring=keyring)
+    with pytest.raises(af.errors.AntflyError):
+        af.create(tmp_path / "new.aflite", file_keyring=keyring)
+    assert calls == before
+
+
+@pytest.mark.parametrize("kms", ["strict_pq"], indirect=True)
+def test_packaged_kms_strict_pq_archive_cold_recovery(tmp_path, kms):
+    binary = os.environ.get("ANTFLY_BINARY")
+    if not binary:
+        pytest.skip("set ANTFLY_BINARY to the packaged CLI")
+    binary = str(Path(binary).resolve())
+    ring, calls, _, _, _, recovery_env = kms
+    writer = ring("writer", WRITER)
+    archive_key = ring("archive", BACKUP, cipher="aes256-gcm")
+    recovery = ring("destination", RECOVERY)
+    controls = ["classical", "mlkem768"]
+    if not os.environ.get("ANTFLY_KMS_TEST_TLS_CERT"):
+        controls.append("classical-auth")
+    source = tmp_path / "source.aflite"
+    restored = tmp_path / "restored.aflite"
+    archive = tmp_path / "archive.afe"
+    scratch = tmp_path / "scratch-unavailable"
+    scratch.write_bytes(b"reserved")
+    batch = tmp_path / "batch.json"
+    document = {"body": secrets.token_hex(32), "payload": secrets.token_hex(160 * 1024)}
+    batch.write_text(json.dumps({"inserts": {"row": document}}))
+
+    def cli(*args, env=None):
+        return subprocess.run(
+            [binary, *map(str, args)],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            timeout=90,
+        )
+
+    def checked(*args, env=None):
+        result = cli(*args, env=env)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    writer_args = ("lite", "--file-keyring", writer)
+    checked(*writer_args, "init", source)
+    checked(*writer_args, "batch", source, "--file", batch)
+    checked(
+        *writer_args,
+        "backup",
+        source,
+        "--out",
+        archive,
+        "--keyring",
+        archive_key,
+        "--cipher",
+        "aes256-gcm",
+    )
+    assert ("TrentService.Encrypt", WRITER) in calls
+    assert calls.count(("TrentService.Encrypt", BACKUP)) == 1
+
+    before = len(calls)
+    verify = ("--no-agent", "backup", "verify", "--input", archive, "--keyring")
+    for control in controls:
+        rejected = ring(control, BACKUP, tls_control=control)
+        assert cli(*verify, rejected, env=recovery_env).returncode
+        assert len(calls) == before
+        log = (tmp_path / f"{control}-tls.log").read_text()
+        assert "ClientHello for " in log
+        assert "POST " not in log
+    report = json.loads(checked(*verify, archive_key, env=recovery_env))
+    assert report["cipher"] == "aes256-gcm"
+    assert report["wrapping_key_id"] == BACKUP
+    assert report["payload_bytes"] > 256 * 1024
+    assert calls[before:] == [("TrentService.Decrypt", BACKUP)]
+    assert cli(*writer_args, "status", source, env=recovery_env).returncode
+    source.unlink()
+    writer.unlink()
+
+    target = ("lite", "--file-keyring", recovery)
+    before = len(calls)
+    checked(
+        *target,
+        "restore",
+        archive,
+        "--out",
+        restored,
+        "--keyring",
+        archive_key,
+        "--staging-dir",
+        scratch,
+        env=recovery_env,
+    )
+    assert calls[before:].count(("TrentService.Decrypt", BACKUP)) == 1
+    archive.unlink()
+    archive_key.unlink()
+    before = len(calls)
+    row = json.loads(checked(*target, "lookup", restored, "--key", "row", env=recovery_env))
+    assert row["_source"] == document
+    assert calls[before:] == [("TrentService.Decrypt", RECOVERY)]
+    assert scratch.read_bytes() == b"reserved"
+    hybrid_log = (tmp_path / "hybrid-tls.log").read_text()
+    assert hybrid_log.count("POST SecP384r1MLKEM1024") == len(calls)
+
+
+def test_kms_file_and_archive_recovery(require_native, tmp_path, kms, monkeypatch):
+    ring, calls, denied, reply_key, bindings, recovery_env = kms
+    writer = ring("writer", WRITER)
+    backup = ring("backup", BACKUP, cipher="aes256-gcm")
+    recovery = ring("recovery", RECOVERY, cipher="aes256-gcm")
+    path, archive, destination = (tmp_path / name for name in ("original.aflite", "portable.afe", "recovered.aflite"))
+    marker = secrets.token_hex(2048)
+    with af.create(path, file_keyring=writer) as db:
+        opened = len(calls)
+        for i in range(24):
+            db.batch_json({"inserts": {str(i): {"value": marker}}})
+            assert db.lookup(str(i))["value"] == marker
+        assert len(calls) == opened
+        denied.add(BACKUP)
+        failed = tmp_path / "failed.afe"
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(failed, keyring=backup)
+        assert not failed.exists()
+        denied.remove(BACKUP)
+        before_export = len(calls)
+        db.backup_to_file(archive, keyring=backup)
+        assert archive.stat().st_size > 64 * 1024
+        assert calls[before_export:] == [("TrentService.Encrypt", BACKUP)]
+    assert ("TrentService.Encrypt", BACKUP) in calls
+    assert ("TrentService.Encrypt", WRITER) in calls
+    for file, offset, scope, arn in (
+        (path, 8, "antfly/lite-file-key/v1", WRITER),
+        (archive, 10, "antfly/backup-stream-key/v1", BACKUP),
+    ):
+        stored = file.read_bytes()
+        assert marker.encode() not in stored
+        suite = b"\x01\x00" if arn == WRITER else b"\x02\x00"
+        assert b"AFSE" + suite * 2 in stored[:8192]
+        object_id = stored[offset : offset + 16].hex()
+        framed = json.dumps(["antfly-wrapping-key-v1", scope, object_id, 1, arn], separators=(",", ":")).encode()
+        assert bindings[arn] == {hashlib.sha256(framed).hexdigest()}
+
+    before = len(calls)
+    invalid = tmp_path / "invalid.json"
+    config = json.loads(writer.read_text())
+    remote = config["keys"][0]["aws_kms"]
+    endpoint = remote["endpoint"]
+    for replacement in (endpoint.replace("https:", "http:"), endpoint + "/forward", endpoint + "?route=elsewhere"):
+        remote["endpoint"] = replacement
+        invalid.write_text(json.dumps(config))
+        with pytest.raises(af.errors.AntflyError):
+            af.open(path, file_keyring=invalid)
+    remote["endpoint"] = endpoint
+    del remote["ca_file"]
+    invalid.write_text(json.dumps(config))
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=invalid)
+    assert len(calls) == before
+    # Selecting AES for future writes still opens the existing legacy file.
+    writer = ring("writer", WRITER, cipher="aes256-gcm")
+    with af.open_readonly(path, file_keyring=writer) as db:
+        assert db.lookup("0") == {"value": marker}
+    reply_key[WRITER] = BACKUP
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=writer)
+    reply_key.clear()
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+        monkeypatch.setenv(name, recovery_env[name])
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=writer)
+    before = len(calls)
+    with pytest.raises(af.errors.AntflyError):
+        af.open(path, file_keyring=recovery)
+    assert len(calls) == before  # An ARN absent from the operator's keyring never reaches KMS.
+    path.unlink()
+    writer.unlink()
+    # The archive's authenticated version selects AES even without a writer preference.
+    backup = ring("backup", BACKUP)
+    with af.create(destination, file_keyring=recovery) as db:
+        denied.add(BACKUP)
+        with pytest.raises(af.errors.AntflyError):
+            db.import_encrypted_file(archive, keyring=backup, staging_dir=tmp_path)
+        assert not list(tmp_path.glob(".antfly-restore-*"))
+        denied.remove(BACKUP)
+        before_restore = len(calls)
+        db.import_encrypted_file(archive, keyring=backup, staging_dir=tmp_path)
+        assert calls[before_restore:].count(("TrentService.Decrypt", BACKUP)) == 1
+    denied.add(BACKUP)
+    assert b"AFSE\x02\x00\x02\x00" in destination.read_bytes()[:8192]
+    with af.open_readonly(destination, file_keyring=recovery) as db:
+        assert db.check()["valid"]
+        for i in range(24):
+            assert db.lookup(str(i)) == {"value": marker}
+
+
+def test_kms_directory_primaries_bind_owners_and_recover_into_fresh_keys(require_native, tmp_path, kms):
+    ring, calls, denied, _, bindings, _ = kms
+    writer = ring("directory", WRITER)
+    archive_key = ring("archive", BACKUP)
+    recovery = ring("restored", RECOVERY)
+    source, destination, archive = (tmp_path / name for name in ("source", "destination", "backup.afe"))
+    stage = tmp_path / "stage"
+    stage.write_bytes(b"no archive scratch")
+    options = dict(storage=af.Storage.DIRECTORY, directory_owner="source-id", directory_keyring=writer)
+    with af.open(source, **options) as db:
+        db.create_table("patients", {})
+        with db.open_table("patients") as table:
+            mounted = len(calls)
+            denied.add(WRITER)
+            for value in range(8):
+                table.batch_json({"inserts": {str(value): {"ordinal": value}}})
+                assert table.lookup(str(value))["ordinal"] == value
+            assert len(calls) == mounted
+            db.backup_to_file(archive, keyring=archive_key)
+    root_context = json.dumps(
+        ["antfly-wrapping-key-v1", "antfly/directory-primary-key/v1", "source-id", 1, WRITER],
+        separators=(",", ":"),
+    ).encode()
+    assert hashlib.sha256(root_context).hexdigest() in bindings[WRITER]
+    assert len(bindings[WRITER]) == 2
+    with pytest.raises(af.errors.AntflyError):
+        af.open(source, **options)
+    opts = dict(storage=af.Storage.DIRECTORY, directory_owner="destination-id", directory_keyring=recovery)
+    damaged = tmp_path / "truncated.afe"
+    damaged.write_bytes(archive.read_bytes()[:-1])
+    with af.open(destination, **opts) as restored:
+        with pytest.raises(af.errors.InvalidArgumentError):
+            restored.import_encrypted_file(damaged, keyring=archive_key, staging_dir=stage)
+        assert "patients" not in restored.list_tables()
+        restored.import_encrypted_file(archive, keyring=archive_key, staging_dir=stage)
+    reopened = len(calls)
+    with af.open(destination, **opts) as restored, restored.open_table("patients") as table:
+        for value in range(8):
+            assert table.lookup(str(value))["ordinal"] == value
+    assert calls[reopened:] == [("TrentService.Decrypt", RECOVERY)] * 2
+    assert len(bindings[RECOVERY]) == 2
+    assert stage.read_bytes() == b"no archive scratch"
+
+
+def test_packaged_directory_rewrap_uses_three_kms_requests(require_native, tmp_path, kms):
+    binary = os.environ.get("ANTFLY_BINARY")
+    if binary is None:
+        local = Path(__file__).resolve().parents[4] / "zig/zig-out/bin/antfly"
+        if not local.is_file():
+            pytest.skip("set ANTFLY_BINARY to run packaged directory rotation")
+        binary = str(local)
+    ring, calls, denied, _, _, _ = kms
+    writer = ring("writer", WRITER)
+    recovery = ring("recovery", RECOVERY, cipher="aes256-gcm")
+    root = tmp_path / "primary"
+    options = dict(storage=af.Storage.DIRECTORY, directory_owner="rotation-fixture")
+    with af.open(root, directory_keyring=writer, **options) as db:
+        db.batch_json({"inserts": {"patient": {"version": 1}}})
+    envelope = root / "directory.key"
+    original = envelope.read_bytes()
+    assert original[:8] == b"AFSE\x01\x00\x01\x00"
+    command = [binary, "storage", "rewrap-directory-primary", root, options["directory_owner"], writer, recovery]
+    # An old decrypt entry in the replacement keyring must not count as having
+    # rotated to its active recipient.
+    config = json.loads(recovery.read_text())
+    config["keys"].extend(json.loads(writer.read_text())["keys"])
+    recovery.write_text(json.dumps(config))
+    denied.add(RECOVERY)
+    assert subprocess.run(command, capture_output=True, timeout=120).returncode != 0
+    assert envelope.read_bytes() == original
+    with af.open(root, directory_keyring=writer, **options) as db:
+        assert db.lookup("patient")["version"] == 1
+    denied.remove(RECOVERY)
+    calls.clear()
+    subprocess.run(command, check=True, timeout=120)
+    assert calls == [
+        ("TrentService.Decrypt", WRITER),
+        ("TrentService.Encrypt", RECOVERY),
+        ("TrentService.Decrypt", RECOVERY),
+    ]
+    published = envelope.read_bytes()
+    assert published[:8] == b"AFSE\x02\x00\x02\x00"
+    assert published != original
+    writer.unlink()
+    denied.add(WRITER)
+    calls.clear()
+    subprocess.run(command, check=True, timeout=120)
+    assert calls == [("TrentService.Decrypt", RECOVERY)]
+    assert envelope.read_bytes() == published
+    wrong_owner = [*command[:4], "different-owner", *command[5:]]
+    assert subprocess.run(wrong_owner, capture_output=True, timeout=120).returncode != 0
+    assert envelope.read_bytes() == published
+    with af.open(root, directory_keyring=recovery, **options) as db:
+        assert db.lookup("patient")["version"] == 1
+        calls.clear()
+        assert subprocess.run(command, capture_output=True, timeout=120).returncode != 0
+        assert calls == []
+        db.batch_json({"inserts": {"patient": {"version": 2}}})
+    with af.open(root, directory_keyring=recovery, **options) as db:
+        assert db.lookup("patient")["version"] == 2
+
+
+@pytest.mark.parametrize("failure", ["before-copy", "staged", "cancel-staged", "published", "older-writer"])
+def test_managed_file_rewrap_resumes_after_kms_failure(require_native, tmp_path, kms, kms_reject, failure):
+    before_copy = failure == "before-copy"
+    cancel_staged = failure == "cancel-staged"
+    published = failure == "published"
+    previous = os.environ.get("ANTFLY_PRE_REWRAP_LIBRARY") if failure == "older-writer" else None
+    if failure == "older-writer" and not previous:
+        pytest.skip("set ANTFLY_PRE_REWRAP_LIBRARY to a library built before resumable file rewrap")
+    ring, calls, denied, _, _, _ = kms
+    file_keys = ring("writer", WRITER)
+    recovery = ring("recovery", RECOVERY)
+    config = json.loads(file_keys.read_text())
+    config["keys"].extend(json.loads(recovery.read_text())["keys"])
+    file_keys.write_text(json.dumps(config))
+    field_keys = tmp_path / "field.json"
+    field_keys.write_text(json.dumps({"active": "field", "keys": [{"id": "field", "key": secrets.token_hex(32)}]}))
+    field_keys.chmod(0o600)
+    archive_key = write_ring(tmp_path / "archive.keys")
+    archive = tmp_path / "selected.afe"
+    secret = secrets.token_bytes(32)
+    path = tmp_path / "main"
+    files = path / "embedded" / "tables"
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(file_keys),
+        "field_keyring": str(field_keys),
+    }
+    schema = {
+        "storage_mode": "protected_document",
+        "managed_encryption": {
+            "field": "notes",
+            "read_role": "reader",
+            "write_role": "writer",
+            "decrypt_role": "doctor",
+        },
+    }
+
+    def try_independent_writer(*, fenced):
+        script = """
+import json, sys
+import antfly_embedded as af
+
+path, options, secret, write, key, value, fenced, legacy = json.load(sys.stdin)
+at_put = False
+try:
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=bytes.fromhex(secret))
+        table = db.protected_table("reports")
+        at_put = True
+        table.put(write, key, value)
+except af.errors.AntflyError as error:
+    if not fenced or (not legacy and (not at_put or not isinstance(error, af.errors.BusyError))):
+        raise
+else:
+    assert not fenced, "independent writer bypassed the rewrap write fence"
+"""
+        subprocess.run(
+            [sys.executable, "-c", script],
+            input=json.dumps(
+                [
+                    str(path),
+                    options,
+                    secret.hex(),
+                    preissued,
+                    "blocked-writer" if fenced else "independent-writer",
+                    value,
+                    fenced,
+                    bool(previous),
+                ]
+            ),
+            env={
+                **os.environ,
+                **({"ANTFLY_LIBRARY": str(Path(previous).resolve())} if previous else {}),
+                "PYTHONPATH": str(Path(af.__file__).resolve().parents[1]),
+            },
+            text=True,
+            check=True,
+            timeout=30,
+        )
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        value = {"notes": "private", "v": 1}
+        table.put(_proof(secret, policy, ["writer"], "write", relational=False), "one", value)
+
+    preissued = _proof(secret, policy, ["writer"], "write", relational=False).decode()
+    try_independent_writer(fenced=False)
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        rejected = []
+
+        def reject_staged_open(operation, key_id):
+            if operation == "TrentService.Decrypt" and key_id == RECOVERY:
+                if candidate := next(files.glob(f"{policy['table_id']}-*.aflite"), None):
+                    rejected.append(candidate)
+                    return len(rejected) >= (2 if published else 1)
+            return False
+
+        if before_copy:
+            denied.add(RECOVERY)
+        else:
+            kms_reject.append(reject_staged_open)
+        with pytest.raises(af.errors.AntflyError):
+            table.rewrap_key("file", RECOVERY, operator_secret=secret)
+        pending = table.policy()["file_rewrap"]
+        assert pending["source_fenced"] and pending["published"] == published
+        suffix = bytes(pending["successor"]["version"]).hex()
+        generations = table.file_inventory(operator_secret=secret)["file_generations"]
+        assert {item["version"]: (item["role"], item["presence"]) for item in generations} == {
+            None: ("retired" if published else "active", "file"),
+            suffix: ("active" if published else "pending", "missing" if before_copy else "file"),
+        }
+        candidate = files / f"{policy['table_id']}-{suffix}.aflite"
+        if not before_copy:
+            assert rejected and all(entry == candidate for entry in rejected)
+            inode = candidate.stat().st_ino
+        kms_reject.clear()
+
+    before = len(calls)
+    try_independent_writer(fenced=True)
+    # A current writer opens the active file to authenticate its fence.
+    # The older writer must reject the unsupported descriptor before KMS.
+    active_key = RECOVERY if published else WRITER
+    assert calls[before:] == ([] if previous else [("TrentService.Decrypt", active_key)])
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert table.policy()["file_rewrap"] == pending
+        with pytest.raises(af.errors.AntflyError):
+            db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
+        assert not archive.exists()
+        read = _proof(secret, policy, ["reader", "doctor"], "read", relational=False)
+        assert table.get(read, "independent-writer", decrypt=True) == (value, None)
+        with pytest.raises(af.errors.NotFoundError):
+            table.get(read, "blocked-writer")
+        assert table.get(read, "one", decrypt=True) == (value, None)
+        with pytest.raises(af.errors.AntflyError):
+            table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
+        with pytest.raises(af.errors.AntflyError):
+            table.rewrap_key("file", BACKUP, operator_secret=secret)
+        if before_copy or cancel_staged:
+            denied.add(RECOVERY)
+            calls.clear()
+            assert table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
+            assert not any(key_id == RECOVERY for _, key_id in calls)
+            assert candidate.exists() == cancel_staged
+            assert "file_rotation" not in table.policy()
+            assert not table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
+        else:
+            if published:
+                with pytest.raises(af.errors.AntflyError):
+                    table.rewrap_key("file", RECOVERY, operator_secret=secret, cancel=True)
+            before = calls.count(("TrentService.Encrypt", RECOVERY))
+            assert table.rewrap_key("file", RECOVERY, operator_secret=secret)
+            assert calls.count(("TrentService.Encrypt", RECOVERY)) == before
+            assert candidate.stat().st_ino == inode
+            assert table.policy()["file_rotation"] == pending["successor"]
+            assert not table.rewrap_key("file", RECOVERY, operator_secret=secret)
+        assert "file_rewrap" not in table.policy()
+        table.put(_proof(secret, policy, ["writer"], "write", relational=False), "two", value)
+        assert table.get(read, "two", decrypt=True) == (value, None)
+        db.backup_to_file(archive, keyring=archive_key, tables=["reports"])
+        assert archive.is_file()
+
+    try_independent_writer(fenced=False)
+
+    if cancel_staged:
+        with af.open(path, storage=af.Storage.DIRECTORY) as db:
+            db.configure_protected_tables(options, signing_secret=secret)
+            table = db.protected_table("reports")
+            assert table.file_inventory(operator_secret=secret)["file_generations"][1] == {
+                "version": suffix,
+                "role": "cancelled",
+                "presence": "file",
+            }
+            with pytest.raises(af.errors.AntflyError):
+                table.reclaim_retired_file(suffix, operator_secret=secret)
+            assert candidate.stat().st_ino == inode
+            denied.remove(RECOVERY)
+            assert table.rewrap_key("file", RECOVERY, operator_secret=secret)
+            active_suffix = bytes(table.policy()["file_rotation"]["version"]).hex()
+            active = files / f"{policy['table_id']}-{active_suffix}.aflite"
+            preserved = candidate.with_suffix(".kept")
+            candidate.rename(preserved)
+            shutil.copyfile(active, candidate)
+            # This file has the same scoped file ID and wrapping keys.
+            # It has no fence for the cancelled reservation.
+            with pytest.raises(af.errors.AntflyError):
+                table.reclaim_retired_file(suffix, operator_secret=secret)
+            with pytest.raises(af.errors.AntflyError):
+                table.reclaim_retired_file(None, operator_secret=secret)
+            preserved.replace(candidate)
+            table.verify_retired_file(suffix, operator_secret=secret)
+            assert table.reclaim_retired_file(suffix, operator_secret=secret)
+            assert not table.reclaim_retired_file(suffix, operator_secret=secret)
+            assert not candidate.exists()
+            assert table.get(read, "two", decrypt=True) == (value, None)

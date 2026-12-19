@@ -172,6 +172,67 @@ pub const VersionRetention = struct {
     }
 };
 
+/// A stable, repeatable body borrowed for one synchronous upload. The reader
+/// may return a short count, including zero at EOF. Validation checks the
+/// underlying identity and length captured by the caller.
+pub const UploadSource = struct {
+    size: u64,
+    ptr: *anyopaque,
+    read_at: *const fn (*anyopaque, u64, []u8) anyerror!usize,
+    validate: *const fn (*anyopaque) anyerror!void,
+
+    pub fn readExact(self: UploadSource, offset: u64, dest: []u8, cancellation: ?CancellationToken) !void {
+        if (offset > self.size or dest.len > self.size - offset) return error.SourceFileChanged;
+        var copied: usize = 0;
+        while (copied < dest.len) {
+            if (cancellation) |token| try token.check();
+            const chunk = dest[copied..][0..@min(dest.len - copied, 1024 * 1024)];
+            const n = try self.read_at(self.ptr, offset + copied, chunk);
+            if (n == 0 or n > chunk.len) return error.SourceFileChanged;
+            copied += n;
+        }
+        if (cancellation) |token| try token.check();
+    }
+
+    pub fn verifyEnd(self: UploadSource, cancellation: ?CancellationToken) !void {
+        if (cancellation) |token| try token.check();
+        var extra: [1]u8 = undefined;
+        if (try self.read_at(self.ptr, self.size, &extra) != 0) return error.SourceFileChanged;
+        try self.validate(self.ptr);
+        if (cancellation) |token| try token.check();
+    }
+};
+
+/// The caller owns the open descriptor throughout the upload. Replacing the
+/// original path cannot redirect a multipart read to another file.
+pub const FileUploadSource = struct {
+    io: std.Io,
+    file: std.Io.File,
+    initial: std.Io.File.Stat,
+
+    pub fn init(io: std.Io, file: std.Io.File) !FileUploadSource {
+        const initial = try file.stat(io);
+        if (initial.kind != .file) return error.UnsupportedBackupArtifact;
+        return .{ .io = io, .file = file, .initial = initial };
+    }
+
+    pub fn source(self: *FileUploadSource) UploadSource {
+        return .{ .size = self.initial.size, .ptr = self, .read_at = readAt, .validate = validate };
+    }
+
+    fn readAt(ptr: *anyopaque, offset: u64, bytes: []u8) !usize {
+        const self: *FileUploadSource = @ptrCast(@alignCast(ptr));
+        return self.file.readPositionalAll(self.io, bytes, offset);
+    }
+
+    fn validate(ptr: *anyopaque) !void {
+        const self: *FileUploadSource = @ptrCast(@alignCast(ptr));
+        const stat = try self.file.stat(self.io);
+        if (stat.inode != self.initial.inode or stat.size != self.initial.size or !std.meta.eql(stat.mtime, self.initial.mtime))
+            return error.SourceFileChanged;
+    }
+};
+
 pub const PutOptions = struct {
     /// Atomically compare another coordination key with this write. Providers
     /// without a transactional namespace must reject this capability.

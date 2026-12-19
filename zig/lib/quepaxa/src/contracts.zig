@@ -555,6 +555,9 @@ test "membership handoff resumes every WAL boundary and preserves two generation
         const entry = (try restored.next(a, i)) orelse return error.MissingEntry;
         defer entry.content.deinit(a);
         try std.testing.expectEqual(epoch, entry.slot.configuration);
+        const position = try restored.committedPosition(entry.slot.index);
+        try std.testing.expectEqual(epoch, position.epoch);
+        try std.testing.expectEqual(entry.value, position.value);
         const disposition: @TypeOf(entry.disposition) = switch (i) {
             0, 5 => .execute,
             1, 3 => .duplicate,
@@ -755,15 +758,24 @@ test "a cold backup preserves an unannounced slow decision across a later round"
 }
 
 test "competing proposers agree after reordered traffic and repeated cold restarts" {
-    const Core = qp.Slot(u64, 3);
-    const Replica = qp.WalStore(u64, 3, TestWal);
+    try exerciseReorderedRestarts(3, 96, 1200);
+}
+
+test "five competing proposers preserve decisions on every cold majority" {
+    try exerciseReorderedRestarts(5, 256, 4800);
+}
+
+fn exerciseReorderedRestarts(comptime voters: usize, schedules: usize, ticks: usize) !void {
+    const Core = qp.Slot(u64, voters);
+    const Replica = qp.WalStore(u64, voters, TestWal);
+    const quorum = voters / 2 + 1;
     const Delivery = union(enum) {
         request: struct { from: u8, to: u8, value: Core.Request },
         reply: struct { from: u8, to: u8, value: Core.Reply },
     };
     const Transport = struct {
         fn broadcast(pending: *std.ArrayListUnmanaged(Delivery), proposer: *Core.Proposer, node: u8, random: std.Random) !void {
-            for (0..3) |index| {
+            for (0..voters) |index| {
                 const to: u8 = @intCast(index);
                 const request = try proposer.request(to, random);
                 try pending.append(std.testing.allocator, .{ .request = .{ .from = node, .to = to, .value = request } });
@@ -771,37 +783,43 @@ test "competing proposers agree after reordered traffic and repeated cold restar
         }
     };
     const a = std.testing.allocator;
-    var latest_step: u64 = 0;
     var histories_with_a_decision: usize = 0;
+    var latest_decision_step: u64 = 0;
 
-    for (0..96) |seed| {
-        errdefer std.debug.print("QuePaxa reordered restart schedule seed={d}\n", .{seed});
+    for (0..schedules) |seed| {
+        errdefer std.debug.print("QuePaxa reordered restart schedule voters={d} seed={d}\n", .{ voters, seed });
         var draws = std.Random.DefaultPrng.init(seed);
         const random = draws.random();
-        var wals: [3]TestWal = @splat(.{ .allocator = a });
+        const recovery_value = ticks + voters + 1;
+        var submitted = try std.DynamicBitSetUnmanaged.initEmpty(a, recovery_value + 1);
+        defer submitted.deinit(a);
+        var wals: [voters]TestWal = @splat(.{ .allocator = a });
         defer for (&wals) |*wal| wal.deinit();
-        var replicas: [3]Replica = undefined;
+        var replicas: [voters]Replica = undefined;
         var opened: usize = 0;
         defer for (replicas[0..opened]) |*replica| replica.deinit();
-        var proposers: [3]Core.Proposer = undefined;
+        var proposers: [voters]Core.Proposer = undefined;
         var pending: std.ArrayListUnmanaged(Delivery) = .empty;
         defer pending.deinit(a);
         for (&replicas, &wals, &proposers, 0..) |*replica, *wal, *proposer, node| {
             replica.* = try Replica.open(a, wal, node + 1);
             opened += 1;
+            submitted.set(node + 1);
             proposer.* = try Core.Proposer.init(id, @intCast(node), node + 1, replica);
             try Transport.broadcast(&pending, proposer, @intCast(node), random);
         }
         var chosen: ?u64 = null;
 
-        for (0..1200) |tick| {
+        for (0..ticks) |tick| {
             const node = random.uintLessThan(u8, replicas.len);
             switch (random.uintLessThan(u8, 32)) {
                 0 => {
                     const reopened = try Replica.open(a, &wals[node], @as(u64, node) + 1);
                     replicas[node].deinit();
                     replicas[node] = reopened;
-                    proposers[node] = try Core.Proposer.init(id, node, tick + 4, &replicas[node]);
+                    const value = tick + voters + 1;
+                    submitted.set(value);
+                    proposers[node] = try Core.Proposer.init(id, node, value, &replicas[node]);
                     // Requests and replies already in flight survive the restart.
                     try Transport.broadcast(&pending, &proposers[node], node, random);
                 },
@@ -815,13 +833,14 @@ test "competing proposers agree after reordered traffic and repeated cold restar
                     switch (pending.swapRemove(random.uintLessThan(usize, pending.items.len))) {
                         .request => |delivery| {
                             const reply = try Core.Recorder.record(id, delivery.value, &replicas[delivery.to]);
-                            latest_step = @max(latest_step, reply.step);
                             try pending.append(a, .{ .reply = .{ .from = delivery.to, .to = delivery.from, .value = reply } });
                         },
                         .reply => |delivery| switch (try proposers[delivery.to].receive(delivery.from, delivery.value)) {
                             .decide => |value| {
+                                try std.testing.expect(value < recovery_value and submitted.isSet(@intCast(value)));
                                 try std.testing.expectEqual(chosen orelse value, value);
                                 chosen = value;
+                                latest_decision_step = @max(latest_decision_step, proposers[delivery.to].step);
                             },
                             .broadcast => {
                                 const proposer = &proposers[delivery.to];
@@ -840,35 +859,52 @@ test "competing proposers agree after reordered traffic and repeated cold restar
         }
         histories_with_a_decision += @intFromBool(chosen != null);
 
-        // Stop the competing proposers and discard their undelivered traffic.
-        // A cold surviving majority must recover the prior decision, if any.
-        const missing = seed % replicas.len;
-        const first = (missing + 1) % replicas.len;
-        const second = (missing + 2) % replicas.len;
-        for ([_]usize{ first, second }) |voter| {
-            const reopened = try Replica.open(a, &wals[voter], voter + 1);
-            replicas[voter].deinit();
-            replicas[voter] = reopened;
-        }
-        var recovery = try Core.Proposer.init(id, @intCast(first), 2000, &replicas[first]);
-        for (0..64) |_| {
-            const request = try recovery.request(first, random);
-            const reply = try Core.Recorder.record(id, request, &replicas[first]);
-            try std.testing.expectEqual(.wait, try recovery.receive(first, reply));
-            const other_request = try recovery.request(second, random);
-            const other_reply = try Core.Recorder.record(id, other_request, &replicas[second]);
-            switch (try recovery.receive(second, other_reply)) {
-                .decide => |value| {
-                    try std.testing.expectEqual(chosen orelse value, value);
-                    break;
-                },
-                .broadcast => {},
-                .wait => return error.MajorityDidNotRespond,
+        // Each surviving quorum starts from copies of the same durable
+        // history. A recovery in one branch cannot teach another its value.
+        for (1..@as(usize, 1) << voters) |mask| {
+            if (@popCount(mask) != quorum) continue;
+            errdefer std.debug.print("Cold majority mask={b}\n", .{mask});
+            var cold_wals: [quorum]TestWal = @splat(.{ .allocator = a });
+            defer for (&cold_wals) |*wal| wal.deinit();
+            var cold: [quorum]Replica = undefined;
+            var cold_opened: usize = 0;
+            defer for (cold[0..cold_opened]) |*replica| replica.deinit();
+            var members: [quorum]usize = undefined;
+            for (0..voters) |offset| {
+                const voter = (offset + seed) % voters;
+                if (mask & (@as(usize, 1) << @intCast(voter)) == 0) continue;
+                const branch = &cold_wals[cold_opened];
+                for (wals[voter].rows.items) |frame| _ = try branch.append(frame);
+                cold[cold_opened] = try Replica.open(a, branch, voter + 1);
+                members[cold_opened] = voter;
+                cold_opened += 1;
             }
-        } else return error.MajorityDidNotDecide;
+            var recovery = try Core.Proposer.init(id, @intCast(members[0]), recovery_value, &cold[0]);
+            for (0..64) |_| {
+                var action: Core.Action = .wait;
+                for (members, &cold) |voter, *replica| {
+                    try std.testing.expectEqual(.wait, action);
+                    const request = try recovery.request(voter, random);
+                    const reply = try Core.Recorder.record(id, request, replica);
+                    action = try recovery.receive(voter, reply);
+                }
+                switch (action) {
+                    .decide => |value| {
+                        try std.testing.expect(value == recovery_value or
+                            (value < recovery_value and submitted.isSet(@intCast(value))));
+                        if (chosen) |selected| try std.testing.expectEqual(selected, value);
+                        break;
+                    },
+                    .broadcast => {},
+                    .wait => return error.MajorityDidNotRespond,
+                }
+            } else return error.MajorityDidNotDecide;
+        }
     }
-    try std.testing.expect(histories_with_a_decision > 0);
-    try std.testing.expect(latest_step >= 12);
+    // Ensure the schedules actually constrain agreement beyond the first
+    // two rounds and usually observe a decision before recovery branches.
+    try std.testing.expect(histories_with_a_decision > schedules * 9 / 10);
+    try std.testing.expect(latest_decision_step >= 14);
 }
 
 test "historical receipt hashes survive a gap spanning multiple hash anchors and cold reopen" {
@@ -955,6 +991,8 @@ test "a migrated snapshot fences historical slots and anchors retained receipt h
     defer log.deinit();
     try std.testing.expectEqual(@as(?u64, base.index + 1), try log.receipt(90, value));
     try std.testing.expectError(error.SnapshotRequired, log.prefixHash(base.index - 1));
+    try std.testing.expectError(error.SnapshotRequired, log.committedPosition(base.index));
+    try std.testing.expectError(error.AppliedIndexAheadOfLog, log.committedPosition(base.index + 514));
     var expected_hash = base.hash;
     for (0..514) |i| {
         try std.testing.expectEqual(expected_hash, try log.prefixHash(base.index + i));
@@ -966,6 +1004,517 @@ test "a migrated snapshot fences historical slots and anchors retained receipt h
     try std.testing.expect(!std.mem.eql(u8, &cfg.peerKey(@splat(1)), &other.peerKey(@splat(1))));
     other.snapshot_base = null;
     try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &wal, other));
+}
+
+test "sealed history archives discard recorder state and preserve inherited receipts" {
+    const a = std.testing.allocator;
+    const L = qp.ReplicaLog(1, TestWal);
+    const config: L.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{1}, .ordered_membership = true };
+    var first_wal: TestWal = .{ .allocator = a };
+    defer first_wal.deinit();
+    var first = try L.create(a, &first_wal, config);
+    defer first.deinit();
+    const value = L.digest(9, "retained");
+    try first.catchUp(1, try first.slot(1), value, 9, "retained");
+    const first_seal = try qp.membership.encode(a, 2, &.{2});
+    defer a.free(first_seal);
+    try first.catchUp(1, try first.slot(2), L.sealDigest(first_seal), 0, first_seal);
+    var second_wal: TestWal = .{ .allocator = a };
+    defer second_wal.deinit();
+    var second = try L.installSuccessor(a, &second_wal, &first, 2, .{2});
+    defer second.deinit();
+    var archive: TestWal = .{ .allocator = a };
+    defer archive.deinit();
+    try std.testing.expectError(error.ParentNotSealed, second.writeSealedArchive(a, &archive));
+    try std.testing.expectEqual(0, archive.lastLsn());
+    const vote: L.Request = .{ .slot = try second.slot(3), .step = 4, .proposal = .{ .value = L.digest(7, "unchosen"), .priority = 17, .author = 0 } };
+    try second.retain(vote.proposal.value, 7, "unchosen");
+    _ = try second.record(vote);
+    // A repeated request from the inherited epoch retains its original
+    // receipt even when it also occupies a slot in the archived epoch.
+    try second.catchUp(2, vote.slot, value, 9, "retained");
+    const final_seal = try qp.membership.encode(a, 3, &.{3});
+    defer a.free(final_seal);
+    try second.catchUp(2, try second.slot(4), L.sealDigest(final_seal), 0, final_seal);
+    const sealed = (try second.handoffInfo(a)).anchor;
+    try second.writeSealedArchive(a, &archive);
+    try std.testing.expect(archive.lastLsn() < second_wal.lastLsn());
+
+    for (1..archive.lastLsn()) |count| {
+        var partial: TestWal = .{ .allocator = a };
+        defer partial.deinit();
+        for (archive.rows.items[0..count]) |frame| _ = try partial.append(frame);
+        try std.testing.expectError(error.IncompleteHistoryArchive, L.recoverSealedArchive(a, &partial, second.config, sealed));
+        try std.testing.expectError(error.ReplicaManifestMismatch, L.recover(a, &partial, second.config));
+    }
+    try std.testing.expectError(error.ExistingReplicaLog, second.writeSealedArchive(a, &archive));
+    try std.testing.expectError(error.ReplicaManifestMismatch, L.recover(a, &archive, second.config));
+    var wrong = sealed;
+    wrong.hash[0] ^= 1;
+    try std.testing.expectError(error.ReplicaManifestMismatch, L.recoverSealedArchive(a, &archive, second.config, wrong));
+
+    var reopened = try L.recoverSealedArchive(a, &archive, second.config, sealed);
+    defer reopened.deinit();
+    try std.testing.expectEqual(sealed, (try reopened.handoffInfo(a)).anchor);
+    try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(9, value));
+    try std.testing.expectError(error.ConfigurationSealed, reopened.readUpperBound());
+    try std.testing.expectError(error.ConfigurationSealed, reopened.record(vote));
+    try std.testing.expectError(error.ConfigurationSealed, reopened.retain(vote.proposal.value, 7, "unchosen"));
+    try std.testing.expectError(error.MissingPayload, reopened.fetch(a, vote.proposal.value));
+    const repeated = (try reopened.next(a, 2)).?;
+    defer repeated.content.deinit(a);
+    try std.testing.expectEqual(2, repeated.slot.configuration);
+    try std.testing.expectEqual(.duplicate, repeated.disposition);
+    var new_wal: TestWal = .{ .allocator = a };
+    defer new_wal.deinit();
+    var successor = try L.installSuccessor(a, &new_wal, &reopened, 3, .{3});
+    defer successor.deinit();
+    try std.testing.expectEqual(sealed.hash, try successor.prefixHash(sealed.index));
+    try std.testing.expectEqual(@as(?u64, 1), try successor.receipt(9, value));
+}
+
+test "snapshot-compacted history authenticates receipts and retains replay after the cut" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(1, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{1}, .ordered_membership = true };
+    var first_wal: TestWal = .{ .allocator = a };
+    defer first_wal.deinit();
+    var first = try Log.create(a, &first_wal, config);
+    defer first.deinit();
+    const command: *const [8192]u8 = &@as([8192]u8, @splat(42));
+    const pruned = Log.digest(9, command);
+    const repeated = Log.digest(12, "repeat in the suffix");
+    try first.catchUp(1, try first.slot(1), pruned, 9, command);
+    try first.catchUp(1, try first.slot(2), repeated, 12, "repeat in the suffix");
+    const first_seal = try qp.membership.encode(a, 2, &.{2});
+    defer a.free(first_seal);
+    try first.catchUp(1, try first.slot(3), Log.sealDigest(first_seal), 0, first_seal);
+
+    var second_wal: TestWal = .{ .allocator = a };
+    defer second_wal.deinit();
+    var second = try Log.installSuccessor(a, &second_wal, &first, 2, .{2});
+    defer second.deinit();
+    const conflict = Log.digest(9, "conflicting identity");
+    try second.catchUp(2, try second.slot(4), conflict, 9, "conflicting identity");
+    try second.catchUp(2, try second.slot(5), repeated, 12, "repeat in the suffix");
+    const compaction: Log.Compaction = .{
+        .snapshot = .{ .index = 4, .hash = try second.prefixHash(4) },
+        .key = @splat(51),
+    };
+    {
+        var voter_wal: TestWal = .{ .allocator = a };
+        defer voter_wal.deinit();
+        const cut = try second.writeCompactedVoter(a, &voter_wal, compaction);
+        var voter = try Log.recoverCompactedVoter(a, &voter_wal, second.config, cut, compaction);
+        defer voter.deinit();
+        try voter.confirmCompactedApplication(compaction.snapshot);
+        try std.testing.expectEqual(@as(u64, 5), try voter.readUpperBound());
+        const inherited = (try voter.committedRequest(9)).?;
+        try std.testing.expectEqual(@as(u64, 1), inherited.index);
+        try std.testing.expectEqual(pruned, inherited.value);
+    }
+    const plan: [32]u8 = @splat(6);
+    const final_seal = try qp.membership.encodePlanned(a, 3, &.{3}, plan);
+    defer a.free(final_seal);
+    try second.catchUp(2, try second.slot(6), Log.sealDigest(final_seal), 0, final_seal);
+    const sealed = (try second.handoffInfo(a)).anchor;
+    var archive: TestWal = .{ .allocator = a };
+    defer archive.deinit();
+    var wrong = compaction;
+    wrong.snapshot.hash[0] ^= 1;
+    try std.testing.expectError(error.WrongPredecessorHistory, second.writeCompactedArchive(a, &archive, wrong));
+    try std.testing.expectEqual(0, archive.lastLsn());
+    try second.writeCompactedArchive(a, &archive, compaction);
+    var compact_records: usize = 0;
+    for (archive.rows.items) |row| {
+        try std.testing.expect(row.len < command.len);
+        if (std.mem.startsWith(u8, row, "QPC1")) compact_records += 1;
+    }
+    try std.testing.expectEqual(2, compact_records);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &archive, second.config));
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverSealedArchive(a, &archive, second.config, sealed));
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedArchive(a, &archive, second.config, sealed, wrong));
+    wrong = compaction;
+    wrong.key[0] ^= 1;
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedArchive(a, &archive, second.config, sealed, wrong));
+
+    const tampered_record = archive.rows.items[1];
+    try std.testing.expect(std.mem.startsWith(u8, tampered_record, "QPC1"));
+    tampered_record[36] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedArchive(a, &archive, second.config, sealed, compaction));
+    tampered_record[36] ^= 1;
+
+    var reopened = try Log.recoverCompactedArchive(a, &archive, second.config, sealed, compaction);
+    defer reopened.deinit();
+    try std.testing.expectEqual(sealed, (try reopened.handoffInfo(a)).anchor);
+    try std.testing.expectEqual(@as(?[32]u8, plan), try reopened.successorPlanDigest(a));
+    try reopened.authorizeHandoff(a, 3);
+    try std.testing.expectError(error.ConfigurationSealed, reopened.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(9, pruned));
+    try std.testing.expectError(error.RequestConflict, reopened.receipt(9, conflict));
+    try std.testing.expectError(error.SnapshotRequired, reopened.next(a, 0));
+    try std.testing.expectError(error.SnapshotRequired, reopened.next(a, 3));
+    try std.testing.expectEqual(compaction.snapshot.hash, try reopened.prefixHash(compaction.snapshot.index));
+    const Fingerprint = struct {
+        fn extract(bytes: []const u8) !?Log.RequestFingerprint {
+            return if (bytes.len == 8192) @as(Log.RequestFingerprint, @splat(0)) else null;
+        }
+        fn fail(_: []const u8) !?Log.RequestFingerprint {
+            return error.UnexpectedPayloadRead;
+        }
+    };
+    try std.testing.expectError(error.SnapshotRequired, reopened.requestFingerprint(a, pruned, Fingerprint.extract));
+    var richer = compaction;
+    richer.fingerprint = Fingerprint.extract;
+    var fingerprint_wal: TestWal = .{ .allocator = a };
+    defer fingerprint_wal.deinit();
+    try second.writeCompactedArchive(a, &fingerprint_wal, richer);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, compaction));
+    const signed_record = fingerprint_wal.rows.items[1];
+    try std.testing.expect(std.mem.startsWith(u8, signed_record, "QPC2"));
+    signed_record[53] ^= 1;
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer));
+    signed_record[53] ^= 1;
+    var fingerprint_archive = try Log.recoverCompactedArchive(a, &fingerprint_wal, second.config, sealed, richer);
+    defer fingerprint_archive.deinit();
+    try std.testing.expectEqual(@as(?Log.RequestFingerprint, @as(Log.RequestFingerprint, @splat(0))), try fingerprint_archive.requestFingerprint(a, pruned, Fingerprint.fail));
+    try std.testing.expectEqual(null, try fingerprint_archive.requestFingerprint(a, conflict, Fingerprint.fail));
+
+    var recopied: TestWal = .{ .allocator = a };
+    defer recopied.deinit();
+    try std.testing.expectError(error.ArchiveFingerprintRequired, fingerprint_archive.writeCompactedArchive(a, &recopied, compaction));
+    try std.testing.expectEqual(0, recopied.lastLsn());
+    try fingerprint_archive.writeCompactedArchive(a, &recopied, richer);
+    var recovered_copy = try Log.recoverCompactedArchive(a, &recopied, second.config, sealed, richer);
+    defer recovered_copy.deinit();
+    try std.testing.expectEqual(@as(?Log.RequestFingerprint, @as(Log.RequestFingerprint, @splat(0))), try recovered_copy.requestFingerprint(a, pruned, Fingerprint.fail));
+    const Link = struct {
+        log: *Log,
+        fail: bool = true,
+
+        pub fn handoffInfo(self: *@This(), alloc: std.mem.Allocator) !Log.History {
+            return self.log.handoffInfo(alloc);
+        }
+
+        pub fn next(self: *@This(), alloc: std.mem.Allocator, after: u64) !?Log.Entry {
+            return self.log.next(alloc, after);
+        }
+
+        pub fn compactedHistoryEntry(self: *@This(), alloc: std.mem.Allocator, index: u64) !Log.CompactedHistoryEntry {
+            if (self.fail and index == 3) return error.Disconnected;
+            return self.log.compactedHistoryEntry(alloc, index);
+        }
+    };
+    var link: Link = .{ .log = &fingerprint_archive };
+    var successor_wal: TestWal = .{ .allocator = a };
+    defer successor_wal.deinit();
+    var config3 = second.config;
+    config3.node = 3;
+    config3.members = .{3};
+    config3.epoch = 3;
+    config3.parent = sealed;
+    try std.testing.expectError(error.Disconnected, Log.installCompactedSuccessor(a, &successor_wal, &link, config3, plan, richer));
+    try std.testing.expectError(error.IncompleteHandoff, Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer));
+    link.fail = false;
+    {
+        var successor = try Log.installCompactedSuccessor(a, &successor_wal, &link, config3, plan, richer);
+        defer successor.deinit();
+        try std.testing.expectError(error.SnapshotRequired, successor.readUpperBound());
+        try std.testing.expectError(error.SnapshotRequired, successor.confirmCompactedApplication(richer.snapshot));
+        var invalid = sealed;
+        invalid.hash[0] ^= 1;
+        try std.testing.expectError(error.WrongPredecessorHistory, successor.confirmCompactedApplication(invalid));
+        try successor.confirmCompactedApplication(sealed);
+        try std.testing.expectEqual(sealed.index, try successor.readUpperBound());
+        const next_slot = try successor.slot(sealed.index + 1);
+        try std.testing.expectError(error.MissingPayload, successor.propose(next_slot.index, pruned));
+        try successor.catchUp(3, next_slot, pruned, 9, command);
+        const rehydrated = (try successor.next(a, sealed.index)).?;
+        defer rehydrated.content.deinit(a);
+        try std.testing.expectEqual(.duplicate, rehydrated.disposition);
+        try std.testing.expectEqual(1, rehydrated.first_index);
+    }
+    try std.testing.expectError(error.WrongSuccessor, Log.recoverCompactedSuccessor(a, &successor_wal, config3, @splat(1), richer));
+    var recovered_successor = try Log.recoverCompactedSuccessor(a, &successor_wal, config3, plan, richer);
+    defer recovered_successor.deinit();
+    try std.testing.expectError(error.SnapshotRequired, recovered_successor.readUpperBound());
+    try recovered_successor.confirmCompactedApplication(sealed);
+    try std.testing.expectEqual(sealed.index + 1, try recovered_successor.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try recovered_successor.receipt(9, pruned));
+    const duplicate = (try reopened.next(a, compaction.snapshot.index)).?;
+    defer duplicate.content.deinit(a);
+    try std.testing.expectEqual(.duplicate, duplicate.disposition);
+    try std.testing.expectEqual(2, duplicate.first_index);
+    try std.testing.expectEqualStrings("repeat in the suffix", duplicate.content.bytes());
+    try std.testing.expect((try reopened.executedCommand(duplicate.slot.index, duplicate.content.bytes())) == null);
+    const epoch_boundary = (try reopened.next(a, 2)).?;
+    defer epoch_boundary.content.deinit(a);
+    try std.testing.expectEqual(1, epoch_boundary.slot.configuration);
+    try std.testing.expectEqual(.reconfigure, epoch_boundary.disposition);
+    var prior: [32]u8 = @splat(0);
+    for (1..sealed.index + 1) |index| {
+        const position = try reopened.extendCommittedPrefix(index, prior);
+        const original = try second.committedPosition(index);
+        try std.testing.expectEqual(original.value, position.value);
+        try std.testing.expectEqual(try second.prefixHash(index), position.hash);
+        prior = position.hash;
+    }
+}
+
+test "compacting an ordered voter preserves receipts and unresolved recorder state" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 4, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var wal: TestWal = .{ .allocator = a };
+    defer wal.deinit();
+    var source = try Log.create(a, &wal, config);
+    defer source.deinit();
+    const command: *const [8192]u8 = &@as([8192]u8, @splat(42));
+    const pruned = Log.digest(1, command);
+    const shared = Log.digest(2, "referenced by an unresolved vote");
+    const suffix = Log.digest(3, "needed after snapshot");
+    const retained = Log.digest(4, "later vote");
+    const unbound = Log.digest(5, "held without a local vote");
+    try source.catchUp(2, try source.slot(1), pruned, 1, command);
+    try source.catchUp(2, try source.slot(2), shared, 2, "referenced by an unresolved vote");
+    try source.catchUp(2, try source.slot(3), suffix, 3, "needed after snapshot");
+    try source.retain(retained, 4, "later vote");
+    try source.retain(unbound, 5, "held without a local vote");
+    const pending = try source.slot(4);
+    _ = try source.propose(4, shared);
+    const vote: Log.Request = .{ .slot = pending, .step = 4, .proposal = .{ .value = shared, .priority = 1, .author = 0 } };
+    _ = try source.record(vote);
+    var advance = vote;
+    advance.step = 5;
+    advance.proposal.value = retained;
+    const recorded = try source.record(advance);
+
+    const Fingerprint = struct {
+        fn hash(bytes: []const u8) !?Log.RequestFingerprint {
+            var digest: Log.RequestFingerprint = undefined;
+            std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+            return digest;
+        }
+    };
+    const options: Log.Compaction = .{
+        .snapshot = .{ .index = 2, .hash = try source.prefixHash(2) },
+        .key = @splat(12),
+        .fingerprint = Fingerprint.hash,
+    };
+    var compacted: TestWal = .{ .allocator = a };
+    defer compacted.deinit();
+    wal.reads = 0;
+    const cut = try source.writeCompactedVoter(a, &compacted, options);
+    // Payload copies still read their original bytes. Recorder discovery
+    // and transfer skip the settled WAL prefix.
+    try std.testing.expect(wal.reads < 2 * (wal.lastLsn() - 1));
+    try std.testing.expectEqual(3, cut.index);
+    try std.testing.expectEqual(@as(u64, 4), try source.readUpperBound());
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recover(a, &compacted, config));
+    var partial: TestWal = .{ .allocator = a };
+    defer partial.deinit();
+    const frames = compacted.rows.items;
+    for (frames[0 .. frames.len - 1]) |frame| _ = try partial.append(frame);
+    try std.testing.expectError(error.IncompleteVoterCompaction, Log.recoverCompactedVoter(a, &partial, config, cut, options));
+    var missing_vote: TestWal = .{ .allocator = a };
+    defer missing_vote.deinit();
+    for (frames[0 .. frames.len - 2]) |frame| _ = try missing_vote.append(frame);
+    _ = try missing_vote.append(frames[frames.len - 1]);
+    try std.testing.expectError(error.InvalidConsensusRecord, Log.recoverCompactedVoter(a, &missing_vote, config, cut, options));
+
+    var recovered = try Log.recoverCompactedVoter(a, &compacted, config, cut, options);
+    defer recovered.deinit();
+    try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
+    try std.testing.expectError(error.SnapshotRequired, recovered.confirmCompactedApplication(.{ .index = 1, .hash = try source.prefixHash(1) }));
+    try recovered.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectEqual(cut.hash, try recovered.prefixHash(cut.index));
+    try std.testing.expectEqual(@as(u64, 4), try recovered.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 1), try recovered.receipt(1, pruned));
+    try std.testing.expectEqual(try Fingerprint.hash(command), try recovered.requestFingerprint(a, pruned, Fingerprint.hash));
+    try std.testing.expectError(error.SnapshotRequired, recovered.fetch(a, pruned));
+    const executed = (try recovered.executedCommand(1, command)).?;
+    try std.testing.expectEqual(pruned, executed.value);
+    try std.testing.expectEqual(config.epoch, executed.epoch);
+    try std.testing.expect((try recovered.executedCommand(1, "changed command")) == null);
+    var delayed = vote;
+    delayed.slot = try recovered.slot(2);
+    try std.testing.expectError(error.HistoricalSlot, recovered.record(delayed));
+    try std.testing.expectEqualDeep(recorded, try recovered.record(advance));
+    try std.testing.expectEqualDeep(try source.store.load(pending), try recovered.store.load(pending));
+    const custody = try recovered.fetch(a, unbound);
+    defer custody.deinit(a);
+    try std.testing.expectEqualStrings("held without a local vote", custody.bytes());
+    const replay = (try recovered.next(a, options.snapshot.index)).?;
+    defer replay.content.deinit(a);
+    try std.testing.expectEqualStrings("needed after snapshot", replay.content.bytes());
+    try recovered.learnFrom(2, pending, retained);
+
+    var reopened = try Log.recoverCompactedVoter(a, &compacted, config, cut, options);
+    defer reopened.deinit();
+    try reopened.confirmCompactedApplication(options.snapshot);
+    try std.testing.expectEqual(@as(?u64, 4), try reopened.receipt(4, retained));
+
+    var next_wal: TestWal = .{ .allocator = a };
+    defer next_wal.deinit();
+    var updated = options;
+    updated.snapshot = .{ .index = 4, .hash = try reopened.prefixHash(4) };
+    const next_cut = try reopened.writeCompactedVoter(a, &next_wal, updated);
+    var rewritten = try Log.recoverCompactedVoter(a, &next_wal, config, next_cut, updated);
+    defer rewritten.deinit();
+    try rewritten.confirmCompactedApplication(updated.snapshot);
+    const boundary = (try rewritten.next(a, updated.snapshot.index - 1)).?;
+    defer boundary.content.deinit(a);
+    try std.testing.expectEqualStrings("later vote", boundary.content.bytes());
+    try std.testing.expectEqual(@as(?u64, 1), try rewritten.receipt(1, pruned));
+    try std.testing.expectEqual(@as(?u64, 4), try rewritten.receipt(4, retained));
+    try std.testing.expectEqual(try Fingerprint.hash(command), try rewritten.requestFingerprint(a, pruned, Fingerprint.hash));
+}
+
+test "a staged voter rewrite catches up concurrent decisions and votes" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 9, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true };
+    var source_wal = TestWal{ .allocator = a };
+    defer source_wal.deinit();
+    var source = try Log.create(a, &source_wal, config);
+    defer source.deinit();
+    const reused = Log.digest(1, "reuse after compaction");
+    const boundary = Log.digest(2, "snapshot boundary");
+    try source.catchUp(2, try source.slot(1), reused, 1, "reuse after compaction");
+    try source.catchUp(2, try source.slot(2), boundary, 2, "snapshot boundary");
+    const pinned = try source.pinVoterRewrite(null);
+    const compaction: Log.Compaction = .{ .snapshot = pinned.cut, .key = @splat(8) };
+
+    // A delayed vote for the old cut needs no recorder on the new voter.
+    _ = try source.record(.{ .slot = try source.slot(2), .step = 4, .proposal = .{ .value = boundary, .priority = 1, .author = 0 } });
+    // No payload gets appended for this vote because the source has the
+    // bytes. The staged WAL must restore them before replaying the vote.
+    const repeated = try source.slot(3);
+    _ = try source.propose(repeated.index, reused);
+    _ = try source.record(.{ .slot = repeated, .step = 4, .proposal = .{ .value = reused, .priority = 1, .author = 0 } });
+    try source.learnFrom(2, repeated, reused);
+
+    var destination = TestWal{ .allocator = a };
+    defer destination.deinit();
+    var prepared = try pinned.prepare(a, &destination, compaction);
+    defer prepared.deinit();
+    try std.testing.expectEqual(2, prepared.log.committed);
+    try std.testing.expectError(error.SnapshotRequired, prepared.log.fetch(a, reused));
+    try std.testing.expectError(error.SnapshotRequired, prepared.log.readUpperBound());
+
+    const fresh = Log.digest(3, "new decision after staging");
+    try source.catchUp(2, try source.slot(4), fresh, 3, "new decision after staging");
+    const pending_value = Log.digest(4, "unresolved next slot");
+    try source.retain(pending_value, 4, "unresolved next slot");
+    const pending_slot = try source.slot(5);
+    const vote: Log.Request = .{ .slot = pending_slot, .step = 4, .proposal = .{ .value = pending_value, .priority = 1, .author = 0 } };
+    const reply = try source.record(vote);
+
+    try prepared.finish(&source);
+    try std.testing.expectError(error.SnapshotRequired, prepared.log.readUpperBound());
+    try std.testing.expectEqual(source.committed, prepared.log.committed);
+    try std.testing.expectError(error.ExistingReplicaLog, prepared.finish(&source));
+
+    var reopened = try Log.recoverCompactedVoter(a, &destination, config, pinned.cut, compaction);
+    defer reopened.deinit();
+    try reopened.confirmCompactedApplication(compaction.snapshot);
+    try std.testing.expectEqual(5, try reopened.readUpperBound());
+    try std.testing.expectEqualDeep(reply, try reopened.record(vote));
+    try std.testing.expectEqual(@as(?u64, 1), try reopened.receipt(1, reused));
+    try std.testing.expectEqual(@as(?u64, 4), try reopened.receipt(3, fresh));
+    const replay = (try reopened.next(a, pinned.cut.index)).?;
+    defer replay.content.deinit(a);
+    try std.testing.expectEqualStrings("reuse after compaction", replay.content.bytes());
+    try std.testing.expectEqual(try source.prefixHash(4), try reopened.prefixHash(4));
+
+    // Stage an already compacted source, then lose a durability barrier
+    // while copying the new decision. The authoritative WAL remains usable.
+    const later_pin = try reopened.pinVoterRewrite(compaction);
+    var failed_wal = TestWal{ .allocator = a };
+    defer failed_wal.deinit();
+    var failed = try later_pin.prepare(a, &failed_wal, compaction);
+    defer failed.deinit();
+    try reopened.learnFrom(2, pending_slot, pending_value);
+    failed_wal.fail_sync = true;
+    try std.testing.expectError(error.SyncFailure, failed.finish(&reopened));
+    try std.testing.expectError(error.RecoveryRequired, failed.log.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 5), try reopened.receipt(4, pending_value));
+}
+
+test "a lagging voter stages a donor snapshot with its own identity and custody" {
+    const a = std.testing.allocator;
+    const Log = qp.ReplicaLog(3, TestWal);
+    const config: Log.Config = .{ .node = 1, .group = 77, .epoch = 1, .members = .{ 1, 2, 3 }, .ordered_membership = true, .incarnation = @splat(9) };
+    var donor_config = config;
+    donor_config.node = 2;
+    var recipient_wal: TestWal = .{ .allocator = a };
+    defer recipient_wal.deinit();
+    var donor_wal: TestWal = .{ .allocator = a };
+    defer donor_wal.deinit();
+    var recipient = try Log.create(a, &recipient_wal, config);
+    defer recipient.deinit();
+    var donor = try Log.create(a, &donor_wal, donor_config);
+    defer donor.deinit();
+    const shared = Log.digest(1, "both voters learned this");
+    const pending = Log.digest(2, "retained only by the recipient");
+    const chosen = Log.digest(3, "chosen while the recipient was offline");
+    const tip = Log.digest(4, "last included command");
+    const donor_pending = Log.digest(5, "retained only by the donor");
+    try recipient.catchUp(2, try recipient.slot(1), shared, 1, "both voters learned this");
+    const local_vote: Log.Request = .{ .slot = try recipient.slot(2), .step = 4, .proposal = .{ .value = pending, .priority = 1, .author = 0 } };
+    _ = try recipient.recordWithContent(local_vote, .{ .value = pending, .request = 2, .bytes = "retained only by the recipient" });
+    try donor.catchUp(3, try donor.slot(1), shared, 1, "both voters learned this");
+    try donor.catchUp(3, try donor.slot(2), chosen, 3, "chosen while the recipient was offline");
+    try donor.catchUp(3, try donor.slot(3), tip, 4, "last included command");
+    const remote_vote: Log.Request = .{ .slot = try donor.slot(4), .step = 4, .proposal = .{ .value = donor_pending, .priority = 1, .author = 1 } };
+    _ = try donor.recordWithContent(remote_vote, .{ .value = donor_pending, .request = 5, .bytes = "retained only by the donor" });
+    const options: Log.Compaction = .{ .snapshot = .{ .index = 3, .hash = try donor.prefixHash(3) }, .key = @splat(12) };
+    var compacted_wal: TestWal = .{ .allocator = a };
+    defer compacted_wal.deinit();
+    const cut = try donor.writeCompactedVoter(a, &compacted_wal, options);
+    var compacted = try Log.recoverCompactedVoter(a, &compacted_wal, donor_config, cut, options);
+    defer compacted.deinit();
+    try compacted.confirmCompactedApplication(cut);
+    try std.testing.expectError(error.SnapshotRequired, compacted.fetch(a, chosen));
+
+    var staged: TestWal = .{ .allocator = a };
+    defer staged.deinit();
+    try std.testing.expectError(error.WrongSnapshotDonor, recipient.writeCaughtUpVoter(a, &staged, &recipient, options));
+    try recipient.writeCaughtUpVoter(a, &staged, &compacted, options);
+    try std.testing.expectError(error.ReplicaManifestMismatch, Log.recoverCompactedVoter(a, &staged, donor_config, cut, options));
+    var recovered = try Log.recoverCompactedVoter(a, &staged, config, cut, options);
+    defer recovered.deinit();
+    try std.testing.expectError(error.SnapshotRequired, recovered.readUpperBound());
+    try recovered.confirmCompactedApplication(cut);
+    try std.testing.expectEqual(@as(u64, 3), try recovered.readUpperBound());
+    try std.testing.expectEqual(@as(?u64, 2), try recovered.receipt(3, chosen));
+    try std.testing.expectError(error.HistoricalSlot, recovered.record(local_vote));
+    try std.testing.expect((try recovered.recordedValue(remote_vote.slot)) == null);
+    try std.testing.expectError(error.MissingPayload, recovered.fetch(a, donor_pending));
+    const retained = try recovered.fetch(a, pending);
+    defer retained.deinit(a);
+    try std.testing.expectEqualStrings("retained only by the recipient", retained.bytes());
+    _ = try recovered.recordWithContent(remote_vote, .{ .value = donor_pending, .request = 5, .bytes = "retained only by the donor" });
+    try recovered.learnFrom(2, remote_vote.slot, donor_pending);
+    try std.testing.expectEqual(@as(?u64, 4), try recovered.receipt(5, donor_pending));
+
+    var broken_wal: TestWal = .{ .allocator = a };
+    defer broken_wal.deinit();
+    var broken = options;
+    broken.snapshot.hash[0] ^= 1;
+    try std.testing.expectError(error.WrongPredecessorHistory, recipient.writeCaughtUpVoter(a, &broken_wal, &compacted, broken));
+    try std.testing.expectError(error.IncompleteVoterCompaction, Log.recoverCompactedVoter(a, &broken_wal, config, broken.snapshot, broken));
+    try std.testing.expectEqual(@as(u64, 2), try recipient.readUpperBound());
+    try std.testing.expectEqual(pending, (try recipient.recordedValue(local_vote.slot)).?);
+
+    var fork_wal: TestWal = .{ .allocator = a };
+    defer fork_wal.deinit();
+    var fork = try Log.create(a, &fork_wal, config);
+    defer fork.deinit();
+    try fork.catchUp(3, try fork.slot(1), Log.digest(1, "different prefix"), 1, "different prefix");
+    var rejected: TestWal = .{ .allocator = a };
+    defer rejected.deinit();
+    try std.testing.expectError(error.ConflictingDecision, fork.writeCaughtUpVoter(a, &rejected, &compacted, options));
 }
 
 test "a Raft return seals exactly its authorized slot and survives an ambiguous sync" {

@@ -29,8 +29,9 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Antf
 }
 
 fn storeRoot(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, args: *std.process.Args.Iterator) !void {
-    const action = args.next() orelse cli.argumentError("store-root requires proof, enroll, or status", .{});
-    if (std.mem.eql(u8, action, "proof")) return storeRootProof(allocator, io, args);
+    const action = args.next() orelse cli.argumentError("store-root requires proof, prepare-pq-enrollment, enroll, or status", .{});
+    if (std.mem.eql(u8, action, "proof")) return storeRootProof(allocator, io, args, false);
+    if (std.mem.eql(u8, action, "prepare-pq-enrollment")) return storeRootProof(allocator, io, args, true);
     if (std.mem.eql(u8, action, "enroll")) return storeRootEnroll(allocator, io, client, args);
     if (std.mem.eql(u8, action, "status")) return storeRootStatus(allocator, io, client, args);
     cli.argumentError("unknown store-root action: {s}", .{action});
@@ -39,7 +40,7 @@ fn storeRoot(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
 /// Run on the data node with permission to read its private signing checkpoint.
 /// The checkpoint is never printed or sent; only the signed, cluster-bound
 /// proof is emitted for an administrator to inspect and approve separately.
-fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator, prepare_pq: bool) !void {
     var root_dir: ?[]const u8 = null;
     var metadata_incarnation: ?[]const u8 = null;
     var node_id_raw: ?[]const u8 = null;
@@ -53,19 +54,27 @@ fn storeRootProof(allocator: std.mem.Allocator, io: std.Io, args: *std.process.A
     @memcpy(&incarnation_bytes, incarnation);
     const node_id = try std.fmt.parseInt(u64, node_id_raw orelse cli.argumentError("--node-id is required", .{}), 10);
     const store_id = try std.fmt.parseInt(u64, store_id_raw orelse cli.argumentError("--store-id is required", .{}), 10);
-    const signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(
+    var signing = try @import("antfly_local_sources").storage_db_root_signing_identity.load(
         allocator,
         io,
         root_dir orelse cli.argumentError("--replica-root-dir is required", .{}),
     );
-    const request = try @import("../../metadata/store_root_enrollment.zig").Request.sign(.{
+    defer std.crypto.secureZero(u8, &signing.seed);
+    const enrollment = @import("../../metadata/store_root_enrollment.zig");
+    const identity: enrollment.Identity = .{
         .metadata_incarnation = incarnation_bytes,
         .node_id = node_id,
         .store_id = store_id,
         .root_incarnation = signing.root_incarnation,
         .public_key = signing.public_key,
-    }, signing.seed);
-    const encoded = try @import("../../api/store_root_enrollment_http.zig").encodeAlloc(allocator, request);
+    };
+    try identity.validate();
+    const proof_http = @import("../../api/store_root_enrollment_http.zig");
+    const encoded = if (prepare_pq) blk: {
+        var pq = try @import("antfly_local_sources").storage_db_root_signing_identity.preparePqIdentity(allocator, io, root_dir.?);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        break :blk try proof_http.encodePqEnrollmentAlloc(allocator, identity, signing, pq);
+    } else try proof_http.encodeAlloc(allocator, try enrollment.Request.sign(identity, signing.seed));
     defer allocator.free(encoded);
     try cli.output.writeJsonArtifact(allocator, io, encoded);
 }
@@ -90,8 +99,10 @@ fn storeRootEnroll(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
             .store_id = @intCast(parsed.value.identity.store_id),
             .root_incarnation = parsed.value.identity.root_incarnation,
             .public_key = parsed.value.identity.public_key,
+            .pq_key_id = parsed.value.identity.pq_key_id,
         },
         .signature = parsed.value.signature,
+        .mldsa87 = if (parsed.value.mldsa87) |binding| .{ .public_key = binding.public_key, .signature = binding.signature } else null,
     });
     defer response.deinit();
     cli.expectHttpSuccess(&response);
@@ -117,6 +128,7 @@ fn storeRootStatus(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
         .store_id = @intCast(proof.identity.store_id),
         .root_incarnation = parsed.value.identity.root_incarnation,
         .public_key = parsed.value.identity.public_key,
+        .pq_key_id = parsed.value.identity.pq_key_id,
     });
     defer response.deinit();
     cli.expectHttpSuccess(&response);

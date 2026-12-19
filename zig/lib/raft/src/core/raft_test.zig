@@ -371,6 +371,7 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
         .pre_vote = false,
     }, storage.storage());
     defer raft.deinit();
+    raft.batch_read_index_heartbeats = true;
 
     try raft.campaign();
     clearMessages(&raft);
@@ -401,23 +402,26 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     try std.testing.expectEqual(@as(usize, 1), raft.read_states.items.len);
     for (raft.read_states.items) |*read_state| read_state.deinit(std.testing.allocator);
     raft.read_states.clearRetainingCapacity();
+    clearMessages(&raft);
 
     // Queue an unrelated read, followed by a retry using the original caller context.
     try raft.readIndex("unrelated-context");
+    try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
+    const unrelated_heartbeat_ctx = try std.testing.allocator.dupe(u8, raft.messages.items[0].context);
+    defer std.testing.allocator.free(unrelated_heartbeat_ctx);
     clearMessages(&raft);
     try raft.readIndex("retry-context");
     try std.testing.expectEqual(@as(usize, 2), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 0), raft.messages.items.len);
+
+    // Periodic heartbeats send the newest outstanding token, batching requests
+    // that arrived while the first quorum round was in flight.
+    raft.tick();
     try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
     const retry_heartbeat_ctx = try std.testing.allocator.dupe(u8, raft.messages.items[0].context);
     defer std.testing.allocator.free(retry_heartbeat_ctx);
     try std.testing.expect(!std.mem.eql(u8, original_heartbeat_ctx, retry_heartbeat_ctx));
-    clearMessages(&raft);
-
-    // Periodic heartbeats retry the newest outstanding read token rather than
-    // dropping the context and leaving the read dependent on caller retries.
-    raft.tick();
-    try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
-    try std.testing.expectEqualSlices(u8, retry_heartbeat_ctx, raft.messages.items[0].context);
+    try std.testing.expect(!std.mem.eql(u8, unrelated_heartbeat_ctx, retry_heartbeat_ctx));
     try std.testing.expectEqualSlices(u8, retry_heartbeat_ctx, raft.messages.items[1].context);
     clearMessages(&raft);
 
@@ -432,8 +436,28 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     });
     try std.testing.expectEqual(@as(usize, 2), raft.pending_reads.items.len);
     try std.testing.expectEqual(@as(usize, 0), raft.read_states.items.len);
+    clearMessages(&raft);
 
-    // A response to the retry's own heartbeat safely confirms both queued reads.
+    // A response to the older outstanding probe releases only its own read.
+    // The next probe starts immediately with the newest outstanding token.
+    try raft.step(.{
+        .msg_type = .heartbeat_response,
+        .from = 2,
+        .to = 1,
+        .term = 12,
+        .context = unrelated_heartbeat_ctx,
+    });
+    try std.testing.expectEqual(@as(usize, 1), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 1), raft.read_states.items.len);
+    var probes: usize = 0;
+    for (raft.messages.items) |msg| {
+        if (msg.msg_type != .heartbeat) continue;
+        probes += 1;
+        try std.testing.expectEqualSlices(u8, retry_heartbeat_ctx, msg.context);
+    }
+    try std.testing.expectEqual(@as(usize, 2), probes);
+
+    // A response to the retry's own heartbeat safely confirms the remaining read.
     try raft.step(.{
         .msg_type = .heartbeat_response,
         .from = 2,
@@ -445,6 +469,29 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     try std.testing.expectEqual(@as(usize, 2), raft.read_states.items.len);
     try std.testing.expectEqualStrings("unrelated-context", raft.read_states.items[0].request_ctx);
     try std.testing.expectEqualStrings("retry-context", raft.read_states.items[1].request_ctx);
+
+    clearMessages(&raft);
+    const burst = [_][]const u8{ "first", "second", "third", "fourth", "fifth", "sixth" };
+    for (burst) |context| try raft.readIndex(context);
+    try std.testing.expectEqual(@as(usize, burst.len), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 2), raft.messages.items.len);
+    clearMessages(&raft);
+    raft.tick();
+    const burst_heartbeat_ctx = try std.testing.allocator.dupe(u8, raft.messages.items[0].context);
+    defer std.testing.allocator.free(burst_heartbeat_ctx);
+    clearMessages(&raft);
+    try raft.step(.{
+        .msg_type = .heartbeat_response,
+        .from = 2,
+        .to = 1,
+        .term = 12,
+        .context = burst_heartbeat_ctx,
+    });
+    try std.testing.expectEqual(@as(usize, 0), raft.pending_reads.items.len);
+    try std.testing.expectEqual(@as(usize, 2 + burst.len), raft.read_states.items.len);
+    for (burst, raft.read_states.items[2..]) |expected, actual| {
+        try std.testing.expectEqualStrings(expected, actual.request_ctx);
+    }
 }
 
 test "raft applied restart index suppresses already-applied committed entries" {

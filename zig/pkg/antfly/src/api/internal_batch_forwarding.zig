@@ -179,6 +179,7 @@ pub fn retirementControlProtocol(req: @import("antfly_local_sources").storage_db
 /// Only the new prepared/protected lane changes format. Existing ordinary
 /// single-owner graph deltas retain their historical protocol and wire bytes.
 pub fn graphTransactionProtocol(req: @import("antfly_local_sources").storage_db_types.BatchRequest) ?u16 {
+    if (graphPublicationJournalProtocol(req)) |version| return version;
     if (@import("antfly_local_sources").system_catalog_policies.requiresSchemaPairDecoder(req.row_policy_install_bundle))
         return data_raft_protocol.batch_coupled_schema_policy_protocol_version;
     if (req.graph_preparation != null) return data_raft_protocol.batch_graph_transaction_protocol_version;
@@ -191,7 +192,22 @@ pub fn graphTransactionProtocol(req: @import("antfly_local_sources").storage_db_
     return null;
 }
 
+pub fn graphPublicationJournalProtocol(req: @import("antfly_local_sources").storage_db_types.BatchRequest) ?u16 {
+    if (req.transaction) |transaction| {
+        if (transaction == .prepare and transaction.prepare.dag_authority_journal)
+            return data_raft_protocol.batch_graph_authority_journal_protocol_version;
+        if (transaction == .acknowledge_many and transaction.acknowledge_many.dag_receipt_release != null)
+            return data_raft_protocol.batch_graph_receipt_release_protocol_version;
+        if (transaction == .resolve and transaction.resolve.dag_authority_terminal_journal)
+            return data_raft_protocol.batch_graph_authority_terminal_protocol_version;
+        if (transaction == .resolve and transaction.resolve.dag_abort_upload != null)
+            return data_raft_protocol.batch_graph_publication_abort_protocol_version;
+    }
+    return null;
+}
+
 pub fn externalTransactionProtocol(req: @import("antfly_local_sources").storage_db_types.BatchRequest) ?u16 {
+    if (graphPublicationJournalProtocol(req)) |version| return version;
     if (req.transaction) |transaction| {
         const external_completion = switch (transaction) {
             .begin => |begin| begin.external_decision_owner != null and begin.completion_admission != null,

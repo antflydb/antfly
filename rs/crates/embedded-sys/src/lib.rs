@@ -471,6 +471,13 @@ unsafe extern "C" {
         options: *const antfly_open_options,
         out_db: *mut *mut antfly_db,
     ) -> antfly_error_code;
+    pub fn antfly_db_open_with_keyring(
+        path: *const c_char,
+        owner: *const c_char,
+        keyring: *const c_char,
+        options: *const antfly_open_options,
+        out_db: *mut *mut antfly_db,
+    ) -> antfly_error_code;
     pub fn antfly_db_create_with_options(
         path: *const c_char,
         options: *const antfly_open_options,
@@ -478,6 +485,18 @@ unsafe extern "C" {
     ) -> antfly_error_code;
     pub fn antfly_db_close(db: *mut antfly_db);
 
+    pub fn antfly_lite_create_with_keyring(
+        path: *const c_char,
+        file_keyring: *const c_char,
+        options: *const antfly_open_options,
+        out_db: *mut *mut antfly_db,
+    ) -> antfly_error_code;
+    pub fn antfly_lite_open_with_keyring(
+        path: *const c_char,
+        file_keyring: *const c_char,
+        options: *const antfly_open_options,
+        out_db: *mut *mut antfly_db,
+    ) -> antfly_error_code;
     pub fn antfly_lite_open(path: *const c_char, out_db: *mut *mut antfly_db) -> antfly_error_code;
     pub fn antfly_lite_create(
         path: *const c_char,
@@ -511,6 +530,18 @@ unsafe extern "C" {
         db: *mut antfly_db,
         options: antfly_slice,
         out: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_backup_encrypted_file(
+        db: *mut antfly_db,
+        path: *const c_char,
+        keyring: *const c_char,
+        options: antfly_slice,
+    ) -> antfly_error_code;
+    pub fn antfly_db_import_encrypted_file(
+        db: *mut antfly_db,
+        path: *const c_char,
+        keyring: *const c_char,
+        staging_dir: *const c_char,
     ) -> antfly_error_code;
     pub fn antfly_db_import_backup(db: *mut antfly_db, backup: antfly_slice) -> antfly_error_code;
     pub fn antfly_restore_backup_json(

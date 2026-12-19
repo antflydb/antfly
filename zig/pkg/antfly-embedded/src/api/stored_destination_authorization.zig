@@ -59,6 +59,15 @@ pub const Authorizer = struct {
         return try alloc.dupe(u8, &hex);
     }
 
+    /// Authenticate the stored binding only. Read producers must also
+    /// resolve live read permissions and row filters before executing it.
+    pub fn verifySignature(self: Authorizer, alloc: std.mem.Allocator, principal: []const u8, payload: []const u8, signature: []const u8) !void {
+        const expected = try self.signatureAlloc(alloc, principal, payload);
+        defer alloc.free(expected);
+        if (!constantTimeEql(expected, signature))
+            return error.StoredDestinationAuthorizationInvalid;
+    }
+
     pub fn authorize(
         self: Authorizer,
         alloc: std.mem.Allocator,
@@ -67,10 +76,7 @@ pub const Authorizer = struct {
         payload: []const u8,
         signature: []const u8,
     ) !void {
-        const expected = try self.signatureAlloc(alloc, principal, payload);
-        defer alloc.free(expected);
-        if (!constantTimeEql(expected, signature))
-            return error.StoredDestinationAuthorizationInvalid;
+        try self.verifySignature(alloc, principal, payload, signature);
         if (std.mem.eql(u8, principal, auth_disabled_principal)) return;
         const manager = self.manager orelse return error.StoredDestinationAuthorizationRevoked;
         const permissions = if (std.mem.startsWith(u8, principal, "basic:"))

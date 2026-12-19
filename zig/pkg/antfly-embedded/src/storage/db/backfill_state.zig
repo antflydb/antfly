@@ -20,6 +20,9 @@ const Allocator = std.mem.Allocator;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const lsm_backend = @import("../lsm_backend/storage_io.zig");
 
+const Protection = @import("../lsm_backend/wal_cipher.zig").Protection;
+const frame = @import("../lsm_backend/wal_checkpoint.zig");
+
 const rebuild_state_name = "rebuild.state";
 const rebuild_state_generation_separator = ".g-";
 const rebuild_state_magic = "AFRBST01";
@@ -34,7 +37,7 @@ const rebuild_state_v1_header_bytes = rebuild_state_magic.len + @sizeOf(@TypeOf(
 const rebuild_state_header_bytes = rebuild_state_magic.len + @sizeOf(@TypeOf(rebuild_state_version)) + rebuild_state_owner_bytes + rebuild_state_flags_bytes + rebuild_state_key_length_bytes;
 const rebuild_state_max_key_bytes = @import("artifact_publication.zig").max_cursor_bytes;
 const rebuild_state_max_encoded_bytes = rebuild_state_header_bytes + rebuild_state_max_key_bytes + rebuild_state_checksum_bytes;
-const rebuild_state_max_read_bytes = rebuild_state_max_encoded_bytes + 1;
+const rebuild_state_max_read_bytes = rebuild_state_max_encoded_bytes + frame.overhead + 1;
 const rebuild_state_temp_attempts = 16;
 
 const PublishFaultPoint = enum {
@@ -89,6 +92,37 @@ pub const RebuildState = struct {
     /// receives a new coverage generation, so an old worker can never publish
     /// a cursor that the replacement generation will accept.
     owner_generation: ?u64 = null,
+
+    protection: ?struct { parent: *const Protection, identity: [32]u8 } = null,
+
+    /// Only borrow the mount. Configuration names can be released before
+    /// the next batch, so commit them and the generation to a fixed identity.
+    pub fn withProtection(self: RebuildState, parent: ?*const Protection, index_name: []const u8, kind: []const u8) RebuildState {
+        const owner = parent orelse return self;
+        var state = self;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var fields: [16]u8 = undefined;
+        std.mem.writeInt(u64, fields[0..8], self.owner_generation orelse 0, .little);
+        std.mem.writeInt(u64, fields[8..16], kind.len, .little);
+        hash.update(&fields);
+        hash.update(kind);
+        hash.update(index_name);
+        state.protection = .{ .parent = owner, .identity = hash.finalResult() };
+        return state;
+    }
+
+    fn decode(self: RebuildState, alloc: Allocator, encoded: []const u8) !DecodedLoadResult {
+        const binding = self.protection orelse return decodeStateLoadResult(alloc, encoded);
+        var scope = binding.parent.deriveIndex(&binding.identity, "antfly/directory/index-rebuild-cursor/v1");
+        defer scope.deinit();
+        const plain = frame.open(alloc, &scope, encoded) catch |err| switch (err) {
+            error.InvalidManifest, error.LsmProtectionModeMismatch, error.AuthenticationFailed => return .corrupt,
+            else => return err,
+        };
+        defer alloc.free(plain);
+        defer std.crypto.secureZero(u8, plain);
+        return decodeStateLoadResult(alloc, plain);
+    }
 
     pub fn init(root_path: []const u8) RebuildState {
         return .{ .root_path = root_path };
@@ -195,9 +229,9 @@ pub const RebuildState = struct {
                 else => return err,
             };
             defer alloc.free(encoded);
-            return try decodeStateLoadResult(alloc, encoded);
+            return try self.decode(alloc, encoded);
         }
-        return try loadDecodedPathWithIo(alloc, io, path);
+        return try loadDecodedPathWithIo(self, alloc, io, path);
     }
 
     pub fn update(self: RebuildState, key: []const u8) !void {
@@ -321,7 +355,14 @@ pub const RebuildState = struct {
         try syncPublishedParent(io, path);
     }
 
-    fn publishEncodedWithIo(self: RebuildState, alloc: Allocator, io: std.Io, encoded: []const u8) !void {
+    fn publishEncodedWithIo(self: RebuildState, alloc: Allocator, io: std.Io, plain: []u8) !void {
+        defer if (self.protection != null) std.crypto.secureZero(u8, plain);
+        const encoded = if (self.protection) |binding| sealed: {
+            var scope = binding.parent.deriveIndex(&binding.identity, "antfly/directory/index-rebuild-cursor/v1");
+            defer scope.deinit();
+            break :sealed try frame.seal(alloc, &scope, plain);
+        } else plain;
+        defer if (self.protection != null) alloc.free(encoded);
         const path = try self.pathAlloc(alloc);
         defer alloc.free(path);
         if (self.storage) |storage| {
@@ -364,7 +405,7 @@ fn injectPublishFault(point: PublishFaultPoint) !void {
     if (test_publish_fault == point) return error.TestRebuildStateCrash;
 }
 
-fn loadDecodedPathWithIo(alloc: Allocator, io: std.Io, path: []const u8) !DecodedLoadResult {
+fn loadDecodedPathWithIo(self: RebuildState, alloc: Allocator, io: std.Io, path: []const u8) !DecodedLoadResult {
     // The freestanding path reads through RebuildState.storage above. There is
     // no process cwd to consult when that storage is absent.
     if (comptime builtin.os.tag == .freestanding) return .absent;
@@ -374,7 +415,7 @@ fn loadDecodedPathWithIo(alloc: Allocator, io: std.Io, path: []const u8) !Decode
         else => return err,
     };
     defer alloc.free(encoded);
-    return try decodeStateLoadResult(alloc, encoded);
+    return try self.decode(alloc, encoded);
 }
 
 fn decodeStateLoadResult(alloc: Allocator, encoded: []const u8) !DecodedLoadResult {
@@ -563,6 +604,47 @@ fn keyToU64(key: []const u8) u64 {
 
 fn createTestStateRoot(path: []const u8) !void {
     try fs_paths.createDirPathPortable(std.testing.io, path);
+}
+
+test "protected rebuild state binds index kind name generation and mounted owner" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    const storage = memory.storage();
+    var parent = Protection.initForDirectory(io, &@splat(1), @splat(2));
+    defer parent.deinit();
+    var foreign = Protection.initForDirectory(io, &@splat(1), @splat(3));
+    defer foreign.deinit();
+    const raw = RebuildState.initOwned("__test/managed", storage, 41);
+    const state = raw.withProtection(&parent, "people", "full_text");
+    const path = try state.pathAlloc(a);
+    defer a.free(path);
+    const marker = "private-rebuild-resume-key";
+    for ([_]@import("../lsm_backend/wal_cipher.zig").Suite{ .xchacha20_poly1305, .aes256_gcm }) |suite| {
+        parent.setWriteSuite(suite);
+        try state.updateWithIo(io, marker);
+        const wire = try storage.readFileAlloc(a, path, rebuild_state_max_read_bytes);
+        defer a.free(wire);
+        try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+        try std.testing.expectEqual(suite == .aes256_gcm, frame.isAesVersion(frame.version(wire)));
+        const loaded = (try state.checkWithIo(a, io)).?;
+        defer a.free(loaded);
+        try std.testing.expectEqualStrings(marker, loaded);
+        try std.testing.expectError(error.InvalidRebuildState, raw.withProtection(&parent, "people", "graph").checkWithIo(a, io));
+        try std.testing.expectError(error.InvalidRebuildState, raw.withProtection(&parent, "other", "full_text").checkWithIo(a, io));
+        try std.testing.expectError(error.InvalidRebuildState, raw.withProtection(&foreign, "people", "full_text").checkWithIo(a, io));
+        const other = RebuildState.initOwned(raw.root_path, storage, 42).withProtection(&parent, "people", "full_text");
+        const other_path = try other.pathAlloc(a);
+        defer a.free(other_path);
+        try storage.writeFileAbsolute(other_path, wire);
+        try std.testing.expectError(error.InvalidRebuildState, other.checkWithIo(a, io));
+        wire[wire.len - 1] ^= 1;
+        try storage.writeFileAbsolute(path, wire);
+        try std.testing.expectError(error.InvalidRebuildState, state.checkWithIo(a, io));
+        try raw.updateWithIo(io, marker);
+        try std.testing.expectError(error.InvalidRebuildState, state.checkWithIo(a, io));
+    }
 }
 
 test "rebuild state round trips and clears" {

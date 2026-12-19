@@ -20,7 +20,7 @@ const contract = @import("antfly_local_sources").common_secret_contract;
 const record = @import("antfly_local_sources").common_secret_record;
 const serverless = @import("serverless/secret_store.zig");
 const distributed = @import("metadata/secret_store.zig");
-const raft_store = @import("metadata/storage/raft_apply_store.zig");
+const raft_store = @import("metadata/storage/apply_store.zig");
 const raft_sm = @import("raft/state_machine/mod.zig");
 const objects = @import("antfly_local_sources").storage_object_storage;
 const alloc = std.testing.allocator;
@@ -329,7 +329,7 @@ test "secret backend mounted keyring rotation retained decrypt keys and identity
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "keys.json", .data = first });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "keys.json", alloc);
     defer alloc.free(path);
-    var keyring = @import("common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = std.testing.io, .path = path };
+    var keyring = @import("antfly_local_sources").common_secret_keyring.Keyring{ .alloc = alloc, .io = std.testing.io, .path = path };
     const identity = record.Identity{ .scope = "scope", .key = "token", .revision = 1 };
     const encoded = try record.seal(alloc, std.testing.io, keyring.provider(), identity, "secret");
     defer alloc.free(encoded);

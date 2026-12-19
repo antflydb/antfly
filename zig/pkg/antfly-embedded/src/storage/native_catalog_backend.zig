@@ -59,6 +59,21 @@ pub const Entry = struct {
     value: []const u8,
 };
 
+/// Builds an unpublished mirror one record at a time. A failed scan
+/// releases the entire partial tree; existing readers keep their snapshot.
+pub const MirrorBuilder = struct {
+    allocator: Allocator,
+    tree: ordered.Tree = .empty,
+    tip_reads: bool,
+
+    pub fn add(self: *MirrorBuilder, namespace: ?[]const u8, key: []const u8, source: anytype) !void {
+        if ((self.tip_reads and isTipNamespace(namespace)) or isStagedOnly(namespace)) return;
+        const next = try self.tree.putFrom(self.allocator, namespace, key, source);
+        self.tree.release(self.allocator);
+        self.tree = next;
+    }
+};
+
 /// One mutation applied during a transaction, replayed into the sink at
 /// commit time, in the order `put`/`delete` were called.
 pub const Mutation = struct {
@@ -106,6 +121,12 @@ pub const ScopedMutations = struct {
 };
 
 pub const Sink = struct {
+    pub fn protectScratch(sink: ?Sink) bool {
+        return if (sink) |catalog| catalog.scratch_policy == .encrypted else false;
+    }
+
+    /// A new catalog adapter must explicitly opt into plaintext scratch.
+    scratch_policy: enum { encrypted, plaintext } = .encrypted,
     ptr: *anyopaque,
     /// Apply every mutation in `mutations`, in order, as ONE native
     /// transaction (one `syncData`/checkpoint publication if `durable`, or
@@ -121,6 +142,9 @@ pub const Sink = struct {
     /// allocated with the given allocator and freed by the caller
     /// immediately after use.
     loadAllAlloc: *const fn (ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]Entry,
+    /// Optional single-checkpoint scan. Each value is read directly into
+    /// the immutable mirror, without retaining a second catalog-sized list.
+    loadMirror: ?*const fn (*anyopaque, []const u8, *MirrorBuilder) anyerror!void = null,
     /// Optional: one committed entry read straight from the file, never from
     /// this backend's mirror. With it, the `tip_namespace` records stay out of
     /// the mirror and are always read this way (see `tip_namespace`).
@@ -577,13 +601,14 @@ pub const Backend = struct {
     }
 
     fn loadTree(allocator: Allocator, sink: Sink, scope: []const u8) !ordered.Tree {
-        var tree: ordered.Tree = .empty;
-        errdefer tree.release(allocator);
+        var builder = MirrorBuilder{ .allocator = allocator, .tip_reads = sink.loadOneAlloc != null };
+        errdefer builder.tree.release(allocator);
+        if (sink.loadMirror) |load| {
+            try load(sink.ptr, scope, &builder);
+            return builder.tree;
+        }
 
-        // `loadAllAlloc` hands back allocator-owned entries (namespace, key
-        // and value each separately allocated); `tree.put` dupes its own
-        // copies, so every entry's bytes must be freed here once copied in,
-        // on every path (including an error partway through the loop).
+        // Compatibility for sinks that only return allocator-owned records.
         const loaded = try sink.loadAllAlloc(sink.ptr, allocator, scope);
         defer allocator.free(loaded);
         var freed: usize = 0;
@@ -592,19 +617,14 @@ pub const Backend = struct {
             allocator.free(entry.key);
             allocator.free(entry.value);
         };
-        const tip_reads = sink.loadOneAlloc != null;
         for (loaded) |entry| {
-            if (!(tip_reads and isTipNamespace(entry.namespace)) and !isStagedOnly(entry.namespace)) {
-                const next = try tree.put(allocator, entry.namespace, entry.key, entry.value);
-                tree.release(allocator);
-                tree = next;
-            }
+            try builder.add(entry.namespace, entry.key, entry.value);
             if (entry.namespace) |n| allocator.free(n);
             allocator.free(entry.key);
             allocator.free(entry.value);
             freed += 1;
         }
-        return tree;
+        return builder.tree;
     }
 
     /// Replaces the mirror with the scope as the sink now reads it, for a
@@ -1251,9 +1271,9 @@ pub const Backend = struct {
         backend: *Backend,
         read_only: bool,
         rc: ?*RcState,
-        // Durable replay log for this transaction, in call order. Built from
-        // a private arena so individual mutation byte slices need no manual
-        // freeing; the arena is torn down once, in `teardown`.
+        // Keep large immutable payloads alive until submission, including
+        // overwritten or deleted entries. The arena owns smaller copies.
+        pending_values: std.ArrayListUnmanaged(ordered.ValueLease) = .empty,
         pending: std.ArrayListUnmanaged(Mutation) = .empty,
         pending_arena: std.heap.ArenaAllocator,
         closed: bool = false,
@@ -1309,11 +1329,12 @@ pub const Backend = struct {
                 self.backend.mutex.unlock();
                 self.rc = null;
             }
-            self.releaseBorrowedTrees();
-            self.pending_arena.deinit();
+            self.releaseTransactionStorage();
         }
 
-        fn releaseBorrowedTrees(self: *NamespaceTxn) void {
+        fn releaseTransactionStorage(self: *NamespaceTxn) void {
+            for (self.pending_values.items) |lease| lease.release(self.allocator);
+            self.pending_arena.deinit();
             for (self.borrowed_trees.items) |*tree| tree.release(self.allocator);
             self.borrowed_trees.deinit(self.allocator);
             self.borrowed_trees = .empty;
@@ -1473,8 +1494,7 @@ pub const Backend = struct {
             self.backend.mutex.unlock();
             self.rc = null;
             self.closed = true;
-            self.releaseBorrowedTrees();
-            self.pending_arena.deinit();
+            self.releaseTransactionStorage();
         }
 
         /// Stages `resolver` (see `Resolver`); the caller keeps it alive
@@ -1552,6 +1572,26 @@ pub const Backend = struct {
             self.pending = resolved;
         }
 
+        pub fn pinValue(self: *NamespaceTxn, namespace: backend_types.Namespace, key: []const u8) !?backend_erased.PinnedValue {
+            if ((self.backend.tipReads() and isTipNamespace(namespace.name)) or isStagedOnly(namespace.name)) return null;
+            const rc = self.rc orelse return error.TransactionClosed;
+            const lease = rc.state.tree.retainValue(namespace.name, key) orelse return null;
+            errdefer lease.release(self.allocator);
+            const Pin = struct {
+                allocator: Allocator,
+                lease: ordered.ValueLease,
+
+                fn release(ptr: *anyopaque) void {
+                    const owner: *@This() = @ptrCast(@alignCast(ptr));
+                    owner.lease.release(owner.allocator);
+                    owner.allocator.destroy(owner);
+                }
+            };
+            const owner = try self.allocator.create(Pin);
+            owner.* = .{ .allocator = self.allocator, .lease = lease };
+            return .{ .owner = owner, .bytes = lease.bytes(), .release = Pin.release };
+        }
+
         pub fn get(self: *NamespaceTxn, namespace: backend_types.Namespace, key: []const u8) ![]const u8 {
             if (self.backend.tipReads() and isTipNamespace(namespace.name)) return self.getAtTip(namespace, key);
             const value = try self.rc.?.state.get(namespace, key);
@@ -1578,12 +1618,21 @@ pub const Backend = struct {
             if (self.read_only) return error.ReadOnly;
             if ((self.backend.tipReads() and isTipNamespace(namespace.name)) or isStagedOnly(namespace.name)) return self.stage(namespace, key, value, false);
             if (self.read_since_write) try self.borrowed_trees.ensureUnusedCapacity(self.allocator, 1);
-            self.replaceTree(try self.rc.?.state.tree.put(self.allocator, namespace.name, key, value));
-            try self.pending.append(self.pending_arena.allocator(), .{
-                .namespace = try dupeOpt(self.pending_arena.allocator(), namespace.name),
-                .key = try self.pending_arena.allocator().dupe(u8, key),
-                .value = try self.pending_arena.allocator().dupe(u8, value),
-            });
+            const arena = self.pending_arena.allocator();
+            try self.pending.ensureUnusedCapacity(arena, 1);
+            const name = try dupeOpt(arena, namespace.name);
+            const pending_key = try arena.dupe(u8, key);
+            const large = value.len >= ordered.min_lease_bytes;
+            if (large) try self.pending_values.ensureUnusedCapacity(arena, 1);
+            const small_copy = if (large) null else try arena.dupe(u8, value);
+            const next = try self.rc.?.state.tree.put(self.allocator, namespace.name, key, value);
+            const pending_value = small_copy orelse blk: {
+                const lease = next.retainValue(namespace.name, key) orelse unreachable;
+                self.pending_values.appendAssumeCapacity(lease);
+                break :blk lease.bytes();
+            };
+            self.replaceTree(next);
+            self.pending.appendAssumeCapacity(.{ .namespace = name, .key = pending_key, .value = pending_value });
         }
 
         /// Stages a `tip_namespace` mutation for the sink without touching
@@ -2011,6 +2060,59 @@ test "native catalog backend supports prefix cursors over a namespace" {
         found = try cursor.next();
     }
     try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "native catalog erased pins outlive rollback and removal without holding a transaction" {
+    const a = std.testing.allocator;
+    var sink = TestSink{ .allocator = a };
+    defer sink.deinit();
+    var backend = try Backend.init(a, .{ .sink = sink.sink(), .scope = "segments" });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    const ns: backend_types.Namespace = .{ .name = "segments" };
+    const value: [ordered.min_lease_bytes]u8 = @splat(41);
+    var seed = try runtime.beginWrite();
+    try seed.put(ns, "k", &value);
+    try seed.commit();
+    var read = try runtime.beginRead();
+    const committed = (try read.pinValue(ns, "k")).?;
+    defer committed.release(committed.owner);
+    read.abort();
+    var txn = try runtime.beginWrite();
+    const updated: [value.len]u8 = @splat(99);
+    try txn.put(ns, "k", &updated);
+    const uncommitted = (try txn.pinValue(ns, "k")).?;
+    defer uncommitted.release(uncommitted.owner);
+    txn.abort();
+    var remove = try runtime.beginWrite();
+    try remove.delete(ns, "k");
+    try remove.commit();
+    try std.testing.expectEqualSlices(u8, &value, committed.bytes);
+    try std.testing.expectEqualSlices(u8, &updated, uncommitted.bytes);
+}
+
+test "native catalog backend pins pending segment values independently through replacement and deletion" {
+    const a = std.testing.allocator;
+    var test_sink = TestSink{ .allocator = a };
+    defer test_sink.deinit();
+    var backend = try Backend.init(a, .{ .sink = test_sink.sink(), .scope = "index" });
+    defer backend.close();
+    const ns: backend_types.Namespace = .{ .name = "segments" };
+    for ([_]bool{ false, true }) |commit| {
+        var txn = try backend.beginWrite();
+        defer txn.abort();
+        var value: [ordered.min_lease_bytes]u8 = @splat(17);
+        try txn.put(ns, "segment", &value);
+        const original = txn.pending.items[0].value;
+        try std.testing.expect(original.ptr == txn.rc.?.state.tree.get(ns.name, "segment").?.ptr);
+        @memset(&value, 42);
+        try txn.put(ns, "segment", &value);
+        try txn.delete(ns, "segment");
+        try std.testing.expect(std.mem.allEqual(u8, original, 17));
+        try std.testing.expectEqualSlices(u8, &value, txn.pending.items[1].value);
+        if (commit) try txn.commit();
+    }
 }
 
 test "native catalog backend keeps a value read back in a write transaction alive across later writes" {
@@ -2471,4 +2573,38 @@ test "native catalog writer view isolates queued mutations from the serving root
     defer query.abort();
     try std.testing.expectError(error.NotFound, query.get(.{}, "key"));
     try std.testing.expectEqual(@as(usize, 0), backing.entries.items.len);
+}
+
+test "native catalog mirror keeps original snapshot after a partial reload fails" {
+    const FailingScan = struct {
+        const Broken = struct {
+            len: usize = 8192,
+            pub fn readInto(_: @This(), dest: []u8) !void {
+                @memset(dest[0..64], 0xa5);
+                return error.InvalidNativeValueChain;
+            }
+        };
+
+        fn load(_: *anyopaque, _: []const u8, builder: *MirrorBuilder) !void {
+            try builder.add(null, "key", @as([]const u8, "unpublished"));
+            try builder.add("segments", "broken", Broken{});
+        }
+    };
+    const a = std.testing.allocator;
+    var sink = TestSink{ .allocator = a };
+    defer sink.deinit();
+    try TestSink.submit(&sink, "idx", &.{.{ .namespace = null, .key = "key", .value = "original" }}, true);
+    var backend = try Backend.init(a, .{ .sink = sink.sink(), .scope = "idx" });
+    defer backend.close();
+    var runtime = try backend.runtimeNamespaceStore(a);
+    defer runtime.deinit();
+    var prior = try runtime.beginRead();
+    defer prior.abort();
+    backend.sink.loadMirror = FailingScan.load;
+    try std.testing.expectError(error.InvalidNativeValueChain, backend.reloadMirror());
+    var current = try runtime.beginRead();
+    defer current.abort();
+    try std.testing.expectEqualStrings("original", try prior.get(.{}, "key"));
+    try std.testing.expectEqualStrings("original", try current.get(.{}, "key"));
+    try std.testing.expectError(error.NotFound, current.get(.{ .name = "segments" }, "broken"));
 }

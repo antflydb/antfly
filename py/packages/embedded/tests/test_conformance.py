@@ -349,3 +349,24 @@ def test_restore_backup_into_directory_storage_and_reopen(tmp_path: Path) -> Non
         assert restored.lookup("doc:portable") == {"title": "restored into a directory"}
         status = restored.status()
         assert status["storage"]["format"] == "directory"
+
+
+def test_lite_restore_discards_failed_attempt_before_retry(tmp_path: Path) -> None:
+    with antfly_embedded.create(tmp_path / "source.aflite", no_sync=True) as db:
+        db.batch(
+            [antfly_embedded.WriteIntent(key="doc:portable", value=b'{"value":9}')],
+            timestamp=1,
+        )
+        backup = db.backup()
+
+    dest = tmp_path / "restored.aflite"
+    with pytest.raises(antfly_embedded.errors.InvalidArgumentError):
+        antfly_embedded.restore(dest, backup[:16])
+    assert not dest.exists()
+    assert not list(tmp_path.glob(f"{dest.name}.restore-tmp.aflite*"))
+    assert not list(tmp_path.glob(".antfly-lite-restore-*"))
+
+    antfly_embedded.restore(dest, backup)
+    assert not list(tmp_path.glob(".antfly-lite-restore-*"))
+    with antfly_embedded.open_readonly(dest) as restored:
+        assert restored.lookup("doc:portable") == {"value": 9}

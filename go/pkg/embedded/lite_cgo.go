@@ -87,6 +87,13 @@ const (
 	InferenceModeDisabledDeferred         = C.ANTFLY_INFERENCE_MODE_DISABLED_DEFERRED
 )
 
+// DirectoryKeyring identifies a managed directory primary and the external
+// keyring that wraps its data key. Preserve Owner when moving the database.
+type DirectoryKeyring struct {
+	Owner string
+	Path  string
+}
+
 // OpenOptions configures OpenWithOptions and CreateWithOptions.
 //
 // BusyTimeout, like sqlite3_busy_timeout, retries Lite admission while another
@@ -105,6 +112,11 @@ const (
 // --inference-kv-budget-mb/--inference-scratch-budget-mb/
 // --process-memory-budget-mb flags.
 type OpenOptions struct {
+	// FileKeyring supplies the wrapping keys for an encrypted Lite database.
+	FileKeyring string
+	// DirectoryKeyring encrypts the root and named table primaries in StorageDirectory.
+	// OpenWithOptions enrolls a fresh directory. Existing stores require their original owner.
+	DirectoryKeyring *DirectoryKeyring
 	// ModelsDir selects models used by database enrichments. Empty uses default.
 	ModelsDir string
 	// InferenceConnectionsJSON is an operator-owned map of managed inference connections.
@@ -411,7 +423,7 @@ func CreateHosted(path string) (*DB, error) {
 	return newDB(unsafe.Pointer(handle)), nil
 }
 
-// OpenWithOptions opens an Antfly Lite database using explicit C ABI options.
+// OpenWithOptions opens a Lite file or directory database using explicit C ABI options.
 func OpenWithOptions(path string, opts OpenOptions) (*DB, error) {
 	return openWithOptions(path, opts, false)
 }
@@ -489,7 +501,30 @@ func openWithOptions(path string, opts OpenOptions, create bool) (*DB, error) {
 
 	var handle *C.antfly_db
 	var code C.antfly_error_code
-	if create {
+	if directory := opts.DirectoryKeyring; directory != nil {
+		if create || opts.Storage != StorageDirectory || opts.FileKeyring != "" {
+			return nil, fmt.Errorf("%w: DirectoryKeyring requires a directory open without FileKeyring", InvalidArgument)
+		}
+		if strings.IndexByte(directory.Owner, 0) >= 0 || strings.IndexByte(directory.Path, 0) >= 0 || strings.IndexByte(path, 0) >= 0 {
+			return nil, fmt.Errorf("%w: directory owner and paths must be NUL-free", InvalidArgument)
+		}
+		owner := C.CString(directory.Owner)
+		defer C.free(unsafe.Pointer(owner))
+		ring := C.CString(directory.Path)
+		defer C.free(unsafe.Pointer(ring))
+		code = C.antfly_db_open_with_keyring(cPath, owner, ring, &cOpts, &handle)
+	} else if opts.FileKeyring != "" {
+		if strings.IndexByte(opts.FileKeyring, 0) >= 0 || strings.IndexByte(path, 0) >= 0 {
+			return nil, fmt.Errorf("invalid encrypted Lite database or keyring path")
+		}
+		ring := C.CString(opts.FileKeyring)
+		defer C.free(unsafe.Pointer(ring))
+		if create {
+			code = C.antfly_lite_create_with_keyring(cPath, ring, &cOpts, &handle)
+		} else {
+			code = C.antfly_lite_open_with_keyring(cPath, ring, &cOpts, &handle)
+		}
+	} else if create {
 		code = C.antfly_db_create_with_options(cPath, &cOpts, &handle)
 	} else {
 		code = C.antfly_db_open_with_options(cPath, &cOpts, &handle)
@@ -580,6 +615,40 @@ func (db *DB) BackupJSON(options []byte) ([]byte, error) {
 	return db.withInputOutput(options, func(handle unsafe.Pointer, input C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
 		return C.antfly_db_backup_json((*C.antfly_db)(handle), input, out)
 	})
+}
+
+// BackupEncryptedFile streams a database backup to a new .afe file. optionsJSON
+// may be nil or contain the same table selection as BackupJSON.
+func (db *DB) BackupEncryptedFile(path, keyring string, optionsJSON []byte) error {
+	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 {
+		return InvalidArgument
+	}
+	cPath, cKey := C.CString(path), C.CString(keyring)
+	defer C.free(unsafe.Pointer(cPath))
+	defer C.free(unsafe.Pointer(cKey))
+	return db.withInput(optionsJSON, func(handle unsafe.Pointer, options C.antfly_slice) C.antfly_error_code {
+		return C.antfly_db_backup_encrypted_file((*C.antfly_db)(handle), cPath, cKey, options)
+	})
+}
+
+// ImportEncryptedFile recovers a .afe database archive into this empty handle.
+// The native reader streams into a private destination generation. Pass an empty string for streaming-only restore. Older libraries require protected plaintext scratch.
+func (db *DB) ImportEncryptedFile(path, keyring, stagingDir string) error {
+	if strings.IndexByte(path, 0) >= 0 || strings.IndexByte(keyring, 0) >= 0 || strings.IndexByte(stagingDir, 0) >= 0 {
+		return InvalidArgument
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	handle, release, err := db.acquire()
+	if err != nil {
+		return err
+	}
+	defer release()
+	cPath, cKey, cStage := C.CString(path), C.CString(keyring), C.CString(stagingDir)
+	defer C.free(unsafe.Pointer(cPath))
+	defer C.free(unsafe.Pointer(cKey))
+	defer C.free(unsafe.Pointer(cStage))
+	return check(C.antfly_db_import_encrypted_file((*C.antfly_db)(handle), cPath, cKey, cStage))
 }
 
 // ImportBackup imports a portable Antfly backup archive into this empty

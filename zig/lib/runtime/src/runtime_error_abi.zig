@@ -24,7 +24,7 @@ const std = @import("std");
 
 // The merged graph/document detail inventories share the original prefix and
 // append both extensions under one new independently compiled boundary.
-pub const abi_version: u32 = 2;
+pub const abi_version: u32 = 3;
 
 test "proved aborted graph policy denial retains its stable boundary identity" {
     const value = statusFromError(error.TransactionPrepareAbortedRowPolicyDenied);
@@ -1340,6 +1340,42 @@ pub const Detail = enum(c_int) {
     sql_dependent_objects_exist = 1237,
     capacity_unavailable = 1238,
     resolver_merge_namespace_change = 1239,
+    unsupported_protected_document = 1240,
+    protected_field_too_large = 1241,
+    managed_primary_key_policy_unavailable = 1242,
+    managed_operation_id_conflict = 1243,
+    managed_operation_id_expired = 1244,
+    checkpoint_leader_unavailable = 1245,
+    invalid_checkpoint_activation = 1246,
+    invalid_checkpoint_verifier = 1247,
+    checkpoint_activation_changed = 1248,
+    checkpoint_policy_already_activated = 1249,
+    incomplete_checkpoint_activation = 1250,
+    invalid_checkpoint_proof_policy = 1251,
+    checkpoint_proof_downgrade = 1252,
+    managed_write_outcome_unknown = 1253,
+    invalid_managed_apply_identity = 1254,
+    managed_row_outside_range = 1255,
+    invalid_managed_row_command = 1256,
+    invalid_protected_row = 1257,
+    native_restore_manifest_required = 1258,
+    invalid_lite_write_cipher_policy = 1259,
+    lite_write_cipher_policy_mismatch = 1260,
+    backup_write_cipher_policy_mismatch = 1261,
+    remote_unavailable = 1262,
+    invalid_lsm_wal_cipher = 1263,
+    lsm_directory_write_cipher_mismatch = 1264,
+    native_backup_restore_keyring_unavailable = 1265,
+    upstream_response_truncated = 1266,
+    invalid_protected_document_key = 1267,
+    protected_field_required = 1268,
+    native_primary_retired = 1269,
+    metadata_unavailable = 1270,
+    managed_private_value_too_large = 1271,
+    invalid_native_primary_readiness = 1272,
+    invalid_replica_state = 1273,
+    invalid_primary_key_policy_binding = 1274,
+    backend_runtime_unavailable = 1275,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1413,6 +1449,14 @@ pub const Status = extern struct {
 
 pub fn statusFromError(err: anyerror) Status {
     return switch (err) {
+        error.CheckpointLeaderUnavailable => status(.unavailable, .checkpoint_leader_unavailable),
+        error.InvalidCheckpointActivation => status(.invalid_argument, .invalid_checkpoint_activation),
+        error.InvalidCheckpointVerifier => status(.invalid_argument, .invalid_checkpoint_verifier),
+        error.CheckpointActivationChanged => status(.conflict, .checkpoint_activation_changed),
+        error.CheckpointPolicyAlreadyActivated => status(.conflict, .checkpoint_policy_already_activated),
+        error.IncompleteCheckpointActivation => status(.conflict, .incomplete_checkpoint_activation),
+        error.InvalidCheckpointProofPolicy => status(.conflict, .invalid_checkpoint_proof_policy),
+        error.CheckpointProofDowngrade => status(.forbidden, .checkpoint_proof_downgrade),
         error.IndexAliasPreconditionRequired => status(.conflict, .index_alias_precondition_required),
         error.IndexAliasPreconditionFailed => status(.conflict, .index_alias_precondition_failed),
         error.IndexReferencedByAlias => status(.conflict, .index_referenced_by_alias),
@@ -1869,6 +1913,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.VersionConflict => status(.conflict, .version_conflict),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
+        error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
         error.TransitionOperationsRetired => status(.retryable, .transition_operations_retired),
         error.TransitionOperationBusy => status(.retryable, .transition_operation_busy),
         error.UnknownSplitRuntime => status(.not_found, .unknown_split_runtime),
@@ -2388,6 +2433,14 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedExtensionScope => status(.unsupported, .unsupported_extension_scope),
         error.InvalidExtensionLifecycleRequest => status(.invalid_argument, .invalid_extension_lifecycle_request),
         error.RestoreJobFenced => status(.conflict, .restore_job_fenced),
+        error.NativeRestoreManifestRequired => status(.unavailable, .native_restore_manifest_required),
+        error.InvalidLiteWriteCipherPolicy => status(.invalid_argument, .invalid_lite_write_cipher_policy),
+        error.LiteWriteCipherPolicyMismatch => status(.invalid_argument, .lite_write_cipher_policy_mismatch),
+        error.BackupWriteCipherPolicyMismatch => status(.unavailable, .backup_write_cipher_policy_mismatch),
+        error.RemoteUnavailable => status(.unavailable, .remote_unavailable),
+        error.InvalidLsmWalCipher => status(.invalid_argument, .invalid_lsm_wal_cipher),
+        error.LsmDirectoryWriteCipherMismatch => status(.invalid_argument, .lsm_directory_write_cipher_mismatch),
+        error.NativeBackupRestoreKeyringUnavailable => status(.retryable, .native_backup_restore_keyring_unavailable),
         error.RestoreJobCapacityExceeded => status(.unavailable, .restore_job_capacity_exceeded),
         error.RestoreJobRecordTooLarge => status(.invalid_argument, .restore_job_record_too_large),
         error.TooManyRestoreTables => status(.invalid_argument, .too_many_restore_tables),
@@ -2415,6 +2468,25 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyTooLarge => status(.invalid_argument, .body_too_large),
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
+        error.ManagedWriteOutcomeUnknown => status(.unavailable, .managed_write_outcome_unknown),
+        error.ManagedOperationIdConflict => status(.conflict, .managed_operation_id_conflict),
+        error.ManagedOperationIdExpired => status(.conflict, .managed_operation_id_expired),
+        error.MetadataUnavailable => status(.retryable, .metadata_unavailable),
+        error.ManagedPrivateValueTooLarge => status(.invalid_argument, .managed_private_value_too_large),
+        error.InvalidNativePrimaryReadiness => status(.conflict, .invalid_native_primary_readiness),
+        error.InvalidReplicaState => status(.conflict, .invalid_replica_state),
+        error.InvalidPrimaryKeyPolicyBinding => status(.conflict, .invalid_primary_key_policy_binding),
+        error.BackendRuntimeUnavailable => status(.retryable, .backend_runtime_unavailable),
+        error.NativePrimaryRetired => status(.conflict, .native_primary_retired),
+        error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
+        error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
+        error.InvalidManagedRowCommand => status(.invalid_argument, .invalid_managed_row_command),
+        error.InvalidProtectedRow => status(.invalid_argument, .invalid_protected_row),
+        error.InvalidProtectedDocumentKey => status(.invalid_argument, .invalid_protected_document_key),
+        error.ProtectedFieldRequired => status(.invalid_argument, .protected_field_required),
+        error.UnsupportedProtectedDocument => status(.invalid_argument, .unsupported_protected_document),
+        error.ProtectedFieldTooLarge => status(.invalid_argument, .protected_field_too_large),
+        error.ManagedPrimaryKeyPolicyUnavailable => status(.unavailable, .managed_primary_key_policy_unavailable),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
         error.RequestConflict => status(.conflict, .request_conflict),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
@@ -2718,6 +2790,14 @@ pub fn errorFromStatus(value: Status) anyerror {
 
 fn detailErrorName(comptime detail: Detail) []const u8 {
     return switch (detail) {
+        .checkpoint_leader_unavailable => "CheckpointLeaderUnavailable",
+        .invalid_checkpoint_activation => "InvalidCheckpointActivation",
+        .invalid_checkpoint_verifier => "InvalidCheckpointVerifier",
+        .checkpoint_activation_changed => "CheckpointActivationChanged",
+        .checkpoint_policy_already_activated => "CheckpointPolicyAlreadyActivated",
+        .incomplete_checkpoint_activation => "IncompleteCheckpointActivation",
+        .invalid_checkpoint_proof_policy => "InvalidCheckpointProofPolicy",
+        .checkpoint_proof_downgrade => "CheckpointProofDowngrade",
         .relational_check_violation => "RelationalCheckViolation",
         .invalid_document_source => "InvalidDocumentSource",
         .unsupported_document_format => "UnsupportedDocumentFormat",
@@ -3181,6 +3261,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .version_conflict => "VersionConflict",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
+        .upstream_response_truncated => "UpstreamResponseTruncated",
         .transition_operations_retired => "TransitionOperationsRetired",
         .merge_transition_not_ready => "MergeTransitionNotReady",
         .merge_receiver_projection_not_ready => "MergeReceiverProjectionNotReady",
@@ -3662,6 +3743,14 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .unsupported_extension_scope => "UnsupportedExtensionScope",
         .invalid_extension_lifecycle_request => "InvalidExtensionLifecycleRequest",
         .restore_job_fenced => "RestoreJobFenced",
+        .native_restore_manifest_required => "NativeRestoreManifestRequired",
+        .invalid_lite_write_cipher_policy => "InvalidLiteWriteCipherPolicy",
+        .lite_write_cipher_policy_mismatch => "LiteWriteCipherPolicyMismatch",
+        .backup_write_cipher_policy_mismatch => "BackupWriteCipherPolicyMismatch",
+        .remote_unavailable => "RemoteUnavailable",
+        .invalid_lsm_wal_cipher => "InvalidLsmWalCipher",
+        .lsm_directory_write_cipher_mismatch => "LsmDirectoryWriteCipherMismatch",
+        .native_backup_restore_keyring_unavailable => "NativeBackupRestoreKeyringUnavailable",
         .restore_job_capacity_exceeded => "RestoreJobCapacityExceeded",
         .restore_job_record_too_large => "RestoreJobRecordTooLarge",
         .too_many_restore_tables => "TooManyRestoreTables",
@@ -3768,6 +3857,25 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .body_too_large => "BodyTooLarge",
         .body_capacity_exceeded => "BodyCapacityExceeded",
         .body_buffer_allocation_failed => "BodyBufferAllocationFailed",
+        .managed_write_outcome_unknown => "ManagedWriteOutcomeUnknown",
+        .managed_operation_id_conflict => "ManagedOperationIdConflict",
+        .managed_operation_id_expired => "ManagedOperationIdExpired",
+        .metadata_unavailable => "MetadataUnavailable",
+        .managed_private_value_too_large => "ManagedPrivateValueTooLarge",
+        .invalid_native_primary_readiness => "InvalidNativePrimaryReadiness",
+        .invalid_replica_state => "InvalidReplicaState",
+        .invalid_primary_key_policy_binding => "InvalidPrimaryKeyPolicyBinding",
+        .backend_runtime_unavailable => "BackendRuntimeUnavailable",
+        .native_primary_retired => "NativePrimaryRetired",
+        .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
+        .managed_row_outside_range => "ManagedRowOutsideRange",
+        .invalid_managed_row_command => "InvalidManagedRowCommand",
+        .invalid_protected_row => "InvalidProtectedRow",
+        .invalid_protected_document_key => "InvalidProtectedDocumentKey",
+        .protected_field_required => "ProtectedFieldRequired",
+        .unsupported_protected_document => "UnsupportedProtectedDocument",
+        .protected_field_too_large => "ProtectedFieldTooLarge",
+        .managed_primary_key_policy_unavailable => "ManagedPrimaryKeyPolicyUnavailable",
         .unsupported_hierarchy_grouping => "UnsupportedHierarchyGrouping",
         .graph_metric_global_materialization_required => "GraphMetricGlobalMaterializationRequired",
         .semantic_index_required => "SemanticIndexRequired",
@@ -3987,6 +4095,9 @@ test "stable status preserves deterministic raft rejection and malformed respons
     try std.testing.expectEqualDeep(malformed, statusFromError(error.UnexpectedEof));
     try std.testing.expectEqual(@backingInt(Code.internal), malformed.code);
     try std.testing.expectEqual(error.InvalidResponse, errorFromStatus(malformed));
+    const truncated = statusFromError(error.UpstreamResponseTruncated);
+    try std.testing.expectEqual(@backingInt(Code.internal), truncated.code);
+    try std.testing.expectEqual(error.UpstreamResponseTruncated, errorFromStatus(truncated));
 }
 
 test "stable status preserves public boundary semantics" {
@@ -4087,6 +4198,23 @@ test "every classified boundary outcome retains its identity" {
     };
     for (classified) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    }
+}
+
+test "signed native restore admission refusal retains its exact callback identity" {
+    const rejected = error.NativeRestoreManifestRequired;
+    const wire = statusFromErrorWithFallback(rejected, error.RestoreJobPersistenceUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1258), wire.detail);
+    try std.testing.expectEqual(rejected, errorFromStatus(wire));
+}
+
+test "native archive streaming preserves retryable callback identities" {
+    for ([_]anyerror{ error.BackupWriteCipherPolicyMismatch, error.RemoteUnavailable }, 1261..) |failure, detail| {
+        const wire = statusFromError(failure);
+        try std.testing.expectEqual(@backingInt(Code.unavailable), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(wire));
     }
 }
 
@@ -4364,6 +4492,37 @@ test "native normalization failures retain exact stable identities without accep
     try std.testing.expectEqual(@backingInt(Code.unauthorized), statusFromError(error.RowPolicyAuthenticationRequired).code);
     try std.testing.expectEqual(@backingInt(Detail.partial_index_predicate_not_implied) + 1, @backingInt(Detail.relational_check_violation));
     for ([_][]const u8{ "RelationalCheckViolation\n", "relationalcheckviolation", "PrivateProviderSecret", "RuntimeBoundaryFailure" }) |name| try std.testing.expect(errorFromStableName(name) == null);
+}
+
+test "managed point errors preserve conflicts and ambiguous outcomes across callbacks" {
+    const cases = .{
+        .{ error.VersionConflict, Code.conflict },
+        .{ error.UniqueConstraintViolation, Code.conflict },
+        .{ error.ManagedWriteOutcomeUnknown, Code.unavailable },
+        .{ error.ManagedOperationIdConflict, Code.conflict },
+        .{ error.ManagedOperationIdExpired, Code.conflict },
+        .{ error.MetadataUnavailable, Code.retryable },
+        .{ error.ManagedPrivateValueTooLarge, Code.invalid_argument },
+        .{ error.InvalidNativePrimaryReadiness, Code.conflict },
+        .{ error.InvalidReplicaState, Code.conflict },
+        .{ error.InvalidPrimaryKeyPolicyBinding, Code.conflict },
+        .{ error.BackendRuntimeUnavailable, Code.retryable },
+        .{ error.NativePrimaryRetired, Code.conflict },
+        .{ error.InvalidManagedApplyIdentity, Code.conflict },
+        .{ error.ManagedRowOutsideRange, Code.conflict },
+        .{ error.InvalidManagedRowCommand, Code.invalid_argument },
+        .{ error.InvalidProtectedRow, Code.invalid_argument },
+        .{ error.InvalidProtectedDocumentKey, Code.invalid_argument },
+        .{ error.ProtectedFieldRequired, Code.invalid_argument },
+        .{ error.UnsupportedProtectedDocument, Code.invalid_argument },
+        .{ error.ProtectedFieldTooLarge, Code.invalid_argument },
+        .{ error.ManagedPrimaryKeyPolicyUnavailable, Code.unavailable },
+    };
+    inline for (cases) |entry| {
+        const wire = statusFromError(entry[0]);
+        try std.testing.expectEqual(@backingInt(entry[1]), wire.code);
+        try std.testing.expectEqual(entry[0], errorFromStatus(wire));
+    }
 }
 
 test "grouped and constrained producer failures preserve callback identity and behavior" {
@@ -4757,7 +4916,7 @@ test "SQL extension lifecycle callback identities retain exact behavior" {
 }
 
 test "merged runtime error details preserve the common prefix under ABI two" {
-    try std.testing.expectEqual(@as(u32, 2), abi_version);
+    try std.testing.expectEqual(@as(u32, 3), abi_version);
     try std.testing.expectEqual(@as(c_int, 674), @backingInt(Detail.inference_worker_executable_not_configured));
     try std.testing.expectEqual(@as(c_int, 675), @backingInt(Detail.inference_worker_unavailable));
     try std.testing.expectEqual(@as(c_int, 676), @backingInt(Detail.model_chunk_audio_too_large));
@@ -4929,6 +5088,24 @@ test "native lock recovery receives the external decision conflict across archiv
     const value = statusFromError(error.ExternalTransactionDecisionChanged);
     try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
     try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
+}
+
+test "checkpoint rollout errors retain their behavior and identity across runtime callbacks" {
+    const errors = [_]anyerror{ error.CheckpointLeaderUnavailable, error.InvalidCheckpointActivation, error.InvalidCheckpointVerifier, error.CheckpointActivationChanged, error.CheckpointPolicyAlreadyActivated, error.IncompleteCheckpointActivation, error.InvalidCheckpointProofPolicy, error.CheckpointProofDowngrade };
+    const codes = [_]Code{ .unavailable, .invalid_argument, .invalid_argument, .conflict, .conflict, .conflict, .conflict, .forbidden };
+    for (errors, codes, 1245..) |err, code, detail| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@backingInt(code), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(err, errorFromStatus(wire));
+    }
+}
+
+test "native backup recovery key waits retain their runtime boundary identity" {
+    const wire = statusFromError(error.NativeBackupRestoreKeyringUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1265), wire.detail);
+    try std.testing.expectEqual(error.NativeBackupRestoreKeyringUnavailable, errorFromStatus(wire));
 }
 
 test "storage capacity and resolver namespace errors survive compiled callbacks" {

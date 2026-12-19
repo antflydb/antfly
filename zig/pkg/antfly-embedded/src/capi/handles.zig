@@ -101,6 +101,11 @@ pub const Handle = struct {
     maintenance_admission_mutex: std.Io.Mutex = .init,
     embedded_path: ?[]u8 = null,
     embedded_open_options: db_mod.OpenOptions = .{},
+    directory_keys: ?*@import("directory_keys.zig").Mount = null,
+    protected_authority: ?*@import("protected_tables.zig").Mount = null,
+    pending_enrollments: std.StringHashMapUnmanaged(std.json.Parsed(@import("../storage/lite/embedded_catalog.zig").Reservation)) = .empty,
+    protected_records: std.AutoHashMapUnmanaged(u64, std.json.Parsed(@import("../storage/lite/embedded_catalog.zig").Protection)) = .empty,
+    protected_owners: std.AutoHashMapUnmanaged(u64, @import("protected_tables.zig").Owner) = .empty,
     embedded_tables: std.StringHashMapUnmanaged(*@import("tables.zig").Table) = .empty,
     embedding_cache_mutex: std.atomic.Mutex = .unlocked,
     embedding_cache_commit_mutex: std.atomic.Mutex = .unlocked,
@@ -144,8 +149,11 @@ pub const Handle = struct {
     /// registry pin must be drained on the control lane before owner close.
     storage_owner_schema_preparing: std.atomic.Value(bool) = .init(false),
     storage_owner_context: ?*anyopaque = null,
+    storage_owner_directory_keys: ?*anyopaque = null,
     storage_owner_transaction_recovery: ?*anyopaque = null,
     storage_owner_runtime_hooks: ?*anyopaque = null,
+    storage_owner_native_primary_keys: ?*anyopaque = null,
+    storage_owner_native_restore_plan: ?[32]u8 = null,
     server_cleanup: ?*const fn (*Handle) void = null,
     server_context_release: ?*const fn (*anyopaque) void = null,
     /// Retained independently of storage/catalog generations. Foreground,
@@ -370,6 +378,8 @@ pub fn closeHandle(handle: *Handle) void {
         handle.alloc.free(secret);
     }
     if (handle.row_policy_authority_issuer) |issuer| handle.alloc.free(issuer);
+    if (handle.directory_keys) |keys| keys.deinit();
+    if (handle.protected_authority) |authority| authority.deinit();
     if (handle.embedded_path) |path| handle.alloc.free(path);
     handle.alloc.destroy(handle);
     if (storage_owner_context) |context| if (server_context_release) |release| release(context);

@@ -56,6 +56,7 @@ import {
   type ReplayGeneratedEnrichmentsResult,
   type StableSnapshotReport,
   type Status,
+  Storage,
   type TxnStatus,
   type VacuumReport,
   type WriteIntent,
@@ -433,6 +434,28 @@ export class Database implements AsyncDisposable {
   /** Imports a portable Antfly backup archive into this empty database. OutcomeUnknown means the live handle adopted the imported generation, but crash durability could not be confirmed; inspect the handle and do not retry automatically. */
   importBackup(backup: Uint8Array): Promise<void> {
     return this.#invokeCode(this.#native.dbImportBackup, sliceOf(toRawBytes(backup)));
+  }
+
+  /** Stream a database backup to a new .afe file using an independent keyring. */
+  async backupEncryptedFile(
+    path: string,
+    keyring: string,
+    options: { tables?: string[] } = {}
+  ): Promise<void> {
+    const fn = this.#native.dbBackupEncryptedFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
+    if ([path, keyring].some((value) => value.includes("\0")))
+      throw new InvalidArgumentError("Invalid archive or keyring path");
+    await this.#invokeCode(fn, path, keyring, jsonSlice(options));
+  }
+
+  /** Stream a .afe archive into an unpublished generation. Older libraries use stagingDir for plaintext scratch. */
+  async importEncryptedFile(path: string, keyring: string, stagingDir = ""): Promise<void> {
+    const fn = this.#native.dbImportEncryptedFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
+    if ([path, keyring, stagingDir].some((value) => value.includes("\0")))
+      throw new InvalidArgumentError("Invalid archive, keyring or staging path");
+    await this.#invokeCode(fn, path, keyring, stagingDir);
   }
 
   async backupToFile(path: string): Promise<void> {
@@ -938,8 +961,43 @@ async function openOrCreate(path: string, opts: OpenOptions, create: boolean): P
   const native = loadNative();
   const options = buildOpenOptionsStruct(native, opts);
   const outHandle: unknown[] = [null];
-  const fn = create ? native.dbCreateWithOptions : native.dbOpenWithOptions;
-  const code = await callAsync(fn, path, options, outHandle);
+  let code: number;
+  if (opts.directoryKeyring !== undefined || opts.directoryOwner !== undefined) {
+    if (create || opts.storage !== Storage.Directory || opts.fileKeyring !== undefined) {
+      throw new InvalidArgumentError("Directory keys require a directory open");
+    }
+    const { directoryKeyring, directoryOwner } = opts;
+    if (
+      !directoryOwner ||
+      !directoryKeyring ||
+      !path ||
+      [path, directoryOwner, directoryKeyring].some((value) => value.includes("\0"))
+    ) {
+      throw new InvalidArgumentError(
+        "A valid database path, directoryOwner and directoryKeyring are required"
+      );
+    }
+    if (!native.dbOpenWithKeyring)
+      throw new UnsupportedError("Loaded libantfly lacks managed directory key support");
+    code = await callAsync(
+      native.dbOpenWithKeyring,
+      path,
+      directoryOwner,
+      directoryKeyring,
+      options,
+      outHandle
+    );
+  } else if (opts.fileKeyring === undefined) {
+    const fn = create ? native.dbCreateWithOptions : native.dbOpenWithOptions;
+    code = await callAsync(fn, path, options, outHandle);
+  } else {
+    const fn = create ? native.liteCreateWithKeyring : native.liteOpenWithKeyring;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted Lite support");
+    if (!opts.fileKeyring || opts.fileKeyring.includes("\0") || path.includes("\0")) {
+      throw new Error("Invalid encrypted Lite database or keyring path");
+    }
+    code = await callAsync(fn, path, opts.fileKeyring, options, outHandle);
+  }
   checkCode(code);
   return new Database(native, outHandle[0]);
 }

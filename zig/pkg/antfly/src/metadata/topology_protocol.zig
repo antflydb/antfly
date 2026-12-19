@@ -428,7 +428,157 @@ pub const quepaxa_split_cutover_version: u16 = 279;
 pub const quepaxa_split_successor_cutover_version: u16 = 280;
 /// Online merge catalog mutations may carry a committed QuePaxa worker token.
 pub const quepaxa_online_merge_work_version: u16 = 281;
-pub const current_version: u16 = quepaxa_successor_plan_version;
+/// Per-replica file reservations and root-attested installed receipts.
+pub const managed_table_file_version: u16 = 282;
+pub const managed_table_birth_version: u16 = 283;
+/// Hidden managed table ranges pin an authoritative storage placement policy.
+pub const managed_table_placement_version: u16 = 284;
+/// Managed table birth owns every provisional range before placement.
+pub const managed_table_range_reservation_version: u16 = 285;
+/// Store-root-signed initial encrypted replica selections.
+pub const managed_replica_cohort_version: u16 = 286;
+/// File receipts can authorize the committed pending replica cohort.
+pub const managed_cohort_file_version: u16 = 287;
+/// Enrolled stores can resume an exact file reservation under a fresh reporter.
+pub const managed_file_provision_ticket_version: u16 = 288;
+/// Stores can discover their retained file reservations by bounded signed page.
+pub const managed_file_work_page_version: u16 = 289;
+/// Multi-range managed cohorts sign the shard count used to derive row bounds.
+pub const managed_cohort_row_bounds_version: u16 = 290;
+/// Commit the verified initial file enrollments as one managed catalog decision.
+pub const managed_table_seal_version: u16 = 291;
+/// Allow an installed managed table to advance its row-grant revision.
+pub const managed_table_grant_revision_version: u16 = 292;
+pub const managed_table_publish_version: u16 = 293;
+pub const managed_sql_reservation_version: u16 = 294;
+pub const managed_document_paths_version: u16 = 295;
+pub const managed_relational_columns_version: u16 = 296;
+pub const managed_field_roles_version: u16 = 297;
+/// Cluster restore plans can bind artifact sources across a verified cut.
+pub const restore_audience_bindings_version: u16 = 298;
+/// Generated DAG cohorts persist the journal choice for recovery.
+pub const graph_publication_journal_version: u16 = 299;
+/// Store-root enrollment can retain a verifier for post-quantum proofs.
+pub const pq_store_root_version: u16 = 300;
+/// Retained checkpoint proof floors and voter approvals.
+pub const managed_checkpoint_pq_version: u16 = 301;
+/// The managed table enrollment can pin the Lite file cipher in its policy.
+pub const managed_table_file_cipher_version: u16 = 302;
+/// An authenticated cohort restore can bind the one selected table.
+pub const restore_single_audience_binding_version: u16 = 303;
+/// Native empty-target acceptance can carry an enrolled ML-DSA-87 proof.
+pub const native_restore_mldsa87_version: u16 = 304;
+/// Logical subscription bootstrap and page proofs can require ML-DSA-87.
+pub const replication_bootstrap_mldsa87_version: u16 = 305;
+/// Raft can durably admit the signed readiness of an encrypted native primary.
+pub const native_primary_readiness_version: u16 = 306;
+/// Private native encrypted table and range reservations.
+pub const native_primary_birth_version: u16 = 307;
+/// Metadata Raft persists verified mounted-range evidence for publication.
+pub const native_primary_mount_version: u16 = 308;
+/// Metadata Raft can publish the native encrypted serving routes together.
+pub const native_primary_publication_version: u16 = 309;
+/// Public catalog mutations and native encrypted reservations share the default namespace.
+pub const native_primary_public_create_version: u16 = 310;
+/// Durable retirement intents withdraw published native primary routes.
+pub const native_primary_retirement_version: u16 = 311;
+/// Metadata Raft records a range fence only after all voters attest apply.
+pub const native_primary_fenced_range_version: u16 = 312;
+/// Every metadata responder suppresses these native owners after fencing.
+pub const native_primary_drain_version: u16 = 313;
+/// Metadata Raft stores verified acknowledgements for closed native owners.
+pub const native_primary_drain_receipt_version: u16 = 314;
+/// Completed encrypted retirements release names and reserve a fresh identity.
+pub const native_primary_name_release_version: u16 = 315;
+/// Private native encrypted table reservations can bind a backup manifest.
+pub const native_primary_restore_reservation_version: u16 = 316;
+pub const native_primary_restore_verification_version: u16 = 317;
+/// Canceled restores retain hidden owner cleanup identity in metadata Raft.
+pub const native_primary_restore_cleanup_version: u16 = 318;
+/// Signed restore jobs persist the verifier identities alongside the archive.
+pub const signed_native_backup_restore_version: u16 = 319;
+/// Hosted initial FK child receipts can require an enrolled ML-DSA-87 verifier.
+pub const initial_child_mldsa87_version: u16 = 320;
+/// Once a signed native restore is admitted, fresh native restores require signatures.
+pub const native_restore_manifest_required_version: u16 = 321;
+/// A managed table enrollment can pin both initial wrapping key IDs.
+pub const managed_initial_wrapping_keys_version: u16 = 322;
+/// A managed replica can reserve a successor wrapping-key rotation.
+pub const managed_file_rotation_version: u16 = 323;
+/// Managed-file rotations can durably commit to a signed cutover.
+pub const managed_file_rotation_cutover_version: u16 = 324;
+/// Cutover decisions can carry an enrolled ML-DSA-87 countersignature.
+pub const managed_file_rotation_cutover_pq_version: u16 = 325;
+/// A fenced rotation can submit its decision after restarting the same root.
+pub const managed_file_rotation_resumable_version: u16 = 326;
+/// A managed replica can attest that its successor is durably selected.
+pub const managed_file_rotation_selection_version: u16 = 327;
+/// A selected managed replica rotation can authorize another rotation.
+pub const managed_file_successive_rotation_version: u16 = 328;
+/// Mounted storage owners discover and service authorized rotation work.
+pub const managed_file_live_rotation_version: u16 = 329;
+/// A recipient can resolve explicit successor wrapping IDs from an authorized checkpoint reservation.
+pub const managed_file_received_rotation_version: u16 = 330;
+/// The operator can reserve a checkpoint durably captured on the target.
+pub const managed_file_local_rotation_version: u16 = 331;
+/// A cancelled rotation can release its slot after authenticated recovery.
+pub const managed_file_rotation_cancel_recovery_version: u16 = 332;
+/// Decode initial restore placement and enrollment for a five-voter QuePaxa shard.
+pub const quepaxa_five_voter_restore_version: u16 = 333;
+/// Five-voter split placement and cutover certificates.
+pub const quepaxa_five_voter_split_version: u16 = 334;
+/// A catalog worker can drive five-voter replacement and recover its reservation.
+pub const quepaxa_five_voter_successor_version: u16 = 335;
+/// QuePaxa metadata can place a reserved restore shard on Raft voters.
+pub const quepaxa_raft_restore_placement_version: u16 = 336;
+pub const quepaxa_graph_registry_version: u16 = 337;
+/// Store installation acknowledgments can carry the enrolled ML-DSA-87 countersignature.
+pub const managed_file_installation_pq_version: u16 = 338;
+/// Enrolled retirement workers must countersign fresh physical unlink ACKs.
+pub const initial_fk_retirement_pq_version: u16 = 339;
+/// SQL relation boot requests can carry an ML-DSA-87 binding countersignature.
+pub const sql_binding_pq_version: u16 = 340;
+/// Enrolled native and Raft index owners countersign fresh publication ACKs,
+/// standalone physical audits, source batches, target claims, source closures
+/// and consumption receipts.
+pub const index_ack_pq_version: u16 = 341;
+/// Source stage and physical acknowledgment countersignatures. Older bootstrap
+/// enrollments alone do not require upgraded participant receipts.
+pub const replication_receipts_mldsa87_version: u16 = 342;
+/// Native parent and source receipts for FK generation and retirement.
+pub const fk_generation_pq_version: u16 = 343;
+// Terminal native FK receipts can retire the transient read layout.
+pub const native_fk_finalization_version: u16 = 344;
+// Registry-owned relational activation pages may include native participants.
+pub const relational_activation_commit_version: u16 = 345;
+/// Boot-bound SQL images for hidden unlogged FK creation.
+pub const native_initial_child_version: u16 = 346;
+// Atomic cancellation of a private unlogged FK plan after a signed owner loss.
+pub const lost_initial_child_version: u16 = 347;
+/// Enrolled Raft owners countersign logical publication collection receipts.
+pub const logical_collection_pq_version: u16 = 348;
+/// Publication installation and transaction capture share one owner roster.
+pub const logical_capture_pq_version: u16 = 349;
+/// Enrolled schema owners countersign validation and bootstrap evidence.
+pub const schema_validation_pq_version: u16 = 350;
+/// Schema admission checks the originating SQL statement before staging work.
+pub const fenced_schema_validation_version: u16 = 351;
+/// Managed SQL routes bind signed grants to the same catalog cut as role closure.
+pub const managed_sql_grant_cut_version: u16 = 352;
+pub const managed_document_confirmation_version: u16 = 353;
+/// Native reporter admission requires the enrolled ML-DSA verifier.
+pub const native_reporter_pq_version: u16 = 354;
+/// Surviving FK parents must attest retirement before a lost private child is removed.
+pub const remote_parent_loss_version: u16 = 355;
+/// A registered unclean parent boot can fence its own unlogged FK work.
+pub const parent_boot_loss_version: u16 = 356;
+pub const current_version: u16 = parent_boot_loss_version;
+
+pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
+
+pub fn activationKey(buf: []u8, group_id: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, activation_prefix ++ "{d}", .{group_id});
+}
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;
@@ -637,6 +787,102 @@ pub const Activation = struct {
             std.meta.eql(self.membership_fingerprint, required.membership_fingerprint);
     }
 };
+
+fn decodeActivation(alloc: std.mem.Allocator, raw: []const u8) !Activation {
+    if (raw.len > max_activation_bytes) return error.InvalidProofActivation;
+    const parsed = std.json.parseFromSlice(Activation, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidProofActivation,
+    };
+    defer parsed.deinit();
+    const value = parsed.value;
+    if (value.version == 0 or value.version > current_version or value.member_count == 0 or
+        !@import("antfly_local_sources").metadata_incarnation.isValid(value.incarnation))
+        return error.InvalidProofActivation;
+    return value;
+}
+
+/// For enrolled signers the activation itself gates fresh installation and
+/// retirement proofs. Replaying an older cut must not disable either check.
+/// A new voter set may re-activate the same protocol in this incarnation.
+pub fn requireRetainedProofActivation(alloc: std.mem.Allocator, before: ?[]const u8, after: ?[]const u8) !void {
+    const next = if (after) |bytes| try decodeActivation(alloc, bytes) else null;
+    const prior = try decodeActivation(alloc, before orelse return);
+    if (prior.version < managed_file_installation_pq_version) return;
+    const replacement = next orelse return error.InvalidProofActivation;
+    if (replacement.version < prior.version or !std.meta.eql(prior.incarnation, replacement.incarnation))
+        return error.InvalidProofActivation;
+}
+
+test "metadata table topology protocol preserves ML-DSA proof requirements across replay" {
+    const a = std.testing.allocator;
+    var value: Activation = .{
+        .version = managed_file_installation_pq_version - 1,
+        .incarnation = "11111111111111111111111111111111".*,
+        .member_count = 3,
+        .membership_fingerprint = @splat(7),
+    };
+    const historic = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(historic);
+    value.version = managed_file_installation_pq_version;
+    const installation = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(installation);
+    value.version = initial_fk_retirement_pq_version;
+    const retirement = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(retirement);
+    value.version = sql_binding_pq_version;
+    const binding = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(binding);
+    value.version = index_ack_pq_version;
+    const index_ack = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(index_ack);
+    value.version = replication_receipts_mldsa87_version;
+    const receipts = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(receipts);
+    value.version = lost_initial_child_version;
+    const before_collection = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(before_collection);
+    value.version = logical_collection_pq_version;
+    const collection = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(collection);
+    value.version = logical_capture_pq_version;
+    const capture = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(capture);
+    value.version = schema_validation_pq_version;
+    const schema = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(schema);
+    try requireRetainedProofActivation(a, capture, schema);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, schema, capture));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, schema, null));
+    try requireRetainedProofActivation(a, collection, capture);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, capture, collection));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, capture, null));
+    try requireRetainedProofActivation(a, before_collection, collection);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, collection, before_collection));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, collection, null));
+    try requireRetainedProofActivation(a, index_ack, receipts);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, receipts, index_ack));
+    try requireRetainedProofActivation(a, binding, index_ack);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, index_ack, binding));
+    try requireRetainedProofActivation(a, retirement, binding);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, binding, retirement));
+    try requireRetainedProofActivation(a, null, historic);
+    try requireRetainedProofActivation(a, historic, installation);
+    try requireRetainedProofActivation(a, installation, retirement);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, installation, historic));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, retirement, installation));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, retirement, null));
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, retirement, "{}"));
+    value.member_count = 5;
+    value.membership_fingerprint = @splat(9);
+    const expanded = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(expanded);
+    try requireRetainedProofActivation(a, index_ack, expanded);
+    value.incarnation[0] = '2';
+    const foreign = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(foreign);
+    try std.testing.expectError(error.InvalidProofActivation, requireRetainedProofActivation(a, expanded, foreign));
+}
 
 /// Resumable report generations and bounded retired-page collection.
 pub const store_report_baseline_version: u16 = 10;

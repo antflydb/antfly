@@ -1,0 +1,276 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared recovery evidence validation and manifest receipt attribution."""
+
+import re
+from datetime import UTC, datetime
+
+from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS
+
+
+class VerificationError(Exception):
+    """Provider or recovery evidence could not be verified."""
+
+
+def enrollment_envelopes(marker):
+    """Return independent keys required by a physical enrollment marker."""
+    if marker.name == "table-directory-key.enrolled":
+        primary = marker.parent / "table-db"
+        return (primary / "directory.key", primary / "change_journal" / "directory.key")
+    if marker.name != "wal.protection":
+        return ()
+    # Secondary index WALs may inherit their parent key. Only stores with
+    # independent wrapping keys require a local envelope.
+    directory = marker.parent
+    # Generation exchange keeps both staged and retained stores under
+    # <live-name>.restore-stage-<hex>-<hex>. Require the key at the
+    # physical path, never substitute the current generation's envelope.
+    name = re.sub(r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+\Z", "", directory.name)
+    independent = {
+        "api-transaction-sessions",
+        "data-apply-store",
+        "metadata-apply-store",
+        "table-db",
+        "change_journal",
+        "wal",
+    }
+    if (
+        name in independent
+        or directory.parent.name == "data-apply-groups"
+        or (name == "state-wal" and directory.parent.name == "raft-log")
+    ):
+        return (directory / "directory.key",)
+    return ()
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("repeated JSON field")
+    return fields
+
+
+def timestamp(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value
+    ):
+        raise ValueError("expected a UTC audit timestamp")
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+
+
+def string_set(values):
+    if not isinstance(values, list) or any(
+        not isinstance(v, str) or not v.strip() for v in values
+    ):
+        raise ValueError("expected a list of nonempty strings")
+    result = set(values)
+    if len(result) != len(values):
+        raise ValueError("duplicate list entry")
+    return result
+
+
+def file_generation(info):
+    """Identify the file generation through verification, ignoring access time."""
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def key_reference_index(scopes):
+    """Map every observed key version to its manifest resources and exact roles.
+
+    References are fleet-wide as in the retirement plan. A null version means
+    no version observed, never a wildcard. Indices are zero-based within this
+    manifest only, so retained copies with equal digests stay distinct and
+    multiple roles on the same resource share one inventory entry.
+    """
+    uses = {}
+    for scope in scopes:
+        for position, resource in enumerate(scope["resources"]):
+            members = {}
+            for index, component in enumerate(resource["components"]):
+                key = component["key_reference"], component["key_version"]
+                members.setdefault(key, []).append(index)
+            for key, indices in members.items():
+                uses.setdefault(key, []).append(
+                    {
+                        "scope_id": scope["id"],
+                        "resource_index": position,
+                        "component_indices": indices,
+                    }
+                )
+    return [
+        {"key_reference": ref, "key_version": version, "resources": resources}
+        for (ref, version), resources in sorted(
+            uses.items(), key=lambda item: (item[0][0], item[0][1] or "")
+        )
+    ]
+
+
+def voter_key_index(pins, planned, audited):
+    """Link live wrapping keys to every verified or pending restart.
+
+    Only call after reconciling all voter stores with audited envelopes and
+    validating the restart order. The index stays fixed across progress cuts.
+    A restart_index inside the cluster's completed prefix points to the same
+    position in receipt_sha256. Later positions still require recovery.
+    """
+    uses = {}
+    for cluster in sorted(pins):
+        for position, voter in enumerate(pins[cluster]["order"]):
+            member = planned[cluster, voter]
+            scope = member["scope_id"]
+            for ref in sorted(member["stores"]):
+                copy = audited[scope][ref]
+                uses.setdefault(copy["wrapping_key_id"], []).append(
+                    {
+                        "cluster": cluster,
+                        "voter": voter,
+                        "restart_index": position,
+                        "scope_id": scope,
+                        "ref": ref,
+                        "store_id": copy["object_id"],
+                        "envelope_sha256": copy["expected_sha256"],
+                    }
+                )
+    return uses
+
+
+class RecoveryReceiptIndex:
+    """Link verified recovery to the exact retained copy within one scope."""
+
+    def __init__(self):
+        self.pending = {}
+
+    @staticmethod
+    def identity(source):
+        # The plan identifies the repository or bucket. Equal ciphertext
+        # can be retained in different versions and recovery locations.
+        if "ref" in source:
+            return ("local", source["ref"])
+        if "object_key" in source:
+            return ("s3", source["object_key"], source["version_id"])
+        return ("gcs", source["name"], source["generation"])
+
+    def register(self, row):
+        source = row["resource"]
+        fmt = source.get("format")
+        if fmt == "directory_key":
+            kind = "voter_recovery"
+        elif fmt in ROOT_MEMBERS:
+            kind = "artifact_recovery"
+        elif fmt in BACKUP_FORMATS or "object_key" in source:
+            kind = "backup_recovery"
+        else:
+            return
+        key = self.identity(source)
+        required = self.pending.setdefault(kind, {})
+        if key in required:
+            raise ValueError(f"duplicate {kind} manifest resource")
+        required[key] = row
+
+    def require_complete(self, kind):
+        # An older plan need only cover its explicitly requested drills.
+        if self.pending.get(kind):
+            raise ValueError(f"unverified {kind} manifest resources")
+
+    def _take(self, kind, source, digest, *, expected_format=None):
+        key = self.identity(source)
+        required = self.pending.get(kind, {})
+        row = required.get(key)
+        if row is None or row["sha256"] != digest:
+            raise ValueError(f"recovery differs from {kind} manifest resource")
+        if expected_format is not None and row["resource"]["format"] != expected_format:
+            raise ValueError("recovery differs from artifact format")
+        del required[key]
+        return row
+
+    def retained(self, copy):
+        row = self._take("voter_recovery", copy, copy["expected_sha256"])
+        # Classification is not evidence of a successful cold reopen.
+        row["directory_use"] = "retained"
+
+    def voter(self, ref, receipt, report_sha256, final):
+        store = receipt["stores"][ref]
+        row = self._take("voter_recovery", {"ref": ref}, store["envelope_sha256"])
+        row["directory_use"] = "live_voter"
+        proof = {
+            "report_sha256": report_sha256,
+            "recovered_at": receipt["recovered_at"],
+            "cluster": receipt["cluster"],
+            "voter": receipt["voter"],
+            "rollout": receipt["rollout"],
+            "store_id": store["store_id"],
+        }
+        if final is not None:
+            proof["membership_sha256"] = final["membership_sha256"]
+            proof["verified_at"] = final["verified_at"]
+        row["voter_recovery"] = proof
+
+    def artifact(self, receipt, report_sha256):
+        proof = receipt["verification"]
+        row = self._take(
+            "artifact_recovery",
+            receipt,
+            proof["sha256"],
+            expected_format=proof["format"],
+        )
+        row["artifact_recovery"] = {
+            "report_sha256": report_sha256,
+            "recovered_at": receipt["recovered_at"],
+        }
+
+    def verified_archive(self, pin, receipt):
+        proof = self.backup(
+            pin,
+            receipt["archive"]["sha256"],
+            receipt["audit"],
+            pin["report_sha256"],
+            receipt["completed_at"],
+        )
+        # Only report the work authenticated for this exact archive. The
+        # destination's temporary key and the probe contents stay out of
+        # the retained inventory.
+        if "managed_restore" in receipt:
+            managed = receipt["managed_restore"]
+            proof["managed_restore"] = {
+                "checks_sha256": managed["checks_sha256"],
+                "verified_probe_count": managed["verified_probe_count"],
+                "managed_table_count": len(managed["tables"]),
+                "ordinary_table_count": len(managed["ordinary_tables"]),
+            }
+        else:
+            proof["lite_restore"] = {
+                "documents": receipt["lite_restore"]["file_protection"]["documents"],
+            }
+
+    def backup(
+        self,
+        source,
+        digest,
+        method,
+        report_sha256,
+        recovered_at,
+        *,
+        native_restore=None,
+    ):
+        row = self._take("backup_recovery", source, digest)
+        row["backup_recovery"] = {
+            "method": method,
+            "report_sha256": report_sha256,
+            "recovered_at": recovered_at,
+        }
+        if native_restore is not None:
+            row["backup_recovery"]["native_restore"] = native_restore
+        return row["backup_recovery"]

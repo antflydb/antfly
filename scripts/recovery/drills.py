@@ -1,0 +1,470 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared archive authentication, encrypted Lite and managed table recovery checks."""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+
+from verify_retained_backup_keys import (
+    archive_ciphers,
+    current_generations,
+    managed_dependencies,
+    recovery_generation,
+)
+
+from recovery.evidence import VerificationError, unique_fields
+from recovery.archives import (
+    PLAIN_AFE_PAYLOADS,
+    managed_table_inventory,
+    valid_lite_recovery,
+)
+from recovery.key_dependency import (
+    EnvelopeDependency,
+    descriptor_fields,
+)
+
+
+def remaining_seconds(deadline):
+    """Never start a new step or accept evidence after the monotonic deadline."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise VerificationError("recovery deadline exceeded")
+    return remaining
+
+
+def recovery_deadline(args):
+    deadline = getattr(args, "deadline", None)
+    return deadline if deadline is not None else time.monotonic() + args.timeout_seconds
+
+
+def recovery_cli(args, work):
+    deadline = recovery_deadline(args)
+    cli = Path(args.antfly).resolve()
+
+    def antfly(*command):
+        result = subprocess.run(
+            [str(cli), *map(str, command)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            cwd=work,
+            env={
+                **os.environ,
+                "TMPDIR": str(work),
+                "TMP": str(work),
+                "TEMP": str(work),
+            },
+            timeout=remaining_seconds(deadline),
+            check=False,
+        )
+        remaining_seconds(deadline)
+        return result
+
+    return antfly
+
+
+def verify_recovery_archive(antfly, archive, archive_keyring, size, digest):
+    verified = antfly(
+        "backup",
+        "verify",
+        "--input",
+        archive,
+        "--keyring",
+        archive_keyring,
+        "--max-input-bytes",
+        size,
+    )
+    if verified.returncode:
+        raise VerificationError("Antfly could not authenticate the retained archive")
+    protection = json.loads(verified.stdout, object_pairs_hook=unique_fields)
+    if (
+        protection["format"] != "afe"
+        or protection["size_bytes"] != size
+        or protection["sha256"] != digest
+    ):
+        raise VerificationError(
+            "authenticated archive differs from the retained inventory"
+        )
+    try:
+        EnvelopeDependency.read(protection, "afe")
+    except (ValueError, TypeError, KeyError) as exc:
+        raise VerificationError("invalid authenticated archive dependency") from exc
+    return protection
+
+
+def restore_lite_document(
+    antfly,
+    archive,
+    archive_keyring,
+    destination,
+    file_keyring,
+    document_key,
+    document_sha256,
+):
+    lite = ("lite", "--file-keyring", file_keyring)
+    restored = antfly(
+        *lite,
+        "restore",
+        archive,
+        "--out",
+        destination,
+        "--keyring",
+        archive_keyring,
+    )
+    if restored.returncode:
+        raise VerificationError("Antfly could not restore the retained archive to Lite")
+    check_lite_document(
+        antfly, destination, file_keyring, document_key, document_sha256
+    )
+
+
+def check_lite_document(
+    antfly, destination, file_keyring, document_key, document_sha256
+):
+    if not antfly("lite", "status", destination).returncode:
+        raise VerificationError(
+            "restored Lite database opened without its file keyring"
+        )
+    found = antfly(
+        "lite",
+        "--file-keyring",
+        file_keyring,
+        "lookup",
+        destination,
+        "--key",
+        document_key,
+        "--readonly",
+    )
+    if found.returncode:
+        raise VerificationError("Antfly could not read the recovery document")
+    verify_lite_document(found.stdout, document_key, document_sha256)
+
+
+def document_digest(source):
+    document = json.dumps(
+        source,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(document.encode("utf-8")).hexdigest()
+
+
+def verify_lite_document(raw, document_key, document_sha256):
+    """Verify the exact row identity and full source after a cold reopen."""
+    row = json.loads(raw, object_pairs_hook=unique_fields)
+    if row.get("found") is not True or row.get("_id") != document_key:
+        raise VerificationError("recovery document was not found")
+    if document_digest(row["_source"]) != document_sha256:
+        raise VerificationError("restored document differs from the expected digest")
+
+
+def authenticate_download(args, antfly, archive, archive_keyring, observed):
+    """Pin the downloaded file before the first CLI read in either restore mode."""
+    observed.append(recovery_generation(archive))
+    return verify_recovery_archive(
+        antfly, archive, archive_keyring, args.archive_size, args.archive_sha256
+    )
+
+
+def restore_lite_archive(args, work, archive, archive_keyring, file_keyring, observed):
+    """Authenticate, restore and inventory a downloaded version in private scratch."""
+    antfly = recovery_cli(args, work)
+    protection = authenticate_download(args, antfly, archive, archive_keyring, observed)
+    archive_report = lite_archive_evidence(protection)
+    destination = work / "recovered.aflite"
+    restore_lite_document(
+        antfly,
+        archive,
+        archive_keyring,
+        destination,
+        file_keyring,
+        args.document_key,
+        args.document_sha256,
+    )
+    observed.append(recovery_generation(destination))
+    return lite_restore_evidence(
+        archive_report,
+        inspect_destination(antfly, destination, file_keyring),
+        args.document_sha256,
+    )
+
+
+def lite_restore_evidence(archive_report, file_protection, document_sha256):
+    """Publish only after the unkeyed open failed and the cold document matched."""
+    return {
+        "archive": archive_report,
+        "lite_restore": {
+            "file_key_required": True,
+            "file_protection": file_protection,
+            "document_sha256": document_sha256,
+        },
+    }
+
+
+def inspect_destination(antfly, destination, file_keyring):
+    # A point lookup alone exercises only the pages needed for the canary.
+    # Reopen the closed file in a separate process for the full inventory.
+    inspected = antfly(
+        "--no-agent",
+        "backup",
+        "inspect",
+        "--input",
+        destination,
+        "--file-keyring",
+        file_keyring,
+        "--staging-dir",
+        destination.parent,
+    )
+    if inspected.returncode:
+        raise VerificationError("Antfly could not inspect the recovered Lite file")
+    report = json.loads(inspected.stdout, object_pairs_hook=unique_fields)
+    source = report["source"]
+    protection = source["file_protection"]
+    proof = {
+        "sha256": source["sha256"],
+        "file_id": protection["file_id"],
+        **descriptor_fields(protection),
+        "envelope_cipher": protection.get("envelope_cipher"),
+        "cipher": protection["cipher"],
+        "wrapping_key_id": protection["wrapping_key_id"],
+        "documents": report["inventory"]["documents"],
+    }
+    if (
+        report["completeness"]["scan_complete"] is not True
+        or source["format"] != "lite"
+        or not valid_lite_recovery(proof)
+    ):
+        raise VerificationError("incomplete encrypted Lite recovery inventory")
+    return proof
+
+
+def lite_archive_evidence(protection):
+    suites = archive_ciphers(protection)
+    # Lite backups can be classified as "other" by the archive reader.
+    # Require the actual encrypted Lite restore and known document read
+    # below before attesting any such payload.
+    if (
+        protection.get("payload_format") not in PLAIN_AFE_PAYLOADS
+        or suites is None
+        or not isinstance(protection.get("wrapping_key_id"), str)
+        or not protection["wrapping_key_id"].strip()
+        or not isinstance(protection.get("stream_id"), str)
+        or not re.fullmatch("[0-9a-f]{32}", protection["stream_id"])
+        or type(protection["size_bytes"]) is not int
+    ):
+        raise VerificationError("expected an authenticated plain AFE archive")
+    return archive_evidence(protection, suites)
+
+
+def archive_evidence(protection, suites):
+    """Use the same authenticated stream identity for both recovery modes."""
+    return {
+        "sha256": protection["sha256"],
+        "size_bytes": protection["size_bytes"],
+        **suites,
+        **descriptor_fields(protection),
+        "stream_id": protection["stream_id"],
+        "payload_format": protection["payload_format"],
+        "wrapping_key_id": protection["wrapping_key_id"],
+    }
+
+
+def recovery_keyrings(archive, destination):
+    # Observe both configured mounts and targets across symlink rotations.
+    paths = [Path(archive).absolute(), Path(destination).absolute()]
+    observed = [recovery_generation(path) for path in paths]
+    source, target = [path.resolve(strict=True) for path in paths]
+    if source.samefile(target):
+        raise VerificationError(
+            "archive and destination require separate keyring files"
+        )
+    observed.extend((recovery_generation(source), recovery_generation(target)))
+    return source, target, observed
+
+
+def load_managed_recovery_checks(path, observed):
+    source = recovery_generation(path)
+    observed.append(source)
+    raw = path.read_bytes()
+    config = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(config, dict)
+        or not {"version", "tables", "probes"}
+        <= config.keys()
+        <= {"version", "tables", "ordinary_tables", "probes"}
+        or type(config["version"]) is not int
+        or config["version"] != 1
+        or not isinstance(config["probes"], list)
+    ):
+        raise VerificationError("invalid managed recovery checks")
+    tables, _ = managed_table_inventory(config)
+    covered = set()
+    required = {
+        "table",
+        "key",
+        "proof_file",
+        "public_sha256",
+        "decrypted_json_sha256",
+        "private_columns_sha256",
+    }
+    for probe in config["probes"]:
+        if (
+            not isinstance(probe, dict)
+            or probe.keys() != required
+            or probe["table"] not in tables
+            or any(
+                not isinstance(probe[field], str) or not probe[field]
+                for field in ("key", "proof_file")
+            )
+            or any(
+                not isinstance(probe[field], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", probe[field])
+                for field in ("public_sha256", "decrypted_json_sha256")
+            )
+        ):
+            raise VerificationError("invalid managed recovery probe")
+        columns = probe["private_columns_sha256"]
+        if columns is not None and (
+            not isinstance(columns, dict)
+            or not columns
+            or any(
+                not name
+                or not isinstance(digest, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                for name, digest in columns.items()
+            )
+        ):
+            raise VerificationError("invalid protected column digests")
+        identity = (probe["table"], probe["key"], probe["proof_file"])
+        if identity in covered:
+            raise VerificationError("duplicate managed recovery probe")
+        covered.add(identity)
+        proof = path.parent / probe["proof_file"]
+        observed.append(recovery_generation(proof))
+        probe["proof_file"] = str(proof)
+    if {table for table, _, _ in covered} != set(tables):
+        raise VerificationError("expected a recovery probe for each managed table")
+    return config, hashlib.sha256(raw).hexdigest()
+
+
+def restore_managed_archive(
+    args,
+    work,
+    archive,
+    archive_keyring,
+    directory_keyring,
+    config,
+    checks_sha256,
+    observed,
+):
+    """Authenticate a retained stream and cold-read the managed tables under grants."""
+    if not args.directory_owner.strip():
+        raise VerificationError("expected a recovery directory owner")
+    profile = {
+        "archive_keyring": archive_keyring,
+        "options": args.managed_options,
+        "operator_secret": args.managed_operator_secret,
+    }
+    checks = {
+        "mount": {
+            "directory_keyring": str(directory_keyring),
+            "directory_owner": args.directory_owner,
+        },
+        "probes": config["probes"],
+    }
+    deadline = recovery_deadline(args)
+    protection = authenticate_download(
+        args, recovery_cli(args, work), archive, archive_keyring, observed
+    )
+    suites = archive_ciphers(protection)
+    if protection.get("payload_format") != "managed_embedded" or suites is None:
+        raise VerificationError("expected an authenticated managed archive payload")
+    try:
+        EnvelopeDependency.read(protection, "managed_afe", required=True)
+        tables, recovery_sources = managed_dependencies(
+            config, work, archive, deadline, profile, checks=checks
+        )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        raise VerificationError(
+            "could not verify protected rows in the retained archive"
+        ) from None
+    remaining_seconds(deadline)
+    observed.extend(recovery_sources)
+    return {
+        "archive": archive_evidence(protection, suites),
+        "managed_restore": {
+            "checks_sha256": checks_sha256,
+            "verified_probe_count": len(config["probes"]),
+            "tables": tables,
+            "ordinary_tables": config.get("ordinary_tables", []),
+        },
+    }
+
+
+class ArchiveRecovery:
+    """Pin local recovery inputs before provider I/O and release evidence only
+    after both the provider and the local files have been rechecked.
+    """
+
+    def __init__(self, args, *, managed):
+        self.args = args
+        if args.archive_size <= 0 or args.timeout_seconds <= 0:
+            raise VerificationError("archive size and timeout must be positive")
+        digests = [args.archive_sha256]
+        if not managed:
+            digests.append(args.document_sha256)
+        if any(not re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests):
+            raise VerificationError("expected lowercase SHA-256 digests")
+        self.archive_keyring, self.destination_keyring, self.observed = (
+            recovery_keyrings(
+                args.archive_keyring,
+                args.directory_keyring if managed else args.file_keyring,
+            )
+        )
+        self.checks = (
+            load_managed_recovery_checks(Path(args.checks).absolute(), self.observed)
+            if managed
+            else None
+        )
+
+    def restore(self, archive, confirm_provider, *, work=None):
+        inputs = (
+            self.args,
+            work if work is not None else archive.parent,
+            archive,
+            self.archive_keyring,
+            self.destination_keyring,
+        )
+        if self.checks is None:
+            evidence = restore_lite_archive(*inputs, self.observed)
+        else:
+            evidence = restore_managed_archive(*inputs, *self.checks, self.observed)
+        # Local recovery can outlive a provider retention window. Conversely
+        # the final provider round trip can span a local keyring rotation.
+        remaining_seconds(self.args.deadline)
+        confirm_provider()
+        if not current_generations(self.observed):
+            raise VerificationError(
+                "archive or keyrings changed, recovery checks changed, or destination replaced during verification"
+            )
+        remaining_seconds(self.args.deadline)
+        return evidence

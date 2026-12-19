@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const lsm = @import("../../lsm_backend/mod.zig");
 const derived_log_mod = @import("derived_log.zig");
 const derived_types = @import("derived_types.zig");
 const internal_keys = @import("../../internal_keys.zig");
@@ -23,6 +24,37 @@ const resource_manager_mod = @import("../../resource_manager.zig");
 pub const Journal = derived_log_mod.DerivedLog;
 pub const StorageBackend = derived_log_mod.StorageBackend;
 pub const OpenOptions = derived_log_mod.OpenOptions;
+
+/// Open at the journal's final address. Replica owners may supply their
+/// own independently wrapped journal key. Other durable journals inherit
+/// the mounted primary's cipher policy and a distinct WAL and run key.
+pub fn openForPrimary(
+    journal: *Journal,
+    alloc: Allocator,
+    root: []const u8,
+    options: OpenOptions,
+    primary: ?*const lsm.WalProtection,
+    row_wal_enabled: bool,
+) !void {
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}/change_journal", .{root}, 0);
+    defer alloc.free(path);
+    var opts = options;
+    opts.lsm_options.wal_enabled = row_wal_enabled;
+    opts.lsm_options.sql_unlogged = !row_wal_enabled;
+    if (comptime @import("builtin").os.tag != .freestanding) {
+        if (opts.backend == .lsm and opts.lsm_options.directory_key == null) {
+            if (primary) |owner| {
+                if (opts.lsm_options.wal_protection != null) return error.LsmProtectionModeMismatch;
+                journal.inherited_scope = lsm.IndexLsmScope.change_journal.derive(owner, lsm.IndexLsmScope.journal_name);
+                errdefer journal.inherited_scope.?.deinit();
+                opts.lsm_options.wal_protection = &journal.inherited_scope.?;
+                journal.wal_impl = try Journal.openWal(path, opts);
+                return;
+            }
+        }
+    }
+    journal.* = try Journal.open(path, opts);
+}
 
 pub const TargetHint = enum {
     enrichment,
@@ -318,12 +350,9 @@ pub fn recordFromDerivedBatch(alloc: Allocator, batch: derived_types.DerivedBatc
     if (batch.graph_doc_clears.len > 0 or batch.graph_writes.len > 0 or batch.graph_deletes.len > 0) {
         try appendUniqueHintAlloc(alloc, &target_hints, .graph);
     }
-    for (batch.graph_doc_clears) |clear| try appendUniqueStringIndexed(alloc, &changed_doc_keys, &changed_doc_keys_seen, clear.key);
-    for (batch.graph_writes) |write| try appendUniqueStringIndexed(alloc, &changed_doc_keys, &changed_doc_keys_seen, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source);
-    // Edge deletes preserve the source document. Recording the source as
-    // deleted makes graph replay clear its complete adjacency instead of only
-    // applying the target-specific artifact deletion.
-    for (batch.graph_deletes) |delete| try appendUniqueStringIndexed(alloc, &changed_doc_keys, &changed_doc_keys_seen, if (delete.owner_document.len > 0) delete.owner_document else if (delete.owner.len > 0) delete.owner else delete.source);
+    // Only document upserts above supply primary rows. Graph replay reads
+    // artifact identities, including tombstones for cleared edges. Adding
+    // the owner here makes a sibling text upsert wait for a nonexistent row.
     for (batch.graph_writes) |write| {
         const artifact_key = try internal_keys.graphRelationshipArtifactKeyAlloc(alloc, if (write.owner_document.len > 0) write.owner_document else if (write.owner.len > 0) write.owner else write.source, write.index_name, write.edge_type, write.target, write.source, write.edge_id);
         defer alloc.free(artifact_key);
@@ -1206,8 +1235,7 @@ test "change journal edge deletion preserves source document identity" {
     }, 43);
     defer deinitRecord(alloc, &record);
 
-    try std.testing.expectEqual(@as(usize, 1), record.changed_doc_keys.len);
-    try std.testing.expectEqualStrings("doc:a", record.changed_doc_keys[0]);
+    try std.testing.expectEqual(@as(usize, 0), record.changed_doc_keys.len);
     try std.testing.expectEqual(@as(usize, 0), record.deleted_doc_keys.len);
     try std.testing.expectEqual(@as(usize, 1), record.changed_artifact_keys.len);
     try std.testing.expect(recordHasHint(record, .graph));
@@ -1237,6 +1265,25 @@ test "change journal embedding-only batch does not invent primary document repla
     try std.testing.expect(recordHasHint(record, .dense_vector));
 }
 
+test "change journal mixed graph and text replay requires only materialized documents" {
+    const alloc = std.testing.allocator;
+    var record = try recordFromDerivedBatch(alloc, .{
+        .documents = &.{
+            .{ .key = "source", .action = .preserve_base_document, .targets = &.{.{ .kind = .graph, .index_name = "links" }} },
+            .{ .key = "target", .targets = &.{.{ .kind = .full_text, .index_name = "*" }} },
+        },
+        .graph_writes = &.{.{ .index_name = "links", .source = "source", .target = "target", .edge_type = "cites", .weight = 1 }},
+        .graph_deletes = &.{.{ .index_name = "links", .source = "other", .target = "target", .edge_type = "cites" }},
+    }, 7);
+    defer deinitRecord(alloc, &record);
+    try std.testing.expect(recordHasHint(record, .full_text));
+    try std.testing.expect(recordHasHint(record, .graph));
+    try std.testing.expectEqual(@as(usize, 1), record.changed_doc_keys.len);
+    try std.testing.expectEqualStrings("target", record.changed_doc_keys[0]);
+    try std.testing.expectEqual(@as(usize, 2), record.changed_artifact_keys.len);
+    try std.testing.expectEqual(@as(usize, 0), record.deleted_doc_keys.len);
+}
+
 test "change journal graph-only derived batch encodes graph hint and artifact identity" {
     const alloc = std.testing.allocator;
 
@@ -1253,8 +1300,7 @@ test "change journal graph-only derived batch encodes graph hint and artifact id
 
     try std.testing.expectEqual(@as(u64, 17), record.sequence);
     try std.testing.expect(recordHasHint(record, .graph));
-    try std.testing.expectEqual(@as(usize, 1), record.changed_doc_keys.len);
-    try std.testing.expectEqualStrings("doc:a", record.changed_doc_keys[0]);
+    try std.testing.expectEqual(@as(usize, 0), record.changed_doc_keys.len);
     try std.testing.expectEqual(@as(usize, 1), record.changed_artifact_keys.len);
 
     const expected_artifact = try internal_keys.graphEdgeArtifactKeyAlloc(alloc, "doc:a", "gr_v1", "links", "doc:b");

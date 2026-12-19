@@ -27,6 +27,7 @@ const Json = std.json.Value;
 /// Named columns require their prepared domain. Ordinary columns retain the
 /// physical input normalization used by native timestamp and numeric pages.
 fn coerceDeclaredDatum(a: std.mem.Allocator, cell: @import("scalar.zig").Datum, column: anytype) !@import("scalar.zig").Datum {
+    if (column.type == .bytea) return @import("document_row.zig").storageBytes(a, cell);
     if (column.enum_view != null) return describe.coerceDatumTyped(a, cell, @import("scalar.zig").columnType(column));
     return describe.coerceDatum(a, cell, column.type, column.element_type);
 }
@@ -64,10 +65,17 @@ pub const Page = struct {
     /// Pages must be released before closing their stream, whose shared memory
     /// admission owns their backing allocator.
     pub fn deinit(self: *Page) void {
+        if (self.output.native_rows) |rows| eraseNativeRowBytes(rows);
         self.arena.deinit();
         self.* = undefined;
     }
 };
+
+fn eraseNativeRowBytes(rows: []const []const @import("scalar.zig").Datum) void {
+    for (rows) |row| for (row) |cell| {
+        if (cell.bytes()) |bytes| std.crypto.secureZero(u8, @constCast(bytes));
+    };
+}
 
 /// A bounded result lease. Payloads remain in retained execution columns until
 /// the transport has flushed them; consumers release the lease before close.
@@ -98,12 +106,21 @@ const Fixture = struct {
     cancel: bool = false,
     ordered: bool = false,
     layout: ?[]const catalog.Column = null,
+    managed: bool = false,
+    private_payload: ?[]const u8 = null,
     fn backend(self: *Fixture) catalog.Backend {
         return .{ .ptr = self, .vtable = &.{ .resolve = resolve, .scan = scan, .open_scan = openScan, .mutate = mutate, .checkpoint = checkpoint } };
     }
     fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
         const self: *Fixture = @ptrCast(@alignCast(raw));
-        return .{ .id = 1, .physical_name = "docs", .schema_version = 1, .columns = self.layout orelse &.{.{ .name = "n", .path = "n", .type = .integer }} };
+        return .{
+            .id = 1,
+            .physical_name = "docs",
+            .schema_version = 1,
+            .managed_relational = if (self.managed) .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 } else null,
+            .managed_private_projections = if (self.private_payload != null) &.{"notes"} else &.{},
+            .columns = self.layout orelse &.{.{ .name = "n", .path = "n", .type = .integer }},
+        };
     }
     fn scan(_: *anyopaque, _: std.mem.Allocator, _: catalog.Table, _: catalog.Scan) !catalog.Page {
         return error.UnexpectedStatelessScan;
@@ -125,7 +142,16 @@ const Fixture = struct {
         self.calls += 1;
         const count = @min(limit, self.count - self.offset);
         const rows = try alloc.alloc(catalog.Row, count);
+        const layout = if (self.private_payload != null) try catalog.Row.TypedLayout.init(alloc, &.{ "n", "notes" }) else null;
         for (rows, 0..) |*row, i| {
+            if (self.private_payload) |payload| {
+                const binary: @import("bytea_value.zig").Value = .{ .bytes = payload };
+                row.* = try catalog.Row.fromDatums(alloc, "id", layout.?, &.{
+                    catalog.Row.Cell.fromJson(.{ .integer = @intCast(self.offset + i) }),
+                    catalog.Row.Cell.typedBytes(&binary),
+                });
+                continue;
+            }
             var object: std.json.ObjectMap = .empty;
             try object.put(alloc, "n", .{ .integer = @intCast(self.offset + i) });
             row.* = .{ .id = "id", .version = 1, .value = .{ .object = object } };
@@ -473,6 +499,93 @@ test "SQL pull stream keeps one pinned policy setting across pages" {
     var second = try stream.next(1);
     defer second.deinit();
     try std.testing.expectEqualStrings("tenant-a", second.output.rows[0][0].string);
+}
+
+test "managed SQL pull stops at a delivered byte boundary without losing shard rows" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{ .count = 6, .managed = true };
+    var compiled = try compiler.compile(a, "SELECT n FROM docs", .{});
+    defer compiled.deinit();
+    const stream = (try Stream.open(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 2, .page_bytes = 1 })).?;
+    defer stream.close();
+    try std.testing.expect(stream.context.binding.table.?.managed_relational != null);
+    var expected: i64 = 0;
+    for ([_]usize{ 2, 2, 2 }, 1..) |count, pull_index| {
+        var page = try stream.next(10);
+        defer page.deinit();
+        try std.testing.expectEqual(count, page.output.rows.len);
+        try std.testing.expectEqual(pull_index, fixture.calls);
+        try std.testing.expectEqual(pull_index == 3, page.exhausted);
+        for (page.output.rows) |row| {
+            try std.testing.expectEqual(expected, row[0].integer);
+            expected += 1;
+        }
+    }
+}
+
+test "protected spill ordered single table retains typed binary projections" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{
+        .managed = true,
+        .count = 4,
+        .private_payload = "\x00\xffhello",
+        .layout = &.{
+            .{ .name = "n", .path = "n", .type = .integer },
+            .{ .name = "notes", .path = "notes", .type = .bytea },
+        },
+    };
+    var backend = fixture.backend();
+    backend.execution_io = std.testing.io;
+    var compiled = try compiler.compile(a, "SELECT n, notes FROM docs ORDER BY notes, n DESC", .{});
+    defer compiled.deinit();
+    const stream = (try Stream.open(a, backend, &compiled, &.{}, .{})).?;
+    defer stream.close();
+    var page = try stream.nextBatch(4);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 4), page.values.len());
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    for (0..page.values.len()) |row| {
+        const ordinal = try page.values.cell(scratch.allocator(), row, 0);
+        try std.testing.expectEqual(@as(i64, @intCast(3 - row)), ordinal.value.integer);
+        const binary = try page.values.cell(scratch.allocator(), row, 1);
+        try std.testing.expectEqualStrings(fixture.private_payload.?, binary.bytes().?);
+    }
+    try std.testing.expect(page.exhausted);
+}
+
+test "managed SQL batch delivery leases binary projections without formatting JSON" {
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{
+        .managed = true,
+        .count = 4,
+        .private_payload = "\x00\xffhello",
+        .layout = &.{
+            .{ .name = "n", .path = "n", .type = .integer },
+            .{ .name = "notes", .path = "notes", .type = .bytea },
+        },
+    };
+    var compiled = try compiler.compile(a, "SELECT n, notes FROM docs", .{});
+    defer compiled.deinit();
+    const stream = (try Stream.open(a, fixture.backend(), &compiled, &.{}, .{ .page_rows = 2, .page_bytes = 1 })).?;
+    defer stream.close();
+    var first = try stream.nextBatch(4);
+    defer first.deinit();
+    try std.testing.expect(first.values == .rows);
+    try std.testing.expectEqual(@as(usize, 2), first.values.len());
+    try std.testing.expect(!first.exhausted);
+    var second = try stream.nextBatch(4);
+    defer second.deinit();
+    try std.testing.expect(second.exhausted);
+    try std.testing.expectEqual(@as(usize, 2), second.values.len());
+    for ([_]*BatchPage{ &first, &second }, 0..) |page, batch_index| {
+        for (0..page.values.len()) |row| {
+            const ordinal = try page.values.cell(a, row, 0);
+            try std.testing.expectEqual(@as(i64, @intCast(batch_index * 2 + row)), ordinal.value.integer);
+            const binary = try page.values.cell(a, row, 1);
+            try std.testing.expectEqualStrings(fixture.private_payload.?, binary.bytes().?);
+        }
+    }
 }
 
 test "SQL pull stream keeps offset and residual state across pulls and closes on cancellation" {
@@ -1058,6 +1171,12 @@ pub const Stream = struct {
         }
         if (statement_backend.execution_binding_validator) |validator| try validator.validate(validator.ptr, self.budget.allocator(), binding);
         statement_backend.execution_binding_validator = null;
+        const protected_read = binding.projectsManagedPlaintext();
+        if (protected_read) {
+            self.budget.erase_on_free = true;
+            statement_backend.distributed_join = null;
+        }
+        statement_backend.spill_manager = null;
         self.parameter_invocation = binding.parameter_invocation;
         statement_backend.parameter_invocation = binding.parameter_invocation;
         if (self.parameter_invocation) |invocation| try invocation.prepareNativeOrJson(self.budget.allocator(), parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = limits.error_context, .payload_owner = limits.parameter_owner });
@@ -1098,7 +1217,7 @@ pub const Stream = struct {
             var iterator = needed.keyIterator();
             for (names) |*name| name.* = iterator.next().?.*;
             const row_goal: ?u64 = if (statement.limit != null and predicates.complete) (try self.context.count(statement.offset, 0)) +| (try self.context.count(statement.limit, 0)) else null;
-            const request: catalog.Scan = .{ .row_goal = row_goal, .fields = names, .order = requested_order, .conditions = predicates.terms.items, .expression_equalities = try self.context.expressionEqualities(table, predicates.primary_key == null and !predicates.empty), .primary_key = predicates.primary_key, .limit = limits.page_rows };
+            const request: catalog.Scan = .{ .row_goal = row_goal, .fields = names, .order = requested_order, .conditions = predicates.terms.items, .expression_equalities = try self.context.expressionEqualities(table, predicates.primary_key == null and !predicates.empty), .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .limit = limits.page_rows };
             if (backend.vtable.open_scan) |open_scan| {
                 const candidate = try open_scan(backend.ptr, self.budget.allocator(), table, request);
                 if (candidate) |cursor| {
@@ -1128,14 +1247,13 @@ pub const Stream = struct {
             // defaults. Its owned manager needs this stable heap address before
             // the run can borrow it; rows become valid only after init succeeds.
             owner.* = .{
-                .manager = .{ .alloc = self.budget.allocator(), .io = backend.execution_io orelse backend.spill_manager.?.io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes },
-                .shared = backend.spill_manager,
+                .manager = runtime.statementSpill(self.budget.allocator(), backend, limits).?,
                 .a = self.budget.allocator(),
                 .width = binding.columns.len,
                 .rows = undefined,
             };
-            const manager = owner.shared orelse &owner.manager;
-            errdefer if (owner.shared == null) owner.manager.deinit();
+            const manager = &owner.manager;
+            errdefer owner.manager.deinit();
             owner.rows = try @import("spill.zig").Sequential.init(manager, @max(128, @min(32 * 1024, limits.retained_bytes / 64)));
             errdefer owner.rows.close();
             self.context.spill = manager;
@@ -1197,7 +1315,7 @@ pub const Stream = struct {
         self.failed = false;
         self.exhausted = predicates.empty or self.remaining == 0;
         self.cursor = preferred;
-        self.request = .{ .row_goal = if (statement.limit != null and predicates.complete) self.skip +| self.remaining else null, .order = requested_order, .fields = needed.items, .primary_order = binding.primary_order, .primary_key = predicates.primary_key, .conditions = predicates.terms.items, .expression_equalities = try self.context.expressionEqualities(table, !binding.primary_order and predicates.primary_key == null and !self.exhausted), .limit = limits.page_rows };
+        self.request = .{ .row_goal = if (statement.limit != null and predicates.complete) self.skip +| self.remaining else null, .order = requested_order, .fields = needed.items, .primary_order = binding.primary_order, .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .conditions = predicates.terms.items, .expression_equalities = try self.context.expressionEqualities(table, !binding.primary_order and predicates.primary_key == null and !self.exhausted), .limit = limits.page_rows };
         errdefer if (self.stream_manager) |manager| {
             manager.deinit();
             self.budget.allocator().destroy(manager);
@@ -1205,11 +1323,9 @@ pub const Stream = struct {
         if (!self.exhausted) {
             if (binding.relation != null) {
                 if (limits.spill_bytes != 0) {
-                    if (backend.spill_manager) |manager| {
-                        self.context.spill = manager;
-                    } else if (backend.execution_io) |io| {
+                    if (runtime.statementSpill(self.budget.allocator(), backend, limits)) |owned| {
                         const manager = try self.budget.allocator().create(@import("spill.zig").Manager);
-                        manager.* = .{ .alloc = self.budget.allocator(), .io = io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes };
+                        manager.* = owned;
                         self.stream_manager = manager;
                         self.context.spill = manager;
                     }
@@ -1299,8 +1415,19 @@ pub const Stream = struct {
             return .{ .arena = arena, .columns = self.context.binding.columns, .values = lease.values, .exhausted = self.exhausted, .spill_lease = lease };
         }
         if (!(self.pending_columns != null or self.columnsEligible())) {
-            var page = try self.pull(max_rows);
+            const managed_private = if (self.context.binding.table) |table|
+                table.managed_relational != null and table.managed_private_projections.len != 0
+            else
+                false;
+            var page = try self.pullRows(max_rows, managed_private);
             errdefer page.deinit();
+            if (page.output.native_rows) |rows| return .{
+                .arena = arena,
+                .columns = page.output.columns,
+                .values = .{ .rows = rows },
+                .exhausted = page.exhausted,
+                .row_page = page,
+            };
             const output = try arena.allocator().create(runtime.Output);
             output.* = page.output;
             const Rows = struct {
@@ -1727,6 +1854,10 @@ pub const Stream = struct {
         return true;
     }
     fn pull(self: *Stream, max_rows: u32) !Page {
+        return self.pullRows(max_rows, false);
+    }
+
+    fn pullRows(self: *Stream, max_rows: u32, native_delivery: bool) !Page {
         try self.context.checkpoint();
         if (self.spool) |spool| return self.pullSpool(spool, max_rows);
         if (self.delivery_error != null or self.pending_columns != null or self.columnsEligible()) return self.pullColumns(max_rows);
@@ -1735,16 +1866,35 @@ pub const Stream = struct {
         const out = arena.allocator();
         var rows: std.ArrayList([]const Json) = .empty;
         var flags: std.ArrayList([]const bool) = .empty;
+        const Datum = @import("scalar.zig").Datum;
+        var native_rows: std.ArrayList([]const Datum) = .empty;
+        errdefer eraseNativeRowBytes(native_rows.items);
+        var delivered: usize = 0;
+        const managed = if (self.context.binding.table) |table| table.managed_relational != null else false;
+        var page_bytes: usize = 0;
         var eval = std.heap.ArenaAllocator.init(self.budget.allocator());
         defer eval.deinit();
-        while (!self.exhausted and rows.items.len < max_rows) {
+        const decisions = @import("decision_eval.zig");
+        var external = if (self.context.binding.scalars.predicate) |*program| decisions.hasExternal(program) else false;
+        for (self.context.binding.scalars.projections) |optional| if (optional) |*program| {
+            external = external or decisions.hasExternal(program);
+        };
+        // Stateful effects must follow row order across predicates and outputs.
+        if (self.context.binding.scalars.predicate) |*program| if (decisions.hasOrderedEffects(program)) {
+            external = false;
+        };
+        for (self.context.binding.scalars.projections) |optional| if (optional) |*program| {
+            if (decisions.hasOrderedEffects(program)) external = false;
+        };
+
+        while (!self.exhausted and delivered < max_rows) {
             try self.context.checkpoint();
             self.pages += 1;
             if (self.pages > self.context.limits.scan_pages) return error.SqlProgramLimitExceeded;
             var page_arena = std.heap.ArenaAllocator.init(self.budget.allocator());
             defer page_arena.deinit();
             const native_scratch = page_arena.allocator();
-            const wanted: u32 = @intCast(@min(self.context.limits.page_rows, @min(self.remaining, max_rows - rows.items.len) +| self.skip));
+            const wanted: u32 = @intCast(@min(self.context.limits.page_rows, @min(self.remaining, max_rows - delivered) +| self.skip));
             var request = self.request;
             request.limit = wanted;
             request.after = self.after;
@@ -1757,22 +1907,12 @@ pub const Stream = struct {
                 var decision_page = std.heap.ArenaAllocator.init(self.budget.allocator());
                 defer decision_page.deinit();
                 const scratch = decision_page.allocator();
-                const chunk_cells = try @import("decision_eval.zig").rowPage(scratch, self.context.binding.scalars, page.rows[first..], self.context.limits.page_rows, self.context.limits.page_bytes);
-                const chunk_rows = page.rows[first..][0..chunk_cells.len];
-                const decisions = @import("decision_eval.zig");
-                var external = if (self.context.binding.scalars.predicate) |*p| decisions.hasExternal(p) else false;
-                for (self.context.binding.scalars.projections) |optional| if (optional) |*p| {
-                    external = external or decisions.hasExternal(p);
-                };
-                // Stateful effects must follow row order across predicates and outputs.
-                if (self.context.binding.scalars.predicate) |*p| if (decisions.hasOrderedEffects(p)) {
-                    external = false;
-                };
-                for (self.context.binding.scalars.projections) |optional| if (optional) |*p| if (decisions.hasOrderedEffects(p)) {
-                    external = false;
-                };
-                const page_cells = if (external) chunk_cells else null;
-                const predicate_values = if (page_cells) |values| if (self.context.binding.scalars.predicate) |*p| try decisions.evaluateBatchWithLimits(scratch, self.context.backend.decision_provider, p, values, self.context.parameters, @import("decision_eval.zig").limitsFor(self.context.backend)) else null else null;
+                const page_cells = if (external or !managed)
+                    try decisions.rowPage(scratch, self.context.binding.scalars, page.rows[first..], self.context.limits.page_rows, self.context.limits.page_bytes)
+                else
+                    null;
+                const chunk_rows = if (page_cells) |cells| page.rows[first..][0..cells.len] else page.rows[first..];
+                const predicate_values = if (external) if (self.context.binding.scalars.predicate) |*p| try decisions.evaluateBatchWithLimits(scratch, self.context.backend.decision_provider, p, page_cells.?, self.context.parameters, @import("decision_eval.zig").limitsFor(self.context.backend)) else null else null;
                 var selected_cells: std.ArrayList([]const @import("scalar.zig").Datum) = .empty;
                 const positions: []?usize = if (external) try scratch.alloc(?usize, chunk_rows.len) else @constCast(&.{});
                 if (external) {
@@ -1804,7 +1944,7 @@ pub const Stream = struct {
                     // Reset expression temporaries per row, not once per entire
                     // result, so filters with large discarded values stay bounded.
                     _ = eval.reset(.retain_capacity);
-                    const values = if (page_cells) |cells| cells[row_index] else try self.context.binding.scalars.cells(eval.allocator(), row);
+                    const values = if (external) page_cells.?[row_index] else try self.context.binding.scalars.cells(eval.allocator(), row);
                     if (external) {
                         if (predicate_values) |predicates| if (predicates[row_index].sql_null or !predicates[row_index].value.bool) continue;
                     } else if (!try self.context.matchesRow(eval.allocator(), values)) continue;
@@ -1823,16 +1963,40 @@ pub const Stream = struct {
                         };
                         break :blk fields;
                     } else try self.context.projectValues(eval.allocator(), row, self.fields, values);
-                    const cells = try out.alloc(Json, projected.len);
-                    const nulls = try out.alloc(bool, projected.len);
                     var output_context = self.context;
                     output_context.arena = out;
-                    for (projected, cells, nulls, self.context.binding.columns) |value, *cell, *is_null, column| {
-                        cell.* = try output_context.outputDatum(value, column.type, column.element_type);
-                        is_null.* = value.sql_null;
+                    if (native_delivery) {
+                        // The Pgwire transport accepts typed BYTEA cells directly.
+                        // Copy out of the shard page before its private bytes are erased.
+                        try native_rows.ensureUnusedCapacity(out, 1);
+                        const cells = try out.alloc(Datum, projected.len);
+                        var initialized: usize = 0;
+                        errdefer eraseNativeRowBytes(&.{cells[0..initialized]});
+                        for (projected, cells, self.context.binding.columns) |value, *cell, column| {
+                            if (value.bytes() != null) {
+                                if (column.type != .bytea or column.element_type != null) return error.SqlTypeMismatch;
+                                cell.* = try @import("operators.zig").cloneDatum(out, value);
+                            } else {
+                                const wire = try output_context.outputDatum(value, column.type, column.element_type);
+                                cell.* = try outputCellDatum(out, wire, value.sql_null, column);
+                            }
+                            initialized += 1;
+                        }
+                        native_rows.appendAssumeCapacity(cells);
+                    } else {
+                        const cells = try out.alloc(Json, projected.len);
+                        const nulls = try out.alloc(bool, projected.len);
+                        for (projected, cells, nulls, self.context.binding.columns) |value, *cell, *is_null, column| {
+                            cell.* = try output_context.outputDatum(value, column.type, column.element_type);
+                            is_null.* = value.sql_null;
+                        }
+                        try rows.append(out, cells);
+                        try flags.append(out, nulls);
                     }
-                    try rows.append(out, cells);
-                    try flags.append(out, nulls);
+                    if (managed) for (projected) |value| {
+                        page_bytes +|= try @import("operators.zig").datumBytes(value);
+                    };
+                    delivered += 1;
                     self.remaining -= 1;
                     self.emitted += 1;
                     if (self.remaining == 0) break;
@@ -1847,6 +2011,10 @@ pub const Stream = struct {
                 self.after = owned;
             }
             self.exhausted = self.remaining == 0 or page.after == null;
+            // A managed owner already bounds each native page. Deliver the
+            // whole page before pulling another once it reaches the byte
+            // target, preserving all rows under the retained snapshot.
+            if (managed and page_bytes >= self.context.limits.page_bytes) break;
         }
         if (self.exhausted) {
             if (self.cursor) |cursor| cursor.close(cursor.ptr);
@@ -1856,7 +2024,8 @@ pub const Stream = struct {
             .resolved_indexes = self.attribution.value(),
             .columns = self.context.binding.columns,
             .rows = rows.items,
-            .sql_nulls = flags.items,
+            .native_rows = if (native_delivery) native_rows.items else null,
+            .sql_nulls = if (native_delivery) null else flags.items,
             .command_tag = "SELECT",
         } };
     }
@@ -2671,15 +2840,35 @@ const QueryBenchBackend = struct {
             if (page.after != null) page.after = try std.fmt.allocPrint(a, "{d}", .{cursor.fixture.offset});
             return page;
         }
+        fn binaryKeys(raw: *anyopaque, a: std.mem.Allocator, wanted: u32) !catalog.Page {
+            const cursor: *@This() = @ptrCast(@alignCast(raw));
+            const state = &cursor.fixture;
+            const rows = try a.alloc(catalog.Row, @min(wanted, 4, state.count - state.offset));
+            const layout = try catalog.Row.TypedLayout.init(a, &.{ "n", "notes" });
+            for (rows) |*row| {
+                const data = try a.alloc(u8, 60 * 1024);
+                @memset(data, 0xab);
+                std.mem.writeInt(u64, data[0..8], state.offset, .little);
+                const binary: @import("bytea_value.zig").Value = .{ .bytes = data };
+                row.* = try catalog.Row.fromDatums(a, "id", layout, &.{
+                    catalog.Row.Cell.fromJson(.{ .integer = @intCast(state.offset) }),
+                    catalog.Row.Cell.typedBytes(&binary),
+                });
+                state.offset += 1;
+            }
+            return .{ .rows = rows, .after = if (state.offset < state.count) try std.fmt.allocPrint(a, "{d}", .{state.offset}) else null };
+        }
         fn close(raw: *anyopaque) void {
             const cursor: *@This() = @ptrCast(@alignCast(raw));
             cursor.a.destroy(cursor);
         }
     };
-    fn wideOpen(raw: *anyopaque, a: std.mem.Allocator, _: catalog.Table, _: catalog.Scan) !?catalog.Cursor {
+    fn wideOpen(raw: *anyopaque, a: std.mem.Allocator, table: catalog.Table, _: catalog.Scan) !?catalog.Cursor {
         const owner = try a.create(Wide);
         const fixture: *QueryBenchBackend = @ptrCast(@alignCast(raw));
         owner.* = .{ .a = a, .fixture = .{ .count = fixture.wide_rows } };
+        if (table.columns.len == 2 and table.columns[1].type == .bytea)
+            return .{ .ptr = owner, .next = Wide.binaryKeys, .close = Wide.close };
         return .{ .ptr = owner, .next = Wide.next, .next_columns = Wide.columns, .close = Wide.close, .estimated_rows = 100000 };
     }
     const Statement = struct {
@@ -2822,12 +3011,169 @@ test "SQL streaming relational columns preserve successful prefixes before resid
     }
 }
 
+test "managed join stars omit protected operands and merged keys but retain explicit binary output" {
+    const a = std.testing.allocator;
+    var fixture: QueryBenchBackend = .{ .wide_rows = 2 };
+    var backend = Fixture.backend(undefined);
+    var vt = backend.vtable.*;
+    vt.resolve = struct {
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            const native = std.mem.eql(u8, name.table, "labels");
+            return .{
+                .id = if (native) 2 else 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .managed_relational = if (native) null else .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .managed_natural_peer_id = if (native) null else 1,
+                .managed_private_projections = if (native) &.{} else &.{"notes"},
+                .columns = if (std.mem.eql(u8, name.table, "private_only")) &.{
+                    .{ .name = "notes", .path = "notes", .type = .bytea },
+                } else &.{
+                    .{ .name = "n", .path = "n", .type = .integer },
+                    .{ .name = "notes", .path = "notes", .type = .bytea },
+                },
+            };
+        }
+    }.resolve;
+    vt.open_scan = QueryBenchBackend.wideOpen;
+    vt.open_statement = QueryBenchBackend.wideStatement;
+    vt.checkpoint = QueryBenchBackend.check;
+    backend.ptr = &fixture;
+    backend.vtable = &vt;
+    backend.execution_io = std.testing.io;
+    backend.pinned_statement_snapshot = true;
+    for ([_][]const u8{
+        "SELECT * FROM private_only a JOIN private_only b USING (notes)",
+        "SELECT a.* FROM private_only a JOIN docs b ON a.notes = b.notes",
+    }) |sql| {
+        var compiled = try compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        try std.testing.expectError(error.UndefinedColumn, Stream.open(a, backend, &compiled, &.{}, .{}));
+    }
+    const Case = struct { sql: []const u8, columns: []const []const u8 };
+    for ([_]Case{
+        .{ .sql = "SELECT * FROM docs a JOIN docs b ON a.notes = b.notes", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT a.*, b.* FROM docs a JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT * FROM docs a NATURAL JOIN docs b", .columns = &.{"n"} },
+        .{ .sql = "SELECT * FROM labels a FULL JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT * FROM docs a LEFT JOIN labels b USING (notes)", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT a.*, b.* FROM labels a JOIN docs b USING (notes)", .columns = &.{ "n", "notes", "n" } },
+        .{ .sql = "SELECT a.*, b.notes FROM docs a JOIN docs b ON a.notes = b.notes", .columns = &.{ "n", "notes" } },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var compiled = try compiler.compile(a, case.sql, .{});
+        defer compiled.deinit();
+        const stream = (try Stream.open(a, backend, &compiled, &.{}, .{})).?;
+        defer stream.close();
+        var page = try stream.nextBatch(4);
+        defer page.deinit();
+        try std.testing.expectEqual(case.columns.len, page.columns.len);
+        try std.testing.expectEqual(2, page.values.len());
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        for (case.columns, page.columns, 0..) |expected, column, i| {
+            try std.testing.expectEqualStrings(expected, column.name);
+            const cell = try page.values.cell(arena.allocator(), 0, i);
+            if (std.mem.eql(u8, expected, "notes")) {
+                try std.testing.expectEqual(60 * 1024, cell.bytes().?.len);
+            } else try std.testing.expect(cell.value == .integer);
+        }
+    }
+}
+
+test "protected spill joins wide hidden binary keys within a smaller transport budget" {
+    try checkBinaryKeySpill(false);
+}
+
+test "protected spill retains matched flags for full outer join output" {
+    try checkBinaryKeySpill(true);
+}
+
+fn checkBinaryKeySpill(outer: bool) !void {
+    const a = std.testing.allocator;
+    var fixture: QueryBenchBackend = .{ .wide_rows = 96 };
+    var backend = Fixture.backend(undefined);
+    var vt = backend.vtable.*;
+    vt.resolve = struct {
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, _: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            return .{ .id = 1, .physical_name = "docs", .schema_version = 1, .managed_private_projections = &.{"notes"}, .columns = &.{
+                .{ .name = "n", .path = "n", .type = .integer },
+                .{ .name = "notes", .path = "notes", .type = .bytea },
+            } };
+        }
+    }.resolve;
+    vt.open_scan = QueryBenchBackend.wideOpen;
+    vt.open_statement = QueryBenchBackend.wideStatement;
+    vt.checkpoint = QueryBenchBackend.check;
+    backend.ptr = &fixture;
+    backend.vtable = &vt;
+    backend.execution_io = std.testing.io;
+    backend.pinned_statement_snapshot = true;
+    const sql = if (outer)
+        "SELECT a.n, b.n FROM docs a FULL OUTER JOIN docs b ON a.notes = b.notes AND a.n <> 7"
+    else
+        "SELECT a.n, b.n FROM docs a JOIN docs b ON a.notes = b.notes";
+    var compiled = try compiler.compile(a, sql, .{});
+    defer compiled.deinit();
+    var transport: @import("memory_budget.zig") = .{ .backing = a, .limit = 16 << 20 };
+    const stream = (try Stream.open(transport.allocator(), backend, &compiled, &.{}, .{ .execution_batch_rows = 8, .page_rows = 8 })).?;
+    defer stream.close();
+    var seen: [96]bool = @splat(false);
+    var build_writes: ?u64 = null;
+    var unmatched: [2]bool = @splat(false);
+    while (true) {
+        var page = try stream.next(32);
+        defer page.deinit();
+        // Only an outer join that emits unmatched build rows needs
+        // to rewrite authenticated pages while probing.
+        const writes = stream.stream_manager.?.write_calls;
+        if (!outer) if (build_writes) |first| try std.testing.expectEqual(first, writes);
+        build_writes = writes;
+        for (page.output.rows) |row| {
+            if (outer and (row[0] == .null or row[1] == .null)) {
+                const side: usize = if (row[0] == .null) 1 else 0;
+                try std.testing.expectEqual(7, row[side].integer);
+                try std.testing.expect(!unmatched[side]);
+                unmatched[side] = true;
+                continue;
+            }
+            try std.testing.expectEqual(row[0].integer, row[1].integer);
+            const key: usize = @intCast(row[0].integer);
+            try std.testing.expect(!seen[key]);
+            seen[key] = true;
+        }
+        if (page.exhausted) break;
+    }
+    if (outer) {
+        try std.testing.expect(unmatched[0] and unmatched[1]);
+        try std.testing.expect(!seen[7]);
+        seen[7] = true;
+    }
+    try std.testing.expect(std.mem.allEqual(bool, &seen, true));
+    try std.testing.expect(stream.stream_manager.?.written_bytes != 0);
+}
+
 test "SQL streaming joins own bounded spill state through paged delivery" {
+    try checkWideSpill(false);
+}
+
+test "protected spill streaming joins encrypt pages under a shared quota" {
+    try checkWideSpill(true);
+}
+
+fn checkWideSpill(protected: bool) !void {
     const a = std.testing.allocator;
     var fixture: QueryBenchBackend = .{ .wide_rows = 8000 };
     var backend = Fixture.backend(undefined);
     var vtable = backend.vtable.*;
-    vtable.resolve = QueryBenchBackend.wideResolve;
+    const Protected = struct {
+        fn resolve(raw: *anyopaque, alloc: std.mem.Allocator, name: @import("ast.zig").Name, action: catalog.Action) !catalog.Table {
+            var table = try QueryBenchBackend.wideResolve(raw, alloc, name, action);
+            table.managed_private_projections = &.{"c1"};
+            return table;
+        }
+    };
+    vtable.resolve = if (protected) Protected.resolve else QueryBenchBackend.wideResolve;
     vtable.open_scan = QueryBenchBackend.wideOpen;
     vtable.open_statement = QueryBenchBackend.wideStatement;
     vtable.checkpoint = QueryBenchBackend.check;
@@ -2835,11 +3181,53 @@ test "SQL streaming joins own bounded spill state through paged delivery" {
     backend.vtable = &vtable;
     backend.execution_io = std.testing.io;
     backend.pinned_statement_snapshot = true;
-    var compiled = try compiler.compile(a, "SELECT a.n, a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, b.n, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7 FROM docs a JOIN docs b ON a.n = b.n", .{});
+    var parent: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = QueryBenchBackend.check };
+    defer parent.deinit();
+    if (protected) backend.spill_manager = &parent;
+    if (protected) {
+        var ordered = try compiler.compile(a, "SELECT a.n FROM docs a JOIN docs b ON a.c1 = b.c1 ORDER BY a.n DESC", .{});
+        defer ordered.deinit();
+        try std.testing.expect(try Stream.open(a, backend, &ordered, &.{}, .{ .spill_bytes = 0 }) == null);
+        const sorted = (try Stream.open(a, backend, &ordered, &.{}, .{ .retained_bytes = 4 * 1024 * 1024 })).?;
+        defer sorted.close();
+        const spool = sorted.spool.?;
+        try std.testing.expect(sorted.budget.erase_on_free);
+        try std.testing.expect(spool.shared == null);
+        try std.testing.expect(spool.manager.quota_parent == &parent);
+        try std.testing.expect(spool.manager.written_bytes > 0);
+        var remaining: i64 = 8000;
+        while (true) {
+            var page = try sorted.next(137);
+            defer page.deinit();
+            for (page.output.rows) |row| {
+                remaining -= 1;
+                try std.testing.expectEqual(remaining, row[0].integer);
+            }
+            if (page.exhausted) break;
+        }
+        try std.testing.expectEqual(@as(i64, 0), remaining);
+    }
+    // The protected key is deliberately absent from the result.
+    const query = if (protected)
+        "SELECT a.n, b.n FROM docs a JOIN docs b ON a.c1 = b.c1"
+    else
+        "SELECT a.n, a.c1, a.c2, a.c3, a.c4, a.c5, a.c6, a.c7, b.n, b.c1, b.c2, b.c3, b.c4, b.c5, b.c6, b.c7 FROM docs a JOIN docs b ON a.n = b.n";
+    var compiled = try compiler.compile(a, query, .{});
     defer compiled.deinit();
+    if (protected) {
+        const blocked = (try Stream.open(a, backend, &compiled, &.{}, .{ .spill_bytes = 0 })).?;
+        defer blocked.close();
+        try std.testing.expect(blocked.stream_manager == null);
+        try std.testing.expect(blocked.context.spill == null);
+        try std.testing.expect(blocked.context.backend.spill_manager == null);
+    }
     const stream = (try Stream.open(a, backend, &compiled, &.{}, .{ .retained_bytes = 2 * 1024 * 1024 })).?;
     defer stream.close();
     try std.testing.expect(stream.stream_manager != null);
+    if (protected) {
+        try std.testing.expect(stream.budget.erase_on_free);
+        try std.testing.expect(stream.stream_manager.?.quota_parent == &parent);
+    }
     var count: usize = 0;
     var checksum: i64 = 0;
     while (true) {
@@ -3266,4 +3654,41 @@ test "index alias SQL attribution detaches when streaming declines" {
     defer compiled.deinit();
     try std.testing.expect((try Stream.open(a, backend, &compiled, &.{}, .{})) == null);
     try std.testing.expect(host.bound == null);
+}
+
+test "protected spill ordinary SQL spools encrypt before delivery under host and statement quotas" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |hosted| {
+        var fixture: Fixture = .{ .count = 4 };
+        var backend = fixture.backend();
+        var parent: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = Fixture.checkpoint, .compression = .none };
+        defer parent.deinit();
+        if (hosted) backend.spill_manager = &parent else backend.execution_io = std.testing.io;
+        const marker = "ordinary-private-value-1234567890";
+        var compiled = try compiler.compile(a, "SELECT '" ++ marker ++ "', count(*) FROM docs GROUP BY n", .{});
+        defer compiled.deinit();
+        try std.testing.expect(runtime.statementSpill(a, backend, .{ .spill_bytes = 0 }) == null);
+        {
+            const stream = (try Stream.open(a, backend, &compiled, &.{}, .{ .spill_bytes = 65536 })).?;
+            defer stream.close();
+            const spool = stream.spool.?;
+            try std.testing.expect(spool.shared == null);
+            try std.testing.expectEqual(65536, spool.manager.max_bytes);
+            // Force the small result out of its in-memory append buffer.
+            try spool.rows.seal();
+            if (hosted) try std.testing.expect(spool.manager.quota_parent == &parent and parent.live_bytes != 0);
+            const file = &spool.rows.file;
+            try std.testing.expect(file.protectionBytes() != 0);
+            const raw = try a.alloc(u8, @intCast(file.size));
+            defer a.free(raw);
+            try std.testing.expectEqual(raw.len, try file.file.readPositionalAll(std.testing.io, raw, 0));
+            try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+            var page = try stream.next(4);
+            defer page.deinit();
+            try std.testing.expectEqual(4, page.output.rows.len);
+            for (page.output.rows) |row| try std.testing.expectEqualStrings(marker, row[0].string);
+        }
+        try std.testing.expectEqual(0, parent.live_bytes);
+        try std.testing.expectEqual(0, parent.files);
+    }
 }

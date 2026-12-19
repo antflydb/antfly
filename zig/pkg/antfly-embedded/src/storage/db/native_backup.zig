@@ -26,6 +26,8 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const native_artifact_sink = @import("../native_artifact_sink.zig");
 const lsm_backend = @import("../lsm_backend/mod.zig");
+const wal_checkpoint = @import("../lsm_backend/wal_checkpoint.zig");
+const directory_key = @import("../../common/directory_key.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -39,7 +41,7 @@ pub const manifest_file_name = "native-generation.json";
 const indexes_directory_name = "indexes";
 const applied_checkpoint_file_name = "derived_apply.checkpoint";
 const repair_checkpoint_file_name = "index_repair.checkpoint";
-const primary_lsm_directory_name = "primary-lsm";
+pub const primary_lsm_directory_name = "primary-lsm";
 pub const max_manifest_bytes: usize = 16 * 1024 * 1024;
 const max_artifacts: usize = 1_000_000;
 
@@ -66,6 +68,14 @@ pub const ProjectionArtifactState = enum {
     complete,
     repair_required,
 };
+
+pub const writeHistoricalRestorePrimary = @import("managed_primary_transfer.zig").writeHistoricalRestore;
+pub const writeUnpublishedManagedPrimary = @import("managed_primary_transfer.zig").writeUnpublished;
+pub const enrollPinnedPrimary = @import("managed_primary_transfer.zig").enrollPinnedPrimary;
+pub const PortablePrimary = @import("managed_primary_transfer.zig").PortablePrimary;
+pub const republishManagedPrimary = @import("managed_primary_transfer.zig").republish;
+pub const verifyManagedPrimaryCheckpoint = @import("managed_primary_transfer.zig").verifyCheckpoint;
+pub const verifyManagedIndexCheckpoint = @import("managed_primary_transfer.zig").verifyIndexCheckpoint;
 
 pub const Origin = @import("native_backup_origin.zig").Origin;
 pub const InstalledOrigin = @import("native_backup_origin.zig").Installation;
@@ -204,6 +214,7 @@ pub const LoadedManifest = struct {
 /// occurs only after mutation admission reopens.
 pub const ExplicitPinSpec = struct {
     relative_path: []const u8,
+    expected_immutable_file: ?lsm_backend.storage_io.NativeFileIdentity = null,
     source: union(enum) {
         immutable_file: []const u8,
         committed_prefix: struct {
@@ -550,7 +561,9 @@ pub fn pinExplicitArtifacts(
             .immutable_file => |source_path| blk: {
                 const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ pin_root, relative });
                 pinned_path = path;
-                break :blk .{ .pinned_file = .{ .path = path, .stat = try pinArtifactFile(io, source_path, path) } };
+                const stat = try pinArtifactFile(io, source_path, path);
+                if (spec.expected_immutable_file) |expected| try expected.verifyLink(io, path);
+                break :blk .{ .pinned_file = .{ .path = path, .stat = stat } };
             },
             .committed_prefix => |prefix| blk: {
                 const reader = try prefix.storage.beginStableSequentialRead(alloc, prefix.path);
@@ -842,13 +855,15 @@ fn writeManifestFromArtifacts(
             .projection_name = artifact.projection_name,
         };
     }
-    const encoded = try std.json.Stringify.valueAlloc(alloc, Manifest{
+    const manifest = Manifest{
         .format_version = format_version,
         .capture_target_sequence = capture_target_sequence,
         .artifacts = manifest_artifacts,
         .projections = projections,
         .primary = primary,
-    }, .{});
+    };
+    try validatePrimaryInventory(&manifest);
+    const encoded = try std.json.Stringify.valueAlloc(alloc, manifest, .{});
     defer alloc.free(encoded);
     try ensureActive(cancellation);
     if (encoded.len > max_manifest_bytes) return error.NativeBackupManifestTooLarge;
@@ -938,7 +953,7 @@ pub fn validateAndMaterializeWithCancellation(
         defer alloc.free(source);
         const destination = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ destination_root, artifact.install_path });
         defer alloc.free(destination);
-        _ = try copyFileDurableCancellable(io, source, destination, cancellation);
+        _ = try copyArtifact(io, source, destination, cancellation, null, artifact);
     }
     return loaded;
 }
@@ -1009,6 +1024,12 @@ pub fn parseManifestBytes(alloc: Allocator, raw: []const u8) !LoadedManifest {
     for (manifest.projections) |projection| {
         if (projection.artifact_state == .repair_required)
             try loaded.invalidateProjection(projection.name, .capture_repair_required);
+        // Installing half a graph would turn the missing side into an
+        // apparently empty store. Rebuild the pair from the primary instead.
+        if (wal_checkpoint.isManagedVersion(manifest.primary.artifact_version) and
+            projection.artifact_state == .complete and std.mem.eql(u8, projection.kind, "graph") and
+            !hasGraphCheckpoints(manifest, projection.name))
+            try loaded.invalidateProjection(projection.name, .missing_artifact);
         // Released v3 captures have neither current full-text provenance nor
         // native dense physical generations. Admit their authenticated primary
         // image and let the existing durable restore repair rebuild these
@@ -1121,7 +1142,9 @@ fn validatePrimary(primary: Primary) !void {
     const supported = (std.mem.eql(u8, primary.artifact_format, "antfly-kv-stream") and
         primary.artifact_version == 2) or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
-            primary.artifact_version == 1);
+            primary.artifact_version >= 1 and
+            primary.artifact_version <= wal_checkpoint.directory_aes_version and
+            primary.artifact_version != wal_checkpoint.prerelease_directory_version);
     if (!supported or primary.source_backend.len == 0 or
         (std.mem.eql(u8, primary.artifact_format, "antfly-lsm-checkpoint") and
             !std.mem.eql(u8, primary.source_backend, "lsm")))
@@ -1130,10 +1153,28 @@ fn validatePrimary(primary: Primary) !void {
     }
 }
 
+pub fn isLogical(manifest: *const Manifest) bool {
+    return std.mem.eql(u8, manifest.primary.artifact_format, "antfly-kv-stream");
+}
+
+pub fn isSourceVectorPath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "source-vectors/");
+}
+
+pub fn hasSourceVectors(manifest: *const Manifest) bool {
+    for (manifest.artifacts) |artifact| {
+        if (isSourceVectorPath(artifact.path)) return true;
+    }
+    return false;
+}
+
 fn validatePrimaryInventory(manifest: *const Manifest) !void {
     const physical = std.mem.eql(u8, manifest.primary.artifact_format, "antfly-lsm-checkpoint");
     const has_store = manifestContainsArtifact(manifest, "store.bin");
     const has_lsm_manifest = manifestContainsArtifact(manifest, primary_lsm_directory_name ++ "/manifest.bin");
+    const key_path = primary_lsm_directory_name ++ "/" ++ directory_key.basename;
+    const managed = physical and wal_checkpoint.isManagedVersion(manifest.primary.artifact_version);
+    if (manifestContainsArtifact(manifest, key_path) != managed) return error.InvalidNativeBackupManifest;
     if (physical) {
         if (has_store or !has_lsm_manifest) return error.InvalidNativeBackupManifest;
     } else if (!has_store or has_lsm_manifest) {
@@ -1142,9 +1183,39 @@ fn validatePrimaryInventory(manifest: *const Manifest) !void {
 
     for (manifest.artifacts) |artifact| {
         if (!std.mem.startsWith(u8, artifact.path, primary_lsm_directory_name ++ "/")) continue;
+        if (std.mem.eql(u8, artifact.path, key_path)) {
+            if (artifact.size_bytes == 0 or artifact.size_bytes > directory_key.max_envelope_bytes) return error.InvalidNativeBackupManifest;
+            continue;
+        }
         if (!physical or !validLsmCheckpointArtifactPath(artifact.path))
             return error.InvalidNativeBackupManifest;
     }
+}
+
+test "directory native checkpoint inventory requires the bounded wrapped key for managed versions" {
+    var files = [_]Artifact{
+        .{ .path = "primary-lsm/" ++ directory_key.basename, .role = .primary, .size_bytes = 256, .sha256 = "", .projection_name = "" },
+        .{ .path = "primary-lsm/manifest.bin", .role = .primary, .size_bytes = 128, .sha256 = "", .projection_name = "" },
+    };
+    var manifest = Manifest{ .format_version = format_version, .capture_target_sequence = 0, .artifacts = &files, .projections = &.{}, .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_directory_version } };
+    try validatePrimaryInventory(&manifest);
+    files[0].size_bytes = directory_key.max_envelope_bytes + 1;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
+    files[0].size_bytes = 256;
+    manifest.artifacts = files[1..];
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
+    manifest.primary.artifact_version = 1;
+    try validatePrimary(manifest.primary);
+    try validatePrimaryInventory(&manifest);
+    manifest.primary.artifact_version = wal_checkpoint.prerelease_directory_version;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimary(manifest.primary));
+    manifest.primary.artifact_version = 4;
+    try validatePrimaryInventory(&manifest);
+    manifest.primary.artifact_version = wal_checkpoint.directory_aes_version;
+    try validatePrimary(manifest.primary);
+    try validatePrimaryInventory(&manifest);
+    manifest.artifacts = &files;
+    try std.testing.expectError(error.InvalidNativeBackupManifest, validatePrimaryInventory(&manifest));
 }
 
 fn validLsmCheckpointArtifactPath(path: []const u8) bool {
@@ -1298,6 +1369,384 @@ fn findProjectionIndex(projections: []const Projection, name: []const u8) ?usize
     return null;
 }
 
+const WalFrames = @import("../protected_vector_wal.zig");
+
+pub const ProjectionCiphers = struct {
+    aes256_gcm_artifacts: u64 = 0,
+    chacha20_poly1305_artifacts: u64 = 0,
+    xchacha20_poly1305_artifacts: u64 = 0,
+    wal_extents: u64 = 0,
+    wal_ciphers: WalFrames.CipherCounts = .{},
+    cipher_free_controls: u64 = 0,
+
+    pub fn total(self: ProjectionCiphers) u64 {
+        return self.aes256_gcm_artifacts + self.chacha20_poly1305_artifacts + self.xchacha20_poly1305_artifacts +
+            self.wal_extents + self.cipher_free_controls;
+    }
+
+    fn addControl(self: *ProjectionCiphers, control: WalFrames.VerifiedControl) void {
+        switch (control.suite) {
+            .aes256_gcm => self.aes256_gcm_artifacts += 1,
+            .xchacha20_poly1305 => self.xchacha20_poly1305_artifacts += 1,
+        }
+    }
+
+    fn addWal(self: *ProjectionCiphers, counts: WalFrames.CipherCounts) void {
+        self.wal_extents += 1;
+        self.wal_ciphers.aes256_gcm_records += counts.aes256_gcm_records;
+        self.wal_ciphers.xchacha20_poly1305_records += counts.xchacha20_poly1305_records;
+    }
+
+    fn addRun(self: *ProjectionCiphers, suite: @import("../lsm_backend/run_cipher.zig").Suite) void {
+        switch (suite) {
+            .aes_256_gcm => self.aes256_gcm_artifacts += 1,
+            .chacha20_poly1305 => self.chacha20_poly1305_artifacts += 1,
+        }
+    }
+
+    fn addCheckpoint(self: *ProjectionCiphers, checkpoint: @import("managed_primary_transfer.zig").CipherInventory) void {
+        self.aes256_gcm_artifacts += checkpoint.aes256_gcm_runs;
+        self.chacha20_poly1305_artifacts += checkpoint.chacha20_poly1305_runs;
+        if (std.mem.eql(u8, checkpoint.manifest_cipher, "aes256-gcm")) {
+            self.aes256_gcm_artifacts += 1;
+        } else {
+            self.xchacha20_poly1305_artifacts += 1;
+        }
+    }
+};
+
+const IndexLsmScope = @import("../lsm_backend/wal_cipher.zig").IndexLsmScope;
+const graph_checkpoints = [_]struct { path: []const u8, scope: IndexLsmScope }{
+    .{ .path = "forward/manifest.bin", .scope = .graph_forward },
+    .{ .path = "reverse/manifest.bin", .scope = .graph_reverse },
+};
+
+fn hasGraphCheckpoints(snapshot: *const Manifest, name: []const u8) bool {
+    // The validated artifact inventory is sorted and names are at most 255 bytes.
+    var path: ["indexes/".len + 255 + "/forward/manifest.bin".len]u8 = undefined;
+    inline for (graph_checkpoints) |entry| {
+        const required = std.fmt.bufPrint(&path, "indexes/{s}/" ++ entry.path, .{name}) catch return false;
+        const artifact = findArtifact(snapshot, required) orelse return false;
+        if (artifact.role != .projection or !std.mem.eql(u8, artifact.projection_name, name)) return false;
+    }
+    return true;
+}
+
+const ProjectionArtifactPath = struct {
+    rest: []const u8,
+    projection: Projection,
+
+    fn parse(artifact: Artifact, projections: []const Projection) ?ProjectionArtifactPath {
+        if (artifact.role != .projection) return null;
+        const idx = findProjectionIndex(projections, artifact.projection_name) orelse return null;
+        const projection = projections[idx];
+        if (projection.artifact_state != .complete) return null;
+        if (!std.mem.startsWith(u8, artifact.path, "indexes/")) return null;
+        const suffix = artifact.path["indexes/".len..];
+        if (suffix.len <= projection.name.len or !std.mem.startsWith(u8, suffix, projection.name) or
+            suffix[projection.name.len] != '/') return null;
+        return .{ .rest = suffix[projection.name.len + 1 ..], .projection = projection };
+    }
+
+    fn checkpointScope(self: ProjectionArtifactPath) ?IndexLsmScope {
+        if (std.mem.eql(u8, self.projection.kind, "full_text")) {
+            if (std.mem.eql(u8, self.rest, "index/manifest.bin")) return .text_catalog;
+            if (std.mem.eql(u8, self.rest, "wal/manifest.bin")) return .text_wal;
+        }
+        if (std.mem.eql(u8, self.projection.kind, "graph")) {
+            inline for (graph_checkpoints) |entry| {
+                if (std.mem.eql(u8, self.rest, entry.path)) return entry.scope;
+            }
+        }
+        if (!std.mem.eql(u8, self.rest, "manifest.bin")) return null;
+        if (std.mem.eql(u8, self.projection.kind, "sparse_vector")) return .sparse;
+        if (std.mem.eql(u8, self.projection.kind, "dense_vector")) return .hbc_compatibility;
+        return null;
+    }
+};
+
+fn numberedArtifact(path: []const u8, prefix: []const u8, suffix: []const u8) ?u64 {
+    if (path.len <= prefix.len + suffix.len or !std.mem.startsWith(u8, path, prefix) or
+        !std.mem.endsWith(u8, path, suffix)) return null;
+    const digits = path[prefix.len .. path.len - suffix.len];
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return null;
+    return std.fmt.parseUnsigned(u64, digits, 10) catch null;
+}
+
+const ArtifactCipher = @import("../lsm_backend/run_cipher.zig");
+const DirectoryProtection = @import("../lsm_backend/wal_cipher.zig").Protection;
+const PostingScope = @import("../protected_posting_segment.zig").Scope;
+
+const AuditTree = @import("native_audit_tree.zig").Tree;
+
+fn inspectArtifactRun(tree: AuditTree, artifact: Artifact, key: *const ArtifactCipher.Protection, id: u64) !ArtifactCipher.Suite {
+    var source = try tree.open(artifact.path);
+    defer source.close();
+    if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+    var reader = try ArtifactCipher.Reader.open(source, key, id);
+    defer reader.deinit();
+    return reader.suite;
+}
+
+fn verifyPostingAuthority(tree: AuditTree, artifact: Artifact, scope: PostingScope) !void {
+    const posting = @import("../posting_segment_store.zig");
+    const expected = posting.authorityReceipt(scope);
+    var actual: [32]u8 = undefined;
+    if (expected.length != actual.len or artifact.size_bytes != actual.len) return error.BackupArtifactIntegrityMismatch;
+    var source = try tree.open(artifact.path);
+    defer source.close();
+    if (source.len() != actual.len) return error.BackupArtifactIntegrityMismatch;
+    try source.readInto(0, &actual);
+    if (!std.crypto.timing_safe.eql([32]u8, expected.data, actual)) return error.BackupArtifactIntegrityMismatch;
+}
+
+fn inspectVectorBlock(tree: AuditTree, artifact: Artifact, parent: *const DirectoryProtection, prefix: []const u8) !?ArtifactCipher.Suite {
+    if (!std.mem.startsWith(u8, artifact.path, prefix)) return null;
+    const name = artifact.path[prefix.len..];
+    const separator = std.mem.indexOfScalar(u8, name, '-') orelse return null;
+    const generation = numberedArtifact(name[0..separator], "", "") orelse return null;
+    const shard_id = std.math.cast(u32, numberedArtifact(name[separator + 1 ..], "", ".afvb") orelse return null) orelse return null;
+    var scope = @import("../protected_vector_block.zig").shardScope(parent, shard_id);
+    defer scope.deinit();
+    const key = if (scope.runs) |*protection| protection else return error.InvalidNativeBackupManifest;
+    return try inspectArtifactRun(tree, artifact, key, generation);
+}
+
+const ArchivedWalAudit = struct {
+    alloc: Allocator,
+    tree: AuditTree,
+    snapshot: *const Manifest,
+    cancellation: CancellationToken,
+    result: *ProjectionCiphers,
+
+    fn readControl(self: ArchivedWalAudit, artifact: Artifact, max_plain_bytes: usize) ![]u8 {
+        if (artifact.size_bytes > max_plain_bytes + WalFrames.manifest_overhead) return error.InvalidNativeBackupManifest;
+        var source = try self.tree.open(artifact.path);
+        defer source.close();
+        if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        const bytes = try self.alloc.alloc(u8, @intCast(source.len()));
+        errdefer self.alloc.free(bytes);
+        try source.readInto(0, bytes);
+        return bytes;
+    }
+
+    fn verifyExtent(self: ArchivedWalAudit, directory: []const u8, scope: *const DirectoryProtection, generation: u64, bytes: u64, comptime suffix: []const u8, comptime magic: *const [4]u8) !void {
+        const path = try std.fmt.allocPrint(self.alloc, "{s}/wal-{d}" ++ suffix, .{ directory, generation });
+        defer self.alloc.free(path);
+        const artifact = findArtifact(self.snapshot, path) orelse {
+            if (bytes == 0) return;
+            return error.BackupArtifactMissing;
+        };
+        var source = try self.tree.open(path);
+        defer source.close();
+        if (source.len() != artifact.size_bytes) return error.BackupArtifactIntegrityMismatch;
+        const committed = std.math.cast(usize, bytes) orelse return error.BackupInputLimitExceeded;
+        self.result.addWal(try WalFrames.inspectSourceCiphers(
+            self.alloc,
+            scope,
+            source,
+            generation,
+            committed,
+            magic,
+            self.cancellation,
+        ));
+    }
+
+    fn verifyVector(self: ArchivedWalAudit, artifact: Artifact, owner: *const DirectoryProtection) !void {
+        const bytes = try self.readControl(artifact, WalFrames.max_vector_manifest_bytes);
+        defer self.alloc.free(bytes);
+        defer std.crypto.secureZero(u8, bytes);
+        const control = try WalFrames.inspectManifest(owner, bytes);
+        var decoded = try @import("antfly_vectorindex").vector_block_manifest.decodeAlloc(self.alloc, control.payload);
+        defer decoded.deinit(self.alloc);
+        const manifest = &decoded.manifest;
+        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        var wal = WalFrames.vectorScope(owner);
+        defer wal.deinit();
+        for (manifest.sealed_wals.slice()) |extent| {
+            try self.verifyExtent(directory, &wal, extent.generation, extent.committed_bytes, ".afvw", WalFrames.frame_magic);
+        }
+        const active = manifest.wal_committed_bytes - try manifest.sealed_wals.bytes();
+        try self.verifyExtent(directory, &wal, manifest.wal_generation, active, ".afvw", WalFrames.frame_magic);
+        self.result.addControl(control);
+    }
+
+    fn verifyPosting(self: ArchivedWalAudit, artifact: Artifact, wal: *const DirectoryProtection) !void {
+        const Checkpoint = @import("antfly_vectorindex").posting_wal.Checkpoint;
+        const bytes = try self.readControl(artifact, Checkpoint.encoded_len);
+        defer self.alloc.free(bytes);
+        defer std.crypto.secureZero(u8, bytes);
+        var key = WalFrames.postingControlScope(wal);
+        defer key.deinit();
+        const control = try WalFrames.inspectControl(&key, bytes, WalFrames.posting_manifest_magic);
+        const checkpoint = try Checkpoint.decode(control.payload);
+        if (checkpoint.wal_generation == 0) return error.InvalidNativeBackupManifest;
+        const directory = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+        for (checkpoint.sealed_wals[0..checkpoint.sealed_wal_count]) |extent| {
+            try self.verifyExtent(directory, wal, extent.generation, extent.committed_bytes, ".afpw", WalFrames.posting_frame_magic);
+        }
+        const active = checkpoint.wal_committed_bytes - checkpoint.sealedWalBytes();
+        try self.verifyExtent(directory, wal, checkpoint.wal_generation, active, ".afpw", WalFrames.posting_frame_magic);
+        self.result.addControl(control);
+    }
+};
+
+/// The caller has verified the shard tree against the bundled table manifest.
+/// Use enrolled, per-index scopes to identify the actual archived cipher;
+/// unsupported formats stay outside the classified artifact count.
+pub fn inspectMountedProjectionCiphers(alloc: Allocator, io: Io, root: []const u8, snapshot: *const Manifest, parent: *const DirectoryProtection, cancellation: CancellationToken) !ProjectionCiphers {
+    const directory = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    defer directory.close(io);
+    return inspectProjectionCiphers(.{ .allocator = alloc, .io = io, .root = .{ .directory = directory } }, snapshot, parent, cancellation);
+}
+
+pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, parent: *const DirectoryProtection, cancellation: CancellationToken) !ProjectionCiphers {
+    const alloc = tree.allocator;
+    const io = tree.io;
+    // Repair can recover from a missing direction. Retirement evidence
+    // must still establish the dependencies of the entire retained pair.
+    if (parent.index_format.includes(.graph)) {
+        for (snapshot.projections) |projection| {
+            try ensureActive(cancellation);
+            if (projection.artifact_state == .complete and std.mem.eql(u8, projection.kind, "graph") and
+                !hasGraphCheckpoints(snapshot, projection.name)) return error.InvalidNativeBackupManifest;
+        }
+    }
+    var result: ProjectionCiphers = .{};
+    const wal_audit: ArchivedWalAudit = .{
+        .alloc = alloc,
+        .tree = tree,
+        .snapshot = snapshot,
+        .cancellation = cancellation,
+        .result = &result,
+    };
+    for (snapshot.artifacts) |artifact| {
+        try ensureActive(cancellation);
+        if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_wal) and
+            std.mem.eql(u8, artifact.path, "indexes/vector-blocks/CURRENT"))
+        {
+            try wal_audit.verifyVector(artifact, parent);
+            continue;
+        }
+        if (artifact.role == .primary and std.mem.eql(u8, artifact.path, "source-vectors/CURRENT")) {
+            if (parent.deriveSourceVectors()) |derived| {
+                var scope = derived;
+                defer scope.deinit();
+                try wal_audit.verifyVector(artifact, &scope);
+            }
+            continue;
+        }
+        if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_blocks)) {
+            if (try inspectVectorBlock(tree, artifact, parent, "indexes/vector-blocks/block-")) |suite| result.addRun(suite);
+            continue;
+        }
+        if (artifact.role == .primary and std.mem.startsWith(u8, artifact.path, "source-vectors/block-")) {
+            if (parent.deriveSourceVectors()) |derived| {
+                var scope = derived;
+                defer scope.deinit();
+                if (try inspectVectorBlock(tree, artifact, &scope, "source-vectors/block-")) |suite| result.addRun(suite);
+            }
+            continue;
+        }
+        const path = ProjectionArtifactPath.parse(artifact, snapshot.projections) orelse continue;
+        if (path.checkpointScope()) |scope| {
+            if (!parent.index_format.includes(scope.minimumIndexFormat())) continue;
+            var key = try scope.deriveEnrolled(parent, path.projection.name);
+            defer key.deinit();
+            const relative = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
+            try ensureActive(cancellation);
+            const primary_transfer = @import("managed_primary_transfer.zig");
+            const inventory = switch (tree.root) {
+                .directory => |directory| blk: {
+                    const child = try directory.openDir(io, relative, .{ .iterate = true, .follow_symlinks = false });
+                    defer child.close(io);
+                    break :blk try primary_transfer.inspectCiphersInDirectory(alloc, io, child, &key, cancellation);
+                },
+                .archive => |archive| blk: {
+                    const path_root = try std.fs.path.join(alloc, &.{ archive.path, relative });
+                    defer alloc.free(path_root);
+                    var child = tree;
+                    child.root.archive.path = path_root;
+                    break :blk try primary_transfer.inspectArchivedCiphers(child, &key, cancellation);
+                },
+            };
+            result.addCheckpoint(inventory);
+            continue;
+        }
+        const index_name = path.projection.name;
+        if (std.mem.eql(u8, path.projection.kind, "full_text") and parent.index_format.includes(.text)) {
+            const id = numberedArtifact(path.rest, "segments/", ".seg") orelse continue;
+            const text = @import("../protected_text_segment.zig");
+            var scope = text.directoryMainScope(parent, index_name);
+            defer scope.deinit();
+            var key = text.directorySegmentProtection(&scope);
+            defer key.deinit();
+            result.addRun(try inspectArtifactRun(tree, artifact, &key, id));
+        } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
+            if (std.mem.eql(u8, path.rest, "posting-segments/" ++ @import("../posting_segment_store.zig").authority_name)) {
+                if (parent.index_format.includes(.posting_wal)) {
+                    // AUTHORITY authenticates a fixed marker with a MAC.
+                    try verifyPostingAuthority(tree, artifact, PostingScope.init(parent, index_name));
+                    result.cipher_free_controls += 1;
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, path.rest, "posting-segments/CURRENT")) {
+                if (PostingScope.init(parent, index_name).walOwner()) |derived| {
+                    var scope = derived;
+                    defer scope.deinit();
+                    try wal_audit.verifyPosting(artifact, &scope);
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name) and parent.index_format.includes(.leann)) {
+                var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
+                defer key.deinit();
+                // Standalone and replicated graph writers bind IDs 0 and 1.
+                result.addRun(inspectArtifactRun(tree, artifact, &key, 0) catch |err| switch (err) {
+                    error.AuthenticationFailed => try inspectArtifactRun(tree, artifact, &key, 1),
+                    else => return err,
+                });
+            } else if (parent.index_format.includes(.posting_segments)) {
+                const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
+                var key = PostingScope.init(parent, index_name).derive();
+                defer key.deinit();
+                result.addRun(try inspectArtifactRun(tree, artifact, &key, id));
+            }
+        }
+    }
+    return result;
+}
+
+/// The caller has verified the archive's shard tree and byte count. Recognize
+/// the optional coordinator metadata only when it accounts for the difference
+/// between that count and the declared generation.
+pub fn inspectExportReceipt(alloc: Allocator, io: Io, root: []const u8, manifest: *const Manifest, manifest_bytes: u64, tree_bytes: u64) !bool {
+    const dir = try std.Io.Dir.cwd().openDir(io, root, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    return inspectTreeExportReceipt(.{ .allocator = alloc, .io = io, .root = .{ .directory = dir } }, manifest, manifest_bytes, tree_bytes);
+}
+
+pub fn inspectTreeExportReceipt(tree: AuditTree, manifest: *const Manifest, manifest_bytes: u64, tree_bytes: u64) !bool {
+    const seal = @import("native_backup_seal.zig");
+    if (findArtifact(manifest, seal.export_receipt_name) != null) return false;
+    var source = tree.open(seal.export_receipt_name) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer source.close();
+    var buffer: [seal.max_export_receipt_bytes]u8 = undefined;
+    if (source.len() > buffer.len) return false;
+    const encoded = buffer[0..@intCast(source.len())];
+    try source.readInto(0, encoded);
+    const generation_bytes = try declaredGenerationBytes(manifest, manifest_bytes);
+    seal.validateExportEnvelope(tree.allocator, encoded, generation_bytes, tree_bytes) catch |err| switch (err) {
+        error.BackupArtifactIntegrityMismatch => return false,
+        else => return err,
+    };
+    return true;
+}
+
 fn validateCompleteInventory(
     alloc: Allocator,
     io: Io,
@@ -1327,11 +1776,9 @@ fn validateCompleteInventory(
                     // above and every other undeclared file remains rejected.
                     const receipt_path = try std.fs.path.join(alloc, &.{ root, entry.path });
                     defer alloc.free(receipt_path);
-                    const receipt = try readFileAlloc(alloc, io, receipt_path, 4096);
+                    const receipt = try readFileAlloc(alloc, io, receipt_path, seal.max_export_receipt_bytes);
                     defer alloc.free(receipt);
-                    var generation_bytes = manifest_bytes;
-                    for (manifest.artifacts) |artifact|
-                        generation_bytes = try std.math.add(u64, generation_bytes, artifact.size_bytes);
+                    const generation_bytes = try declaredGenerationBytes(manifest, manifest_bytes);
                     const tree_bytes = try std.math.add(u64, generation_bytes, receipt.len);
                     try seal.validateExportEnvelope(alloc, receipt, generation_bytes, tree_bytes);
                     continue;
@@ -1345,6 +1792,10 @@ fn validateCompleteInventory(
 }
 
 fn manifestContainsArtifact(manifest: *const Manifest, path: []const u8) bool {
+    return findArtifact(manifest, path) != null;
+}
+
+fn findArtifact(manifest: *const Manifest, path: []const u8) ?Artifact {
     var low: usize = 0;
     var high = manifest.artifacts.len;
     while (low < high) {
@@ -1352,10 +1803,10 @@ fn manifestContainsArtifact(manifest: *const Manifest, path: []const u8) bool {
         switch (std.mem.order(u8, manifest.artifacts[mid].path, path)) {
             .lt => low = mid + 1,
             .gt => high = mid,
-            .eq => return true,
+            .eq => return manifest.artifacts[mid],
         }
     }
-    return false;
+    return null;
 }
 
 fn validateRelativePath(path: []const u8) !void {
@@ -1376,21 +1827,23 @@ fn ensureActive(cancellation: CancellationToken) !void {
     if (cancellation.isCancelled()) return error.Canceled;
 }
 
-fn copyFileDurableCancellable(
-    io: Io,
-    source_path: []const u8,
-    destination_path: []const u8,
-    cancellation: CancellationToken,
-) !u64 {
-    return try copyFileDurableCancellableWithSink(io, source_path, destination_path, cancellation, null);
-}
-
 pub fn copyFileDurableCancellableWithSink(
     io: Io,
     source_path: []const u8,
     destination_path: []const u8,
     cancellation: CancellationToken,
     sink: ?native_artifact_sink.Sink,
+) !u64 {
+    return copyArtifact(io, source_path, destination_path, cancellation, sink, null);
+}
+
+fn copyArtifact(
+    io: Io,
+    source_path: []const u8,
+    destination_path: []const u8,
+    cancellation: CancellationToken,
+    sink: ?native_artifact_sink.Sink,
+    expected: ?Artifact,
 ) !u64 {
     if (std.fs.path.dirname(destination_path)) |parent| try fs_paths.createDirPathPortable(io, parent);
     var source = if (std.fs.path.isAbsolute(source_path))
@@ -1400,8 +1853,10 @@ pub fn copyFileDurableCancellableWithSink(
     defer source.close(io);
     const initial = try source.stat(io);
     if (initial.kind != .file) return error.UnsupportedFileType;
+    if (expected) |artifact| if (initial.size != artifact.size_bytes) return error.NativeBackupArtifactIntegrityMismatch;
 
     var destination = try fs_paths.createFilePortable(io, destination_path, .{ .truncate = true });
+    errdefer if (expected != null) std.Io.Dir.cwd().deleteFile(io, destination_path) catch {};
     defer destination.close(io);
     var writer_buffer: [64 * 1024]u8 = undefined;
     var writer = destination.writer(io, &writer_buffer);
@@ -1414,7 +1869,7 @@ pub fn copyFileDurableCancellableWithSink(
         const read = try source.readPositionalAll(io, buffer[0..wanted], offset);
         if (read != wanted) return error.SourceFileChanged;
         try writer.interface.writeAll(buffer[0..read]);
-        hasher.update(buffer[0..read]);
+        if (sink != null or expected != null) hasher.update(buffer[0..read]);
         offset += read;
     }
     try writer.end();
@@ -1422,12 +1877,16 @@ pub fn copyFileDurableCancellableWithSink(
     const final = try source.stat(io);
     if (final.size != initial.size or !std.meta.eql(final.mtime, initial.mtime))
         return error.SourceFileChanged;
-    try destination.sync(io);
-    if (sink) |active| {
-        var digest: [Sha256.digest_length]u8 = undefined;
+    var digest: [Sha256.digest_length]u8 = undefined;
+    if (sink != null or expected != null) {
         hasher.final(&digest);
-        try active.record(destination_path, initial.size, digest);
+        // The copy opens the source again after inventory preflight. Compare
+        // the bytes actually written before accepting the staged artifact.
+        if (expected) |artifact| if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), artifact.sha256))
+            return error.NativeBackupArtifactIntegrityMismatch;
     }
+    try destination.sync(io);
+    if (sink) |active| try active.record(destination_path, initial.size, digest);
     const parent = std.fs.path.dirname(destination_path) orelse if (std.fs.path.isAbsolute(destination_path)) "/" else ".";
     try fs_paths.syncDirPortable(io, parent);
     return initial.size;
@@ -1613,6 +2072,9 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     _ = try writeFileDurable(std.testing.io, segment, "immutable-generation");
     _ = try writeFileDurable(std.testing.io, wal, "committed-uncommitted-tail");
 
+    var mapping = try native_storage.storage().mapFreshImmutableArtifact(alloc, segment, .preserve_cached);
+    defer mapping.deinit();
+    const expected_inode = try lsm_backend.storage_io.mappedFileIdentity(mapping);
     var pinned = try pinExplicitArtifacts(alloc, std.testing.io, pin_root, &.{
         .{
             .relative_path = "indexes/dense/posting-segments/CURRENT",
@@ -1621,6 +2083,7 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
         .{
             .relative_path = "indexes/dense/posting-segments/segment-1.afps",
             .source = .{ .immutable_file = segment },
+            .expected_immutable_file = expected_inode,
         },
         .{
             .relative_path = "indexes/dense/posting-segments/wal-1.afpw",
@@ -1643,6 +2106,14 @@ test "explicit native generation pin keeps immutable files and exact WAL prefix"
     // the selected inode while corpus copying runs outside admission.
     try std.Io.Dir.cwd().deleteFile(std.testing.io, segment);
     _ = try writeFileDurable(std.testing.io, segment, "replacement");
+    const late_pin = try std.fmt.allocPrint(alloc, "{s}/late-pin", .{root});
+    defer alloc.free(late_pin);
+    try std.testing.expectError(error.SourceFileChanged, pinExplicitArtifacts(alloc, std.testing.io, late_pin, &.{.{
+        .relative_path = "indexes/segment",
+        .source = .{ .immutable_file = segment },
+        .expected_immutable_file = expected_inode,
+    }}, .none));
+    try std.testing.expect(!try pathExists(std.testing.io, late_pin));
     try std.Io.Dir.cwd().deleteFile(std.testing.io, wal);
     _ = try writeFileDurable(std.testing.io, wal, "replacement-wal");
     _ = try pinned.materialize(snapshot, .none);
@@ -1928,6 +2399,29 @@ test "native materialization receipts construct the manifest in one corpus pass"
     try std.testing.expectEqualStrings(&expected_hex, loaded.value().artifacts[0].sha256);
 }
 
+test "native restore verifies the artifact digest of the bytes copied into staging" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fs.path.join(a, &.{ root, "source" });
+    defer a.free(source);
+    const destination = try std.fs.path.join(a, &.{ root, "staged" });
+    defer a.free(destination);
+    const payload = "retained bytes";
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(payload, &digest, .{});
+    const sha256 = std.fmt.bytesToHex(digest, .lower);
+    const artifact = Artifact{ .path = "source", .size_bytes = payload.len, .sha256 = &sha256, .role = .primary, .projection_name = "" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = payload });
+    try std.testing.expectEqual(@as(u64, payload.len), try copyArtifact(io, source, destination, .none, null, artifact));
+    try tmp.dir.writeFile(io, .{ .sub_path = "source", .data = "replaced bytes" });
+    try std.testing.expectError(error.NativeBackupArtifactIntegrityMismatch, copyArtifact(io, source, destination, .none, null, artifact));
+    try std.testing.expect(!try pathExists(io, destination));
+}
+
 test "native generation projection inventory is complete and revision exact" {
     const first = Projection{
         .name = "dense_a",
@@ -2081,4 +2575,222 @@ test "native generated pin cleanup removes hardlinks despite pending cancellatio
     const original = try readFileAlloc(alloc, io, source, 64);
     defer alloc.free(original);
     try std.testing.expectEqualStrings("immutable", original);
+}
+
+test "backup preflight binds both graph checkpoints to their index and direction" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const forward = "indexes/links/forward/manifest.bin";
+    const reverse = "indexes/links/reverse/manifest.bin";
+    try tmp.dir.createDirPath(io, "indexes/links/forward");
+    try tmp.dir.createDirPath(io, "indexes/links/reverse");
+    var parent = DirectoryProtection.initForDirectory(io, &@as([32]u8, @splat(8)), @splat(4));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const raw = try @import("../lsm/manifest.zig").encodeAlloc(a, .{ .next_run_id = 1, .runs = &.{} });
+    defer a.free(raw);
+    var outgoing = try IndexLsmScope.graph_forward.deriveEnrolled(&parent, "links");
+    defer outgoing.deinit();
+    outgoing.setWriteSuite(.aes256_gcm);
+    const first = try wal_checkpoint.seal(a, &outgoing, raw);
+    defer a.free(first);
+    var incoming = try IndexLsmScope.graph_reverse.deriveEnrolled(&parent, "links");
+    defer incoming.deinit();
+    incoming.setWriteSuite(.xchacha20_poly1305);
+    const second = try wal_checkpoint.seal(a, &incoming, raw);
+    defer a.free(second);
+    try tmp.dir.writeFile(io, .{ .sub_path = forward, .data = first });
+    try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = second });
+
+    const digest = &@as([64]u8, @splat('0'));
+    const artifacts = [_]Artifact{
+        .{ .path = forward, .install_path = forward, .role = .projection, .projection_name = "links", .size_bytes = first.len, .sha256 = digest },
+        .{ .path = reverse, .install_path = reverse, .role = .projection, .projection_name = "links", .size_bytes = second.len, .sha256 = digest },
+        .{ .path = "primary-lsm/directory.key", .install_path = "directory.key", .role = .primary, .projection_name = "", .size_bytes = 256, .sha256 = digest },
+        .{ .path = "primary-lsm/manifest.bin", .install_path = "manifest.bin", .role = .primary, .projection_name = "", .size_bytes = 128, .sha256 = digest },
+    };
+    var snapshot: Manifest = .{
+        .format_version = format_version,
+        .capture_target_sequence = 7,
+        .artifacts = &artifacts,
+        .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = wal_checkpoint.managed_directory_version },
+        .projections = &.{.{
+            .name = "links",
+            .kind = "graph",
+            .config_hash = 1,
+            .coverage_generation = 1,
+            .checkpoint_generation = 1,
+            .applied_sequence = 7,
+            .target_sequence = 7,
+            .artifact_format = "antfly-managed-index-tree",
+            .artifact_version = 1,
+            .backend_id = "lsm",
+            .codec_version = 1,
+            .artifact_state = .complete,
+            .repair_reason = "",
+        }},
+    };
+    const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
+    try std.testing.expectEqual(@as(u64, 1), result.aes256_gcm_artifacts);
+    try std.testing.expectEqual(@as(u64, 1), result.xchacha20_poly1305_artifacts);
+    // An intact checkpoint from the other direction or a sibling graph
+    // must fail even when its manifest is valid under the same parent.
+    try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = first });
+    try std.testing.expectError(error.AuthenticationFailed, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    var sibling = try IndexLsmScope.graph_reverse.deriveEnrolled(&parent, "friends");
+    defer sibling.deinit();
+    const unrelated = try wal_checkpoint.seal(a, &sibling, raw);
+    defer a.free(unrelated);
+    try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = unrelated });
+    try std.testing.expectError(error.AuthenticationFailed, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+
+    snapshot.artifacts = artifacts[1..];
+    try std.testing.expectError(error.InvalidNativeBackupManifest, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    const partial = try std.json.Stringify.valueAlloc(a, snapshot, .{});
+    defer a.free(partial);
+    var loaded = try parseManifestBytes(a, partial);
+    defer loaded.deinit();
+    try std.testing.expect(loaded.projectionInvalid("links"));
+    try std.testing.expectEqual(InvalidProjectionReason.missing_artifact, loaded.invalid_projections.items[0].reason);
+    parent.index_format = .paged_vector_metadata;
+    const older = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
+    try std.testing.expectEqual(@as(u64, 0), older.total());
+}
+
+test "backup preflight authenticates archived vector and posting WAL commit boundaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const wal_cipher = @import("../lsm_backend/wal_cipher.zig");
+    const vectorindex = @import("antfly_vectorindex");
+    const Fixture = struct {
+        fn write(dir: std.Io.Dir, path: []const u8, bytes: []const u8, role: ArtifactRole, projection: []const u8) !Artifact {
+            try dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+            return .{ .path = path, .role = role, .size_bytes = bytes.len, .sha256 = "", .projection_name = projection };
+        }
+
+        fn frame(scope: *const DirectoryProtection, generation: u64, offset: u64, comptime magic: *const [4]u8) ![wal_cipher.overhead + 3]u8 {
+            var encoded: [wal_cipher.overhead + 3]u8 = @splat(0);
+            encoded[wal_cipher.header_len..][0..3].* = "row".*;
+            try wal_cipher.seal(scope, .{ .lane = .main, .segment = generation, .offset = offset }, std.mem.readInt(u32, magic, .little), offset, &encoded);
+            return encoded;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    for ([_][]const u8{ "indexes/hbc/posting-segments", "indexes/vector-blocks", "source-vectors" }) |dir| {
+        try tmp.dir.createDirPath(io, dir);
+    }
+    var parent = DirectoryProtection.initForDirectory(io, &@as([32]u8, @splat(8)), @splat(4));
+    defer parent.deinit();
+    parent.index_format = .source_vectors;
+    parent.setWriteSuite(.aes256_gcm);
+    var source = parent.deriveSourceVectors().?;
+    defer source.deinit();
+    var posting = PostingScope.init(&parent, "hbc").walOwner().?;
+    defer posting.deinit();
+    var posting_control_key = WalFrames.postingControlScope(&posting);
+    defer posting_control_key.deinit();
+
+    var manifest: vectorindex.vector_block_manifest.Manifest = .{
+        .base_generation = 1,
+        .latest_generation = 1,
+        .wal_generation = 2,
+        .wal_committed_bytes = 6,
+        .covered_source_sequence = 7,
+        .shard_count = 1,
+        .segments = &.{},
+        .score_precision = .authoritative_float32,
+    };
+    manifest.sealed_wals.count = 1;
+    manifest.sealed_wals.items[0] = .{ .generation = 1, .committed_bytes = 3, .covered_source_sequence = 6, .last_batch = 1, .min_mutation_sequence = 1 };
+    const vector_plain = try manifest.encodeAlloc(a);
+    defer a.free(vector_plain);
+    const vector_control = try WalFrames.sealManifest(a, &parent, vector_plain);
+    defer a.free(vector_control);
+    const source_control = try WalFrames.sealManifest(a, &source, vector_plain);
+    defer a.free(source_control);
+    const posting_checkpoint: vectorindex.posting_wal.Checkpoint = .{
+        .segment_generation = 1,
+        .segment_checksum = 0x12345678,
+        .wal_generation = 2,
+        .wal_committed_bytes = 6,
+        .covered_source_sequence = 7,
+    };
+    const posting_control = try WalFrames.sealControl(a, &posting_control_key, &posting_checkpoint.encode(), WalFrames.posting_manifest_magic);
+    defer a.free(posting_control);
+
+    var exact_wal = WalFrames.vectorScope(&parent);
+    defer exact_wal.deinit();
+    var source_wal = WalFrames.vectorScope(&source);
+    defer source_wal.deinit();
+    const sealed_exact = try Fixture.frame(&exact_wal, 1, 0, WalFrames.frame_magic);
+    const sealed_source = try Fixture.frame(&source_wal, 1, 0, WalFrames.frame_magic);
+    const active_source = try Fixture.frame(&source_wal, 2, 0, WalFrames.frame_magic);
+    exact_wal.setWriteSuite(.xchacha20_poly1305);
+    const active_exact = try Fixture.frame(&exact_wal, 2, 0, WalFrames.frame_magic);
+    const posting_first = try Fixture.frame(&posting, 2, 0, WalFrames.posting_frame_magic);
+    posting.setWriteSuite(.xchacha20_poly1305);
+    const posting_last = try Fixture.frame(&posting, 2, 3, WalFrames.posting_frame_magic);
+    const mixed_posting = posting_first ++ posting_last;
+
+    const authority = @import("../posting_segment_store.zig").authorityReceipt(
+        PostingScope.init(&parent, "hbc"),
+    );
+    var artifacts = [_]Artifact{
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/AUTHORITY", authority.bytes(), .projection, "hbc"),
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/CURRENT", posting_control, .projection, "hbc"),
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-2.afpw", &mixed_posting, .projection, "hbc"),
+        try Fixture.write(tmp.dir, "indexes/hbc/posting-segments/wal-3.afpw", "unreferenced", .projection, "hbc"),
+        try Fixture.write(tmp.dir, "indexes/vector-blocks/CURRENT", vector_control, .shared_acceleration, ""),
+        try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-1.afvw", &sealed_exact, .shared_acceleration, ""),
+        try Fixture.write(tmp.dir, "indexes/vector-blocks/wal-2.afvw", &active_exact, .shared_acceleration, ""),
+        try Fixture.write(tmp.dir, "source-vectors/CURRENT", source_control, .primary, ""),
+        try Fixture.write(tmp.dir, "source-vectors/wal-1.afvw", &sealed_source, .primary, ""),
+        try Fixture.write(tmp.dir, "source-vectors/wal-2.afvw", &active_source, .primary, ""),
+    };
+    const snapshot: Manifest = .{
+        .format_version = format_version,
+        .capture_target_sequence = 7,
+        .artifacts = &artifacts,
+        .primary = .{ .source_backend = "lsm", .artifact_format = "antfly-lsm-checkpoint", .artifact_version = 6 },
+        .projections = &.{.{
+            .name = "hbc",
+            .kind = "dense_vector",
+            .config_hash = 1,
+            .coverage_generation = 1,
+            .checkpoint_generation = 1,
+            .applied_sequence = 7,
+            .target_sequence = 7,
+            .artifact_format = "antfly-managed-index-tree",
+            .artifact_version = 1,
+            .backend_id = "hbc",
+            .codec_version = 1,
+            .artifact_state = .complete,
+            .repair_reason = "",
+        }},
+    };
+    const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
+    try std.testing.expectEqual(@as(u64, 3), result.aes256_gcm_artifacts);
+    try std.testing.expectEqual(@as(u64, 5), result.wal_extents);
+    try std.testing.expectEqual(@as(u64, 4), result.wal_ciphers.aes256_gcm_records);
+    try std.testing.expectEqual(@as(u64, 2), result.wal_ciphers.xchacha20_poly1305_records);
+    try std.testing.expectEqual(@as(u64, 1), result.cipher_free_controls);
+    try std.testing.expectEqual(@as(u64, 9), result.total());
+
+    var corrupted = authority.data;
+    corrupted[0] ^= 1;
+    _ = try Fixture.write(tmp.dir, artifacts[0].path, &corrupted, .projection, "hbc");
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    _ = try Fixture.write(tmp.dir, artifacts[0].path, authority.bytes(), .projection, "hbc");
+
+    // The archive can authenticate a larger file than its CURRENT authorizes.
+    artifacts[2] = try Fixture.write(tmp.dir, artifacts[2].path, &(mixed_posting ++ posting_last), .projection, "hbc");
+    try std.testing.expectError(error.InvalidVectorWalExtent, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
 }

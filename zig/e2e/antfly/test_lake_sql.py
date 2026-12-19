@@ -23,7 +23,10 @@ import json
 import os
 import shutil
 import struct
+import subprocess
+import sys
 import time
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
@@ -6950,3 +6953,1044 @@ def test_prefix_compressed_repeated_predicates_without_statistics_survive_restar
         failed = False
     finally:
         server.stop(test_failed=failed)
+
+
+def _assert_lake_recovery_fails_closed(server, directory, keyring, prior, prior_ring):
+    from conftest import REPO_ROOT, _standalone_stateful_command
+
+    def inventory():
+        return {
+            path: hashlib.sha256(path.read_bytes()).digest()
+            for path in directory.rglob("*")
+            if path.is_file()
+        }
+
+    def reject(command, ports, cwd, expected, env=None):
+        before = inventory()
+        result = server.port_reservations.handoff_to(
+            ports,
+            lambda: subprocess.run(
+                command, cwd=cwd, env=env, capture_output=True, timeout=20
+            ),
+        )
+        assert result.returncode > 0, result.stderr[-1000:]
+        assert expected in result.stderr, result.stderr[-1000:]
+        assert b"storage owner returned undeclared error" not in result.stderr
+        assert inventory() == before
+        if not before:
+            assert not directory.exists()
+
+    def probe(expected):
+        if isinstance(server, StandaloneAntflyServer):
+            command = _standalone_stateful_command(
+                server.binary,
+                host=server.host,
+                port=server.port,
+                root=server.root,
+                health_port=server.health_port,
+                config_path=server.config_path,
+            )
+            ports = [p for p in (server.port, server.health_port) if p is not None]
+            reject(command, ports, server.root, expected)
+            server.port_reservations.ensure_reserved(*ports)
+        else:
+            reject(
+                server._metadata_command(1, recover=True),
+                server._metadata_listener_ports(0),
+                REPO_ROOT,
+                expected,
+                server.process_env,
+            )
+            reject(
+                server._data_command(0),
+                server._data_listener_ports(0),
+                REPO_ROOT,
+                expected,
+                server.process_env,
+            )
+
+    # Keep the source online. No owner should create a fresh artifact store
+    # or serve the existing publication with the wrong data key.
+    offline = directory.with_name("active-offline")
+    directory.rename(offline)
+    try:
+        probe(b"error.FileNotFound")
+    finally:
+        offline.rename(directory)
+
+    envelope = directory / "artifact.key"
+    saved = keyring.read_bytes()
+    saved_envelope = envelope.read_bytes()
+    wrong = json.loads(saved)
+    wrong["keys"][0]["key"] = os.urandom(32).hex()
+    try:
+        keyring.write_text(json.dumps(wrong))
+        probe(b"error.CorruptInput")
+        # The previous keyring lacks the active wrapping key.
+        keyring.write_bytes(prior_ring.read_bytes())
+        probe(b"error.Unavailable")
+        # A valid predecessor envelope and its genuine wrapping key must
+        # still fail the active namespace check.
+        envelope.write_bytes((prior / "artifact.key").read_bytes())
+        probe(b"error.InvalidArtifactKey")
+    finally:
+        envelope.write_bytes(saved_envelope)
+        keyring.write_bytes(saved)
+
+
+@dataclass
+class _LakeCacheKms:
+    rings: list[tuple[Path, str, Path | None]]
+    calls: list
+    reject_decrypt: set
+
+
+def _write_cache_ring(path, key_id, cipher):
+    path.touch(mode=0o600)
+    path.write_text(
+        json.dumps(
+            {
+                "active": key_id,
+                "keys": [{"id": key_id, "key": os.urandom(32).hex(), "cipher": cipher}],
+            }
+        )
+    )
+
+
+def _audit_lake_cache_retirement(binary, root, ring, pin, option, value, code):
+    inventory = root.with_suffix(".inventory.json")
+    copy = {
+        "format": "lake_cache_key",
+        "ref": root.name,
+        "path": str(root),
+        "owner": pin["owner"],
+        "sha256": pin["sha256"],
+    }
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+    audit = subprocess.run(
+        [
+            sys.executable,
+            Path(__file__).resolve().parents[3]
+            / "scripts/verify_retained_backup_keys.py",
+            inventory,
+            "--antfly",
+            binary,
+            "--lake-cache-keyring",
+            ring,
+            option,
+            value,
+        ],
+        check=False,
+        capture_output=True,
+        timeout=45,
+    )
+    assert audit.returncode == code, (audit.stdout, audit.stderr)
+    report = json.loads(audit.stdout)
+    assert (
+        report["status"]
+        == ("verified_clear", "retirement_dependency", "unverified")[code]
+    )
+    (result,) = report["copies"]
+    assert result["ref"] == root.name
+    return result
+
+
+def _check_lake_cache_keys(binary, caches, source, cache_kms):
+    names = set()
+    owners = set()
+    for index, cache in enumerate(caches):
+        root = Path(cache["root"])
+        ring = Path(cache["keyring_path"])
+        directory = root / "encrypted-v1"
+        marker = directory / "lake-range.key"
+        original = marker.read_bytes()
+
+        def inspect(action, *rings, root=root):
+            return json.loads(
+                subprocess.check_output(
+                    [binary, "storage", action, root, *rings], timeout=20
+                )
+            )
+
+        before = inspect("verify-lake-cache-key", ring)
+        assert before["sha256"] == hashlib.sha256(original).hexdigest()
+        assert before["scope"] == "antfly/lake-range-cache/v1"
+        assert before["wrapping_key_id"] == "cache"
+        assert before["cipher"] == "xchacha20-poly1305"
+        assert before["recovery"] == "disposable"
+        assert before["owner"] not in owners
+        owners.add(before["owner"])
+        entries = {}
+        for entry in directory.iterdir():
+            if len(entry.name) != 64:
+                continue
+            assert entry.name not in names
+            names.add(entry.name)
+            wire = entry.read_bytes()
+            assert wire.startswith(b"AFORC03\n")
+            assert b"prefix-" not in wire and b"encrypted-labels" not in wire
+            assert source.as_uri().encode() not in wire
+            entries[entry] = hashlib.sha256(wire).digest()
+        assert entries
+        required = _audit_lake_cache_retirement(
+            binary, root, ring, before, "--retiring-key", "cache", 1
+        )
+        assert required["status"] == "requires_key"
+        assert required["wrapping_key_id"] == "cache"
+        if cache_kms:
+            replacement, target_id, classical = cache_kms.rings[index]
+            start = len(cache_kms.calls)
+            # Encryption permission alone cannot prove recovery. Withhold
+            # Decrypt and require the original envelope to survive intact.
+            cache_kms.reject_decrypt.add(target_id)
+            with pytest.raises(subprocess.CalledProcessError):
+                inspect("rewrap-lake-cache-key", ring, replacement)
+            assert cache_kms.calls[start:] == [
+                ("TrentService.Encrypt", target_id),
+                ("TrentService.Decrypt", target_id),
+            ]
+            assert marker.read_bytes() == original
+            cache_kms.reject_decrypt.clear()
+        else:
+            target_id = "cache-next"
+            replacement = ring.with_suffix(".next")
+            _write_cache_ring(replacement, target_id, "aes256-gcm")
+        after = inspect("rewrap-lake-cache-key", ring, replacement)
+        if cache_kms and classical:
+            count = len(cache_kms.calls)
+            with pytest.raises(subprocess.CalledProcessError):
+                inspect("verify-lake-cache-key", classical)
+            assert len(cache_kms.calls) == count
+        assert after == inspect("verify-lake-cache-key", replacement)
+        assert after["sha256"] == hashlib.sha256(marker.read_bytes()).hexdigest()
+        assert after["sha256"] != before["sha256"]
+        assert after["owner"] == before["owner"]
+        assert after["wrapping_key_id"] == target_id
+        assert after["cipher"] == "aes256-gcm"
+        with pytest.raises(subprocess.CalledProcessError):
+            inspect("verify-lake-cache-key", ring)
+        assert all(
+            hashlib.sha256(path.read_bytes()).digest() == digest
+            for path, digest in entries.items()
+        )
+        replacement.replace(ring)
+        if cache_kms:
+            cache_kms.reject_decrypt.add(target_id)
+            start = len(cache_kms.calls)
+            denied = _audit_lake_cache_retirement(
+                binary, root, ring, after, "--retiring-key", "cache", 2
+            )
+            assert denied["status"] == "unverified"
+            assert "wrapping_key_id" not in denied
+            assert cache_kms.calls[start:] == [("TrentService.Decrypt", target_id)]
+            cache_kms.reject_decrypt.clear()
+            assert after["sha256"] == hashlib.sha256(marker.read_bytes()).hexdigest()
+        # Use the working replacement ring for both pins so the stale
+        # inventory fails independently of access to the retired key.
+        stale = _audit_lake_cache_retirement(
+            binary, root, ring, before, "--retiring-key", "cache", 2
+        )
+        assert stale["status"] == "unverified"
+        cleared = _audit_lake_cache_retirement(
+            binary, root, ring, after, "--retiring-key", "cache", 0
+        )
+        assert cleared["status"] == "verified_other_key"
+        for field in ("owner", "scope", "revision"):
+            assert cleared[field] == after[field]
+        assert cleared["wrapping_key_id"] == target_id
+        assert cleared["envelope_cipher"] == "aes256-gcm"
+        assert cleared["payload_cipher"] == "xchacha20-poly1305"
+        assert cleared["recovery"] == "disposable"
+        payload = _audit_lake_cache_retirement(
+            binary,
+            root,
+            ring,
+            after,
+            "--retiring-archive-cipher",
+            "xchacha20-poly1305",
+            1,
+        )
+        assert payload["status"] == "uses_retiring_archive_cipher"
+        assert payload["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+
+
+def _protected_lake_cluster(binary, backend, config, cache_configs):
+    from test_backup_restore import ThreeByThreeBackupCluster, wait_until
+
+    class LakeCluster(ThreeByThreeBackupCluster):
+        reader = 0
+
+        @property
+        def api_url(self):
+            return self.data_api_urls[self.reader]
+
+        def _write_config(self):
+            super()._write_config()
+            settings = json.loads(self.config_path.read_text())
+            policy = json.loads(config.read_text())
+            settings["connections"].update(policy.pop("connections"))
+            settings.update(policy)
+            self.config_path.write_text(json.dumps(settings))
+            self.data_configs = []
+            for index, cache in enumerate(cache_configs):
+                path = self.root / f"lake-reader-{index}.json"
+                path.write_text(json.dumps({**settings, "lake_cache": cache}))
+                self.data_configs.append(path)
+
+        def _data_command(self, index):
+            command = super()._data_command(index)
+            if self.data_configs:
+                command[command.index("--config") + 1] = str(self.data_configs[index])
+            return command
+
+        def pause(self, *, crash):
+            assert crash
+            self.assert_processes_alive()
+            processes = self.data_procs + self.metadata_procs
+            for process in processes:
+                process.kill()
+            for process in processes:
+                process.wait(timeout=10)
+
+        def resume(self):
+            self._write_config()
+            for metadata in (True, False):
+                self.restart_crashed_nodes(metadata=metadata, indices=range(3))
+            assert wait_until(
+                self.all_data_nodes_registered, timeout_s=60, interval_s=0.5
+            ), self.debug_logs()
+            self.reader = (self.reader + 1) % len(self.data_procs)
+
+    return LakeCluster(
+        binary,
+        backend=backend,
+        data_health=bool(cache_configs),
+        protect_primary=True,
+        protect_raft_transfer=backend == "raft",
+        protect_raft_wal=backend == "raft",
+        protect_quepaxa_replica=backend == "quepaxa",
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "protected",
+        "encrypted-cache",
+        "raft",
+        "raft-cache",
+        pytest.param(
+            "quepaxa-cache",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+        pytest.param(
+            "quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+        "plaintext-upgrade",
+        pytest.param(
+            "released-upgrade",
+            marks=pytest.mark.skipif(
+                not os.environ.get("ANTFLY_RELEASED_LAKE_BIN"),
+                reason="set ANTFLY_RELEASED_LAKE_BIN to a released plaintext lake CLI",
+            ),
+        ),
+    ],
+)
+def test_protected_lake_index_survives_rewrap_and_cold_restart(tmp_path, mode):
+    _exercise_lake_recovery(tmp_path, mode)
+
+
+@pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
+def test_lake_kms_mount_reuses_authenticated_unwrap(tmp_path, monkeypatch, tls_mode):
+    tests = Path(__file__).resolve().parents[3] / "py/packages/embedded/tests"
+    monkeypatch.syspath_prepend(str(tests))
+    from kms_fixture import WRITER, kms_server
+
+    with kms_server(tmp_path, monkeypatch, mode=tls_mode) as (ring, calls, denied, *_):
+        keyring = ring("lake-kms", WRITER)
+        _exercise_lake_recovery(tmp_path, "kms", (keyring, calls, denied, WRITER))
+        if tls_mode == "strict_pq":
+            log = (tmp_path / "hybrid-tls.log").read_text()
+            assert log.count("POST SecP384r1MLKEM1024") == len(calls)
+
+
+@pytest.mark.parametrize("tls_mode", [None, "strict_pq"], ids=["https", "strict-pq"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "encrypted-cache",
+        "raft-cache",
+        pytest.param(
+            "quepaxa-cache",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+)
+def test_lake_cache_kms_rotation(tmp_path, monkeypatch, tls_mode, mode):
+    tests = Path(__file__).resolve().parents[3] / "py/packages/embedded/tests"
+    monkeypatch.syspath_prepend(str(tests))
+    from kms_fixture import BACKUP, RECOVERY, WRITER, kms_server
+
+    reject_decrypt = set()
+
+    def reject(operation, key_id):
+        return operation == "TrentService.Decrypt" and key_id in reject_decrypt
+
+    with kms_server(tmp_path, monkeypatch, kms_reject=[reject], mode=tls_mode) as (
+        ring,
+        calls,
+        *_,
+    ):
+        keys = (RECOVERY,) if mode == "encrypted-cache" else (RECOVERY, BACKUP, WRITER)
+        rings = [
+            (
+                ring(f"cache-recovery-{i}", key, cipher="aes256-gcm"),
+                key,
+                ring(
+                    f"cache-classical-{i}",
+                    key,
+                    cipher="aes256-gcm",
+                    tls_control="classical",
+                )
+                if tls_mode == "strict_pq"
+                else None,
+            )
+            for i, key in enumerate(keys)
+        ]
+        _exercise_lake_recovery(
+            tmp_path, mode, cache_kms=_LakeCacheKms(rings, calls, reject_decrypt)
+        )
+        if tls_mode == "strict_pq":
+            log = (tmp_path / "hybrid-tls.log").read_text()
+            assert log.count("POST SecP384r1MLKEM1024") == len(calls)
+
+
+def _exercise_lake_recovery(tmp_path, mode, kms=None, *, cache_kms=None):
+    from retained_root import check_retained_root
+
+    plaintext_upgrade = mode in ("released-upgrade", "plaintext-upgrade")
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    fixture = (
+        Path(__file__).resolve().parents[2]
+        / "pkg/antfly-embedded/src/serverless/query/testdata/pyarrow_encoded_v2.parquet"
+    )
+    payload = fixture.read_bytes()
+    source = tmp_path / "lake"
+    objects = source / "buckets" / "antfly" / "objects"
+    objects.mkdir(parents=True)
+    (objects / "part.parquet").write_bytes(
+        b"AFOBJ001"
+        + struct.pack("<QI", len(payload), 0)
+        + hashlib.sha256(payload).hexdigest().encode()
+        + payload
+    )
+    directory = tmp_path / "protected"
+    current = tmp_path / "current.json"
+    successor = tmp_path / "successor.json"
+    active = tmp_path / "active.json"
+    for path, name in ((current, "first"), (successor, "next"), (active, "active")):
+        path.touch(mode=0o600)
+        path.write_text(
+            json.dumps(
+                {"active": name, "keys": [{"id": name, "key": os.urandom(32).hex()}]}
+            )
+        )
+
+    def storage(action, *args):
+        return subprocess.check_output(
+            [binary, "storage", action, directory, *args], text=True, timeout=20
+        ).strip()
+
+    if kms:
+        current, calls, denied, arn = kms
+    namespace = (
+        None
+        if plaintext_upgrade
+        else storage("provision-artifacts", "--keyring", current)
+    )
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "storage": {
+                    "engine": "local",
+                    "local": {},
+                    "artifacts": {
+                        "connection": "private",
+                        "bucket": "indexes",
+                        "prefix": "protected",
+                    },
+                    "artifact_protection": {
+                        "keyring_path": str(current),
+                        "namespace": namespace,
+                    },
+                },
+                "connections": {
+                    "private": {
+                        "kind": "external_io",
+                        "capabilities": ["storage.primary"],
+                        "external_io": {
+                            "protocol": "filesystem",
+                            "root": str(tmp_path),
+                        },
+                    }
+                },
+            }
+        )
+    )
+    backend = mode.removesuffix("-cache")
+    clustered = backend in ("raft", "quepaxa")
+    cache_configs = []
+    if mode.endswith("-cache"):
+        for index in range(3 if clustered else 1):
+            cache_ring = tmp_path / f"cache-key-{index}.json"
+            _write_cache_ring(cache_ring, "cache", "xchacha20-poly1305")
+            cache_configs.append(
+                {
+                    "root": str(tmp_path / f"range-cache-{index}"),
+                    "keyring_path": str(cache_ring),
+                }
+            )
+        if not clustered:
+            settings = json.loads(config.read_text())
+            settings["lake_cache"] = cache_configs[0]
+            config.write_text(json.dumps(settings))
+
+    protected_settings = json.loads(config.read_text())
+    if plaintext_upgrade:
+        config.write_text(json.dumps({"storage": {"engine": "local", "local": {}}}))
+    writer = binary
+    if mode == "released-upgrade":
+        writer = resolve_binary_path(os.environ["ANTFLY_RELEASED_LAKE_BIN"])
+        assert not os.path.samefile(writer, binary)
+    server = (
+        _protected_lake_cluster(binary, backend, config, cache_configs)
+        if clustered
+        else StandaloneAntflyServer(
+            writer,
+            "127.0.0.1",
+            0,
+            config_path=config,
+            metrics=mode == "encrypted-cache",
+        )
+    )
+    failed = True
+    try:
+
+        def call(method, path, body=None):
+            response = _request_with_idle_ddl_retry(
+                server, method, path, body, retry_ddl=path == "/tables/events"
+            )
+            assert response.ok, response.text + server.debug_logs()
+            return response.json()
+
+        call(
+            "POST",
+            "/tables/events",
+            {
+                "num_shards": 1,
+                "indexes": {"labels": {"type": "full_text", "field": "label"}},
+                "schema": {
+                    "storage_mode": "relational",
+                    "base_source": {
+                        "kind": "external",
+                        "table_id": "encrypted-labels",
+                        "format": "parquet",
+                        "uri": source.as_uri(),
+                    },
+                },
+            },
+        )
+
+        query = {
+            "full_text_search": {"field": "label", "match": "prefix"},
+            "full_text_index": "labels",
+            "limit": 5,
+            "fields": ["label"],
+        }
+
+        def search(after=0):
+            deadline = time.monotonic() + 60
+            while True:
+                status = call("GET", "/tables/events/indexes/labels")["status"]
+                state = status.get("readiness_state")
+                if server.binary != binary:
+                    # v0.3.10 exposed readiness as a nested object.
+                    state = status.get("readiness", {}).get("state", state)
+                if state == "ready" and (status.get("published_revision") or 0) > after:
+                    break
+                assert state != "failed" and time.monotonic() < deadline, (
+                    status,
+                    server.debug_logs(),
+                )
+                time.sleep(0.1)
+            result = call("POST", "/tables/events/query", query)
+            if "responses" in result:
+                result = result["responses"][0]
+            hits = result["hits"]["hits"]
+            assert len(hits) == 5 and all(
+                hit["_source"]["label"].startswith("prefix-") for hit in hits
+            ), result
+            return status["published_revision"], [hit["_id"] for hit in hits]
+
+        def cache_metrics(index):
+            url = (
+                f"http://{server.host}:{server.data_health_ports[index]}"
+                if clustered
+                else server.health_url
+            )
+            response = requests.get(url + "/metrics", timeout=10)
+            response.raise_for_status()
+            return {
+                key: float(value)
+                for line in response.text.splitlines()
+                if line.startswith(("antfly_lake_cache_", "antfly_lake_disk_cache_"))
+                for key, value in [line.split()]
+                if "{" not in key
+            }
+
+        def check_readers(*, cold):
+            # Exercise every API listener before polling. A cached response
+            # from one reader cannot satisfy another reader's disk counter.
+            first = server.reader if clustered else 0
+            pending = set(range(len(cache_configs)))
+            try:
+                for index in sorted(pending):
+                    if clustered:
+                        server.reader = index
+                    assert search() == before
+                metric = (
+                    "antfly_lake_cache_disk_hits_total"
+                    if cold
+                    else "antfly_lake_disk_cache_writes_completed_total"
+                )
+                deadline = time.monotonic() + 20
+                while pending:
+                    for index in sorted(pending):
+                        stats = cache_metrics(index)
+                        if stats.get(metric, 0) > 0:
+                            assert (
+                                stats.get("antfly_lake_cache_mapping_hits_total") == 0
+                            ), stats
+                            pending.remove(index)
+                            continue
+                        assert time.monotonic() < deadline, (
+                            index,
+                            json.dumps(stats),
+                            server.debug_logs(),
+                        )
+                        # Startup is asynchronous. Warm until writes are visible,
+                        # then require cold hits without issuing another query.
+                        if not cold:
+                            if clustered:
+                                server.reader = index
+                            assert search() == before
+                    if pending:
+                        time.sleep(0.2)
+            finally:
+                if clustered:
+                    server.reader = first
+
+        before = search()
+        if cache_configs:
+            check_readers(cold=False)
+
+        if kms:
+            # Each query rechecks index readiness and opens independent
+            # readers. They share one authenticated mount for this owner.
+            initial = list(calls)
+            assert ("TrentService.Decrypt", arn) in initial
+            for _ in range(5):
+                assert search() == before
+            assert calls == initial, (initial, calls)
+            # A keyring replacement invalidates the slot even with the
+            # same ARN. Exercise concurrent opens after the replacement.
+            from concurrent.futures import ThreadPoolExecutor
+
+            replacement = tmp_path / "reload.json"
+            replacement.write_bytes(current.read_bytes() + b"\n")
+            replacement.replace(current)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                assert list(pool.map(lambda _: search(), range(4))) == [before] * 4
+            assert calls[len(initial) :] == [("TrentService.Decrypt", arn)], calls
+            # A failed refresh must neither reuse the prior entry nor cache
+            # the failure. Re-authorizing the same ring must retry KMS.
+            denied.add(arn)
+            replacement.write_bytes(current.read_bytes() + b"\n")
+            replacement.replace(current)
+            rejected_at = len(calls)
+            reply = _request_with_idle_ddl_retry(
+                server, "POST", "/tables/events/query", query
+            )
+            assert not reply.ok and "prefix-" not in reply.text, reply.text
+            assert ("TrentService.Decrypt", arn) in calls[rejected_at:]
+            denied.remove(arn)
+            retry_at = len(calls)
+            assert search() == before
+            assert calls[retry_at:] == [("TrentService.Decrypt", arn)], calls
+
+            def rejected_query():
+                reply = _request_with_idle_ddl_retry(
+                    server, "POST", "/tables/events/query", query
+                )
+                assert not reply.ok and "prefix-" not in reply.text, reply.text
+
+            # Even a valid marker under the same ARN needs its own namespace.
+            # A successful unwrap followed by rejection must never be shared.
+            other = tmp_path / "other"
+            other_namespace = subprocess.check_output(
+                [binary, "storage", "provision-artifacts", other, "--keyring", current],
+                text=True,
+                timeout=20,
+            ).strip()
+            assert other_namespace != namespace
+            marker = directory / "artifact.key"
+            original = marker.read_bytes()
+            replacement.write_bytes((other / "artifact.key").read_bytes())
+            replacement.replace(marker)
+            for _ in range(2):
+                start = len(calls)
+                rejected_query()
+                assert ("TrentService.Decrypt", arn) in calls[start:]
+            replacement.write_bytes(original)
+            replacement.replace(marker)
+            assert search() == before
+
+            # Prepare a local envelope for the same namespace offline.
+            # Switching providers must release the previous KMS entry.
+            (other / "artifact.key").write_bytes(original)
+            subprocess.check_output(
+                [
+                    binary,
+                    "storage",
+                    "rewrap-artifacts",
+                    other,
+                    namespace,
+                    current,
+                    successor,
+                ],
+                timeout=20,
+            )
+            saved_ring = current.read_bytes()
+            denied.add(arn)
+            local_at = len(calls)
+            for target, data in (
+                (current, successor.read_bytes()),
+                (marker, (other / "artifact.key").read_bytes()),
+            ):
+                replacement.touch(mode=0o600)
+                replacement.write_bytes(data)
+                replacement.replace(target)
+            assert search() == before
+            assert len(calls) == local_at
+            for target, data in ((current, saved_ring), (marker, original)):
+                replacement.write_bytes(data)
+                replacement.replace(target)
+            rejected_query()
+            assert ("TrentService.Decrypt", arn) in calls[local_at:]
+            denied.remove(arn)
+            assert search() == before
+
+            # A failed open invalidates the previous mount even when the
+            # operator restores the exact same bytes before retrying.
+            for target in (current, marker):
+                saved = target.read_bytes()
+                denied.add(arn)
+                replacement.write_bytes(
+                    b"{" if target == current else saved[:-1] + bytes([saved[-1] ^ 1])
+                )
+                replacement.replace(target)
+                rejected_query()
+                replacement.write_bytes(saved)
+                replacement.replace(target)
+                restored_at = len(calls)
+                rejected_query()
+                assert ("TrentService.Decrypt", arn) in calls[restored_at:]
+                denied.remove(arn)
+                retry_at = len(calls)
+                assert search() == before
+                assert search() == before
+                assert calls[retry_at:] == [("TrentService.Decrypt", arn)], calls
+            server.pause(crash=True)
+            reopened = len(calls)
+            server.resume()
+            assert search() == before
+            assert ("TrentService.Decrypt", arn) in calls[reopened:]
+            failed = False
+            return
+        server.pause(crash=True)
+        _check_lake_cache_keys(binary, cache_configs, source, cache_kms)
+        if plaintext_upgrade:
+            original = server.root / "artifacts"
+            bucket = "native-lake-indexes"
+            old_objects = original / "buckets" / bucket / "objects"
+            assert any(
+                p.read_bytes().startswith(b"AFOBJ001")
+                for p in (old_objects / "graph").rglob("*")
+                if p.is_file()
+            )
+            report = json.loads(
+                subprocess.check_output(
+                    [
+                        binary,
+                        "storage",
+                        "encrypt-artifacts",
+                        original,
+                        directory,
+                        current,
+                    ],
+                    timeout=30,
+                )
+            )
+            protected_settings["storage"]["artifacts"]["bucket"] = bucket
+            protected_settings["storage"]["artifact_protection"].update(
+                namespace=report["namespace"],
+                collect_plaintext_root=str(original.resolve(strict=True)),
+            )
+            protected_settings["lake_indexes"] = {"artifact_gc": {"interval_ms": 1000}}
+            config.write_text(json.dumps(protected_settings))
+            server.binary = binary
+            server.resume()
+            upgraded = search(after=before[0])
+            assert upgraded[1] == before[1]
+            journals = directory / "buckets" / bucket / "objects" / "retired-plaintext"
+            deadline = time.monotonic() + 30
+            while not any(journals.rglob("*.json")):
+                assert time.monotonic() < deadline, server.debug_logs()
+                time.sleep(0.1)
+            server.pause(crash=True)
+            assert all(
+                p.read_bytes()[-84:-80] == b"AFSR" for p in journals.rglob("*.json")
+            )
+            assert not (old_objects / "retired-plaintext").exists()
+            original.rename(server.root / "retired-offline")
+            server.resume()
+            assert search() == upgraded
+            assert not original.exists()
+            server.pause(crash=True)
+            before = upgraded
+            namespace = report["namespace"]
+            # Revoke collection before rotating the protected mount.
+            del protected_settings["storage"]["artifact_protection"][
+                "collect_plaintext_root"
+            ]
+            config.write_text(json.dumps(protected_settings))
+        bucket = protected_settings["storage"]["artifacts"]["bucket"]
+        object_dir = directory / "buckets" / bucket / "objects"
+        sealed = {
+            path: path.read_bytes() for path in object_dir.rglob("*") if path.is_file()
+        }
+        assert any(path.is_relative_to(object_dir / "graph") for path in sealed)
+        for path, data in sealed.items():
+            if path.parent == object_dir / ".upload-fences-v1" / "locks":
+                assert data == b"", path
+                continue
+            assert data[-84:-80] == b"AFSR", path
+            assert b"prefix-00001" not in data and b"AFOBJ001" not in data
+        old = check_retained_root(binary, directory, namespace, current, "first")
+        assert old["verified_object_count"] > 0
+        # A data-key replacement rewrites every sealed generation. The live
+        # catalog stays pinned to the original mount during this offline copy.
+        copied_root = tmp_path / "rekeyed"
+        copied = json.loads(
+            storage("rekey-artifacts", namespace, current, copied_root, active)
+        )
+        assert copied["namespace"] != namespace
+        assert copied["data_key_id"] != old["data_key_id"]
+        assert copied["wrapping_key_id"] == "active"
+        for field in ("file_count", "verified_object_count", "logical_bytes"):
+            assert copied[field] == old[field]
+        for path, data in sealed.items():
+            replacement = (copied_root / path.relative_to(directory)).read_bytes()
+            if data:
+                assert replacement != data and replacement[-84:-80] == b"AFSR"
+            else:
+                assert not replacement
+        envelope = directory / "artifact.key"
+        old_envelope = envelope.read_bytes()
+        wrong_namespace = bytes(b ^ 1 for b in bytes.fromhex(namespace)).hex()
+        with pytest.raises(subprocess.CalledProcessError):
+            storage("rewrap-artifacts", wrong_namespace, current, successor)
+        assert envelope.read_bytes() == old_envelope
+        storage("rewrap-artifacts", namespace, current, successor)
+        assert envelope.read_bytes() != old_envelope
+        assert all(path.read_bytes() == data for path, data in sealed.items())
+        successor.replace(current)
+        new = check_retained_root(
+            binary,
+            directory,
+            namespace,
+            current,
+            "next",
+            rekeyed=(copied_root, copied, active),
+        )
+        assert new["object_cipher_counts"] == old["object_cipher_counts"]
+        assert new["data_key_id"] == old["data_key_id"]
+        assert new["sha256"] != old["sha256"]
+        if cache_kms:
+            start_calls = len(cache_kms.calls)
+        server.resume()
+        if cache_configs:
+            check_readers(cold=True)
+            if cache_kms:
+                for _ in range(5):
+                    check_readers(cold=True)
+                assert sorted(cache_kms.calls[start_calls:]) == sorted(
+                    ("TrentService.Decrypt", key) for _, key, _ in cache_kms.rings
+                )
+        else:
+            assert search() == before
+
+        # Switch authority without editing the persisted catalog. Readiness
+        # must republish against the new identity, using a new upload domain.
+        server.pause(crash=True)
+        settings = json.loads(config.read_text())
+        placement = settings["storage"]["artifacts"]
+        prior = {**placement, **settings["storage"]["artifact_protection"]}
+        placement["prefix"] = copied_root.name
+        settings["storage"]["artifact_protection"] = {
+            "namespace": copied["namespace"],
+            "keyring_path": str(active),
+            "retained": [prior],
+        }
+        config.write_text(json.dumps(settings))
+        graph = copied_root / "buckets" / bucket / "objects" / "graph"
+        previous_domains = set(graph.iterdir())
+        server.resume()
+        migrated = search(after=before[0])
+        assert migrated[1] == before[1]
+        assert set(graph.iterdir()) - previous_domains, server.debug_logs()
+        server.pause(crash=True)
+        # Simulate an unavailable predecessor. A cold lookup of the new
+        # publication must use only its own data key and object directory.
+        offline = directory.rename(tmp_path / "old-offline")
+        offline_ring = current.rename(tmp_path / "old-offline.json")
+        _assert_lake_recovery_fails_closed(
+            server, copied_root, active, offline, offline_ring
+        )
+        server.resume()
+        assert search() == migrated
+        if plaintext_upgrade:
+            assert not original.exists()
+        failed = False
+    finally:
+        server.stop(test_failed=failed)
+
+
+def test_offline_artifact_encryption_and_data_key_replacement(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    source = tmp_path / "released"
+    destination = tmp_path / "protected"
+    replacement = tmp_path / "replacement"
+    current = tmp_path / "current.json"
+    successor = tmp_path / "successor.json"
+    for ring, name in ((current, "first"), (successor, "next")):
+        ring.touch(mode=0o600)
+        ring.write_text(
+            json.dumps(
+                {"active": name, "keys": [{"id": name, "key": os.urandom(32).hex()}]}
+            )
+        )
+    relative = Path("buckets/docs/objects/segments/body")
+    obj = source / relative
+    obj.parent.mkdir(parents=True)
+    payload = os.urandom(600001)
+    mime = b"application/private-index"
+    plain = (
+        b"AFOBJ001"
+        + struct.pack("<QI", len(payload), len(mime))
+        + hashlib.sha256(payload).hexdigest().encode()
+        + mime
+        + payload
+    )
+    obj.write_bytes(plain)
+    inventory = Path("buckets/docs/artifact-inventory")
+    fence = source / "buckets/docs/objects/.upload-fences-v1/floors" / ("ab" * 32)
+    fence.parent.mkdir(parents=True)
+    record = b"ASF1" + bytes.fromhex(fence.name) + struct.pack(">Q", 5)
+    record += hashlib.sha256(record).digest()
+    fence.write_bytes(record)
+
+    def run(*args, ok=True):
+        result = subprocess.run(
+            [binary, "storage", *args], capture_output=True, timeout=30
+        )
+        assert (result.returncode == 0) == ok, (args, result.stderr)
+        assert not list(tmp_path.glob(".antfly-object-copy-*"))
+        if ok:
+            return json.loads(result.stdout)
+
+    encrypt = ("encrypt-artifacts", source, destination, current)
+    run(*encrypt, "--max-input-bytes", str(len(plain)), ok=False)
+    run("encrypt-artifacts", source, source / "nested", current, ok=False)
+    assert not (source / "nested").exists()
+    obj.write_bytes(plain[:-1] + bytes([plain[-1] ^ 1]))
+    run(*encrypt, ok=False)
+    obj.write_bytes(plain)
+    for path in (
+        source / inventory / "native-query-links/old/file.sst",
+        source / "buckets/docs/staging/object.tmp",
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"pending")
+        run(*encrypt, ok=False)
+        path.unlink()
+    link = source / "buckets/docs/objects/alias"
+    link.symlink_to(obj)
+    run(*encrypt, ok=False)
+    link.unlink()
+    assert not destination.exists()
+    first = run(*encrypt)
+    assert first["verified_object_count"] == 1 and first["logical_bytes"] == len(
+        payload
+    )
+    assert first["wrapping_key_id"] == "first"
+    assert first == run("verify-artifacts", destination, first["namespace"], current)
+    assert (destination / fence.relative_to(source)).read_bytes() == record
+    assert obj.read_bytes() == plain
+    run(*encrypt, ok=False)
+    run("encrypt-artifacts", destination, replacement, successor, ok=False)
+    run(
+        "rekey-artifacts",
+        destination,
+        "00" * 32,
+        current,
+        replacement,
+        successor,
+        ok=False,
+    )
+    rekey = (
+        "rekey-artifacts",
+        destination,
+        first["namespace"],
+        current,
+        replacement,
+        successor,
+    )
+    ciphertext = (destination / relative).read_bytes()
+    assert payload[:64] not in ciphertext and mime not in ciphertext
+    (destination / relative).write_bytes(bytes([ciphertext[0] ^ 1]) + ciphertext[1:])
+    run(*rekey, ok=False)
+    assert not replacement.exists()
+    (destination / relative).write_bytes(ciphertext)
+    second = run(*rekey)
+    assert second["wrapping_key_id"] == "next"
+    assert second["namespace"] != first["namespace"]
+    assert second["data_key_id"] != first["data_key_id"]
+    assert (replacement / relative).read_bytes() != ciphertext
+    assert first == run("verify-artifacts", destination, first["namespace"], current)
+    current.unlink()
+    assert second == run(
+        "verify-artifacts", replacement, second["namespace"], successor
+    )

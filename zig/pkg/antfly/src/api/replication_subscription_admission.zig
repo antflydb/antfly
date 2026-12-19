@@ -193,7 +193,7 @@ fn describeMember(a: A, attempt: Attempt, member: Member, ordinal: u16) !Permit 
     const part = member.participant;
     const route = part.route;
     const ns = route.route.identity_namespace;
-    if (route.metadata_group_id != attempt.metadata_group or route.route.execution != .raft or part.sql_locks != null or
+    if (route.metadata_group_id != attempt.metadata_group or route.route.execution != .replicated or part.sql_locks != null or
         part.schema_version != member.intent.schema_version) return error.InvalidCatalogMutation;
     try (payload.FrozenIntent{ .transaction = attempt.txn_id, .topology_epoch = route.topology_epoch, .intent = member.intent }).validate();
     if (std.mem.allEqual(u8, &member.schema_digest, 0))

@@ -173,9 +173,12 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
     defer file.close(io);
     // Original donor artifacts and transferred replica artifacts use the same
     // durable verifier. Each call performs at most one bounded verifier slice.
-    if (!(try verifier.step(alloc, io, file, root, scope.pin(), certificate, cancellation, .{})).complete)
+    var archive = try @import("source_artifact_file.zig").Artifact.init(alloc, io, file, db.core.primary_store_owner.storageMount(), scope.pin(), .read);
+    defer archive.deinit();
+    const source_view = archive.reader();
+    if (!(try verifier.stepReader(alloc, &source_view, root, scope.pin(), certificate, cancellation, .{}, archive.verifierKey())).complete)
         return output(alloc, scope, cache, receipt);
-    var reader = try verifier.ObjectReader.open(alloc, io, file, root, scope.pin(), certificate);
+    var reader = try verifier.ObjectReader.openReader(alloc, source_view, root, scope.pin(), certificate, archive.verifierKey());
     defer reader.deinit();
     if (cache.vector != null) return outputVector(alloc, scope, cache, receipt, &reader, cancellation);
     if (cache.proof != null) return outputProof(alloc, scope, cache, receipt, &reader, cancellation);
@@ -190,6 +193,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
     var integrity: std.ArrayList(pages.IntegrityEffect) = .empty;
     var vectors: std.ArrayList(pages.IntegrityEffect) = .empty;
     var proofs: std.ArrayList(pages.IntegrityEffect) = .empty;
+    var audience: std.ArrayList([]const u8) = .empty;
     var position = cache.position;
     var last_row_position: ?pages.SnapshotPosition = null;
     var bytes: usize = 0;
@@ -207,9 +211,45 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
     const graph_copy = vector_copy and effect_protocol >= 15;
     // Even a row-only receiver must inspect the certified object kinds: a
     // protocol-14 source cannot silently discard private graph ownership.
-    while (receipt.phase == .artifacts and position.object < reader.objectCount() and integrity.items.len + vectors.items.len + proofs.items.len < pages.max_rows and work < pages.max_rows) : (work += 1) {
+    while (receipt.phase == .artifacts and position.object < reader.objectCount() and integrity.items.len + vectors.items.len + proofs.items.len + audience.items.len < pages.max_rows and work < pages.max_rows) : (work += 1) {
         try cancellation.check();
         const object = try reader.object(position.object);
+        if (object.kind == .metadata_batch) {
+            const deps = @import("enrichment/context_dependency_store.zig");
+            var candidate = position;
+            if (candidate.offset == 0) {
+                candidate.remaining = try number(u32, &reader, candidate.object, 0);
+                candidate.offset = 4;
+            }
+            if (candidate.remaining != 0) {
+                const key_len = try number(u32, &reader, candidate.object, candidate.offset);
+                const key_offset = try std.math.add(u64, candidate.offset, 4);
+                var prefix: @TypeOf(deps.publication_audience_prefix) = undefined;
+                if (key_len >= prefix.len) try exact(&reader, candidate.object, key_offset, &prefix);
+                if (key_len >= prefix.len and std.mem.eql(u8, &prefix, &deps.publication_audience_prefix)) {
+                    if (integrity.items.len != 0 or vectors.items.len != 0 or proofs.items.len != 0) break;
+                    if (key_len > pages.max_cursor_bytes) return error.SourceSnapshotCorrupt;
+                    if (key_len > pages.max_bytes -| bytes) break;
+                    const length_offset = try std.math.add(u64, key_offset, key_len);
+                    if (try number(u32, &reader, candidate.object, length_offset) != 0) return error.SourceSnapshotCorrupt;
+                    candidate.offset = try std.math.add(u64, length_offset, 4);
+                    if (candidate.offset > object.size) return error.SourceSnapshotCorrupt;
+                    const key = try owned.alloc(u8, key_len);
+                    try exact(&reader, candidate.object, key_offset, key);
+                    try deps.validatePublicationAudienceEntry(key, "");
+                    if (audience.items.len != 0 and std.mem.order(u8, audience.items[audience.items.len - 1], key) != .lt) return error.SourceSnapshotCorrupt;
+                    try audience.append(owned, key);
+                    bytes += key.len;
+                    candidate.remaining -= 1;
+                    position = candidate;
+                    last_row_position = position;
+                    continue;
+                }
+            } else if (candidate.offset != object.size) return error.SourceSnapshotCorrupt;
+        }
+        // Keep audience writes separate so the page cursor names the last
+        // membership of this certified metadata object.
+        if (audience.items.len != 0) break;
         if (object.kind == .source_proof_batch) {
             if (integrity.items.len != 0 or vectors.items.len != 0) break;
             const proof_batch = @import("source_proof_batch.zig");
@@ -444,17 +484,18 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
         last_row_position = position;
         if (bytes >= pages.max_bytes) break;
     }
-    if ((receipt.phase == .rows or receipt.phase == .artifacts) and writes.items.len == 0 and integrity.items.len == 0 and vectors.items.len == 0 and proofs.items.len == 0 and position.object < reader.objectCount()) {
+    const exhausted = writes.items.len == 0 and integrity.items.len == 0 and vectors.items.len == 0 and proofs.items.len == 0 and audience.items.len == 0;
+    if ((receipt.phase == .rows or receipt.phase == .artifacts) and exhausted and position.object < reader.objectCount()) {
         cache.position = position;
         arena.deinit();
         arena_owned = false;
         return output(alloc, scope, cache, receipt);
     }
-    const last = if (writes.items.len != 0) writes.items[writes.items.len - 1].key else if (integrity.items.len != 0) integrity.items[integrity.items.len - 1].key else if (vectors.items.len != 0) vectors.items[vectors.items.len - 1].key else if (proofs.items.len != 0) proofs.items[proofs.items.len - 1].key else "";
+    const last = if (writes.items.len != 0) writes.items[writes.items.len - 1].key else if (integrity.items.len != 0) integrity.items[integrity.items.len - 1].key else if (vectors.items.len != 0) vectors.items[vectors.items.len - 1].key else if (proofs.items.len != 0) proofs.items[proofs.items.len - 1].key else if (audience.items.len != 0) audience.items[audience.items.len - 1] else "";
     var request: types.BatchRequest = .{
         .merge_replication = .{ .transition_id = scope.fence.transition_id, .donor_group_id = scope.fence.owner_group_id, .receiver_group_id = scope.fence.peer_group_id, .identity_namespace = scope.receiver_namespace, .copy_attempt = scope.copy_attempt },
         .writes = writes.items,
-        .merge_page = .{ .source = receipt.source, .sequence = try std.math.add(u64, receipt.sequence, 1), .phase = receipt.phase, .after = try owned.dupe(u8, receipt.cursor), .next = last, .exhausted = writes.items.len == 0 and integrity.items.len == 0 and vectors.items.len == 0 and proofs.items.len == 0, .digest = @splat(0), .timestamps = timestamps.items, .ttl_sources = if (has_ttl_sources) ttl_sources.items else &.{}, .document_version_floor = cache.document_version_floor, .next_snapshot_position = last_row_position, .integrity = integrity.items, .artifact_effects = vectors.items, .provenance_effects = proofs.items },
+        .merge_page = .{ .source = receipt.source, .sequence = try std.math.add(u64, receipt.sequence, 1), .phase = receipt.phase, .after = try owned.dupe(u8, receipt.cursor), .next = last, .exhausted = exhausted, .digest = @splat(0), .timestamps = timestamps.items, .ttl_sources = if (has_ttl_sources) ttl_sources.items else &.{}, .document_version_floor = cache.document_version_floor, .next_snapshot_position = last_row_position, .integrity = integrity.items, .artifact_effects = vectors.items, .provenance_effects = proofs.items, .context_audience_keys = audience.items },
     };
     // Artifact phase is permitted only by the row-derived schema capability
     // admission guard; authoritative graph/vector artifacts are not discarded.
@@ -608,8 +649,10 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
         try writer.commit();
     }
     const identity = try donor.relationalTopologyIdentity();
+    const audience_key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00srv:41";
+    try donor.core.store.put(audience_key, "");
     const scope: source.Scope = .{ .fence = .{ .role = .merge_source, .transition_id = 77, .attempt = 1, .admission_epoch = identity.next_epoch, .peer_group_id = 3, .owner_group_id = 2, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest }, .receiver_namespace = receiver_options.identity_namespace.?, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } };
-    try server_test_adapter.applyOrdered(&donor, .{ .artifact_catalog = donor_catalog, .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog.binding } } }, .{ .term = 1, .index = 2 });
+    try server_test_adapter.applyOrdered(&donor, .{ .artifact_catalog = donor_catalog, .online_source = .{ .admit = .{ .scope = scope, .artifact_catalog = donor_catalog.binding, .context_audiences = true } } }, .{ .term = 1, .index = 2 });
     const certificate = try donor.prepareOnlineSourcePublication(scope, .none);
     if (late_authority == .before_publication) {
         var namespace: @import("artifact_publication.zig").Namespace = undefined;
@@ -622,6 +665,19 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     try server_test_adapter.applyOrdered(&donor, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } }, .{ .term = 1, .index = 3 });
     try server_test_adapter.applyOrdered(&donor, .{ .writes = &.{.{ .key = "a", .value = "{\"v\":[3,4],\"s\":{\"indices\":[1],\"values\":[9]},\"_embeddings\":{\"retired\":[9,10]}}" }}, .sync_level = .full_index }, .{ .term = 1, .index = 4 });
     try server_test_adapter.applyOrdered(&donor, .{ .deletes = &.{"b"}, .sync_level = .full_index }, .{ .term = 1, .index = 5 });
+    const tail_audience_key = @import("enrichment/context_dependency_store.zig").publication_audience_prefix ++ "summary\x00\x00srv:42";
+    {
+        // Exercise the same batch-transaction capture used by ordered
+        // publication, using a synthetic audience and no producer fixture.
+        const receipts = @import("apply_receipts.zig");
+        var txn = try donor.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        try txn.put(tail_audience_key, "");
+        var marker_bytes: [receipts.ordered_apply_receipt_value_len]u8 = undefined;
+        const marker = receipts.orderedApplyReceiptWrite(.{ .term = 1, .index = 5 }, &marker_bytes);
+        try txn.put(marker.key, marker.value);
+        try txn.commit();
+    }
     if (active_vectors) try expectSparseSourceHits(&donor, "updated", 1);
     const retained_head = head: {
         const status_raw = try online_io.executeJson(&donor, alloc, .{ .scope = scope, .operation = .{ .status = .donor } }, .none);
@@ -661,6 +717,7 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     var complete = false;
     var final_applied_index: u64 = 0;
     var proof_pages: usize = 0;
+    var saw_audience_tail = false;
     for (0..200) |_| {
         const status_raw = try online_io.executeJson(&receiver, alloc, .{ .scope = scope, .operation = .{ .status = .receiver } }, .none);
         defer alloc.free(status_raw);
@@ -714,6 +771,12 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
         }
         try server_test_adapter.applyOrdered(&receiver, request, .{ .term = 1, .index = index });
         const page = request.merge_page.?;
+        if (page.phase == .tail and page.context_audience_keys.len != 0) {
+            try std.testing.expect(!saw_audience_tail);
+            try std.testing.expectEqual(@as(usize, 1), page.context_audience_keys.len);
+            try std.testing.expectEqualStrings(tail_audience_key, page.context_audience_keys[0]);
+            saw_audience_tail = true;
+        }
         if (page.provenance_effects.len != 0 or (if (page.chunk) |chunk| chunk.payload == .provenance and chunk.complete() else false)) proof_pages += 1;
         if (page.artifact_effects.len != 0 or (if (page.chunk) |chunk| chunk.payload == .artifact and chunk.complete() else false)) {
             const entries = try @import("derived/replay_stream.zig").iterateFrom(alloc, receiver.core.store, receiver.core.store.lastReplaySequence(0));
@@ -788,6 +851,13 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     try server_test_adapter.applyOrdered(&receiver, .{ .merge_replication = context, .merge_checkpoint = checkpoint }, .{ .term = 1, .index = index });
     try std.testing.expectEqualStrings("a", receiver.getRange().start);
     try std.testing.expectEqualStrings("z", receiver.getRange().end);
+    const audience = try receiver.core.store.get(alloc, audience_key);
+    defer alloc.free(audience);
+    try std.testing.expectEqualStrings("", audience);
+    try std.testing.expect(saw_audience_tail);
+    const tail_audience = try receiver.core.store.get(alloc, tail_audience_key);
+    defer alloc.free(tail_audience);
+    try std.testing.expectEqualStrings("", tail_audience);
     for ([_]struct { key: []const u8, digest: pages.Digest }{ .{ .key = large_key, .digest = large_digest }, .{ .key = wide_key, .digest = wide_digest } }) |expected| {
         const value = try receiver.core.store.get(alloc, expected.key);
         defer alloc.free(value);
@@ -841,12 +911,25 @@ fn expectSparseSourceHits(db: *DB, stage: []const u8, expected: usize) !void {
 
 test "relational index system online snapshot locator resumes immutable rows and chunk receipts after owner reopen including time series" {
     const alloc = std.testing.allocator;
-    for ([_]bool{ false, true }) |relational| {
+    const io = std.testing.io;
+    for ([_]bool{ false, true, true }, 0..) |relational, trial| {
+        const protected = trial == 2;
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/snapshot", .{tmp.sub_path});
         defer alloc.free(path);
-        const options: @import("antfly_source_root").antfly_sources.physical_db.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+        const donor_path = try std.fmt.allocPrint(alloc, "{s}-donor", .{path});
+        defer alloc.free(donor_path);
+        const ring_path = try std.fmt.allocPrint(alloc, "{s}-ring", .{path});
+        defer alloc.free(ring_path);
+        if (protected) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ring_path, .data =
+            \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+        });
+        var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = alloc, .io = io, .path = ring_path };
+        var options: @import("antfly_source_root").antfly_sources.physical_db.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+        if (protected) options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "source-replica", .provider = ring.provider(), .required_wal_cipher = .aes256_gcm };
+        var donor_options = options;
+        if (protected) donor_options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "source-donor", .provider = ring.provider() };
         var large = try alloc.alloc(u8, 2 * pages.max_bytes + 16);
         defer alloc.free(large);
         @memset(large, 'x');
@@ -856,8 +939,10 @@ test "relational index system online snapshot locator resumes immutable rows and
         @memcpy(large[large.len - 2 ..], "\"}");
         var scope: source.Scope = undefined;
         var certificate: Certificate = undefined;
-        {
-            var db = try DB.open(alloc, path, options);
+        const owners: usize = if (protected) 2 else 1;
+        for (0..owners) |index| {
+            const donor = protected and index == 0;
+            var db = try DB.open(alloc, if (donor) donor_path else path, if (donor) donor_options else options);
             defer db.close();
             if (relational) try db.setSchemaJson(alloc,
                 \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"v":{"type":"string"}},"additionalProperties":false}}}}
@@ -867,12 +952,95 @@ test "relational index system online snapshot locator resumes immutable rows and
             const identity = try db.relationalTopologyIdentity();
             scope = .{ .fence = .{ .role = .merge_source, .transition_id = 77, .attempt = 1, .admission_epoch = identity.next_epoch, .peer_group_id = 3, .owner_group_id = 2, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest }, .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 }, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } };
             try server_test_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope, .ttl_sources = !relational } } }, .{ .term = 1, .index = 2 });
-            certificate = try db.prepareOnlineSourcePublication(scope, .none);
+            if (index == 0) certificate = try db.prepareOnlineSourcePublication(scope, .none);
             try server_test_adapter.applyOrdered(&db, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } }, .{ .term = 1, .index = 3 });
             try server_test_adapter.applyOrdered(&db, .{ .document_version_scheme = .revision_v1, .timestamp_ns = 222, .writes = &.{.{ .key = "a", .value = "{\"v\":\"changed\"}" }} }, .{ .term = 1, .index = 4 });
         }
         var db = try DB.open(alloc, path, options);
         defer db.close();
+        if (protected) {
+            // The independently keyed replica has the replicated certificate
+            // and no serialized artifact. Resume an interrupted transfer from
+            // its durable logical offset, then replay the receiver's own copy.
+            var donor = try DB.open(alloc, donor_path, donor_options);
+            defer donor.close();
+            const descriptor = try donor.describeOnlineSourceArtifact(scope, .none);
+            var offset: u64 = 0;
+            while (offset < descriptor.total_bytes) {
+                var chunk = try donor.readOnlineSourceArtifact(alloc, descriptor, offset, .none);
+                defer chunk.deinit(alloc);
+                const packet = @import("source_artifact_transfer.zig").Chunk{ .offset = offset, .data = chunk.data, .digest = chunk.digest };
+                const stored = try db.receiveOnlineSourceArtifact(descriptor, packet, .none);
+                try std.testing.expectEqual(offset + chunk.data.len, stored.next_offset);
+                if (offset == 0) {
+                    db.close();
+                    db = try DB.open(alloc, path, options);
+                    try std.testing.expectEqual(stored.next_offset, (try db.onlineSourceArtifactStatus(descriptor, .none)).next_offset);
+                    try std.testing.expectEqual(stored.next_offset, (try db.receiveOnlineSourceArtifact(descriptor, packet, .none)).next_offset);
+                }
+                offset = stored.next_offset;
+            }
+            for (0..128) |_| {
+                if ((try db.finishOnlineSourceArtifact(descriptor, .none)).complete) break;
+            } else return error.TestExpectedSourceImportCompletion;
+            try std.testing.expectEqual(descriptor.total_bytes, (try db.describeOnlineSourceArtifact(scope, .none)).total_bytes);
+            for ([_][]const u8{ donor_path, path }, 0..) |owner_path, replica| {
+                const root = try @import("source_pin.zig").pathAlloc(alloc, owner_path, scope);
+                defer alloc.free(root);
+                const artifact_path = try std.fmt.allocPrint(alloc, "{s}/source.afb2", .{root});
+                defer alloc.free(artifact_path);
+                const stored = try @import("native_backup.zig").readFileAlloc(alloc, io, artifact_path, @intCast(descriptor.total_bytes * 2));
+                defer alloc.free(stored);
+                try std.testing.expect(stored.len > descriptor.total_bytes);
+                try std.testing.expect(std.mem.indexOf(u8, stored, large[128..192]) == null);
+                const backups = @import("../../common/backup_files.zig");
+                const envelope = try std.fs.path.join(alloc, &.{ owner_path, "directory.key" });
+                defer alloc.free(envelope);
+                var request: backups.DirectorySourceArtifact = .{
+                    .path = artifact_path,
+                    .envelope = envelope,
+                    .owner = if (replica == 0) "source-donor" else "source-replica",
+                    .keyring = ring_path,
+                    .source_pin = scope.pin(),
+                };
+                const limit = stored.len + 4096;
+                const report = try backups.verifyDirectorySourceArtifact(alloc, io, request, limit);
+                defer alloc.free(report);
+                const parsed = try std.json.parseFromSlice(std.json.Value, alloc, report, .{});
+                defer parsed.deinit();
+                const fields = parsed.value.object;
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(stored, &digest, .{});
+                try std.testing.expectEqualStrings("directory_source_artifact", fields.get("format").?.string);
+                try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), fields.get("sha256").?.string);
+                try std.testing.expectEqualStrings(&std.fmt.bytesToHex(scope.pin(), .lower), fields.get("source_pin").?.string);
+                try std.testing.expectEqualStrings("a", fields.get("key_dependency").?.object.get("key_reference").?.string);
+                try std.testing.expectEqual(@as(i64, @intCast(descriptor.total_bytes)), fields.get("logical_bytes").?.integer);
+                try std.testing.expectEqual(@as(i64, @intCast(stored.len)), fields.get("size_bytes").?.integer);
+                try std.testing.expectEqualStrings(if (replica == 0) "xchacha20-poly1305" else "aes256-gcm", fields.get("source_cipher").?.string);
+                if (replica == 0) continue;
+                try std.testing.expectError(error.BackupInputLimitExceeded, backups.verifyDirectorySourceArtifact(alloc, io, request, stored.len));
+                request.source_pin[0] ^= 1;
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
+                request.source_pin = scope.pin();
+                const copy = try std.fmt.allocPrint(alloc, "{s}-damaged", .{path});
+                defer alloc.free(copy);
+                request.path = copy;
+                stored[stored.len / 2] ^= 1;
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = copy, .data = stored });
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
+                stored[stored.len / 2] ^= 1;
+                const prefix_size = try @import("source_artifact_file.zig").physicalSize(db.core.primary_store_owner.storageMount(), 64 * 1024);
+                try std.testing.expect(prefix_size < stored.len);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = copy, .data = stored[0..@intCast(prefix_size)] });
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = copy, .data = stored });
+                const extra = try std.Io.Dir.cwd().openFile(io, copy, .{ .mode = .read_write });
+                defer extra.close(io);
+                try extra.writePositionalAll(io, "!", stored.len);
+                try std.testing.expectError(error.SourceSnapshotCorrupt, backups.verifyDirectorySourceArtifact(alloc, io, request, limit));
+            }
+        }
         var receipt: pages.Progress = .{ .version = 2, .transition_id = 77, .donor_group_id = 2, .receiver_group_id = 3, .receiver_namespace = scope.receiver_namespace, .attempt = scope.copy_attempt, .source = .{ .namespace = scope.fence.namespace, .pin_digest = try certificate.digest(), .applied_index = certificate.cut.applied_index, .retention = .{ .epoch = 1, .after_sequence = certificate.cut.retained_start } }, .phase = .rows, .tail_sequence = certificate.cut.retained_start };
         var receipt_arena = std.heap.ArenaAllocator.init(alloc);
         defer receipt_arena.deinit();

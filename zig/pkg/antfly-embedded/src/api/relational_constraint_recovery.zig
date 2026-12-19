@@ -70,11 +70,13 @@ pub fn retry(
         var command = try std.json.parseFromSlice(activation.Command, alloc, response.json, .{ .allocate = .alloc_always });
         defer command.deinit();
         if (!command.value.retry or !std.mem.eql(u8, command.value.routing_key, owner.start_key)) return error.ConstraintActivationOwnerChanged;
-        const outcome = (try writer.commitBatchWithCancellation(alloc, &.{.{
+        var page = [_]contract.TableCommitRequest{.{
             .table_name = request.table_name,
+            .sql_persistence = request.sql_persistence,
             .relational_schema_version = version,
             .relational_activation = command.value,
-        }}, .write, control.cancellation)) orelse return error.ConstraintActivationUnavailable;
+        }};
+        const outcome = (try @import("relational_activation_worker.zig").commitActivation(alloc, writer, tables, &page, control.cancellation)) orelse return error.ConstraintActivationUnavailable;
         switch (outcome) {
             .committed => {},
             .conflict => return error.ConstraintActivationChanged,

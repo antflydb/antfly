@@ -24,6 +24,8 @@
 const std = @import("std");
 const Crc32 = @import("antfly_hash").Crc32;
 const Allocator = std.mem.Allocator;
+const Range = @import("posting_segment.zig").VerifiedReader.ValueRange;
+const CheckWord = @import("antfly_platform").atomic.Value(u64);
 const checked_region = @import("checked_region.zig");
 
 const magic: [4]u8 = "AFVD".*;
@@ -321,53 +323,99 @@ pub const Reader = struct {
     root_offset: usize,
     block_count: usize,
     entry_count: usize,
+    root_bytes: []const u8,
+    range: ?Range = null,
+    owns_metadata: bool = true,
     mapped_checksum_reads: bool = false,
-    verified_indexes: []@import("antfly_platform").atomic.Value(u64),
-    verified_leaf_data: []@import("antfly_platform").atomic.Value(u64),
-    verified_metadata_data: []@import("antfly_platform").atomic.Value(u64),
+    verified_indexes: []CheckWord,
+    verified_leaf_data: []CheckWord,
+    verified_metadata_data: []CheckWord,
+    block_view: ?BlockView = null,
+
+    const BlockView = struct { index: []const u8, leaf: []const u8 = &.{}, metadata: []const u8 = &.{} };
+
+    fn rootRegion(header: []const u8, footer: []const u8, length: usize) !checked_region.Region {
+        if (!std.mem.eql(u8, header[0..4], &magic) or !std.mem.eql(u8, footer[36..40], &magic)) return error.CorruptedVectorDirectory;
+        if (readU16(header, 4) != version or readU16(header, 6) != 0 or readU16(footer, 28) != version or readU16(footer, 30) != 0) return error.UnsupportedVectorDirectoryVersion;
+        if (readU32(footer, 32) != Crc32.hash(footer[0..32])) return error.VectorDirectoryChecksumMismatch;
+        return checked_region.exactTail(length, footer_size, header_size, readU64(footer, 0), readU64(footer, 8), descriptor_size) catch error.CorruptedVectorDirectory;
+    }
 
     pub fn init(alloc: Allocator, data: []const u8) !Reader {
-        if (data.len < header_size + footer_size or !std.mem.eql(u8, data[0..4], &magic)) return error.CorruptedVectorDirectory;
-        if (readU16(data, 4) != version or readU16(data, 6) != 0) return error.UnsupportedVectorDirectoryVersion;
+        if (data.len < header_size + footer_size) return error.CorruptedVectorDirectory;
         const footer = data[data.len - footer_size ..];
-        if (!std.mem.eql(u8, footer[36..40], &magic)) return error.CorruptedVectorDirectory;
-        if (readU16(footer, 28) != version or readU16(footer, 30) != 0) return error.UnsupportedVectorDirectoryVersion;
-        if (readU32(footer, 32) != Crc32.hash(footer[0..32])) return error.VectorDirectoryChecksumMismatch;
-        const root = checked_region.exactTail(data.len, footer_size, header_size, readU64(footer, 0), readU64(footer, 8), descriptor_size) catch
-            return error.CorruptedVectorDirectory;
-        if (readU32(footer, 24) != Crc32.hash(root.slice(data))) return error.VectorDirectoryChecksumMismatch;
-        const block_count = std.math.cast(usize, readU64(footer, 8)) orelse return error.CorruptedVectorDirectory;
-        const verification_words = std.math.divCeil(usize, block_count, @bitSizeOf(u64)) catch
-            return error.CorruptedVectorDirectory;
-        const verified_indexes = try alloc.alloc(@import("antfly_platform").atomic.Value(u64), verification_words);
-        errdefer alloc.free(verified_indexes);
-        const verified_leaf_data = try alloc.alloc(@import("antfly_platform").atomic.Value(u64), verification_words);
-        errdefer alloc.free(verified_leaf_data);
-        const verified_metadata_data = try alloc.alloc(@import("antfly_platform").atomic.Value(u64), verification_words);
-        errdefer alloc.free(verified_metadata_data);
-        for (verified_indexes) |*word| word.* = @import("antfly_platform").atomic.Value(u64).init(0);
-        for (verified_leaf_data) |*word| word.* = @import("antfly_platform").atomic.Value(u64).init(0);
-        for (verified_metadata_data) |*word| word.* = @import("antfly_platform").atomic.Value(u64).init(0);
-        var reader: Reader = .{
+        const root = try rootRegion(data[0..header_size], footer, data.len);
+        return initParts(alloc, data, null, root.offset, root.slice(data), footer);
+    }
+
+    pub fn initRange(alloc: Allocator, source: Range, budget: usize) !Reader {
+        if (source.len < header_size + footer_size) return error.CorruptedVectorDirectory;
+        var header: [header_size]u8 = undefined;
+        var footer: [footer_size]u8 = undefined;
+        try source.readInto(0, &header);
+        try source.readInto(source.len - footer_size, &footer);
+        const root = try rootRegion(&header, &footer, source.len);
+        if (root.len > budget) return error.ProtectedPostingGenerationTooLarge;
+        const bytes = try alloc.alloc(u8, root.len);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            alloc.free(bytes);
+        }
+        try source.readInto(root.offset, bytes);
+        return initParts(alloc, &.{}, source, root.offset, bytes, &footer);
+    }
+
+    fn initParts(alloc: Allocator, data: []const u8, range: ?Range, offset: usize, root: []const u8, footer: []const u8) !Reader {
+        if (readU32(footer, 24) != Crc32.hash(root)) return error.VectorDirectoryChecksumMismatch;
+        const block_count = root.len / descriptor_size;
+        const words = if (range != null) 0 else std.math.divCeil(usize, block_count, @bitSizeOf(u64)) catch return error.CorruptedVectorDirectory;
+        const indexes = try alloc.alloc(CheckWord, words);
+        errdefer alloc.free(indexes);
+        const leaves = try alloc.alloc(CheckWord, words);
+        errdefer alloc.free(leaves);
+        const metadata = try alloc.alloc(CheckWord, words);
+        errdefer alloc.free(metadata);
+        for (indexes, leaves, metadata) |*a, *b, *c| {
+            a.* = .init(0);
+            b.* = .init(0);
+            c.* = .init(0);
+        }
+        const reader: Reader = .{
             .alloc = alloc,
             .data = data,
-            .root_offset = root.offset,
+            .range = range,
+            .root_offset = offset,
+            .root_bytes = root,
             .block_count = block_count,
             .entry_count = std.math.cast(usize, readU64(footer, 16)) orelse return error.CorruptedVectorDirectory,
-            .verified_indexes = verified_indexes,
-            .verified_leaf_data = verified_leaf_data,
-            .verified_metadata_data = verified_metadata_data,
+            .verified_indexes = indexes,
+            .verified_leaf_data = leaves,
+            .verified_metadata_data = metadata,
         };
         try reader.validateRoot();
         return reader;
     }
+
+    pub fn borrow(self: Reader) Reader {
+        var result = self;
+        result.owns_metadata = false;
+        return result;
+    }
+
     pub fn deinit(self: *Reader) void {
+        if (!self.owns_metadata) return;
+        if (self.range != null) {
+            std.crypto.secureZero(u8, @constCast(self.root_bytes));
+            self.alloc.free(self.root_bytes);
+        }
         self.alloc.free(self.verified_indexes);
         self.alloc.free(self.verified_leaf_data);
         self.alloc.free(self.verified_metadata_data);
         self.* = undefined;
     }
+
     pub fn get(self: Reader, kind: Kind, id: u64) !?[]const u8 {
+        if (self.range != null) return error.VectorDirectoryRequiresLease;
         const block_index = self.findBlock(id) orelse return null;
         const descriptor_value = try self.descriptor(block_index);
         try self.validateBlock(block_index, descriptor_value, kind);
@@ -377,6 +425,7 @@ pub const Reader = struct {
     /// Resolve a sorted batch with one descriptor/verification per touched
     /// block. Views borrow this immutable reader; absent rows stay absent.
     pub fn getManySorted(self: Reader, kind: Kind, ids: []const u64, values: []?[]const u8) !void {
+        if (self.range != null) return error.VectorDirectoryRequiresLease;
         if (ids.len != values.len) return error.InvalidArgument;
         for (ids, 0..) |id, i| if (i != 0 and ids[i - 1] > id) return error.InvalidArgument;
         @memset(values, null);
@@ -439,6 +488,13 @@ pub const Reader = struct {
     pub fn contains(self: Reader, kind: Kind, id: u64) !bool {
         const block_index = self.findBlock(id) orelse return false;
         const descriptor_value = try self.descriptor(block_index);
+        if (self.range != null) {
+            var block = try self.readBlock(self.alloc, block_index, null, max_query_bytes);
+            defer block.deinit();
+            const view = block.view(self);
+            const row = (try view.findRow(descriptor_value, id)) orelse return false;
+            return view.present(descriptor_value, kind, row);
+        }
         try self.validateBlock(block_index, descriptor_value, null);
         const row = (try self.findRow(descriptor_value, id)) orelse return false;
         return self.present(descriptor_value, kind, row);
@@ -458,6 +514,43 @@ pub const Reader = struct {
         return lo;
     }
 
+    pub fn readOwned(self: Reader, alloc: Allocator, kind: Kind, id: u64) !?[]u8 {
+        const i = self.findBlock(id) orelse return null;
+        var block = try self.readBlock(alloc, i, kind, max_block_bytes);
+        defer block.deinit();
+        const view = block.view(self);
+        const row = (try view.findRow(block.descriptor, id)) orelse return null;
+        const value = (try view.valueAt(block.descriptor, kind, row)) orelse return null;
+        if (block.takePlane(value)) |owned| return owned;
+        return try alloc.dupe(u8, value);
+    }
+
+    fn readBlock(self: Reader, alloc: Allocator, block_index: usize, kind: ?Kind, limit: usize) !OwnedBlock {
+        const source = self.range orelse return error.CorruptedVectorDirectory;
+        const d = try self.descriptor(block_index);
+        if (d.index_len > limit) return error.ResourceBudgetExceeded;
+        var block: OwnedBlock = .{ .alloc = alloc, .id = block_index, .kind = kind, .root = self.root_bytes.ptr, .descriptor = d, .index = try alloc.alloc(u8, d.index_len) };
+        errdefer block.deinit();
+        try source.readInto(d.index_offset, block.index);
+        var flags: [3]CheckWord = @splat(.init(0));
+        var view = block.view(self);
+        view.verified_indexes = flags[0..1];
+        view.verified_leaf_data = flags[1..2];
+        view.verified_metadata_data = flags[2..3];
+        try view.validateBlock(0, d, null);
+        if (kind) |plane| {
+            const leaf_bytes = countPresence(view.leafBitmap(d), d.count) * @sizeOf(u64);
+            const offset = if (plane == .leaf) 0 else leaf_bytes;
+            const length = if (plane == .leaf) leaf_bytes else d.data_len - leaf_bytes;
+            if (length > limit - d.index_len) return error.ResourceBudgetExceeded;
+            block.values = try alloc.alloc(u8, length);
+            try source.readInto(d.data_offset + offset, block.values);
+            if (plane == .leaf) view.block_view.?.leaf = block.values else view.block_view.?.metadata = block.values;
+            try view.validateBlock(0, d, plane);
+        }
+        return block;
+    }
+
     pub const Item = struct { kind: Kind, id: u64, value: []const u8 };
     pub const Iterator = struct {
         reader: Reader,
@@ -468,10 +561,21 @@ pub const Reader = struct {
         descriptor_value: ?Descriptor = null,
         delta_cursor: usize = 0,
         current_id: u64 = 0,
+        active: ?OwnedBlock = null,
+
+        pub fn deinit(self: *Iterator) void {
+            if (self.active) |*block| block.deinit();
+            self.active = null;
+        }
+
+        fn blockReader(self: *Iterator) Reader {
+            return if (self.active) |block| block.view(self.reader) else self.reader;
+        }
 
         pub fn next(self: *Iterator) !?Item {
             while (true) {
                 while (self.descriptor_value == null or self.row >= self.descriptor_value.?.count) {
+                    self.deinit();
                     if (self.block_index >= self.reader.block_count) {
                         if (self.all_kinds and self.kind == .leaf) {
                             self.kind = .metadata;
@@ -483,7 +587,10 @@ pub const Reader = struct {
                     }
                     const current_block = self.block_index;
                     const descriptor_value = try self.reader.descriptor(current_block);
-                    try self.reader.validateBlock(current_block, descriptor_value, self.kind);
+                    if (self.reader.range != null)
+                        self.active = try self.reader.readBlock(self.reader.alloc, current_block, self.kind, max_block_bytes)
+                    else
+                        try self.reader.validateBlock(current_block, descriptor_value, self.kind);
                     self.block_index += 1;
                     self.row = 0;
                     self.delta_cursor = 0;
@@ -494,22 +601,23 @@ pub const Reader = struct {
                 const id = try self.decodeNextId(descriptor_value);
                 const row = self.row;
                 self.row += 1;
-                if (try self.reader.valueAt(descriptor_value, self.kind, row)) |value|
+                if (try self.blockReader().valueAt(descriptor_value, self.kind, row)) |value|
                     return .{ .kind = self.kind, .id = id, .value = value };
             }
         }
 
         fn decodeNextId(self: *Iterator, descriptor_value: Descriptor) !u64 {
+            const reader = self.blockReader();
             return switch (descriptor_value.encoding) {
-                .raw => readU64(self.reader.idBytes(descriptor_value), self.row * @sizeOf(u64)),
+                .raw => readU64(reader.idBytes(descriptor_value), self.row * @sizeOf(u64)),
                 .restart_varint => blk: {
                     const row_in_group = self.row % id_restart_interval;
                     if (row_in_group == 0) {
-                        const restart = self.reader.restartAt(descriptor_value, self.row / id_restart_interval);
+                        const restart = reader.restartAt(descriptor_value, self.row / id_restart_interval);
                         self.current_id = restart.id;
                         self.delta_cursor = restart.delta_offset;
                     } else {
-                        const decoded = try readVarint(self.reader.deltaBytes(descriptor_value), &self.delta_cursor);
+                        const decoded = try readVarint(reader.deltaBytes(descriptor_value), &self.delta_cursor);
                         self.current_id = std.math.add(u64, self.current_id, decoded) catch return error.CorruptedVectorDirectory;
                     }
                     break :blk self.current_id;
@@ -529,8 +637,7 @@ pub const Reader = struct {
 
     fn descriptor(self: Reader, index: usize) !Descriptor {
         if (index >= self.block_count) return error.CorruptedVectorDirectory;
-        const offset = self.root_offset + index * descriptor_size;
-        return decodeDescriptor(self.data[offset..][0..descriptor_size]);
+        return decodeDescriptor(self.root_bytes[index * descriptor_size ..][0..descriptor_size]);
     }
     fn validateRoot(self: Reader) !void {
         var previous: ?Descriptor = null;
@@ -542,6 +649,12 @@ pub const Reader = struct {
             if (current.data_offset != previous_end or current.data_offset > current.index_offset) return error.CorruptedVectorDirectory;
             if (current.data_len != current.index_offset - current.data_offset) return error.CorruptedVectorDirectory;
             if (current.index_offset > self.root_offset or current.index_len > self.root_offset - current.index_offset) return error.CorruptedVectorDirectory;
+            if (self.range != null) {
+                if (current.data_len +| current.index_len > max_block_bytes) return error.ProtectedPostingGenerationTooLarge;
+                // Native writers put a value larger than their target in a
+                // singleton block. That lets a query take the entire plane.
+                if (current.data_len > max_block_bytes / 2 and current.metadata_count > 1) return error.ProtectedPostingGenerationTooLarge;
+            }
             if (current.metadata_count > current.count) return error.CorruptedVectorDirectory;
             const bitmap_bytes = std.math.mul(usize, presenceBytes(current.count), 2) catch return error.CorruptedVectorDirectory;
             const lengths_len = std.math.mul(usize, current.metadata_count, metadataEndWidth(current)) catch return error.CorruptedVectorDirectory;
@@ -553,7 +666,8 @@ pub const Reader = struct {
                 const restart_count = std.math.divCeil(usize, current.count, id_restart_interval) catch
                     return error.CorruptedVectorDirectory;
                 const minimum_ids_len = std.math.mul(usize, restart_count, 12) catch return error.CorruptedVectorDirectory;
-                if (current.index_len - bitmap_bytes - lengths_len < minimum_ids_len) return error.CorruptedVectorDirectory;
+                const ids_len = current.index_len - bitmap_bytes - lengths_len;
+                if (ids_len < minimum_ids_len or ids_len > minimum_ids_len + (current.count - restart_count) * 10) return error.CorruptedVectorDirectory;
             }
             if (previous) |old| if (current.first_id <= old.last_id) return error.CorruptedVectorDirectory;
             observed_entries = std.math.add(usize, observed_entries, current.count) catch return error.CorruptedVectorDirectory;
@@ -585,8 +699,16 @@ pub const Reader = struct {
             }
             if (Crc32.hash(index) != descriptor_value.index_checksum) return error.VectorDirectoryChecksumMismatch;
             switch (descriptor_value.encoding) {
-                .raw => if (readU64(index, 0) != descriptor_value.first_id or
-                    readU64(index, (descriptor_value.count - 1) * @sizeOf(u64)) != descriptor_value.last_id) return error.CorruptedVectorDirectory,
+                .raw => {
+                    var previous = readU64(index, 0);
+                    if (previous != descriptor_value.first_id) return error.CorruptedVectorDirectory;
+                    for (1..descriptor_value.count) |row| {
+                        const id = readU64(index, row * @sizeOf(u64));
+                        if (id <= previous) return error.CorruptedVectorDirectory;
+                        previous = id;
+                    }
+                    if (previous != descriptor_value.last_id) return error.CorruptedVectorDirectory;
+                },
                 .restart_varint => {
                     const restart_count = self.restartCount(descriptor_value);
                     const deltas = self.deltaBytes(descriptor_value);
@@ -710,18 +832,18 @@ pub const Reader = struct {
         return switch (kind) {
             .leaf => blk: {
                 const ordinal = presenceRank(self.leafBitmap(descriptor_value), row);
-                break :blk self.data[descriptor_value.data_offset + ordinal * @sizeOf(u64) ..][0..@sizeOf(u64)];
+                break :blk self.leafDataBytes(descriptor_value)[ordinal * @sizeOf(u64) ..][0..@sizeOf(u64)];
             },
             .metadata => blk: {
                 const ordinal = presenceRank(self.metadataBitmap(descriptor_value), row);
                 const offset = try self.metadataOffset(descriptor_value, ordinal);
                 const len = try self.metadataLength(descriptor_value, ordinal);
-                const leaf_bytes = countPresence(self.leafBitmap(descriptor_value), descriptor_value.count) * @sizeOf(u64);
-                break :blk self.data[descriptor_value.data_offset + leaf_bytes + offset ..][0..len];
+                break :blk self.metadataDataBytes(descriptor_value)[offset..][0..len];
             },
         };
     }
     fn indexBytes(self: Reader, descriptor_value: Descriptor) []const u8 {
+        if (self.block_view) |view| return view.index;
         return self.data[descriptor_value.index_offset..][0..descriptor_value.index_len];
     }
     fn idBytes(self: Reader, descriptor_value: Descriptor) []const u8 {
@@ -761,10 +883,12 @@ pub const Reader = struct {
         return self.data[descriptor_value.data_offset..][0..descriptor_value.data_len];
     }
     fn leafDataBytes(self: Reader, descriptor_value: Descriptor) []const u8 {
+        if (self.block_view) |view| return view.leaf;
         const len = countPresence(self.leafBitmap(descriptor_value), descriptor_value.count) * @sizeOf(u64);
         return self.data[descriptor_value.data_offset..][0..len];
     }
     fn metadataDataBytes(self: Reader, descriptor_value: Descriptor) []const u8 {
+        if (self.block_view) |view| return view.metadata;
         const leaf_len = self.leafDataBytes(descriptor_value).len;
         return self.data[descriptor_value.data_offset + leaf_len ..][0 .. descriptor_value.data_len - leaf_len];
     }
@@ -785,6 +909,108 @@ pub const Reader = struct {
             .u16 => readU16(index, offset),
             .u32 => readU32(index, offset),
         };
+    }
+};
+
+pub const max_query_bytes = 64 * 1024 * 1024;
+const max_block_bytes = max_query_bytes - 8 * 1024;
+
+pub const OwnedBlock = struct {
+    alloc: Allocator,
+    id: usize,
+    kind: ?Kind,
+    root: [*]const u8,
+    descriptor: Descriptor,
+    index: []u8,
+    values: []u8 = &.{},
+
+    fn view(self: OwnedBlock, reader: Reader) Reader {
+        var result = reader;
+        result.block_view = .{
+            .index = self.index,
+            .leaf = if (self.kind == .leaf) self.values else &.{},
+            .metadata = if (self.kind == .metadata) self.values else &.{},
+        };
+        return result;
+    }
+
+    fn deinit(self: *OwnedBlock) void {
+        std.crypto.secureZero(u8, self.index);
+        self.alloc.free(self.index);
+        std.crypto.secureZero(u8, self.values);
+        self.alloc.free(self.values);
+        self.* = undefined;
+    }
+
+    fn takePlane(self: *OwnedBlock, value: []const u8) ?[]u8 {
+        if (value.len == 0 or value.len != self.values.len or value.ptr != self.values.ptr) return null;
+        const owned = self.values;
+        self.values = &.{};
+        return owned;
+    }
+
+    pub fn residentBytes(self: *const OwnedBlock) usize {
+        return self.index.len + self.values.len;
+    }
+};
+
+/// Owns selected values until the query releases them, plus one reusable
+/// verified block plane. Sparse probes never pin a whole block per result.
+pub const QueryRows = struct {
+    const Key = struct { directory: usize, id: u64, kind: Kind };
+    rows: std.AutoHashMapUnmanaged(Key, []u8) = .empty,
+    selected_bytes: usize = 0,
+    active: ?OwnedBlock = null,
+
+    pub fn deinit(self: *QueryRows, alloc: Allocator) void {
+        if (self.active) |*block| block.deinit();
+        var rows = self.rows.valueIterator();
+        while (rows.next()) |record| {
+            std.crypto.secureZero(u8, record.*);
+            alloc.free(record.*);
+        }
+        self.rows.deinit(alloc);
+        self.* = .{};
+    }
+
+    fn mapCharge(count: usize) usize {
+        return if (count == 0) 0 else @max(16, count * 4) * (@sizeOf(Key) + @sizeOf([]u8) + 1);
+    }
+
+    pub fn charge(self: *const QueryRows) usize {
+        return self.selected_bytes + mapCharge(self.rows.count()) + if (self.active) |block| block.residentBytes() else 0;
+    }
+
+    pub fn get(self: *QueryRows, alloc: Allocator, reader: Reader, kind: Kind, id: u64, limit: usize) !?[]const u8 {
+        if (reader.range == null) return reader.get(kind, id);
+        const key: Key = .{ .directory = @intFromPtr(reader.root_bytes.ptr), .id = id, .kind = kind };
+        if (self.rows.get(key)) |found| return found;
+        const index = reader.findBlock(id) orelse return null;
+        const map_bytes = mapCharge(@as(usize, self.rows.count()) + 1);
+        if (map_bytes + self.selected_bytes > limit) return error.ResourceBudgetExceeded;
+        const remaining = limit - (map_bytes + self.selected_bytes);
+        if (self.active == null or self.active.?.root != reader.root_bytes.ptr or self.active.?.id != index or self.active.?.kind != kind) {
+            if (self.active) |*old| old.deinit();
+            self.active = null;
+            self.active = try reader.readBlock(alloc, index, kind, remaining);
+        }
+        const block = &self.active.?;
+        if (block.residentBytes() > remaining) return error.ResourceBudgetExceeded;
+        const view = block.view(reader);
+        const row = (try view.findRow(block.descriptor, id)) orelse return null;
+        const value = (try view.valueAt(block.descriptor, kind, row)) orelse return null;
+        try self.rows.ensureUnusedCapacity(alloc, 1);
+        const owned = if (block.takePlane(value)) |plane| taken: {
+            block.deinit();
+            self.active = null;
+            break :taken plane;
+        } else copied: {
+            if (value.len > remaining -| block.residentBytes()) return error.ResourceBudgetExceeded;
+            break :copied try alloc.dupe(u8, value);
+        };
+        self.rows.putAssumeCapacity(key, owned);
+        self.selected_bytes += owned.len;
+        return owned;
     }
 };
 
@@ -1180,6 +1406,49 @@ test "HBC vector directory sorted batch preserves missing rows boundaries and ch
     var corrupt = try Reader.init(alloc, bytes);
     defer corrupt.deinit();
     try std.testing.expectError(error.VectorDirectoryChecksumMismatch, corrupt.getManySorted(.metadata, &.{3}, results[0..1]));
+}
+
+test "HBC vector directory ranged lookup transfers oversized singleton metadata within one query budget" {
+    const posting = @import("posting_segment.zig");
+    const a = std.testing.allocator;
+    const value = try a.alloc(u8, 128 * 1024);
+    defer a.free(value);
+    @memset(value, 71);
+    var native = try Writer.init(a);
+    defer native.deinit();
+    try native.appendRow(7, "leaf-007", value);
+    try native.appendRow(13, "leaf-013", "tail");
+    const contents = try native.build();
+    defer a.free(contents);
+    var outer = posting.Writer.init(a);
+    defer outer.deinit();
+    try outer.appendValueAt(0, .vector_directory, 1, contents);
+    const file = try outer.build();
+    defer a.free(file);
+    var envelope = try posting.VerifiedReader.init(a, file);
+    defer envelope.deinit();
+    const extent = (try envelope.nestedValueRange(0, .vector_directory)).?;
+    try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, Reader.initRange(a, extent, 0));
+    var reader = try Reader.initRange(a, extent, 4096);
+    defer reader.deinit();
+    var rows: QueryRows = .{};
+    defer rows.deinit(a);
+    try std.testing.expectError(error.ResourceBudgetExceeded, rows.get(a, reader, .metadata, 7, value.len));
+    const one = (try rows.get(a, reader, .metadata, 7, value.len + 4096)).?;
+    try std.testing.expectEqualSlices(u8, value, one);
+    try std.testing.expect(rows.active == null);
+    try std.testing.expect(rows.charge() < value.len + 4096);
+    try std.testing.expectEqual(one.ptr, (try rows.get(a, reader, .metadata, 7, value.len + 4096)).?.ptr);
+    const owned = (try reader.readOwned(a, .metadata, 7)).?;
+    defer a.free(owned);
+    try std.testing.expectEqualSlices(u8, value, owned);
+    const desc = try reader.descriptor(0);
+    file[extent.offset + desc.data_offset + 128] ^= 1;
+    var other: QueryRows = .{};
+    defer other.deinit(a);
+    try std.testing.expectError(error.VectorDirectoryChecksumMismatch, other.get(a, reader, .metadata, 7, max_query_bytes));
+    try std.testing.expectEqualStrings("leaf-007", (try other.get(a, reader, .leaf, 7, max_query_bytes)).?);
+    try std.testing.expectEqualStrings("tail", (try other.get(a, reader, .metadata, 13, max_query_bytes)).?);
 }
 
 test "metadata read windows coalesce requested neighbors and retain independent checksums" {

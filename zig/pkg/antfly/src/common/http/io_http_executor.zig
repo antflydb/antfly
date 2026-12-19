@@ -194,7 +194,8 @@ pub const IoHttpExecutor = struct {
         var adapter = Adapter{ .alloc = response_alloc, .downstream = downstream };
         var options = requestOptions(req, headers);
         options.max_response_size = if (req.max_response_bytes != null) req.responseLimit(self.max_response_bytes) else null;
-        var response = try self.client.requestToWriter(requestMethod(req.method), req.uri, options, &adapter, null, null);
+        var response = self.client.requestToWriter(requestMethod(req.method), req.uri, options, &adapter, null, null) catch |err|
+            return common.canonicalTransportError(err);
         defer response.deinit();
         try downstream.flush();
         return true;
@@ -211,7 +212,8 @@ pub const IoHttpExecutor = struct {
         defer self.alloc.free(headers_in);
         var options = requestOptions(req, headers_in);
         options.max_response_size = req.responseLimit(self.max_response_bytes);
-        var response = try self.client.request(requestMethod(req.method), req.uri, options);
+        var response = self.client.request(requestMethod(req.method), req.uri, options) catch |err|
+            return common.canonicalTransportError(err);
         defer response.deinit();
 
         const content_type = if (response.contentType()) |value|

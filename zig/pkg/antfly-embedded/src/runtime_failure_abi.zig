@@ -17,7 +17,7 @@
 //! Keep this module free of storage, inference, and control-runtime imports.
 
 // Combined SQL and current main owner layouts require matching decoders.
-pub const abi_version: u32 = 94;
+pub const abi_version: u32 = 95;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1109,6 +1109,25 @@ pub const Status = enum(u32) {
     conflicting_split_transition = 1155,
     lite_retirement_backlog_exceeded = 1156,
     invalid_manifest = 1157,
+    invalid_checkpoint_activation = 1158,
+    invalid_checkpoint_verifier = 1159,
+    checkpoint_activation_changed = 1160,
+    checkpoint_policy_already_activated = 1161,
+    incomplete_checkpoint_activation = 1162,
+    invalid_checkpoint_proof_policy = 1163,
+    checkpoint_proof_downgrade = 1164,
+    native_primary_retired = 1165,
+    restore_job_fenced = 1166,
+    lsm_directory_key_required = 1167,
+    corrupt_input = 1168,
+    unavailable = 1169,
+    invalid_managed_apply_identity = 1170,
+    native_backup_restore_keyring_unavailable = 1171,
+    invalid_artifact_key = 1172,
+    artifact_key_required = 1173,
+    artifact_store_read_only = 1174,
+    lsm_directory_key_missing = 1175,
+    managed_apply_snapshot_protection_required = 1176,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1147,6 +1166,12 @@ pub const FailureIdentity = extern struct {
         return self.error_name[0..@min(self.error_name_len, failure_error_name_capacity)];
     }
 };
+
+test "offline manifest diagnostics preserve the upstream status across protected snapshot errors" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u32, 1157), @backingInt(Status.invalid_manifest));
+    try testing.expect(@backingInt(Status.managed_apply_snapshot_protection_required) > @backingInt(Status.lsm_directory_key_missing));
+}
 
 test "concurrent main and SQL statuses retain distinct wire identities" {
     const std_test = @import("std");

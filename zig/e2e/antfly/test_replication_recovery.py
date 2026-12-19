@@ -1,0 +1,154 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run the standby document recovery workload against both distributed engines."""
+
+import pytest
+import requests
+import test_backup_restore as backups
+from helpers import wait_until
+from replication_recovery_workload import (
+    DELETED_KEYS,
+    INITIAL_ROWS,
+    UPDATED_ROWS,
+    assert_recovery_index,
+    assert_workload_state,
+    create_recovery_index,
+)
+
+three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+
+
+def _withhold_identified_reply(session, cluster, table, table_id):
+    catalog = cluster.metadata_snapshot(0, request_timeout_s=5)
+    (group_id,) = (
+        shard["group_id"]
+        for shard in catalog["ranges"]
+        if int(shard["table_id"]) == table_id
+    )
+    headers = {"Idempotency-Key": f"{group_id}:lost-document-reply"}
+    identified_batch = {
+        "sync_level": "write",
+        "inserts": {"doc:first": {"title": "first intermediate"}},
+    }
+    original_receipt = None
+
+    class ReplyLost(requests.ConnectionError):
+        pass
+
+    def withhold_committed_reply(response, **_kwargs):
+        nonlocal original_receipt
+        assert response.status_code == 201, (response.text, cluster.debug_logs())
+        original_receipt = response.json()
+        assert original_receipt["status"] == "committed", original_receipt
+        response.close()
+        raise ReplyLost("committed document batch reply withheld from caller")
+
+    with pytest.raises(ReplyLost):
+        session.post(
+            f"{cluster.data_api_urls[0]}/tables/{table}/batch",
+            headers=headers,
+            json=identified_batch,
+            hooks={"response": withhold_committed_reply},
+            timeout=30,
+        )
+    return headers, identified_batch, original_receipt
+
+
+def _assert_identified_replay(session, cluster, voter, table, identified_reply):
+    headers, identified_batch, original_receipt = identified_reply
+    batch_url = f"{cluster.data_api_urls[voter]}/tables/{table}/batch"
+    replay = session.post(batch_url, headers=headers, json=identified_batch, timeout=30)
+    assert replay.status_code == 201, (replay.text, cluster.debug_logs())
+    assert replay.json() == original_receipt, (replay.text, original_receipt)
+
+    conflict = session.post(
+        batch_url,
+        headers=headers,
+        json={
+            **identified_batch,
+            "inserts": {"doc:first": {"title": "conflict"}},
+        },
+        timeout=30,
+    )
+    assert conflict.status_code == 409, (conflict.text, cluster.debug_logs())
+    assert conflict.text == "Idempotency-Key was already used for a different batch"
+
+
+@backups.both_replication_backends
+def test_document_mutations_survive_cold_catalog_and_data_quorums(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "replication_recovery"
+    survivors = (1, 2)
+    cluster._enroll_store_roots()
+    with requests.Session() as session:
+        definition = backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 1}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        table_id = int(definition["table_id"])
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=INITIAL_ROWS
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+        assert_workload_state(
+            session, cluster.data_api_urls[0], table, table_id, rows=INITIAL_ROWS
+        )
+        # The ordinary Raft fixture has no identified document write capability.
+        identified_reply = None
+        if cluster.backend == "quepaxa":
+            identified_reply = _withhold_identified_reply(
+                session, cluster, table, table_id
+            )
+
+        create_recovery_index(session, cluster.data_api_urls[0], table)
+        assert_recovery_index(
+            session,
+            cluster.data_api_urls[0],
+            table,
+            expected={"first": ["doc:first"], "delete": ["doc:deleted"]},
+        )
+
+        receipt = backups._batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=UPDATED_ROWS, deletes=DELETED_KEYS
+        )
+        assert receipt is not None and receipt["status"] == "committed", receipt
+
+        cluster.restart_cold_majority(metadata=True, voters=survivors)
+        cluster.restart_cold_majority(metadata=False, voters=survivors)
+        for voter in survivors:
+            if identified_reply is not None:
+                _assert_identified_replay(
+                    session, cluster, voter, table, identified_reply
+                )
+            assert_workload_state(
+                session,
+                cluster.data_api_urls[voter],
+                table,
+                table_id,
+                rows=UPDATED_ROWS,
+                deleted_keys=DELETED_KEYS,
+            )
+            assert_recovery_index(
+                session,
+                cluster.data_api_urls[voter],
+                table,
+                expected={"updated": ["doc:first"], "delete": [], "intermediate": []},
+            )

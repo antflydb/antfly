@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const query_authorization = @import("query_authorization.zig");
 const relationship_filter = @import("antfly_local_sources").graph_relationship_filter;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const raft_mod = struct {
@@ -123,6 +124,13 @@ pub const WorkCostPort = struct {
 };
 
 pub const Worker = struct {
+    const ArtifactSource = struct {
+        table: []const u8,
+        index: []const u8,
+        scope: GraphEdgesRequest.ArtifactScope,
+    };
+    artifact_source: ?ArtifactSource = null,
+    hydration_target: ?struct { table: []const u8, audience: db_mod.types.RecordedContextAudience } = null,
     ptr: *anyopaque,
     vtable: *const VTable,
     /// Absolute deadline in the worker's fanout clock (native when absent).
@@ -186,6 +194,7 @@ pub const Worker = struct {
         if (self.work_cost_port) |port| try port.charge(group_id, .expand, req.frontier.len);
         try self.ensureActive();
         var controlled = req;
+        if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try self.vtable.execute_graph_expand(self.ptr, alloc, group_id, table_name, controlled, consistency);
@@ -206,12 +215,39 @@ pub const Worker = struct {
         if (self.work_cost_port) |port| try port.charge(group_id, .hydrate, req.keys.len);
         try self.ensureActive();
         var controlled = req;
+        // Hydration opens its own owner snapshot. A producer may have
+        // published new dependencies since the preceding edge read.
+        if (self.artifact_source) |source| {
+            if (!req.include_hits or req.metric_reads.len != 0 or req.incoming_index_name.len != 0)
+                return error.UnsupportedQueryRequest;
+            if (self.hydration_target) |target| {
+                if (!std.mem.eql(u8, target.table, table_name)) return error.UnsupportedQueryRequest;
+                controlled.recorded_context_audience = target.audience;
+                controlled.recorded_context_audience_owned = false;
+            } else if (std.mem.eql(u8, source.table, table_name)) {
+                controlled.recorded_context_audience = source.scope.audience;
+                controlled.recorded_context_audience_owned = false;
+            } else if (@import("context_index_access.zig").projectsGenerated(req.fields)) {
+                return error.UnsupportedQueryRequest;
+            }
+            if (controlled.recorded_context_audience) |audience|
+                try @import("context_index_access.zig").requireProjectionAudience(req.fields, audience);
+        }
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try self.vtable.execute_graph_hydrate(self.ptr, alloc, group_id, table_name, controlled, consistency);
         errdefer response.deinit(alloc);
         try self.ensureActive();
         return response;
+    }
+
+    fn scopeEdges(self: Worker, table_name: []const u8, controlled: *GraphEdgesRequest) !void {
+        if (self.artifact_source) |source| {
+            if (!std.mem.eql(u8, source.table, table_name) or !std.mem.eql(u8, source.index, controlled.index_name))
+                return error.UnsupportedQueryRequest;
+            controlled.artifact_scope = source.scope;
+            controlled.allow_legacy_wire_fallback = false;
+        }
     }
 
     pub fn executeGraphGetEdges(
@@ -227,6 +263,7 @@ pub const Worker = struct {
         if (self.work_cost_port) |port| try port.charge(group_id, .get_edges, 1);
         try self.ensureActive();
         var controlled = req;
+        try self.scopeEdges(table_name, &controlled);
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         var response = try func(self.ptr, alloc, group_id, table_name, controlled, consistency);
@@ -241,6 +278,7 @@ pub const Worker = struct {
         const func = self.vtable.execute_graph_get_edges_batch orelse return error.GraphEdgesBatchUnsupported;
         if (self.work_cost_port) |port| try port.charge(group_id, .get_edges, 1);
         var controlled = req;
+        try self.scopeEdges(table_name, &controlled);
         controlled.timeout_ms = try self.remainingTimeoutMs();
         controlled.cancellation = self.cancellation;
         // Uninstrumented workers remain safe: never infer zero from an error
@@ -261,6 +299,7 @@ pub const Worker = struct {
         consistency: raft_mod.ReadConsistency,
     ) !?IncomingSourceGroupsResponse {
         try self.ensureActive();
+        if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         const func = self.vtable.resolve_incoming_source_groups orelse return null;
         var response = try func(self.ptr, alloc, table_name, req, consistency);
         errdefer response.deinit(alloc);
@@ -274,6 +313,7 @@ pub const Worker = struct {
         req: IncomingSourceGroupsRequest,
         response: IncomingSourceGroupsResponse,
     ) !void {
+        if (self.artifact_source != null) return error.UnsupportedQueryRequest;
         const func = self.vtable.record_incoming_source_groups orelse return;
         try func(self.ptr, table_name, req, response);
     }
@@ -1890,6 +1930,16 @@ pub fn executeCrossRangeGraphRetriever(
     var graph_req = req;
     graph_req.graph_retrievers = &.{};
     graph_req.graph_retrievers_json = "";
+    // The fusion coordinator already materialized and authorized the start
+    // list. This expansion uses only the explicit identities above, never
+    // the parent's ranked lists. Keep its audience and index fences.
+    graph_req.query = .{ .match_all = {} };
+    graph_req.full_text_queries = &.{};
+    graph_req.dense_queries = &.{};
+    graph_req.sparse_queries = &.{};
+    graph_req.full_text = null;
+    graph_req.dense = null;
+    graph_req.sparse = null;
     graph_req.resolved_doc_filter = null;
     graph_req.resolved_doc_filter_owned = false;
     graph_req.resolved_doc_filter_wire_context = null;
@@ -1957,6 +2007,207 @@ pub fn executeCrossRangeWithMatchAnchors(
     );
 }
 
+/// Protected traversals must use scoped edge RPCs for every adjacency read.
+/// Noncanonical expansion and metric hydration have separate contracts.
+pub fn requireArtifactTraversal(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !void {
+    const audience = req.recorded_context_audience orelse return;
+    try audience.validate();
+    if (req.graph_queries.len == 0 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null)
+        return error.UnsupportedQueryRequest;
+    // The ranked page and every edge read share one authorized audience.
+    if (req.query != .match_all or req.dense != null or req.sparse != null or req.graph_retrievers.len != 0)
+        return error.UnsupportedQueryRequest;
+    // The catalog binds default text retrieval and text predicates before
+    // admission. Require that exact physical generation, including for a
+    // filter on a named retrieval. Never guess from another list's fence.
+    if (req.full_text != null or req.filter_text != null or req.exclusion_text != null) {
+        const primary = req.primary_text_index_name orelse return error.UnsupportedQueryRequest;
+        if (req.index_name) |index| if (!std.mem.eql(u8, index, primary)) return error.UnsupportedQueryRequest;
+        _ = try artifactIndexIncarnation(req, primary);
+    }
+    var ranked = req.full_text != null;
+    inline for (.{ req.full_text_queries, req.dense_queries, req.sparse_queries }) |queries| {
+        for (queries) |list| {
+            _ = try artifactIndexIncarnation(req, list.index_name);
+            ranked = true;
+        }
+    }
+    for (req.graph_queries) |named| {
+        const query = named.query;
+        if (query.metrics.len != 0 or graphMetricPostProcessingNeedsFullCandidateSet(query))
+            return error.UnsupportedQueryRequest;
+        try requireStoredNodeFilter(alloc, query.params.node_filter);
+        // Canonical MATCH enumerates snapshot-pinned source identities.
+        // Its parser-generated placeholder never reads the public hit list.
+        if (query.match_pattern == null) try requireArtifactSelector(req, query.start_nodes, ranked) else if (query.query_type != .pattern) return error.UnsupportedQueryRequest;
+        switch (query.query_type) {
+            .neighbors, .traverse => {},
+            .shortest_path, .k_shortest_paths => try requireArtifactSelector(req, query.target_nodes orelse return error.UnsupportedQueryRequest, ranked),
+            .pattern => {
+                if (query.target_nodes) |target| try requireArtifactSelector(req, target, ranked);
+                if (query.match_pattern) |pattern| {
+                    switch (query.start_nodes) {
+                        .result_ref => |ref| if (!std.mem.eql(u8, ref.ref, "$query_results") or ref.limit != 0)
+                            return error.UnsupportedQueryRequest,
+                        else => try requireArtifactSelector(req, query.start_nodes, false),
+                    }
+                    if (pattern.edges.len == 0) return error.UnsupportedQueryRequest;
+                    // MATCH uses the same scoped hydration worker as traversal.
+                    // Deferred inputs must come from the named evaluation plan.
+                    if (query.include_documents and (query.include_all_fields or query.fields.len == 0 or
+                        (query.defer_document_projection and (!req.evaluation_graph or req.evaluation_json.len == 0))))
+                        return error.UnsupportedQueryRequest;
+                    try requireArtifactPatternNodes(alloc, pattern.anchor_alias, .{
+                        .nodes = pattern.nodes,
+                        .edges = pattern.edges,
+                        .predicates = pattern.predicates,
+                    }, pattern.optional);
+                    for (pattern.optional, 0..) |branch, i| {
+                        try requireArtifactPatternNodes(alloc, pattern.anchor_alias, branch, pattern.optional[i + 1 ..]);
+                    }
+                } else {
+                    for (query.pattern) |step| if (step.node_filter.filter_query_json != null)
+                        return error.UnsupportedQueryRequest;
+                }
+            },
+        }
+        _ = try artifactIndexIncarnation(req, query.index_name);
+    }
+}
+
+// Single-shard retrieval can execute without a distributed coordinator.
+// Check the bound query at HTTP admission too, before any list is read.
+pub fn requireArtifactGraphFilters(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !void {
+    if (req.query == .graph) try requireStoredNodeFilter(alloc, req.query.graph.params.node_filter);
+    for (req.graph_queries) |entry| try requireStoredNodeFilter(alloc, entry.query.params.node_filter);
+    for (req.graph_retrievers) |entry| try requireStoredNodeFilter(alloc, entry.query.params.node_filter);
+}
+
+fn requireStoredNodeFilter(alloc: std.mem.Allocator, node_filter: graph_pattern_mod.NodeFilter) !void {
+    const json = node_filter.filter_query_json orelse return;
+    var filter = graph_exec.PreparedPatternFilter.init(alloc, json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.UnsupportedQueryRequest,
+    };
+    defer filter.deinit();
+    try requireStoredNodePredicate(filter.compiled);
+}
+
+// Use the storage compiler's decoded paths, including JSON pointer escapes.
+// A source grant on an edge cannot authorize a different generated field
+// queried through the membership of the result set.
+fn requireStoredNodePredicate(filter: graph_exec.CompiledPatternFilter) error{UnsupportedQueryRequest}!void {
+    switch (filter) {
+        .match_all, .match_none, .doc_id => {},
+        .logical_value => return error.UnsupportedQueryRequest,
+        .conjuncts, .disjuncts => |children| for (children) |child| try requireStoredNodePredicate(child),
+        .bool_query => |query| {
+            for (query.must) |child| try requireStoredNodePredicate(child);
+            for (query.should) |child| try requireStoredNodePredicate(child);
+            for (query.must_not) |child| try requireStoredNodePredicate(child);
+        },
+        .field_matcher => |matcher| {
+            const root = switch (matcher.path) {
+                .single => |name| name,
+                .dotted, .json_pointer => |parts| if (parts.len == 0) return error.UnsupportedQueryRequest else parts[0],
+            };
+            if (root.len == 0 or root[0] == '_') return error.UnsupportedQueryRequest;
+        },
+    }
+}
+
+// A terminal target can use independent table, row and producer admission.
+// It cannot introduce another graph index or authorize further expansion.
+fn requireArtifactPatternNodes(
+    alloc: std.mem.Allocator,
+    anchor_alias: ?[]const u8,
+    group: graph_pattern_mod.OptionalPattern,
+    later: []const graph_pattern_mod.OptionalPattern,
+) !void {
+    for (group.nodes) |node| {
+        try requireStoredNodeFilter(alloc, node.filter);
+        if (node.table == null) continue;
+        const anchor = anchor_alias orelse return error.UnsupportedQueryRequest;
+        if (std.mem.eql(u8, node.alias, anchor)) return error.UnsupportedQueryRequest;
+        var terminal = false;
+        for (group.edges) |edge| {
+            if (!try artifactTerminalStep(node.alias, edge)) continue;
+            if (terminal) return error.UnsupportedQueryRequest;
+            terminal = true;
+        }
+        if (!terminal) return error.UnsupportedQueryRequest;
+        try requireArtifactPredicates(node.alias, group.predicates);
+        for (later) |branch| {
+            // Optional expansion may start at either bound endpoint. Leave
+            // the qualified alias terminal even in later optional groups.
+            for (branch.edges) |edge| {
+                if (std.mem.eql(u8, edge.from, node.alias) or std.mem.eql(u8, edge.to, node.alias))
+                    return error.UnsupportedQueryRequest;
+            }
+            try requireArtifactPredicates(node.alias, branch.predicates);
+        }
+    }
+}
+
+// Inequality compares already admitted table/key identities. A correlated
+// anti-join performs fresh adjacency reads, so constrain every probe to the
+// same source-owned edge scope as positive reads.
+fn requireArtifactPredicates(alias: []const u8, predicates: []const graph_pattern_mod.MatchPredicate) !void {
+    for (predicates) |predicate| switch (predicate) {
+        .not_equal => {},
+        .not_exists => |edges| for (edges) |edge| {
+            _ = try artifactTerminalStep(alias, edge);
+        },
+    };
+}
+
+fn artifactTerminalStep(alias: []const u8, edge: graph_pattern_mod.MatchEdge) !bool {
+    if (std.mem.eql(u8, edge.from, alias)) return error.UnsupportedQueryRequest;
+    if (!std.mem.eql(u8, edge.to, alias)) return false;
+    if (edge.step.direction != .out or edge.step.min_hops != 1 or edge.step.max_hops != 1)
+        return error.UnsupportedQueryRequest;
+    return true;
+}
+
+fn requireArtifactSelector(req: db_mod.types.SearchRequest, selector: graph_query_mod.NodeSelector, ranked: bool) !void {
+    switch (selector) {
+        .keys => {},
+        .identities => |nodes| for (nodes) |node| {
+            if (node.table != null) return error.UnsupportedQueryRequest;
+        },
+        .result_ref => |ref| {
+            if (ranked and ref.binding == null and std.mem.eql(u8, ref.ref, "$query_results")) return;
+            // Every operation in this batch is checked against the same
+            // audience and its own physical index. The dependency sorter
+            // validates MATCH bindings and cycles before the first edge RPC.
+            const prefix = "$graph_results.";
+            if (!std.mem.startsWith(u8, ref.ref, prefix) or ref.ref.len == prefix.len)
+                return error.UnsupportedQueryRequest;
+            for (req.graph_queries) |named| {
+                if (std.mem.eql(u8, named.name, ref.ref[prefix.len..])) return;
+            }
+            return error.UnsupportedQueryRequest;
+        },
+    }
+}
+
+// Admission checks the whole batch before the first expansion. Each operation
+// borrows the union of required source grants, but its own physical index fence.
+fn artifactSourceForQuery(req: db_mod.types.SearchRequest, table: []const u8, index: []const u8) !Worker.ArtifactSource {
+    return .{
+        .table = table,
+        .index = index,
+        .scope = .{ .audience = req.recorded_context_audience.?, .incarnation = try artifactIndexIncarnation(req, index) },
+    };
+}
+
+fn artifactIndexIncarnation(req: db_mod.types.SearchRequest, index: []const u8) !u64 {
+    for (req.index_alias_fences) |fence| {
+        if (std.mem.eql(u8, fence.name, index) and fence.incarnation != 0) return fence.incarnation;
+    }
+    return error.UnsupportedQueryRequest;
+}
+
 fn executeCrossRangeWithMatchAnchorsLifecycle(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
@@ -1985,6 +2236,7 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
     };
 
     var request_worker = worker;
+    try requireArtifactTraversal(alloc, req);
     request_worker.execution_deadline_ns = worker.budget().deadlineFrom(.{ .deadline_ns = req.execution_deadline_ns });
     request_worker.cancellation = req.cancellation;
     try request_worker.ensureActive();
@@ -2037,7 +2289,6 @@ fn executeCrossRangeOnce(
         .group_count = base_result.shard_identity_read_generations.len,
     });
 
-    const results = try alloc.alloc(db_mod.types.GraphSearchResult, req.graph_queries.len);
     const sorted_query_indexes = try graph_exec.sortGraphQueriesByDependencies(alloc, req.graph_queries);
     defer alloc.free(sorted_query_indexes);
     // These are HTTP-query budgets, not per-operation budgets. A request may
@@ -2049,20 +2300,32 @@ fn executeCrossRangeOnce(
         req.graph_execution_limits.max_distinct_identities,
         req.graph_execution_limits.max_distinct_state_bytes,
     );
+    const results = try alloc.alloc(db_mod.types.GraphSearchResult, req.graph_queries.len);
     var initialized: usize = 0;
     errdefer {
         for (results[0..initialized]) |*result| result.deinit(alloc);
         alloc.free(results);
     }
 
+    // One authorization lifetime spans all named queries, including MATCH
+    // predicate contexts and results consumed by later graph operations.
+    var retained = graph_work_budget.RetainedAllocator{ .backing = alloc, .budget = &request_work_budget };
+    var grants = query_authorization.ForeignReads.init(retained.allocator(), req.graph_table_read_authorizer);
+    defer grants.deinit();
+    var scoped = req;
+    scoped.graph_table_read_authorizer = grants.authorizer();
+
     for (sorted_query_indexes, 0..) |query_index, i| {
         const graph_query = req.graph_queries[query_index];
+        var query_worker = worker;
+        if (req.recorded_context_audience != null)
+            query_worker.artifact_source = try artifactSourceForQuery(req, table_name, graph_query.query.index_name);
         results[i] = executeSingleCrossRange(
             alloc,
             catalog,
-            worker,
+            query_worker,
             table_name,
-            req,
+            scoped,
             base_result,
             match_anchor_source,
             results[0..initialized],
@@ -2070,7 +2333,8 @@ fn executeCrossRangeOnce(
             consistency,
             &request_work_budget,
             &request_distinct_budget,
-        ) catch |err| {
+        ) catch |failure| {
+            const err = if (failure == error.OutOfMemory and retained.denied) error.GraphWorkBudgetExceeded else failure;
             if (graph_path_weight_diagnostic.isDomainError(err)) {
                 graph_path_weight_diagnostic.record(graph_query.name, graph_query.query, err);
             }
@@ -2093,6 +2357,7 @@ fn executeCrossRangeOnce(
         };
         initialized += 1;
     }
+    try grants.revalidate(alloc);
     return results;
 }
 
@@ -2505,15 +2770,7 @@ const GraphNodeAdmissionContext = struct {
     worker: Worker,
     source_table: []const u8,
     graph_index_name: []const u8,
-    source_topology_epoch: u64,
-    source_index_alias_fences: []const db_mod.types.IndexAliasFence = &.{},
-    source_identity_read_generation: ?u64,
-    source_identity_read_generations: []const db_mod.types.ShardIdentityReadGeneration,
-    source_filter_query_json: []const u8,
-    source_exclusion_query_json: []const u8,
-    source_resolved_doc_filter: ?*const anyopaque,
-    source_resolved_doc_filter_wire_context: ?db_mod.types.ResolvedDocFilterWireContext,
-    table_authorizer: ?db_mod.types.GraphTableReadAuthorizer,
+    source: query_authorization.GraphSource,
     node_filter: graph_pattern_mod.NodeFilter,
     consistency: raft_mod.ReadConsistency,
     incoming_probe_options: IncomingProbeOptions = .{},
@@ -2578,18 +2835,24 @@ const GraphNodeAdmissionContext = struct {
             .worker = worker,
             .source_table = source_table,
             .graph_index_name = graph_index_name,
-            .source_topology_epoch = source_topology_epoch,
-            .source_index_alias_fences = req.index_alias_fences,
-            .source_identity_read_generation = req.identity_read_generation orelse source_result_identity_read_generation,
-            .source_identity_read_generations = source_identity_read_generations,
-            .source_filter_query_json = req.filter_query_json,
-            .source_exclusion_query_json = req.exclusion_query_json,
-            .source_resolved_doc_filter = req.resolved_doc_filter,
-            .source_resolved_doc_filter_wire_context = req.resolved_doc_filter_wire_context,
-            .table_authorizer = req.graph_table_read_authorizer,
+            .source = query_authorization.GraphSource.admitted(req, source_topology_epoch, source_result_identity_read_generation, source_identity_read_generations),
             .node_filter = node_filter,
             .consistency = consistency,
             .incoming_probe_options = .{ .ttl_now_ns = req.graph_ttl_now_ns },
+        };
+    }
+
+    fn forPredicate(self: *const GraphNodeAdmissionContext, filter: graph_pattern_mod.NodeFilter) GraphNodeAdmissionContext {
+        return .{
+            .alloc = self.alloc,
+            .catalog = self.catalog,
+            .worker = self.worker,
+            .source_table = self.source_table,
+            .graph_index_name = self.graph_index_name,
+            .source = self.source,
+            .node_filter = filter,
+            .consistency = self.consistency,
+            .incoming_probe_options = self.incoming_probe_options,
         };
     }
 
@@ -2642,21 +2905,21 @@ const GraphNodeAdmissionContext = struct {
         var requires_hydration = false;
 
         if (std.mem.eql(u8, table_name, self.source_table)) {
-            topology_epoch = self.source_topology_epoch;
-            identity_read_generation = self.source_identity_read_generation;
-            identity_read_generations = self.source_identity_read_generations;
-            resolved_doc_filter = self.source_resolved_doc_filter;
-            resolved_doc_filter_wire_context = self.source_resolved_doc_filter_wire_context;
+            topology_epoch = self.source.topology_epoch;
+            identity_read_generation = self.source.identity_read_generation;
+            identity_read_generations = self.source.identity_read_generations;
+            resolved_doc_filter = self.source.resolved_doc_filter;
+            resolved_doc_filter_wire_context = self.source.resolved_doc_filter_wire_context;
             allowed = true;
-            requires_hydration = self.source_filter_query_json.len > 0 or
-                self.source_exclusion_query_json.len > 0 or
-                self.source_resolved_doc_filter != null;
-            if (self.source_filter_query_json.len > 0) {
-                filter_query_json = try self.alloc.dupe(u8, self.source_filter_query_json);
+            requires_hydration = self.source.filter_query_json.len > 0 or
+                self.source.exclusion_query_json.len > 0 or
+                self.source.resolved_doc_filter != null;
+            if (self.source.filter_query_json.len > 0) {
+                filter_query_json = try self.alloc.dupe(u8, self.source.filter_query_json);
                 filter_query_json_live = true;
             }
-            if (self.source_exclusion_query_json.len > 0) {
-                exclusion_query_json = try self.alloc.dupe(u8, self.source_exclusion_query_json);
+            if (self.source.exclusion_query_json.len > 0) {
+                exclusion_query_json = try self.alloc.dupe(u8, self.source.exclusion_query_json);
                 exclusion_query_json_live = true;
             }
         } else {
@@ -2664,7 +2927,7 @@ const GraphNodeAdmissionContext = struct {
                 .phase = .target_authorization_started,
                 .table_name = table_name,
             });
-            var authorization = if (self.table_authorizer) |authorizer|
+            var authorization = if (self.source.table_authorizer) |authorizer|
                 try authorizer.authorize(self.alloc, table_name)
             else
                 db_mod.types.GraphTableReadAuthorization{ .allowed = true };
@@ -2681,7 +2944,7 @@ const GraphNodeAdmissionContext = struct {
             else
                 0;
             allowed = exists;
-            requires_hydration = self.table_authorizer != null and (authorization.requires_document_admission or authorization.filter_query_json != null);
+            requires_hydration = self.source.table_authorizer != null and (authorization.requires_document_admission or authorization.filter_query_json != null);
             if (authorization.filter_query_json) |filter| {
                 filter_query_json = filter;
                 filter_query_json_live = true;
@@ -2715,7 +2978,7 @@ const GraphNodeAdmissionContext = struct {
         // binding. Preserve the producer cut before handing this identity to
         // shard expansion and hydration, which enforce it on every read.
         if (allowed and std.mem.eql(u8, owned_name, self.source_table)) {
-            for (self.source_index_alias_fences) |fence| {
+            for (self.source.index_alias_fences) |fence| {
                 if (std.mem.eql(u8, fence.name, self.graph_index_name) and
                     fence.incarnation != graph_index_identity.incarnation)
                     return error.CatalogGenerationChanged;
@@ -3114,15 +3377,7 @@ fn graphNodeAdmissionRequest(
     graph_query: db_mod.types.NamedGraphQuery,
 ) db_mod.types.SearchRequest {
     if (graph_query.query.match_pattern == null) return req;
-    var admission_req = req;
-    admission_req.filter_query_json = req.authorization_filter_query_json;
-    admission_req.exclusion_query_json = "";
-    // The resolved filter belongs to the combined retrieval predicate and
-    // cannot safely be reused for the authorization-only MATCH relation.
-    admission_req.resolved_doc_filter = null;
-    admission_req.resolved_doc_filter_owned = false;
-    admission_req.resolved_doc_filter_wire_context = null;
-    return admission_req;
+    return query_authorization.derive(req, .authorized_rows, .{});
 }
 
 fn executeSingleCrossRange(
@@ -3157,6 +3412,10 @@ fn executeSingleCrossRange(
         consistency,
     );
     defer admission.deinit();
+    var evaluation = std.heap.ArenaAllocator.init(alloc);
+    defer evaluation.deinit();
+    if (worker.artifact_source != null and graph_query.query.defer_document_projection)
+        admission.source.deferred_match_fields = try @import("context_index_access.zig").deferredMatchFields(evaluation.allocator(), req, graph_query);
     admission.incoming_probe_options.work_budget = request_work_budget;
     return switch (graph_query.query.query_type) {
         .neighbors, .traverse => try executeDistributedTraverse(
@@ -3881,7 +4140,9 @@ const CanonicalEdgeBatch = struct {
             else
                 try table_catalog.resolveGroupsForSpanPinnedUntil(a, reader.catalog, entry.physical, "", "", state.topology_epoch, reader.worker.routingDeadline(reader.catalog));
             entry.groups_loaded = true;
-            if (params.direction == .in) try self.prepareIncoming(reader, entry, state);
+            // An incoming projection has no artifact audience. Leave the
+            // complete group set intact and prefetch only scoped edge pages.
+            if (params.direction == .in and reader.worker.artifact_source == null) try self.prepareIncoming(reader, entry, state);
             if (entry.keys.items.len < 2 and entry.groups.len < 2) continue;
             const plan = planGraphFanout(reader.worker.fanoutIo() != null, reader.worker.fanoutWidthCap(), entry.groups.len);
             const dispatched = if (plan.parallel) try self.parallelPrefix(reader, entry, ti, state, prepared, params, reader.worker.fanoutIo().?, plan.width) else 0;
@@ -4127,7 +4388,11 @@ const DistributedEdgeReader = struct {
         else
             graph_pattern_mod.default_max_explored_edges;
         const table_name = table orelse self.source_table;
-        const routed = direction == .in and if (self.prefetched) |batch| batch.incomingRoute(table_name, 0, key) != null else false;
+        // Incoming probes and cached negative routes carry no artifact
+        // audience. Read protected reverse edges from every pinned owner
+        // against the same request budget.
+        const allow_incoming_routes = direction == .in and self.worker.artifact_source == null;
+        const routed = allow_incoming_routes and if (self.prefetched) |batch| batch.incomingRoute(table_name, 0, key) != null else false;
         // A complete negative route needs no page, even when other keys
         // consumed the last scan. getEdgesFromGroup still gates every read.
         if (remaining_physical_rows == 0 and !routed and (self.prefetched == null or !self.prefetched.?.hasKey(table_name, key))) return error.GraphExploredEdgesBudgetExceeded;
@@ -4178,7 +4443,7 @@ const DistributedEdgeReader = struct {
         var positive = GraphExpandBatches.empty;
         defer freeFrontierBatches(a, &positive);
         var probe_budget = graph_pattern_mod.WorkBudget.init(graph_pattern_mod.default_max_explored_nodes, remaining_physical_rows);
-        if (direction == .in and !routed) try appendIncomingProbeBatches(
+        if (allow_incoming_routes and !routed) try appendIncomingProbeBatches(
             a,
             self.worker,
             &positive,
@@ -4204,7 +4469,7 @@ const DistributedEdgeReader = struct {
             });
             // Entity-owned outgoing rows follow the producing owner's shard,
             // which need not be the source node's shard after a split.
-            if (direction != .in or has_incoming)
+            if (!allow_incoming_routes or has_incoming)
                 try candidate_group_ids.append(a, group_id);
         }
         if (candidate_group_ids.items.len == 0) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
@@ -4645,7 +4910,7 @@ const PathEdgeStream = struct {
                     }
                 };
             }
-            const probe_incoming = params.direction == .in and !cached_all and !resolved_incoming and
+            const probe_incoming = params.direction == .in and reader.worker.artifact_source == null and !cached_all and !resolved_incoming and
                 (reader.worker.vtable.resolve_incoming_source_groups != null or reader.worker.recordsIncomingSourceGroups());
             if (probe_incoming) appendIncomingProbeBatches(
                 tracked,
@@ -5640,7 +5905,7 @@ fn executeDistributedPattern(
 
     // Hydrate documents if requested.
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
 
@@ -5944,7 +6209,7 @@ fn executeDistributedConjunctivePattern(
         if (unique_nodes.len > 0) alloc.free(unique_nodes);
     }
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, unique_nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     const name = state.name;
@@ -5994,23 +6259,7 @@ const DistributedPatternFilterEvaluator = struct {
     fn contextFor(self: *@This(), filter: graph_pattern_mod.NodeFilter) !*GraphNodeAdmissionContext {
         const encoded = filter.filter_query_json orelse return error.InvalidArgument;
         if (self.contexts.getPtr(encoded)) |context| return context;
-        var request = db_mod.types.SearchRequest{};
-        request.graph_table_read_authorizer = self.admission.table_authorizer;
-        var scoped = GraphNodeAdmissionContext.init(
-            self.admission.alloc,
-            self.admission.catalog,
-            self.admission.worker,
-            self.admission.source_table,
-            self.admission.graph_index_name,
-            self.admission.source_topology_epoch,
-            request,
-            self.admission.source_identity_read_generation,
-            self.admission.source_identity_read_generations,
-            filter,
-            self.admission.consistency,
-        );
-        errdefer scoped.deinit();
-        scoped.incoming_probe_options = self.admission.incoming_probe_options;
+        const scoped = self.admission.forPredicate(filter);
         try self.contexts.put(self.admission.alloc, encoded, scoped);
         return self.contexts.getPtr(encoded).?;
     }
@@ -6478,7 +6727,7 @@ fn executeDistributedTraverse(
         try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, table_name, graph_query.query.index_name);
     // Contributor selection may hide physical rows. Serial dispatch keeps
     // one request-wide scan ceiling authoritative across shard reads.
-    const graph_canonical_edges = try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
+    const graph_canonical_edges = worker.artifact_source != null or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
     const metric_reads = try graphMetricExecutionReadsAlloc(alloc, graph_query.query);
     defer freeGraphMetricReads(alloc, metric_reads);
     var metric_status_seen_groups = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -6923,7 +7172,7 @@ fn executeDistributedTraverse(
         });
     }
     const hydrated_hits = if (hydration_requested)
-        try hydrateHitsForResultNodes(alloc, admission, state.nodes.items, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, state.nodes.items, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     state.hits = try adoptHydratedHits(
@@ -6995,7 +7244,7 @@ fn executeDistributedShortestPath(
     }
 
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     errdefer {
@@ -7293,7 +7542,7 @@ fn executeDistributedKShortestPaths(
     }
 
     const hits = if (graph_query.query.include_documents)
-        try hydrateHitsForResultNodes(alloc, admission, out_nodes, graph_query.query.documentRetrievalQuery().include_all_fields, graph_query.query.documentRetrievalQuery().fields)
+        try hydrateHitsForResultNodes(alloc, admission, out_nodes, graph_query.query)
     else
         try alloc.alloc(db_mod.types.SearchHit, 0);
     errdefer {
@@ -7693,7 +7942,7 @@ fn findDistributedShortestPath(
 ) !?ShortestPathResult {
     const algebraic_semiring_selected = graph_query.query.params.algebraic_semiring or
         try catalogGraphIndexEnablesAlgebraicSemiring(alloc, catalog, table_name, graph_query.query.index_name);
-    const graph_canonical_edges = try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
+    const graph_canonical_edges = worker.artifact_source != null or try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, table_name, graph_query.query.index_name);
     var state = QueryState{
         .name = try alloc.dupe(u8, graph_query.name),
         .work_budget = request_work_budget,
@@ -9520,9 +9769,11 @@ fn hydrateHitsForResultNodes(
     alloc: std.mem.Allocator,
     admission: *GraphNodeAdmissionContext,
     nodes: []const graph_query_mod.GraphResultNode,
-    include_all_fields: bool,
-    fields: []const []const u8,
+    query: graph_query_mod.GraphQuery,
 ) ![]db_mod.types.SearchHit {
+    const retrieval = query.documentRetrievalQuery();
+    const include_all_fields = admission.source.deferred_match_fields == null and retrieval.include_all_fields;
+    const fields = admission.source.deferred_match_fields orelse retrieval.fields;
     // Most nodes are hydrated from the query table. Mention/DocRef edges carry a
     // cross-table endpoint (`node.table`, e.g. the canonical "entities" table)
     // that must be routed and hydrated against *that* table's shard topology,
@@ -9563,6 +9814,10 @@ fn hydrateHitsForResultNodes(
         );
     }
 
+    const generated = @import("context_index_access.zig").projectsGenerated(fields) or @import("context_index_access.zig").projectsGenerated(query.fields);
+    if (generated and ((query.defer_document_projection and admission.source.deferred_match_fields == null) or admission.worker.artifact_source == null))
+        return error.UnsupportedQueryRequest;
+
     // Bucket node keys by their effective hydration table.
     var tables = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged([]const u8)).empty;
     defer {
@@ -9574,6 +9829,21 @@ fn hydrateHitsForResultNodes(
         const gop = try tables.getOrPut(alloc, eff_table);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         try gop.value_ptr.append(alloc, node.key);
+    }
+
+    // Check every target before sending any document batch. Keep each
+    // audience local to this projection, including repeated traversals
+    // with different producer names in one request.
+    var audiences = std.StringHashMapUnmanaged(db_mod.types.RecordedContextAudience).empty;
+    defer audiences.deinit(alloc);
+    if (generated) {
+        const authorizer = admission.source.table_authorizer orelse return error.UnsupportedQueryRequest;
+        for (tables.keys()) |name| {
+            if (std.mem.eql(u8, name, admission.source_table)) continue;
+            const state = try admission.ensureTable(name);
+            if (!state.allowed) continue;
+            try audiences.put(alloc, name, try authorizer.authorizeProjection(state.table_name, fields));
+        }
     }
 
     const HydratedBucket = struct {
@@ -9598,10 +9868,17 @@ fn hydrateHitsForResultNodes(
         // rather than erroring the whole graph query.
         const state = try admission.ensureTable(eff_table);
         if (!state.allowed) continue;
+        var worker = admission.worker;
+        if (generated and !same_table) {
+            worker.hydration_target = .{
+                .table = state.table_name,
+                .audience = audiences.get(eff_table) orelse return error.Forbidden,
+            };
+        }
         const hits = try hydrateHitsForKeys(
             alloc,
             admission.catalog,
-            admission.worker,
+            worker,
             state.table_name,
             state.topology_epoch,
             state.identity_read_generation,
@@ -10273,6 +10550,7 @@ pub fn encodeGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequ
 }
 
 pub fn encodeLegacyGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequest) ![]u8 {
+    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
     if (req.metric_reads.len != 0 or req.metric_index_name.len != 0) return error.GraphMetricGlobalMaterializationRequired;
     if (req.incoming_index_name.len != 0 and (req.incoming_ttl_now_ns != 0 or req.incoming_max_scanned_rows != graph_pattern_mod.default_max_explored_edges)) return error.UnsupportedQueryRequest;
     return encodeGraphHydrateRequestWithWireMode(alloc, req, true);
@@ -10281,7 +10559,12 @@ pub fn encodeLegacyGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydra
 fn encodeGraphHydrateRequestWithWireMode(alloc: std.mem.Allocator, req: GraphHydrateRequest, legacy: bool) ![]u8 {
     const metric_reads = try graphMetricReadJsonAlloc(alloc, req.metric_reads);
     defer if (metric_reads.len > 0) alloc.free(metric_reads);
+    if (req.recorded_context_audience) |audience| {
+        if (!req.include_hits or req.metric_reads.len != 0 or req.incoming_index_name.len != 0) return error.InvalidQueryRequest;
+        try audience.validate();
+    }
     const encoded = try jsonStringifyAlloc(alloc, GraphHydrateRequestJson{
+        ._recorded_context_audience = req.recorded_context_audience,
         .keys = req.keys,
         .metric_index_name = if (legacy) null else req.metric_index_name,
         .metric_index_incarnation = if (legacy) null else req.metric_index_identity.incarnation,
@@ -10376,6 +10659,7 @@ pub fn encodeGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest)
 }
 
 pub fn encodeLegacyGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest) ![]u8 {
+    if (req.artifact_scope != null) return error.UnsupportedQueryRequest;
     if (req.keys.len != 0) return error.GraphEdgesBatchUnsupported;
     if (!req.allow_legacy_wire_fallback or req.max_scanned_rows != graph_pattern_mod.default_max_explored_edges)
         return error.GraphExploredEdgesBudgetExceeded;
@@ -10387,7 +10671,9 @@ fn encodeGraphEdgesRequestWithWireMode(alloc: std.mem.Allocator, req: GraphEdges
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
     const tensor_path = req.tensor_access_path orelse return error.InvalidQueryRequest;
     const tensor_program = req.tensor_program orelse return error.InvalidQueryRequest;
+    if (req.artifact_scope) |scope| try scope.validate();
     return try jsonStringifyAlloc(alloc, .{
+        ._artifact_scope = req.artifact_scope,
         .index_name = req.index_name,
         .key = req.key,
         .keys = if (req.keys.len == 0) null else req.keys,
@@ -11386,7 +11672,7 @@ test "distributed shortest path identity and endpoint retain table provenance" {
     try std.testing.expectEqualStrings("entities", result_node.table.?);
 }
 
-test "distributed graph result selectors retain root table provenance" {
+test "artifact graph expansion and distributed graph result selectors retain root table provenance" {
     const alloc = std.testing.allocator;
     var prior_nodes = [_]graph_query_mod.GraphResultNode{.{
         .key = "shared",
@@ -11407,6 +11693,26 @@ test "distributed graph result selectors retain root table provenance" {
         .hits = @constCast((&[_]db_mod.types.SearchHit{})[0..]),
         .total_hits = 0,
     };
+    var scoped = db_mod.types.SearchRequest{
+        .recorded_context_audience = .{ .artifacts = &.{"facts"}, .allowed_source_ids = &.{"t:1"} },
+        .graph_queries = &.{
+            .{ .name = "next", .query = .{ .query_type = .traverse, .index_name = "manual", .start_nodes = .{ .result_ref = .{ .ref = "$graph_results.prior" } } } },
+            .{ .name = "prior", .query = .{ .query_type = .traverse, .index_name = "relations", .start_nodes = .{ .keys = &.{"a"} } } },
+        },
+        .index_alias_fences = &.{.{ .name = "manual", .incarnation = 47 }},
+    };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, scoped));
+    scoped.index_alias_fences = &.{ .{ .name = "manual", .incarnation = 47 }, .{ .name = "relations", .incarnation = 91 } };
+    try requireArtifactTraversal(alloc, scoped);
+    const ref = scoped.graph_queries[0].query.start_nodes.result_ref;
+    try std.testing.expectError(error.UnsupportedQueryRequest, resolveResultRefNodes(alloc, "docs", scoped, base_result, &prior_results, ref));
+    scoped.identity_read_generation = 7;
+    try std.testing.expectError(error.UnsupportedQueryRequest, resolveResultRefKeys(alloc, "docs", scoped, base_result, &prior_results, ref));
+    const local_nodes = try resolveResultRefNodes(alloc, "entities", scoped, base_result, &prior_results, ref);
+    defer freeNodeIdentities(alloc, local_nodes);
+    try std.testing.expectEqualStrings("shared", local_nodes[0].key);
+    try std.testing.expect(local_nodes[0].table == null);
+
     var state = QueryState{ .name = try alloc.dupe(u8, "next") };
     defer state.deinit(alloc);
 
@@ -12276,7 +12582,24 @@ fn resolveResultRefNodes(
     result_ref: graph_query_mod.ResultRef,
 ) ![]GraphNodeIdentity {
     if (!resultHasIdentitySnapshot(req, base_result)) return error.UnsupportedQueryRequest;
+    const nodes = try resolveStampedResultRefNodes(alloc, source_table, req, base_result, prior_results, result_ref);
+    errdefer freeNodeIdentities(alloc, nodes);
+    // A scoped index can still contain an edge to another table. Check
+    // canonical identities before any path converts them to bare keys.
+    if (req.recorded_context_audience != null) {
+        for (nodes) |node| if (node.table != null) return error.UnsupportedQueryRequest;
+    }
+    return nodes;
+}
 
+fn resolveStampedResultRefNodes(
+    alloc: std.mem.Allocator,
+    source_table: []const u8,
+    req: db_mod.types.SearchRequest,
+    base_result: db_mod.types.SearchResult,
+    prior_results: []const db_mod.types.GraphSearchResult,
+    result_ref: graph_query_mod.ResultRef,
+) ![]GraphNodeIdentity {
     if (std.mem.startsWith(u8, result_ref.ref, "$graph_results.")) {
         const name = result_ref.ref["$graph_results.".len..];
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -13900,7 +14223,7 @@ pub fn testCrossTableHydrateAppliesTargetAuthorizationAndClearsOrdinals(alloc: s
     try testCrossTableHydration(alloc, false, true);
 }
 
-test "system catalog graph hydration authorizes logical names and routes physical identities" {
+test "system catalog graph hydration authorizes logical names and routes physical identities for artifact graph expansion" {
     try testCrossTableHydration(std.testing.allocator, true, true);
 }
 
@@ -13908,6 +14231,7 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     const TestState = struct {
         filter_ptr: *const anyopaque,
         same_table_calls: u32 = 0,
+        expect_scope: bool = false,
         cross_table_calls: u32 = 0,
     };
     const target_filter = "{\"term\":{\"tenant\":\"acme\"}}";
@@ -13931,6 +14255,12 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
                 .requires_document_admission = false,
                 .physical_table_name = if (bind_catalog) try alloc_inner.dupe(u8, "table:entity-id") else null,
             };
+        }
+
+        fn authorizeProjection(_: ?*const anyopaque, table_name: []const u8, fields: []const []const u8) !db_mod.types.RecordedContextAudience {
+            try std.testing.expectEqualStrings(if (bind_catalog) "table:entity-id" else "entities", table_name);
+            if (!std.mem.eql(u8, fields[0], "_artifacts.summary")) return error.Forbidden;
+            return .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:12"} };
         }
 
         fn iface(self: *const @This()) db_mod.types.GraphTableReadAuthorizer {
@@ -14011,6 +14341,12 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
         ) !GraphHydrateResponse {
             const state: *TestState = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(@as(usize, 1), req.keys.len);
+            if (state.expect_scope) {
+                const audience = req.recorded_context_audience orelse return error.MissingArtifactScope;
+                try std.testing.expect(!req.recorded_context_audience_owned);
+                try std.testing.expectEqualStrings("summary", audience.artifacts[0]);
+                try std.testing.expectEqualStrings(if (group_id == 11) "t:9" else "t:12", audience.allowed_source_ids[0]);
+            }
             if (std.mem.eql(u8, table_name, "docs")) {
                 state.same_table_calls += 1;
                 try std.testing.expectEqual(@as(u64, 11), group_id);
@@ -14091,7 +14427,26 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
         try std.testing.expect(admitted[0]);
         try std.testing.expectEqual(@as(u32, 0), state.cross_table_calls);
     }
-    const hits = try hydrateHitsForResultNodes(alloc, &admission, nodes[0..], true, &.{});
+    var query = graph_query_mod.GraphQuery{
+        .query_type = .traverse,
+        .index_name = "graph_idx",
+        .start_nodes = .{ .keys = &.{"doc:a"} },
+        .include_documents = true,
+        .include_all_fields = false,
+    };
+    for ([_][]const u8{ "_artifacts.summary", "_chunks", "_embeddings.dense" }) |field| {
+        const projection = [_][]const u8{ "title", field };
+        query.fields = &projection;
+        for ([_]bool{ false, true }) |deferred| {
+            query.defer_document_projection = deferred;
+            try std.testing.expectError(error.UnsupportedQueryRequest, hydrateHitsForResultNodes(alloc, &admission, nodes[0..], query));
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 0), state.cross_table_calls);
+    query.defer_document_projection = false;
+    query.fields = &.{ "title", "-_artifacts" };
+    const hits = try hydrateHitsForResultNodes(alloc, &admission, nodes[0..], query);
     defer {
         for (hits) |*hit| hit.deinit(alloc);
         alloc.free(hits);
@@ -14105,6 +14460,17 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     try std.testing.expectEqualStrings("person/ada", hits[1].id);
     try std.testing.expect(hits[1].doc_ordinal == null);
     try std.testing.expectEqualStrings("entities", hits[1].source_table.?);
+
+    // Single-table projections keep using the query's original owner.
+    query.fields = &.{"_artifacts.summary"};
+    const local_hits = try hydrateHitsForResultNodes(alloc, &admission, nodes[0..1], query);
+    defer {
+        for (local_hits) |*hit| hit.deinit(alloc);
+        alloc.free(local_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 1), local_hits.len);
+    try std.testing.expectEqual(@as(u32, 2), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.cross_table_calls);
 
     const denying_authorizer = Authorizer{ .allow_entities = false };
     var denied_admission = GraphNodeAdmissionContext.init(
@@ -14128,6 +14494,32 @@ fn testCrossTableHydration(alloc: std.mem.Allocator, comptime bind_catalog: bool
     defer alloc.free(denied);
     try std.testing.expect(!denied[0]);
     try std.testing.expectEqual(@as(u32, 1), state.cross_table_calls);
+
+    admission.worker.artifact_source = .{ .table = "docs", .index = "graph_idx", .scope = .{
+        .incarnation = 12,
+        .audience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:9"} },
+    } };
+    // An older authorizer can bind a table and a row filter only.
+    try std.testing.expectError(error.UnsupportedQueryRequest, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    admission.source.table_authorizer.?.authorize_projection = Authorizer.authorizeProjection;
+    query.fields = &.{"_embeddings.dense"};
+    try std.testing.expectError(error.Forbidden, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    query.fields = &.{"_artifacts.summary"};
+    query.defer_document_projection = true;
+    try std.testing.expectError(error.UnsupportedQueryRequest, hydrateHitsForResultNodes(alloc, &admission, &nodes, query));
+    try std.testing.expectEqual(@as(u32, 2), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.cross_table_calls);
+
+    query.defer_document_projection = false;
+    state.expect_scope = true;
+    const projected = try hydrateHitsForResultNodes(alloc, &admission, &nodes, query);
+    defer {
+        for (projected) |*hit| hit.deinit(alloc);
+        alloc.free(projected);
+    }
+    try std.testing.expectEqual(@as(usize, 2), projected.len);
+    try std.testing.expectEqual(@as(u32, 3), state.same_table_calls);
+    try std.testing.expectEqual(@as(u32, 2), state.cross_table_calls);
 }
 
 fn freeFrontier(alloc: std.mem.Allocator, items: []FrontierState) void {
@@ -14670,6 +15062,419 @@ test "distributed graph expansion charges physical rows with no visible nodes" {
     var legacy_budget = graph_pattern_mod.WorkBudget.init(10, graph_pattern_mod.default_max_explored_edges);
     try consumeDistributedExpansionWork(&legacy_budget, legacy);
     try std.testing.expectEqual(@as(usize, 0), legacy_budget.remaining_physical_edges);
+}
+
+test "artifact graph expansion scopes every named traversal before fanout" {
+    const alloc = std.testing.allocator;
+    const H = ShortestPathTestHarness;
+    const Probe = struct {
+        seen: [2]bool = .{ false, false },
+
+        paged: bool = false,
+        fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: IncomingSourceGroupsRequest, _: raft_mod.ReadConsistency) !IncomingSourceGroupsResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, request: GraphEdgesRequest, _: raft_mod.ReadConsistency) !GraphEdgesResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const scope = request.artifact_scope orelse return error.MissingArtifactScope;
+            try std.testing.expectEqual(47, scope.incarnation);
+            try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
+            try std.testing.expect(!request.allow_legacy_wire_fallback);
+            self.paged = true;
+            return error.GraphEdgesBatchUnsupported;
+        }
+        fn expand(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphExpandRequest, _: raft_mod.ReadConsistency) !GraphExpandResponse {
+            return error.UnexpectedTestCall;
+        }
+        fn hydrate(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphHydrateRequest, _: raft_mod.ReadConsistency) !GraphHydrateResponse {
+            return error.UnexpectedTestCall;
+        }
+
+        fn edges(ptr: *anyopaque, _: std.mem.Allocator, _: u64, table: []const u8, request: GraphEdgesRequest, _: raft_mod.ReadConsistency) !GraphEdgesResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const scope = request.artifact_scope orelse return error.MissingArtifactScope;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqualStrings("canonical", request.index_name);
+            try std.testing.expectEqual(47, scope.incarnation);
+            try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
+            try std.testing.expectEqualStrings("t:1", scope.audience.allowed_source_ids[0]);
+            try std.testing.expect(!request.allow_legacy_wire_fallback);
+            self.seen[if (std.mem.eql(u8, request.key, "a")) @as(usize, 0) else 1] = true;
+            return .{ .edges = &.{} };
+        }
+    };
+    var probe: Probe = .{};
+    const worker = Worker{ .ptr = &probe, .vtable = &.{
+        .execute_graph_expand = Probe.expand,
+        .execute_graph_hydrate = Probe.hydrate,
+        .execute_graph_get_edges = Probe.edges,
+    } };
+    var queries = [_]db_mod.types.NamedGraphQuery{
+        .{ .name = "first", .query = .{ .query_type = .traverse, .index_name = "canonical", .start_nodes = .{ .keys = &.{"a"} } } },
+        .{ .name = "second", .query = .{ .query_type = .traverse, .index_name = "canonical", .start_nodes = .{ .keys = &.{"b"} } } },
+    };
+    const request = db_mod.types.SearchRequest{
+        .identity_read_generation = 9,
+        .graph_queries = &queries,
+        .index_alias_fences = &.{.{ .name = "canonical", .incarnation = 47 }},
+        .recorded_context_audience = .{ .artifacts = &.{"facts"}, .allowed_source_ids = &.{"t:1"} },
+    };
+    const base = db_mod.types.SearchResult{ .alloc = alloc, .hits = &.{}, .total_hits = 0 };
+    queries[1].query.index_name = "unfenced";
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    queries[1].query.index_name = "canonical";
+    const stored_filter =
+        \\{"term":{"path":"/status","term":"open"}}
+    ;
+    queries[1].query.params.node_filter.filter_query_json =
+        \\{"bool":{"must_not":[{"term":{"path":"/\u005fartifacts/brief/value","term":"x"}}]}}
+    ;
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    queries[1].query.params.node_filter.filter_query_json = stored_filter;
+    try requireArtifactTraversal(alloc, request);
+    queries[1].query.params.node_filter = .{};
+
+    {
+        var authorized = request;
+        authorized.authorization_filter_query_json =
+            \\{"doc_id":["a"]}
+        ;
+        var parent = GraphNodeAdmissionContext.init(alloc, H.FakeCatalog.iface(), worker, "docs", "canonical", 1, authorized, null, &.{}, .{}, .read_index);
+        defer parent.deinit();
+        parent.source.deferred_match_fields = &.{"_artifacts.facts"};
+        const root = try parent.ensureTable("docs");
+        try std.testing.expect(root.requires_hydration);
+        try std.testing.expectEqualStrings(authorized.authorization_filter_query_json, root.filter_query_json);
+        try parent.cacheDecision(root, "a", true);
+        var evaluator = DistributedPatternFilterEvaluator{ .admission = &parent };
+        defer evaluator.deinit();
+        const child = try evaluator.contextFor(.{ .filter_query_json = stored_filter });
+        try std.testing.expectEqualDeep(parent.source, child.source);
+        const state = try child.ensureTable("docs");
+        try std.testing.expect(!state.decisions.contains("a"));
+        try std.testing.expectEqualStrings(
+            \\{"conjuncts":[{"doc_id":["a"]},{"term":{"path":"/status","term":"open"}}]}
+        , state.filter_query_json);
+        try std.testing.expectEqual(@as(?u64, 9), state.identity_read_generation);
+        parent.source.index_alias_fences = &.{.{ .name = "canonical", .incarnation = 48 }};
+        const stale = try evaluator.contextFor(.{ .filter_query_json = authorized.authorization_filter_query_json });
+        try std.testing.expectError(error.CatalogGenerationChanged, stale.ensureTable("docs"));
+    }
+
+    // Even when both indexes have valid grants, a dependency cycle or
+    // a binding on a non-MATCH producer must fail before opening an edge.
+    queries[0].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.second" } };
+    queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.first" } };
+    try std.testing.expectError(error.InvalidQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    queries[0].query.start_nodes = .{ .keys = &.{"a"} };
+    queries[1].query.start_nodes.result_ref.binding = "invalid";
+    try std.testing.expectError(error.InvalidQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    queries[1].query.start_nodes = .{ .keys = &.{"b"} };
+    queries[0].query.params.direction = .both;
+    queries[1].query.params.direction = .in;
+    const results = try executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", request, base, .read_index);
+    defer {
+        for (results) |*result| result.deinit(alloc);
+        alloc.free(results);
+    }
+    try std.testing.expectEqual(2, results.len);
+    try std.testing.expect(probe.seen[0] and probe.seen[1]);
+
+    probe = .{};
+    var ranked = request;
+    ranked.graph_queries = queries[0..1];
+    ranked.full_text_queries = &.{.{ .name = "text", .index_name = "brief_search", .query = .{ .match_all = {} } }};
+    queries[0].query.start_nodes = .{ .result_ref = .{ .ref = "$query_results", .limit = 1 } };
+    var ranked_hits = [_]db_mod.types.SearchHit{ .{ .id = @constCast("a") }, .{ .id = @constCast("b") } };
+    const page = db_mod.types.SearchResult{ .alloc = alloc, .hits = &ranked_hits, .total_hits = 2 };
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", ranked, page, .read_index));
+    // The same parent can seed a fused traversal from an already admitted
+    // public list. The new read must still check its own graph fence.
+    var fused = ranked;
+    fused.graph_queries = &.{};
+    const retriever = queries[0].query;
+    var filtered_retriever = retriever;
+    filtered_retriever.params.node_filter.filter_query_json =
+        \\{"term":{"path":"/_embeddings/dense","term":"x"}}
+    ;
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", fused, base, filtered_retriever, "near", "", &ranked_hits, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    var reached = try executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", fused, base, retriever, "near", "", &ranked_hits, .read_index);
+    defer reached.deinit(alloc);
+    try std.testing.expect(probe.seen[0] and !probe.seen[1]);
+    probe = .{};
+    fused.index_alias_fences = &.{};
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRangeGraphRetriever(alloc, H.FakeCatalog.iface(), worker, "docs", fused, base, retriever, "near", "", &ranked_hits, .read_index));
+    ranked.index_alias_fences = &.{ .{ .name = "canonical", .incarnation = 47 }, .{ .name = "brief_search", .incarnation = 91 } };
+    ranked.identity_read_generation = null;
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", ranked, page, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    ranked.identity_read_generation = 9;
+    const walks = try executeCrossRange(alloc, H.FakeCatalog.iface(), worker, "docs", ranked, page, .read_index);
+    defer {
+        for (walks) |*result| result.deinit(alloc);
+        alloc.free(walks);
+    }
+    try std.testing.expect(probe.seen[0] and !probe.seen[1]);
+    var primary = ranked;
+    primary.full_text_queries = &.{};
+    primary.full_text = .{ .match = .{ .field = "body", .text = "example" } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, primary));
+    primary.primary_text_index_name = "unfenced";
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, primary));
+    primary.primary_text_index_name = "brief_search";
+    primary.index_name = "canonical";
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, primary));
+    primary.index_name = "brief_search";
+    try requireArtifactTraversal(alloc, primary);
+    inline for (.{ "filter_text", "exclusion_text" }) |field| {
+        var predicate = ranked;
+        @field(predicate, field) = primary.full_text;
+        predicate.primary_text_index_name = "unfenced";
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, predicate));
+        predicate.primary_text_index_name = "brief_search";
+        try requireArtifactTraversal(alloc, predicate);
+        // A predicate alone cannot supply ranked result identities.
+        predicate.full_text_queries = &.{};
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, predicate));
+    }
+    queries[0].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.other" } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, ranked));
+    queries[0].query.start_nodes = .{ .keys = &.{"a"} };
+
+    // Even when route hints are available the reader must query all
+    // pinned owners. Scalar fallback must preserve the batch scope.
+    probe = .{};
+    const paged_worker = Worker{ .ptr = &probe, .vtable = &.{
+        .execute_graph_expand = Probe.expand,
+        .execute_graph_hydrate = Probe.hydrate,
+        .execute_graph_get_edges = Probe.edges,
+        .execute_graph_get_edges_batch = Probe.batch,
+        .resolve_incoming_source_groups = Probe.lookup,
+    } };
+    queries[0].query.query_type = .shortest_path;
+    queries[1].query.query_type = .k_shortest_paths;
+    queries[1].query.k = 2;
+    for (&queries) |*query| query.query.target_nodes = .{ .keys = &.{"target"} };
+    const paths = try executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, base, .read_index);
+    defer {
+        for (paths) |*result| result.deinit(alloc);
+        alloc.free(paths);
+    }
+    try std.testing.expectEqual(2, paths.len);
+    try std.testing.expect(probe.paged and probe.seen[0] and probe.seen[1]);
+
+    probe = .{};
+    queries[0].query = .{
+        .query_type = .pattern,
+        .index_name = "canonical",
+        .start_nodes = .{ .keys = &.{"a"} },
+        .pattern = &.{ .{ .alias = "start" }, .{ .alias = "end", .edge = .{ .direction = .both } } },
+    };
+    queries[1].query = .{
+        .query_type = .pattern,
+        .index_name = "canonical",
+        .start_nodes = .{ .result_ref = .{ .ref = "$query_results" } },
+        .match_pattern = .{
+            .anchor_alias = "origin",
+            .nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target" } },
+            .edges = &.{.{ .from = "origin", .to = "target", .step = .{ .direction = .in } }},
+        },
+        .return_aliases = &.{"target"},
+    };
+    var hits = [_]db_mod.types.SearchHit{.{ .id = @constCast("b") }};
+    const anchors = db_mod.types.SearchResult{ .alloc = alloc, .hits = &hits, .total_hits = 1 };
+    const pattern = &queries[1].query.match_pattern.?;
+    const remote = graph_pattern_mod.OptionalPattern{
+        .nodes = &.{.{ .alias = "foreign", .table = "outside" }},
+        .edges = &.{.{ .from = "origin", .to = "foreign" }},
+    };
+    pattern.optional = &.{remote};
+    try requireArtifactTraversal(alloc, request);
+    // An optional binding grants no permission to use the remote graph,
+    // even in a negative predicate on a later group.
+    const remote_probe = graph_pattern_mod.MatchEdge{ .from = "foreign", .to = "origin" };
+    var invalid_remote = remote;
+    invalid_remote.predicates = &.{.{ .not_exists = &.{remote_probe} }};
+    pattern.optional = &.{invalid_remote};
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    pattern.optional = &.{ remote, .{
+        .nodes = &.{.{ .alias = "next" }},
+        .edges = &.{.{ .from = "origin", .to = "next" }},
+        .predicates = invalid_remote.predicates,
+    } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    pattern.optional = &.{ remote, .{
+        .nodes = &.{.{ .alias = "next" }},
+        .edges = &.{.{ .from = "foreign", .to = "next" }},
+    } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+    try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    pattern.optional = &.{};
+    const nodes = pattern.nodes;
+    pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .filter = .{ .filter_query_json = "{}" } } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    pattern.nodes = &.{ .{ .alias = "origin", .filter = .{ .filter_query_json = "{\"doc_id\":[\"a\"]}" } }, .{ .alias = "target", .filter = .{ .filter_query_json = "{\"term\":{\"path\":\"/status\",\"term\":\"open\"}}" } } };
+    try requireArtifactTraversal(alloc, request);
+    for ([_][]const u8{
+        \\{"bool":{"must_not":[{"term":{"path":"/_artifacts/brief/value","term":"x"}}]}}
+        ,
+        \\{"conjuncts":[{"term":{"path":"/\u005fembeddings/dense","term":"x"}}]}
+        ,
+        \\{"disjuncts":[{"term":{"path":"/_chunks/body","term":"x"}}]}
+        ,
+    }) |protected| {
+        pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .filter = .{ .filter_query_json = protected } } };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    }
+    pattern.nodes = &.{ .{ .alias = "origin" }, .{ .alias = "target", .table = "entities" } };
+    const edges = pattern.edges;
+    // The incoming edge would require a foreign graph owner.
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    pattern.edges = &.{.{ .from = "origin", .to = "target" }};
+    try requireArtifactTraversal(alloc, request);
+    const distinct = graph_pattern_mod.MatchPredicate{ .not_equal = .{ .left = "origin", .right = "target" } };
+    pattern.predicates = &.{ distinct, .{ .not_exists = pattern.edges } };
+    try requireArtifactTraversal(alloc, request);
+    const source_branch = graph_pattern_mod.OptionalPattern{
+        .nodes = &.{.{ .alias = "peer" }},
+        .edges = &.{.{ .from = "origin", .to = "peer" }},
+        .predicates = pattern.predicates,
+    };
+    pattern.optional = &.{source_branch};
+    try requireArtifactTraversal(alloc, request);
+    for ([_]graph_pattern_mod.MatchEdge{
+        .{ .from = "target", .to = "later" },
+        .{ .from = "later", .to = "target" },
+    }) |edge| {
+        pattern.optional = &.{ source_branch, .{
+            .nodes = &.{.{ .alias = "later" }},
+            .edges = &.{edge},
+        } };
+        try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+        try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    }
+    pattern.optional = &.{};
+    // Even a later negative edge cannot start at a target or read its graph.
+    for ([_]graph_pattern_mod.MatchEdge{
+        .{ .from = "target", .to = "origin" },
+        .{ .from = "origin", .to = "target", .step = .{ .direction = .in } },
+        .{ .from = "origin", .to = "target", .step = .{ .direction = .both } },
+        .{ .from = "origin", .to = "target", .step = .{ .min_hops = 0 } },
+        .{ .from = "origin", .to = "target", .step = .{ .max_hops = 2 } },
+    }) |unsafe_probe| {
+        var unsafe_branch = source_branch;
+        unsafe_branch.predicates = &.{ distinct, .{ .not_exists = &.{ pattern.edges[0], unsafe_probe } } };
+        pattern.predicates = &.{};
+        pattern.optional = &.{unsafe_branch};
+        try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+        try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+        pattern.optional = &.{};
+        pattern.predicates = unsafe_branch.predicates;
+        try std.testing.expectError(error.UnsupportedQueryRequest, executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index));
+        try std.testing.expect(!probe.seen[0] and !probe.seen[1]);
+    }
+    pattern.predicates = &.{};
+    pattern.edges = &.{.{ .from = "origin", .to = "target", .step = .{ .max_hops = 2 } }};
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    pattern.edges = edges;
+    pattern.nodes = nodes;
+    queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$graph_results.first" } };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    queries[1].query.start_nodes = .{ .result_ref = .{ .ref = "$query_results" } };
+    queries[1].query.include_documents = true;
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    queries[1].query.include_all_fields = false;
+    queries[1].query.fields = &.{"body"};
+    try requireArtifactTraversal(alloc, request);
+    queries[1].query.defer_document_projection = true;
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, request));
+    queries[1].query.defer_document_projection = false;
+    for ([_][]const u8{ "_artifacts.summary", "_embeddings.dense", "_chunks" }) |field| {
+        queries[1].query.fields = &.{ "body", field };
+        try requireArtifactTraversal(alloc, request);
+    }
+    queries[1].query.fields = &.{"body"};
+    const matches = try executeCrossRange(alloc, H.FakeCatalog.iface(), paged_worker, "docs", request, anchors, .read_index);
+    defer {
+        for (matches) |*result| result.deinit(alloc);
+        alloc.free(matches);
+    }
+    try std.testing.expect(probe.seen[0] and probe.seen[1]);
+}
+
+test "artifact graph expansion binds audience and incarnation through the worker wire" {
+    const alloc = std.testing.allocator;
+    const named: db_mod.types.NamedGraphQuery = .{
+        .name = "walk",
+        .query = .{ .query_type = .traverse, .index_name = "relations", .start_nodes = .{ .keys = &.{"origin"} } },
+    };
+    const audience: db_mod.types.RecordedContextAudience = .{
+        .artifacts = &.{"brief"},
+        .allowed_source_ids = &.{ "t:1", "t:2" },
+    };
+    var source = db_mod.types.SearchRequest{ .graph_queries = &.{named}, .recorded_context_audience = audience };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
+    source.index_alias_fences = &.{.{ .name = "other", .incarnation = 47 }};
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
+    source.index_alias_fences = &.{.{ .name = "relations", .incarnation = 47 }};
+    try requireArtifactTraversal(alloc, source);
+
+    var second = named;
+    second.name = "another";
+    second.query.index_name = "other";
+    source.graph_queries = &.{ named, second };
+    try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
+    source.index_alias_fences = &.{ .{ .name = "relations", .incarnation = 47 }, .{ .name = "other", .incarnation = 91 } };
+    try requireArtifactTraversal(alloc, source);
+    const first_scope = try artifactSourceForQuery(source, "docs", named.query.index_name);
+    const second_scope = try artifactSourceForQuery(source, "docs", second.query.index_name);
+    try std.testing.expectEqual(47, first_scope.scope.incarnation);
+    try std.testing.expectEqual(91, second_scope.scope.incarnation);
+    try std.testing.expectEqualDeep(audience, second_scope.scope.audience);
+    for ([_]@TypeOf(second.query.query_type){ .shortest_path, .k_shortest_paths }) |kind| {
+        second.query.query_type = kind;
+        second.query.target_nodes = null;
+        source.graph_queries = &.{ named, second };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
+        second.query.target_nodes = .{ .identities = &.{.{ .key = "target", .table = "outside" }} };
+        source.graph_queries = &.{ named, second };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
+        second.query.target_nodes = .{ .result_ref = .{ .ref = "$query_results" } };
+        source.graph_queries = &.{ named, second };
+        try std.testing.expectError(error.UnsupportedQueryRequest, requireArtifactTraversal(alloc, source));
+        second.query.target_nodes = .{ .keys = &.{"target"} };
+        source.graph_queries = &.{ named, second };
+        try requireArtifactTraversal(alloc, source);
+    }
+
+    var req = GraphEdgesRequest{
+        .index_name = try alloc.dupe(u8, "relations"),
+        .key = try alloc.dupe(u8, "origin"),
+        .direction = .out,
+        .tensor_access_path = try cloneGraphTensorAccessPathAlloc(alloc, algebraic_ir.graphEdgeAccessPath("relations")),
+        .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, "relations"),
+    };
+    defer req.deinit(alloc);
+    req.allow_legacy_wire_fallback = true;
+    req.artifact_scope = .{ .audience = audience, .incarnation = 47 };
+    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphEdgesRequest(alloc, req));
+    var parsed = blk: {
+        const wire = try encodeGraphEdgesRequest(alloc, req);
+        defer alloc.free(wire);
+        break :blk try parseGraphEdgesRequest(alloc, wire);
+    };
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(req.artifact_scope, parsed.artifact_scope);
+    try std.testing.expectEqualStrings("relations", parsed.index_name);
+    req.artifact_scope.?.incarnation = 0;
+    try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, req));
+    req.artifact_scope.?.incarnation = 47;
+    req.artifact_scope.?.audience.allowed_source_ids = &.{ "t:2", "t:1" };
+    try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, req));
 }
 
 test "legacy graph expansion wire omits new controls and remains budget fenced" {
@@ -18591,6 +19396,80 @@ pub const encodeGraphEdgesResponseForWire = @import("antfly_local_sources").api_
 
 pub const encodeGraphExpandResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphExpandResponseForWire;
 
+test "artifact graph expansion and graph hydration recheck the recorded audience independently" {
+    const alloc = std.testing.allocator;
+    const dependencies = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
+    const Probe = struct {
+        fn expand(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: GraphExpandRequest, _: raft_mod.ReadConsistency) !GraphExpandResponse {
+            return error.UnexpectedTestCall;
+        }
+
+        fn hydrate(ptr: *anyopaque, a: std.mem.Allocator, _: u64, table: []const u8, request: GraphHydrateRequest, _: raft_mod.ReadConsistency) !GraphHydrateResponse {
+            const store: *dependencies.MemoryStore = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(!request.recorded_context_audience_owned);
+            try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(a, request));
+            var decoded = blk: {
+                const wire = try encodeGraphHydrateRequest(a, request);
+                defer a.free(wire);
+                break :blk try parseGraphHydrateRequest(a, wire);
+            };
+            defer decoded.deinit(a);
+            const search = @import("antfly_local_sources").api_local_query_contract.graphHydrateSearchRequest(decoded);
+            const audience = search.recorded_context_audience orelse return error.MissingArtifactScope;
+            try std.testing.expectEqualDeep(request.recorded_context_audience.?, audience);
+            try std.testing.expectEqualStrings(request.filter_query_json, search.filter_query_json);
+            try dependencies.requirePublicationAudience(a, store.reader(), if (audience.all_artifacts) null else audience.artifacts, audience.allowed_source_ids);
+            return .{};
+        }
+    };
+
+    var store = dependencies.MemoryStore{ .alloc = alloc };
+    defer store.deinit();
+    var worker: Worker = .{
+        .ptr = &store,
+        .vtable = &.{ .execute_graph_expand = Probe.expand, .execute_graph_hydrate = Probe.hydrate },
+        .artifact_source = .{ .table = "docs", .index = "links", .scope = .{
+            .incarnation = 32,
+            .audience = .{ .artifacts = &.{"summary"}, .allowed_source_ids = &.{"t:1"} },
+        } },
+    };
+    var req: GraphHydrateRequest = .{
+        .keys = try dupKeys(alloc, &.{"target"}),
+        .fields = &.{"_artifacts.summary"},
+        .filter_query_json = "{\"term\":{\"tenant\":\"readable\"}}",
+    };
+    defer req.deinit(alloc);
+    req.include_hits = false;
+    try std.testing.expectError(error.UnsupportedQueryRequest, worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index));
+    req.include_hits = true;
+    var initial = try worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index);
+    defer initial.deinit(alloc);
+
+    // A new publication can introduce another table between edge and hit reads.
+    var plan = dependencies.Plan.init(alloc);
+    defer plan.deinit();
+    const prefix = try dependencies.publicationAudiencePrefixAlloc(alloc, "summary");
+    defer alloc.free(prefix);
+    const key = try std.mem.concat(alloc, u8, &.{ prefix, "t:2" });
+    defer alloc.free(key);
+    try plan.put(key, "");
+    try store.apply(&plan);
+    try std.testing.expectError(error.Forbidden, worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index));
+    try std.testing.expectError(error.UnsupportedQueryRequest, worker.executeGraphHydrate(alloc, 1, "other", req, .read_index));
+    worker.artifact_source.?.scope.audience = .{ .all_artifacts = true, .artifacts = &.{}, .allowed_source_ids = &.{"t:1"} };
+    try std.testing.expectError(error.Forbidden, worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index));
+    worker.artifact_source.?.scope.audience.allowed_source_ids = &.{ "t:1", "t:2" };
+    var permitted = try worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index);
+    defer permitted.deinit(alloc);
+    try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
+        \\{"keys":["target"],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":[]}}
+    ));
+    try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
+        \\{"keys":["target"],"metric_reads":[],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:2","t:1"]}}
+    ));
+}
+
 test "legacy graph hydrate wire omits metric fields in both directions" {
     const alloc = std.testing.allocator;
     var req = GraphHydrateRequest{ .keys = try dupKeys(alloc, &.{"doc:a"}) };
@@ -20074,7 +20953,7 @@ const ShortestPathTestHarness = struct {
             .description = "docs table",
             .schema_json = "",
             .read_schema_json = "",
-            .indexes_json = "{\"graph_idx\":{\"type\":\"graph\"},\"canonical\":{\"type\":\"graph\",\"source\":{\"artifact\":\"facts\",\"nodes\":{\"source\":\"{{ _item.source }}\"},\"edge\":{\"edge_id\":\"{{ _doc.key }}\"}}}}",
+            .indexes_json = "{\"graph_idx\":{\"type\":\"graph\"},\"canonical\":{\"type\":\"graph\",\"_index_incarnation\":47,\"source\":{\"artifact\":\"facts\",\"nodes\":{\"source\":\"{{ _item.source }}\"},\"edge\":{\"edge_id\":\"{{ _doc.key }}\"}}}}",
             .replication_sources_json = "[]",
             .placement_role = "data",
         }, .{
@@ -21575,4 +22454,40 @@ test "index alias distributed graph rejects a replaced producer identity before 
     defer admission.deinit();
     try std.testing.expectError(error.CatalogGenerationChanged, admission.ensureTable("docs"));
     try std.testing.expectEqual(@as(usize, 0), worker.calls);
+}
+
+test "artifact graph expansion admits every MATCH evaluation input before projecting public rows" {
+    const access = @import("context_index_access.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parsed = try @import("antfly_local_sources").api_query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"graph_queries":{"match_rows":{"index":"links","match":{"anchor":"a","nodes":{"a":{},"b":{}},"edges":[{"from":"a","to":"b","types":["cites"]}]},"return":{"bindings":["a","b"],"include_documents":true,"fields":["body"],"limit":10}}},
+        \\ "evaluate":{"graph_query":"match_rows","scope":"matches","max_rows":10,"compute":{"v":{"field":"a.document._artifacts.historical.statement"},"extra":{"field":"b.document.other"}}}}
+    );
+    defer parsed.deinit(a);
+    const graph = parsed.req.graph_queries[0];
+    try std.testing.expect(graph.query.defer_document_projection);
+    const fields = (try access.deferredMatchFields(a, parsed.req, graph)).?;
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "body", "_artifacts.historical.statement", "other" }), fields);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"body"}), graph.query.fields);
+    const selected = try access.selectAlloc(a, "", parsed.req);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"historical"}), selected.roots);
+    const named: db_mod.types.RecordedContextAudience = .{ .artifacts = selected.roots, .allowed_source_ids = &.{} };
+    try access.requireProjectionAudience(fields, named);
+    try std.testing.expectError(error.Forbidden, access.requireProjectionAudience(&.{"_artifacts"}, named));
+    try std.testing.expectError(error.Forbidden, access.requireProjectionAudience(&.{"_chunks.*"}, named));
+    try access.requireProjectionAudience(&.{ "_embeddings", "_chunks.*" }, .{ .all_artifacts = true, .artifacts = &.{}, .allowed_source_ids = &.{} });
+    var modified = graph;
+    modified.query.fields = &.{"_artifacts.summary"};
+    const combined = (try access.deferredMatchFields(a, parsed.req, modified)).?;
+    try std.testing.expectError(error.Forbidden, access.requireProjectionAudience(combined, named));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "_artifacts.summary", "_artifacts.historical.statement", "other" }), combined);
+    for ([_][]const u8{ "*", "-body", "_artifacts.*" }) |invalid| {
+        modified.query.fields = &.{invalid};
+        try std.testing.expectError(error.UnsupportedQueryRequest, access.deferredMatchFields(a, parsed.req, modified));
+    }
+    modified = graph;
+    modified.name = "unrelated";
+    try std.testing.expectError(error.UnsupportedQueryRequest, access.deferredMatchFields(a, parsed.req, modified));
 }

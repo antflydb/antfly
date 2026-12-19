@@ -8143,7 +8143,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
             var read = try runtime.store.beginProbe();
             defer read.abort();
             if (try ordered_publication.authority(&read) == null and !externalAsset(runtime, request.upstream_artifact_name)) {
-                const upstream_source_text = try declaredSourceTextAlloc(runtime, request.doc_key, parent, request.upstream_artifact_name);
+                const upstream_source_text = try declaredSourceTextAlloc(runtime, &read, request.doc_key, parent, request.upstream_artifact_name);
                 defer runtime.alloc.free(upstream_source_text);
                 try requireLocalAssetSourceWithAllocator(runtime, alloc, &read, request.doc_key, request.upstream_artifact_name, upstream_source_text, bytes);
             }
@@ -9478,6 +9478,8 @@ const UnsupportedEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_embeddings: ?*const fn (*anyopaque, LocalEmbeddings) anyerror!void = null,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -10032,6 +10034,8 @@ const PlatformEnrichmentRuntime = struct {
     coverage_apply_mutex: ?*apply_rw_lock_mod.ApplyRwLock = null,
     write_ctx: *anyopaque,
     write_fn: GeneratedRecordWriter,
+    publish_embeddings: ?*const fn (*anyopaque, LocalEmbeddings) anyerror!void = null,
+    publish_context_asset: ?*const fn (*anyopaque, LocalContextAsset) anyerror!void = null,
     failure_ctx: ?*anyopaque = null,
     failure_fn: ?FailureRecorder = null,
     failure_pending_fn: ?FailurePendingCheck = null,
@@ -16434,9 +16438,14 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
         const tail_cache = tail.cache();
         try std.testing.expect(try tail_cache.load_fn(tail_cache.ptr, alloc, 1) == null);
         try tail_cache.store_fn(tail_cache.ptr, 1, sample);
-        // Short documents flush through onEnd before generated work. With no
-        // pending generated units, this path touches only these three fields.
+        // Short documents flush through onEnd before generated work.
+        // This fresh extraction has no OCR resume or review obligations.
         var collection: RuntimeDocumentExtractionCollectContext = undefined;
+        collection.expected_resumed = 0;
+        collection.resumed = 0;
+        collection.expected_failed_pages = 0;
+        collection.reconciled_failed_pages = 0;
+        collection.remaining_review = 0;
         collection.page_text_spool = &tail;
         collection.pending_generated_units = .empty;
         collection.pdf_coordinator = null;
@@ -19892,7 +19901,7 @@ fn processAsset(
             if (!privacy.isProtectedArtifactName(request.upstream_artifact_name) and privacy.consumerPolicyVersion(request.upstream_artifact_name) == null) {
                 var read = try runtime.store.beginProbe();
                 defer read.abort();
-                const upstream_source_text = try declaredSourceTextAlloc(runtime, request.doc_key, raw, request.upstream_artifact_name);
+                const upstream_source_text = try declaredSourceTextAlloc(runtime, &read, request.doc_key, raw, request.upstream_artifact_name);
                 defer runtime.alloc.free(upstream_source_text);
                 try requireLocalAssetSource(runtime, &read, request.doc_key, request.upstream_artifact_name, upstream_source_text, value);
             }
@@ -20090,7 +20099,7 @@ fn processAsset(
         // intents, which need the host's context replication; without it,
         // refuse explicitly rather than publish unfenced output.
         if (context != null and runtime.index_manager.context_committer == null) return error.ContextSourcesUnsupportedInOrderedPublication;
-        context_publish = (captureContextSources(runtime, request, artifact_name, raw, window, scope) catch |err| {
+        context_publish = (captureContextSources(runtime, request, artifact_name, raw, source_text, window, scope) catch |err| {
             std.log.warn("context source capture deferred artifact={s} doc_key_bytes={d}: {s}", .{ artifact_name, request.doc_key.len, @errorName(err) });
             return err;
         }) orelse return;
@@ -20111,7 +20120,7 @@ fn processAsset(
         // leaves untouched: bind the publication to the rendered context so
         // a different context is a distinct, publishable input.
         if (context_publish) |publish| {
-            token.execution_identity = contextExecutionIdentity(&publish.resolution.rendered.fingerprint);
+            token.execution_identity = context_dependency_store.contextExecutionIdentity(&publish.resolution.rendered.fingerprint);
             token.execution_bound = true;
         }
         const settled = settled: {
@@ -20178,7 +20187,12 @@ fn processAsset(
             // unless a graph index extracts relations from this artifact,
             // in which case the receipt must track the exact primary
             // revision (see `artifactFeedsGraph`'s doc comment).
-            const reuse_parent = if (runtime.index_manager.artifactFeedsGraph(artifact_name)) raw else source_text;
+            const reuse_parent = if (runtime.index_manager.artifactFeedsGraph(artifact_name))
+                raw
+            else if (context_publish) |publish|
+                &publish.receipt_parent
+            else
+                source_text;
             if (try reusableLocalAsset(runtime, request.doc_key, artifact_name, reuse_parent, value) and try reusablePrivateAsset(runtime, artifact_name, key, source_text, raw, producer_cfg.config_json, value)) {
                 if (context_publish) |publish| {
                     // Equivalent inputs: the retained output becomes current
@@ -20248,9 +20262,20 @@ fn processAsset(
     state_value_owned = false;
 }
 
+// Downstream consumers can reproduce the binding from the published
+// fingerprint without rereading live context or persisting prompt text.
+fn contextReceiptParent(source: []const u8, fingerprint: [32]u8) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/context-asset-parent/v1");
+    hash.update(&fingerprint);
+    hash.update(source);
+    return hash.finalResult();
+}
+
 /// Captured, resolved context for one asset request. Owned by the deferred
 /// batch item until its output publishes (or the item is dropped).
 const ContextPublish = struct {
+    receipt_parent: [32]u8,
     resolution: context_resolution.Resolution,
     capture: context_dependency_store.Capture,
     tuples: []enrichment_context_sources.SubscriptionTuple,
@@ -20266,27 +20291,18 @@ const ContextDependencyFence = struct {
     artifact: []const u8,
     publish: *const ContextPublish,
     new_version: bool,
+    output_digest: ?[32]u8 = null,
     producer_recipe: ?[32]u8 = null,
 };
 
 /// Register-before-read capture. Returns null when the request already
 /// recorded an explicit failure (budget overflow, missing required input).
-/// Ordered publication identity of a context-source dependent built from
-/// context with this rendered fingerprint.
-fn contextExecutionIdentity(fingerprint: *const enrichment_context_sources.Digest) [32]u8 {
-    var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly-context-sources-execution-v1\x00");
-    hash.update(fingerprint);
-    var out: [32]u8 = undefined;
-    hash.final(&out);
-    return out;
-}
-
 fn captureContextSources(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
     artifact_name: []const u8,
     raw: []const u8,
+    source_text: []const u8,
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
 ) !?*ContextPublish {
@@ -20313,6 +20329,9 @@ fn captureContextSources(
     defer alloc.free(tuples);
     var capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
     const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+    const limits: context_resolution.Limits = .{
+        .capture_document_rows = reader.capture_document_rows and runtime.index_manager.context_committer == null,
+    };
     // Traversal discovers subscriptions only while reading (graph nodes and
     // members, top-N boundaries). Register what was discovered, then re-read
     // and require an identical result: any change between the first read
@@ -20320,7 +20339,7 @@ fn captureContextSources(
     // change finds the registration and advances the fenced generation.
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
-        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+        var resolution = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
             error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding, error.ContextGraphUnavailable, error.ContextSearchUnavailable => {
                 recordContextFailure(runtime, request, artifact_name, capture, tuples, config_digest, @errorName(err)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
                 recordIsolatedRequestErrorNamed(runtime, window, request, @errorName(err), scope.attemptNumber(runtime)) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
@@ -20336,7 +20355,7 @@ fn captureContextSources(
             alloc.free(tuples);
             tuples = merged;
             capture = registerContextDependencies(runtime, request.doc_key, artifact_name, tuples, config_digest) catch |write_err| return FailureScope.assetPublicationFailure(scope, write_err);
-            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, .{}) catch |err| switch (err) {
+            var validation = context_resolution.resolveAlloc(alloc, reader, &bindings, limits) catch |err| switch (err) {
                 error.ContextBudgetExceeded, error.RequiredContextMissing, error.InvalidContextBinding => continue,
                 else => return err,
             };
@@ -20346,7 +20365,12 @@ fn captureContextSources(
         const publish = try alloc.create(ContextPublish);
         errdefer alloc.destroy(publish);
         const final_tuples = try alloc.dupe(enrichment_context_sources.SubscriptionTuple, resolution.tuples);
-        publish.* = .{ .resolution = resolution, .capture = capture, .tuples = final_tuples };
+        publish.* = .{
+            .resolution = resolution,
+            .capture = capture,
+            .tuples = final_tuples,
+            .receipt_parent = contextReceiptParent(source_text, resolution.rendered.fingerprint),
+        };
         resolution_owned = false;
         return publish;
     }
@@ -20446,19 +20470,21 @@ fn recordContextFailure(
 /// Publish captured dependencies inside the caller's guarded batch. A
 /// superseded generation means an input changed after the context read; the
 /// invalidation already re-queued the document, so this output must not land.
-fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence) !void {
+fn planContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: []const u8, dependency: ContextDependencyFence, plan: *context_dependency_store.Plan) !void {
     var txn_reader = context_dependency_store.TxnReader(@TypeOf(batch.*)){ .txn = batch };
-    var plan = context_dependency_store.Plan.init(runtime.alloc);
-    defer plan.deinit();
     const resolution = &dependency.publish.resolution;
     var recipe_hex: [64]u8 = undefined;
     const recipe = if (dependency.producer_recipe) |r| std.fmt.bufPrint(&recipe_hex, "{x}", .{&r}) catch unreachable else "";
-    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), &plan, doc_key, dependency.artifact, .{
+    _ = context_dependency_store.planPublish(runtime.alloc, txn_reader.reader(), plan, doc_key, dependency.artifact, .{
         .capture = dependency.publish.capture,
         .tuples = dependency.publish.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
+        .inherited_source_table_ids = resolution.inherited_source_table_ids,
+        .inherited_rows = resolution.inherited_rows,
         .producer_recipe = recipe,
+        .output_digest = dependency.output_digest,
+        .record_publication_audience = dependency.output_digest != null,
         .published_at_ms = @intCast(@divTrunc(runtime.clock.nowRealtimeNs(), std.time.ns_per_ms)),
         .inputs = resolution.inputs,
         .queries = resolution.queries,
@@ -20470,7 +20496,6 @@ fn applyContextPublishTxn(runtime: *EnrichmentRuntime, batch: anytype, doc_key: 
         error.DependencyGenerationSuperseded => return error.EnrichmentSourceChanged,
         else => return err,
     };
-    try context_dependency_store.applyPlanToTxn(batch, &plan);
 }
 
 /// Publish dependency state for an output reused as is (the rendered
@@ -20520,6 +20545,9 @@ fn recordContextPublishIntent(runtime: *EnrichmentRuntime, doc_key: []const u8, 
         .tuples = publish.tuples,
         .input_fingerprint = resolution.rendered.fingerprint,
         .frontier = resolution.frontier,
+        .inherited_source_table_ids = resolution.inherited_source_table_ids,
+        .inherited_rows = resolution.inherited_rows,
+        .record_publication_audience = resolution.inherited_source_table_ids.len != 0 or context_dependency_store.hasRowDigests(resolution.inputs),
         .published_at_ms = @intCast(now_ms),
         .inputs = resolution.inputs,
         .queries = resolution.queries,
@@ -22500,7 +22528,12 @@ fn applyAssetProducerBatchOutput(
     // index extracts relations from this artifact, in which case the
     // receipt must track the exact primary revision instead (see
     // `IndexManager.artifactFeedsGraph`'s doc comment).
-    const receipt_parent = if (runtime.index_manager.artifactFeedsGraph(requestArtifactName(item.request))) item.raw_doc else item.source_text;
+    const receipt_parent = if (runtime.index_manager.artifactFeedsGraph(requestArtifactName(item.request)))
+        item.raw_doc
+    else if (item.context_publish) |publish|
+        &publish.receipt_parent
+    else
+        item.source_text;
     const receipt = local.encode(producer_recipe, receipt_parent, validated);
     try writes.append(runtime.alloc, .{ .key = receipt_key, .value = &receipt });
     // If this local write is refused (e.g. ordered authority arrived while
@@ -22508,18 +22541,19 @@ fn applyAssetProducerBatchOutput(
     // producing them again.
     const recorded = try submittedOutputKey(item);
     if (comptime builtin.os.tag != .freestanding) if (recorded) |key| try runtime.submitted_outputs.put(runtime.alloc, key, produced);
-    storePutBatchGuarded(runtime, writes.items, &.{}, .{ .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
-    if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
-
-    try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
-
     const artifact_name = requestArtifactName(item.request);
     const text_indexes = try runtime.index_manager.textIndexesForChunk(runtime.alloc, artifact_name, item.request.full_text_index);
     defer {
         for (text_indexes) |name| runtime.alloc.free(name);
         runtime.alloc.free(text_indexes);
     }
-    try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, text_indexes);
+    const published = publishLocalAsset(runtime, writes.items, validated, text_indexes, .{ .doc_key = item.request.doc_key, .digest = sourceRecordDigest(item.raw_doc), .artifact_key = item.artifact_key, .artifact_fence = item.artifact_fence, .upstream_name = item.request.upstream_artifact_name, .upstream_digest = item.upstream_digest, .producer_name = requestArtifactName(item.request), .producer_recipe = producer_recipe, .dependency = if (item.context_publish) |publish| .{ .artifact = requestArtifactName(item.request), .publish = publish, .new_version = true, .producer_recipe = producer_recipe, .output_digest = local.outputDigest(&receipt) } else null }) catch |err| return FailureScope.assetPublicationFailure(scope, err);
+    if (comptime builtin.os.tag != .freestanding) if (recorded) |key| runtime.submitted_outputs.remove(runtime.alloc, key);
+
+    if (!published) {
+        try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, item.artifact_key);
+        try appendInlineFullTextDocumentToWindow(runtime, window, item.artifact_key, validated, text_indexes);
+    }
     try materializeGraphAssetForRuntime(runtime, item.request, validated, item.raw_doc, window, scope);
     recordArtifactBytes(runtime, .asset, validated.len);
     try queueArtifactCoverageOutcomeForRequest(runtime, window, item.request, .produced);
@@ -33423,6 +33457,13 @@ fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichmen
     // A prior dispatch owns the replay cut until its outcome is visible.
     // Avoid planning and encoding the same graph effects while it applies.
     if (try runtime.publication_flights.reconcile(runtime, owner)) return error.ArtifactPublicationPending;
+    var dispatcher = runtime.artifact_publication_dispatcher;
+    // Graph planning reads a fresh accepted asset image. A captured token
+    // follows that particular plan through queue admission and ordered apply.
+    const work = if (dispatcher) |*active| blk: {
+        active.work_token = try active.acquireWork();
+        break :blk active.work_token;
+    } else null;
     var budget = if (runtime.config.resource_manager orelse runtime.index_manager.resource_manager) |manager|
         runtime.media_window_capture.budget(manager, runtime.alloc)
     else
@@ -33441,9 +33482,10 @@ fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichmen
             return publicationAdmissionOutcome(runtime, owner);
         return err;
     };
+    if (!ordered and work != null) return error.ArtifactPublicationPending;
     if (!ordered or encoded.items.len == 0) return ordered;
-    const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
-    for (encoded.items) |item| runtime.publication_flights.submit(runtime, dispatcher, item.flight, item.bytes, null) catch |err|
+    const publisher = dispatcher orelse return error.ArtifactCatalogDrift;
+    for (encoded.items) |item| runtime.publication_flights.submit(runtime, publisher, item.flight, item.bytes, null) catch |err|
         return FailureScope.assetPublicationFailure(failure_scope, err);
     return error.ArtifactPublicationPending;
 }
@@ -37961,6 +38003,9 @@ fn materializeProducerInput(ctx: *anyopaque, alloc: Allocator, key: []const u8, 
 }
 
 fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, source_key: []const u8, logical_input: ?[]const u8) !?@import("../artifact_producer_context.zig").Token {
+    // The assignment follows the result through provider work and retries.
+    // Capture it before taking a storage or apply lease.
+    const work = if (runtime.artifact_publication_dispatcher) |dispatcher| try dispatcher.acquireWork() else null;
     if (runtime.coverage_apply_mutex) |mutex| mutex.lockShared();
     defer if (runtime.coverage_apply_mutex) |mutex| mutex.unlockShared();
     var read = try runtime.store.beginProbe();
@@ -37970,10 +38015,15 @@ fn captureAssetProducerContext(runtime: *EnrichmentRuntime, request: enrichment_
     const source_owner = try @import("../artifact_publication_owner.zig").documentAlloc(runtime.alloc, source_key);
     defer runtime.alloc.free(source_owner);
     try intent_guard.check(&read, source_owner);
-    if (try ordered_publication.authority(&read) == null) return null;
+    if (try ordered_publication.authority(&read) == null) {
+        if (work != null) return error.ArtifactPublicationPending;
+        return null;
+    }
     var plan = try runtime.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
-    return @import("../artifact_asset_publication.zig").capture(runtime.alloc, &read, request, plan.plan(), source_key, logical_input, .{ .ptr = runtime.index_manager, .materialize = materializeProducerInput });
+    var captured = try @import("../artifact_asset_publication.zig").capture(runtime.alloc, &read, request, plan.plan(), source_key, logical_input, .{ .ptr = runtime.index_manager, .materialize = materializeProducerInput });
+    if (captured) |*token| token.work_token = work;
+    return captured;
 }
 
 fn finishAcceptedAssetGraph(runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, failure_scope: ?*FailureScope) !void {
@@ -38014,7 +38064,8 @@ const ProducerPublication = union(enum) {
 
 fn submitProducerCommand(runtime: *EnrichmentRuntime, token: *@import("../artifact_producer_context.zig").Token, publication: ProducerPublication, failure_scope: ?*FailureScope, options: ProducerPublicationOptions) !void {
     if (comptime EnrichmentRuntime == UnsupportedEnrichmentRuntime) return error.ArtifactCatalogDrift;
-    const dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    var dispatcher = runtime.artifact_publication_dispatcher orelse return error.ArtifactCatalogDrift;
+    dispatcher.work_token = token.work_token;
     // Use the replay allocator that already accounts for the inputs and
     // payloads. The codec measures the full wire buffer before allocating.
     const backing = token.arena.child_allocator;
@@ -38044,6 +38095,10 @@ fn submitProducerCommand(runtime: *EnrichmentRuntime, token: *@import("../artifa
         };
         runtime.publication_flights.submit(runtime, dispatcher, flight, bytes, resource_manager_mod.BudgetedAllocator.fromAllocator(transport)) catch |err|
             return FailureScope.assetPublicationFailure(failure_scope, err);
+    } else if (dispatcher.work_token != null) {
+        var receipt = dispatcher.submitTracked(token.namespace, bytes) catch |err|
+            return FailureScope.assetPublicationFailure(failure_scope, err);
+        receipt.release();
     } else {
         dispatcher.submit(token.namespace, bytes) catch |err|
             return FailureScope.assetPublicationFailure(failure_scope, err);
@@ -38218,7 +38273,23 @@ fn embeddingSourceStillCurrent(alloc: Allocator, txn: anytype, write: GuardedEmb
     return true;
 }
 
-fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
+pub const LocalEmbeddings = struct {
+    runtime: *EnrichmentRuntime,
+    writes: []const GuardedEmbeddingWrite,
+    accepted: []bool,
+    fence: ?GeneratedWriteFence,
+
+    pub fn prepare(self: @This(), txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
+        try self.validateLease(txn);
+        try stageGuardedEmbeddingsTxn(self.runtime, txn, plan, self.writes, self.accepted);
+    }
+
+    pub fn validateLease(self: @This(), txn: anytype) !void {
+        try validateRuntimeStoreWriteFenceTxn(self.runtime, txn, self.fence);
+    }
+};
+
+fn stageGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
     // Check against the write snapshot, before preparation or counter updates.
     // Process counters with each put so duplicate keys do not inflate counts.
     @memset(accepted, false);
@@ -38237,6 +38308,10 @@ fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *c
         try txn.put(write.key, write.value);
         accepted[i] = true;
     }
+}
+
+fn storeGuardedEmbeddingsTxn(runtime: *EnrichmentRuntime, txn: anytype, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot, writes: []const GuardedEmbeddingWrite, accepted: []bool) !void {
+    try stageGuardedEmbeddingsTxn(runtime, txn, plan, writes, accepted);
     try txn.commit();
     for (writes, accepted) |write, committed| {
         if (committed) recordArtifactBytes(runtime, write.kind, write.value.len);
@@ -38264,6 +38339,18 @@ fn storeGuardedEmbeddings(runtime: *EnrichmentRuntime, writes: []const GuardedEm
         return;
     }
     for (writes) |write| if (write.ordered_input != null) return error.ArtifactCatalogDrift;
+    if (runtime.generated_publication == null) if (runtime.publish_embeddings) |publish| {
+        try publish(runtime.write_ctx, .{
+            .runtime = runtime,
+            .writes = writes,
+            .accepted = accepted,
+            .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+        });
+        for (writes, accepted) |write, committed| {
+            if (committed) recordArtifactBytes(runtime, write.kind, write.value.len);
+        }
+        return;
+    };
     var plan = try runtime.index_manager.acquireWritePlanSnapshot();
     defer plan.release();
     if (runtime.generated_publication != null) {
@@ -47044,7 +47131,27 @@ const LocalSourceFence = struct {
 /// rather than guess -- a false "changed" signal only costs one harmless
 /// extra check, where a false "unchanged" would wrongly accept a stale
 /// witness.
-fn declaredSourceTextAlloc(runtime: *EnrichmentRuntime, doc_key: []const u8, raw: []const u8, name: []const u8) ![]const u8 {
+fn declaredSourceTextAlloc(runtime: *EnrichmentRuntime, txn: anytype, doc_key: []const u8, raw: []const u8, name: []const u8) ![]const u8 {
+    const entry = runtime.index_manager.getEnrichment(.asset, name) orelse return error.InvalidEnrichmentConfig;
+    const graph = runtime.index_manager.artifactFeedsGraph(name);
+    if (entry.context_sources_json.len == 0) {
+        if (graph) return runtime.alloc.dupe(u8, raw);
+        return declaredSourceBaseAlloc(runtime, doc_key, raw, name);
+    }
+    const key = try context_dependency_store.stateKeyAlloc(runtime.alloc, doc_key, name);
+    defer runtime.alloc.free(key);
+    const bytes = txn.get(key) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+    var state = try context_dependency_store.decodeStateAlloc(runtime.alloc, bytes);
+    defer state.deinit(runtime.alloc);
+    if (state.published_version == 0 or state.published_generation != state.generation or
+        (state.freshness != .current and state.freshness != .unverified)) return error.ArtifactPublicationPending;
+    if (graph) return runtime.alloc.dupe(u8, raw);
+    const base = try declaredSourceBaseAlloc(runtime, doc_key, raw, name);
+    defer runtime.alloc.free(base);
+    return runtime.alloc.dupe(u8, &contextReceiptParent(base, state.input_fingerprint));
+}
+
+fn declaredSourceBaseAlloc(runtime: *EnrichmentRuntime, doc_key: []const u8, raw: []const u8, name: []const u8) ![]const u8 {
     const entry = runtime.index_manager.getEnrichment(.asset, name) orelse return try runtime.alloc.dupe(u8, raw);
     // `name`'s own source, and the value any source_field/source_template
     // of its own narrows: `raw` directly, unless `name` itself consumes
@@ -47162,7 +47269,7 @@ fn validateLocalSourceFence(runtime: *EnrichmentRuntime, txn: anytype, guard: Lo
         // Only seeds write an externally maintained asset: its output digest,
         // checked above, is the whole binding.
         if (externalAsset(runtime, guard.upstream_name)) return;
-        const upstream_source_text = try declaredSourceTextAlloc(runtime, guard.doc_key, logical orelse return error.EnrichmentSourceChanged, guard.upstream_name);
+        const upstream_source_text = try declaredSourceTextAlloc(runtime, txn, guard.doc_key, logical orelse return error.EnrichmentSourceChanged, guard.upstream_name);
         defer runtime.alloc.free(upstream_source_text);
         try requireLocalAssetSource(runtime, txn, guard.doc_key, guard.upstream_name, upstream_source_text, output);
     }
@@ -47218,6 +47325,68 @@ fn storePutBatchGuardedWithRetry(runtime: *EnrichmentRuntime, writes: []const KV
     }
 }
 
+/// Borrowed only for the duration of the live owner's commit. The primary
+/// and its standby must see the exact same producer output and source image.
+pub const LocalContextAsset = struct {
+    text_documents: []const derived_types.DerivedDocument,
+    runtime: *EnrichmentRuntime,
+    source: LocalSourceFence,
+    writes: []const KVPair,
+    fence: ?GeneratedWriteFence,
+
+    pub fn prepare(self: @This(), txn: anytype, plan: *context_dependency_store.Plan) !void {
+        const runtime = self.runtime;
+        try self.validateLease(txn);
+        try validateLocalSourceFence(runtime, txn, self.source);
+        for (self.writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(txn, write.key);
+        const dependency = self.source.dependency.?;
+        try planContextPublishTxn(runtime, txn, self.source.doc_key, dependency, plan);
+        // Registration precedes provider execution and normally suppresses
+        // unchanged subscriptions. The standby never ran that registration.
+        for (dependency.publish.tuples) |tuple| {
+            const key = try context_dependency_store.subscriptionKeyAlloc(runtime.alloc, tuple.spec, tuple.tuple, dependency.artifact, self.source.doc_key);
+            defer runtime.alloc.free(key);
+            try plan.put(key, tuple.residual);
+        }
+    }
+
+    pub fn validateLease(self: @This(), txn: anytype) !void {
+        try validateRuntimeStoreWriteFenceTxn(self.runtime, txn, self.fence);
+    }
+};
+
+fn publishLocalAsset(runtime: *EnrichmentRuntime, writes: []const KVPair, validated: []const u8, text_indexes: []const []const u8, source: LocalSourceFence) !bool {
+    if (source.dependency) |dependency| if (runtime.publish_context_asset) |commit| {
+        const reader = runtime.config.context_source_reader orelse return error.ContextSourceTableUnavailable;
+        const ready = reader.row_evidence_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+        if (!try ready(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        if (dependency.publish.resolution.inherited_rows.len != 0) {
+            const inherited = reader.inherited_rows_ready_fn orelse return error.TableTopologyProtocolUpgradeRequired;
+            if (!try inherited(reader.ptr, runtime.alloc)) return error.TableTopologyProtocolUpgradeRequired;
+        }
+        // Journal the text document with the accepted bytes. A later local
+        // replay window is invisible to the standby, and regeneration may
+        // be unavailable after promotion. Only the key enters the journal.
+        const targets = try runtime.alloc.alloc(derived_types.DerivedTargetRef, text_indexes.len);
+        defer runtime.alloc.free(targets);
+        for (targets, text_indexes) |*target, name| target.* = .{ .kind = .full_text, .index_name = name };
+        try commit(runtime.write_ctx, .{
+            .text_documents = if (targets.len == 0) &.{} else &.{.{
+                .key = source.artifact_key,
+                .cleaned_value = validated,
+                .targets = targets,
+            }},
+            .runtime = runtime,
+            .writes = writes,
+            .source = source,
+            .fence = try requiredRuntimeStoreWriteFence(runtime, replayWriteGeneration(runtime)),
+        });
+        return true;
+    };
+    try storePutBatchGuarded(runtime, writes, &.{}, source);
+    return false;
+}
+
 fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, deletes: []const []const u8, source: ?LocalSourceFence) !void {
     const dependency_locked = if (source) |guard| guard.dependency != null else false;
     if (dependency_locked) runtime.index_manager.lockContextDependencies();
@@ -47234,7 +47403,12 @@ fn storePutBatchGuarded(runtime: *EnrichmentRuntime, writes: []const KVPair, del
     errdefer batch.abort();
     try validateRuntimeStoreWriteFenceTxn(runtime, &batch, fence);
     if (source) |guard| try validateLocalSourceFence(runtime, &batch, guard);
-    if (source) |guard| if (guard.dependency) |dependency| try applyContextPublishTxn(runtime, &batch, guard.doc_key, dependency);
+    if (source) |guard| if (guard.dependency) |dependency| {
+        var plan = context_dependency_store.Plan.init(runtime.alloc);
+        defer plan.deinit();
+        try planContextPublishTxn(runtime, &batch, guard.doc_key, dependency, &plan);
+        try context_dependency_store.applyPlanToTxn(&batch, &plan);
+    };
     for (writes) |write| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, write.key);
     for (deletes) |key| try @import("../artifact_publication.zig").requireLegacyMaterialization(&batch, key);
     try updateDenseArtifactTargetCountersTxn(runtime, &batch, writes, deletes);

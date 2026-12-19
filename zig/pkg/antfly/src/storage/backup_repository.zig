@@ -28,6 +28,7 @@
 //! based, but must use conditional ref publication and immutable puts.
 
 const std = @import("std");
+pub const manifest_attestation = @import("backup_manifest_attestation.zig");
 const bundle = @import("antfly_local_sources").storage_backup_bundle;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 
@@ -198,11 +199,18 @@ pub const SnapshotPlan = struct {
 };
 
 pub const PublicationSession = struct {
+    const Attestation = struct {
+        manifest_sha256: [64]u8,
+        policy: manifest_attestation.PolicyPin,
+        statement: [manifest_attestation.statement_bytes]u8,
+    };
+
     lease_id: []u8,
     manifest_sha256: []u8,
     fencing_token: u64,
     activated_epoch: u64,
     expires_at_unix_ns: i128,
+    attestation: ?Attestation = null,
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.lease_id);
@@ -235,6 +243,8 @@ pub const GarbageCollector = struct {
 /// conditional-write primitive. No backup is visible until `publish_ref`.
 pub const Backend = struct {
     context: *anyopaque,
+    /// Local trust configuration. Repository objects cannot select a policy.
+    attestation: ?ManifestAuthentication = null,
     /// Null means the immutable store is intentionally append-only.
     garbage_collector: ?GarbageCollector,
     put_immutable: *const fn (context: *anyopaque, path: []const u8, bytes: []const u8) anyerror!void,
@@ -296,6 +306,15 @@ pub const Backend = struct {
         logical_size_bytes: u64,
         sha256: []const u8,
     ) anyerror!void,
+
+    pub fn manifestAccess(self: Backend) ManifestAccess {
+        return .{
+            .context = self.context,
+            .attestation = self.attestation,
+            .read_alloc = self.read_alloc,
+            .put_immutable = self.put_immutable,
+        };
+    }
 };
 
 pub fn refPathAlloc(alloc: std.mem.Allocator, backup_id: []const u8) ![]u8 {
@@ -321,6 +340,88 @@ pub fn leasePathAlloc(alloc: std.mem.Allocator, lease_id: []const u8) ![]u8 {
 pub fn completionSealPathAlloc(alloc: std.mem.Allocator, sha256: []const u8) ![]u8 {
     try bundle.validateSha256(sha256);
     return try std.fmt.allocPrint(alloc, "seals/{s}", .{sha256});
+}
+
+pub const ManifestAuthentication = struct {
+    policy: *const manifest_attestation.Policy,
+    verifier: manifest_attestation.SlhDsaSha2_256sVerifier,
+};
+
+/// Repository operations that only open or install manifests and attestations.
+pub const ManifestAccess = struct {
+    context: *anyopaque,
+    attestation: ?ManifestAuthentication = null,
+    read_alloc: *const fn (*anyopaque, std.mem.Allocator, []const u8, usize) anyerror![]u8,
+    put_immutable: *const fn (*anyopaque, []const u8, []const u8) anyerror!void,
+};
+
+fn manifestAttestationPathAlloc(alloc: std.mem.Allocator, digest: []const u8, generation: u64) ![]u8 {
+    try bundle.validateSha256(digest);
+    if (generation == 0) return error.InvalidBackupAttestationPolicy;
+    return try std.fmt.allocPrint(alloc, "attestations/v1/{x}/{s}", .{ generation, digest });
+}
+
+/// Installs two independently produced signatures for a manifest before
+/// publication. The supplied trust policy must be configured locally.
+pub fn installManifestAttestation(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    canonical: []const u8,
+    signature_set: []const u8,
+) !void {
+    const authentication = backend.attestation orelse return error.BackupAttestationPolicyRequired;
+    try validateManifestEncodedSize(canonical.len);
+    const parsed = try parseManifestCanonical(alloc, canonical);
+    defer parsed.deinit();
+    const statement = try authentication.policy.statement(canonical);
+    try verifyAndStoreManifestAttestation(alloc, backend, &statement, &manifestDigestHex(canonical), signature_set, authentication);
+}
+
+fn verifyAndStoreManifestAttestation(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    statement: *const [manifest_attestation.statement_bytes]u8,
+    digest: []const u8,
+    signature_set: []const u8,
+    authentication: ManifestAuthentication,
+) !void {
+    try manifest_attestation.verifyStatement(authentication.policy, statement, signature_set, authentication.verifier);
+    const path = try manifestAttestationPathAlloc(alloc, digest, authentication.policy.generation);
+    defer alloc.free(path);
+    backend.put_immutable(backend.context, path, signature_set) catch |err| {
+        // An independent signer may produce fresh valid signatures on a retry.
+        // Keep the first immutable set if it still verifies under this policy.
+        requireManifestStatementAttestation(alloc, backend, statement, digest, authentication) catch return err;
+    };
+}
+
+fn requireManifestAttestation(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    canonical: []const u8,
+    digest: []const u8,
+) !void {
+    const authentication = backend.attestation orelse return;
+    const statement = try authentication.policy.statement(canonical);
+    return requireManifestStatementAttestation(alloc, backend, &statement, digest, authentication);
+}
+
+fn requireManifestStatementAttestation(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    statement: *const [manifest_attestation.statement_bytes]u8,
+    digest: []const u8,
+    authentication: ManifestAuthentication,
+) !void {
+    const path = try manifestAttestationPathAlloc(alloc, digest, authentication.policy.generation);
+    defer alloc.free(path);
+    const signature_set = backend.read_alloc(backend.context, alloc, path, manifest_attestation.signature_set_bytes + 1) catch |err| switch (err) {
+        error.FileNotFound => return error.BackupAttestationRequired,
+        error.StreamTooLong => return error.InvalidBackupAttestation,
+        else => return err,
+    };
+    defer alloc.free(signature_set);
+    try manifest_attestation.verifyStatement(authentication.policy, statement, signature_set, authentication.verifier);
 }
 
 pub fn encodeManifestCanonicalAlloc(alloc: std.mem.Allocator, manifest: Manifest) ![]u8 {
@@ -415,9 +516,17 @@ pub fn parseCompletionSealCanonical(
     return parsed;
 }
 
+pub const ManifestPin = struct {
+    sha256: [64]u8,
+    /// A signed admission cannot be resumed with a different policy or
+    /// without a verifier, even on a worker with different configuration.
+    policy: ?manifest_attestation.PolicyPin = null,
+};
+
 pub const ResolvedSnapshot = struct {
     ref: ParsedRef,
     manifest: ParsedManifest,
+    manifest_pin: ManifestPin,
 
     pub fn deinit(self: *@This()) void {
         self.manifest.deinit();
@@ -425,6 +534,157 @@ pub const ResolvedSnapshot = struct {
         self.* = undefined;
     }
 };
+
+pub const SnapshotRetention = struct {
+    snapshot: ResolvedSnapshot,
+    lease: Lease,
+    repository_epoch: u64,
+
+    /// Frees the loaded manifest. The lease is independent of the reader
+    /// process and must be released by its durable owner.
+    pub fn deinit(self: *SnapshotRetention) void {
+        self.snapshot.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Serializable owner identity for the retention lease of a durable restore.
+/// The repository remains authoritative for the current expiration time.
+pub const SnapshotRetentionOwner = struct {
+    id: [16]u8,
+    fence: u64,
+
+    pub fn issue(io: std.Io) !SnapshotRetentionOwner {
+        var entropy: [24]u8 = undefined;
+        try io.randomSecure(&entropy);
+        const result: SnapshotRetentionOwner = .{
+            .id = entropy[0..16].*,
+            .fence = std.mem.readInt(u64, entropy[16..24], .big),
+        };
+        if (!result.valid()) return error.InvalidBackupLease;
+        return result;
+    }
+
+    pub fn valid(self: SnapshotRetentionOwner) bool {
+        return self.fence != 0 and !std.mem.allEqual(u8, &self.id, 0);
+    }
+
+    fn leaseId(self: SnapshotRetentionOwner) [40]u8 {
+        const prefix = "restore-";
+        var name: [40]u8 = undefined;
+        name[0..prefix.len].* = prefix.*;
+        name[prefix.len..].* = std.fmt.bytesToHex(self.id, .lower);
+        return name;
+    }
+
+    pub fn retain(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, backup_id: []const u8, now_unix_ns: i128, expires_at_unix_ns: i128) !SnapshotRetention {
+        if (!self.valid()) return error.InvalidBackupLease;
+        const name = self.leaseId();
+        return resolveRetainedSnapshot(alloc, backend, backup_id, &name, self.fence, now_unix_ns, expires_at_unix_ns);
+    }
+
+    pub fn read(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, digest: []const u8, now_unix_ns: i128) !?std.json.Parsed(Lease) {
+        if (!self.valid()) return error.InvalidBackupLease;
+        try bundle.validateSha256(digest);
+        const name = self.leaseId();
+        const path = try leasePathAlloc(alloc, &name);
+        defer alloc.free(path);
+        const encoded = backend.read_alloc(backend.context, alloc, path, 64 * 1024) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer alloc.free(encoded);
+        const parsed = try parseLeaseCanonical(alloc, encoded, now_unix_ns);
+        errdefer parsed.deinit();
+        if (parsed.value.fencing_token != self.fence or parsed.value.base_manifest_sha256 != null or
+            !std.mem.eql(u8, parsed.value.lease_id, &name) or !std.mem.eql(u8, parsed.value.manifest_sha256, digest))
+            return error.BackupPublicationFenced;
+        return parsed;
+    }
+
+    /// Ensures that this exact snapshot remains protected at least until the
+    /// requested time. An expired or missing lease cannot restore GC coverage.
+    pub fn ensureUntil(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, digest: []const u8, now_unix_ns: i128, expires_at_unix_ns: i128) !void {
+        if (expires_at_unix_ns <= now_unix_ns) return error.InvalidBackupLease;
+        var stored = (try self.read(alloc, backend, digest, now_unix_ns)) orelse
+            return error.BackupPublicationFenced;
+        defer stored.deinit();
+        if (stored.value.expires_at_unix_ns >= expires_at_unix_ns) return;
+        _ = renewSnapshotRetention(alloc, backend, &stored.value, now_unix_ns, expires_at_unix_ns) catch |err| switch (err) {
+            error.InvalidBackupLease => {
+                // Another worker may have renewed this exact lease to a
+                // later expiration while our read was in flight.
+                const refreshed = (try self.read(alloc, backend, digest, now_unix_ns)) orelse
+                    return error.BackupPublicationFenced;
+                defer refreshed.deinit();
+                if (refreshed.value.expires_at_unix_ns >= expires_at_unix_ns) return;
+                return err;
+            },
+            else => return err,
+        };
+    }
+
+    pub fn release(self: SnapshotRetentionOwner, alloc: std.mem.Allocator, backend: Backend, digest: []const u8) !void {
+        // An expired lease still names the same fenced owner and can be
+        // removed without waiting for the repository sweeper.
+        const stored = (try self.read(alloc, backend, digest, 0)) orelse return;
+        defer stored.deinit();
+        _ = try releaseSnapshotRetention(alloc, backend, stored.value);
+    }
+};
+
+/// Retain the committed snapshot selected by the current ref. The ref
+/// and the retention lease must overlap as GC roots. Any intervening
+/// repository mutation prevents the caller from relying on that overlap.
+pub fn resolveRetainedSnapshot(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    backup_id: []const u8,
+    lease_id: []const u8,
+    fencing_token: u64,
+    now_unix_ns: i128,
+    expires_at_unix_ns: i128,
+) !SnapshotRetention {
+    const previous_epoch = try backend.read_stable_epoch(backend.context);
+    if (previous_epoch % 2 != 0) return error.BackupRepositoryEpochChanged;
+    const next_epoch = std.math.add(u64, previous_epoch, 2) catch return error.BackupRepositoryEpochChanged;
+    var snapshot = try resolveSnapshot(alloc, backend, backup_id);
+    errdefer snapshot.deinit();
+    const lease: Lease = .{
+        .lease_id = try snapshot.ref.arena.allocator().dupe(u8, lease_id),
+        .manifest_sha256 = snapshot.ref.value.manifest_sha256,
+        .fencing_token = fencing_token,
+        .expires_at_unix_ns = expires_at_unix_ns,
+    };
+    const encoded = try encodeLeaseCanonicalAlloc(alloc, lease, now_unix_ns);
+    defer alloc.free(encoded);
+    const path = try leasePathAlloc(alloc, lease_id);
+    defer alloc.free(path);
+    const activated = try backend.activate_lease(backend.context, path, encoded, fencing_token);
+    // An identical existing lease leaves the epoch unchanged. If the epoch
+    // advanced beyond the lease write, retain the bounded lease until expiry.
+    // It may be a previous successful admission using this same owner.
+    if (activated != previous_epoch and activated != next_epoch)
+        return error.BackupRepositoryEpochChanged;
+    return .{ .snapshot = snapshot, .lease = lease, .repository_epoch = activated };
+}
+
+pub fn renewSnapshotRetention(alloc: std.mem.Allocator, backend: Backend, lease: *Lease, now_unix_ns: i128, expires_at_unix_ns: i128) !u64 {
+    try validateLease(lease.*, now_unix_ns);
+    if (expires_at_unix_ns < lease.expires_at_unix_ns or lease.base_manifest_sha256 != null)
+        return error.InvalidBackupLease;
+    const path = try leasePathAlloc(alloc, lease.lease_id);
+    defer alloc.free(path);
+    const epoch = try backend.renew_lease(backend.context, path, lease.fencing_token, lease.manifest_sha256, now_unix_ns, expires_at_unix_ns);
+    lease.expires_at_unix_ns = expires_at_unix_ns;
+    return epoch;
+}
+
+pub fn releaseSnapshotRetention(alloc: std.mem.Allocator, backend: Backend, lease: Lease) !u64 {
+    const path = try leasePathAlloc(alloc, lease.lease_id);
+    defer alloc.free(path);
+    return backend.release_lease(backend.context, path, lease.fencing_token);
+}
 
 /// Resolves a mutable ref once, then reads the immutable manifest it names.
 /// Callers retain that digest for the whole operation; a later ref update can
@@ -434,6 +694,14 @@ pub fn resolveSnapshot(
     backend: Backend,
     backup_id: []const u8,
 ) !ResolvedSnapshot {
+    return resolveSnapshotWithManifestAccess(alloc, backend.manifestAccess(), backup_id);
+}
+
+pub fn resolveSnapshotWithManifestAccess(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    backup_id: []const u8,
+) !ResolvedSnapshot {
     const ref_path = try refPathAlloc(alloc, backup_id);
     defer alloc.free(ref_path);
     const encoded_ref = try backend.read_alloc(backend.context, alloc, ref_path, 64 * 1024);
@@ -441,7 +709,41 @@ pub fn resolveSnapshot(
     var parsed_ref = try parseRefCanonical(alloc, encoded_ref);
     errdefer parsed_ref.deinit();
     if (!std.mem.eql(u8, parsed_ref.value.backup_id, backup_id)) return error.InvalidBackupRef;
-    const manifest_path = try manifestPathAlloc(alloc, parsed_ref.value.manifest_sha256);
+    const digest = parsed_ref.value.manifest_sha256[0..64].*;
+    return .{
+        .ref = parsed_ref,
+        .manifest = try resolvePinnedManifestWithAccess(alloc, backend, backup_id, &digest),
+        .manifest_pin = .{
+            .sha256 = digest,
+            .policy = if (backend.attestation) |authentication| authentication.policy.pin() else null,
+        },
+    };
+}
+
+/// Reopens the exact committed manifest without consulting the current ref.
+/// Recovery supplies a digest retained independently of repository refs.
+pub fn resolvePinnedManifest(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    backup_id: []const u8,
+    manifest_pin: ManifestPin,
+) !ParsedManifest {
+    if (manifest_pin.policy) |required| {
+        const authentication = backend.attestation orelse return error.BackupAttestationRequired;
+        if (!std.meta.eql(required, authentication.policy.pin()))
+            return error.BackupAttestationPolicyChanged;
+    }
+    return resolvePinnedManifestWithAccess(alloc, backend.manifestAccess(), backup_id, &manifest_pin.sha256);
+}
+
+fn resolvePinnedManifestWithAccess(
+    alloc: std.mem.Allocator,
+    backend: ManifestAccess,
+    backup_id: []const u8,
+    manifest_sha256: []const u8,
+) !ParsedManifest {
+    try validateBackupId(backup_id);
+    const manifest_path = try manifestPathAlloc(alloc, manifest_sha256);
     defer alloc.free(manifest_path);
     const encoded_manifest = try backend.read_alloc(
         backend.context,
@@ -450,25 +752,24 @@ pub fn resolveSnapshot(
         max_manifest_bytes,
     );
     defer alloc.free(encoded_manifest);
+    if (!std.mem.eql(u8, &manifestDigestHex(encoded_manifest), manifest_sha256))
+        return error.BackupArtifactIntegrityMismatch;
+    try requireManifestAttestation(alloc, backend, encoded_manifest, manifest_sha256);
     var parsed_manifest = try parseManifestCanonical(alloc, encoded_manifest);
     errdefer parsed_manifest.deinit();
     if (!std.mem.eql(u8, parsed_manifest.value.backup_id, backup_id))
         return error.InvalidBackupRef;
-    const actual_digest = try manifestDigestHexAlloc(alloc, encoded_manifest);
-    defer alloc.free(actual_digest);
-    if (!std.mem.eql(u8, actual_digest, parsed_ref.value.manifest_sha256))
-        return error.BackupArtifactIntegrityMismatch;
-    const seal_path = try completionSealPathAlloc(alloc, parsed_ref.value.manifest_sha256);
+    const seal_path = try completionSealPathAlloc(alloc, manifest_sha256);
     defer alloc.free(seal_path);
     const encoded_seal = try backend.read_alloc(backend.context, alloc, seal_path, 64 * 1024);
     defer alloc.free(encoded_seal);
     var seal = try parseCompletionSealCanonical(alloc, encoded_seal);
     defer seal.deinit();
-    if (!std.mem.eql(u8, seal.value.manifest_sha256, parsed_ref.value.manifest_sha256) or
+    if (!std.mem.eql(u8, seal.value.manifest_sha256, manifest_sha256) or
         seal.value.blob_count != parsed_manifest.value.blobs.len or
         seal.value.representation != parsed_manifest.value.representation)
         return error.BackupArtifactIntegrityMismatch;
-    return .{ .ref = parsed_ref, .manifest = parsed_manifest };
+    return parsed_manifest;
 }
 
 fn validateManifestEncodedSize(encoded_len: usize) !void {
@@ -476,11 +777,14 @@ fn validateManifestEncodedSize(encoded_len: usize) !void {
         return error.BackupManifestTooLarge;
 }
 
+fn manifestDigestHex(encoded: []const u8) [Sha256.digest_length * 2]u8 {
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(encoded, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
 pub fn manifestDigestHexAlloc(alloc: std.mem.Allocator, encoded: []const u8) ![]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(encoded, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return try alloc.dupe(u8, &hex);
+    return try alloc.dupe(u8, &manifestDigestHex(encoded));
 }
 
 /// Activates a durable, repository-epoch-fenced publication lease and then
@@ -505,6 +809,11 @@ pub fn beginPublication(
     defer alloc.free(encoded_manifest);
     const digest = try manifestDigestHexAlloc(alloc, encoded_manifest);
     errdefer alloc.free(digest);
+    const attestation: ?PublicationSession.Attestation = if (backend.attestation) |authentication| .{
+        .manifest_sha256 = digest[0..64].*,
+        .policy = authentication.policy.pin(),
+        .statement = try authentication.policy.statement(encoded_manifest),
+    } else null;
     const lease: Lease = .{
         .lease_id = lease_id,
         .manifest_sha256 = digest,
@@ -533,7 +842,60 @@ pub fn beginPublication(
         .fencing_token = fencing_token,
         .activated_epoch = activated_epoch,
         .expires_at_unix_ns = expires_at_unix_ns,
+        .attestation = attestation,
     };
+}
+
+pub const PublicationSigner = struct {
+    context: *anyopaque,
+    sign: *const fn (
+        *anyopaque,
+        *const [manifest_attestation.statement_bytes]u8,
+        *[manifest_attestation.mldsa_signature_bytes]u8,
+        *[manifest_attestation.slhdsa_signature_bytes]u8,
+    ) anyerror!void,
+};
+
+/// Signs an already encoded, immutable candidate without serializing it a
+/// second time. The lease must still authorize this candidate when signing
+/// starts. The separately fenced publication still checks every blob receipt.
+pub fn attestPublication(
+    alloc: std.mem.Allocator,
+    backend: Backend,
+    session: PublicationSession,
+    now_unix_ns: i128,
+    signer: PublicationSigner,
+) !void {
+    const authentication = backend.attestation orelse return error.BackupAttestationPolicyRequired;
+    const lease_path = try leasePathAlloc(alloc, session.lease_id);
+    defer alloc.free(lease_path);
+    const encoded_lease = backend.read_alloc(backend.context, alloc, lease_path, 64 * 1024) catch |err| switch (err) {
+        error.FileNotFound => return error.BackupPublicationFenced,
+        else => return err,
+    };
+    defer alloc.free(encoded_lease);
+    const lease = try parseLeaseCanonical(alloc, encoded_lease, now_unix_ns);
+    defer lease.deinit();
+    if (lease.value.fencing_token != session.fencing_token or
+        !std.mem.eql(u8, lease.value.lease_id, session.lease_id) or
+        !std.mem.eql(u8, lease.value.manifest_sha256, session.manifest_sha256)) return error.BackupPublicationFenced;
+
+    const prepared = session.attestation orelse return error.BackupAttestationRequired;
+    if (!std.mem.eql(u8, &prepared.manifest_sha256, session.manifest_sha256)) return error.BackupPublicationFenced;
+    if (!std.meta.eql(prepared.policy, authentication.policy.pin())) return error.BackupAttestationPolicyChanged;
+    const access = backend.manifestAccess();
+    if (requireManifestStatementAttestation(alloc, access, &prepared.statement, session.manifest_sha256, authentication)) |_| {
+        return;
+    } else |err| switch (err) {
+        error.BackupAttestationRequired => {},
+        else => return err,
+    }
+
+    var mldsa: [manifest_attestation.mldsa_signature_bytes]u8 = undefined;
+    var slhdsa: [manifest_attestation.slhdsa_signature_bytes]u8 = undefined;
+    try signer.sign(signer.context, &prepared.statement, &mldsa, &slhdsa);
+    const signatures = manifest_attestation.encodeSignatureSet(&mldsa, &slhdsa);
+    try verifyAndStoreManifestAttestation(alloc, access, &prepared.statement, session.manifest_sha256, &signatures, authentication);
 }
 
 /// Renews a publication lease using the same manifest-bound owner fence. The
@@ -597,6 +959,12 @@ pub fn finishPublication(
             return error.BackupArtifactIntegrityMismatch;
     }
 
+    if (session.attestation) |prepared| {
+        const authentication = backend.attestation orelse return error.BackupAttestationPolicyRequired;
+        if (!std.meta.eql(prepared.policy, authentication.policy.pin())) return error.BackupAttestationPolicyChanged;
+    }
+    try requireManifestAttestation(alloc, backend.manifestAccess(), encoded_manifest, digest);
+
     const seal: CompletionSeal = .{
         .manifest_sha256 = digest,
         .blob_count = @intCast(plan.manifest.blobs.len),
@@ -648,13 +1016,27 @@ pub fn uploadSnapshotBlobsFromDirectory(
     session: PublicationSession,
     source_root: []const u8,
 ) ![]VerifiedBlobReceipt {
+    return uploadSnapshotBlobsFromDirectoryWithCancellation(alloc, io, backend, plan, session, source_root, .none);
+}
+
+pub fn uploadSnapshotBlobsFromDirectoryWithCancellation(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    backend: Backend,
+    plan: SnapshotPlan,
+    session: PublicationSession,
+    source_root: []const u8,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+) ![]VerifiedBlobReceipt {
+    try cancellation.check();
     try plan.validate(alloc);
     if (plan.manifest.encryption != null) return error.UnsupportedBackupEncryption;
     const required = try requiredBlobIndicesAssumeValidatedAlloc(alloc, plan);
     defer alloc.free(required);
     const receipts = try alloc.alloc(VerifiedBlobReceipt, required.len);
     errdefer alloc.free(receipts);
-    for (required, 0..) |blob_index, receipt_index|
+    for (required, 0..) |blob_index, receipt_index| {
+        try cancellation.check();
         receipts[receipt_index] = try uploadSnapshotBlobFromDirectory(
             alloc,
             io,
@@ -664,6 +1046,8 @@ pub fn uploadSnapshotBlobsFromDirectory(
             blob_index,
             session.fencing_token,
         );
+    }
+    try cancellation.check();
     return receipts;
 }
 
@@ -717,6 +1101,7 @@ fn verifyCommittedBaseStored(
     const expected = try encodeManifestCanonicalAlloc(alloc, base.manifest);
     defer alloc.free(expected);
     if (!std.mem.eql(u8, stored, expected)) return error.BackupBaseMismatch;
+    try requireManifestAttestation(alloc, backend.manifestAccess(), stored, base.manifest_sha256);
     const seal_path = try completionSealPathAlloc(alloc, base.manifest_sha256);
     defer alloc.free(seal_path);
     const stored_seal = backend.read_alloc(
@@ -1205,6 +1590,8 @@ pub fn buildReachability(
         defer alloc.free(path);
         const encoded = try backend.read_alloc(backend.context, alloc, path, max_manifest_bytes);
         defer alloc.free(encoded);
+        if (!std.mem.eql(u8, &manifestDigestHex(encoded), owned_digest))
+            return error.BackupArtifactIntegrityMismatch;
         var parsed = try parseManifestCanonical(alloc, encoded);
         defer parsed.deinit();
         try result.markSnapshot(alloc, owned_digest, parsed.value);
@@ -1223,7 +1610,12 @@ pub fn buildReachability(
 }
 
 pub const GarbageCandidate = struct {
-    kind: enum { manifest, seal, blob },
+    kind: union(enum) {
+        manifest,
+        seal,
+        blob,
+        attestation: u64,
+    },
     sha256: []const u8,
 };
 
@@ -1246,7 +1638,9 @@ pub fn sweepUnreachable(
     for (candidates) |candidate| {
         try bundle.validateSha256(candidate.sha256);
         const retained = switch (candidate.kind) {
-            .manifest => reachable.manifests.contains(candidate.sha256),
+            // A live ref or lease protects all attestations of the exact
+            // manifest, including historical signer generations.
+            .manifest, .attestation => reachable.manifests.contains(candidate.sha256),
             .seal => reachable.seals.contains(candidate.sha256),
             .blob => reachable.blobs.contains(candidate.sha256),
         };
@@ -1255,6 +1649,7 @@ pub fn sweepUnreachable(
             .manifest => try manifestPathAlloc(alloc, candidate.sha256),
             .seal => try completionSealPathAlloc(alloc, candidate.sha256),
             .blob => try blobPathAlloc(alloc, candidate.sha256),
+            .attestation => |generation| try manifestAttestationPathAlloc(alloc, candidate.sha256, generation),
         };
         defer alloc.free(path);
         if (try collector.delete_unreachable(
@@ -1467,10 +1862,13 @@ const TestFilesystemBackend = struct {
     put_blob_calls: usize = 0,
     materialize_blob_calls: usize = 0,
     contains_calls: usize = 0,
+    manifest_reads: usize = 0,
+    advance_epoch_before_activation: bool = false,
     epoch: u64 = 0,
     active_lease_fence: u64 = 0,
     require_active_lease_for_manifest: bool = false,
     fail_next_lease_write: bool = false,
+    concurrent_lease_expiration: ?i128 = null,
     delete_calls: usize = 0,
 
     fn backend(self: *@This()) Backend {
@@ -1522,6 +1920,7 @@ const TestFilesystemBackend = struct {
 
     fn readAlloc(context: *anyopaque, alloc: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
         const self: *@This() = @ptrCast(@alignCast(context));
+        if (std.mem.startsWith(u8, path, "manifests/")) self.manifest_reads += 1;
         const absolute = try self.pathAlloc(path);
         defer self.alloc.free(absolute);
         return try std.Io.Dir.cwd().readFileAlloc(self.io, absolute, alloc, .limited(limit));
@@ -1599,6 +1998,10 @@ const TestFilesystemBackend = struct {
         const self: *@This() = @ptrCast(@alignCast(context));
         if (fencing_token == 0 or self.active_lease_fence != 0)
             return error.BackupRepositoryBusy;
+        if (self.advance_epoch_before_activation) {
+            self.advance_epoch_before_activation = false;
+            self.finishRootMutation(self.beginRootMutation());
+        }
         const stable_epoch = self.beginRootMutation();
         if (self.fail_next_lease_write) {
             self.fail_next_lease_write = false;
@@ -1686,6 +2089,10 @@ const TestFilesystemBackend = struct {
         expires_at_unix_ns: i128,
     ) !u64 {
         const self: *@This() = @ptrCast(@alignCast(context));
+        if (self.concurrent_lease_expiration) |other_expiration| {
+            self.concurrent_lease_expiration = null;
+            _ = try renewLease(context, lease_path, fencing_token, manifest_sha256, now_unix_ns, other_expiration);
+        }
         if (self.active_lease_fence != fencing_token) return error.BackupPublicationFenced;
         const absolute = try self.pathAlloc(lease_path);
         defer self.alloc.free(absolute);
@@ -2059,7 +2466,29 @@ test "repository publishes resolves and materializes one complete deduplicated s
     );
     try std.testing.expect(filesystem.epoch % 2 == 0);
     try std.testing.expectEqual(@as(u64, 0), filesystem.active_lease_fence);
-    var session = try beginPublication(alloc, backend, plan, "daily-publication", 21, 0, 100);
+    const IndependentVerifier = struct {
+        fn verify(
+            _: *anyopaque,
+            _: *const [64]u8,
+            _: *const [manifest_attestation.statement_bytes]u8,
+            signature: *const [manifest_attestation.slhdsa_signature_bytes]u8,
+        ) callconv(.c) manifest_attestation.SlhDsaSha2_256sVerifier.Outcome {
+            return if (signature[0] == 7) .valid else .invalid;
+        }
+    };
+    const pair = try std.crypto.sign.mldsa.MLDSA87.KeyPair.generateDeterministic(@splat(6));
+    var attestation_policy: manifest_attestation.Policy = .{
+        .repository_id = @splat(1),
+        .generation = 2,
+        .mldsa_public_key = pair.public_key.toBytes(),
+        .slhdsa_public_key = @splat(3),
+    };
+    var strict_backend = backend;
+    strict_backend.attestation = .{
+        .policy = &attestation_policy,
+        .verifier = .{ .context = &filesystem, .verify = IndependentVerifier.verify },
+    };
+    var session = try beginPublication(alloc, strict_backend, plan, "daily-publication", 21, 0, 100);
     defer session.deinit(alloc);
     const receipts = try uploadSnapshotBlobsFromDirectory(
         alloc,
@@ -2144,24 +2573,113 @@ test "repository publishes resolves and materializes one complete deduplicated s
         } }, 2),
     );
 
-    const contains_before_finalize = filesystem.contains_calls;
-    const publication_epoch = try finishPublication(alloc, backend, plan, session, receipts, .{ .next = .{
+    const publication: RefPublication = .{ .next = .{
         .backup_id = "daily",
         .manifest_sha256 = session.manifest_sha256,
         .generation = 1,
         .updated_at_unix_ns = 2,
-    } }, 2);
+    } };
+    try std.testing.expectError(
+        error.BackupAttestationRequired,
+        finishPublication(alloc, strict_backend, plan, session, receipts, publication, 2),
+    );
+    try std.testing.expect(!try backend.contains(backend.context, ref_path));
+
+    const canonical = try encodeManifestCanonicalAlloc(alloc, manifest);
+    defer alloc.free(canonical);
+    const statement = try attestation_policy.statement(canonical);
+    const mldsa_signature = try pair.signWithContext(&statement, null, manifest_attestation.signature_context);
+    var slhdsa_signature: [manifest_attestation.slhdsa_signature_bytes]u8 = @splat(0);
+    const signature_set = manifest_attestation.encodeSignatureSet(&mldsa_signature.toBytes(), &slhdsa_signature);
+    try std.testing.expectError(
+        error.InvalidBackupAttestation,
+        installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &signature_set),
+    );
+    const Signer = struct {
+        statement: [manifest_attestation.statement_bytes]u8,
+        mldsa: [manifest_attestation.mldsa_signature_bytes]u8,
+        slhdsa: [manifest_attestation.slhdsa_signature_bytes]u8,
+        calls: usize = 0,
+
+        fn sign(
+            ctx: *anyopaque,
+            expected_statement: *const [manifest_attestation.statement_bytes]u8,
+            mldsa: *[manifest_attestation.mldsa_signature_bytes]u8,
+            slhdsa: *[manifest_attestation.slhdsa_signature_bytes]u8,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            try std.testing.expectEqualSlices(u8, &self.statement, expected_statement);
+            mldsa.* = self.mldsa;
+            slhdsa.* = self.slhdsa;
+        }
+    };
+    var signer: Signer = .{ .statement = statement, .mldsa = mldsa_signature.toBytes(), .slhdsa = slhdsa_signature };
+    const provider: PublicationSigner = .{ .context = &signer, .sign = Signer.sign };
+    var stale = session;
+    stale.fencing_token += 1;
+    try std.testing.expectError(error.BackupPublicationFenced, attestPublication(alloc, strict_backend, stale, 2, provider));
+    try std.testing.expectEqual(@as(usize, 0), signer.calls);
+    const manifest_reads = filesystem.manifest_reads;
+    var unrelated = session;
+    unrelated.attestation.?.manifest_sha256[0] ^= 1;
+    try std.testing.expectError(error.BackupPublicationFenced, attestPublication(alloc, strict_backend, unrelated, 2, provider));
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, attestPublication(alloc, strict_backend, session, 2, provider));
+    attestation_policy.generation -= 1;
+    try std.testing.expectEqual(@as(usize, 0), signer.calls);
+    try std.testing.expectError(error.InvalidBackupAttestation, attestPublication(alloc, strict_backend, session, 2, provider));
+    try std.testing.expect(!try backend.contains(backend.context, ref_path));
+    signer.slhdsa[0] = 7;
+    try attestPublication(alloc, strict_backend, session, 2, provider);
+    try attestPublication(alloc, strict_backend, session, 2, provider);
+    try std.testing.expectEqual(@as(usize, 2), signer.calls);
+    try std.testing.expectEqual(manifest_reads, filesystem.manifest_reads);
+    slhdsa_signature[0] = 7;
+    const retry_signature = try pair.signWithContext(&statement, @splat(8), manifest_attestation.signature_context);
+    try std.testing.expect(!std.mem.eql(u8, &retry_signature.toBytes(), &mldsa_signature.toBytes()));
+    const retry_set = manifest_attestation.encodeSignatureSet(&retry_signature.toBytes(), &slhdsa_signature);
+    try installManifestAttestation(alloc, strict_backend.manifestAccess(), canonical, &retry_set);
+
+    try std.testing.expectError(error.BackupAttestationPolicyRequired, finishPublication(alloc, backend, plan, session, receipts, publication, 2));
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, finishPublication(alloc, strict_backend, plan, session, receipts, publication, 2));
+    attestation_policy.generation -= 1;
+    try std.testing.expect(!try backend.contains(backend.context, ref_path));
+    const contains_before_finalize = filesystem.contains_calls;
+    const publication_epoch = try finishPublication(alloc, strict_backend, plan, session, receipts, publication, 2);
     try std.testing.expect(publication_epoch > session.activated_epoch);
     // Finalization proves changed blobs from receipts and the active manifest
     // lease; it must not regress to one remote HEAD per inventory entry.
     try std.testing.expectEqual(contains_before_finalize, filesystem.contains_calls);
 
-    var resolved = try resolveSnapshot(alloc, backend, "daily");
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationRequired, resolveSnapshot(alloc, strict_backend, "daily"));
+    attestation_policy.generation -= 1;
+    var resolved = try resolveSnapshot(alloc, strict_backend, "daily");
     defer resolved.deinit();
     try std.testing.expectEqualStrings(session.manifest_sha256, resolved.ref.value.manifest_sha256);
+    const pin_json = try std.json.Stringify.valueAlloc(alloc, resolved.manifest_pin, .{});
+    defer alloc.free(pin_json);
+    const restored_pin = try std.json.parseFromSlice(ManifestPin, alloc, pin_json, .{});
+    defer restored_pin.deinit();
+
+    try std.testing.expectError(error.BackupAttestationRequired, resolvePinnedManifest(alloc, backend, "daily", restored_pin.value));
+    attestation_policy.generation += 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, resolvePinnedManifest(alloc, strict_backend, "daily", restored_pin.value));
+    attestation_policy.generation -= 1;
+    attestation_policy.slhdsa_public_key[0] ^= 1;
+    try std.testing.expectError(error.BackupAttestationPolicyChanged, resolvePinnedManifest(alloc, strict_backend, "daily", restored_pin.value));
+    attestation_policy.slhdsa_public_key[0] ^= 1;
+    try std.testing.expectError(error.InvalidBackupRef, resolvePinnedManifest(alloc, strict_backend, "different", restored_pin.value));
+
+    const pinned = try resolvePinnedManifest(alloc, strict_backend, "daily", restored_pin.value);
+    defer pinned.deinit();
+    try std.testing.expectEqualStrings("daily", pinned.value.backup_id);
+
     const restore_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/restore", .{tmp.sub_path});
     defer alloc.free(restore_root);
-    try materializeSnapshotToStagingDirectory(alloc, io, backend, resolved.manifest.value, restore_root);
+    try materializeSnapshotToStagingDirectory(alloc, io, strict_backend, pinned.value, restore_root);
     try std.testing.expectEqual(@as(usize, 1), filesystem.materialize_blob_calls);
     for (manifest.objects) |object| {
         const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ restore_root, object.logical_path });
@@ -2170,6 +2688,92 @@ test "repository publishes resolves and materializes one complete deduplicated s
         defer alloc.free(restored);
         try std.testing.expectEqualStrings("same-bytes", restored);
     }
+
+    const before_retention = try backend.read_stable_epoch(backend.context);
+    var retained = try resolveRetainedSnapshot(alloc, backend, "daily", "restore-daily", 54, 3, 100);
+    defer retained.deinit();
+    try std.testing.expectEqualStrings(session.manifest_sha256, retained.lease.manifest_sha256);
+    try std.testing.expectEqual(before_retention + 2, retained.repository_epoch);
+    try std.testing.expectError(error.BackupRepositoryEpochChanged, buildReachability(alloc, backend, &.{}, &.{}, 3, before_retention));
+    var marks = try buildReachability(alloc, backend, &.{}, &.{retained.lease}, 4, retained.repository_epoch);
+    defer marks.deinit(alloc);
+    try std.testing.expect(marks.manifests.contains(session.manifest_sha256));
+    try std.testing.expect(marks.seals.contains(session.manifest_sha256));
+    try std.testing.expect(marks.blobs.contains(&digest));
+
+    var wrong_owner = retained.lease;
+    wrong_owner.fencing_token += 1;
+    try std.testing.expectError(error.BackupPublicationFenced, releaseSnapshotRetention(alloc, backend, wrong_owner));
+    const renewed_epoch = try renewSnapshotRetention(alloc, backend, &retained.lease, 5, 200);
+    try std.testing.expectEqual(@as(i128, 200), retained.lease.expires_at_unix_ns);
+    try std.testing.expectError(error.BackupRepositoryEpochChanged, sweepUnreachable(alloc, backend, &marks, &.{.{
+        .kind = .blob,
+        .sha256 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    }}, 5));
+    try std.testing.expect(try releaseSnapshotRetention(alloc, backend, retained.lease) > renewed_epoch);
+
+    filesystem.advance_epoch_before_activation = true;
+    try std.testing.expectError(error.BackupRepositoryEpochChanged, resolveRetainedSnapshot(alloc, backend, "daily", "restore-race", 55, 6, 300));
+    const raced_lease_path = try leasePathAlloc(alloc, "restore-race");
+    defer alloc.free(raced_lease_path);
+    const raced_lease_bytes = try backend.read_alloc(backend.context, alloc, raced_lease_path, 4096);
+    defer alloc.free(raced_lease_bytes);
+    const rejected_retention = try parseLeaseCanonical(alloc, raced_lease_bytes, 7);
+    defer rejected_retention.deinit();
+    try std.testing.expectEqualStrings(session.manifest_sha256, rejected_retention.value.manifest_sha256);
+    _ = try releaseSnapshotRetention(alloc, backend, rejected_retention.value);
+
+    const durable_owner: SnapshotRetentionOwner = .{ .id = @splat(7), .fence = 56 };
+    var protected = try durable_owner.retain(alloc, strict_backend, "daily", 8, 400);
+    const persisted_owner = try std.json.Stringify.valueAlloc(alloc, durable_owner, .{});
+    defer alloc.free(persisted_owner);
+    try std.testing.expectEqualStrings("restore-07070707070707070707070707070707", protected.lease.lease_id);
+    protected.deinit();
+
+    const reopened_owner = try std.json.parseFromSlice(SnapshotRetentionOwner, alloc, persisted_owner, .{});
+    defer reopened_owner.deinit();
+    const active = (try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 25)).?;
+    defer active.deinit();
+    try std.testing.expectEqual(@as(i128, 400), active.value.expires_at_unix_ns);
+    try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.release(alloc, backend, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"));
+    filesystem.concurrent_lease_expiration = 800;
+    try reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 25, 750);
+    try reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 26, 600);
+    const extended = (try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 700)).?;
+    defer extended.deinit();
+    try std.testing.expectEqual(@as(i128, 800), extended.value.expires_at_unix_ns);
+    const ref_on_disk = try std.fs.path.join(alloc, &.{ repository_root, ref_path });
+    defer alloc.free(ref_on_disk);
+    const ref_removed_epoch = filesystem.beginRootMutation();
+    try std.Io.Dir.cwd().deleteFile(io, ref_on_disk);
+    filesystem.finishRootMutation(ref_removed_epoch);
+    try std.testing.expectError(error.FileNotFound, resolveSnapshot(alloc, backend, "daily"));
+    const candidates: []const GarbageCandidate = &.{
+        .{ .kind = .manifest, .sha256 = session.manifest_sha256 },
+        .{ .kind = .seal, .sha256 = session.manifest_sha256 },
+        .{ .kind = .blob, .sha256 = &digest },
+    };
+    var lease_only_marks = try buildReachability(alloc, backend, &.{}, &.{extended.value}, 700, ref_removed_epoch);
+    defer lease_only_marks.deinit(alloc);
+    const initial_delete_calls = filesystem.delete_calls;
+    try std.testing.expectEqual(@as(usize, 0), try sweepUnreachable(alloc, backend, &lease_only_marks, candidates, 700));
+    try std.testing.expectEqual(initial_delete_calls, filesystem.delete_calls);
+    const retained_pinned = try resolvePinnedManifest(alloc, strict_backend, "daily", restored_pin.value);
+    defer retained_pinned.deinit();
+    try std.testing.expectEqualDeep(resolved.manifest.value, retained_pinned.value);
+    try std.testing.expectError(error.BackupAttestationRequired, resolvePinnedManifest(alloc, backend, "daily", restored_pin.value));
+    try std.testing.expectError(error.InvalidBackupRef, resolvePinnedManifest(alloc, strict_backend, "unrelated", restored_pin.value));
+
+    try std.testing.expectError(error.InvalidBackupLease, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 801, 900));
+    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
+    try reopened_owner.value.release(alloc, backend, session.manifest_sha256);
+    try std.testing.expect((try reopened_owner.value.read(alloc, backend, session.manifest_sha256, 701)) == null);
+    try std.testing.expectError(error.BackupPublicationFenced, reopened_owner.value.ensureUntil(alloc, backend, session.manifest_sha256, 701, 800));
+    const released_epoch = try backend.read_stable_epoch(backend.context);
+    var released_marks = try buildReachability(alloc, backend, &.{}, &.{}, 701, released_epoch);
+    defer released_marks.deinit(alloc);
+    _ = try sweepUnreachable(alloc, backend, &released_marks, candidates, 701);
+    try std.testing.expectEqual(initial_delete_calls + candidates.len, filesystem.delete_calls);
 }
 
 test "repository epoch fences GC and active publication leases retain candidates" {
@@ -2263,6 +2867,29 @@ test "repository epoch fences GC and active publication leases retain candidates
         sweepUnreachable(alloc, backend, &in_progress_reachability, &.{}, 100),
     );
     try std.testing.expectEqual(@as(usize, 0), filesystem.delete_calls);
+    _ = try sweepUnreachable(alloc, backend, &lineage_reachability, &.{
+        .{ .kind = .{ .attestation = 3 }, .sha256 = child_digest },
+        .{ .kind = .{ .attestation = 9 }, .sha256 = child_digest },
+    }, 100);
+    try std.testing.expectEqual(@as(usize, 0), filesystem.delete_calls);
+
+    const child_absolute_path = try filesystem.pathAlloc(child_path);
+    defer alloc.free(child_absolute_path);
+    try writeTestFile(io, child_absolute_path, parent_encoded);
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, buildReachability(
+        alloc,
+        backend,
+        &.{.{
+            .backup_id = "gc-race",
+            .manifest_sha256 = child_digest,
+            .generation = 1,
+            .updated_at_unix_ns = 2,
+        }},
+        &.{},
+        2,
+        old_epoch,
+    ));
+    try writeTestFile(io, child_absolute_path, child_encoded);
 
     const plan: SnapshotPlan = .{ .manifest = manifest };
     var session = try beginPublication(alloc, backend, plan, "gc-publication", 31, 0, 100);
@@ -2285,13 +2912,13 @@ test "repository epoch fences GC and active publication leases retain candidates
     defer current_reachability.deinit(alloc);
     try std.testing.expect(current_reachability.manifests.contains(session.manifest_sha256));
     try std.testing.expect(current_reachability.blobs.contains(digest));
+    const candidate: GarbageCandidate = .{ .kind = .{ .attestation = 7 }, .sha256 = session.manifest_sha256 };
+    _ = try sweepUnreachable(alloc, backend, &current_reachability, &.{candidate}, 100);
+    try std.testing.expectEqual(@as(usize, 0), filesystem.delete_calls);
 
     try std.testing.expectError(
         error.BackupRepositoryEpochChanged,
-        sweepUnreachable(alloc, backend, &stale_reachability, &.{.{
-            .kind = .blob,
-            .sha256 = digest,
-        }}, 100),
+        sweepUnreachable(alloc, backend, &stale_reachability, &.{candidate}, 100),
     );
     var append_only_backend = backend;
     append_only_backend.garbage_collector = null;
@@ -2304,7 +2931,21 @@ test "repository epoch fences GC and active publication leases retain candidates
         }}, 100),
     );
     try std.testing.expectEqual(delete_calls_before_unsupported_sweep, filesystem.delete_calls);
-    _ = try abortPublication(alloc, backend, session);
+    const released_epoch = try abortPublication(alloc, backend, session);
+    var released = try buildReachability(alloc, backend, &.{}, &.{}, 2, released_epoch);
+    defer released.deinit(alloc);
+    const RecordingCollector = struct {
+        fn delete(context: *anyopaque, path: []const u8, cutoff: i128, epoch: u64) !bool {
+            try std.testing.expect(std.mem.startsWith(u8, path, "attestations/v1/7/"));
+            try bundle.validateSha256(path["attestations/v1/7/".len..]);
+            _ = try TestFilesystemBackend.deleteIfOlderThan(context, path, cutoff, epoch);
+            return true;
+        }
+    };
+    var recording_backend = backend;
+    recording_backend.garbage_collector = .{ .delete_unreachable = RecordingCollector.delete };
+    try std.testing.expectEqual(@as(usize, 1), try sweepUnreachable(alloc, recording_backend, &released, &.{candidate}, 100));
+    try std.testing.expectEqual(delete_calls_before_unsupported_sweep + 1, filesystem.delete_calls);
 }
 
 test "repository reachability fails closed while an active lease manifest is missing" {

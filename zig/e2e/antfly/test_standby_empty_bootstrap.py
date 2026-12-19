@@ -26,6 +26,7 @@ from test_standby import (
     HACluster,
     _primary_lsn,
     _promotion_fence_request,
+    _start_captured_standby,
     _wait_for_standby_applied,
     _wait_for_standby_lookup,
     _write_and_wait_for_standby_durability,
@@ -84,57 +85,7 @@ def _bootstrap_empty(cluster: HACluster) -> None:
     assert topology["catalog"]["ranges"] == []
     assert topology["replicas"] == []
 
-    activated, target = cluster.materialize_captured_seed(
-        capture, generation, "standby-a", binding
-    )
-    # Repeating activation must reuse the exact published generation.
-    repeated = cluster.activate_captured_seed(
-        capture, generation, "standby-a", binding, target
-    )
-    assert repeated["generation_path"] == activated["generation_path"]
-
-    startup = {
-        "target_root": target,
-        "generation": generation,
-        "slot_name": "standby-a",
-        "timeline_id": 1,
-        "epoch": 1,
-        **{key: value for key, value in binding.items() if key != "node_id"},
-        **{
-            key: activated[key]
-            for key in (
-                "capture_receipt_sha256",
-                "materialized_receipt_sha256",
-                "materialized_aggregate_sha256",
-                "target_local_node_id",
-                "target_replica_id",
-            )
-        },
-    }
-    cluster.standby.extra_runtime_args += cluster.cli_flags(
-        {"hot_standby_startup_" + key: value for key, value in startup.items()}
-    )
-    cluster.primary.admin_post(
-        "/base-backups/activate",
-        {
-            key: activated[key]
-            for key in (
-                "slot_name",
-                "generation",
-                "manifest_id",
-                "timeline_id",
-                "checkpoint_lsn",
-                "seed_receipt_sha256",
-                "capture_receipt_sha256",
-                "manifest_sha256",
-                "aggregate_sha256",
-            )
-        },
-    )
-    cluster.standby.start()
-    _wait_for_standby_applied(
-        cluster, _primary_lsn(cluster), require_live_replication=True
-    )
+    _start_captured_standby(cluster, capture, generation, binding)
 
 
 def test_empty_seed_artifact_bootstrap_and_restart(ha_cluster: HACluster):

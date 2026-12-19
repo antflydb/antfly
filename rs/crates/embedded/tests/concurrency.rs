@@ -263,3 +263,90 @@ fn independent_writable_connections_observe_commits_and_close_independently() {
         second.close().unwrap();
     });
 }
+
+#[test]
+fn encrypted_lite_requires_credentials_for_each_connection() {
+    run_with_stack(|| {
+        let dir = tmp_dir("encrypted");
+        let path = dir.join("db.aflite");
+        let ring = dir.join("ring.json");
+        let fixture = format!(
+            r#"{{"active":"k","keys":[{{"id":"k","key":"{}"}}]}}"#,
+            "ab".repeat(32)
+        );
+        std::fs::write(&ring, fixture).unwrap();
+        let keyed = OpenOptions::new().file_keyring(&ring);
+        let db = Database::create(&path, &keyed).unwrap();
+        assert!(Database::open(&path, &OpenOptions::new()).is_err());
+        let peer = Database::open(&path, &keyed).unwrap();
+        drop(peer);
+        db.batch_json(r#"{"inserts":{"record":{"title":"encrypted archive"}}}"#)
+            .unwrap();
+        let archive = dir.join("logical.afe");
+        db.backup_encrypted_file(&archive, &ring, []).unwrap();
+        let recovered = Database::create(dir.join("restored.aflite"), &keyed).unwrap();
+        recovered
+            .import_encrypted_file(&archive, &ring, "")
+            .unwrap();
+        assert!(
+            String::from_utf8(recovered.lookup_json("record").unwrap())
+                .unwrap()
+                .contains("encrypted archive")
+        );
+        drop(recovered);
+
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}
+
+#[test]
+fn managed_directory_keyring_reopens_named_table() {
+    run_with_stack(|| {
+        let dir = tmp_dir("directory-keyring");
+        let path = dir.join("store");
+        let ring = dir.join("ring.json");
+        std::fs::write(
+            &ring,
+            format!(
+                r#"{{"active":"a","keys":[{{"id":"a","key":"{}"}}]}}"#,
+                "ab".repeat(32)
+            ),
+        )
+        .unwrap();
+        let options = OpenOptions::new().directory_keyring("store-17", &ring);
+        let db = Database::open(&path, &options).unwrap();
+        db.create_table_json("orders", "{}").unwrap();
+        db.open_table("orders")
+            .unwrap()
+            .batch_json(r#"{"inserts":{"order-1":{"note":"packed"}}}"#)
+            .unwrap();
+        drop(db);
+
+        assert!(
+            Database::open(
+                &path,
+                &OpenOptions::new().storage(antfly_embedded::Storage::Directory)
+            )
+            .is_err()
+        );
+        assert!(
+            Database::open(
+                &path,
+                &OpenOptions::new().directory_keyring("wrong-owner", &ring)
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            Database::open(&path, &options.clone().file_keyring(&ring)),
+            Err(Error::InvalidArgument)
+        ));
+        let reopened = Database::open(&path, &options).unwrap();
+        let orders = reopened.open_table("orders").unwrap();
+        let row = orders.lookup_json("order-1").unwrap();
+        assert!(String::from_utf8(row).unwrap().contains("packed"));
+        drop(orders);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    });
+}

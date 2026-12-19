@@ -297,12 +297,33 @@ test "serverless S3 client pool has a finite retained-worker ceiling" {
 
 fn s3OptionsEql(a: object_store_support.S3Options, b: object_store_support.S3Options) bool {
     return optionalStringEql(a.endpoint, b.endpoint) and
+        optionalStringEql(a.sse_kms_key_id, b.sse_kms_key_id) and
         optionalStringEql(a.region, b.region) and
         optionalStringEql(a.access_key_id, b.access_key_id) and
         optionalStringEql(a.secret_access_key, b.secret_access_key) and
         optionalStringEql(a.session_token, b.session_token) and
         credentialSourceEql(a.credential_source, b.credential_source) and
         a.use_ssl == b.use_ssl and a.addressing_style == b.addressing_style;
+}
+
+test "serverless S3 client pool isolates lanes with different storage keys" {
+    var pool = try S3ClientPool.init(std.testing.allocator);
+    defer pool.deinit();
+    var options: object_store_support.S3Options = .{
+        .endpoint = "s3.example.test",
+        .region = "us-east-1",
+        .access_key_id = "writer",
+        .secret_access_key = "fixture",
+    };
+    const bucket_default = try pool.getOrCreate(options);
+    options.sse_kms_key_id = "alias/wal";
+    const wal = try pool.getOrCreate(options);
+    try std.testing.expect(wal.ptr != bucket_default.ptr);
+    try std.testing.expect((try pool.getOrCreate(options)).ptr == wal.ptr);
+    options.sse_kms_key_id = "alias/artifacts";
+    const artifacts = try pool.getOrCreate(options);
+    try std.testing.expect(artifacts.ptr != wal.ptr);
+    try std.testing.expectEqual(@as(usize, 3), pool.entries.items.len);
 }
 
 fn gcsOptionsEql(a: object_store_support.GcsOptions, b: object_store_support.GcsOptions) bool {

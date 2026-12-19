@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const platform_sync = @import("antfly_platform").sync;
 const builtin = @import("builtin");
@@ -7008,7 +7009,7 @@ fn prepareAsyncPointBlockRead(
 
     backend.recordSharedBlockCacheMiss();
     @import("../projection_trace.zig").request("async", path, absolute_offset, physical_len);
-    var future = try backend.storage.?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
+    var future = try run_reads.storage(backend).?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
     errdefer future.cancel();
     return .{
         .candidate = candidate,
@@ -7863,7 +7864,7 @@ fn decodeRunTableIndexWithStats(backend: anytype, allocator: Allocator, bytes: [
 
 fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []const u8) !lsm_table_file.TableIndex {
     const start_ns = backend.readStatsNowNs();
-    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(backend.storage.?, allocator, path);
+    const loaded = repository_mod.loadRunTableIndexAllocWithStorage(run_reads.storage(backend).?, allocator, path);
     backend.recordTableIndexLoad(backend.readStatsElapsedNs(start_ns));
     return try loaded;
 }
@@ -7873,8 +7874,8 @@ fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []co
     @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
     const ranges = @import("../projection_ranges.zig");
     const loaded = if (!@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc"))
-        backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len)
-    else if (ranges.supported)
+        run_reads.storage(backend).?.readFileRangeAlloc(allocator, path, absolute_offset, len)
+    else if (ranges.supported and run_reads.view(backend) == null)
         ranges.read(backend, allocator, path, absolute_offset, len)
     else
         backend.readRunRangeAlloc(allocator, path, absolute_offset, len);

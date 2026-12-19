@@ -57,6 +57,7 @@ pub const Client = struct {
         make_bucket: *const fn (*anyopaque, []const u8, types.BucketOptions) anyerror!void,
         put_object: *const fn (*anyopaque, Allocator, []const u8, []const u8, []const u8, types.PutOptions) anyerror!types.PutResult,
         put_objects: ?*const fn (*anyopaque, Allocator, []const u8, []const types.PutObjectRequest) anyerror![]types.PutResult = null,
+        put_source: ?*const fn (*anyopaque, Allocator, []const u8, []const u8, types.UploadSource, types.PutOptions) anyerror!types.PutResult = null,
         put_file: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8, types.PutOptions) anyerror!types.PutResult = null,
         get_file: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8) anyerror!void = null,
         get_file_with_options: ?*const fn (*anyopaque, Allocator, std.Io, []const u8, []const u8, []const u8, types.GetOptions) anyerror!void = null,
@@ -251,15 +252,21 @@ pub const Client = struct {
         }
         const file = try openFilePath(io, src_path);
         defer file.close(io);
-        const stat = try file.stat(io);
-        if (stat.size > fallback_upload_limit_bytes) return error.StreamingUploadUnsupported;
-        const body = try self.allocator.alloc(u8, @intCast(stat.size));
-        defer self.allocator.free(body);
-        try readPositionalAllWithCancellation(file, io, body, opts.cancellation);
-        var extra: [1]u8 = undefined;
-        if (try file.readPositionalAll(io, &extra, stat.size) != 0) return error.SourceFileChanged;
+        var pinned = try types.FileUploadSource.init(io, file);
+        return self.putSource(bucket, key, pinned.source(), opts);
+    }
+
+    pub fn putSource(self: *Client, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
+        if (opts.guard != null) return error.ObjectOperationUnsupported;
         if (opts.cancellation) |token| try token.check();
-        return try self.putObject(bucket, key, body, opts);
+        try source.validate(source.ptr);
+        if (self.vtable.put_source) |put_source| return put_source(self.ptr, self.allocator, bucket, key, source, opts);
+        if (source.size > fallback_upload_limit_bytes) return error.StreamingUploadUnsupported;
+        const body = try self.allocator.alloc(u8, @intCast(source.size));
+        defer self.allocator.free(body);
+        try source.readExact(0, body, opts.cancellation);
+        try source.verifyEnd(opts.cancellation);
+        return self.putObject(bucket, key, body, opts);
     }
 
     pub fn getObject(self: *Client, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
@@ -473,24 +480,62 @@ fn threadedIo() std.Io.Threaded {
     return std.Io.Threaded.init(std.heap.page_allocator, .{});
 }
 
-/// Reads a stable file snapshot with bounded cancellation latency. Provider
-/// implementations share this path so their non-multipart uploads cannot hide
-/// a long local read behind one cancellation checkpoint.
+/// Reads a pinned file with bounded cancellation latency.
 pub fn readPositionalAllWithCancellation(
     file: std.Io.File,
     io: std.Io,
     body: []u8,
     cancellation: ?types.CancellationToken,
 ) !void {
-    const cancellation_chunk_bytes = 1024 * 1024;
-    var copied: usize = 0;
-    while (copied < body.len) {
-        if (cancellation) |token| try token.check();
-        const chunk_len = @min(cancellation_chunk_bytes, body.len - copied);
-        if (try file.readPositionalAll(io, body[copied..][0..chunk_len], copied) != chunk_len) return error.SourceFileChanged;
-        copied += chunk_len;
-    }
-    if (cancellation) |token| try token.check();
+    var pinned = try types.FileUploadSource.init(io, file);
+    try pinned.source().readExact(0, body, cancellation);
+}
+
+test "bounded fallback reads short positional chunks and preserves the previous object on failure" {
+    const a = std.testing.allocator;
+    var memory = @import("memory.zig").MemoryClient.init(a);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("test");
+    const Probe = struct {
+        bytes: []const u8 = "pinned body",
+        reads: usize = 0,
+        changed: bool = false,
+        fn read(raw: *anyopaque, off: u64, dst: []u8) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            if (off >= self.bytes.len) return 0;
+            const n = @min(2, dst.len, self.bytes.len - off);
+            @memcpy(dst[0..n], self.bytes[@intCast(off)..][0..n]);
+            return @intCast(n);
+        }
+        fn validate(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.changed and self.reads > 0) return error.SourceFileChanged;
+        }
+    };
+    var probe: Probe = .{};
+    var source: types.UploadSource = .{ .size = probe.bytes.len, .ptr = &probe, .read_at = Probe.read, .validate = Probe.validate };
+    var written = try client.putSource("test", "key", source, .{});
+    defer written.deinit(a);
+    try std.testing.expect(probe.reads > 2);
+
+    probe.bytes = "other input";
+    probe.reads = 0;
+    probe.changed = true;
+    try std.testing.expectError(error.SourceFileChanged, client.putSource("test", "key", source, .{}));
+    probe.changed = false;
+    source.size -= 1;
+    try std.testing.expectError(error.SourceFileChanged, client.putSource("test", "key", source, .{}));
+    source.size += 2;
+    try std.testing.expectError(error.SourceFileChanged, client.putSource("test", "key", source, .{}));
+    probe.reads = 0;
+    source.size = fallback_upload_limit_bytes + 1;
+    try std.testing.expectError(error.StreamingUploadUnsupported, client.putSource("test", "key", source, .{}));
+    try std.testing.expectEqual(0, probe.reads);
+    var result = try client.getObject("test", "key", .{});
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("pinned body", result.body);
 }
 
 test "objectstore unpinned reads retry metadata races but preserve explicit versions and cancellation" {

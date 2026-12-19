@@ -113,22 +113,27 @@ fn spooledBuild(idx: *hbc.HBCIndex, source: Source, path: []const u8, options: h
     defer std.Io.Dir.cwd().deleteTree(io, spool_path) catch {};
     const dir = try std.Io.Dir.cwd().openDir(io, spool_path, .{});
     defer dir.close(io);
-    var spool: hbc.HBCIndex.BulkSpool = .{ .dir = dir, .io = io, .dims = source.dims };
+    var spool: hbc.HBCIndex.BulkSpool = .init(a, dir, io, source.dims);
+    defer spool.deinit();
     var buffer: [64 * 1024]u8 = undefined;
     var output = try spool.create(&buffer);
     var output_open = true;
-    defer if (output_open) output.abort(spool);
+    defer if (output_open) output.abort();
     try output.enableSample(a, 16 * 32, options.sample_bytes, idx.rng.intN(std.math.maxInt(usize)));
     var read_buffer: [64 * 1024]u8 = undefined;
     var reader = source.file.?.reader(io, &read_buffer);
     const vector = try a.alloc(f32, source.dims);
     defer a.free(vector);
+    // BulkSpool consumes the same transformed coordinates used by the
+    // lake producer and the query path. The external source stays raw.
+    const transformed = try a.alloc(f32, source.dims);
+    defer a.free(transformed);
     for (0..source.count) |i| {
         try reader.interface.readSliceAll(std.mem.sliceAsBytes(vector));
         var key: [24]u8 = undefined;
-        try output.append(i + 1, try std.fmt.bufPrint(&key, "doc:{d:0>10}", .{i}), vector);
+        try output.append(i + 1, try std.fmt.bufPrint(&key, "doc:{d:0>10}", .{i}), idx.transformVector(vector, transformed));
     }
-    const root = try output.finish(io);
+    const root = try output.finish();
     output_open = false;
     try idx.bulkBuildSpool(&spool, root, options);
 }

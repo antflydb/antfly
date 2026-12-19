@@ -86,6 +86,13 @@ pub const Context = struct {
         try self.ensure();
         try statusToError(abi.antfly_storage_context_configure_secrets(self.handle, store));
     }
+
+    pub fn configureTableDirectoryKeys(handle: ?*anyopaque, root: []const u8, keyring: []const u8) !void {
+        try statusToError(abi.antfly_storage_context_configure_table_directory_keys(handle, .fromSlice(root), .fromSlice(keyring)));
+    }
+    pub fn configureRaftTableDirectoryKeys(handle: ?*anyopaque, root: []const u8, keyring: []const u8) !void {
+        try statusToError(abi.antfly_storage_context_configure_raft_table_directory_keys(handle, .fromSlice(root), .fromSlice(keyring)));
+    }
     /// Node-level default inference endpoint and unresolved credential
     /// reference for storage-owned enrichment.
     pub fn configureInferenceDefaults(self: *Context, api_url: ?[]const u8, api_key: ?[]const u8) !void {
@@ -420,6 +427,12 @@ pub const Owner = struct {
     pub fn open(request: abi.OpenRequest) !Owner {
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_storage_owner_open(&request, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
+    pub fn openNativePrimary(request: abi.NativePrimaryOpenRequest) !Owner {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_native_primary_open(&request, &handle));
         return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 
@@ -2353,6 +2366,12 @@ pub const Snapshot = struct {
     pub fn prepareImport(request: abi.SnapshotPrepareRequest, origin: [32]u8) !Snapshot {
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_storage_snapshot_prepare_import(&request, &origin, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
+    pub fn prepareQuePaxaEnrollment(request: abi.QuePaxaEnrollmentPrepareRequest) !Snapshot {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &handle));
         return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 

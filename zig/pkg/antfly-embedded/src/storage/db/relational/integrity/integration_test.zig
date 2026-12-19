@@ -1541,6 +1541,49 @@ test "relational integrity topology durable backup metadata scaling benchmark" {
     }
 }
 
+test "relational integrity topology durable backup seal pins the catalog across cold owner open" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/seal-cold", .{tmp.sub_path});
+    defer alloc.free(path);
+    var options: db_mod.OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false, .identity_namespace = .{ .table_id = 700, .shard_id = 701 }, .primary_backend = .{ .lsm = .{} } };
+    const schema =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const fence = frozen: {
+        var db = try db_mod.DB.open(alloc, path, options);
+        defer db.close();
+        try db.setSchemaJson(alloc, schema);
+        const identity = try db.relationalTopologyIdentity();
+        const frozen_fence: @import("topology.zig").Fence = .{ .role = .backup_snapshot, .transition_id = 900, .attempt = 1, .peer_group_id = 701, .owner_group_id = 701, .admission_epoch = identity.next_epoch, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
+        try db.applyRelationalTopologyControl(.{ .fence = frozen_fence, .action = .begin }, null);
+        break :frozen frozen_fence;
+    };
+    const successor_json = try std.mem.replaceOwned(u8, alloc, schema, "\"version\":1", "\"version\":2");
+    defer alloc.free(successor_json);
+    const public_schema = @import("../../../../schema/mod.zig");
+    var successor = try public_schema.parseValidatedTableSchema(alloc, successor_json);
+    defer successor.deinit(alloc);
+    const successor_runtime = try public_schema.deriveRuntimeTableSchema(alloc, successor);
+    defer @import("../../../schema.zig").freeSchema(alloc, successor_runtime);
+    options.schema_before_index_load = .{ .runtime_schema = successor_runtime, .public_schema_json = successor_json };
+    {
+        var db = try db_mod.DB.open(alloc, path, options);
+        defer db.close();
+        try std.testing.expectEqual(@as(u32, 1), db.core.schema.?.version);
+        try std.testing.expectEqual(.readable, try db.schemaOwnerCatalogPolicy(schema, false));
+        try std.testing.expectEqual(.deferred, try db.schemaOwnerCatalogPolicy(successor_json, false));
+        const handle = try db.sealBackupCohort("cold-seal", fence, .none);
+        try db.applyRelationalTopologyControl(.{ .fence = fence, .action = .release }, null);
+        try db.releaseBackupCohort(handle);
+        try std.testing.expectEqual(.unprotected, try db.schemaOwnerCatalogPolicy(successor_json, false));
+    }
+    var reopened = try db_mod.DB.open(alloc, path, options);
+    defer reopened.close();
+    try std.testing.expectEqual(@as(u32, 2), reopened.core.schema.?.version);
+}
+
 test "relational integrity topology durable backup seal survives restart and later writes" {
     const alloc = std.testing.allocator;
     const seal = @import("../../native_backup_seal.zig");

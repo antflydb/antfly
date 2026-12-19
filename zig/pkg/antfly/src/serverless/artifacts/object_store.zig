@@ -109,26 +109,10 @@ pub const ObjectStore = struct {
         fs.* = try objectstore.FilesystemClient.init(alloc, path);
 
         var owned_client = fs.client();
-        var client_initialized = true;
-        errdefer if (client_initialized) owned_client.deinit();
-        if (!(try owned_client.bucketExists("serverless-artifacts"))) try owned_client.makeBucket("serverless-artifacts");
-        const owned_bucket = try alloc.dupe(u8, "serverless-artifacts");
-        errdefer alloc.free(owned_bucket);
-        const owned_prefix = try alloc.dupe(u8, "");
-        errdefer alloc.free(owned_prefix);
-        const directories = try fs.artifactDirectoriesAlloc(alloc, owned_bucket);
-        defer alloc.free(directories.objects);
-        defer alloc.free(directories.inventory);
-        const inventory = try @import("fs_store.zig").FsStore.initExistingWithInventory(alloc, directories.objects, directories.inventory);
-        client_initialized = false;
-        return .{
-            .alloc = alloc,
-            .client = owned_client,
-            .fs_client = fs,
-            .local_inventory = inventory,
-            .bucket = owned_bucket,
-            .prefix = owned_prefix,
-        };
+        errdefer owned_client.deinit();
+        var store = try initWithClient(alloc, owned_client, "serverless-artifacts", "");
+        store.owns_client = true;
+        return store;
     }
 
     pub fn initGcsUri(alloc: std.mem.Allocator, bucket: []const u8, prefix: []const u8) !ObjectStore {
@@ -207,7 +191,6 @@ pub const ObjectStore = struct {
         /// inspect the bucket. Provisioning still probes before creating it;
         /// otherwise the first object operation reports absence/access errors.
         skip_bucket_probe: bool = false,
-        filesystem: ?*objectstore.FilesystemClient = null,
     }) !ObjectStore {
         if (options.read_only and options.ensure_bucket) return error.InvalidArtifactStoreOptions;
         var owned_client = client;
@@ -219,7 +202,8 @@ pub const ObjectStore = struct {
         errdefer alloc.free(owned_bucket);
         const owned_prefix = try alloc.dupe(u8, prefix);
         errdefer alloc.free(owned_prefix);
-        const inventory: ?@import("fs_store.zig").FsStore = if (comptime @import("builtin").os.tag == .freestanding) null else if (options.filesystem) |fs| value: {
+        const filesystem: ?*objectstore.FilesystemClient = if (comptime @import("builtin").os.tag == .freestanding) null else objectstore.FilesystemClient.fromClient(client);
+        const inventory: ?@import("fs_store.zig").FsStore = if (comptime @import("builtin").os.tag == .freestanding) null else if (filesystem) |fs| value: {
             if (prefix.len != 0) {
                 if (std.fs.path.isAbsolute(prefix) or std.mem.indexOfScalar(u8, prefix, 0) != null or std.mem.indexOfScalar(u8, prefix, '\\') != null) return error.InvalidObjectPrefix;
                 var components = std.mem.splitScalar(u8, std.mem.trimEnd(u8, prefix, "/"), '/');
@@ -239,6 +223,7 @@ pub const ObjectStore = struct {
             .alloc = alloc,
             .client = owned_client,
             .local_inventory = inventory,
+            .fs_client = filesystem,
             .owns_client = false,
             .read_only = options.read_only,
             .bucket = owned_bucket,
@@ -258,7 +243,7 @@ pub const ObjectStore = struct {
         self.verified_objects.deinit(self.alloc);
         self.verified_mu.unlock();
         if (self.owns_client) self.client.deinit();
-        if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| self.alloc.destroy(fs);
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.owns_client) if (self.fs_client) |fs| self.alloc.destroy(fs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.gcs_client) |gcs| self.alloc.destroy(gcs);
         if (comptime @import("builtin").os.tag != .freestanding) if (self.s3_client) |s3| self.alloc.destroy(s3);
         self.alloc.free(self.bucket);
@@ -305,6 +290,13 @@ pub const ObjectStore = struct {
         };
     }
 
+    fn requirePublication(self: *const ObjectStore) !void {
+        if (self.read_only) return error.ArtifactStoreReadOnly;
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| {
+            if (fs.collection_bucket != null) return error.ArtifactStoreReadOnly;
+        };
+    }
+
     pub fn put(self: *ObjectStore, alloc: std.mem.Allocator, contents: []const u8) !artifact_store.ArtifactMetadata {
         return try self.putWithCancellation(alloc, contents, .none);
     }
@@ -324,7 +316,7 @@ pub const ObjectStore = struct {
     fn putInScopeImpl(self: *ObjectStore, alloc: std.mem.Allocator, scope: ?artifact_store.UploadScope, contents: []const u8, cancellation: CancellationToken) !artifact_store.ArtifactMetadata {
         if (comptime @import("builtin").os.tag == .freestanding) return self.putHosted(alloc, scope, contents, cancellation);
         try cancellation.check();
-        if (self.read_only) return error.ArtifactStoreReadOnly;
+        try self.requirePublication();
         const checksum = try sha256StringWithCancellationAlloc(alloc, contents, cancellation);
         errdefer alloc.free(checksum);
         const artifact_id = if (scope) |value| scoped: {
@@ -388,7 +380,7 @@ pub const ObjectStore = struct {
 
     fn putHosted(self: *ObjectStore, alloc: std.mem.Allocator, scope: ?artifact_store.UploadScope, contents: []const u8, cancellation: CancellationToken) !artifact_store.ArtifactMetadata {
         try cancellation.check();
-        if (self.read_only) return error.ArtifactStoreReadOnly;
+        try self.requirePublication();
         const checksum = try sha256StringWithCancellationAlloc(alloc, contents, cancellation);
         errdefer alloc.free(checksum);
         const id = if (scope) |value| try alloc.dupe(u8, &try value.artifactId(checksum)) else try makeArtifactIdAlloc(alloc, checksum);
@@ -533,6 +525,21 @@ pub const ObjectStore = struct {
         const end = std.math.add(u64, offset, std.math.cast(u64, len) orelse return error.InvalidRange) catch return error.InvalidRange;
         if (end > expected_byte_len) return error.InvalidRange;
 
+        if (comptime @import("builtin").os.tag != .freestanding) if (self.fs_client) |fs| if (fs.requiresAuthenticatedPages()) {
+            if (selected_generation != null) return error.ArtifactIdentityUnavailable;
+            const name = try keyForArtifactIdAlloc(selector_allocator, self.prefix, artifact_id);
+            defer selector_allocator.free(name);
+            // The artifact API prepaid the logical length. Reconcile it with
+            // actual ciphertext I/O, including header, footer and partial pages.
+            var physical = if (remaining) |budget| budget.* +| len else 0;
+            defer if (remaining) |budget| {
+                budget.* = @min(budget.*, physical);
+            };
+            return fs.authenticatedRange(alloc, self.bucket, name, expected_byte_len, expected_checksum, offset, len, objectstore.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn), if (remaining != null) &physical else null) catch |err| switch (err) {
+                error.FileNotFound, error.CorruptObject, error.InvalidTableFile, error.UnsupportedVersion, error.AuthenticationFailed, error.Overflow, error.UnsupportedObjectFormat => error.ArtifactIntegrityMismatch,
+                else => normalizeCancellationError(err, cancellation),
+            };
+        };
         var pin = (try self.verifiedObjectPinAlloc(alloc, artifact_id, expected_byte_len, selected_generation)) orelse blk: {
             try self.verifyContentWithBudget(alloc, artifact_id, expected_byte_len, expected_checksum, cancellation, remaining);
             break :blk (try self.verifiedObjectPinAlloc(alloc, artifact_id, expected_byte_len, selected_generation)) orelse
@@ -1012,7 +1019,7 @@ pub const ObjectStore = struct {
 
     fn erasedPutScopedMany(raw: *anyopaque, alloc: std.mem.Allocator, scope: artifact_store.UploadScope, contents: []const []const u8, cancellation: CancellationToken) ![]artifact_store.ArtifactMetadata {
         const self: *ObjectStore = @ptrCast(@alignCast(raw));
-        if (self.read_only) return error.ArtifactStoreReadOnly;
+        try self.requirePublication();
         try cancellation.check();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();

@@ -16,6 +16,7 @@
 const std = @import("std");
 const restore_jobs = @import("api/restore_jobs.zig");
 const restore_staging_driver = @import("api/restore_staging_driver.zig");
+pub const antfly_sources = @import("source_owner_physical.zig");
 
 test {
     std.testing.refAllDecls(restore_jobs);

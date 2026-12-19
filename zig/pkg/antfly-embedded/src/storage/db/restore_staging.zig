@@ -34,6 +34,9 @@ pub const Timestamp = @import("restore_staging_contract.zig").Timestamp;
 pub const Artifact = @import("restore_staging_contract.zig").Artifact;
 pub const ImportPage = @import("restore_staging_contract.zig").ImportPage;
 pub const Control = @import("restore_staging_contract.zig").Control;
+/// Target for the key and value bytes in one logical snapshot proposal.
+/// A legal record larger than this target gets a page of its own.
+pub const snapshot_page_target_bytes = 1024 * 1024;
 pub const PreparedPage = struct {
     arena: std.heap.ArenaAllocator,
     phase: Phase,
@@ -179,7 +182,7 @@ pub fn requireMutableScope(alloc: Allocator, txn: anytype, expected: ?Digest) !v
 }
 
 /// Internal PreparedRow import admission, consumed under the DB apply fence.
-pub const BatchAdmission = struct { expected: Digest, next: []const u8, scope: Digest, rewrite: bool = false, source_effects: u32 = 0, artifact_page: bool = false, projection_page: bool = false, source_generation_proof_page: bool = false, population: ?@import("relational/schema_change/population_contract.zig").Delivery = null };
+pub const BatchAdmission = struct { expected: Digest, next: []const u8, scope: Digest, rewrite: bool = false, source_effects: u32 = 0, artifact_page: bool = false, artifact_lineage_page: bool = false, restore_query_lineage: bool = false, projection_page: bool = false, source_generation_proof_page: bool = false, population: ?@import("relational/schema_change/population_contract.zig").Delivery = null };
 pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission, row_count: usize, delete_count: usize, original_writes: []const @import("types.zig").BatchWrite) !void {
     const raw = (try optional(txn)) orelse return error.RestoreStagingScopeChanged;
     if (!std.mem.eql(u8, &digest(raw), &admission.expected)) return error.RestoreStagingProgressChanged;
@@ -199,14 +202,14 @@ pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission,
     // Ordinary source import cannot advance a query producer's receipt.
     if ((before.value.scope.population != null) != (admission.population != null)) return error.InvalidRestoreStagingCommand;
     if (admission.population) |delivery| {
-        if (admission.rewrite or admission.artifact_page or admission.projection_page or admission.source_generation_proof_page or
+        if (admission.rewrite or admission.artifact_page or admission.artifact_lineage_page or admission.projection_page or admission.source_generation_proof_page or
             admission.source_effects != 0 or row_count != original_writes.len) return error.InvalidRestoreStagingCommand;
         try @import("relational/schema_change/population_staging.zig").validate(before.value, after.value, delivery, original_writes, delete_count);
         return;
     }
     if (admission.rewrite != (before.value.scope.rewrite != null)) return error.InvalidRestoreStagingCommand;
     if (admission.source_generation_proof_page) {
-        if (admission.rewrite or admission.artifact_page or admission.projection_page or
+        if (admission.rewrite or admission.artifact_page or admission.artifact_lineage_page or admission.projection_page or
             before.value.source_generation_proofs_complete or !after.value.source_generation_proofs_complete or
             before.value.phase != .importing or after.value.phase != .importing or
             row_count != 0 or delete_count != 0 or admission.source_effects != 0 or
@@ -225,6 +228,29 @@ pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission,
     if (!before.value.source_generation_proofs_complete) return error.InvalidRestoreStagingCommand;
     if (before.value.source_generation_proofs_complete != after.value.source_generation_proofs_complete)
         return error.InvalidRestoreStagingCommand;
+    if (admission.artifact_lineage_page) {
+        if (admission.artifact_page or admission.projection_page or admission.rewrite or
+            !before.value.scope.preserve_artifacts or before.value.scope.audience_bindings.len == 0 or
+            !before.value.artifacts_complete or !after.value.artifacts_complete or
+            !before.value.rows_complete or !after.value.rows_complete or
+            before.value.projection_cursor.len != 0 or after.value.projection_cursor.len != 0 or
+            row_count != 0 or delete_count != 0 or admission.source_effects != 0 or after.value.phase != .importing or
+            !std.mem.eql(u8, before.value.cursor, after.value.cursor) or
+            !std.mem.eql(u8, before.value.artifact_cursor, after.value.artifact_cursor) or
+            !std.mem.eql(u8, &before.value.logical_digest, &after.value.logical_digest)) return error.InvalidRestoreStagingCommand;
+        const cursor = after.value.lineage_cursor orelse return error.InvalidRestoreStagingCommand;
+        if (before.value.lineage_cursor) |previous| {
+            if (previous.len == 0 or (cursor.len != 0 and std.mem.order(u8, previous, cursor) != .lt))
+                return error.InvalidRestoreStagingCommand;
+        }
+        if (cursor.len != 0 and !std.mem.startsWith(u8, cursor, &@import("enrichment/context_dependency_store.zig").archived_lineage_prefix))
+            return error.InvalidRestoreStagingCommand;
+        return;
+    }
+    if (after.value.lineage_cursor != null) return error.InvalidRestoreStagingCommand;
+    if (before.value.lineage_cursor) |cursor| {
+        if (cursor.len != 0 or !admission.projection_page) return error.InvalidRestoreStagingCommand;
+    }
     if (admission.projection_page) {
         if (admission.artifact_page or admission.rewrite or !before.value.scope.preserve_artifacts or !before.value.artifacts_complete or
             !before.value.rows_complete or !after.value.rows_complete or !after.value.artifacts_complete or
@@ -283,9 +309,16 @@ pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission,
     }
 }
 
-pub fn initialCoverage(alloc: Allocator, txn: anytype, catalog: catalog_mod.Catalog) !?[]u8 {
+pub fn initialCoverage(alloc: Allocator, txn: anytype, catalog: catalog_mod.Catalog, scope: Scope) !?[]u8 {
     if (!activation.hasActive(catalog)) return null;
     var progress = try activation.status(txn, catalog);
+    // Native empty generations have already proven the primary, identity
+    // summary and secondary namespaces pristine in this transaction. They
+    // admit no import pages. Preserve the schema bootstrap's exact owner
+    // and generation proof instead of opening a distributed validation
+    // transaction during recovery. Missing or stale coverage still validates.
+    if (scope.empty_generation and scope.native_empty_origin != null and scope.population == null and scope.rewrite == null and
+        progress.state == .enforced and progress.rows_scanned == 0 and progress.cursor.len == 0 and progress.failure.len == 0) return null;
     progress.state = .validating;
     progress.cursor = "";
     progress.rows_scanned = 0;
@@ -449,5 +482,88 @@ test "relational integrity restore staging imports typed and document rows with 
         try std.testing.expect(std.mem.indexOf(u8, row.json, "beta") != null);
         try std.testing.expectError(error.RestoreStagingScopeChanged, target.lookup(alloc, "b", .{ .restore_staging_scope = scope.digest() }));
         _ = types;
+    }
+}
+
+test "relational integrity restore staging pages large rows by bytes across restart" {
+    const db = @import("antfly_source_root").antfly_sources.physical_db;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const source_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/large-source", .{tmp.sub_path});
+    defer alloc.free(source_path);
+    const target_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/large-target", .{tmp.sub_path});
+    defer alloc.free(target_path);
+    var source_opts: db.OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    const target_opts: db.OpenOptions = .{ .identity_namespace = .{ .table_id = 3, .shard_id = 4, .range_id = 4 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    const keys = [_][]const u8{ "a", "b", "c" };
+    const payload = try alloc.alloc(u8, snapshot_page_target_bytes + 1);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    const medium = try std.fmt.allocPrint(alloc, "{{\"payload\":\"{s}\"}}", .{payload[0 .. snapshot_page_target_bytes / 2]});
+    defer alloc.free(medium);
+    const oversized = try std.fmt.allocPrint(alloc, "{{\"payload\":\"{s}\"}}", .{payload});
+    defer alloc.free(oversized);
+    const values = [_][]const u8{ medium, medium, oversized };
+    const versions = [_]u64{ 123, 456, 789 };
+    {
+        var source = try db.DB.open(alloc, source_path, source_opts);
+        defer source.close();
+        try source.setSchemaJson(alloc, "{}");
+        for (keys, values, versions) |document, value, timestamp| {
+            try source.batch(.{ .writes = &.{.{ .key = document, .value = value }}, .timestamp_ns = timestamp });
+        }
+    }
+    source_opts.open_mode = .query_readonly;
+    var source = try db.DB.open(alloc, source_path, source_opts);
+    defer source.close();
+
+    var scope: Scope = undefined;
+    {
+        var target = try db.DB.open(alloc, target_path, target_opts);
+        defer target.close();
+        try target.setSchemaJson(alloc, "{}");
+        const schema = try @import("../schema.zig").serializeSchema(alloc, target.core.schema orelse .{});
+        defer alloc.free(schema);
+        scope = .{ .plan_id = @splat(1), .plan_digest = @splat(2), .source_artifact_digest = @splat(3), .source_namespace = source_opts.identity_namespace.?, .target_namespace = target_opts.identity_namespace.?, .target_schema_digest = digest(schema) };
+        try target.reserveRestoreStaging(alloc, scope.plan_id, scope.plan_digest, scope.target_namespace);
+        try target.beginRestoreStaging(alloc, scope);
+        var page = try target.prepareRestoreStagingPage(alloc, scope, &source, 128, .none);
+        defer page.deinit();
+        const request = page.batch.?;
+        try std.testing.expectEqual(@as(usize, 1), request.writes.len);
+        try std.testing.expectEqualStrings(keys[0], request.writes[0].key);
+        try target.batchReplicatedApply(request);
+    }
+    var target = try db.DB.open(alloc, target_path, target_opts);
+    defer target.close();
+    for (keys[1..]) |document| {
+        var page = try target.prepareRestoreStagingPage(alloc, scope, &source, 128, .none);
+        defer page.deinit();
+        const request = page.batch.?;
+        try std.testing.expectEqual(@as(usize, 1), request.writes.len);
+        try std.testing.expectEqualStrings(document, request.writes[0].key);
+        try target.batchReplicatedApply(request);
+    }
+    for (0..8) |_| {
+        var page = try target.prepareRestoreStagingPage(alloc, scope, &source, 128, .none);
+        defer page.deinit();
+        if (page.batch) |request| {
+            try std.testing.expectEqual(@as(usize, 0), request.writes.len);
+            try target.batchReplicatedApply(request);
+        }
+        if (page.phase == .imported) break;
+    } else return error.TestUnexpectedResult;
+    var state = (try target.restoreStagingStatus(alloc)).?;
+    defer state.deinit();
+    try std.testing.expectEqual(Phase.imported, state.value.phase);
+    try std.testing.expectEqual(@as(u64, keys.len), state.value.rows);
+    _ = try target.finishRestoreStaging(alloc, scope.digest(), .validated);
+    _ = try target.finishRestoreStaging(alloc, scope.digest(), .published);
+    for (keys, values, versions) |document, value, timestamp| {
+        var stored = (try target.lookup(alloc, document, .{ .include_all_fields = true })).?;
+        defer stored.deinit(alloc);
+        try std.testing.expectEqualStrings(value, stored.json);
+        try std.testing.expectEqual(timestamp, try target.getTimestamp(alloc, document));
     }
 }

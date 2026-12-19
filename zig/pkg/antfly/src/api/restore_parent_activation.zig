@@ -28,10 +28,16 @@ pub const Request = struct {
     /// Phase two confirms that metadata durably stored the exact owner receipt.
     /// The owner obtains that proof itself through a fresh read-index request.
     acknowledge: bool = false,
+    preparation: ?enum { stage, cancel } = null,
+    /// Delivery hint only. The receiver rejoins the current native image and
+    /// the exact external parent reservation before accepting the decision.
+    native_owner: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
 
     pub fn validate(self: Request, group_id: u64) !void {
         if (std.mem.allEqual(u8, &self.plan_id, 0) or self.fence.role != .truncate_parent or
             self.fence.owner_group_id != group_id) return error.InvalidRestoreStaging;
+        if (self.preparation != null and (self.acknowledge or self.native_owner == null)) return error.InvalidRestoreStaging;
+        if (self.native_owner) |descriptor| try descriptor.validate();
         _ = try self.fence.encode();
     }
 };

@@ -333,7 +333,7 @@ fn coordinateRelationalEffects(server: *Server, a: A, members: []const wal_rows.
     const result = try a.alloc(wal_rows.WalMember, routed.manifest.len);
     for (result, routed.manifest, 0..) |*out, part, index| {
         const original = (grouped.getPtr(part.route.table_id) orelse return error.UnsupportedSqlExecution).member;
-        if (part.route.route.execution != .raft or !sameRoutingCut(cut, part.route) or
+        if (part.route.route.execution != .replicated or !sameRoutingCut(cut, part.route) or
             part.schema_version != original.group.participant.schema_version or
             !std.mem.eql(u8, part.table_name, original.group.participant.table_name)) return error.CatalogGenerationChanged;
         out.* = .{ .group = .{ .participant = part, .intent = routed.intentAt(index) }, .schema_digest = original.schema_digest, .policy_epoch = original.policy_epoch };
@@ -570,7 +570,7 @@ const Work = struct {
             }
         }
 
-        const ids = try self.participantIds();
+        const ids = try self.record.replicationParticipantIds(self.a);
         const now = time.realtimeNs();
         _ = try self.deliver(member, .{ .timestamp_ns = now, .sync_level = .write, .transaction = .{ .begin = .{
             .txn_id = self.reference.txn_id,
@@ -582,13 +582,6 @@ const Work = struct {
             .participants = ids,
         } } });
         return self.deliver(member, intent.asBatch(self.reference.txn_id, permit.topology_epoch));
-    }
-
-    fn participantIds(self: *Work) ![]const []const u8 {
-        const ids = try self.a.alloc([]const u8, self.record.participants.len);
-        for (ids, self.record.participants) |*id, part|
-            id.* = try local.api_local_transaction_contract.participantIdForGroup(self.a, part.table_name, part.route.route.group_id);
-        return ids;
     }
 
     fn observe(self: *Work, member: usize, request: receipts.Request) !?receipts.Observation {
@@ -709,7 +702,7 @@ const Work = struct {
             }
             // A participant that missed BEGIN must recover its frozen roster
             // from the full set checked against the metadata ACK grant.
-            const ids = try self.participantIds();
+            const ids = try self.record.replicationParticipantIds(self.a);
             return self.deliver(member, .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{
                 .txn_id = self.reference.txn_id,
                 .external_decision_owner = self.owner,

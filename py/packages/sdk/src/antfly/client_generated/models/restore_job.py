@@ -50,6 +50,10 @@ class RestoreJob:
             across progress checkpoints and recovery; omitted after successful completion.
         expires_at_ms (int | Unset): Unix epoch milliseconds after which this terminal job record and its idempotency
             key may be removed. Omitted while the job is nonterminal.
+        native_manifest_sha256 (str | Unset): SHA-256 of the native manifest pinned at restore admission.
+        destination_primary_key_policy_id (str | Unset): Destination primary key policy pinned at native restore
+            admission.
+        manifest_policy_generation (int | Unset): Verifier policy generation pinned at signed native restore admission.
     """
 
     job_id: str
@@ -69,6 +73,9 @@ class RestoreJob:
     result: RestoreJobResult | Unset = UNSET
     error: str | Unset = UNSET
     expires_at_ms: int | Unset = UNSET
+    native_manifest_sha256: str | Unset = UNSET
+    destination_primary_key_policy_id: str | Unset = UNSET
+    manifest_policy_generation: int | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -108,6 +115,12 @@ class RestoreJob:
 
         expires_at_ms = self.expires_at_ms
 
+        native_manifest_sha256 = self.native_manifest_sha256
+
+        destination_primary_key_policy_id = self.destination_primary_key_policy_id
+
+        manifest_policy_generation = self.manifest_policy_generation
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -137,6 +150,12 @@ class RestoreJob:
             field_dict["error"] = error
         if expires_at_ms is not UNSET:
             field_dict["expires_at_ms"] = expires_at_ms
+        if native_manifest_sha256 is not UNSET:
+            field_dict["native_manifest_sha256"] = native_manifest_sha256
+        if destination_primary_key_policy_id is not UNSET:
+            field_dict["destination_primary_key_policy_id"] = destination_primary_key_policy_id
+        if manifest_policy_generation is not UNSET:
+            field_dict["manifest_policy_generation"] = manifest_policy_generation
 
         return field_dict
 
@@ -184,6 +203,12 @@ class RestoreJob:
 
         expires_at_ms = d.pop("expires_at_ms", UNSET)
 
+        native_manifest_sha256 = d.pop("native_manifest_sha256", UNSET)
+
+        destination_primary_key_policy_id = d.pop("destination_primary_key_policy_id", UNSET)
+
+        manifest_policy_generation = d.pop("manifest_policy_generation", UNSET)
+
         restore_job = cls(
             job_id=job_id,
             attempt_id=attempt_id,
@@ -202,6 +227,9 @@ class RestoreJob:
             result=result,
             error=error,
             expires_at_ms=expires_at_ms,
+            native_manifest_sha256=native_manifest_sha256,
+            destination_primary_key_policy_id=destination_primary_key_policy_id,
+            manifest_policy_generation=manifest_policy_generation,
         )
 
         restore_job.additional_properties = d

@@ -170,6 +170,9 @@ pub const ServerConfig = struct {
     /// the Server owns a private runtime whose listener, connection, and
     /// request-task lanes are sized to this configuration.
     http_runtime: ?*HttpRuntime = null,
+    /// Only applies to the private native runtime. Shared runtimes size
+    /// their own connection and handler workers.
+    handler_thread_stack_size: usize = std.Thread.SpawnConfig.default_stack_size,
     /// Make that private runtime borrow `Server.io` for all execution lanes.
     /// Deterministic/cooperative callers use this to prevent listener and
     /// request work from escaping into hidden native Threaded executors. Such
@@ -1677,6 +1680,7 @@ pub const Server = struct {
             .body_budget = SharedBodyBudget.init(cfg.request_body_buffer_budget_bytes),
             .owned_http_runtime = HttpRuntime.init(allocator, .{
                 .max_active_h1_requests = cfg.max_connections,
+                .handler_thread_stack_size = cfg.handler_thread_stack_size,
                 .max_active_connections = cfg.max_connections,
                 .max_active_requests = cfg.max_request_tasks,
                 .borrowed_io = if (cfg.borrow_http_runtime_io)
@@ -5798,6 +5802,18 @@ test "cross-thread stop wakes an ephemeral listener" {
     server.stop();
     listener_thread.await(std.testing.io);
     try std.testing.expect(!server.running);
+}
+
+test "private HTTP runtime reserves handler stacks for both request paths" {
+    const size = 32 * 1024 * 1024;
+    var server = Server.initWithConfig(std.testing.allocator, std.testing.io, .{
+        .handler_thread_stack_size = size,
+    });
+    defer server.deinit();
+    const runtime = &server.owned_http_runtime;
+    try std.testing.expectEqual(size, runtime.connection_io_impl.?.stack_size);
+    try std.testing.expectEqual(size, runtime.request_io_impl.?.stack_size);
+    try std.testing.expectEqual(std.Thread.SpawnConfig.default_stack_size, runtime.listener_io_impl.?.stack_size);
 }
 
 test "multiple listeners share one HTTP runtime lifecycle" {

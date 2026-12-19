@@ -52,6 +52,9 @@ pub fn read(a: std.mem.Allocator, reader: anytype, group: u64, incarnation: [32]
             const fence_bytes = (try optional(reader, try recovery.resetFenceKey(&key, group, address.plan_id, query.table_id))) orelse return error.InvalidCatalogRecord;
             const fence = try recovery.LossFenceRecord.decode(fence_bytes);
             try fence.validate();
+            // The guard digest covers the binding fields, not its signature.
+            if (!std.meta.eql(guard.before, fence.source.before))
+                try guard.before.verifyRetainedPq(reader, group);
             if (!std.mem.eql(u8, &try fence.source.digest(), &try guard.digest()) or
                 !std.mem.eql(u8, &fence.plan_id, &address.plan_id) or !std.mem.eql(u8, &fence.plan_digest, &address.plan_digest)) return error.InvalidCatalogRecord;
             const progress_bytes = (try optional(reader, try restore.progressKey(&key, group, address.plan_id))) orelse return error.InvalidCatalogRecord;
@@ -74,6 +77,7 @@ pub fn read(a: std.mem.Allocator, reader: anytype, group: u64, incarnation: [32]
         .temporary_scope => |value| value.source_group_id,
     };
     try result.requireCaptured(group, incarnation, source_group, query.physical_pin);
+    try result.beforeBinding().verifyRetainedPq(reader, group);
     return result;
 }
 
@@ -113,6 +117,9 @@ pub fn permitsRetainedParticipants(a: std.mem.Allocator, reader: anytype, group:
     const fence_bytes = (try optional(reader, try recovery.resetFenceKey(&key, group, job.plan.id, old.table.table_id))) orelse return false;
     const fence = try recovery.LossFenceRecord.decode(fence_bytes);
     try fence.requireCaptured(group, incarnation, range.group_id, pin);
+    try fence.source.before.verifyRetainedPq(reader, group);
+    if (!std.meta.eql(guard.before, fence.source.before))
+        try guard.before.verifyRetainedPq(reader, group);
     if (!std.mem.eql(u8, &fence.plan_id, &job.plan.id) or !std.mem.eql(u8, &fence.plan_digest, &job.plan_digest) or
         !std.mem.eql(u8, &try fence.source.digest(), &try guard.digest())) return false;
     const progress_bytes = (try optional(reader, try restore.progressKey(&key, group, job.plan.id))) orelse return false;
@@ -216,7 +223,7 @@ pub fn testRetainedNativeLossCustody(comptime Observer: type) !void {
     const records = local.common_topology_records;
     const group = local.common_group_ids.main_metadata_group_id;
     const P = @import("../../../system_catalog/prepared_transactions.zig");
-    const Store = @import("../../storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../../storage/apply_store.zig").ApplyStore;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

@@ -2570,11 +2570,10 @@ pub const SegmentReader = struct {
         const reader = try VersionReader.init(self);
         const view = reader.view orelse return null;
         if (reader.count != self.doc_count) return error.InvalidSegment;
-        const bytes = try alloc.alloc(u8, @as(usize, reader.count) * 8);
-        defer alloc.free(bytes);
-        try view.readInto(5, bytes);
         const out = try alloc.alloc(u64, reader.count);
-        for (out, 0..) |*version, i| version.* = std.mem.readInt(u64, bytes[i * 8 ..][0..8], .big);
+        errdefer alloc.free(out);
+        try view.readInto(5, std.mem.sliceAsBytes(out));
+        for (out) |*version| version.* = std.mem.bigToNative(u64, version.*);
         return out;
     }
 
@@ -3166,7 +3165,7 @@ pub const MergeSourceMap = struct {
         var bytes = self.rows.len * @sizeOf(Row) + self.output_ends.capacity * 4;
         if (comptime @import("builtin").os.tag != .freestanding) if (self.file) |file| {
             bytes += @sizeOf(FileMappings) + file.contexts.len * @sizeOf(FileSortedPlan.MapContext);
-            bytes += file.mapping.buffer.capacity + file.mapping.read_buffer.len;
+            bytes += file.mapping.residentBytes();
             for (file.contexts) |*context| bytes += context.cache.retainedBytes();
         };
         for (self.rows) |row| bytes += row.spans.capacity * @sizeOf(Span) + if (row.dense) |dense| dense.len * 4 else @as(usize, 0);
@@ -3299,6 +3298,7 @@ pub const MergeSourceMap = struct {
 
 pub const MergeScratchOptions = struct {
     io: std.Io,
+    /// All nested encrypted runs share this directory.
     directory: []const u8,
     /// Small plans stay in memory within this fixed coordinate budget.
     in_memory_plan_bytes: usize = 256 * 1024,
@@ -3306,6 +3306,10 @@ pub const MergeScratchOptions = struct {
     external_sort_chunk_bytes: usize = 256 * 1024,
     external_sort_chunk_documents: usize = 1024,
     external_sort_fan_in: usize = 4,
+
+    fn spillOptions(self: @This()) @import("spill_sort.zig").Options {
+        return .{ .io = self.io, .directory = self.directory, .resource_manager = self.resource_manager };
+    }
 };
 
 /// Borrowed observer receives authenticated source coordinates in output order.
@@ -3585,7 +3589,7 @@ const SortedSourceSpans = struct {
     allocator: Allocator,
     memory: std.ArrayListUnmanaged(Span) = .empty,
     run: ?*Run = null,
-    scratch: ?MergeScratchOptions = null,
+    scratch: ?@import("spill_sort.zig").Options = null,
     count: usize = 0,
 
     fn deinit(self: *@This()) void {
@@ -3596,7 +3600,7 @@ const SortedSourceSpans = struct {
     fn append(self: *@This(), span: Span) !void {
         if (span.count < 3) return;
         if (self.run == null) if (self.scratch) |scratch| {
-            self.run = try Run.createWithResources(self.allocator, scratch.io, scratch.directory, scratch.resource_manager);
+            self.run = try scratch.openRun(self.allocator);
             self.run.?.preferSequentialReads();
         };
         if (self.run) |run| {
@@ -3703,7 +3707,7 @@ const SortedPreparation = struct {
         @memset(stats, .{});
         var spans = SortedSourceSpans{ .allocator = alloc };
         errdefer spans.deinit();
-        if (records.file) |file| spans.scratch = .{ .io = file.scratch.io, .directory = file.scratch.directory, .resource_manager = file.scratch.resource_manager };
+        if (records.file) |file| spans.scratch = file.scratch;
         var pending: ?SortedSourceSpans.Span = null;
         var iterator = records.iterator();
         var output: usize = 0;
@@ -3790,10 +3794,11 @@ const FileSortedPlan = struct {
         if (comptime @import("builtin").os.tag == .freestanding) return error.NativePostingsRunsUnavailable;
         const self = try allocator.create(@This());
         errdefer allocator.destroy(self);
-        const records = try Run.createWithResources(allocator, scratch.io, scratch.directory, scratch.resource_manager);
+        const spill = scratch.spillOptions();
+        const records = try spill.openRun(allocator);
         records.preferSequentialReads();
         errdefer records.deinit();
-        const mapping = try Run.createWithResources(allocator, scratch.io, scratch.directory, scratch.resource_manager);
+        const mapping = try spill.openRun(allocator);
         mapping.preferSequentialReads();
         errdefer mapping.deinit();
         const rows = try allocator.alloc(Row, inputs.len);
@@ -3805,7 +3810,7 @@ const FileSortedPlan = struct {
         }
         var sink = mapping.sink();
         try sink.appendNTimes(0xff, offset);
-        self.* = .{ .allocator = allocator, .records = records, .mapping = mapping, .rows = rows, .scratch = .{ .io = scratch.io, .directory = scratch.directory, .resource_manager = scratch.resource_manager } };
+        self.* = .{ .allocator = allocator, .records = records, .mapping = mapping, .rows = rows, .scratch = spill };
         return self;
     }
     fn deinit(self: *@This()) void {
@@ -5581,7 +5586,7 @@ fn buildExternalSortedMergePlanInner(alloc: Allocator, inputs: []const MergeInpu
     const file = try FileSortedPlan.create(alloc, inputs, scratch);
     errdefer file.deinit();
     try file.enableUnordered();
-    const spool = try FileSortedPlan.Run.createWithResources(alloc, scratch.io, scratch.directory, scratch.resource_manager);
+    const spool = try file.scratch.openRun(alloc);
     spool.preferSequentialReads();
     defer spool.deinit();
     var reads = TypedReadScope.init(alloc);
@@ -5670,7 +5675,10 @@ fn buildStreamingSortedMergePlanWithScratch(alloc: Allocator, inputs: []const Me
         // Files add two 64 KiB run buffers and a 64 KiB mapping cache per
         // input. Require a clear saving over that fan-in-dependent cost.
         // A zero threshold explicitly forces files for tests and callers.
-        const file_overhead = try std.math.add(u64, 128 * 1024, try std.math.mul(u64, inputs.len, 68 * 1024));
+        // Account for the two independent authenticated page buffers and
+        // partial tails before electing to spill a protected coordinate plan.
+        const cipher_bytes: u64 = 2 * @sizeOf(@import("storage/artifact_spool.zig").RunFile);
+        const file_overhead = try std.math.add(u64, 128 * 1024 + cipher_bytes, try std.math.mul(u64, inputs.len, 68 * 1024));
         const crossover = if (options.in_memory_plan_bytes == 0) 0 else @max(options.in_memory_plan_bytes, try std.math.mul(u64, file_overhead, 2));
         break :blk if (coordinate_bytes > crossover) try FileSortedPlan.create(alloc, inputs, options) else null;
     } else null;
@@ -10753,6 +10761,50 @@ test "file sorted merge preserves deletion survivors sparse postings columns and
     std.debug.print("FILE_SORTED_MERGE documents=6397 scratch_peak={d} output_bytes={d}\n", .{ budget.peak, output.out.items.len });
 }
 
+test "encrypted sorted merge authenticates coordinates and protects all nested runs" {
+    if (comptime @import("builtin").os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(directory);
+    const scratch = MergeScratchOptions{ .io = io, .directory = directory, .in_memory_plan_bytes = 0 };
+    // Two full coordinate blocks and one inverse-map block must reach disk.
+    const count = 16 * 1024;
+    const fields = [_]SegmentIndexSortField{.{ .field = "_id", .desc = false }};
+    var writer = SegmentWriter.init(a);
+    defer writer.deinit();
+    for (0..count) |doc| {
+        var key: [32]u8 = undefined;
+        try writer.addStoredDoc(try std.fmt.bufPrint(&key, "private-{d:0>5}", .{doc}), "{}");
+    }
+    try writer.addIndexSortMetadata(&fields);
+    const bytes = try writer.build();
+    defer a.free(bytes);
+    var reader = try SegmentReader.init(a, bytes);
+    defer reader.deinit();
+    const inputs = [_]MergeInput{.{ .reader = &reader }};
+    var plan = try buildSortedMergePlanWithScratch(a, &inputs, &fields, scratch);
+    defer plan.deinit(a);
+    const file = plan.file.?;
+    try std.testing.expect(!file.records.scratch.sharesKeyForTest(&file.mapping.scratch));
+    try std.testing.expectEqualStrings(directory, file.maps[0].scratch.?.directory);
+    const prepared = try SortedPreparation.init(a, plan.ordered(), &inputs);
+    plan.statistics = prepared.statistics;
+    plan.spans = prepared.spans;
+    try std.testing.expect(plan.spans.?.run != null);
+    // This mapping has not been read yet. A changed page must fail before
+    // publication can use a retained inverse-map coordinate.
+    var raw: [16]u8 = undefined;
+    try std.testing.expectEqual(raw.len, try file.mapping.scratch.fileForTest().readPositionalAll(io, &raw, 0));
+    try std.testing.expect(!std.mem.eql(u8, &raw, &.{ 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0 }));
+    raw[0] ^= 1;
+    try file.mapping.scratch.fileForTest().writePositionalAll(io, &raw, 0);
+    var coordinate: [4]u8 = undefined;
+    try std.testing.expectError(error.AuthenticationFailed, file.maps[0].ids.readInto(0, &coordinate));
+}
+
 test "file sorted merge releases files maps and scratch on allocation failures" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -10951,6 +11003,12 @@ test "external sorted merge preserves artifact bytes and cleans allocation failu
     const input = MergeInput{ .reader = &reader, .deleted = deleted };
     const expected = try mergeSegmentInputsWithOptions(a, &.{input}, .{ .index_sort = &.{.{ .field = "rank", .desc = false }} });
     defer a.free(expected);
+    const encrypted = try mergeSegmentInputsWithOptions(a, &.{input}, .{
+        .index_sort = &.{.{ .field = "rank", .desc = false }},
+        .scratch = .{ .io = std.testing.io, .directory = directory, .in_memory_plan_bytes = 0, .external_sort_chunk_documents = 3 },
+    });
+    defer a.free(encrypted);
+    try std.testing.expectEqualSlices(u8, expected, encrypted);
     const Harness = struct {
         fn run(backing: Allocator, source: MergeInput, path: []const u8, reference: []const u8) !void {
             var stable = @import("storage/lite/test_allocator.zig").NoResizeAllocator{ .backing = backing };

@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Provider-specific identities for fleet snapshot recovery."""
+
+import hashlib
+import os
+import stat
+import struct
+from collections import Counter
+from itertools import chain
+from pathlib import Path
+
+from recovery.archives import repository_member_digest
+from recovery.key_dependency import (
+    DIRECTORY_REPORTS,
+    MANAGED_PRIMARY_FORMAT,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    ORDINARY_STATE_TREES,
+    RAFT_CAPTURE_FILES,
+    PHYSICAL_FORMAT,
+    RAFT_STATE_LOCAL_ROLES,
+    ROOT_MEMBERS,
+    apply_group_key_path,
+    checkpoint_run_ids,
+)
+from recovery.evidence import enrollment_envelopes, file_generation, string_set
+
+GCP_DISK = "gcp-disk-retirement"
+EBS = "ebs-retirement"
+VAULTS = "backup-vault-retirement"
+
+
+def snapshot_identities(report, source):
+    """Bind immutable provider identities across independent restore audits."""
+    if report["audit"] == GCP_DISK:
+        yield GCP_DISK, report["project"], source["resource"], source["id"]
+        return
+    if report["audit"] == EBS:
+        yield EBS, report["region"], report["account_id"], source["snapshot_id"]
+        return
+    arn = source["recovery_point_arn"]
+    yield VAULTS, arn
+    # EC2 snapshot ARNs can omit the account. In an owning vault the
+    # audit account identifies that snapshot owner.
+    _, _, service, region, account, resource = arn.split(":", 5)
+    if service == "ec2" and resource.startswith("snapshot/"):
+        yield (
+            EBS,
+            region,
+            account or report["account_id"],
+            resource.removeprefix("snapshot/"),
+        )
+
+
+def snapshot_inventory(reports):
+    """Index immutable recovery points, excluding live volumes and disks."""
+    required = {}
+    for scope, (entry, audit, _) in reports.items():
+        if entry["audit"] == EBS:
+            for snapshot in audit["snapshots"]:
+                required[scope, snapshot["snapshot_id"]] = (
+                    snapshot["kms_key_arn"],
+                    sorted(snapshot["associated_kms_key_arns"]),
+                )
+        elif entry["audit"] == VAULTS:
+            for vault in audit["vaults"]:
+                for point in vault["recovery_points"]:
+                    required[scope, vault["vault_arn"], point["recovery_point_arn"]] = (
+                        point["kms_key_arn"],
+                        [],
+                    )
+        elif entry["audit"] == GCP_DISK:
+            for copy in audit["copies"]:
+                if "/snapshots/" in copy["resource"]:
+                    required[scope, audit["project"], copy["resource"], copy["id"]] = (
+                        copy["kms_key_name"],
+                        [],
+                    )
+    return required
+
+
+def snapshot_observation(mode, row, fields):
+    """Parse the provider-specific fields of a pinned restore receipt."""
+    source = row["source"]
+    scope = row["scope_id"]
+    if not isinstance(source, dict):
+        raise ValueError("invalid snapshot recovery observation")
+    if mode == GCP_DISK:
+        if row.keys() != fields | {"kms_key_name"} or source.keys() != {
+            "project",
+            "resource",
+            "id",
+        }:
+            raise ValueError("invalid Compute Engine snapshot observation")
+        return (scope, source["project"], source["resource"], source["id"]), (
+            row["kms_key_name"],
+            [],
+        )
+    if row.keys() != fields | {"kms_key_arn", "associated_kms_key_arns"}:
+        raise ValueError("invalid snapshot recovery observation")
+    if mode == EBS and source.keys() == {"snapshot_id"}:
+        identity = scope, source["snapshot_id"]
+    elif mode == VAULTS and source.keys() == {"vault_arn", "recovery_point_arn"}:
+        identity = scope, source["vault_arn"], source["recovery_point_arn"]
+    else:
+        raise ValueError("invalid snapshot source")
+    return identity, (
+        row["kms_key_arn"],
+        sorted(string_set(row["associated_kms_key_arns"])),
+    )
+
+
+def restored_contents(copies):
+    """An immutable restore preserves each payload and its envelope together."""
+    return Counter(
+        (copy["format"], copy["expected_sha256"], copy.get("envelope_sha256"))
+        for copy in copies
+        if copy["status"] != "destruction_confirmed"
+    )
+
+
+def check_shared_contents(mounts):
+    """Only materialize a comparison index for a shared recovery point."""
+    if len(mounts) < 2:
+        return
+    expected = restored_contents(mounts[0])
+    if any(restored_contents(copies) != expected for copies in mounts[1:]):
+        raise ValueError("conflicting envelope or payload coverage for one snapshot")
+
+
+# Only these digests cover an individual file. Checkpoints, repositories
+# and generation roots have aggregate digests and need their own verifiers.
+PAYLOAD_FILES = (
+    DIRECTORY_REPORTS
+    - {"directory_key", "directory_primary_checkpoint", "directory_index_checkpoint"}
+) | {
+    "afe",
+    "managed_afe",
+    NATIVE_PRIMARY_AFE_FORMAT,
+    "aflite",
+    "raft_snapshot",
+    MANAGED_PRIMARY_FORMAT,
+    "raft_cohort_snapshot",
+    "raft_cohort_selection",
+}
+
+
+class MountedCheckpoints:
+    """Reproduce the native checkpoint commitment without loading keys or run bodies."""
+
+    def __init__(self, checkpoints, max_entries):
+        self.cuts = checkpoints
+        self.members = {}
+        self.remaining_runs = {}
+        for root, (envelope, item, audit) in self.cuts.items():
+            ids = checkpoint_run_ids(
+                audit.get("run_ids"), audit.get("run_cipher_counts")
+            )
+            runs = root / "runs"
+            self.remaining_runs[runs] = len(ids)
+            self.members[envelope] = None
+            self.members[root / "manifest.bin"] = None
+            for run in ids:
+                if len(self.members) >= max_entries:
+                    raise ValueError("mounted snapshot scan limit exceeded")
+                self.members[runs / f"{run}.tbl"] = None
+
+    def check_layout(self, path, directory):
+        if path in self.cuts and not directory:
+            raise ValueError("expected mounted checkpoint directory")
+        if path.parent in self.remaining_runs:
+            if (
+                directory
+                or path not in self.members
+                or not self.remaining_runs[path.parent]
+            ):
+                raise ValueError("unexpected mounted checkpoint run")
+            self.remaining_runs[path.parent] -= 1
+        if path.parent in self.cuts:
+            _, item, _ = self.cuts[path.parent]
+            if directory:
+                allowed = path.name == "runs"
+            else:
+                allowed = path.name in {"manifest.bin", "writer.lock", "wal.lock"} or (
+                    path.name == "directory.key"
+                    and item["format"] == "directory_primary_checkpoint"
+                )
+            if not allowed:
+                raise ValueError("unexpected mounted checkpoint member")
+
+    def verify(self):
+        if any(self.remaining_runs.values()) or any(
+            digest is None for digest in self.members.values()
+        ):
+            raise ValueError("missing mounted checkpoint member")
+        for root, (envelope, item, audit) in self.cuts.items():
+            # Keep byte order and domain separators synchronized with
+            # managed_primary_transfer.verifyCheckpointWithAnchor.
+            digest = hashlib.sha256()
+            if item["format"] == "directory_index_checkpoint":
+                digest.update(b"antfly/directory-index-checkpoint/digest/v1\0")
+                digest.update(item["lsm_scope"].encode() + b"\0")
+                digest.update(hashlib.sha256(item["index_name"].encode()).digest())
+            else:
+                digest.update(b"antfly/directory-primary-checkpoint/digest/v1\0")
+            wrapped = self.members[envelope]
+            if wrapped.hex() != audit["envelope_sha256"]:
+                raise ValueError("mounted checkpoint envelope differs from audit")
+            digest.update(wrapped)
+            digest.update(self.members[root / "manifest.bin"])
+            for run in audit["run_ids"]:
+                digest.update(run.to_bytes(8, "little"))
+                digest.update(self.members[root / "runs" / f"{run}.tbl"])
+            if digest.hexdigest() != item["sha256"]:
+                raise ValueError("mounted checkpoint differs from inventory")
+
+
+class MountedArtifact:
+    """Replay root_audit.zig using only path-bound digests from the mount walk."""
+
+    counter = "verified_artifact_roots"
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.trees = (root,)
+        self.expected = item["sha256"]
+        self.envelope = item["envelope_sha256"]
+        self.count = audit["file_count"]
+        self.remaining = audit["physical_bytes"]
+        self.leaves = []
+        self.key_seen = self.lock_seen = False
+
+    def observe(self, path, size, digest):
+        self.remaining -= size
+        if self.remaining < 0 or len(self.leaves) >= self.count:
+            raise ValueError("mounted artifact exceeds audited inventory")
+        name = os.fsencode(path.relative_to(self.root))
+        if name == b"artifact.key":
+            if digest.hex() != self.envelope:
+                raise ValueError("mounted artifact envelope differs from audit")
+            self.key_seen = True
+        elif name == b"artifact.key.lock":
+            if size:
+                raise ValueError("invalid mounted artifact lock")
+            self.lock_seen = True
+        leaf = hashlib.sha256(name)
+        leaf.update(digest)
+        self.leaves.append(leaf.digest())
+
+    def verify(self):
+        if (
+            not (self.key_seen and self.lock_seen)
+            or self.remaining
+            or len(self.leaves) != self.count
+        ):
+            raise ValueError("incomplete mounted artifact inventory")
+        self.leaves.sort()
+        tree = hashlib.sha256(b"antfly/artifact-inventory/v1\0")
+        for leaf in self.leaves:
+            tree.update(leaf)
+        if tree.hexdigest() != self.expected:
+            raise ValueError("mounted artifact inventory differs from audit")
+
+
+class MountedCapture:
+    """Rotation input commits the intent, manifest and two streams in wire order."""
+
+    counter = "verified_rotation_captures"
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.trees = (root,)
+        self.expected = item["sha256"]
+        self.members = {}
+
+    def observe(self, path, size, digest):
+        if path.parent != self.root or path.name not in RAFT_CAPTURE_FILES:
+            raise ValueError("unexpected mounted rotation capture member")
+        self.members[path.name] = digest
+
+    def verify(self):
+        tree = hashlib.sha256(b"antfly/raft/retained-rotation-capture/v1\0")
+        for name in RAFT_CAPTURE_FILES:
+            if name not in self.members:
+                raise ValueError("incomplete mounted rotation capture")
+            tree.update(self.members[name])
+        if tree.hexdigest() != self.expected:
+            raise ValueError("mounted rotation capture differs from audit")
+
+
+class MountedRaft:
+    """Replay retained_physical_generation.zig's scoped, byte-sorted inventory."""
+
+    counter = "verified_raft_generations"
+
+    def __init__(self, root, item, audit):
+        self.root = root
+        self.expected = item["sha256"]
+        self.count = audit["files"]
+        self.members = []
+        group = item["descriptor"]["group"]
+        owners = {root / name for name in RAFT_STATE_LOCAL_ROLES.values()}
+        owners.add(root / apply_group_key_path(group))
+        self.locks = {
+            key.with_name(name)
+            for key in owners
+            for name in ("wal.lock", "writer.lock")
+        }
+        if item["format"] == ORDINARY_STATE_FORMAT:
+            self.domain = b"antfly/raft/retained-ordinary-state/v1\0"
+            self.trees = [root / name for name in ORDINARY_STATE_TREES]
+        else:
+            self.domain = b"antfly/raft/retained-physical-generation/v1\0"
+            self.trees = [root]
+            self.locks.update(
+                root / name
+                for name in (
+                    ".aflite-lease-publication.lock",
+                    "primary.aflite.aflite-lock",
+                    "primary.aflite.lock",
+                )
+            )
+
+    def observe(self, path, size, digest):
+        if len(self.members) >= self.count:
+            raise ValueError("unexpected mounted Raft member")
+        self.members.append((os.fsencode(path.relative_to(self.root)), size, digest))
+
+    def verify(self):
+        if len(self.members) != self.count:
+            raise ValueError("incomplete mounted Raft generation")
+        tree = hashlib.sha256(self.domain)
+        self.members.sort()
+        for name, size, digest in self.members:
+            tree.update(struct.pack(">IQ", len(name), size))
+            tree.update(name)
+            tree.update(digest)
+        if tree.hexdigest() != self.expected:
+            raise ValueError("mounted Raft generation differs from audit")
+
+
+# Each scan creates fresh state even when a caller reuses a validated inventory.
+MOUNTED_TREES = {
+    **dict.fromkeys(ROOT_MEMBERS, MountedArtifact),
+    PHYSICAL_FORMAT: MountedRaft,
+    ORDINARY_STATE_FORMAT: MountedRaft,
+    "raft_rotation_capture": MountedCapture,
+}
+
+
+class SnapshotPaths:
+    """Collect mount ownership and exact file pins from one validated inventory."""
+
+    def __init__(self):
+        self.paths = set()
+        self.payloads = {}
+        self.namespaces = set()
+        self.checkpoints = {}
+        self.trees = {}
+
+    def include(self, inventory):
+        # check_mounts rejects shared paths before reading any mounted file.
+        self.payloads.update(inventory.payloads)
+        self.namespaces.update(inventory.namespaces)
+        self.checkpoints.update(inventory.checkpoints)
+        self.trees.update(inventory.trees)
+
+    def register(self, base, item, audit):
+        path = base / item["path"]
+        self.paths.add(path)
+        if item["format"] in DIRECTORY_REPORTS and "envelope" in item:
+            self.paths.add(base / item["envelope"])
+        if item["format"] in {
+            "directory_primary_checkpoint",
+            "directory_index_checkpoint",
+        }:
+            envelope = (
+                base / item["envelope"]
+                if item["format"] == "directory_index_checkpoint"
+                else path / "directory.key"
+            )
+            if path in self.checkpoints:
+                raise ValueError("duplicate snapshot checkpoint path")
+            self.checkpoints[path] = (envelope, item, audit)
+        elif item["format"] in MOUNTED_TREES:
+            if path in self.trees:
+                raise ValueError("duplicate snapshot generation root")
+            self.trees[path] = (MOUNTED_TREES[item["format"]], item, audit)
+        elif item["format"] == "native_repository":
+            manifests = path / "manifests"
+            blobs = path / "blobs" / "sha256"
+            self.namespaces.update((manifests, blobs))
+            self.payloads[manifests / item["sha256"]] = item["sha256"]
+            for wrapper in audit["wrappers"]:
+                digest = wrapper["content_sha256"]
+                self.payloads[blobs / digest] = digest
+        elif item["format"] in PAYLOAD_FILES or item["format"] == "lake_cache_key":
+            if item["format"] == "lake_cache_key":
+                path = path / "encrypted-v1" / "lake-range.key"
+            digest = item["sha256"]
+            if self.payloads.setdefault(path, digest) != digest:
+                raise ValueError("conflicting snapshot payload digests")
+        elif item["format"] != "directory_key":
+            raise ValueError("missing mounted verification for retained format")
+
+
+def check_mounts(local_scopes, restored):
+    """Check lexical path ownership offline without touching the operator's mounts."""
+    owners = {}
+    directory_roots = set()
+    for scope, policy, paths in local_scopes:
+        roots = tuple(map(Path, policy["directory_envelope_roots"]))
+        directory_roots.update(roots)
+        for path in chain(paths, roots, map(Path, policy["repository_roots"])):
+            if path.anchor != "/" or ".." in path.parts or "\x00" in str(path):
+                raise ValueError("ambiguous snapshot audit path")
+            owner = owners.setdefault(path, scope)
+            # Non-restored scopes can overlap. One representative suffices.
+            if owner != scope and (owner in restored or scope in restored):
+                raise ValueError("reused restored audit path")
+
+    # A scope may contain many files under one coverage root. Compare paths
+    # across scopes, including individual files outside any directory root.
+    for path, scope in owners.items():
+        for parent in path.parents:
+            owner = owners.get(parent)
+            if owner is None or (scope not in restored and owner not in restored):
+                continue
+            if scope != owner or (
+                path in directory_roots and parent in directory_roots
+            ):
+                raise ValueError("overlapping restored audit paths")
+    return owners
+
+
+class MountedGenerations:
+    """Keep one scan's metadata until the fleet decision, without copying it."""
+
+    def __init__(self):
+        self.roots = ()
+        self.observed = {}
+
+    def check(self):
+        try:
+            if any(path.resolve(strict=True) != path for path in self.roots):
+                raise ValueError("mounted snapshot changed during verification")
+            for path, generation in self.observed.items():
+                if file_generation(path.lstat()) != generation:
+                    raise ValueError("mounted snapshot changed during verification")
+        except (OSError, RuntimeError) as error:
+            raise ValueError("mounted snapshot changed during verification") from error
+
+
+def verify_mounted_files(
+    owners, restored, envelopes, *, inventory=None, max_entries=2**21, generations=None
+):
+    """Verify quiescent local copies on one host, including unlisted children."""
+    pending = [
+        (path, owner, None)
+        for path, owner in owners.items()
+        if not any(parent in owners for parent in path.parents)
+    ]
+    if len(pending) > max_entries:
+        raise ValueError("mounted snapshot scan limit exceeded")
+    for path, _, _ in pending:
+        try:
+            resolved = path.resolve(strict=True)
+        except RuntimeError as error:
+            raise ValueError("invalid snapshot path") from error
+        if resolved != path:
+            raise ValueError("snapshot path must be physical")
+    scan = MountedGenerations() if generations is None else generations
+    if scan.roots or scan.observed:
+        raise ValueError("mounted snapshot generations already in use")
+    scan.roots = tuple(path for path, _, _ in pending)
+    observed = scan.observed
+    identities = {}
+    links = Counter()
+    inventory = inventory or SnapshotPaths()
+    payloads = inventory.payloads
+    checkpoints = MountedCheckpoints(inventory.checkpoints, max_entries)
+    aggregates = []
+    trees = {}
+    for path, (verifier, item, audit) in inventory.trees.items():
+        aggregate = verifier(path, item, audit)
+        aggregates.append(aggregate)
+        for root in aggregate.trees:
+            if root in trees:
+                raise ValueError("duplicate mounted inventory tree")
+            trees[root] = aggregate
+    aggregate_only = object()
+    checked = checked_payloads = 0
+    while pending:
+        path, scope, aggregate = pending.pop()
+        if len(observed) >= max_entries:
+            raise ValueError("mounted snapshot scan limit exceeded")
+        info = path.lstat()
+        if path.parent in inventory.namespaces:
+            if repository_member_digest(path, info) and path not in payloads:
+                raise ValueError("unlisted mounted repository member")
+        directory = stat.S_ISDIR(info.st_mode)
+        if not directory and not stat.S_ISREG(info.st_mode):
+            raise ValueError("unexpected mounted snapshot member")
+        if (
+            scope in restored
+            and not isinstance(aggregate, MountedArtifact)
+            and path.name in {"artifact.key", "artifact.key.lock"}
+        ):
+            raise ValueError("unlisted mounted artifact key")
+        if path in trees:
+            if aggregate is not None or not directory:
+                raise ValueError("invalid mounted inventory root")
+            aggregate = trees[path]
+        if checkpoints.cuts:
+            checkpoints.check_layout(path, directory)
+        dependencies = enrollment_envelopes(path)
+        if dependencies and (
+            directory or any(key not in envelopes for key in dependencies)
+        ):
+            raise ValueError("incomplete mounted enrollment")
+        generation = observed[path] = file_generation(info)
+        identity = generation[:2]
+        previous = identities.get(identity)
+        if not info.st_ino or not info.st_nlink:
+            raise ValueError("unknown mounted snapshot identity")
+        if previous is not None:
+            # Never descend back into an already visited tree. A file
+            # visible twice through a bind mount has no extra hard link.
+            if directory:
+                raise ValueError("repeated mounted directory")
+            if previous != scope and (scope in restored or previous in restored):
+                raise ValueError("shared mounted snapshot identity")
+            if scope in restored and info.st_nlink == 1:
+                raise ValueError("repeated mounted file")
+        identities[identity] = scope
+        if directory:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if file_generation(os.fstat(fd)) != generation:
+                    raise ValueError("mounted directory changed before traversal")
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        if len(observed) + len(pending) >= max_entries:
+                            raise ValueError("mounted snapshot scan limit exceeded")
+                        pending.append((path / entry.name, scope, aggregate))
+            finally:
+                os.close(fd)
+            continue
+        if scope not in restored:
+            continue
+        # Raft may hard-link snapshots within one restore. All names of
+        # each restored inode must be accounted for by that same restore.
+        if info.st_nlink > 1:
+            links.setdefault(identity, info.st_nlink)
+            links[identity] -= 1
+        # Native Raft commitments exclude only these specific operational locks.
+        if isinstance(aggregate, MountedRaft) and path in aggregate.locks:
+            aggregate = None
+        if path.name == "directory.key":
+            if path not in envelopes:
+                raise ValueError("unlisted mounted directory key")
+            expected = envelopes[path]
+            checked += 1
+        elif (
+            path.name == "lake-range.key"
+            and path.parent.name == "encrypted-v1"
+            and path not in payloads
+        ):
+            raise ValueError("unlisted mounted lake cache key")
+        elif path in payloads:
+            expected = payloads[path]
+            checked_payloads += 1
+        elif path in checkpoints.members or aggregate is not None:
+            expected = aggregate_only
+        else:
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if file_generation(os.fstat(fd)) != generation:
+                raise ValueError("mounted file differs from audit")
+            digest = hashlib.file_digest(stream, "sha256")
+            if file_generation(os.fstat(fd)) != generation:
+                raise ValueError("mounted snapshot changed during verification")
+            if expected is not aggregate_only and digest.hexdigest() != expected:
+                raise ValueError("mounted file differs from audit")
+            if path in checkpoints.members:
+                checkpoints.members[path] = digest.digest()
+            if aggregate is not None:
+                aggregate.observe(path, info.st_size, digest.digest())
+    checkpoints.verify()
+    if not trees.keys() <= observed.keys():
+        raise ValueError("incomplete mounted inventory trees")
+    for aggregate in aggregates:
+        aggregate.verify()
+    if checked_payloads != len(payloads) or not inventory.namespaces <= observed.keys():
+        raise ValueError("incomplete mounted payload coverage")
+    if any(links.values()):
+        raise ValueError("unaccounted hard link in mounted snapshot")
+    if checked != len(envelopes) or not owners.keys() <= observed.keys():
+        raise ValueError("incomplete mounted snapshot coverage")
+    # Standalone callers finish here. Fleet callers perform the same
+    # metadata pass after assembling all receipts and key indices.
+    if generations is None:
+        scan.check()
+    return {
+        "checked_entries": len(observed),
+        "verified_envelopes": checked,
+        "verified_payloads": checked_payloads,
+        **Counter(aggregate.counter for aggregate in aggregates),
+        **({"verified_checkpoints": len(checkpoints.cuts)} if checkpoints.cuts else {}),
+    }

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const work_budget = @import("work_budget.zig");
 const lsm_table_file = @import("../lsm/table_file.zig");
@@ -4834,6 +4835,7 @@ fn buildCompactedRunsFromSnapshots(
     const BuildBackend = struct {
         allocator: std.mem.Allocator,
         storage: @TypeOf(backend.storage),
+        protected_run_reads: ?*run_reads.View,
         root_dir: @TypeOf(backend.root_dir),
         options: @TypeOf(backend.options),
         // Unlocked builders borrow the live owner signal until they rejoin
@@ -4844,6 +4846,7 @@ fn buildCompactedRunsFromSnapshots(
     var build_backend = BuildBackend{
         .allocator = backend.allocator,
         .storage = backend.storage,
+        .protected_run_reads = run_reads.view(backend),
         .root_dir = backend.root_dir,
         .options = backend.options,
         .owner_stop = optionalMergeStop(backend),
@@ -4888,6 +4891,7 @@ pub fn buildRunsFromStateBorrowedWithReservedIds(
     const BuildBackend = struct {
         allocator: std.mem.Allocator,
         storage: @TypeOf(backend.storage),
+        protected_run_reads: ?*run_reads.View,
         root_dir: @TypeOf(backend.root_dir),
         options: @TypeOf(backend.options),
         next_run_id: u64,
@@ -4895,6 +4899,7 @@ pub fn buildRunsFromStateBorrowedWithReservedIds(
     var build_backend = BuildBackend{
         .allocator = backend.allocator,
         .storage = backend.storage,
+        .protected_run_reads = run_reads.view(backend),
         .root_dir = backend.root_dir,
         .options = backend.options,
         .next_run_id = reserved_run_id_start,
@@ -4945,6 +4950,7 @@ pub fn buildRunsFromStatesBorrowedWithReservedIds(
     const BuildBackend = struct {
         allocator: std.mem.Allocator,
         storage: @TypeOf(backend.storage),
+        protected_run_reads: ?*run_reads.View,
         root_dir: @TypeOf(backend.root_dir),
         options: @TypeOf(backend.options),
         next_run_id: u64,
@@ -4952,6 +4958,7 @@ pub fn buildRunsFromStatesBorrowedWithReservedIds(
     var build_backend = BuildBackend{
         .allocator = backend.allocator,
         .storage = backend.storage,
+        .protected_run_reads = run_reads.view(backend),
         .root_dir = backend.root_dir,
         .options = backend.options,
         .next_run_id = reserved_run_id_start,
@@ -6712,6 +6719,37 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
 ) !std.ArrayListUnmanaged(Run) {
     if (window_runs.len > persisted_merge_fan_in)
         return makeBoundedPersistedRuns(BackendType, backend, window_runs, output_level, drop_tombstones, yield_for_foreground_queries);
+    return mergeRunWindow(BackendType, backend, run_reads.storage(backend).?, window_runs, output_level, drop_tombstones, yield_for_foreground_queries, null);
+}
+
+pub const SplitRange = union(enum) {
+    left: []const u8,
+    right: []const u8,
+
+    fn contains(self: SplitRange, key: []const u8) bool {
+        return switch (self) {
+            .left => |bound| byte_copy.orderBytes(key, bound) == .lt,
+            .right => |bound| byte_copy.orderBytes(key, bound) != .lt,
+        };
+    }
+};
+
+/// Read under the parent's scope and publish directly under the child's.
+pub fn copySplitRun(backend: anytype, input_storage: @import("storage_io.zig").Storage, run: *Run, range: ?SplitRange) !std.ArrayListUnmanaged(Run) {
+    const inputs = [_]*Run{run};
+    return mergeRunWindow(@TypeOf(backend.*), backend, input_storage, &inputs, run.level, false, false, range);
+}
+
+fn mergeRunWindow(
+    comptime BackendType: type,
+    backend: *BackendType,
+    input_storage: @import("storage_io.zig").Storage,
+    window_runs: anytype,
+    output_level: u32,
+    drop_tombstones: bool,
+    yield_for_foreground_queries: bool,
+    range: ?SplitRange,
+) !std.ArrayListUnmanaged(Run) {
     if (comptime @hasField(BackendType, "merge_inputs_observed"))
         backend.merge_inputs_observed = @max(backend.merge_inputs_observed, window_runs.len);
     const allocator = backend.allocator;
@@ -6726,11 +6764,11 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
     }
     for (window_runs, 0..) |input, i| {
         cursors[i] = if (@TypeOf(input) == PersistedMergeGroup)
-            try PersistedRunCursor.initSeries(allocator, backend.storage.?, input.pointers)
+            try PersistedRunCursor.initSeries(allocator, input_storage, input.pointers)
         else cursor: {
             const run = inputRun(input);
             const path = run.path orelse return error.RunStateUnavailable;
-            const cursor = try PersistedRunCursor.init(allocator, backend.storage.?, path);
+            const cursor = try PersistedRunCursor.init(allocator, input_storage, path);
             break :cursor cursor;
         };
         initialized_cursors += 1;
@@ -6762,7 +6800,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
             next_check = consumed_entries +| 256;
         }
         const winner = (try cursors[winner_source].currentEntry()) orelse return error.InvalidTableFile;
-        if (drop_tombstones and winner.tombstone) {
+        if ((drop_tombstones and winner.tombstone) or (if (range) |split| !split.contains(winner.key) else false)) {
             consumed_entries += try heap.advanceTopSourcesAtKey(winner);
             continue;
         }
@@ -6821,7 +6859,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
         output_active = false;
         runs.appendAssumeCapacity(run);
     }
-    if (runs.items.len == 0 and !drop_tombstones) return error.EmptyRun;
+    if (runs.items.len == 0 and !drop_tombstones and range == null) return error.EmptyRun;
     if (consumed_entries != expected_entries) return error.InvalidTableFile;
     if (countRunEntries(runs.items) != emitted_entries) return error.InvalidTableFile;
     normalizeL0Publication(runs.items);
@@ -6950,7 +6988,7 @@ fn PersistedOutputRunBuilder(comptime BackendType: type) type {
                     self.output_ticket = try queue.create(path);
                 }
             }
-            try self.writer.initInPlace(
+            try self.writer.initWithProtection(
                 backend.storage.?,
                 backend.allocator,
                 backend.root_dir.?,
@@ -6962,6 +7000,7 @@ fn PersistedOutputRunBuilder(comptime BackendType: type) type {
                 backend.options.table_prefix_extractor,
                 backend.options.resource_manager,
                 .cold_sequential,
+                run_reads.protection(backend),
             );
             self.writer_active = true;
         }
@@ -7075,6 +7114,7 @@ fn PersistedOutputRunBuilder(comptime BackendType: type) type {
 pub const PendingTombstoneReconcile = struct {
     handle: Directory.Handle,
     account: *@import("memory_account.zig").Account,
+    index_reader: ?repository_mod.RunIndexReader = null,
     footer: ?lsm_table_file.Footer = null,
     cursor: ?PersistedRunCursor = null,
     state_cursor: State.EntryCursor = .{},
@@ -7111,15 +7151,17 @@ pub const PendingTombstoneReconcile = struct {
         if (credits == 0 or !work_budget.before(deadline)) return false;
         if (run.path) |path| {
             if (self.footer == null) {
-                self.footer = try repository_mod.loadRunFooterWithStorage(backend.storage.?, allocator, path);
+                if (self.index_reader == null)
+                    self.index_reader = try repository_mod.RunIndexReader.open(run_reads.storage(backend).?, allocator, path);
+                self.footer = try self.index_reader.?.loadFooter();
                 if (self.footer.?.entry_count != run.entry_count) return error.InvalidTableFile;
                 return false;
             }
             if (self.cursor == null) {
                 const footer = self.footer.?;
-                const metadata = try backend.storage.?.readFileRangeAlloc(allocator, path, footer.metadata_offset, footer.metadata_len);
-                defer allocator.free(metadata);
-                self.cursor = try PersistedRunCursor.initWithIndex(allocator, backend.storage.?, path, try lsm_table_file.decodeSequentialIndexFromFooterAlloc(allocator, footer, metadata));
+                self.cursor = try PersistedRunCursor.initFromFooter(&self.index_reader.?, footer);
+                self.index_reader.?.deinit();
+                self.index_reader = null;
                 if (self.cursor.?.index.entry_count != run.entry_count) return error.InvalidTableFile;
                 return false; // Index admission/I/O owns a separate quantum.
             }
@@ -7161,6 +7203,7 @@ pub const PendingTombstoneReconcile = struct {
         return true;
     }
     fn releaseContents(self: *@This(), backend: anytype) void {
+        if (self.index_reader) |*reader| reader.deinit();
         if (self.cursor) |*cursor| cursor.deinit();
         if (self.budget) |*budget| budget.deinit();
         self.handle.release(backend.allocator);
@@ -7349,21 +7392,22 @@ const PersistedRunCursor = struct {
         storage: @import("storage_io.zig").Storage,
         path: []const u8,
     ) !PersistedRunCursor {
-        return initWithIndex(allocator, storage, path, try repository_mod.loadRunSequentialTableIndexAllocWithStorage(storage, allocator, path));
+        var input = try repository_mod.RunIndexReader.open(storage, allocator, path);
+        defer input.deinit();
+        return initFromFooter(&input, try input.loadFooter());
     }
 
-    /// Consumes the index on both success and failure.
-    fn initWithIndex(allocator: std.mem.Allocator, storage: @import("storage_io.zig").Storage, path: []const u8, owned_index: lsm_table_file.SequentialTableIndex) !PersistedRunCursor {
-        var index = owned_index;
+    fn initFromFooter(input: *repository_mod.RunIndexReader, footer: lsm_table_file.Footer) !PersistedRunCursor {
+        const allocator = input.allocator;
+        var index = try input.loadIndex(lsm_table_file.SequentialTableIndex, footer);
         errdefer index.deinit(allocator);
         // Run snapshots pin immutable paths through output publication. Keep
         // input descriptors window-scoped: per-compaction capacity estimates
         // cannot prevent two jobs from collectively exhausting the node pool
         // while both still need to open another input or output.
-        const reader = try storage.beginWindowedColdRead(allocator, path);
         return .{
             .allocator = allocator,
-            .reader = reader,
+            .reader = try input.takeDataReader(),
             .index = index,
             .position = if (index.entry_count > 0) 0 else null,
         };
@@ -7735,7 +7779,7 @@ fn estimatedCompactionOutputEntries(window_runs: anytype, target_bytes: usize) u
 
 fn ensureRunStateForBackend(comptime BackendType: type, backend: *BackendType, run: *Run) !*const State {
     if (@hasField(BackendType, "storage")) {
-        if (backend.storage) |storage| return try run.ensureStateWithStorage(backend.allocator, storage);
+        if (run_reads.storage(backend)) |storage| return try run.ensureStateWithStorage(backend.allocator, storage);
     }
     return try run.ensureState(backend.allocator);
 }
@@ -7959,7 +8003,7 @@ pub fn makeRunAtLevel(comptime BackendType: type, backend: *BackendType, state: 
     errdefer if (run.bloom_filter) |*filter| filter.deinit(backend.allocator);
 
     if (backend.root_dir != null) {
-        run.path = try repository_mod.persistRunFileWithStorageAccountedOptions(
+        run.path = try repository_mod.persistRunFileWithProtection(
             backend.storage.?,
             backend.allocator,
             backend.root_dir.?,
@@ -7970,6 +8014,7 @@ pub fn makeRunAtLevel(comptime BackendType: type, backend: *BackendType, state: 
             backend.options.resource_manager,
             .cold_sequential,
             physicalRunFileLimit(BackendType, backend),
+            run_reads.protection(backend),
         );
         if (run.state) |*persisted_state| persisted_state.deinit(backend.allocator);
         run.state = null;
@@ -8013,7 +8058,7 @@ fn makeRunFromSortedTableEntriesAtLevel(comptime BackendType: type, backend: *Ba
     errdefer backend.allocator.free(largest_key);
 
     var writer: repository_mod.StreamingRunFileWriter = undefined;
-    try writer.initInPlace(
+    try writer.initWithProtection(
         backend.storage.?,
         backend.allocator,
         backend.root_dir.?,
@@ -8025,6 +8070,7 @@ fn makeRunFromSortedTableEntriesAtLevel(comptime BackendType: type, backend: *Ba
         backend.options.table_prefix_extractor,
         backend.options.resource_manager,
         .cold_sequential,
+        run_reads.protection(backend),
     );
     var writer_active = true;
     errdefer if (writer_active) writer.deinit();

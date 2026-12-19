@@ -91,6 +91,7 @@ pub fn Runtime(comptime Group: type) type {
             cfg.session_executor = executor;
             cfg.backend_runtime = runtime;
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
+            cfg.stage_independent_table_restores = true;
             cfg.restore_validation = .{
                 .status = status,
                 .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(&self.reads, &self.writes),
@@ -114,7 +115,24 @@ pub fn Runtime(comptime Group: type) type {
         }
 
         pub fn port(self: *Self) catalog_runtime.RestorePort {
-            return .{ .ptr = self, .register = register, .update = update, .available = available };
+            return .{ .ptr = self, .register = register, .update = update, .available = available, .native_recovery = .{ .ptr = self, .execute = recoverNative } };
+        }
+
+        fn recoverNative(ptr: *anyopaque, a: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
+            if (!context.setting_admin) return error.Forbidden;
+            switch (request) {
+                .recover_native_entry, .cancel_lost_native => {},
+                else => return error.UnsupportedOperation,
+            }
+            try context.ensureActive();
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            // A cached scheduler assignment may outlive a quorum change.
+            // Prove ownership before planning. Publication fences it again.
+            _ = capture(ptr, self.ready_generation.load(.acquire)) catch |err| switch (err) {
+                error.NotLeader => return error.MetadataMutationNotApplied,
+                else => return err,
+            };
+            return self.api.executeQueryPopulationJob(a, context, request);
         }
 
         fn register(ptr: *anyopaque, server: *@import("httpx").Server) !void {
@@ -129,14 +147,19 @@ pub fn Runtime(comptime Group: type) type {
                 self.active_generation.store(0, .release);
                 return;
             };
-            if (self.prepared_generation != owner.generation or self.active_generation.load(.acquire) == 0) {
+            // Losing quorum can stop a restore worker without advancing the
+            // catalog's ownership generation. The recovered worker must drain
+            // the old dispatch owner and rebuild the queue from durable rows
+            // even when the catalog assigns the same generation again.
+            const prepare = self.prepared_generation != owner.generation or self.active_generation.load(.acquire) == 0;
+            if (prepare) {
                 try catalog_http.ensureRestoreAdmissionReady(self.group);
             }
             if (!self.attached) {
                 try self.api.attachReplicatedRestoreJobStore(Jobs.persistence(self.group));
                 self.attached = true;
             }
-            if (self.prepared_generation != owner.generation) {
+            if (prepare) {
                 self.ready_generation.store(0, .release);
                 self.active_generation.store(owner.generation, .release);
                 errdefer self.active_generation.store(0, .release);

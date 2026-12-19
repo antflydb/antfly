@@ -843,6 +843,7 @@ pub const ApiHttpClient = struct {
     }
 
     pub fn fetchGroupLookupWithOptions(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, key: []const u8, fields: ?[]const u8, read_consistency: []const u8, timeout_ms: ?u32, cancellation: ?*const http_common.RequestCancellation, options: GroupLookupOptions) !LookupResponse {
+        if (options.credential_filter_json.len != 0 and !db_mod.types.supportsCredentialFilter(options)) return error.InvalidArgument;
         const privacy_original = options.privacy_original;
         const privacy_policy_version = options.privacy_policy_version;
         const relational_integrity_catalog = options.relational_integrity_catalog;
@@ -860,7 +861,7 @@ pub const ApiHttpClient = struct {
         if ((options.row_policy_principal_proof.len == 0) != (options.row_policy_database.len == 0) or
             options.row_policy_principal_proof.len > authority.maximum_token_bytes or
             options.row_policy_database.len > authority.maximum_name_bytes or
-            (options.row_policy_principal_proof.len != 0 and options.credential_filter_json.len == 0 and !db_mod.types.supportsIntegrityReadProof(include_primary_digest, relational_integrity_jobs_json))) return error.InvalidArgument;
+            (options.row_policy_principal_proof.len != 0 and !http_route_helpers.supportsRoutedRowPolicyProof(options, options.artifact_view_seed))) return error.InvalidArgument;
         for (options.row_policy_principal_proof) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != ':' and byte != '.' and byte != '-' and byte != '_') return error.InvalidArgument;
         const policy_database = if (options.row_policy_principal_proof.len != 0) try percentEncodePathComponent(self.alloc, options.row_policy_database) else null;
         defer if (policy_database) |value| self.alloc.free(value);
@@ -1180,7 +1181,13 @@ pub const ApiHttpClient = struct {
             422 => return @import("restore_source_errors.zig").decodeOwnerFailure(self.alloc, response.body),
             413 => return error.InvalidBackupRequest,
             408, 504 => return error.Timeout,
-            404, 503 => return error.RestoreValidationPending,
+            503 => {
+                const source_errors = @import("restore_source_errors.zig");
+                if (std.mem.eql(u8, response.body, source_errors.owner_key_unavailable_response)) return error.NativeBackupRestoreKeyringUnavailable;
+                if (std.mem.eql(u8, response.body, source_errors.owner_group_unavailable_response)) return error.GroupLeaderUnavailable;
+                return error.RestoreValidationPending;
+            },
+            404 => return error.RestoreValidationPending,
             else => return error.UnexpectedHttpStatus,
         }
         const parsed = try std.json.parseFromSlice(@import("restore_owner.zig").Response, self.alloc, response.body, .{});
@@ -1389,7 +1396,7 @@ pub const ApiHttpClient = struct {
         var budget_buffer: [20]u8 = undefined;
         const budget = try std.fmt.bufPrint(&budget_buffer, "{d}", .{remaining_ms});
         var cancellation = http_common.RequestCancellation{ .borrowed_context = context.cancellation.ptr, .borrowed_is_cancelled = context.cancellation.is_cancelled_fn };
-        const max_response_bytes: usize = if (claims) (if (request.closure != null) @import("../metadata/relational_index/source_delivery.zig").max_wire_bytes else 32 * 1024) else if (request.operation == .source) native.SourceWire.max_wire_bytes + 4096 else 32 * 1024;
+        const max_response_bytes: usize = if (claims) (if (request.closure != null) @import("../metadata/relational_index/source_delivery.zig").max_wire_bytes else 32 * 1024) else if (request.operation == .source) execution.SourceResponse.max_wire_bytes else @import("../metadata/relational_index/publication.zig").max_ack_bytes + 4096;
         var response = self.executeRequest(.{ .method = .POST, .uri = uri, .content_type = "application/json", .body = body, .timeout_ms = remaining_ms, .cancellation = &cancellation, .max_response_bytes = max_response_bytes, .headers = &.{.{ .name = if (claims) execution.claim_remaining_ms_header else execution.control_remaining_ms_header, .value = budget }} }) catch |err| switch (err) {
             error.ResponseTooLarge => return invalid_receipt,
             else => return err,
@@ -2008,7 +2015,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             400 => return remotePreflightError(resp.body),
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
@@ -2083,7 +2091,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             408 => return error.Timeout,
             400 => return remotePreflightError(resp.body),
             404 => return remotePreflightError(resp.body),
@@ -2347,7 +2356,8 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
-            200 => try requirePrivacyAck(resp, try privacyVersionFromBody(self.alloc, body)),
+            200 => try requireQueryScopeAcks(self.alloc, resp, body),
+            403 => return error.Forbidden,
             408 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
@@ -5207,7 +5217,11 @@ pub const ApiHttpClient = struct {
             else => return error.UnexpectedHttpStatus,
         }
         if (Result == []u8) return self.alloc.dupe(u8, response.body);
-        if (Result == wire.Proofs.CollectionReceipt)
+        // Signed control receipts can carry detached signature slices. Copy them into
+        // the caller's request arena before releasing the HTTP response.
+        if (Result == wire.Receipt or Result == wire.Proofs.CapacityReceipt or
+            Result == ?wire.Proofs.OutboxReceipt or Result == ?wire.Proofs.TerminalResult or
+            Result == wire.Proofs.CollectionReceipt or Result == ?@import("replication_source_apply_attestation.zig").Observation)
             return std.json.parseFromSliceLeaky(Result, self.alloc, response.body, .{ .allocate = .alloc_always });
         const parsed = try std.json.parseFromSlice(Result, self.alloc, response.body, .{});
         defer parsed.deinit();
@@ -5287,7 +5301,8 @@ pub const ApiHttpClient = struct {
             400, 413 => error.InvalidOnlineMergeCommand,
             401, 403 => error.Forbidden,
             408 => error.Canceled,
-            409 => error.OnlineMergeReceiptMismatch,
+            409 => if (request.rewrite != null) error.RestoreStagingScopeChanged else error.OnlineMergeReceiptMismatch,
+            426 => error.TableTopologyProtocolUpgradeRequired,
             504 => error.Timeout,
             503 => error.GroupLeaderUnavailable,
             else => error.UnexpectedHttpStatus,
@@ -6350,6 +6365,37 @@ fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
 }
 
 const privacy_ack_header = "X-Antfly-Privacy-Fence";
+pub const context_audience_ack_header = "X-Antfly-Context-Audience";
+
+pub fn contextAudienceDigest(a: std.mem.Allocator, audience: db_mod.types.RecordedContextAudience) ![64]u8 {
+    const encoded = try std.json.Stringify.valueAlloc(a, audience, .{});
+    defer a.free(encoded);
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(encoded, &hash, .{});
+    return std.fmt.bytesToHex(hash, .lower);
+}
+
+pub fn contextAudienceDigestFromBody(a: std.mem.Allocator, body: []const u8) !?[64]u8 {
+    const field = db_mod.types.RecordedContextAudience.wire_field;
+    if (std.mem.indexOf(u8, body, field) == null and std.mem.indexOfScalar(u8, body, '\\') == null) return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const query = parsed.value.object.get("query_request") orelse parsed.value;
+    if (query != .object) return null;
+    const value = query.object.get(field) orelse return null;
+    var audience = try std.json.parseFromValue(db_mod.types.RecordedContextAudience, a, value, .{});
+    defer audience.deinit();
+    try audience.value.validate();
+    return try contextAudienceDigest(a, audience.value);
+}
+
+fn requireQueryScopeAcks(a: std.mem.Allocator, resp: http_common.HttpResponse, body: []const u8) !void {
+    try requirePrivacyAck(resp, try privacyVersionFromBody(a, body));
+    const expected = (try contextAudienceDigestFromBody(a, body)) orelse return;
+    const actual = resp.header(context_audience_ack_header) orelse return error.StorageReadTemporarilyUnavailable;
+    if (!std.mem.eql(u8, actual, &expected)) return error.StorageReadTemporarilyUnavailable;
+}
 
 pub fn privacyVersionFromBody(a: std.mem.Allocator, body: ?[]const u8) !?[64]u8 {
     const bytes = body orelse return null;
@@ -6583,6 +6629,10 @@ fn consumerTests() type {
             executor.body = "";
             executor.status = 503;
             try std.testing.expectError(error.RestoreValidationPending, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
+            executor.body = @import("restore_source_errors.zig").owner_key_unavailable_response;
+            try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
+            executor.body = @import("restore_source_errors.zig").owner_group_unavailable_response;
+            try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 408;
             try std.testing.expectError(error.Timeout, client.fetchRestoreOwner("http://owner", 22, "docs", request, .{}));
             executor.status = 409;
@@ -6991,6 +7041,11 @@ fn consumerTests() type {
             var fixture: Fixture = .{};
             const a = std.testing.allocator;
             var client = ApiHttpClient.init(a, .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } });
+            inline for (.{ "seed_plan_json", "relational_integrity_jobs_json", "relational_activation_json", "relational_index_status_json", "relational_topology_json", "group_source_query_json", "sql_lock_query_json" }) |field| {
+                var mixed: ApiHttpClient.GroupLookupOptions = .{ .credential_filter_json = filter };
+                @field(mixed, field) = "{}";
+                try std.testing.expectError(error.InvalidArgument, client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, mixed));
+            }
             try std.testing.expectError(error.InvalidResponse, client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter }));
             fixture.acknowledge = true;
             var result = try client.fetchGroupLookupWithOptions("http://worker", 7, "docs", "a", "_chunks", "read_index", null, null, .{ .credential_filter_json = filter });

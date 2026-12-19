@@ -14,7 +14,9 @@
 // limitations under the License.
 
 //! Contracts shared by Antfly's replication engines.
+pub const checkpoint = @import("replication_checkpoint");
 pub const application = @import("application.zig");
+pub const snapshot_retention = @import("snapshot_retention.zig");
 pub const handoff = @import("handoff.zig");
 pub const request_identity = @import("request_identity.zig");
 pub const return_export = @import("return_export.zig");

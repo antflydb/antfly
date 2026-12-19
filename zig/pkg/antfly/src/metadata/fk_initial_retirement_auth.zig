@@ -22,6 +22,10 @@ const contract = @import("fk_initial_retirement_contract.zig");
 const root_signing_identity = @import("antfly_local_sources").storage_db_root_signing_identity;
 
 const domain = "antfly/initial-fk-retirement-ack/v1\x00";
+const pq_context = detached.Family.fk_ack.context();
+const detached = @import("hybrid_proof.zig").detached;
+pub const PqPublicKey = root_signing_identity.PqPublicKey;
+const EncodedPqSignature = detached.EncodedSignature;
 pub const message_len = domain.len + contract.receipt_encoded_len;
 
 fn message(receipt: contract.Receipt) ![message_len]u8 {
@@ -35,6 +39,15 @@ fn message(receipt: contract.Receipt) ![message_len]u8 {
 pub const SignedReceipt = struct {
     receipt: contract.Receipt,
     signature: [64]u8,
+    mldsa87: ?EncodedPqSignature = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "mldsa87") and self.mldsa87 == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+        try @import("store_root_enrollment.zig").writeFields(self, writer);
+    }
 
     pub fn sign(root: root_signing_identity.State, receipt: contract.Receipt) !@This() {
         try receipt.validate();
@@ -44,11 +57,37 @@ pub const SignedReceipt = struct {
         return .{ .receipt = receipt, .signature = try root.sign(&bytes) };
     }
 
-    pub fn verify(self: @This(), registered_public_key: [32]u8) !void {
+    fn pqMessage(self: *const @This(), public_key: [32]u8, pq_key_id: [32]u8) ![48]u8 {
+        var hash = std.crypto.hash.sha2.Sha384.init(.{});
+        hash.update(pq_context ++ "\x00");
+        hash.update(&public_key);
+        hash.update(&pq_key_id);
+        hash.update(&try message(self.receipt));
+        hash.update(&self.signature);
+        return hash.finalResult();
+    }
+
+    pub fn signHybrid(root: root_signing_identity.State, pq: *const root_signing_identity.PqIdentity, receipt: contract.Receipt) !@This() {
+        if (pq.root_incarnation != root.root_incarnation) return error.InitialFkRetirementRootChanged;
+        var result = try sign(root, receipt);
+        result.mldsa87 = try detached.Family.fk_ack.sign(pq, &try result.pqMessage(root.public_key, pq.key_id));
+        return result;
+    }
+
+    pub fn verify(self: *const @This(), registered_public_key: [32]u8) !void {
+        return self.verifyEnrolled(registered_public_key, null);
+    }
+
+    /// The caller selects the verifier from the authoritative physical root
+    /// enrollment. A present countersignature must never be ignored, even
+    /// when observing an ACK that has already committed.
+    pub fn verifyEnrolled(self: *const @This(), registered_public_key: [32]u8, pq_public: ?*const PqPublicKey) !void {
         try self.receipt.validate();
         const bytes = try message(self.receipt);
         root_signing_identity.verify(registered_public_key, &bytes, self.signature) catch
             return error.InvalidInitialFkRetirementSignature;
+        const evidence = (detached.Family.fk_ack.admit(pq_public, &self.mldsa87) catch return error.InvalidInitialFkRetirementSignature) orelse return;
+        evidence.verify(&try self.pqMessage(registered_public_key, evidence.keyId())) catch return error.InvalidInitialFkRetirementSignature;
     }
 };
 

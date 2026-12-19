@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
 const checkpoints = @import("antfly_local_sources").privacy_catalog.checkpoints;
 
 test "privacy checkpoint GC page does not copy a large table for each header" {

@@ -1,0 +1,921 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared key inventory model and the Zig KeyDependency.Descriptor v1 contract."""
+
+import hashlib
+import re
+from dataclasses import asdict, dataclass, fields
+
+RUN_CIPHERS = {
+    "aes256_gcm_runs": "aes256-gcm",
+    "chacha20_poly1305_runs": "chacha20-poly1305",
+}
+RAFT_SNAPSHOT_OWNER = re.compile(
+    r"antfly/data-raft/wal/v1/([0-9a-f]{32})/([1-9][0-9]*)/([1-9][0-9]*)"
+)
+ARCHIVE_CIPHERS = ("aes256-gcm", "xchacha20-poly1305")
+NATIVE_PRIMARY_AFE_FORMAT = "native_primary_afe"
+BACKUP_FORMATS = frozenset(
+    {"afe", "aflite", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT, "native_repository"}
+)
+BACKUP_RECOVERY_CHECKS = frozenset({"restored", "cold_reopen", "data_verified"})
+
+DIRECTORY_REPORTS = frozenset(
+    {
+        "directory_key",
+        "directory_manifest_artifact",
+        "directory_wal_segment",
+        "directory_index_artifact",
+        "directory_index_control",
+        "directory_source_control",
+        "directory_source_artifact",
+        "directory_index_wal",
+        "directory_index_checkpoint",
+        "directory_primary_checkpoint",
+    }
+)
+ROOT_MEMBERS = {
+    "artifact_root": "antfly/filesystem-objects/root/v1",
+    "pgwire_spool": "antfly/pgwire/replication-spool/v1",
+}
+
+
+RAFT_CAPTURE_FILES = (
+    "rotation.json",
+    "cohort.manifest",
+    "projection.afe",
+    "primary.afe",
+)
+
+
+RAFT_COHORT_COMPONENTS = {
+    "raft_cohort_snapshot": ("snapshot", "manifest", "projection", "primary"),
+    "raft_cohort_selection": ("selection",),
+    "raft_rotation_capture": ("manifest", "projection", "primary"),
+}
+
+
+RAFT_COHORT_ROLES = RAFT_COHORT_COMPONENTS["raft_cohort_snapshot"]
+RAFT_RETENTION_ARTIFACTS = tuple(RAFT_COHORT_COMPONENTS)
+PHYSICAL_FORMAT = "raft_physical_generation"
+ORDINARY_STATE_FORMAT = "raft_ordinary_state"
+ORDINARY_STATE_TREES = ("raft-log", "managed-apply", "snapshots")
+RAFT_DIRECTORY_FORMATS = (PHYSICAL_FORMAT, ORDINARY_STATE_FORMAT)
+MANAGED_PRIMARY_FORMAT = "raft_managed_primary"
+RAFT_STATE_LOCAL_ROLES = {
+    "consensus_wal": "raft-log/state-wal/directory.key",
+    "apply_sentinel": "managed-apply/data-apply-store/directory.key",
+}
+PHYSICAL_LOCAL_ROLES = {
+    **RAFT_STATE_LOCAL_ROLES,
+    "cohort_manifest": "cohort.manifest",
+    "primary_file": "primary.aflite",
+    "primary_field": "primary.aflite",
+}
+
+
+def checkpoint_run_ids(ids, counts):
+    """Keep the authenticated manifest order, including the empty checkpoint."""
+    if (
+        not isinstance(ids, list)
+        or not isinstance(counts, dict)
+        or counts.keys() != set(RUN_CIPHERS.values())
+        or any(type(v) is not int or v < 0 for v in counts.values())
+        or len(ids) != sum(counts.values())
+        or any(type(v) is not int or not 0 < v < 2**64 for v in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise ValueError("invalid checkpoint run inventory")
+    return ids
+
+
+def valid_source_pin(pin):
+    return (
+        isinstance(pin, str)
+        and bool(re.fullmatch("[0-9a-f]{64}", pin))
+        and pin != "0" * 64
+    )
+
+
+def source_artifact_cipher(row):
+    """Validate the complete page-framed file even in key-only fleet audits."""
+    logical, size = row.get("logical_bytes"), row.get("size_bytes")
+    cipher = row.get("source_cipher")
+    if (
+        not valid_source_pin(row.get("source_pin"))
+        or cipher not in ARCHIVE_CIPHERS
+        or row.get("envelope_cipher") not in ARCHIVE_CIPHERS
+        or type(logical) is not int
+        # Even an empty AFB2 needs its header, footer framing and trailer.
+        or not 64 + 10 + 32 <= logical < 2**64
+        or type(size) is not int
+        or size >= 2**64
+        or size != 56 + logical + 40 * ((logical + 65535) // 65536)
+    ):
+        raise ValueError("invalid directory source artifact evidence")
+    return cipher
+
+
+def evidence_rows(rows):
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("expected an evidence array")
+    return rows
+
+
+def validate_wal_owner(owner, *, group=None):
+    """Data WAL owners encode the local replica, independent of snapshot donor."""
+    if not valid_name(owner):
+        raise ValueError("invalid WAL owner")
+    # Legacy cohorts can have opaque owner labels. A structured data owner
+    # must agree with the group even when every envelope is self-consistent.
+    if not owner.startswith("antfly/data-raft/wal/v1/"):
+        return
+    match = RAFT_SNAPSHOT_OWNER.fullmatch(owner)
+    if (
+        not match
+        or not int(match[1], 16)
+        or max(int(match[2]), int(match[3])) >= 2**64
+        or (group is not None and int(match[2]) != group)
+    ):
+        raise ValueError("invalid Raft WAL owner or group")
+    return match
+
+
+def apply_group_key_path(group):
+    return f"managed-apply/data-apply-groups/group-{group}/directory.key"
+
+
+def physical_wrapper_locations(descriptor, *, ordinary=False):
+    if not isinstance(descriptor, dict):
+        raise ValueError("expected physical generation descriptor")
+    group = descriptor.get("group")
+    snapshots = descriptor.get("snapshots")
+    if (
+        type(group) is not int
+        or not 0 < group < 2**64
+        or not isinstance(snapshots, list)
+        or (not ordinary and not snapshots)
+    ):
+        raise ValueError("invalid physical Raft group or snapshots")
+    if (
+        ordinary
+        and not snapshots
+        and (
+            descriptor.get("cohort") is not None or descriptor.get("scope") is not None
+        )
+    ):
+        raise ValueError("snapshot identity requires an ordinary snapshot")
+    if "wal_owner" in descriptor:
+        validate_wal_owner(descriptor["wal_owner"], group=group)
+    paths = set()
+    for snapshot in snapshots:
+        path = snapshot.get("path") if isinstance(snapshot, dict) else None
+        if not isinstance(path, str) or not path or path in paths:
+            raise ValueError("invalid physical snapshot path")
+        paths.add(path)
+    if "historical_checkpoints" in descriptor:
+        pins = evidence_rows(descriptor["historical_checkpoints"])
+        if not pins or len(pins) > 65_536:
+            raise ValueError("invalid historical checkpoint inventory")
+        checkpoint_paths = set()
+        for pin in pins:
+            path = pin.get("path")
+            sequence = pin.get("sequence")
+            if (
+                set(pin) != {"path", "sequence"}
+                or type(sequence) is not int
+                or not 0 <= sequence < 2**64
+                or not isinstance(path, str)
+                or path in checkpoint_paths
+                or not re.fullmatch(
+                    rf"(raft-log/state-wal|managed-apply/data-apply-store|managed-apply/data-apply-groups/group-{group})/manifest-[0-9]+\.checkpoint",
+                    path,
+                )
+            ):
+                raise ValueError("invalid historical checkpoint identity")
+            checkpoint_paths.add(path)
+    local_roles = RAFT_STATE_LOCAL_ROLES if ordinary else PHYSICAL_LOCAL_ROLES
+    return {
+        *local_roles.items(),
+        ("apply_group", apply_group_key_path(group)),
+        *((role, path) for path in paths for role in RAFT_COHORT_ROLES),
+    }
+
+
+def cut_number(copy, name):
+    value = copy[name]
+    if type(value) is not int or not 0 < value < 2**64:
+        raise ValueError("invalid Raft cut")
+    return value
+
+
+def snapshot_identity(copy):
+    validate_wal_owner(
+        copy["owner"], group=cut_number(copy, "group") if "group" in copy else None
+    )
+    digest = hashlib.sha256(
+        b"antfly/raft/snapshot/replica-cut/v1\x00"
+        + cut_number(copy, "index").to_bytes(8, "little")
+        + cut_number(copy, "term").to_bytes(8, "little")
+        + copy["owner"].encode()
+    )
+    return "antfly/raft/snapshot/file-key/v1", digest.hexdigest()
+
+
+def cohort_identity(copy, role):
+    """Reconstruct the AFSE member from the independently pinned Raft cut."""
+    if role not in RAFT_COHORT_COMPONENTS[copy["format"]]:
+        raise ValueError("unexpected cohort role")
+
+    def hexadecimal(name, size):
+        value = copy[name]
+        if (
+            not isinstance(value, str)
+            or len(value) != size * 2
+            or not re.fullmatch("[0-9a-f]+", value)
+            or not int(value, 16)
+        ):
+            raise ValueError("invalid cohort binding")
+        return value
+
+    group = cut_number(copy, "group")
+    cohort = hexadecimal("cohort", 32)
+    if role == "selection":
+        return (
+            "antfly/managed-cohort/local-selection/v1",
+            f"group-{group}/{hexadecimal('enrollment', 32)}/{cohort}/{hexadecimal('file_id', 16)}",
+        )
+    index, donor = cut_number(copy, "index"), cut_number(copy, "donor")
+    term = cut_number(copy, "term")
+    scope = hexadecimal("scope", 16)
+    if role == "snapshot":
+        return snapshot_identity(copy)
+    member = f"{scope}/group-{group}/index-{index}"
+    if role == "projection":
+        return "antfly/data-raft/apply-snapshot/v1", member
+    member += f"/term-{term}/donor-{donor}"
+    if role == "manifest":
+        return "antfly/data-raft/cohort-checkpoint/v1", member
+    return "antfly/data-raft/cohort-primary/v1", f"{member}/{cohort}"
+
+
+def descriptor_fields(row):
+    """Keep even a null descriptor so malformed evidence cannot become legacy."""
+    return {"key_dependency": row["key_dependency"]} if "key_dependency" in row else {}
+
+
+def valid_name(value):
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and "\x00" not in value
+        and len(value.encode("utf-8")) <= 1024
+    )
+
+
+@dataclass(frozen=True)
+class EnvelopeDependency:
+    """Authenticated AFSE identity, distinct from the retained artifact identity."""
+
+    version: int
+    scope: str
+    role: str
+    member: str
+    revision: int
+    key_reference: str
+    key_version: str | None
+    cipher: str
+    recovery: str
+
+    @classmethod
+    def read(
+        cls,
+        row,
+        fmt,
+        *,
+        owner=None,
+        required=False,
+        cohort=None,
+        primary=None,
+        transfer=None,
+    ):
+        if "key_dependency" not in row:
+            # Source files always had owner-bound descriptors. Never downgrade
+            # them to legacy key-ID-only evidence, even in key-only audits.
+            if required or fmt == "directory_source_artifact":
+                raise ValueError("missing required native key dependency")
+            return None
+        raw = row["key_dependency"]
+        if not isinstance(raw, dict) or raw.keys() != {
+            field.name for field in fields(cls)
+        }:
+            raise ValueError("invalid native key dependency fields")
+        value = cls(**raw)
+        cipher_field = "envelope_cipher"
+        revision = 1
+        if primary is not None:
+            if row["role"] == "primary_file":
+                cipher_field = "scope_cipher"
+                revision = {"xchacha20-poly1305": 1, "aes256-gcm": 2}[row["cipher"]]
+            else:
+                cipher_field = "cipher"
+        elif cohort is not None and row["role"] in ("manifest", "selection"):
+            cipher_field = "cipher"
+            if "envelope_cipher" in row:
+                raise ValueError("ambiguous single-record cipher")
+        # AFSE v1 and v2 store opaque provider IDs. An object revision cannot
+        # establish a separate key version, even for a numeric identifier.
+        if (
+            type(value.version) is not int
+            or value.version != 1
+            or type(value.revision) is not int
+            or value.revision != revision
+            or value.key_version is not None
+            or not valid_name(value.key_reference)
+            or not valid_name(value.member)
+            or value.key_reference != row["wrapping_key_id"]
+            or value.cipher not in ARCHIVE_CIPHERS
+            or value.cipher != row.get(cipher_field)
+        ):
+            raise ValueError("inconsistent native key dependency")
+        recovery = "cold_reopen_and_read"
+        if primary is not None:
+            scope, role, member = primary_identity(primary, row["role"])
+        elif cohort is not None:
+            scope, member = cohort_identity(cohort, row["role"])
+            role = "raft_" + row["role"]
+        elif transfer is not None:
+            scope, role, member = transfer
+        elif fmt == "raft_snapshot":
+            scope, member = snapshot_identity(row)
+            role = "raft_snapshot"
+        elif fmt in DIRECTORY_REPORTS:
+            scope, role = "antfly/directory-primary-key/v1", "directory"
+            # The owner comes from the separate inventory at collection
+            # and again at v3+ fleet reconciliation.
+            member = owner if owner is not None else value.member
+        elif fmt == "aflite":
+            role = "file"
+            member = row.get("file_id", row.get("object_id"))
+            suite = row.get("archive_cipher", row.get("cipher"))
+            if (
+                not isinstance(member, str)
+                or not re.fullmatch("[0-9a-f]{32}", member)
+                or row.get("object_id", member) != member
+                or row.get("cipher", suite) != suite
+                or suite not in ARCHIVE_CIPHERS
+            ):
+                raise ValueError("invalid Lite file identity or page cipher")
+            scope = (
+                "antfly/lite-file-key/v1"
+                if suite == "xchacha20-poly1305"
+                else "antfly/lite-file-key/aes256-gcm/v1"
+            )
+        elif fmt in ("afe", "managed_afe", NATIVE_PRIMARY_AFE_FORMAT):
+            scope, role = "antfly/backup-stream-key/v1", "backup_stream"
+            recovery = "restore_and_read"
+            member = row.get("stream_id", row.get("object_id"))
+            if (
+                not isinstance(member, str)
+                or not re.fullmatch("[0-9a-f]{32}", member)
+                or row.get("object_id", member) != member
+            ):
+                raise ValueError("invalid archive stream identity")
+        elif fmt in ROOT_MEMBERS:
+            scope, role = "antfly/artifact-store/root/v1", "root_envelope"
+            member = ROOT_MEMBERS[fmt]
+        elif fmt == "lake_cache_key":
+            scope, role = "antfly/lake-range-cache/v1", "cache_envelope"
+            recovery = "disposable"
+            member = row["owner"]
+        else:
+            raise ValueError("unexpected native key dependency")
+        if (value.scope, value.role, value.member, value.recovery) != (
+            scope,
+            role,
+            member,
+            recovery,
+        ):
+            raise ValueError("native key dependency differs from artifact")
+        return value
+
+
+@dataclass(frozen=True)
+class KeyDependency:
+    """One evidence-backed key use. Keep roles separate until matching targets.
+
+    A provider key version is independent of a storage generation, stream ID,
+    policy revision or S3 object version. Local wrapping IDs are opaque.
+    Only record cipher suites actually observed for this component.
+    """
+
+    scope: str
+    role: str | None
+    key_reference: str
+    member: str | int | None = None
+    key_version: str | None = None
+    ciphers: frozenset[str] = frozenset()
+    envelope: EnvelopeDependency | None = None
+
+    def __post_init__(self):
+        if self.role is not None and (
+            not isinstance(self.role, str) or not self.role.strip()
+        ):
+            raise ValueError("invalid key role")
+        if not isinstance(self.key_reference, str) or not self.key_reference.strip():
+            raise ValueError("invalid wrapping key evidence")
+
+    def manifest_record(self):
+        """Preserve per-member uses even when several roles share one key."""
+        return {
+            "scope": self.scope,
+            "role": self.role,
+            "member": self.member,
+            "key_reference": self.key_reference,
+            "key_version": self.key_version,
+            "ciphers": sorted(self.ciphers),
+            "envelope": asdict(self.envelope) if self.envelope else None,
+            "recovery": self.recovery,
+            "recovery_checks": sorted(self.recovery_checks),
+        }
+
+    @property
+    def recovery(self):
+        """Required operation, independent of a verified envelope or drill receipt."""
+        if self.envelope is not None:
+            return self.envelope.recovery
+        # Legacy inventories and root data keys can lack a descriptor. Keep
+        # the envelope null and derive only the work required by the format.
+        if self.scope not in RETAINED_FORMATS:
+            # Provider-only inventory cannot identify an engine recovery path.
+            return None
+        if self.scope == "lake_cache_key":
+            return "disposable"
+        if self.scope in BACKUP_FORMATS:
+            # The outer archive and provider key permit restore. Its nested
+            # data keys must also work when reopening the restored storage.
+            if (
+                self.scope == "aflite"
+                or (self.scope == "managed_afe" and self.role in ("file", "field"))
+                or (self.scope == NATIVE_PRIMARY_AFE_FORMAT and self.role == "primary")
+            ):
+                return "cold_reopen_and_read"
+            return "restore_and_read"
+        return "cold_reopen_and_read"
+
+    @property
+    def recovery_checks(self):
+        """Per-copy checks required for backup recovery in fleet plans v5+."""
+        return BACKUP_RECOVERY_CHECKS if self.scope in BACKUP_FORMATS else frozenset()
+
+
+def cohort_descriptors(copy, *, required=False):
+    """Legacy reports may omit the entire set. Never accept a partial set."""
+    roles = RAFT_COHORT_COMPONENTS[copy["format"]]
+    rows = copy["wrappers"]
+    if "snapshot" in roles and "owner" in copy:
+        validate_wal_owner(copy["owner"], group=cut_number(copy, "group"))
+    if (
+        not isinstance(rows, list)
+        or len(rows) != len(roles)
+        or any(not isinstance(row, dict) for row in rows)
+        or {row["role"] for row in rows} != set(roles)
+    ):
+        raise ValueError("incomplete cohort dependencies")
+    required = required or any("key_dependency" in row for row in rows)
+    return {
+        row["role"]: EnvelopeDependency.read(
+            row, copy["format"], required=required, cohort=copy
+        )
+        for row in rows
+    }
+
+
+def primary_identity(primary, role):
+    kind = {"relational": "column", "document": "document"}[primary["kind"]]
+    binding, file_id = primary["primary_binding"], primary["file_id"]
+    if (
+        not re.fullmatch("[a-f0-9]{64}", binding)
+        or not re.fullmatch("[a-f0-9]{32}", file_id)
+        or not int(binding, 16)
+        or not int(file_id, 16)
+    ):
+        raise ValueError("invalid primary identity")
+    if role == "primary_file":
+        return f"antfly/lite/protected-{kind}-file/v2", "file", f"{binding}/{file_id}"
+    if role != "primary_field":
+        raise ValueError("invalid primary component")
+    scope = f"antfly/protected-{kind}/field-key/v1"
+    member = hashlib.sha256(
+        scope.encode() + b"\0" + bytes.fromhex(binding + file_id)
+    ).hexdigest()
+    return scope, "field", member
+
+
+def physical_descriptors(copy, *, required=False):
+    """Resolve each envelope against its pinned owner, base cut or snapshot path."""
+    fmt = copy["format"]
+    rows = evidence_rows(copy["wrappers"])
+    standalone = fmt == MANAGED_PRIMARY_FORMAT
+    desc = copy if standalone else copy["descriptor"]
+    if standalone:
+        expected = {"primary_file", "primary_field"}
+        actual = {row["role"] for row in rows}
+    else:
+        expected = physical_wrapper_locations(
+            desc, ordinary=fmt == ORDINARY_STATE_FORMAT
+        )
+        actual = {(row["role"], row["path"]) for row in rows}
+    if expected != actual or len(rows) != len(expected):
+        raise ValueError("incomplete Raft generation evidence")
+    if not required and not any("key_dependency" in row for row in rows):
+        return {}
+    cuts = {}
+    if not standalone:
+        if not valid_name(desc["wal_owner"]):
+            raise ValueError("invalid WAL owner")
+        for entry in desc["snapshots"]:
+            cut = entry["cut"]
+            path = entry["path"]
+            expected_path = f"snapshots/state-{cut_number(cut, 'index')}-{cut_number(cut, 'term')}.snap"
+            retained = re.fullmatch(r"snapshots/retained/([0-9a-f]{64})\.snap", path)
+            if path != expected_path and not (retained and int(retained[1], 16)):
+                raise ValueError("invalid snapshot path for Raft cut")
+            cuts[path] = cut
+    result = {}
+    for row in rows:
+        role = row["role"]
+        key = role if standalone else (role, row["path"])
+        if role in ("primary_file", "primary_field"):
+            dep = EnvelopeDependency.read(row, fmt, primary=desc, required=True)
+        elif role in ("consensus_wal", "apply_sentinel", "apply_group"):
+            if "envelope_cipher" in row:
+                raise ValueError("ambiguous directory cipher")
+            owner = desc["wal_owner"]
+            if role != "consensus_wal":
+                scope = desc["apply_scope"]
+                if not re.fullmatch("[a-f0-9]{32}", scope) or not int(scope, 16):
+                    raise ValueError("invalid apply scope")
+                leaf = (
+                    "root"
+                    if role == "apply_sentinel"
+                    else f"group-{cut_number(desc, 'group')}"
+                )
+                owner = f"antfly/data-raft/apply/v1/{scope}/{leaf}"
+            dep = EnvelopeDependency.read(
+                dict(row, envelope_cipher=row["cipher"]),
+                "directory_key",
+                owner=owner,
+                required=True,
+            )
+        else:
+            base = role == "cohort_manifest"
+            cut = desc["base_cut"] if base else cuts[row["path"]]
+            identity = dict(
+                format="raft_cohort_snapshot",
+                owner=desc["wal_owner"],
+                group=desc["group"],
+                scope=desc["scope"],
+                cohort=desc["cohort"],
+                index=cut["index"],
+                term=cut["term"],
+                donor=cut["donor"],
+            )
+            dep = EnvelopeDependency.read(
+                dict(row, role="manifest") if base else row,
+                fmt,
+                cohort=identity,
+                required=True,
+            )
+        result[key] = dep
+    return result
+
+
+def valid_transfer_scope(scope):
+    return (
+        isinstance(scope, str)
+        and re.fullmatch("[0-9a-f]{32}", scope)
+        and int(scope, 16) != 0
+    )
+
+
+RAFT_TRANSFER_FIELDS = (
+    "transfer_scope",
+    "payload_key_id",
+    "witness_key_id",
+    "primary_key_id",
+    "frozen_key_id",
+)
+
+
+def raft_transfer_roles(receipt):
+    """Check the role of every transfer key before deduplicating dependencies."""
+    if not any(field in receipt for field in RAFT_TRANSFER_FIELDS):
+        return ()
+    if not valid_transfer_scope(receipt.get("transfer_scope")):
+        raise ValueError("invalid Raft snapshot transfer scope")
+    # Explicit nulls distinguish absent native stores from incomplete evidence.
+    primary = receipt["primary_key_id"]
+    frozen = receipt["frozen_key_id"]
+    witness = receipt["witness_key_id"]
+    if primary is None and (frozen is not None or witness is not None):
+        raise ValueError("Raft snapshot native evidence lacks a primary")
+    roles = [("payload", receipt["payload_key_id"])]
+    roles.extend(
+        (name, key)
+        for name, key in (
+            ("primary", primary),
+            ("frozen", frozen),
+            ("witness", witness),
+        )
+        if key is not None
+    )
+    if any(not isinstance(key, str) or not key.strip() for _, key in roles):
+        raise ValueError("invalid Raft snapshot transfer key evidence")
+    return roles
+
+
+def raft_transfer_ciphers(receipt, roles, required):
+    """Bind each authenticated inner suite to its transfer key role."""
+    if "transfer_ciphers" not in receipt:
+        if required and roles:
+            raise ValueError("Raft transfer cannot establish cipher coverage")
+        return {}
+    evidence = receipt["transfer_ciphers"]
+    expected = {"payload", "witness", "primary", "frozen"}
+    if (
+        not isinstance(evidence, dict)
+        or set(evidence) != expected
+        or {name for name in evidence if evidence[name] is not None}
+        != {name for name, _ in roles}
+        or not roles
+    ):
+        raise ValueError("inconsistent Raft transfer cipher roles")
+
+    def suite(name):
+        if name not in ARCHIVE_CIPHERS:
+            raise ValueError("invalid Raft transfer cipher")
+        return name
+
+    payload = evidence["payload"]
+    if not isinstance(payload, dict) or set(payload) != {"envelope_cipher", "cipher"}:
+        raise ValueError("invalid Raft transfer payload ciphers")
+    result = {"payload": {suite(value) for value in payload.values()}}
+    if evidence["witness"] is not None:
+        result["witness"] = {suite(evidence["witness"])}
+    for role in ("primary", "frozen"):
+        checkpoint = evidence[role]
+        if checkpoint is None:
+            continue
+        if (
+            not isinstance(checkpoint, dict)
+            or set(checkpoint)
+            != {"envelope_cipher", "manifest_cipher", "runs", *RUN_CIPHERS}
+            or any(
+                type(checkpoint[field]) is not int or checkpoint[field] < 0
+                for field in ("runs", *RUN_CIPHERS)
+            )
+            # native_snapshot.max_files includes the manifest and envelope.
+            or checkpoint["runs"] > 1_000_000 - 2
+            or sum(checkpoint[field] for field in RUN_CIPHERS) != checkpoint["runs"]
+        ):
+            raise ValueError("invalid Raft transfer checkpoint cipher counts")
+        result[role] = {
+            suite(checkpoint["envelope_cipher"]),
+            suite(checkpoint["manifest_cipher"]),
+            *(name for field, name in RUN_CIPHERS.items() if checkpoint[field]),
+        }
+    return result
+
+
+def transfer_descriptors(copy, *, required=False):
+    """Bind the nested envelopes to the authenticated transfer, independent of WAL rewrap."""
+    roles = raft_transfer_roles(copy)
+    if not ({"transfer_dependencies", "transfer_materialization"} & copy.keys()):
+        if roles and (required or "key_dependency" in copy):
+            raise ValueError("missing required transfer descriptors")
+        return {}
+    raw = copy.get("transfer_dependencies")
+    materialization = copy.get("transfer_materialization")
+    owner = validate_wal_owner(
+        copy["owner"], group=cut_number(copy, "group") if "group" in copy else None
+    )
+    if (
+        not roles
+        or not isinstance(raw, dict)
+        or set(raw) != {"payload", "primary", "frozen", "witness"}
+        or {name for name, value in raw.items() if value is not None}
+        != {name for name, _ in roles}
+        or not isinstance(materialization, str)
+        or not re.fullmatch("[0-9a-f]{32}", materialization)
+        or not owner
+    ):
+        raise ValueError("inconsistent Raft transfer descriptors")
+    EnvelopeDependency.read(copy, "raft_snapshot", required=True)
+    raft_transfer_ciphers(copy, roles, True)
+    cut = f"{copy['transfer_scope']}/group-{owner[2]}/index-{cut_number(copy, 'index')}"
+    descriptors = {}
+    for role, key in roles:
+        cipher = copy["transfer_ciphers"][role]
+        if role != "witness":
+            cipher = cipher["envelope_cipher"]
+        if role == "payload":
+            scope, member = "antfly/data-raft/apply-snapshot/v1", cut
+        elif role == "witness":
+            scope, member = (
+                "antfly/data-raft/apply-snapshot-witness/v1",
+                f"{cut}/{materialization}",
+            )
+        else:
+            scope, member = (
+                "antfly/directory-primary-key/v1",
+                f"raft/native/{cut}/{role}",
+            )
+        descriptors[role] = EnvelopeDependency.read(
+            dict(key_dependency=raw[role], wrapping_key_id=key, envelope_cipher=cipher),
+            "raft_snapshot",
+            transfer=(scope, "raft_transfer_" + role, member),
+            required=True,
+        )
+    return descriptors
+
+
+# Local inventory admission and strict reconciliation share this registry.
+# Each format must select one authenticated envelope layout.
+SINGLE_ENVELOPES = frozenset(
+    {
+        *DIRECTORY_REPORTS,
+        *ROOT_MEMBERS,
+        "afe",
+        "aflite",
+        "managed_afe",
+        "lake_cache_key",
+        "raft_snapshot",
+    }
+)
+RETAINED_FORMATS = SINGLE_ENVELOPES.union(
+    RAFT_COHORT_COMPONENTS,
+    RAFT_DIRECTORY_FORMATS,
+    {MANAGED_PRIMARY_FORMAT, NATIVE_PRIMARY_AFE_FORMAT, "native_repository"},
+)
+
+
+def native_archive_descriptors(copy, *, owners=None, required=False):
+    """A native stream and every mounted primary form one evidence set."""
+    rows = evidence_rows(copy["native_primaries"])
+    if not rows:
+        raise ValueError("empty native primary inventory")
+    required = (
+        required
+        or "key_dependency" in copy
+        or any("key_dependency" in row for row in rows)
+    )
+    outer = EnvelopeDependency.read(copy, NATIVE_PRIMARY_AFE_FORMAT, required=required)
+    members = {}
+    for row in rows:
+        group = row["group_id"]
+        if type(group) is not int or not 0 < group < 2**64 or group in members:
+            raise ValueError("invalid retained primary groups")
+        members[group] = EnvelopeDependency.read(
+            row,
+            "directory_key",
+            required=required,
+            owner=owners[group] if owners is not None else None,
+        )
+    if owners is not None and members.keys() != owners.keys():
+        raise ValueError("incomplete native primary descriptor coverage")
+    return outer, members
+
+
+def managed_descriptors(tables, *, required=False):
+    """Bind each restored file and field record to the same physical generation."""
+    rows = evidence_rows(tables)
+    # Older inventories may have physical identities without descriptors.
+    for row in rows:
+        for field in ("file_id", "policy_id"):
+            if field in row and (
+                not isinstance(row[field], str)
+                or not re.fullmatch("[0-9a-f]{32}", row[field])
+            ):
+                raise ValueError("invalid managed table identity")
+    if not required and not any("key_dependencies" in row for row in rows):
+        return {}
+    if not rows:
+        raise ValueError("missing managed table evidence")
+    result = {}
+    members = set()
+    for table in rows:
+        details = table.get("key_dependencies")
+        if not isinstance(details, dict) or details.keys() != {
+            "kind",
+            "primary_binding",
+            "file",
+            "field",
+        }:
+            raise ValueError("incomplete managed key descriptors")
+        name = table["table"]
+        if not valid_name(name) or name in result:
+            raise ValueError("invalid managed table name")
+        primary = {
+            "kind": details["kind"],
+            "primary_binding": details["primary_binding"],
+            "file_id": table["file_id"],
+        }
+        pair = result[name] = {}
+        for role in ("file", "field"):
+            component = {
+                "role": "primary_" + role,
+                "wrapping_key_id": table[role + "_wrapping_key_id"],
+                "cipher": table[
+                    "file_cipher" if role == "file" else "field_envelope_cipher"
+                ],
+                "key_dependency": details[role],
+            }
+            if role == "file":
+                component["scope_cipher"] = table["file_scope_cipher"]
+            descriptor = EnvelopeDependency.read(
+                component, "managed_afe", primary=primary, required=True
+            )
+            if descriptor.member in members:
+                raise ValueError("duplicate managed key member")
+            members.add(descriptor.member)
+            pair[role] = descriptor
+    return result
+
+
+def repository_descriptors(copy, *, required=False):
+    """Bind each stream to exactly one member of this signed repository cut."""
+    rows = evidence_rows(copy["wrappers"])
+    # Old inventories may lack descriptors entirely. Once any member
+    # supplies one, reconcile the whole signed cut even in an unpinned audit.
+    if not required and not any("key_dependency" in row for row in rows):
+        return {}
+    count = copy["verified_object_count"]
+    if type(count) is not int or count != len(rows) or count < 2:
+        raise ValueError("incomplete native repository descriptors")
+    descriptors, streams, digests = {}, set(), set()
+    for row in rows:
+        path = row["path"]
+        if path == "catalog.afe":
+            role = "catalog"
+        else:
+            shard = re.fullmatch(r"shard-([1-9][0-9]{0,19})\.afe", path)
+            if not shard or int(shard[1]) >= 2**64:
+                raise ValueError("invalid native repository shard path")
+            role = "encrypted_shard"
+        descriptor = EnvelopeDependency.read(row, "afe", required=True)
+        digest = row["content_sha256"]
+        if (
+            row["role"] != role
+            or not re.fullmatch("[0-9a-f]{64}", digest)
+            or path in descriptors
+            or descriptor.member in streams
+            or digest in digests
+        ):
+            raise ValueError("inconsistent native repository member")
+        descriptors[path] = descriptor
+        streams.add(descriptor.member)
+        digests.add(digest)
+    if "catalog.afe" not in descriptors:
+        raise ValueError("missing native repository catalog")
+    return descriptors
+
+
+def require_descriptors(copy):
+    """Require v1 on each supported authenticated envelope."""
+    fmt = copy.get("format", "afe")
+    if fmt in RAFT_COHORT_COMPONENTS:
+        cohort_descriptors(copy, required=True)
+    elif fmt in RAFT_DIRECTORY_FORMATS or fmt == MANAGED_PRIMARY_FORMAT:
+        physical_descriptors(copy, required=True)
+    elif fmt == "native_repository":
+        repository_descriptors(copy, required=True)
+    elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        native_archive_descriptors(copy, required=True)
+    elif fmt in SINGLE_ENVELOPES:
+        EnvelopeDependency.read(copy, fmt, required=True)
+        if fmt == "managed_afe":
+            tables = copy["tables"]
+            if "managed_tables" in copy:
+                rows = evidence_rows(copy["managed_tables"])
+                if sorted(row["table"] for row in rows) != sorted(tables):
+                    raise ValueError("managed table descriptors differ from inventory")
+                tables = rows
+            managed_descriptors(tables, required=True)
+        if fmt == "raft_snapshot":
+            transfer_descriptors(copy, required=True)
+    else:
+        raise ValueError("unregistered key dependency format")

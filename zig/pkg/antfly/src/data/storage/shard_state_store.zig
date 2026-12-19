@@ -242,7 +242,7 @@ pub fn currentRaftBatchProtocolVersion(
     defer alloc.free(value);
     if (value.len != @sizeOf(u16)) return error.InvalidRaftBatchProtocolVersion;
     const version = std.mem.readInt(u16, value[0..2], .little);
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     return version;
 }
@@ -256,7 +256,7 @@ pub fn snapshotProtocolVersion(txn: *docstore.DocStore.Txn, alloc: std.mem.Alloc
     };
     if (raw.len != 2) return error.InvalidRaftBatchProtocolVersion;
     const version = std.mem.readInt(u16, raw[0..2], .little);
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version) return error.InvalidRaftBatchProtocolVersion;
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version) return error.InvalidRaftBatchProtocolVersion;
     return version;
 }
 
@@ -272,10 +272,14 @@ fn dupeRangeAlloc(alloc: std.mem.Allocator, byte_range: AppliedDataRange) !Appli
 }
 
 fn currentRangeTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !AppliedDataRange {
+    return (try declaredRangeTxn(txn, alloc, group_id)) orelse .{ .start = "", .end = "" };
+}
+
+fn declaredRangeTxn(txn: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedDataRange {
     const key = try groupRangeKeyAlloc(alloc, group_id);
     defer alloc.free(key);
     const raw = txn.get(key) catch |err| switch (err) {
-        error.NotFound => return .{ .start = "", .end = "" },
+        error.NotFound => return null,
         else => return err,
     };
     return try range_state.decodeRangeAlloc(alloc, raw);
@@ -420,13 +424,13 @@ pub fn compareGroupSnapshot(
 }
 
 pub fn currentSplitState(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
-    const key = try groupSplitStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return splitStateAt(&probe, alloc, group_id);
+}
+
+fn splitStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitState {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupSplitStateKeyAlloc)) orelse return null;
     const decoded = try decodeSplitStateAlloc(alloc, raw);
     if (decoded.phase == .none) {
         freeSplitState(alloc, decoded);
@@ -445,13 +449,13 @@ pub fn currentMergeSourceState(
     alloc: std.mem.Allocator,
     group_id: u64,
 ) !?AppliedMergeSourceState {
-    const key = try groupMergeSourceStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return mergeSourceStateAt(&probe, alloc, group_id);
+}
+
+fn mergeSourceStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedMergeSourceState {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupMergeSourceStateKeyAlloc)) orelse return null;
     return try decodeMergeSourceState(raw);
 }
 
@@ -460,13 +464,13 @@ pub fn currentMergeReceiverState(
     alloc: std.mem.Allocator,
     group_id: u64,
 ) !?merge_state.State {
-    const key = try groupMergeReceiverStateKeyAlloc(alloc, group_id);
-    defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    defer alloc.free(raw);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return mergeReceiverStateAt(&probe, alloc, group_id);
+}
+
+fn mergeReceiverStateAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?merge_state.State {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupMergeReceiverStateKeyAlloc)) orelse return null;
     return try merge_state.decodeAlloc(alloc, raw);
 }
 
@@ -527,14 +531,47 @@ pub fn currentSplitAcknowledgement(store: *docstore.DocStore, alloc: std.mem.All
 }
 
 pub fn currentSplitTerminal(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
-    const key = try groupSplitTerminalKeyAlloc(alloc, group_id);
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    return splitTerminalAt(&probe, alloc, group_id);
+}
+
+fn splitTerminalAt(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64) !?AppliedSplitTerminal {
+    const raw = (try probeMetadata(probe, alloc, group_id, groupSplitTerminalKeyAlloc)) orelse return null;
+    return try decodeSplitTerminalAlloc(alloc, raw);
+}
+
+fn probeMetadata(probe: *docstore.DocStore.Txn, alloc: std.mem.Allocator, group_id: u64, comptime keyAlloc: fn (std.mem.Allocator, u64) anyerror![]u8) !?[]const u8 {
+    const key = try keyAlloc(alloc, group_id);
     defer alloc.free(key);
-    const raw = store.get(alloc, key) catch |err| switch (err) {
-        error.NotFound => return null,
+    return probe.get(key) catch |err| switch (err) {
+        error.NotFound => null,
         else => return err,
     };
-    defer alloc.free(raw);
-    return try decodeSplitTerminalAlloc(alloc, raw);
+}
+
+/// The apply-store shard lock keeps the live projection fixed for this probe.
+pub fn observeBatchAdmission(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64) !@import("../../storage/data_raft_projection_wire.zig").BatchAdmission {
+    var probe = try store.beginProbeTxn();
+    defer probe.abort();
+    var observation: @import("../../storage/data_raft_projection_wire.zig").BatchAdmission = .{
+        .protocol_version = try snapshotProtocolVersion(&probe, alloc, group_id),
+    };
+    if (try splitStateAt(&probe, alloc, group_id)) |state| {
+        freeSplitState(alloc, state);
+        observation.split_active = true;
+        return observation;
+    }
+    if (try splitTerminalAt(&probe, alloc, group_id)) |terminal| {
+        defer freeSplitTerminal(alloc, terminal);
+        observation.split_finalized = terminal.outcome == .finalized;
+    }
+    if (try mergeSourceStateAt(&probe, alloc, group_id)) |source| {
+        observation.merge_source_blocked = source.phase != .rolled_back;
+        if (observation.merge_source_blocked) return observation;
+    }
+    observation.merge_receiver = try mergeReceiverStateAt(&probe, alloc, group_id);
+    return observation;
 }
 
 pub fn freeSplitTerminal(alloc: std.mem.Allocator, terminal: AppliedSplitTerminal) void {
@@ -739,11 +776,17 @@ pub fn writeNativeSnapshotPrefixTxn(
     writer: *std.Io.Writer,
     native_size: u64,
     cancelled: ?*const std.atomic.Value(bool),
+    native_range: ?AppliedDataRange,
 ) !void {
     if (native_size == 0) return error.InvalidGroupStateSnapshot;
     if (cancelled) |flag| if (flag.load(.acquire)) return error.SnapshotBuildCancelled;
-    const byte_range = try currentRangeTxn(txn, alloc, group_id);
-    defer range_state.freeRange(alloc, byte_range);
+    const projected = try declaredRangeTxn(txn, alloc, group_id);
+    defer if (projected) |range| range_state.freeRange(alloc, range);
+    if (projected) |range| if (native_range) |expected| {
+        if (!std.mem.eql(u8, range.start, expected.start) or !std.mem.eql(u8, range.end, expected.end))
+            return error.SnapshotRangeMismatch;
+    };
+    const byte_range: AppliedDataRange = projected orelse native_range orelse .{ .start = "", .end = "" };
     try writer.writeAll(group_snapshot_magic);
     try writer.writeByte(group_native_snapshot_version);
     try writeSnapshotBytes(writer, byte_range.start);
@@ -919,6 +962,32 @@ pub const GroupStateSnapshotStream = struct {
         return .{ .encoded = self.encoded, .pos = self.entries_pos };
     }
 
+    pub fn batchProtocolVersion(self: GroupStateSnapshotStream, group_id: u64) !u16 {
+        var it = self.controls();
+        while (try it.next()) |entry| {
+            if (groupControlKind(group_id, entry.key)) |kind| if (kind == .raft_batch_protocol) {
+                if (entry.value.len != 2) return error.InvalidGroupStateSnapshot;
+                return std.mem.readInt(u16, entry.value[0..2], .little);
+            };
+        }
+        return 0;
+    }
+
+    pub fn withMissingNativeBounds(self: GroupStateSnapshotStream, alloc: std.mem.Allocator, bounds: AppliedDataRange) ![]u8 {
+        if (self.native_primary == null or self.byte_range.start.len != 0 or self.byte_range.end.len != 0)
+            return error.SnapshotRangeMismatch;
+        const capacity = try std.math.add(usize, self.encoded.len, try std.math.add(usize, bounds.start.len, bounds.end.len));
+        const encoded = try alloc.alloc(u8, capacity);
+        errdefer alloc.free(encoded);
+        const header = group_snapshot_magic.len + 1;
+        var writer = std.Io.Writer.fixed(encoded);
+        try writer.writeAll(self.encoded[0..header]);
+        try writeSnapshotBytes(&writer, bounds.start);
+        try writeSnapshotBytes(&writer, bounds.end);
+        try writer.writeAll(self.encoded[self.entries_pos..]);
+        return encoded;
+    }
+
     pub fn controls(self: GroupStateSnapshotStream) Iterator {
         return .{ .encoded = self.encoded, .pos = self.controls_pos };
     }
@@ -991,13 +1060,7 @@ pub fn validateGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64,
         snapshot.last_entry_key,
         snapshot.controls(),
     );
-    var controls = snapshot.controls();
-    var native_required = false;
-    while (try controls.next()) |entry| {
-        if (groupControlKind(group_id, entry.key)) |kind| if (kind == .raft_batch_protocol) {
-            native_required = std.mem.readInt(u16, entry.value[0..2], .little) >= data_raft_protocol.batch_native_snapshot_protocol_version;
-        };
-    }
+    const native_required = try snapshot.batchProtocolVersion(group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
     if (native_required != (snapshot.native_primary != null)) return error.InvalidGroupStateSnapshot;
 }
 
@@ -1019,6 +1082,86 @@ pub fn installSnapshotStreamIntoEmptyStore(
     try validateGroupStateSnapshotStream(alloc, group_id, snapshot);
 
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, external_metadata_writes);
+}
+
+/// Fixed managed cohorts carry their primary separately and cannot apply
+/// topology transitions. Restore their projection directly into the private
+/// recipient generation from authenticated frames.
+pub fn stageCohortProjection(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, input: anytype, metadata: []const docstore.KVPair) !void {
+    var magic: [group_snapshot_magic.len]u8 = undefined;
+    try input.read(&magic);
+    if (!std.mem.eql(u8, &magic, group_snapshot_magic) or try input.int(u8) != group_snapshot_version)
+        return error.InvalidGroupStateSnapshot;
+    const start = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+    defer alloc.free(start);
+    const end = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+    defer alloc.free(end);
+    const range: AppliedDataRange = .{ .start = start, .end = end };
+    if (start.len != 0 and end.len != 0 and std.mem.order(u8, start, end) != .lt) return error.InvalidGroupStateSnapshot;
+    var last: ?[]u8 = null;
+    defer if (last) |key| alloc.free(key);
+    var finished = false;
+    while (!finished) {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        var batch_bytes: usize = 0;
+        for (0..128) |_| {
+            switch (try input.int(u8)) {
+                0 => {
+                    finished = true;
+                    break;
+                },
+                1 => {},
+                else => return error.InvalidGroupStateSnapshot,
+            }
+            const row = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+            errdefer alloc.free(row);
+            if (!range.contains(row) or (last != null and std.mem.order(u8, last.?, row) != .lt)) return error.InvalidGroupStateSnapshot;
+            const value = try readCohortBytes(alloc, input, 16 * 1024 * 1024);
+            defer alloc.free(value);
+            const key = try groupDocumentStoreKeyAlloc(alloc, group_id, row);
+            defer alloc.free(key);
+            try txn.put(key, value);
+            if (last) |prior| alloc.free(prior);
+            last = row;
+            batch_bytes += key.len + value.len;
+            if (batch_bytes >= 4 * 1024 * 1024) break;
+        }
+        try txn.commit();
+    }
+    var txn = try store.beginWriteTxn();
+    errdefer txn.abort();
+    const control = try input.int(u8);
+    if (control == 1) {
+        const key = try readCohortBytes(alloc, input, 256);
+        defer alloc.free(key);
+        const value = try readCohortBytes(alloc, input, 2);
+        defer alloc.free(value);
+        const kind = groupControlKind(group_id, key) orelse return error.InvalidGroupStateSnapshot;
+        if (kind != .raft_batch_protocol) return error.InvalidGroupStateSnapshot;
+        try validateGroupControlEntry(alloc, group_id, .{ .key = key, .value = value });
+        if (std.mem.readInt(u16, value[0..2], .little) >= data_raft_protocol.batch_native_snapshot_protocol_version or try input.int(u8) != 0)
+            return error.InvalidGroupStateSnapshot;
+        try txn.put(key, value);
+    } else if (control != 0) return error.InvalidGroupStateSnapshot;
+    try input.finish();
+    const range_key = try groupRangeKeyAlloc(alloc, group_id);
+    defer alloc.free(range_key);
+    const range_value = try range_state.encodeRangeAlloc(alloc, range);
+    defer alloc.free(range_value);
+    try txn.put(range_key, range_value);
+    for (metadata) |entry| try txn.put(entry.key, entry.value);
+    try txn.commit();
+    try store.sync(true);
+}
+
+fn readCohortBytes(alloc: std.mem.Allocator, input: anytype, limit: usize) ![]u8 {
+    const length = try input.int(u32);
+    if (length > limit) return error.InvalidGroupStateSnapshot;
+    const bytes = try alloc.alloc(u8, length);
+    errdefer alloc.free(bytes);
+    try input.read(bytes);
+    return bytes;
 }
 
 /// The source is the verified, unpublished native generation owned by the
@@ -1407,7 +1550,7 @@ fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: App
         .raft_batch_protocol => {
             if (entry.value.len != @sizeOf(u16)) return error.InvalidGroupStateSnapshot;
             const version = std.mem.readInt(u16, entry.value[0..2], .little);
-            if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+            if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
                 return error.InvalidGroupStateSnapshot;
         },
         .split_state => {
@@ -2784,7 +2927,7 @@ fn appendRaftBatchProtocolEffect(
     writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
     deletes: *std.ArrayListUnmanaged([]u8),
 ) !void {
-    if (version == 0 or version > data_raft_protocol.batch_protocol_version)
+    if (version == 0 or version > data_raft_protocol.maximum_decodable_batch_protocol_version)
         return error.InvalidRaftBatchProtocolVersion;
     const current = try currentRaftBatchProtocolVersion(store, alloc, group_id);
     if (version < current) return error.RaftBatchProtocolVersionRegression;
@@ -3707,7 +3850,7 @@ fn groupRangeKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_range:{d}", .{group_id});
 }
 
-fn groupRaftBatchProtocolKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+pub fn groupRaftBatchProtocolKeyAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "\x00\x00__metadata__:data_group_raft_batch_protocol:{d}", .{group_id});
 }
 
@@ -4589,13 +4732,33 @@ test "shard state snapshot v4 requires native authority and projects only verifi
     var output: std.Io.Writer.Allocating = .init(alloc);
     defer output.deinit();
     const native_bytes = "native checkpoint is owned and validated by the install boundary";
-    try writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null);
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 92, &output.writer, native_bytes.len, null, null);
+    try output.writer.writeAll(native_bytes);
+    const legacy = try GroupStateSnapshotStream.init(output.written());
+    const repaired = try legacy.withMissingNativeBounds(alloc, .{ .start = "a", .end = "z" });
+    defer alloc.free(repaired);
+    const repaired_state = try GroupStateSnapshotStream.init(repaired);
+    try std.testing.expectEqualStrings("a", repaired_state.byte_range.start);
+    try std.testing.expectEqualStrings("z", repaired_state.byte_range.end);
+    try std.testing.expectEqualStrings(native_bytes, repaired_state.native_primary.?);
+    try std.testing.expectError(error.SnapshotRangeMismatch, repaired_state.withMissingNativeBounds(alloc, .{ .start = "b", .end = "z" }));
+    output.clearRetainingCapacity();
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 92, &output.writer, native_bytes.len, null, .{ .start = "a", .end = "z" });
+    try output.writer.writeAll(native_bytes);
+    const uninitialized_projection = try GroupStateSnapshotStream.init(output.written());
+    try std.testing.expectEqualStrings("a", uninitialized_projection.byte_range.start);
+    try std.testing.expectEqualStrings("z", uninitialized_projection.byte_range.end);
+    output.clearRetainingCapacity();
+    try std.testing.expectError(error.SnapshotRangeMismatch, writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null, .{ .start = "b", .end = "z" }));
+    try writeNativeSnapshotPrefixTxn(&txn, alloc, 91, &output.writer, native_bytes.len, null, .{ .start = "a", .end = "z" });
     const prefix_length = output.written().len;
     try output.writer.writeAll(native_bytes);
     const encoded = output.written();
     const decoded = try GroupStateSnapshotStream.init(encoded);
     try validateGroupStateSnapshotStream(alloc, 91, decoded);
     try std.testing.expectEqualStrings(native_bytes, decoded.native_primary.?);
+    try std.testing.expectEqualStrings("a", decoded.byte_range.start);
+    try std.testing.expectEqualStrings("z", decoded.byte_range.end);
     var entries = decoded.entries();
     try std.testing.expect((try entries.next()) == null);
     try std.testing.expectError(error.NativeSnapshotRequired, installSnapshotStreamIntoEmptyStore(&target, alloc, 91, decoded, &.{}));

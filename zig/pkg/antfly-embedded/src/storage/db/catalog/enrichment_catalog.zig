@@ -59,6 +59,14 @@ pub const EnrichmentConfig = struct {
 
     /// Older readers reject unknown fields and catalog identities bind the
     /// encoded bytes. Preserve their encoding when no seed mapping is present.
+    /// Restore can carry exact declared document lineage for standalone assets.
+    /// Auxiliary inputs require their own portable evidence before admission.
+    pub fn supportsRestoredLineage(self: EnrichmentConfig) bool {
+        return self.kind == .asset and self.context_sources_json.len != 0 and
+            self.source_artifact_name.len == 0 and self.neighbor_context_json.len == 0 and
+            self.prior_context_json.len == 0 and self.group_source_json.len == 0;
+    }
+
     pub fn jsonStringify(self: EnrichmentConfig, out: *std.json.Stringify) std.json.Stringify.Error!void {
         try out.beginObject();
         inline for (@typeInfo(EnrichmentConfig).@"struct".field_names) |field| {

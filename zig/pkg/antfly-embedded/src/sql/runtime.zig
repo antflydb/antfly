@@ -353,6 +353,29 @@ fn runBound(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog
     return runWithBinding(alloc, arena, backend, compiled, binding, parameters, limits, sink, false);
 }
 
+/// SQL expressions, temporary relations and ordinary columns can contain
+/// plaintext without a managed field binding. Every statement owns its
+/// protected runs and borrows only the host's directory and quota.
+pub fn statementSpill(alloc: std.mem.Allocator, backend: catalog.Backend, limits: Limits) ?@import("spill.zig").Manager {
+    if (limits.spill_bytes == 0) return null;
+    if (backend.spill_manager) |parent| {
+        var child = parent.scoped(alloc);
+        child.max_bytes = @min(child.max_bytes, limits.spill_bytes);
+        return child;
+    }
+    const io = backend.execution_io orelse return null;
+    return .{
+        .alloc = alloc,
+        .io = io,
+        .context = backend.ptr,
+        .checkpoint = backend.vtable.checkpoint,
+        .root = limits.spill_root,
+        .max_bytes = limits.spill_bytes,
+        .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)),
+        .max_record_bytes = limits.retained_bytes,
+    };
+}
+
 fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: catalog.Backend, compiled: *const compiler.Compiled, binding: describe.BoundStatement, parameters: []const Json, limits: Limits, sink: ?RowSink, expressions_prepared: bool) !Output {
     // All statement sources have now been bound and authorized. Transaction
     // providers may establish their immutable cut here, including scalar-only
@@ -361,6 +384,13 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     var statement_backend = backend;
     statement_backend.execution_binding_validator = null;
     statement_backend.parameter_invocation = binding.parameter_invocation;
+    const protected_read = binding.projectsManagedPlaintext();
+    if (protected_read) {
+        const budget = limits.memory_accounting orelse return error.UnsupportedSqlExecution;
+        budget.erase_on_free = true;
+        statement_backend.distributed_join = null;
+    }
+    statement_backend.spill_manager = null;
     var owns_frame = false;
     if (binding.parameter_invocation) |invocation| if (invocation.phase == .binding) {
         try invocation.prepareNativeOrJson(alloc, parameters, limits.parameter_cells, .{ .bytes = limits.retained_bytes, .wire_bytes = limits.retained_bytes, .error_context = backend.error_context, .payload_owner = limits.parameter_owner });
@@ -369,15 +399,12 @@ fn runWithBinding(alloc: std.mem.Allocator, arena: std.mem.Allocator, backend: c
     defer if (owns_frame) binding.parameter_invocation.?.deinitFrame();
     if ((compiled.statement == .select or compiled.statement == .effect_block) and !expressions_prepared) try @import("execution_prepare.zig").validate(alloc, backend, binding);
     const prepared_parameters = if (binding.parameter_invocation) |invocation| try invocation.compatibilityValues(arena) else parameters;
-    var manager: ?@import("spill.zig").Manager = null;
+    var manager = statementSpill(alloc, backend, limits);
     defer if (manager) |*owned| owned.deinit();
-    if (backend.spill_manager == null and limits.spill_bytes != 0) if (backend.execution_io) |io| {
-        manager = .{ .alloc = alloc, .io = io, .context = backend.ptr, .checkpoint = backend.vtable.checkpoint, .root = limits.spill_root, .max_bytes = limits.spill_bytes, .buffer_bytes = @min(4096, @max(128, limits.retained_bytes / 512)), .max_record_bytes = limits.retained_bytes };
-    };
     var attribution = try IndexAttribution.init(arena, binding);
     if (backend.index_attribution) |host| host.bind(host.ptr, attribution.observer());
     defer if (backend.index_attribution) |host| host.bind(host.ptr, null);
-    const context = Context{ .alloc = alloc, .arena = arena, .backend = statement_backend, .binding = binding, .parameters = prepared_parameters, .limits = limits, .spill = backend.spill_manager orelse if (manager) |*owned| owned else null, .sink = sink, .typed_output = sink != null };
+    const context = Context{ .alloc = alloc, .arena = arena, .backend = statement_backend, .binding = binding, .parameters = prepared_parameters, .limits = limits, .spill = if (manager) |*owned| owned else null, .sink = sink, .typed_output = sink != null };
     const stage = if (limits.profile) |profile| try profile.registerStage(@tagName(compiled.statement), if (binding.table) |table| table.physical_name else null) else null;
     const started = if (limits.profile) |profile| profile.now() else null;
     const rows_before = if (limits.profile) |profile| profile.result_rows else 0;
@@ -1046,7 +1073,24 @@ pub const Context = struct {
         complete: bool = true,
         terms: std.ArrayList(catalog.Condition) = .empty,
         primary_key: ?[]const u8 = null,
+        managed_primary_bounds: catalog.Scan.ManagedPrimaryBounds = .{},
         empty: bool = false,
+
+        fn narrowPrimaryInterval(self: *BoundPredicates, op: ast.Comparison, key: []const u8) void {
+            const lower = switch (op) {
+                .gt, .gte => true,
+                .lt, .lte => false,
+                else => return,
+            };
+            const bound = if (lower) &self.managed_primary_bounds.lower else &self.managed_primary_bounds.upper;
+            const stricter_order: std.math.Order = if (lower) .gt else .lt;
+            const inclusive = op == .gte or op == .lte;
+            if (bound.*) |current| {
+                const order = std.mem.order(u8, key, current.key);
+                if (order != stricter_order and !(order == .eq and current.inclusive and !inclusive)) return;
+            }
+            bound.* = .{ .key = key, .inclusive = inclusive };
+        }
     };
 
     pub fn conditions(self: Context, table_def: catalog.Table, predicate: ?*const ast.Predicate) !BoundPredicates {
@@ -1125,6 +1169,12 @@ pub const Context = struct {
         switch (node.*) {
             .comparison => |comparison| {
                 const column = try table_def.column(comparison.field);
+                // Managed bytea operands stay inside the coordinator. The
+                // typed residual runs after decryption and before pagination.
+                if (table_def.managed_relational != null and column.type == .bytea) {
+                    output.complete = false;
+                    return;
+                }
                 // Native condition values cannot carry typed arrays or exact
                 // NUMERIC limbs. Keep these comparisons in the typed residual
                 // instead of interpreting their JSON placeholder as SQL NULL.
@@ -1185,6 +1235,8 @@ pub const Context = struct {
                 }
                 if (std.mem.eql(u8, column.name, "_id")) {
                     if (comparison.op != .eq) {
+                        if (table_def.managed_relational != null)
+                            output.narrowPrimaryInterval(comparison.op, bound_value.string);
                         output.complete = false;
                         return;
                     }
@@ -1208,6 +1260,12 @@ pub const Context = struct {
             },
             .is_null => |test_null| {
                 const column = try table_def.column(test_null.field);
+                // Managed bytea operands stay inside the coordinator. The
+                // typed residual runs after decryption and before pagination.
+                if (table_def.managed_relational != null and column.type == .bytea) {
+                    output.complete = false;
+                    return;
+                }
                 if (table_def.isDocumentVersion(column.name)) {
                     if (!test_null.negated) output.empty = true;
                     return;
@@ -1320,7 +1378,7 @@ pub const Context = struct {
         defer scan_state.deinit();
         const requested_order = if (!self.binding.primary_order and !statement.count_all) try @import("describe.zig").scanOrder(self.arena, self.binding, statement) else &.{};
         const expression_equalities = try self.expressionEqualities(table_def, !self.binding.primary_order and predicates.primary_key == null and !predicates.empty and limit != 0);
-        const scan_request: catalog.Scan = .{ .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
+        const scan_request: catalog.Scan = .{ .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
         var ordered_source = false;
         if (self.backend.vtable.supports_scan_order and requested_order.len != 0 and limit != 0 and !predicates.empty) {
             try scan_state.open(self, table_def, scan_request);
@@ -2588,7 +2646,7 @@ pub const Context = struct {
         // serialization capacity before the statement result is released.
         var commit_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer commit_arena.deinit();
-        return if (committed.len == 0) .committed else if (did_prepare)
+        return if (committed.len == 0 and table.managed_relational == null) .committed else if (did_prepare)
             try (self.backend.vtable.mutate_prepared orelse return error.UnsupportedSqlExecution)(self.backend.ptr, commit_arena.allocator(), self.alloc, table, committed)
         else
             try self.backend.vtable.mutate(self.backend.ptr, commit_arena.allocator(), self.alloc, table, committed);
@@ -2756,7 +2814,12 @@ pub fn encodeStorageDatumTyped(arena: std.mem.Allocator, datum: Datum, column: c
         var context: @import("numeric/value.zig").Context = .{ .alloc = arena, .max_output_bytes = retained_bytes };
         return .{ .string = try @import("numeric/value.zig").format(&context, value.*) };
     }
-    // Unsupported physical domains (currently BYTEA/VOID) and any future
+    if (checked.bytes()) |bytes| {
+        const encoder = std.base64.standard.Encoder;
+        if (bytes.len > retained_bytes or encoder.calcSize(bytes.len) > retained_bytes) return error.SqlProgramLimitExceeded;
+        return .{ .string = encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes) };
+    }
+    // Unsupported physical domains (including VOID) and any future
     // extension must never fall through to their JSON carrier. Existing DDL
     // admission remains unchanged; this boundary cannot manufacture support.
     if (checked.extension_kind != .none) return error.UnsupportedRelationalValueType;
@@ -2764,6 +2827,21 @@ pub fn encodeStorageDatumTyped(arena: std.mem.Allocator, datum: Datum, column: c
     // serialization turn a valid SQL special value into a persisted SQL NULL.
     if (checked.value == .float and !std.math.isFinite(checked.value.float)) return error.SqlNonFiniteScalarStorage;
     return clone(arena, checked.value);
+}
+
+test "pgcrypto ciphertext round trips through a relational blob without text coercion" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const field: catalog.Column = .{ .name = "secret", .path = "secret", .type = .bytea };
+    const binary: @import("bytea_value.zig").Value = .{ .bytes = &.{ 0, 255, 128 } };
+    const stored = try encodeStorageDatum(a, .typedBytes(&binary), field, 4);
+    try std.testing.expectEqualStrings("AP+A", stored.string);
+    const raw = try @import("document_row.zig").declaredCell(a, field, .fromJson(stored));
+    try std.testing.expectEqualSlices(u8, binary.bytes, raw.bytes().?);
+    try std.testing.expectError(error.SqlProgramLimitExceeded, encodeStorageDatum(a, raw, field, 3));
+    try std.testing.expectError(error.SqlInvalidTextRepresentation, @import("document_row.zig").storageBytes(a, .fromJson(.{ .string = "::::" })));
+    try std.testing.expectEqual(Json.null, try encodeStorageDatum(a, .{}, field, 0));
 }
 
 test "SQL scalar floating storage rejects specials without serializing nullable NULLs" {
@@ -7326,6 +7404,37 @@ test "SQL finalized aggregate runtime stops unordered limits after filtering and
     try std.testing.expectError(error.SqlResultTooLarge, execute(a, overflow.backend(), &unbounded, &.{}, .{ .result_rows = 3 }));
     try std.testing.expectEqual(@as(usize, 4), overflow.emitted);
     try std.testing.expectEqual(@as(usize, 1), overflow.closes);
+}
+
+test "managed SQL primary-key bounds intersect without discarding the residual" {
+    const Provider = struct {
+        fn resolve(ptr: *anyopaque, a: std.mem.Allocator, name: ast.Name, action: catalog.Action) !catalog.Table {
+            var table = try TestBackend.resolve(ptr, a, name, action);
+            table.managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 };
+            table.storage_mode = .relational;
+            return table;
+        }
+
+        fn scan(ptr: *anyopaque, a: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const lower = request.managed_primary_bounds.lower orelse return error.TestExpectedEqual;
+            const upper = request.managed_primary_bounds.upper orelse return error.TestExpectedEqual;
+            try std.testing.expectEqualStrings("2", lower.key);
+            try std.testing.expectEqualStrings("5", upper.key);
+            try std.testing.expect(!lower.inclusive and !upper.inclusive);
+            return TestBackend.scan(ptr, a, table, request);
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: TestBackend = .{ .row_count = 7 };
+    var backend = fixture.iface();
+    backend.vtable = &.{ .resolve = Provider.resolve, .scan = Provider.scan, .mutate = TestBackend.mutate, .checkpoint = TestBackend.checkpoint };
+    var compiled = try compiler.compile(a, "SELECT _id FROM things WHERE _id >= '1' AND _id > '2' AND _id >= '2' AND _id <= '5' AND _id < '5'", .{});
+    defer compiled.deinit();
+    var result = try execute(a, backend, &compiled, &.{}, .{});
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.output.rows.len);
+    try std.testing.expectEqualStrings("3", result.output.rows[0][0].string);
+    try std.testing.expectEqualStrings("4", result.output.rows[1][0].string);
 }
 
 test "SQL filtered LIMIT hints require a complete bound predicate and remain advisory" {

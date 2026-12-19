@@ -583,6 +583,7 @@ const LookupOptions = struct {
     table_name: ?[]const u8 = null,
     key: ?[]const u8 = null,
     read_consistency: ?[]const u8 = null,
+    decrypt: bool = false,
 };
 
 const LookupParseIssue = union(enum) {
@@ -611,6 +612,9 @@ fn parseLookupOptions(iterator: std.process.Args.Iterator) LookupParseResult {
                 return .{ .issue = .{ .invalid_read_consistency = value } };
             }
             options.read_consistency = value;
+        } else if (std.mem.eql(u8, arg, "--decrypt")) {
+            if (options.decrypt) return .{ .issue = .{ .duplicate = arg } };
+            options.decrypt = true;
         } else {
             return .{ .issue = .{ .unknown = arg } };
         }
@@ -636,7 +640,7 @@ pub fn lookup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.A
     const tbl = options.table_name orelse cli.argumentError("--table is required", .{});
     const k = options.key orelse cli.argumentError("--key is required", .{});
 
-    var resp = try client.lookupKey(tbl, k, .{ .consistency = options.read_consistency });
+    var resp = try client.lookupKey(tbl, k, .{ .consistency = options.read_consistency, .decrypt = if (options.decrypt) "true" else null });
     defer resp.deinit();
     cli.expectHttpSuccess(resp);
     cli.output.context = .{ .scope = .lookup, .execution = .complete };
@@ -664,11 +668,12 @@ fn writeQueryResult(allocator: std.mem.Allocator, io: std.Io, value: antfly_clie
     if (failed) return error.PartialQueryExecution;
 }
 
-test "lookup parser accepts read consistency and rejects invalid options" {
-    var valid_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--read-consistency", "stale" };
+test "lookup parser accepts read consistency and decryption and rejects invalid options" {
+    var valid_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--read-consistency", "stale", "--decrypt" };
     const valid = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = valid_argv[0..] }));
     try std.testing.expectEqualStrings("doc:a", valid.value.key.?);
     try std.testing.expectEqualStrings("stale", valid.value.read_consistency.?);
+    try std.testing.expect(valid.value.decrypt);
 
     var unknown_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--typo" };
     const unknown = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = unknown_argv[0..] }));

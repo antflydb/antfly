@@ -53,6 +53,7 @@ const PersistedApiKey = struct {
 pub const StorageUserStore = struct {
     alloc: Allocator,
     store: backend_erased.NamespaceStore,
+    policy_store: backend_erased.NamespaceStore,
 
     const iface_vtable: user_manager.UserStore.VTable = .{
         .load_users = loadUsers,
@@ -65,7 +66,14 @@ pub const StorageUserStore = struct {
     };
 
     pub fn init(alloc: Allocator, store: backend_erased.NamespaceStore) StorageUserStore {
-        return .{ .alloc = alloc, .store = store };
+        return initWithPolicyStore(alloc, store, store);
+    }
+
+    /// Borrow both handles for the lifetime of the user manager. Kernel
+    /// clients grant each handle access to exactly one namespace. The seed
+    /// capture lease keeps users and policies consistent across both reads.
+    pub fn initWithPolicyStore(alloc: Allocator, store: backend_erased.NamespaceStore, policy_store: backend_erased.NamespaceStore) StorageUserStore {
+        return .{ .alloc = alloc, .store = store, .policy_store = policy_store };
     }
 
     pub fn iface(self: *StorageUserStore) user_manager.UserStore {
@@ -232,7 +240,7 @@ pub const StorageUserStore = struct {
 
     fn exportPortableSeed(ptr: *anyopaque, alloc: Allocator, generation: []const u8) ![]u8 {
         const self: *StorageUserStore = @ptrCast(@alignCast(ptr));
-        return try exportPortableSeedFromStore(alloc, &self.store, generation);
+        return try exportPortableSeedFromStores(alloc, &self.store, &self.policy_store, generation);
     }
 };
 
@@ -261,26 +269,26 @@ const OwnedPortableSeedEntry = struct {
     }
 };
 
-fn exportPortableSeedFromStore(alloc: Allocator, store: *backend_erased.NamespaceStore, generation: []const u8) ![]u8 {
+fn exportPortableSeedFromStores(alloc: Allocator, users: *backend_erased.NamespaceStore, policies: *backend_erased.NamespaceStore, generation: []const u8) ![]u8 {
     if (generation.len == 0) return error.InvalidPortableAuthSeedGeneration;
     var entries = std.ArrayList(OwnedPortableSeedEntry).empty;
     defer {
         for (entries.items) |*entry| entry.deinit(alloc);
         entries.deinit(alloc);
     }
-    const namespaces = [_]struct { name: []const u8, namespace: backend_types.Namespace }{
-        .{ .name = users_namespace.name.?, .namespace = users_namespace },
-        .{ .name = casbin_namespace.name.?, .namespace = casbin_namespace },
+    const namespaces = [_]struct { store: *backend_erased.NamespaceStore, namespace: backend_types.Namespace }{
+        .{ .store = users, .namespace = users_namespace },
+        .{ .store = policies, .namespace = casbin_namespace },
     };
     for (namespaces) |item| {
-        var txn = try store.beginRead();
+        var txn = try item.store.beginRead();
         defer txn.abort();
         var cursor = try txn.openCursor(item.namespace);
         defer cursor.close();
         var next = try cursor.first();
         while (next) |entry| : (next = try cursor.next()) {
             try entries.append(alloc, .{
-                .namespace = try alloc.dupe(u8, item.name),
+                .namespace = try alloc.dupe(u8, item.namespace.name.?),
                 .key_base64 = try encodeBase64(alloc, entry.key),
                 .value_base64 = try encodeBase64(alloc, entry.value),
             });
@@ -698,13 +706,28 @@ test "storage-backed user store and casbin adapter persist usermgr state" {
 }
 
 test "portable auth seed preserves credentials policies roles filters and api keys" {
+    try checkPortableAuthSeed(false);
+}
+
+test "portable auth seed reads policies from the separate kernel policy store" {
+    try checkPortableAuthSeed(true);
+}
+
+fn checkPortableAuthSeed(split: bool) !void {
     const alloc = std.testing.allocator;
     var source_backend = lsm_backend.Backend.init(alloc, .{ .flush_threshold = 1 });
     defer source_backend.close();
     var source_runtime = try source_backend.runtimeNamespaceStore(alloc);
     defer source_runtime.deinit();
-    var source_users = StorageUserStore.init(alloc, source_runtime);
-    var source_casbin = StorageCasbinAdapter.init(alloc, source_runtime);
+    var policy_backend = lsm_backend.Backend.init(alloc, .{ .flush_threshold = 1 });
+    defer policy_backend.close();
+    var policy_runtime = try policy_backend.runtimeNamespaceStore(alloc);
+    defer policy_runtime.deinit();
+    var source_users = if (split)
+        StorageUserStore.initWithPolicyStore(alloc, source_runtime, policy_runtime)
+    else
+        StorageUserStore.init(alloc, source_runtime);
+    var source_casbin = StorageCasbinAdapter.init(alloc, if (split) policy_runtime else source_runtime);
     var source = try user_manager.UserManager.init(
         alloc,
         source_users.iface(),

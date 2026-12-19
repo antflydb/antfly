@@ -30,6 +30,7 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
         started: bool = false,
         stopping: std.atomic.Value(bool) = .init(false),
         failure: std.atomic.Value(u16) = .init(0),
+        snapshot_voters: std.atomic.Value(u16) = .init(0),
         scheduler: ?*Scheduler = null,
         polls: [voter_count]Poll = undefined,
 
@@ -175,12 +176,27 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             if (failure != 0) return @errorFromInt(failure);
         }
 
+        pub fn hasSnapshotHint(self: *const Self) bool {
+            return self.snapshot_voters.load(.acquire) != 0;
+        }
+
+        pub fn takeSnapshotHint(self: *Self) ?usize {
+            const hints = self.snapshot_voters.load(.acquire);
+            if (hints == 0) return null;
+            const voter = @ctz(hints);
+            _ = self.snapshot_voters.fetchAnd(~(@as(u16, 1) << @intCast(voter)), .acq_rel);
+            return voter;
+        }
+
         fn follow(self: *Self, voter: usize) ?Peer.FollowStatus {
             if (self.failure.load(.acquire) != 0) return null;
-            return self.peer.followUntil(voter, self.sink, self.entry_budget, &self.stopping) catch |err| {
+            const status = self.peer.followUntil(voter, self.sink, self.entry_budget, &self.stopping) catch |err| {
                 if (err != error.Canceled) _ = self.failure.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
                 return null;
             };
+            if (status == .snapshot_required)
+                _ = self.snapshot_voters.fetchOr(@as(u16, 1) << @intCast(voter), .release);
+            return status;
         }
 
         fn drive(self: *Self, voter: usize) void {
@@ -190,7 +206,7 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                 switch (status) {
                     .sealed => return,
                     .more => continue,
-                    .idle, .unavailable => self.peer.io.sleep(.fromMilliseconds(self.idle_ms), .awake) catch return,
+                    .idle, .unavailable, .snapshot_required => self.peer.io.sleep(.fromMilliseconds(self.idle_ms), .awake) catch return,
                 }
             }
         }
@@ -201,7 +217,7 @@ test "QuePaxa scheduled followers share bounded executor capacity across shards"
     const Counts = [3]std.atomic.Value(u8);
     const Peer = struct {
         pub const Config = struct { endpoints: [3][]const u8 };
-        pub const FollowStatus = enum { idle, more, unavailable, sealed };
+        pub const FollowStatus = enum { idle, more, unavailable, sealed, snapshot_required };
         io: std.Io,
 
         fn followUntil(_: *@This(), voter: usize, seen: *Counts, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {

@@ -1863,6 +1863,8 @@ pub const LakeCacheConfig = struct {
     enabled: ?bool = null,
     /// Defaults to cache/lake-ranges beneath local storage, or the Lite file directory.
     root: ?[]const u8 = null,
+    /// Absolute path to a dedicated wrapping keyring for encrypted disk entries. Protected nodes without this setting use memory and source reads only.
+    keyring_path: ?[]const u8 = null,
     max_memory_bytes: ?i64 = null,
     max_disk_bytes: ?i64 = null,
     max_entries: ?i64 = null,
@@ -1875,6 +1877,7 @@ pub const LakeCacheConfig = struct {
     pub const openApiFieldMetadata = .{
         .{ "enabled", "enabled", true },
         .{ "root", "root", true },
+        .{ "keyring_path", "keyring_path", true },
         .{ "max_memory_bytes", "max_memory_bytes", true },
         .{ "max_disk_bytes", "max_disk_bytes", true },
         .{ "max_entries", "max_entries", true },
@@ -1899,6 +1902,10 @@ pub const LakeCacheConfig = struct {
         }
         if (self.root) |value| {
             try jw.objectField("root");
+            try jw.write(value);
+        }
+        if (self.keyring_path) |value| {
+            try jw.objectField("keyring_path");
             try jw.write(value);
         }
         if (self.max_memory_bytes) |value| {
@@ -1934,11 +1941,14 @@ pub const LiteStorageConfig = struct {
     path: []const u8,
     /// Synchronize committed Lite state before acknowledging it.
     fsync: ?bool = null,
+    /// Trusted path to the wrapping keyring for the encrypted Lite file.
+    file_keyring: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "path", "path", false },
         .{ "fsync", "fsync", true },
+        .{ "file_keyring", "file_keyring", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1957,6 +1967,10 @@ pub const LiteStorageConfig = struct {
             try jw.objectField("fsync");
             try jw.write(value);
         }
+        if (self.file_keyring) |value| {
+            try jw.objectField("file_keyring");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -1964,10 +1978,25 @@ pub const LiteStorageConfig = struct {
 pub const LocalStorageConfig = struct {
     /// Root directory for all antfly data storage. Defaults to 'antflydb'.
     base_dir: ?[]const u8 = null,
+    /// Absolute directory on this node for primary encryption policy keyrings. Each operator-provisioned file is named with its 32-character lowercase hexadecimal policy ID and the .json suffix.
+    primary_keyring_dir: ?[]const u8 = null,
+    /// Absolute directory for portable data-Raft snapshot keyrings shared by authorized replicas. The filename is the 32-character lowercase hexadecimal primary policy ID followed by .json.
+    snapshot_keyring_dir: ?[]const u8 = null,
+    /// Absolute path to this data node's managed-field wrapping keyring. Requires primary_keyring_dir and managed_operator_secret_file.
+    managed_field_keyring: ?[]const u8 = null,
+    /// Absolute path to a local file containing the exact operator-secret bytes for managed range enrollment. Requires managed_field_keyring.
+    managed_operator_secret_file: ?[]const u8 = null,
+    /// Absolute path to the separate managed row-grant secret. Configure the same secret on API servers that issue grants and data nodes that verify them. Metadata-only API servers can load it independently of the field keyring and enrollment operator secret.
+    managed_grant_secret_file: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "base_dir", "base_dir", true },
+        .{ "primary_keyring_dir", "primary_keyring_dir", true },
+        .{ "snapshot_keyring_dir", "snapshot_keyring_dir", true },
+        .{ "managed_field_keyring", "managed_field_keyring", true },
+        .{ "managed_operator_secret_file", "managed_operator_secret_file", true },
+        .{ "managed_grant_secret_file", "managed_grant_secret_file", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1982,6 +2011,26 @@ pub const LocalStorageConfig = struct {
         try jw.beginObject();
         if (self.base_dir) |value| {
             try jw.objectField("base_dir");
+            try jw.write(value);
+        }
+        if (self.primary_keyring_dir) |value| {
+            try jw.objectField("primary_keyring_dir");
+            try jw.write(value);
+        }
+        if (self.snapshot_keyring_dir) |value| {
+            try jw.objectField("snapshot_keyring_dir");
+            try jw.write(value);
+        }
+        if (self.managed_field_keyring) |value| {
+            try jw.objectField("managed_field_keyring");
+            try jw.write(value);
+        }
+        if (self.managed_operator_secret_file) |value| {
+            try jw.objectField("managed_operator_secret_file");
+            try jw.write(value);
+        }
+        if (self.managed_grant_secret_file) |value| {
+            try jw.objectField("managed_grant_secret_file");
             try jw.write(value);
         }
         try jw.endObject();
@@ -2448,6 +2497,8 @@ pub const S3ExternalIoConfig = struct {
     /// S3-compatible endpoint override.
     endpoint: ?[]const u8 = null,
     region: ?[]const u8 = null,
+    /// KMS key to request for all object writes through this connection. Use HTTPS and a full key ARN for cross-account writes.
+    sse_kms_key_id: ?[]const u8 = null,
     addressing_style: ?[]const u8 = null,
     bucket_provisioning: ?[]const u8 = null,
     buckets: []const []const u8,
@@ -2460,6 +2511,7 @@ pub const S3ExternalIoConfig = struct {
         .{ "protocol", "protocol", false },
         .{ "endpoint", "endpoint", true },
         .{ "region", "region", true },
+        .{ "sse_kms_key_id", "sse_kms_key_id", true },
         .{ "addressing_style", "addressing_style", true },
         .{ "bucket_provisioning", "bucket_provisioning", true },
         .{ "buckets", "buckets", false },
@@ -2486,6 +2538,10 @@ pub const S3ExternalIoConfig = struct {
         }
         if (self.region) |value| {
             try jw.objectField("region");
+            try jw.write(value);
+        }
+        if (self.sse_kms_key_id) |value| {
+            try jw.objectField("sse_kms_key_id");
             try jw.write(value);
         }
         if (self.addressing_style) |value| {
@@ -2565,6 +2621,8 @@ pub const SecretsConfig = struct {
 
 /// Tagged storage-engine configuration. Engine is required and exactly the matching engine member must be present.
 pub const StorageConfig = struct {
+    /// Require authenticated pages for the configured filesystem artifact connection. Provision its root and prefix once before startup.
+    artifact_protection: ?std.json.Value = null,
     /// Shared Antfly-owned artifact storage, independent of the primary storage engine. Native remote-table index generations use this location. Connection and bucket are required when configured; the connection must have storage.primary capability. Distributed serving requires shared storage. Standalone deployments may use the local storage directory when this location is absent.
     artifacts: ?std.json.Value = null,
     engine: StorageEngine,
@@ -2574,6 +2632,7 @@ pub const StorageConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "artifact_protection", "artifact_protection", true },
         .{ "artifacts", "artifacts", true },
         .{ "engine", "engine", true },
         .{ "lite", "lite", true },
@@ -2591,6 +2650,10 @@ pub const StorageConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.artifact_protection) |value| {
+            try jw.objectField("artifact_protection");
+            try jw.write(value);
+        }
         if (self.artifacts) |value| {
             try jw.objectField("artifacts");
             try jw.write(value);

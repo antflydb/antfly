@@ -62,6 +62,7 @@ pub const StoreObservation = struct {
 pub const RepairQuery = struct {
     after: ?[]const u8 = null,
     failures: []const StoreObservation = &.{},
+    rebalance: bool = false,
 };
 
 pub const ProbePage = struct {

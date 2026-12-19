@@ -15,7 +15,7 @@
 
 //! Mount a durable catalog replica on a metadata peer listener.
 const catalog = @import("quepaxa_catalog.zig");
-const topology_protocol = @import("topology_protocol.zig");
+const ProofPolicy = @import("hybrid_proof.zig").Policy;
 const replica = @import("quepaxa_replica_host.zig");
 const incarnation = @import("antfly_local_sources").metadata_incarnation;
 
@@ -26,6 +26,8 @@ pub const Profile = struct {
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,
+    /// Enable after the data voters run executables with five-voter shard hosting.
+    five_voter_shards: bool = false,
     reconcile_successors: bool = false,
     /// Discover and reserve replacements for committed drain/offline records.
     repair_placements: bool = false,
@@ -45,7 +47,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = topology_protocol.quepaxa_online_merge_work_version;
+    pub const decoder_version = @import("topology_protocol.zig").parent_boot_loss_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };
@@ -56,4 +58,18 @@ pub fn Host(comptime voters: usize) type {
 
 fn activateCatalog(host: anytype) !void {
     try host.voter.catalog.activate();
+}
+
+test "QuePaxa proof decoder advertisement matches catalog admission" {
+    const testing = @import("std").testing;
+    const expected = @import("topology_protocol.zig").parent_boot_loss_version;
+    try testing.expectEqual(expected, Application.decoder_version);
+    for (ProofPolicy.enrollment_versions) |version| {
+        const admitted = catalog.catalogDecoderVersion(version);
+        if (version == ProofPolicy.sql_binding.version() or version == ProofPolicy.native_initial_child.version()) {
+            try testing.expectEqual(@as(?u16, version), admitted);
+        } else {
+            try testing.expectEqual(@as(?u16, null), admitted);
+        }
+    }
 }

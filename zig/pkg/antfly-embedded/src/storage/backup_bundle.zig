@@ -24,7 +24,11 @@ const std = @import("std");
 const Crc32 = @import("antfly_hash").Crc32;
 
 pub const manifest_schema_version: u32 = 1;
-pub const afb_reader_version: u32 = 8;
+pub const portable_shards_reader_version: u32 = 9;
+pub const context_audience_source_copy_reader_version: u32 = 10;
+pub const context_audience_restore_reader_version: u32 = 11;
+pub const artifact_lineage_reader_version: u32 = 12;
+pub const afb_reader_version = artifact_lineage_reader_version;
 pub const base_afb_reader_version: u32 = 2;
 pub const source_generation_admission_reader_version: u32 = 3;
 pub const source_proof_reader_version: u32 = 5;
@@ -40,7 +44,7 @@ pub const native_chunk_target_bytes: usize = 4 * 1024 * 1024;
 pub const trailer_magic = [8]u8{ 'A', 'F', 'B', '2', 'I', 'D', 'X', '\n' };
 pub const trailer_size: usize = 32;
 
-pub const Representation = enum { portable, native };
+pub const Representation = enum { portable, native, portable_shards };
 pub const SnapshotMode = enum { full, delta };
 pub const Compression = enum { none, zstd };
 
@@ -153,8 +157,13 @@ pub fn parseManifest(alloc: std.mem.Allocator, encoded: []const u8) !ParsedManif
 pub fn validateManifest(manifest: Manifest) !void {
     if (manifest.schema_version != manifest_schema_version) return error.UnsupportedBackupManifestVersion;
     if (manifest.compatibility.min_afb_reader > afb_reader_version) return error.UnsupportedBackupManifestVersion;
+    if (manifest.representation == .portable_shards and (manifest.compatibility.min_afb_reader < portable_shards_reader_version or
+        manifest.mode != .full or manifest.backup_id.len == 0 or manifest.objects.len < 3))
+        return error.InvalidBackupManifest;
     for (manifest.objects) |object| {
         if (std.mem.eql(u8, object.role, "graph_relationship_batch") and manifest.compatibility.min_afb_reader < relationship_reader_version)
+            return error.InvalidBackupManifest;
+        if (std.mem.eql(u8, object.role, "artifact_lineage_batch") and manifest.compatibility.min_afb_reader < artifact_lineage_reader_version)
             return error.InvalidBackupManifest;
     }
     if ((manifest.backup_id.len == 0) != (manifest.table_name.len == 0) or
@@ -235,6 +244,22 @@ pub fn findBlob(blobs: []const BlobDescriptor, digest: []const u8) ?*const BlobD
 pub fn blobIndex(blobs: []const BlobDescriptor, digest: []const u8) ?usize {
     const found = findBlob(blobs, digest) orelse return null;
     return (@intFromPtr(found) - @intFromPtr(blobs.ptr)) / @sizeOf(BlobDescriptor);
+}
+
+pub fn objectLowerBound(objects: []const ObjectDescriptor, path: []const u8) usize {
+    var low: usize = 0;
+    var high = objects.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (std.mem.lessThan(u8, objects[mid].logical_path, path)) low = mid + 1 else high = mid;
+    }
+    return low;
+}
+
+pub fn findObject(objects: []const ObjectDescriptor, path: []const u8) ?ObjectDescriptor {
+    const at = objectLowerBound(objects, path);
+    if (at == objects.len or !std.mem.eql(u8, objects[at].logical_path, path)) return null;
+    return objects[at];
 }
 
 /// Validates payload capabilities implemented by the current reader. Schema
@@ -605,5 +630,13 @@ test "AFB2 relationship inventory requires reader version three" {
     try std.testing.expectError(error.UnsupportedBackupManifestVersion, validateManifest(.{
         .representation = .portable,
         .compatibility = .{ .min_afb_reader = afb_reader_version + 1 },
+    }));
+}
+
+test "AFB2 artifact lineage inventory requires the lineage reader" {
+    try std.testing.expectError(error.InvalidBackupManifest, validateManifest(.{
+        .representation = .portable,
+        .compatibility = .{ .min_afb_reader = context_audience_restore_reader_version },
+        .objects = &.{.{ .logical_path = "lineage", .role = "artifact_lineage_batch", .size_bytes = 1, .sha256 = "" }},
     }));
 }

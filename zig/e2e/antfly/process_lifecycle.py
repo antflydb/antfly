@@ -21,10 +21,37 @@ remain separate, bounded operations. Callers retain listener leases until this
 function returns and stop dependent roles in their established order.
 """
 
+import re
 import signal
 import subprocess
 import time
 from collections.abc import Sequence
+from pathlib import Path
+
+
+_METADATA_WORK = re.compile(
+    r"QuePaxa metadata work (?:assigned node=(?P<node>\d+) generation=(?P<assigned>\d+)"
+    r"|suspended generation=(?P<suspended>\d+))"
+)
+
+
+def quepaxa_metadata_worker(
+    log_paths: Sequence[Path], processes: Sequence[subprocess.Popen]
+) -> int | None:
+    """Identify the live worker from its last committed assignment."""
+    newest = 0
+    owner = None
+    for index, path in enumerate(log_paths):
+        for event in _METADATA_WORK.finditer(path.read_text()):
+            generation = int(event["assigned"] or event["suspended"])
+            if generation < newest:
+                continue
+            if event["assigned"] and int(event["node"]) == index + 1:
+                owner = index if processes[index].poll() is None else None
+            elif generation > newest or owner == index:
+                owner = None
+            newest = generation
+    return owner
 
 
 def stop_processes(processes: Sequence[subprocess.Popen], *, grace_s=10.0, kill_s=5.0):

@@ -21,6 +21,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const data_format = @import("../../common/data_format.zig");
+const seed_files = @import("seed_files.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const raft_catalog = @import("../../raft/storage/catalog.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -159,7 +160,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         defer alloc.free(source_path);
         const metadata_store_root = try std.fs.path.join(alloc, &.{ metadata_root, "local-state" });
         defer alloc.free(metadata_store_root);
-        var metadata_store = try @import("../../metadata/storage/raft_apply_store.zig").RaftApplyStore.init(alloc, .{ .root_dir = metadata_store_root });
+        var metadata_store = try @import("../../metadata/storage/apply_store.zig").ApplyStore.init(alloc, .{ .root_dir = metadata_store_root });
         defer metadata_store.deinit();
         try metadata_store.importHotStandbyCheckpoint(io, source_path, artifact.size_bytes);
         try verifyStandaloneMetadataTopology(alloc, &metadata_store, parsed.value);
@@ -286,7 +287,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         const relative = artifact.path["extensions/".len..];
         const destination = try std.fs.path.join(alloc, &.{ extension_root, relative });
         defer alloc.free(destination);
-        try copyFileDurably(io, source, destination);
+        try seed_files.copy(io, source, destination);
     }
 
     try fs_paths.syncDirPortable(io, request.live_installing_root);
@@ -517,7 +518,7 @@ fn policyInstallSnapshotsEqual(
     return std.mem.eql(u8, actual_json, expected_json);
 }
 
-fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../metadata/storage/raft_apply_store.zig").RaftApplyStore, topology: Topology) !void {
+fn verifyStandaloneMetadataTopology(alloc: Allocator, store: *@import("../../metadata/storage/apply_store.zig").ApplyStore, topology: Topology) !void {
     const manager = @import("../../metadata/table_manager.zig");
     const group_id = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     if (try store.standaloneRevision() != topology.catalog.epoch) return error.SeedMetadataTopologyMismatch;
@@ -771,18 +772,10 @@ fn fileSha256HexAlloc(alloc: Allocator, io: std.Io, path: []const u8) ![]u8 {
     return encoded;
 }
 
-fn copyFileDurably(io: std.Io, source: []const u8, destination: []const u8) !void {
-    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), source, std.Io.Dir.cwd(), destination, io, .{
-        .make_path = true,
-        .replace = false,
-    });
-    try fs_paths.syncFileAndParentPortable(io, destination);
-}
-
 fn writeNewFileDurably(io: std.Io, path: []const u8, body: []const u8) !void {
     const parent = std.fs.path.dirname(path) orelse return error.InvalidMaterializedPath;
     try fs_paths.createDirPathPortable(io, parent);
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = seed_files.permissions });
     defer file.close(io);
     try file.writeStreamingAll(io, body);
     try file.sync(io);

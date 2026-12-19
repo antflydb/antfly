@@ -244,6 +244,7 @@ pub const Command = struct {
     generation_handoff_seal: ?GenerationHandoffSeal = null,
     generation_handoff_install: ?GenerationHandoffInstall = null,
     child_generation_reference_coverage_required: bool = false,
+    remote_parent_loss: bool = false,
     child_reference_coverage_ready: bool = false,
     /// Set only by the metadata-authenticated whole-table deletion adapter.
     /// This permits fencing and retire-only control under a stable row policy;
@@ -276,6 +277,7 @@ pub const Command = struct {
         if (comptime std.mem.eql(u8, name, "document_schema_digest")) return self.document_schema_digest == null;
         if (comptime std.mem.eql(u8, name, "sql_drop_control")) return !self.sql_drop_control;
         if (comptime std.mem.eql(u8, name, "child_generation_reference_coverage_required")) return !self.child_generation_reference_coverage_required;
+        if (comptime std.mem.eql(u8, name, "remote_parent_loss")) return !self.remote_parent_loss;
         if (comptime std.mem.eql(u8, name, "child_reference_coverage_ready")) return !self.child_reference_coverage_ready;
         return false;
     }

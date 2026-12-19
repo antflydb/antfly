@@ -53,6 +53,7 @@ pub const TableInfo = struct {
     table_id: u64,
     name: []const u8,
     indexes_json: []const u8,
+    primary_text_index: ?[]const u8 = null,
 };
 
 pub fn findByName(tables: []const TableInfo, name: []const u8) ?TableInfo {
@@ -302,6 +303,9 @@ pub const Primitives = struct {
     /// on another node (cross-group delivery).
     propose_fn: *const fn (ptr: *anyopaque, alloc: Allocator, group_id: u64, table_name: []const u8, command: command_mod.Command, remote: bool) anyerror!void,
     is_leader_fn: *const fn (ptr: *anyopaque, group_id: u64) bool,
+    artifact_inputs_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
+    row_evidence_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
+    inherited_rows_ready_fn: ?*const fn (ptr: *anyopaque, group_id: u64) anyerror!bool = null,
     /// Every group of a table.
     groups_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8) anyerror![]const u64,
     /// The group owning `key` in `table_name`.
@@ -310,6 +314,8 @@ pub const Primitives = struct {
     tables_fn: *const fn (ptr: *anyopaque, a: Allocator) anyerror![]const TableInfo,
     reads_fn: *const fn (ptr: *anyopaque) table_reads.TableReadSource,
     collect: CollectEnrichments,
+    /// Resolve the physical table and optional filter index in one catalog snapshot.
+    query_table_fn: ?*const fn (*anyopaque, Allocator, u64, bool) anyerror!TableInfo = null,
     /// Parses a public QueryRequest body for routed execution.
     parse_query_fn: *const fn (ptr: *anyopaque, alloc: Allocator, table_name: []const u8, body: []const u8) anyerror!db_types.SearchRequest,
     /// Runs a bound Cypher or SQL context request for the dependent table
@@ -425,6 +431,16 @@ pub const Host = struct {
                 return alloc.dupe(u8, "");
             },
             .is_leader => return alloc.dupe(u8, if (p.is_leader_fn(p.ptr, group_id)) "1" else "0"),
+            .artifact_inputs_ready, .row_evidence_ready, .inherited_rows_ready => {
+                const check = switch (op) {
+                    .artifact_inputs_ready => p.artifact_inputs_ready_fn,
+                    .row_evidence_ready => p.row_evidence_ready_fn,
+                    .inherited_rows_ready => p.inherited_rows_ready_fn,
+                    else => unreachable,
+                };
+                const ready = if (check) |f| try f(p.ptr, group_id) else false;
+                return alloc.dupe(u8, if (ready) "1" else "0");
+            },
             .deliver => {
                 // One call carries a batch of notices for one dependent table
                 // (`notices`, at most one inbox command's worth) or a single
@@ -481,20 +497,30 @@ pub const Host = struct {
                 const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "edges", .key = body.node, .graph_index = body.graph_index, .edge_types = body.edge_types, .direction = body.direction, .limit = body.limit, .include_generated = body.include_generated } }, .{});
                 return self.groupRead(alloc, a, name, body.node, read);
             },
-            .artifacts => {
+            .artifacts, .artifact_inputs, .artifact_input_row_evidence => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, key: []const u8, names: []const []const u8 }, a, request, .{ .allocate = .alloc_always });
                 const name = try self.tableName(a, body.table, table_name);
-                const read = try std.json.Stringify.valueAlloc(a, .{ .mode = "context_read", .context = .{ .op = "artifacts", .key = body.key, .names = body.names } }, .{});
+                const read = try std.json.Stringify.valueAlloc(a, .{
+                    .mode = "context_read",
+                    .context = .{ .op = @tagName(op), .key = body.key, .names = body.names },
+                }, .{});
                 return self.groupRead(alloc, a, name, body.key, read);
             },
             .request => {
                 const body = try std.json.parseFromSliceLeaky(struct { table: []const u8, request: []const u8, k: u32 }, a, request, .{ .allocate = .alloc_always });
-                const name = try self.tableName(a, body.table, table_name);
+                const shape = try std.json.parseFromSliceLeaky(std.json.Value, a, body.request, .{});
+                if (shape != .object) return error.InvalidQueryRequest;
+                const filtered = shape.object.contains("full_text_index") and shape.object.contains("filter_query");
+                const source: ?TableInfo = if (body.table.len == 0) null else if (p.query_table_fn) |lookup|
+                    try lookup(p.ptr, a, parseIdentity(body.table) orelse return error.ContextSourceTableUnavailable, filtered)
+                else
+                    findByIdentity(try p.tables_fn(p.ptr, a), body.table) orelse return error.ContextSourceTableUnavailable;
+                const name = if (source) |table| table.name else table_name;
                 // A Cypher source's members are the source table's nodes the
                 // statement returns; a SQL source's are the rows its `_id`
                 // column names. Both hydrate like graph results.
-                const cypher = ctx.cypherRequest(a, body.request);
-                if (cypher or ctx.sqlRequest(a, body.request)) {
+                const cypher = ctx.cypherRequestValue(shape.object);
+                if (cypher or ctx.sqlRequestValue(shape.object)) {
                     const statement_fn = p.statement_fn orelse return error.ContextSearchUnavailable;
                     const owner = findByName(try p.tables_fn(p.ptr, a), table_name) orelse return error.ContextSourceTableUnavailable;
                     const result = try statement_fn(p.ptr, a, owner.table_id, body.request);
@@ -505,17 +531,18 @@ pub const Host = struct {
                 var req = try p.parse_query_fn(p.ptr, a, name, body.request);
                 req.include_stored = true;
                 req.include_all_fields = true;
+                const primary_table_id = if (source) |table| try bindRankedPrimary(a, table, shape, &req) else null;
                 if (req.limit == 0 or req.limit > body.k) req.limit = body.k;
                 const response = (try p.reads_fn(p.ptr).query(alloc, name, req, .read_index)) orelse return error.ContextSearchUnavailable;
                 defer alloc.free(response.json);
                 // A graph-only request's members are its graph results' nodes,
                 // hydrated through the routed read fence in exact-ID batches.
-                if (ctx.graphOnlyRequest(a, body.request)) {
+                if (ctx.graphOnlyRequestValue(shape.object)) {
                     const keys = try graphResultKeysAlloc(a, response.json, body.k);
                     const rows = try hydrateRows(p, alloc, a, name, keys);
                     return host_json.encodePageAlloc(alloc, rows, true);
                 }
-                return hitsPageAlloc(alloc, a, response.json);
+                return hitsPageAlloc(alloc, a, response.json, primary_table_id);
             },
             .topology => {
                 const tables = try p.tables_fn(p.ptr, a);
@@ -588,7 +615,7 @@ fn hydrateRows(p: Primitives, alloc: Allocator, a: Allocator, table: []const u8,
         for (batch, hydrated.rows) |key, doc| {
             // Deleted between the scan and the read: no longer a member.
             const value = doc orelse continue;
-            try rows.append(a, .{ .key = try a.dupe(u8, key), .value = try a.dupe(u8, value) });
+            try rows.append(a, .{ .key = try a.dupe(u8, key), .value = try a.dupe(u8, value), .primary_image = true });
         }
     }
     return rows.items;
@@ -645,7 +672,106 @@ fn graphResultKeysAlloc(a: Allocator, body: []const u8, limit: u32) ![]const []c
     return keys.items;
 }
 
-fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8) ![]u8 {
+fn primaryField(field: std.json.Value) bool {
+    return field == .string and field.string.len != 0 and field.string[0] != '_' and
+        std.mem.indexOfNone(u8, field.string, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == null;
+}
+
+/// Recognize only predicates whose leaves read scalar primary fields. A
+/// graph or similarity predicate can introduce a separate producer audience.
+fn primaryPredicate(value: std.json.Value, depth: u8) bool {
+    if (depth >= 32 or value != .object or value.object.count() == 0) return false;
+    if (value.object.get("term")) |term| {
+        const literal = if (value.object.get("field")) |field| blk: {
+            if (!primaryField(field) or value.object.count() != 2) return false;
+            break :blk term;
+        } else blk: {
+            if (value.object.count() != 1 or term != .object or term.object.count() != 1 or
+                !primaryField(.{ .string = term.object.keys()[0] })) return false;
+            break :blk term.object.values()[0];
+        };
+        return switch (literal) {
+            .string, .integer, .float, .bool => true,
+            else => false,
+        };
+    }
+    if (value.object.count() != 1) return false;
+    if (value.object.get("bool")) |branches| {
+        if (branches != .object or branches.object.count() == 0) return false;
+        for (branches.object.keys(), branches.object.values()) |key, children| {
+            if (!std.mem.eql(u8, key, "must") and !std.mem.eql(u8, key, "must_not") and
+                !std.mem.eql(u8, key, "filter") and !std.mem.eql(u8, key, "should")) return false;
+            if (!primaryChildren(children, depth)) return false;
+        }
+        return true;
+    }
+    const children = value.object.get("conjuncts") orelse value.object.get("disjuncts") orelse return false;
+    return primaryChildren(children, depth);
+}
+
+fn primaryChildren(children: std.json.Value, depth: u8) bool {
+    if (children == .object) return primaryPredicate(children, depth + 1);
+    if (children != .array or children.array.items.len == 0) return false;
+    for (children.array.items) |child| if (!primaryPredicate(child, depth + 1)) return false;
+    return true;
+}
+
+fn physicalTextFence(catalog: std.json.Value, name: []const u8, field: ?[]const u8) ?db_types.IndexAliasFence {
+    if (catalog != .object or name.len == 0) return null;
+    const config = catalog.object.get(name) orelse return null;
+    if (config != .object) return null;
+    for (config.object.keys()) |key| {
+        if (!std.mem.eql(u8, key, "name") and !std.mem.eql(u8, key, "type") and !std.mem.eql(u8, key, "field") and !std.mem.eql(u8, key, "_index_incarnation")) return null;
+    }
+    const kind = config.object.get("type") orelse return null;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "full_text")) return null;
+    if (field) |expected| {
+        const stored = config.object.get("field") orelse return null;
+        if (stored != .string or !std.mem.eql(u8, stored.string, expected)) return null;
+    } else if (config.object.contains("field")) return null;
+    if (config.object.get("name")) |physical| {
+        if (physical != .string or !std.mem.eql(u8, physical.string, name)) return null;
+    }
+    const incarnation = local.api_coverage_policy.incarnation(config) orelse return null;
+    if (incarnation == 0) return null;
+    return .{ .name = name, .incarnation = incarnation };
+}
+
+/// Bind every physical index before attesting. Unsupported shapes leave
+/// the original request unchanged and cannot establish inherited access.
+fn bindRankedPrimary(a: Allocator, table: TableInfo, request: std.json.Value, req: *db_types.SearchRequest) !?u64 {
+    if (req.full_text_queries.len != 1 or req.index_alias_fences.len != 0 or table.table_id == 0) return null;
+    const name = req.full_text_queries[0].index_name;
+    if (request != .object) return null;
+    for (request.object.keys()) |key| {
+        if (!std.mem.eql(u8, key, "full_text_index") and !std.mem.eql(u8, key, "full_text_search") and
+            !std.mem.eql(u8, key, "limit") and !std.mem.eql(u8, key, "filter_query")) return null;
+    }
+    const index = request.object.get("full_text_index") orelse return null;
+    if (index != .string or !std.mem.eql(u8, index.string, name)) return null;
+    const search = request.object.get("full_text_search") orelse return null;
+    if (search != .object or search.object.count() != 2) return null;
+    const field = search.object.get("field") orelse return null;
+    const term = search.object.get("match") orelse return null;
+    if (term != .string or !primaryField(field)) return null;
+    const catalog = try std.json.parseFromSliceLeaky(std.json.Value, a, table.indexes_json, .{});
+    const ranked = physicalTextFence(catalog, name, field.string) orelse return null;
+    if (request.object.get("filter_query")) |predicate| {
+        if (!primaryPredicate(predicate, 0)) return null;
+        const primary = table.primary_text_index orelse return null;
+        if (req.primary_text_index_name) |bound| if (!std.mem.eql(u8, bound, primary)) return null;
+        if (req.index_name) |bound| if (!std.mem.eql(u8, bound, primary)) return null;
+        const filter = physicalTextFence(catalog, primary, null) orelse return null;
+        req.index_alias_fences = try a.dupe(db_types.IndexAliasFence, &.{ ranked, filter });
+        req.primary_text_index_name = primary;
+    } else {
+        if (req.filter_query_json.len != 0 or req.filter_text != null) return null;
+        req.index_alias_fences = try a.dupe(db_types.IndexAliasFence, &.{ranked});
+    }
+    return table.table_id;
+}
+
+fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8, primary_table_id: ?u64) ![]u8 {
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
     var rows = std.ArrayListUnmanaged(local.storage_db_enrichment_context_resolution.Row).empty;
     hits: {
@@ -665,7 +791,7 @@ fn hitsPageAlloc(alloc: Allocator, a: Allocator, body: []const u8) ![]u8 {
             try rows.append(a, .{ .key = try a.dupe(u8, id.string), .value = try std.json.Stringify.valueAlloc(a, source, .{}) });
         }
     }
-    return host_json.encodePageAlloc(alloc, rows.items, true);
+    return host_json.encodeRankedPageAlloc(alloc, rows.items, true, primary_table_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -951,4 +1077,309 @@ test "graph-only snapshot members come from graph results" {
     try std.testing.expectError(error.UnsupportedContextPredicate, graphResultKeysAlloc(a,
         \\{"responses":[{"graph_results":{"n":{"kind":"aggregates","rows":[]}}}]}
     , 10));
+}
+
+test "ranked primary source requires a physical index fence and a single field match" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const direct =
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":47}}
+    ;
+    const query =
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1}
+    ;
+    const Fixture = struct {
+        fn check(arena_alloc: Allocator, indexes: []const u8, body: []const u8, name: []const u8) !?db_types.IndexAliasFence {
+            var req: db_types.SearchRequest = .{ .full_text_queries = &.{.{ .name = "search", .index_name = name, .query = .match_all }} };
+            _ = try bindRankedPrimary(arena_alloc, .{ .table_id = 42, .name = "docs", .indexes_json = indexes }, try std.json.parseFromSliceLeaky(std.json.Value, arena_alloc, body, .{}), &req) orelse return null;
+            return req.index_alias_fences[0];
+        }
+    };
+    const fence = (try Fixture.check(a, direct, query, "titles")).?;
+    try std.testing.expectEqualStrings("titles", fence.name);
+    try std.testing.expectEqual(@as(u64, 47), fence.incarnation);
+    try std.testing.expect(try Fixture.check(a, direct, query, "other") == null);
+    for ([_][]const u8{
+        \\{"titles":{"type":"full_text","field":"title"}}
+        ,
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":0}}
+        ,
+        \\{"titles":{"name":"other","type":"full_text","field":"title","_index_incarnation":47}}
+        ,
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":47,"sources":[{"artifact":"brief"}]}}
+        ,
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":47,"artifact_name":"brief"}}
+        ,
+        \\{"titles":{"type":"full_text","field":"body","_index_incarnation":47}}
+        ,
+    }) |catalog| try std.testing.expect(try Fixture.check(a, catalog, query, "titles") == null);
+    for ([_][]const u8{
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"filter_query":{"reachable":{}}}
+        ,
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet","extra":true}}
+        ,
+        \\{"full_text_search":{"field":"title","match":"comet"}}
+        ,
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"ranked_primary_table_id":7}
+        ,
+    }) |body| try std.testing.expect(try Fixture.check(a, direct, body, "titles") == null);
+}
+
+test "ranked primary filters bind the published index and reject indirect inputs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const table: TableInfo = .{ .table_id = 7, .name = "docs", .primary_text_index = "active", .indexes_json =
+        \\{"titles":{"type":"full_text","field":"title","_index_incarnation":47},"active":{"type":"full_text","_index_incarnation":19},"generated":{"type":"full_text","_index_incarnation":20,"sources":[{"artifact":"summary"}]}}
+    };
+    const query =
+        \\{"full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"filter_query":{"bool":{"filter":[{"term":{"org":"one"}}],"must_not":{"field":"status","term":"deleted"}}}}
+    ;
+    const shape = try std.json.parseFromSliceLeaky(std.json.Value, a, query, .{});
+    const base: db_types.SearchRequest = .{ .full_text_queries = &.{.{ .name = "search", .index_name = "titles", .query = .match_all }} };
+    var req = base;
+    try std.testing.expectEqual(@as(?u64, 7), try bindRankedPrimary(a, table, shape, &req));
+    try std.testing.expectEqualStrings("active", req.primary_text_index_name.?);
+    try std.testing.expectEqualDeep(@as([]const db_types.IndexAliasFence, &.{ .{ .name = "titles", .incarnation = 47 }, .{ .name = "active", .incarnation = 19 } }), req.index_alias_fences);
+    for ([_]?[]const u8{ null, "missing", "generated", "titles" }) |index| {
+        var altered = table;
+        altered.primary_text_index = index;
+        req = base;
+        try std.testing.expect(try bindRankedPrimary(a, altered, shape, &req) == null);
+        try std.testing.expect(req.primary_text_index_name == null and req.index_alias_fences.len == 0);
+    }
+    req = base;
+    req.primary_text_index_name = "previous";
+    try std.testing.expect(try bindRankedPrimary(a, table, shape, &req) == null);
+    try std.testing.expectEqualStrings("previous", req.primary_text_index_name.?);
+    for ([_][]const u8{
+        \\{"term":{"_artifacts.secret":"private"}}
+        ,
+        \\{"conjuncts":[{"term":{"org":"one"}},{"similar":{"index":"vectors"}}]}
+        ,
+        \\{"bool":{"filter":[{"term":{"org":"one"}}],"should":[{"reachable":{"index":"links"}}]}}
+        ,
+        \\{"term":{"org":"one"},"future_op":true}
+        ,
+        \\{"term":{"org":{"field":"foreign"}}}
+        ,
+        \\{"bool":{"must":[]}}
+        ,
+    }) |raw| try std.testing.expect(!primaryPredicate(try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{}), 0));
+}
+
+test "ranked primary source identity survives empty hits without claiming row coverage" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]?u64{ null, 42 }) |id| {
+        const encoded = try hitsPageAlloc(a, a,
+            \\{"responses":[{"hits":{"hits":[]}}],"ranked_primary_table_id":77}
+        , id);
+        const page = try std.json.parseFromSliceLeaky(host_json.WirePage, a, encoded, .{});
+        try std.testing.expectEqual(id, page.ranked_primary_table_id);
+        try std.testing.expectEqual(@as(usize, 0), page.rows.len);
+    }
+}
+
+test "ranked primary source requires negotiated evidence for the exact corpus" {
+    const resolution = local.storage_db_enrichment_context_resolution;
+    const Fixture = struct {
+        fn ready(_: *anyopaque, _: Allocator) anyerror!bool {
+            return true;
+        }
+        fn legacy(_: *anyopaque, _: Allocator) anyerror!bool {
+            return false;
+        }
+        fn unused(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!resolution.CapturedArtifactInputs {
+            return error.TestUnexpectedResult;
+        }
+        fn request(_: *anyopaque, a: Allocator, table: []const u8, _: []const u8, _: u32) anyerror!resolution.Page {
+            return .{ .rows = try a.alloc(resolution.Row, 0), .exhausted = true, .ranked_primary_table_id = if (std.mem.eql(u8, table, "srv:17")) 17 else 42 };
+        }
+    };
+    const a = std.testing.allocator;
+    var tables = resolution.MemoryTables{ .alloc = a };
+    defer tables.deinit();
+    var config = try ctx.parsePublicJson(a,
+        \\{"ranked":{"query":{"table":"orgs","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]}}
+    , "");
+    defer config.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const document = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{}", .{});
+    var reader = tables.reader("srv:11");
+    reader.request_fn = Fixture.request;
+    reader.artifact_inputs_fn = Fixture.unused;
+    for ([_][]const u8{ "srv:42", "srv:43" }) |target| {
+        @constCast(&config.sources[0]).table_id = target;
+        var bindings = try ctx.bindForKeyAlloc(a, &config, "dep", document);
+        defer bindings.deinit();
+        reader.artifact_inputs_ready_fn = Fixture.legacy;
+        var old = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer old.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), old.inherited_source_table_ids.len);
+        reader.artifact_inputs_ready_fn = Fixture.ready;
+        var current = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer current.deinit(a);
+        const matches = std.mem.eql(u8, target, "srv:42");
+        try std.testing.expectEqual(matches, current.inherited_audience_complete);
+        try std.testing.expectEqual(@as(usize, @intFromBool(matches)), current.inherited_source_table_ids.len);
+        if (matches) try std.testing.expectEqualStrings(target, current.inherited_source_table_ids[0]);
+        try std.testing.expect(!current.queries[0].complete);
+        try std.testing.expectEqual(@as(usize, 0), current.inherited_rows.len);
+        try std.testing.expectEqual(matches, !std.mem.eql(u8, &old.rendered.fingerprint, &current.rendered.fingerprint));
+    }
+
+    var pair = try ctx.parsePublicJson(a,
+        \\{"first":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]},"second":{"query":{"table":"two","full_text_index":"titles","full_text_search":{"field":"title","match":"moon"},"limit":1},"fields":["title"]}}
+    , "");
+    defer pair.deinit();
+    for ([_][2][]const u8{ .{ "srv:42", "srv:17" }, .{ "srv:17", "srv:43" }, .{ "srv:43", "srv:17" }, .{ "srv:42", "srv:42" } }, 0..) |ids, i| {
+        for (pair.sources, ids) |*source, id| @constCast(source).table_id = id;
+        var bindings = try ctx.bindForKeyAlloc(a, &pair, "dep", document);
+        defer bindings.deinit();
+        var result = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer result.deinit(a);
+        const expected: []const []const u8 = switch (i) {
+            0 => &.{ "srv:17", "srv:42" },
+            3 => &.{"srv:42"},
+            else => &.{},
+        };
+        try std.testing.expectEqualDeep(expected, result.inherited_source_table_ids);
+        try std.testing.expectEqual(expected.len != 0, result.inherited_audience_complete);
+        try std.testing.expectEqual(@as(usize, 0), result.inherited_rows.len);
+        for (result.queries) |q| try std.testing.expect(!q.complete);
+    }
+
+    var mixed = try ctx.parsePublicJson(a,
+        \\{"reference":{"document":{"table":"ref","key_from":"/id"},"fields":["title"]},"ranked":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]}}
+    , "");
+    defer mixed.deinit();
+    const with_key = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), "{\"id\":\"missing\"}", .{});
+    for ([_][]const u8{ "srv:42", "srv:43" }) |target| {
+        for (mixed.sources) |*source| @constCast(source).table_id = if (source.kind == .document) "srv:17" else target;
+        var bindings = try ctx.bindForKeyAlloc(a, &mixed, "dep", with_key);
+        defer bindings.deinit();
+        var result = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer result.deinit(a);
+        const matches = std.mem.eql(u8, target, "srv:42");
+        try std.testing.expectEqual(matches, result.inherited_audience_complete);
+        try std.testing.expectEqual(@as(usize, @intFromBool(matches)), result.inherited_source_table_ids.len);
+        try std.testing.expectEqualStrings("srv:17", result.absent[0].table_id);
+        try std.testing.expect(!result.queries[0].complete);
+    }
+
+    var graph = try ctx.parsePublicJson(a,
+        \\{"walk":{"query":{"table":"refs","graph_queries":{"links":{"index":"refs","traverse":{"max_depth":2}}}},"fields":["title"]},"ranked":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["title"]}}
+    , "");
+    defer graph.deinit();
+    for (graph.sources) |*source| @constCast(source).table_id = if (source.kind == .graph) "srv:17" else "srv:42";
+    for (0..3) |mode| {
+        if (mode == 1) {
+            try tables.put("edges:refs", "dep|cites|second", "{}");
+            try tables.put("edges:refs", "second|cites|last", "{}");
+            try tables.put("srv:17", "last", "{\"title\":\"moon\"}");
+        }
+        if (mode == 2) {
+            for (graph.sources) |*source| {
+                if (source.kind == .graph) @constCast(source).graph.include_generated = true;
+            }
+        }
+        var bindings = try ctx.bindForKeyAlloc(a, &graph, "dep", document);
+        defer bindings.deinit();
+        var result = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer result.deinit(a);
+        try std.testing.expectEqual(mode != 2, result.inherited_audience_complete);
+        try std.testing.expectEqual(@as(usize, 0), result.inherited_rows.len);
+        if (mode != 2) {
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:17", "srv:42" }), result.inherited_source_table_ids);
+            if (mode == 1) try std.testing.expect(std.mem.indexOf(u8, result.rendered.json, "moon") != null);
+        } else {
+            try std.testing.expectEqualStrings(local.storage_db_enrichment_context_dependency_store.incomplete_inherited_audience, result.inherited_source_table_ids[0]);
+        }
+    }
+}
+
+test "ranked primary and captured artifact audiences activate together and remain inseparable" {
+    const resolution = local.storage_db_enrichment_context_resolution;
+    const Fixture = struct {
+        active: bool = true,
+        probes: usize = 0,
+        qualified: bool = true,
+        scope: []const []const u8 = &.{"srv:17"},
+        corpus: ?u64 = 42,
+
+        fn get(ptr: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ptr));
+        }
+        fn ready(ptr: *anyopaque, _: Allocator) anyerror!bool {
+            const self = get(ptr);
+            self.probes += 1;
+            return self.active;
+        }
+        fn capture(ptr: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror!resolution.CapturedArtifactInputs {
+            const self = get(ptr);
+            if (!self.active) return error.TestUnexpectedResult;
+            return .{ .values_json = "{\"brief\":\"same\"}", .inherited_source_table_ids = self.scope, .complete = self.qualified };
+        }
+        fn legacy(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: []const []const u8) anyerror![]u8 {
+            return a.dupe(u8, "{\"brief\":\"same\"}");
+        }
+        fn request(ptr: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: u32) anyerror!resolution.Page {
+            const rows = try a.alloc(resolution.Row, 1);
+            errdefer a.free(rows);
+            const key = try a.dupe(u8, "hit");
+            errdefer a.free(key);
+            rows[0] = .{ .key = key, .value = try a.dupe(u8, "{}") };
+            return .{ .rows = rows, .exhausted = true, .ranked_primary_table_id = get(ptr).corpus };
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var tables = resolution.MemoryTables{ .alloc = a };
+    defer tables.deinit();
+    var reader = tables.reader("srv:11");
+    reader.ptr = &fixture;
+    reader.frontier_fn = null;
+    reader.request_fn = Fixture.request;
+    reader.artifact_inputs_fn = Fixture.capture;
+    reader.artifacts_fn = Fixture.legacy;
+    reader.artifact_inputs_ready_fn = Fixture.ready;
+    var config = try ctx.parsePublicJson(a,
+        \\{"ranked":{"query":{"table":"one","full_text_index":"titles","full_text_search":{"field":"title","match":"comet"},"limit":1},"fields":["_artifacts.brief"]}}
+    , "");
+    defer config.deinit();
+    @constCast(&config.sources[0]).table_id = "srv:42";
+    var bindings = try ctx.bindForKeyAlloc(a, &config, "dep", .{ .object = .empty });
+    defer bindings.deinit();
+    var first = try resolution.resolveAlloc(a, reader, &bindings, .{});
+    defer first.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), fixture.probes);
+    try std.testing.expect(first.inherited_audience_complete);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "srv:17", "srv:42" }), first.inherited_source_table_ids);
+    try std.testing.expectEqual(@as(usize, 0), first.inherited_rows.len);
+    try std.testing.expect(!first.queries[0].complete);
+    for (0..4) |i| {
+        fixture = switch (i) {
+            0 => .{ .active = false },
+            1 => .{ .corpus = null },
+            2 => .{ .qualified = false },
+            else => .{ .scope = &.{"srv:18"} },
+        };
+        var next = try resolution.resolveAlloc(a, reader, &bindings, .{});
+        defer next.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), fixture.probes);
+        try std.testing.expectEqualStrings(first.rendered.json, next.rendered.json);
+        try std.testing.expect(!std.mem.eql(u8, &first.rendered.fingerprint, &next.rendered.fingerprint));
+        try std.testing.expectEqual(i == 3, next.inherited_audience_complete);
+        const ids = next.inherited_source_table_ids;
+        if (i == 0) {
+            try std.testing.expectEqual(@as(usize, 0), ids.len);
+        } else if (i != 3) {
+            try std.testing.expectEqualStrings("srv:17", ids[0]);
+            try std.testing.expectEqualStrings(local.storage_db_enrichment_context_dependency_store.incomplete_inherited_audience, ids[ids.len - 1]);
+        }
+    }
 }

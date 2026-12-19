@@ -51,6 +51,7 @@ const mem_backend = @import("mem_backend.zig");
 const native_catalog_backend = @import("native_catalog_backend.zig");
 const lsm_backend = @import("lsm_backend/mod.zig");
 const storage_io = lsm_backend.storage_io;
+const protected_text = @import("protected_text_segment.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const platform_time = @import("antfly_platform").time;
@@ -105,6 +106,8 @@ pub const PersistentIndexOptions = struct {
     io: ?std.Io = null,
     main_backend: MainBackend = .lsm,
     wal_backend: ?wal_mod.StorageBackend = null,
+    /// Enroll immutable native text segments under the protected main LSM.
+    directory_text: ?struct { parent: *const lsm_backend.WalProtection, index_name: []const u8 } = null,
     main_lsm_storage: ?lsm_backend.Storage = null,
     wal_storage: ?lsm_backend.Storage = null,
     main_lsm_options: lsm_backend.Options = .{ .flush_threshold = 1 },
@@ -133,6 +136,15 @@ pub const PersistentIndexOptions = struct {
     /// file-backed artifacts). Borrowed: the caller (Lite's `Handle`) must
     /// outlive this index. See `privateScratchDirectory`.
     scratch_dir: ?[]const u8 = null,
+    /// A parent may strengthen scratch policy. Child LSM and catalog
+    /// protections remain mandatory even for direct PersistentIndex opens.
+    scratch_requires_encryption: bool = false,
+
+    fn requiresProtectedScratch(self: *const PersistentIndexOptions) bool {
+        return self.scratch_requires_encryption or self.directory_text != null or
+            lsm_backend.Options.childrenRequireProtectedScratch(self) or
+            NativeCatalogSink.protectScratch(self.main_native_catalog_sink);
+    }
 
     pub fn resolvedWalBackend(self: PersistentIndexOptions) wal_mod.StorageBackend {
         return self.wal_backend orelse switch (self.main_backend) {
@@ -245,9 +257,21 @@ pub const PersistentIndexMemoryStats = struct {
     segment_residency_evictions: u64 = 0,
 };
 
+const TextScopes = struct {
+    main: lsm_backend.WalProtection,
+    wal: lsm_backend.WalProtection,
+
+    fn destroy(self: *TextScopes, alloc: Allocator) void {
+        self.main.deinit();
+        self.wal.deinit();
+        alloc.destroy(self);
+    }
+};
+
 const SegmentFileStore = struct {
     allocator: Allocator,
     root_dir: []u8,
+    protection: ?protected_text.Protection = null,
     storage_owner: ?*storage_io.NativeStorage = null,
     storage: storage_io.Storage,
 
@@ -299,6 +323,7 @@ const SegmentFileStore = struct {
     }
 
     fn close(self: *SegmentFileStore) void {
+        if (self.protection) |*scope| scope.deinit();
         if (self.storage_owner) |owner| {
             owner.deinit();
             self.allocator.destroy(owner);
@@ -334,6 +359,7 @@ const SegmentFileStore = struct {
         const path = try self.pathAlloc(seg_id);
         defer self.allocator.free(path);
         errdefer if (delete_final_on_error) self.delete(seg_id);
+        if (self.protection) |*scope| return .fromNative(try protected_text.publish(self.allocator, self.storage, path, scope, seg_id, bytes));
 
         if (comptime builtin.os.tag != .freestanding) {
             if (self.storage_owner) |owner| {
@@ -371,6 +397,11 @@ const SegmentFileStore = struct {
         if (self.storage.vtable.open_leased_immutable_source != null or self.storage.vtable.map_immutable_artifact != null)
             return self.openPublishedSource(path);
         return .fromOwnedHeap(try self.allocator.dupe(u8, bytes));
+    }
+
+    fn beginWrite(self: *const SegmentFileStore, allocator: Allocator, path: []const u8, id: u64) !storage_io.AtomicWriteSink {
+        if (self.protection) |*scope| return protected_text.begin(allocator, self.allocator, self.storage, path, scope, id);
+        return self.storage.beginAtomicWrite(allocator, path);
     }
 
     fn openPublishedSource(self: *SegmentFileStore, path: []const u8) !index_mod.SegmentData {
@@ -1145,10 +1176,12 @@ pub const PersistentIndex = struct {
     writer: index_mod.IndexWriter,
     main_store: backend_erased.NamespaceStore,
     main_store_owner: MainStoreOwner,
+    text_scopes: ?*TextScopes = null,
     segment_files: ?SegmentFileStore,
-    /// Set only when `segment_files == null` (the `.native_catalog` case).
+    /// Native catalog host directory or private staging for a protected owner.
     /// See `PersistentIndexOptions.scratch_dir` and `privateScratchDirectory`.
     scratch_dir: ?[]const u8 = null,
+    scratch_requires_encryption: bool = false,
     retired_segment_file_deleter: ?*RetiredSegmentFileDeleter = null,
     retirement_reconcile_pending: bool = false,
     active_rebuild_page: ?*RebuildPage = null,
@@ -1213,20 +1246,21 @@ pub const PersistentIndex = struct {
             const index = self.index;
             index.lockStorage();
             defer index.unlockStorage();
+            var txn = try index.beginWriteMainTxn();
+            errdefer txn.abort();
+            if (index.segment_files == null) for (self.segments.items) |*segment| {
+                try txn.stageInlineSegment(index.alloc, segment.id, &segment.data);
+            };
             var publication = if (self.segments.items.len != 0)
                 try index.writer.prepareSegmentsManyData(&.{}, self.segments.items)
             else
                 null;
             defer if (publication) |*prepared| prepared.abort();
-            var txn = try index.beginWriteMainTxn();
-            errdefer txn.abort();
             var resolution = VersionResolution.init(index);
             defer resolution.deinit();
             for (self.segments.items) |segment| {
                 var range = try extractSegmentDataKeyRange(index.alloc, segment.data);
                 defer range.deinit(index.alloc);
-                const key = std.mem.toBytes(std.mem.nativeToBig(u64, segment.id));
-                if (index.segment_files == null) try txn.put(.segments, &key, segment.data.bytes());
                 if (index.resolvesAtTip()) try resolution.addSegment(segment.data.bytes(), null);
                 try index.saveSegmentRange(&txn, segment.id, range);
                 try index.updateActiveSegments(&txn, segment.id, .add);
@@ -1270,8 +1304,29 @@ pub const PersistentIndex = struct {
     pub const SegmentSinkBuildFn = *const fn (*anyopaque, *segment_mod.SegmentSink) anyerror!void;
 
     pub fn privateScratchDirectory(self: *const PersistentIndex, fallback: []const u8) ?[]const u8 {
+        if (self.scratch_requires_encryption) return null;
         if (self.segment_files) |store| return store.storage.privateScratchDirectory(fallback);
+        if (self.main_backend == .native_catalog) return self.scratch_dir;
         return self.scratch_dir orelse fallback;
+    }
+
+    /// Postings and merge runs share the authenticated spool. Only this
+    /// path may use a protected mount's nominated directory. An inline
+    /// catalog has no host path of its own to fall back to.
+    pub fn authenticatedScratchDirectory(self: *const PersistentIndex, fallback: []const u8) ?[]const u8 {
+        if (self.scratch_requires_encryption) return self.scratch_dir;
+        return self.privateScratchDirectory(fallback);
+    }
+
+    pub fn mergeScratch(self: *const PersistentIndex) ?segment_mod.MergeScratchOptions {
+        const runtime = self.io orelse return null;
+        const store = self.segment_files orelse return null;
+        const directory = self.authenticatedScratchDirectory(store.root_dir) orelse return null;
+        return .{
+            .io = runtime,
+            .directory = directory,
+            .resource_manager = self.writer.resource_manager,
+        };
     }
 
     pub fn supportsFileBackedSegmentArtifacts(self: *const PersistentIndex) bool {
@@ -1356,6 +1411,38 @@ pub const PersistentIndex = struct {
             if (self.read) |*txn| return try txn.get(namespace, key);
             if (self.write) |*txn| return try txn.get(namespace, key);
             return error.TransactionClosed;
+        }
+
+        fn pinSegment(self: *MainTxn, key: []const u8) !?index_mod.SegmentData {
+            const ns = runtimeNamespace(.segments);
+            const pin = (if (self.read) |*txn|
+                try txn.pinValue(ns, key)
+            else if (self.write) |*txn|
+                try txn.pinValue(ns, key)
+            else
+                return error.TransactionClosed) orelse return null;
+            return .{ .owned_view = .{
+                .bytes = pin.bytes,
+                .owner = pin.owner,
+                .release = pin.release,
+                .file_backed = false,
+            } };
+        }
+
+        // Stage the durable mutation before preparing the writer snapshot.
+        // A native catalog pin keeps only this immutable record alive, even
+        // after the transaction closes or a merge retires the segment.
+        fn putInlineSegment(self: *MainTxn, id: u64, bytes: []const u8) !?index_mod.SegmentData {
+            const key = std.mem.toBytes(std.mem.nativeToBig(u64, id));
+            try self.put(.segments, &key, bytes);
+            return self.pinSegment(&key);
+        }
+
+        fn stageInlineSegment(self: *MainTxn, alloc: Allocator, id: u64, data: *index_mod.SegmentData) !void {
+            if (try self.putInlineSegment(id, data.bytes())) |pinned| {
+                data.deinit(alloc);
+                data.* = pinned;
+            }
         }
 
         pub fn put(self: *MainTxn, keyspace: MainKeyspace, key: []const u8, value: []const u8) !void {
@@ -1639,7 +1726,22 @@ pub const PersistentIndex = struct {
     }
 
     /// Open or create a persistent index. Recovers existing state + replays WAL.
-    pub fn open(alloc: Allocator, opts: PersistentIndexOptions) !PersistentIndex {
+    pub fn open(alloc: Allocator, requested: PersistentIndexOptions) !PersistentIndex {
+        var opts = requested;
+        const scopes = if (opts.directory_text) |owner| blk: {
+            if (opts.main_backend != .lsm or opts.resolvedWalBackend() != .lsm or
+                opts.main_lsm_storage != null or opts.wal_storage != null or
+                opts.main_lsm_options.storage != null or opts.wal_lsm_options.storage != null or
+                opts.main_lsm_options.wal_protection != null or opts.wal_lsm_options.wal_protection != null or
+                opts.main_lsm_options.directory_key != null or opts.wal_lsm_options.directory_key != null)
+                return error.InvalidProtectedSegmentConfiguration;
+            const owned = try alloc.create(TextScopes);
+            owned.* = .{ .main = protected_text.directoryMainScope(owner.parent, owner.index_name), .wal = lsm_backend.IndexLsmScope.text_wal.derive(owner.parent, owner.index_name) };
+            opts.main_lsm_options.wal_protection = &owned.main;
+            opts.wal_lsm_options.wal_protection = &owned.wal;
+            break :blk owned;
+        } else null;
+        errdefer if (scopes) |owned| owned.destroy(alloc);
         // The new owner is unpublished until recovery completes.
         const storage_mu = try alloc.create(std.Io.Mutex);
         errdefer alloc.destroy(storage_mu);
@@ -1689,6 +1791,10 @@ pub const PersistentIndex = struct {
             );
         }
         errdefer if (segment_files) |*store| store.close();
+
+        if (scopes) |owned| {
+            segment_files.?.protection = protected_text.directorySegmentProtection(&owned.main);
+        }
 
         // Open WAL
         var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
@@ -1764,13 +1870,13 @@ pub const PersistentIndex = struct {
                     else => return err,
                 };
                 const segment_data: index_mod.SegmentData = if (seg_bytes) |bytes| blk: {
-                    break :blk if (segment_files) |*store|
-                        try store.publishExisting(seg_id, bytes)
-                    else
+                    if (segment_files) |*store| break :blk try store.publishExisting(seg_id, bytes);
+                    break :blk try read_txn.pinSegment(&seg_key) orelse
                         index_mod.SegmentData.fromOwnedHeap(try alloc.dupe(u8, bytes));
                 } else if (segment_files) |*store| blk: {
                     const segment_path = try store.pathAlloc(seg_id);
                     defer store.allocator.free(segment_path);
+                    if (store.protection) |*scope| break :blk .fromNative(try protected_text.open(alloc, store.storage, segment_path, scope, seg_id));
                     if (comptime builtin.os.tag != .freestanding) {
                         if (store.storage_owner != null) {
                             break :blk index_mod.SegmentData.fromMapped(store.mapFile(segment_path) catch |err| switch (err) {
@@ -1824,7 +1930,7 @@ pub const PersistentIndex = struct {
                 };
                 segment_data.madviseAccessPattern();
                 writer.addSegmentWithIdData(seg_id, segment_data) catch |err| {
-                    if (isStaleActiveSegmentDataError(err)) {
+                    if (scopes == null and isStaleActiveSegmentDataError(err)) {
                         try stale_active_ids.append(alloc, seg_id);
                         continue;
                     }
@@ -1893,6 +1999,7 @@ pub const PersistentIndex = struct {
             alloc.free(wal_entries);
         }
 
+        const protected_scratch = opts.requiresProtectedScratch();
         var pi = PersistentIndex{
             .storage_mu = storage_mu,
             .io = opts.io,
@@ -1901,7 +2008,12 @@ pub const PersistentIndex = struct {
             .main_store = opened_main.store,
             .main_store_owner = opened_main.owner,
             .segment_files = segment_files,
-            .scratch_dir = if (segment_files == null) opts.scratch_dir else null,
+            .text_scopes = scopes,
+            .scratch_dir = if (segment_files) |store|
+                if (protected_scratch) store.storage.privateScratchDirectory(store.root_dir) else null
+            else
+                opts.scratch_dir,
+            .scratch_requires_encryption = protected_scratch,
             .wal = wal,
             .committed_lsn = committed_lsn,
             .main_backend = opts.main_backend,
@@ -1962,6 +2074,7 @@ pub const PersistentIndex = struct {
         self.main_store_owner.close(self.alloc);
         if (self.retired_segment_file_deleter) |deleter| deleter.release();
         if (self.segment_files) |*store| store.close();
+        if (self.text_scopes) |owned| owned.destroy(self.alloc);
         self.unlockStorage();
         self.alloc.destroy(self.storage_mu);
         self.* = undefined;
@@ -1985,6 +2098,7 @@ pub const PersistentIndex = struct {
         self.main_store_owner.abandonAfterCrash(self.alloc);
         if (self.retired_segment_file_deleter) |deleter| deleter.release();
         if (self.segment_files) |*store| store.close();
+        if (self.text_scopes) |owned| owned.destroy(self.alloc);
         self.unlockStorage();
         self.alloc.destroy(self.storage_mu);
         self.* = undefined;
@@ -2944,6 +3058,15 @@ pub const PersistentIndex = struct {
     pub const NativeSegmentCheckpoint = struct {
         snapshot: *index_mod.IndexSnapshot,
         source_root: []const u8,
+        protected: bool = false,
+
+        fn physicalSource(self: *const NativeSegmentCheckpoint, data: index_mod.SegmentData) !index_mod.SegmentSource {
+            return if (self.protected) protected_text.ciphertext(data.source()) else data.source();
+        }
+
+        pub fn protectedFileIdentity(self: *const NativeSegmentCheckpoint, data: index_mod.SegmentData) !?storage_io.NativeFileIdentity {
+            return if (self.protected) try protected_text.fileIdentity(data.source()) else null;
+        }
 
         pub fn seal(self: *const NativeSegmentCheckpoint, alloc: Allocator, io: std.Io, destination_root: []const u8, cancellation: CancellationToken) !u64 {
             try fs_paths.createDirPathPortable(io, destination_root);
@@ -2954,8 +3077,11 @@ pub const PersistentIndex = struct {
                 defer alloc.free(source);
                 const target = try std.fmt.allocPrint(alloc, "{s}/{d}.seg", .{ destination_root, segment.id });
                 defer alloc.free(target);
+                const identity = try self.protectedFileIdentity(segment.data);
                 try std.Io.Dir.hardLink(.cwd(), source, .cwd(), target, io, .{});
-                total = std.math.add(u64, total, @intCast(segment.data.len())) catch return error.FileTooBig;
+                errdefer std.Io.Dir.cwd().deleteFile(io, target) catch {};
+                if (identity) |expected| try expected.verifyLink(io, target);
+                total = std.math.add(u64, total, (try self.physicalSource(segment.data)).len()) catch return error.FileTooBig;
             }
             try fs_paths.syncDirPortable(io, destination_root);
             return total;
@@ -2997,7 +3123,7 @@ pub const PersistentIndex = struct {
                 var hash = native_artifact_sink.Sha256.init(.{});
                 var read_buffer: [64 * 1024]u8 = undefined;
                 var offset: u64 = 0;
-                const source = segment.data.source();
+                const source = try self.physicalSource(segment.data);
                 while (offset < source.len()) {
                     try cancellation.check();
                     const bytes = read_buffer[0..@intCast(@min(read_buffer.len, source.len() - offset))];
@@ -3011,9 +3137,9 @@ pub const PersistentIndex = struct {
                 if (sink) |active| {
                     var digest: [native_artifact_sink.Sha256.digest_length]u8 = undefined;
                     hash.final(&digest);
-                    try active.record(destination, @intCast(segment.data.len()), digest);
+                    try active.record(destination, source.len(), digest);
                 }
-                total = std.math.add(u64, total, @intCast(segment.data.len())) catch
+                total = std.math.add(u64, total, source.len()) catch
                     return error.FileTooBig;
             }
             try fs_paths.syncDirPortable(io, destination_root);
@@ -3030,7 +3156,7 @@ pub const PersistentIndex = struct {
         self.lockStorage();
         defer self.unlockStorage();
         const segments = if (self.segment_files != null)
-            NativeSegmentCheckpoint{ .snapshot = self.writer.acquireSnapshot(), .source_root = self.segment_files.?.root_dir }
+            NativeSegmentCheckpoint{ .snapshot = self.writer.acquireSnapshot(), .source_root = self.segment_files.?.root_dir, .protected = self.segment_files.?.protection != null }
         else
             null;
         errdefer if (segments) |checkpoint| checkpoint.snapshot.release();
@@ -3378,6 +3504,9 @@ pub const PersistentIndex = struct {
             }
         }
 
+        var txn = try self.beginWriteMainTxn();
+        errdefer txn.abort();
+        if (self.segment_files == null) try txn.stageInlineSegment(self.alloc, seg_id, &segment_data.?);
         var replacement = [_]index_mod.ReplacementSegmentData{.{
             .id = seg_id,
             .data = segment_data.?,
@@ -3392,7 +3521,7 @@ pub const PersistentIndex = struct {
         {
             const wal_trace_scope = wal_trace.scope(.artifact_link);
             defer wal_trace_scope.end();
-            try self.persistSegment(seg_id, owned orelse segment_data.?.bytes(), lsn, &resolution);
+            try self.persistSegment(&txn, seg_id, owned orelse segment_data.?.bytes(), lsn, &resolution);
         }
         if (profile_enabled) persist_ns = platform_time.monotonicNs() - persist_start_ns;
 
@@ -3480,7 +3609,7 @@ pub const PersistentIndex = struct {
         errdefer if (rollback_segment) self.deleteSegmentFile(seg_id);
 
         const store = &self.segment_files.?;
-        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.storage_owner) |owner|
+        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.protection != null) null else if (store.storage_owner) |owner|
             try NativeSegmentPublicationAdmission.init(owner)
         else
             null;
@@ -3493,7 +3622,7 @@ pub const PersistentIndex = struct {
         var writer = if (publication_admission) |*admission|
             try admission.beginAtomicWrite(self.alloc, path)
         else
-            try store.storage.beginAtomicWrite(self.alloc, path);
+            try store.beginWrite(self.alloc, path, seg_id);
         if (profile_enabled) begin_write_ns = platform_time.monotonicNs() - begin_write_start_ns;
         var writer_active = true;
         errdefer if (writer_active) writer.abort();
@@ -4149,11 +4278,12 @@ pub const PersistentIndex = struct {
 
     /// Like replaceSegments(), but takes ownership of segment_bytes.
     pub fn replaceSegmentsOwned(self: *PersistentIndex, old_seg_ids: []const u64, segment_bytes: []u8) !void {
+        defer self.alloc.free(segment_bytes);
         self.lockStorage();
         defer self.unlockStorage();
 
         const new_seg_id = try self.reserveSegmentId();
-        _ = try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, segment_bytes, false);
+        _ = try self.replaceSegmentsWithReservedId(old_seg_ids, new_seg_id, segment_bytes, false);
     }
 
     /// Like replaceSegments, but skips the merge if the planned source segment
@@ -4171,15 +4301,13 @@ pub const PersistentIndex = struct {
     /// Like replaceSegmentsIfActive(), but consumes segment_bytes regardless of
     /// whether the merge is applied.
     pub fn replaceSegmentsIfActiveOwned(self: *PersistentIndex, old_seg_ids: []const u64, segment_bytes: []u8) !bool {
-        if (old_seg_ids.len == 0) {
-            self.alloc.free(segment_bytes);
-            return false;
-        }
+        defer self.alloc.free(segment_bytes);
+        if (old_seg_ids.len == 0) return false;
         self.lockStorage();
         defer self.unlockStorage();
 
         const new_seg_id = try self.reserveSegmentId();
-        return try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, segment_bytes, true);
+        return try self.replaceSegmentsWithReservedId(old_seg_ids, new_seg_id, segment_bytes, true);
     }
 
     /// Atomically replace old segments with zero or more newly merged segments.
@@ -4363,7 +4491,7 @@ pub const PersistentIndex = struct {
         }
         const store = &(self.segment_files orelse return error.Unsupported);
         if (!self.supportsFileBackedSegmentArtifacts()) return error.Unsupported;
-        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.storage_owner) |owner|
+        var publication_admission: ?NativeSegmentPublicationAdmission = if (store.protection != null) null else if (store.storage_owner) |owner|
             try NativeSegmentPublicationAdmission.init(owner)
         else
             null;
@@ -4402,7 +4530,7 @@ pub const PersistentIndex = struct {
         var writer = if (publication_admission) |*admission|
             try admission.beginAtomicWrite(work_alloc, path)
         else
-            try store.storage.beginAtomicWrite(work_alloc, path);
+            try store.beginWrite(work_alloc, path, new_seg_id);
         var writer_active = true;
         errdefer if (writer_active) writer.abort();
 
@@ -4413,7 +4541,7 @@ pub const PersistentIndex = struct {
         try segment_mod.writeMergedSegmentToSinkWithOptions(work_alloc, &sink, inputs, .{
             .index_sort = index_sort,
             .source_map = source_map,
-            .scratch = if (self.io) |runtime| if (self.privateScratchDirectory(store.root_dir)) |directory| .{ .io = runtime, .directory = directory, .resource_manager = self.writer.resource_manager } else null else null,
+            .scratch = self.mergeScratch(),
         });
         if (source_map) |map| try map.finishOutput(blk: {
             var live: u32 = 0;
@@ -4545,7 +4673,7 @@ pub const PersistentIndex = struct {
         if (profile) |t| t.mark(&t.materialize_ns);
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
-        // Same as `replaceSegmentsWithReservedIdOwned`: the pre-merge
+        // Same as `replaceSegmentsWithReservedId`: the pre-merge
         // segments stay active until this commits, so a lost merge is
         // redone after a crash and never needs its own durable sync.
         txn.setDurable(false);
@@ -4583,13 +4711,11 @@ pub const PersistentIndex = struct {
             try self.deleteSegmentRange(&txn, old_id);
         }
 
+        if (resolution) |*r| try r.addPublication(&writer_publication);
         for (prepared_segments, 0..) |*segment, i| {
             try self.saveSegmentRangeWithAllocator(scratch_alloc, &txn, segment.id, segment.key_range);
             try self.updateActiveSegments(&txn, segment.id, .add);
-            if (resolution) |*r| {
-                try r.addData(segment.id, segment.data);
-                continue;
-            }
+            if (resolution != null) continue;
             if (replacement_deleted) |deleted| {
                 if (deleted[i]) |*bitmap| {
                     if (!bitmap.isEmpty()) {
@@ -4685,6 +4811,14 @@ pub const PersistentIndex = struct {
         const segment_path = try store.pathAlloc(seg_id);
         defer store.allocator.free(segment_path);
 
+        if (store.protection) |*scope| {
+            var source = try protected_text.open(alloc, store.storage, segment_path, scope, seg_id);
+            defer source.close();
+            const bytes = try alloc.alloc(u8, std.math.cast(usize, source.len()) orelse return error.FileTooBig);
+            errdefer alloc.free(bytes);
+            try source.readInto(0, bytes);
+            return bytes;
+        }
         return store.storage.readFileAlloc(
             alloc,
             segment_path,
@@ -4727,7 +4861,7 @@ pub const PersistentIndex = struct {
         // a synchronous client ack: safe to redo from the same discovery on
         // the next open or read, so this rides along on the next real
         // durable boundary instead of its own sync. See MainTxn.setDurable
-        // and replaceSegmentsWithReservedIdOwned's identical comment.
+        // and replaceSegmentsWithReservedId's identical comment.
         txn.setDurable(false);
 
         for (stale_seg_ids) |seg_id| {
@@ -4748,18 +4882,10 @@ pub const PersistentIndex = struct {
     }
 
     fn replaceSegmentsWithReservedId(self: *PersistentIndex, old_seg_ids: []const u64, new_seg_id: u64, segment_bytes: []const u8, require_active: bool) !bool {
-        const owned = try self.alloc.dupe(u8, segment_bytes);
-        return try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, owned, require_active);
-    }
-
-    fn replaceSegmentsWithReservedIdOwned(self: *PersistentIndex, old_seg_ids: []const u64, new_seg_id: u64, segment_bytes: []u8, require_active: bool) !bool {
-        const owned = segment_bytes;
-        defer self.alloc.free(owned);
-
-        var key_range = try extractSegmentKeyRange(self.alloc, owned);
+        var key_range = try extractSegmentKeyRange(self.alloc, segment_bytes);
         defer key_range.deinit(self.alloc);
 
-        var segment_data: ?index_mod.SegmentData = try self.materializeSegmentData(new_seg_id, owned);
+        var segment_data: ?index_mod.SegmentData = if (self.segment_files != null) try self.materializeSegmentData(new_seg_id, segment_bytes) else null;
         errdefer {
             if (segment_data) |*data| data.deinit(self.alloc);
             self.deleteSegmentFile(new_seg_id);
@@ -4786,18 +4912,19 @@ pub const PersistentIndex = struct {
             }
         }
 
+        var resolution: ?MergeResolution = if (self.resolvesAtTip()) .init(self, old_seg_ids) else null;
+        defer if (resolution) |*r| r.deinit();
+        if (resolution) |*r| try r.stage(&txn);
+
+        if (self.segment_files == null) {
+            segment_data = try txn.putInlineSegment(new_seg_id, segment_bytes) orelse try self.materializeSegmentData(new_seg_id, segment_bytes);
+        }
         var replacement = [_]index_mod.ReplacementSegmentData{.{
             .id = new_seg_id,
             .data = segment_data.?,
         }};
         var writer_publication = try self.writer.prepareSegmentsManyData(old_seg_ids, &replacement);
         defer writer_publication.abort();
-
-        var resolution: ?MergeResolution = if (self.resolvesAtTip()) .init(self, old_seg_ids) else null;
-        defer if (resolution) |*r| r.deinit();
-        if (resolution) |*r| try r.stage(&txn);
-        const new_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, new_seg_id));
-        if (self.segment_files == null) try txn.put(.segments, &new_seg_key, owned);
 
         for (old_seg_ids) |old_id| {
             const old_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, old_id));
@@ -4816,7 +4943,7 @@ pub const PersistentIndex = struct {
         try self.saveSegmentRange(&txn, new_seg_id, key_range);
         try self.updateActiveSegments(&txn, new_seg_id, .add);
         // After the inputs' tombstone records are removed above.
-        if (resolution) |*r| try r.addBytes(new_seg_id, owned);
+        if (resolution) |*r| try r.addPublication(&writer_publication);
         try txn.commit();
 
         writer_publication.publish();
@@ -4907,15 +5034,22 @@ pub const PersistentIndex = struct {
             key_ranges[i].seg_id = new_seg_ids[i];
             key_ranges_initialized += 1;
 
+            // File publication must precede the metadata transaction. For
+            // inline output wait until the catalog owns the bytes, so the
+            // merge never needs a third segment-sized allocation.
             replacements[i] = .{
                 .id = new_seg_ids[i],
-                .data = try self.materializeSegmentData(new_seg_ids[i], segment_bytes),
+                .data = undefined,
                 .deleted = if (replacement_deleted) |deleted|
                     if (deleted[i]) |*bitmap| bitmap else null
                 else
                     null,
             };
+            if (self.segment_files == null) continue;
+            replacements[i].data = try self.materializeSegmentData(new_seg_ids[i], segment_bytes);
             replacements_initialized += 1;
+            scratch_alloc.free(segment_bytes);
+            segment_bytes_list[i] = &.{};
         }
 
         if (profile) |t| t.mark(&t.materialize_ns);
@@ -4923,7 +5057,7 @@ pub const PersistentIndex = struct {
         errdefer txn.abort();
         // Multi-segment merge/compaction publication: the same "safe to
         // redo after a crash" reasoning as the single-segment
-        // replaceSegmentsWithReservedIdOwned above (the pre-merge segments
+        // replaceSegmentsWithReservedId above (the pre-merge segments
         // stay active until this commits), so this never needs its own
         // durable sync either. See MainTxn.setDurable.
         txn.setDurable(false);
@@ -4944,18 +5078,24 @@ pub const PersistentIndex = struct {
             }
         }
 
+        // Each replacement owns its bytes once staged. Release the scratch
+        // copy before staging the next output or preparing the writer. Empty
+        // slots keep cleanup safe on partial staging and commit failures.
+        if (self.segment_files == null) for (replacements, segment_bytes_list) |*replacement, *bytes| {
+            replacement.data = try txn.putInlineSegment(replacement.id, bytes.*) orelse try self.materializeSegmentData(replacement.id, bytes.*);
+            replacements_initialized += 1;
+            scratch_alloc.free(bytes.*);
+            bytes.* = &.{};
+        };
         if (profile) |t| t.mark(&t.txn_open_validate_ns);
         var writer_publication = try self.writer.prepareSegmentsManyDataWithScratch(scratch_alloc, old_seg_ids, replacements);
         if (profile) |t| t.mark(&t.prepare_writer_ns);
         defer writer_publication.abort();
 
-        for (segment_bytes_list, 0..) |segment_bytes, i| {
-            const new_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, new_seg_ids[i]));
-            if (self.segment_files == null) try txn.put(.segments, &new_seg_key, segment_bytes);
-            if (resolution) |*r| {
-                try r.addBytes(new_seg_ids[i], segment_bytes);
-                continue;
-            }
+        if (resolution) |*r| {
+            try r.addPublication(&writer_publication);
+        } else for (replacements, 0..) |replacement, i| {
+            const new_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, replacement.id));
             if (replacement_deleted) |deleted| {
                 if (deleted[i]) |*bitmap| {
                     if (!bitmap.isEmpty()) {
@@ -5011,7 +5151,7 @@ pub const PersistentIndex = struct {
         errdefer txn.abort();
         // Background structural removal (a merge that produced no surviving
         // segment, or a split with no remainder) -- the same "safe to redo
-        // after a crash" ride-along as replaceSegmentsWithReservedIdOwned's
+        // after a crash" ride-along as replaceSegmentsWithReservedId's
         // merge publication: the old segments simply stay active until this
         // commits, so a lost attempt just means removal is retried on the
         // next pass. See MainTxn.setDurable.
@@ -5323,7 +5463,6 @@ pub const PersistentIndex = struct {
     const MergeResolution = struct {
         index: *PersistentIndex,
         old_seg_ids: []const u64,
-        arena: std.heap.ArenaAllocator,
         output_ids: std.ArrayListUnmanaged(u64) = .empty,
         output_versions: std.AutoHashMapUnmanaged(u64, void) = .empty,
         dropped: std.ArrayListUnmanaged(u64) = .empty,
@@ -5331,12 +5470,14 @@ pub const PersistentIndex = struct {
         resolver: ?native_catalog_backend.Resolver = null,
 
         fn init(index: *PersistentIndex, old_seg_ids: []const u64) MergeResolution {
-            return .{ .index = index, .old_seg_ids = old_seg_ids, .arena = .init(index.alloc) };
+            return .{ .index = index, .old_seg_ids = old_seg_ids };
         }
 
         fn deinit(self: *MergeResolution) void {
             if (self.resolver) |*resolver| resolver.deinit();
-            self.arena.deinit();
+            self.output_ids.deinit(self.index.alloc);
+            self.output_versions.deinit(self.index.alloc);
+            self.dropped.deinit(self.index.alloc);
         }
 
         /// Stages the resolver; it must be the commit's first mutation, so
@@ -5348,33 +5489,27 @@ pub const PersistentIndex = struct {
             try txn.stageResolver(&self.resolver.?);
         }
 
-        fn addBytes(self: *MergeResolution, seg_id: u64, segment_bytes: []const u8) !void {
-            var reader = try segment_mod.SegmentReader.init(self.arena.allocator(), segment_bytes);
-            defer reader.deinit();
-            try self.addReader(seg_id, &reader);
-        }
-
-        fn addData(self: *MergeResolution, seg_id: u64, data: index_mod.SegmentData) !void {
-            var reader = try data.initReader(self.arena.allocator());
-            defer reader.deinit();
-            try self.addReader(seg_id, &reader);
-        }
-
-        fn addReader(self: *MergeResolution, seg_id: u64, reader: *const segment_mod.SegmentReader) !void {
-            const a = self.arena.allocator();
-            try self.output_ids.append(a, seg_id);
-            const versions = (try reader.docVersionsAlloc(a)) orelse return;
-            for (versions) |version| if (version != 0) try self.output_versions.put(a, version, {});
+        // The prepared snapshot already owns validated readers. Decode
+        // each version column once and release it before the next segment.
+        fn addPublication(self: *MergeResolution, publication: *const index_mod.IndexWriter.PreparedSegmentReplacement) !void {
+            const a = self.index.alloc;
+            for (publication.addedSegments()) |*segment| {
+                try self.output_ids.append(a, segment.id);
+                const versions = (try segment.reader.docVersionsAlloc(a)) orelse continue;
+                defer a.free(versions);
+                for (versions) |version| if (version != 0) try self.output_versions.put(a, version, {});
+            }
         }
 
         /// The inputs' versions the outputs do not carry.
         fn collectDropped(self: *MergeResolution) !void {
-            const a = self.arena.allocator();
+            const a = self.index.alloc;
             const snap = self.index.writer.acquireSnapshot();
             defer snap.release();
             for (snap.segments) |*segment| {
                 if (std.mem.indexOfScalar(u64, self.old_seg_ids, segment.id) == null) continue;
                 const versions = (try segment.reader.docVersionsAlloc(a)) orelse continue;
+                defer a.free(versions);
                 for (versions) |version| {
                     if (version == 0 or self.output_versions.contains(version)) continue;
                     try self.dropped.append(a, version);
@@ -5386,6 +5521,8 @@ pub const PersistentIndex = struct {
             const self: *MergeResolution = @ptrCast(@alignCast(ptr));
             if (!self.dropped_collected) {
                 try self.collectDropped();
+                self.output_versions.deinit(self.index.alloc);
+                self.output_versions = .empty;
                 self.dropped_collected = true;
             }
             const a = resolver.arena.allocator();
@@ -5441,25 +5578,20 @@ pub const PersistentIndex = struct {
     /// Commits `seg_id`. For a versioned index, `resolution` (required) has
     /// the segment's copies decided at the tip; the caller installs it once
     /// the segment is in the writer snapshot.
-    fn persistSegment(self: *PersistentIndex, seg_id: u64, segment_bytes: []const u8, lsn: u64, resolution: ?*VersionResolution) !void {
+    fn persistSegment(self: *PersistentIndex, txn: *MainTxn, seg_id: u64, segment_bytes: []const u8, lsn: u64, resolution: ?*VersionResolution) !void {
         var key_range = try extractSegmentKeyRange(self.alloc, segment_bytes);
         defer key_range.deinit(self.alloc);
 
-        var txn = try self.beginWriteMainTxn();
-        errdefer txn.abort();
-
-        const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, seg_id));
-        if (self.segment_files == null) try txn.put(.segments, &seg_key, segment_bytes);
         if (self.resolvesAtTip()) {
             const r = resolution orelse return error.MissingDocVersion;
             try r.addSegment(segment_bytes, null);
-            try r.stage(&txn);
+            try r.stage(txn);
         }
 
-        try self.saveSegmentRange(&txn, seg_id, key_range);
+        try self.saveSegmentRange(txn, seg_id, key_range);
 
         // Update active segments list
-        try self.updateActiveSegments(&txn, seg_id, .add);
+        try self.updateActiveSegments(txn, seg_id, .add);
 
         // Update committed_lsn
         const lsn_bytes = std.mem.toBytes(std.mem.nativeToLittle(u64, lsn));
@@ -6011,6 +6143,9 @@ pub const PersistentIndex = struct {
                 self.deleteSegmentFile(seg_id);
             }
         }
+        var txn = try self.beginWriteMainTxn();
+        errdefer txn.abort();
+        if (self.segment_files == null) try txn.stageInlineSegment(self.alloc, seg_id, &segment_data.?);
         var replacement = [_]index_mod.ReplacementSegmentData{.{
             .id = seg_id,
             .data = segment_data.?,
@@ -6019,7 +6154,7 @@ pub const PersistentIndex = struct {
         defer writer_publication.abort();
         var resolution = VersionResolution.init(self);
         defer resolution.deinit();
-        try self.persistSegment(seg_id, segment_bytes, lsn, &resolution);
+        try self.persistSegment(&txn, seg_id, segment_bytes, lsn, &resolution);
         writer_publication.publish();
         resolution.install();
         segment_data = null;
@@ -6097,6 +6232,13 @@ pub const PersistentIndex = struct {
                             const segment_path = try store.pathAlloc(seg_id);
                             defer self.alloc.free(segment_path);
 
+                            if (store.protection) |*scope| {
+                                var data = index_mod.SegmentData.fromNative(try protected_text.open(alloc, store.storage, segment_path, scope, seg_id));
+                                defer data.deinit(alloc);
+                                var range = try extractSegmentDataKeyRange(alloc, data);
+                                range.seg_id = seg_id;
+                                return range;
+                            }
                             if (store.storage.vtable.open_immutable_source != null) {
                                 var source = store.storage.openImmutableSource(alloc, segment_path) catch |source_err| switch (source_err) {
                                     error.FileNotFound => return error.NotFound,
@@ -7480,6 +7622,8 @@ pub const InlinePublicationTestSink = struct {
     entries: std.ArrayListUnmanaged(native_catalog_backend.Entry) = .empty,
     allocator: Allocator,
 
+    require_merge_resolution_first: bool = false,
+    merge_inputs: ?[]const []u8 = null,
     full_loads: usize = 0,
     /// A change history, like Lite's redo log: each record a commit
     /// changed, with its sequence and the handle that wrote it (0: another
@@ -7640,6 +7784,16 @@ pub const InlinePublicationTestSink = struct {
     }
 
     fn resolvingSubmit(ptr: *anyopaque, scope: []const u8, mutations: []const native_catalog_backend.Mutation, durable: bool) anyerror!void {
+        const receiver: *@This() = @ptrCast(@alignCast(ptr));
+        if (receiver.merge_inputs) |inputs| {
+            for (inputs) |bytes| if (bytes.len != 0) return error.MergeScratchStillHeld;
+        }
+        if (receiver.require_merge_resolution_first) {
+            for (mutations, 0..) |mutation, ordinal| {
+                if (native_catalog_backend.isResolution(mutation.namespace) and ordinal != 0)
+                    return error.OutOfOrderMergeResolution;
+            }
+        }
         for (mutations) |m| {
             if (native_catalog_backend.isResolution(m.namespace)) {
                 const resolver = try native_catalog_backend.resolverOf(m);
@@ -7718,6 +7872,77 @@ fn openVersionedTestIndex(alloc: Allocator, test_sink: *InlinePublicationTestSin
     });
     try std.testing.expect(pi.versioned);
     return pi;
+}
+
+test "persistent index pins a single inline payload across merge and reopen" {
+    const a = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = a };
+    defer sink.deinit(a);
+    var buf: [256]u8 = undefined;
+    const path = persistTmpPath(&buf);
+    defer cleanupPersistDir(path);
+    var names: [512][8]u8 = undefined;
+    var docs: [names.len]TestDoc = undefined;
+    for (&docs, &names, 0..) |*doc, *name, i| {
+        std.mem.writeInt(u64, name, @intCast(i), .big);
+        doc.* = .{ .doc_id = name, .term = "alpha", .version = try DocVersion.of(nextTestWriteSequence(), 0) };
+    }
+    const bytes = try buildVersionedSegment(a, &docs);
+    defer a.free(bytes);
+    try std.testing.expect(bytes.len >= 4096);
+    const Check = struct {
+        fn shared(pi: *PersistentIndex) !void {
+            const snap = pi.writer.acquireSnapshot();
+            defer snap.release();
+            try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+            const seg = snap.segments[0];
+            try std.testing.expect(seg.data == .owned_view);
+            try std.testing.expect(!seg.data.isFileBacked());
+            var one = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1 });
+            const column = (try seg.reader.docVersionsAlloc(one.allocator())) orelse return error.MissingDocVersion;
+            defer one.allocator().free(column);
+            try std.testing.expectEqual(@as(usize, 512), column.len);
+            try std.testing.expectEqual(try seg.reader.encoded().docVersion(0), @as(?u64, column[0]));
+            const key = std.mem.toBytes(std.mem.nativeToBig(u64, seg.id));
+            var read = try pi.beginReadMainTxn();
+            defer read.abort();
+            const record = try read.get(.segments, &key);
+            try std.testing.expect(record.ptr == seg.data.bytes().ptr);
+        }
+    };
+    {
+        var pi = try openVersionedTestIndex(a, &sink, path);
+        defer pi.close();
+        try pi.indexSegment(bytes);
+        try Check.shared(&pi);
+        const before = pi.writer.acquireSnapshot();
+        defer before.release();
+        sink.require_merge_resolution_first = true;
+        try pi.replaceSegments(&.{before.segments[0].id}, bytes);
+        try Check.shared(&pi);
+        const replacement_id = pi.writer.snapshot().segments[0].id;
+        {
+            var pause = PersistentIndex.TestMergeCommit{ .fail = true };
+            PersistentIndex.test_merge_commit = &pause;
+            defer PersistentIndex.test_merge_commit = null;
+            const abandoned = try a.alloc([]u8, 1);
+            abandoned[0] = try a.dupe(u8, bytes);
+            try std.testing.expectError(error.PersistentDescriptorAdmissionExhausted, pi.replaceSegmentsIfActiveManyOwned(&.{replacement_id}, abandoned));
+            try std.testing.expectEqual(replacement_id, pi.writer.snapshot().segments[0].id);
+            try Check.shared(&pi);
+        }
+        const merged = try a.alloc([]u8, 1);
+        merged[0] = try a.dupe(u8, bytes);
+        sink.merge_inputs = merged;
+        defer sink.merge_inputs = null;
+        try std.testing.expect(try pi.replaceSegmentsIfActiveManyOwned(&.{replacement_id}, merged));
+        try Check.shared(&pi);
+        try std.testing.expectEqualSlices(u8, bytes, before.segments[0].data.bytes());
+    }
+    sink.require_merge_resolution_first = false;
+    var reopened = try openVersionedTestIndex(a, &sink, path);
+    defer reopened.close();
+    try Check.shared(&reopened);
 }
 
 // The doc map follows each key's current version through publication,
@@ -11409,4 +11634,208 @@ test "persistent index applies peer level-0, merge and rebuild deltas" {
     try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
     try std.testing.expectEqual(rebuilt_id, snapshot.segments[0].id);
     try std.testing.expectEqual(@as(u32, 1), snapshot.liveDocCount());
+}
+
+test "protected directory text scratch inherits either child LSM without an explicit flag" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var wal = lsm_backend.WalProtection.initForStore(io, &@as([32]u8, @splat(7)), @splat(2));
+    defer wal.deinit();
+    var ring = @import("../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = "unopened" };
+    inline for (.{ "main_lsm_options", "wal_lsm_options" }) |field| {
+        var path_buf: [256]u8 = undefined;
+        const path = persistTmpPath(&path_buf);
+        defer cleanupPersistDir(path);
+        var opts = PersistentIndexOptions{ .path = path, .io = io };
+        try std.testing.expect(!opts.requiresProtectedScratch());
+        @field(opts, field).directory_key = .{ .io = io, .provider = ring.provider(), .owner = "child" };
+        try std.testing.expect(opts.requiresProtectedScratch());
+        @field(opts, field).directory_key = null;
+        @field(opts, field).wal_protection = &wal;
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        try std.testing.expect(index.privateScratchDirectory("fallback") == null);
+        const scratch = index.authenticatedScratchDirectory("fallback");
+        try std.testing.expectEqualStrings(index.segment_files.?.root_dir, scratch.?);
+    }
+}
+
+test "protected directory text index publishes searchable ciphertext and checkpoints pinned bytes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var main = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(71)), @splat(42));
+    defer main.deinit();
+    const opts = PersistentIndexOptions{ .path = path, .io = io, .directory_text = .{ .parent = &main, .index_name = "protected" } };
+    const marker = "classifieddirectorytext";
+    const seg = try buildSimpleSegment(a, "doc:confidential", marker);
+    defer a.free(seg);
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        try index.indexSegment(seg);
+        const store = &index.segment_files.?;
+        const file = try store.pathAlloc(1);
+        defer a.free(file);
+        const raw = try store.storage.readFileAlloc(a, file, 65536);
+        defer a.free(raw);
+        try std.testing.expect(std.mem.indexOf(u8, raw, marker) == null);
+        try std.testing.expectEqualSlices(u8, raw, (try protected_text.ciphertext(index.snapshot().segments[0].data.source())).contiguous);
+        try std.testing.expectError(error.AuthenticationFailed, protected_text.open(a, store.storage, file, &store.protection.?, 2));
+        {
+            var pins = try index.pinNativeCheckpoints();
+            defer pins.deinit();
+            const dest = try std.fmt.allocPrint(a, "{s}/captured", .{std.mem.span(path)});
+            defer a.free(dest);
+            try std.testing.expectEqual(@as(u64, raw.len), try pins.segments.?.materialize(a, io, dest, CancellationToken.none));
+            const copied = try std.fmt.allocPrint(a, "{s}/1.seg", .{dest});
+            defer a.free(copied);
+            const checkpoint = try store.storage.readFileAlloc(a, copied, 65536);
+            defer a.free(checkpoint);
+            try std.testing.expectEqualSlices(u8, raw, checkpoint);
+            // The encrypted bytes can be identical while the pathname refers
+            // to a different inode. A pinned hardlink capture must detect it.
+            var replacement = try store.storage.beginAtomicWrite(a, file);
+            replacement.appendSlice(raw) catch |err| {
+                replacement.abort();
+                return err;
+            };
+            try replacement.finish();
+            const seal_dir = try std.fmt.allocPrint(a, "{s}/sealed", .{std.mem.span(path)});
+            defer a.free(seal_dir);
+            try std.testing.expectError(error.SourceFileChanged, pins.segments.?.seal(a, io, seal_dir, CancellationToken.none));
+        }
+    }
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    const results = try reopened.snapshot().search(a, "body", &.{marker}, 10);
+    defer a.free(results.hits);
+    try std.testing.expectEqual(@as(u32, 1), results.total_count);
+}
+
+test "protected directory text sorted compaction retains encrypted remaps across publication" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(37)), @splat(8));
+    defer parent.deinit();
+    const opts = PersistentIndexOptions{
+        .path = path,
+        .io = io,
+        .directory_text = .{ .parent = &parent, .index_name = "private_sorted" },
+    };
+    // Cross the ordinary spill threshold without overriding the planner.
+    const count = if (@sizeOf(usize) == 8) 32768 else 49152;
+    const term = "confidentialposting";
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        for (0..2) |parity| {
+            var segment = segment_mod.SegmentWriter.init(a);
+            defer segment.deinit();
+            var inverted = inverted_mod.InvertedIndexBuilder.init(a, .{});
+            defer inverted.deinit();
+            for (0..count) |doc| {
+                var key: [32]u8 = undefined;
+                try segment.addStoredDoc(try std.fmt.bufPrint(&key, "private-{d:0>5}", .{2 * doc + parity}), "{}");
+                try inverted.addDocument(@intCast(doc), &.{.{ .term = term, .freq = 1, .norm = 10 }});
+            }
+            const postings = try inverted.build();
+            defer a.free(postings);
+            try segment.addSection(try segment.addField("body"), .inverted_text, postings);
+            try segment.addIndexSortMetadata(&.{.{ .field = "_id", .desc = false }});
+            const bytes = try segment.build();
+            defer a.free(bytes);
+            try index.indexSegment(bytes);
+        }
+        const snapshot = index.acquireSnapshot();
+        defer snapshot.release();
+        var map = try segment_mod.MergeSourceMap.init(a, &.{ count, count });
+        defer map.deinit();
+        const prepared = try index.prepareMergedSegmentToFileWithSourceMap(a, a, snapshot, &.{ 0, 1 }, null, &map);
+        const ids = [_]u64{ snapshot.segments[0].id, snapshot.segments[1].id };
+        try std.testing.expect(try index.replaceSegmentsIfActiveManyPrepared(&ids, prepared));
+        try std.testing.expect(map.file != null);
+        for ([_]u32{ 0, 16383, 16384, count - 1 }) |doc| {
+            for (0..2) |parity| try std.testing.expectEqual(2 * doc + parity, (try map.lookupRead(parity, doc)).?.doc);
+        }
+        const ciphertext = (try protected_text.ciphertext(index.snapshot().segments[0].data.source())).contiguous;
+        try std.testing.expect(std.mem.indexOf(u8, ciphertext, term) == null);
+        try std.testing.expectEqual(2 * count, try persistentSearchHitCount(a, snapshot, term));
+    }
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    try std.testing.expectEqual(2 * count, try persistentSearchHitCount(a, reopened.snapshot(), term));
+}
+
+test "protected directory text compaction retains its read source after the build arena closes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var parent = lsm_backend.WalProtection.initForDirectory(io, &@as([32]u8, @splat(17)), @splat(4));
+    defer parent.deinit();
+    const opts = PersistentIndexOptions{
+        .path = path,
+        .io = io,
+        .directory_text = .{ .parent = &parent, .index_name = "search_notes" },
+    };
+    const marker = "mergeclassified";
+    const seg_a = try buildSimpleSegment(a, "a", marker);
+    defer a.free(seg_a);
+    const seg_b = try buildSimpleSegment(a, "b", marker);
+    defer a.free(seg_b);
+    var merged_id: u64 = undefined;
+    {
+        var index = try PersistentIndex.open(a, opts);
+        defer index.close();
+        try std.testing.expect(index.privateScratchDirectory("untrusted") == null);
+        try std.testing.expectEqualStrings(index.segment_files.?.root_dir, index.authenticatedScratchDirectory("untrusted").?);
+        const scratch = index.mergeScratch().?;
+        try std.testing.expectEqualStrings(index.segment_files.?.root_dir, scratch.directory);
+        const Builder = struct {
+            bytes: []const u8,
+            fn write(ptr: *anyopaque, sink: *segment_mod.SegmentSink) !void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try sink.appendSlice(self.bytes);
+            }
+        };
+        var builder = Builder{ .bytes = seg_a };
+        try std.testing.expectEqual(seg_a.len, try index.indexSegmentFromSinkBuilder(&builder, Builder.write));
+        try index.indexSegment(seg_b);
+        const snapshot = index.acquireSnapshot();
+        defer snapshot.release();
+        const prepared = blk: {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var work = std.testing.FailingAllocator.init(arena.allocator(), .{});
+            const output = try index.prepareMergedSegmentToFileWithAllocatorsAndDeletes(work.allocator(), a, snapshot, &.{ 0, 1 }, null);
+            errdefer index.discardPreparedMergeSegments(output);
+            try std.testing.expectEqual(work.allocated_bytes, work.freed_bytes);
+            break :blk output;
+        };
+        merged_id = prepared[0].id;
+        try std.testing.expect(try index.replaceSegmentsIfActiveManyPrepared(&.{ snapshot.segments[0].id, snapshot.segments[1].id }, prepared));
+        try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, index.snapshot(), marker));
+    }
+    const merged_path = try std.fmt.allocPrint(a, "{s}/segments/{d}.seg", .{ std.mem.span(path), merged_id });
+    defer a.free(merged_path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, merged_path, a, .limited(1024 * 1024));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
+
+    // Opening a protected active set must preserve its catalog across a lost
+    // file. Restoring that one encrypted file makes the exact rows readable.
+    try std.Io.Dir.cwd().deleteFile(io, merged_path);
+    try std.testing.expectError(error.FileNotFound, PersistentIndex.open(a, opts));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = merged_path, .data = bytes });
+    var reopened = try PersistentIndex.open(a, opts);
+    defer reopened.close();
+    try std.testing.expectEqual(@as(usize, 2), try persistentSearchHitCount(a, reopened.snapshot(), marker));
 }

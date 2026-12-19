@@ -15,7 +15,7 @@
 
 //! Shared application and snapshot contracts for replicated shards.
 const std = @import("std");
-const raft_engine = @import("raft_engine");
+const checkpoint_storage = @import("replication_checkpoint");
 
 pub const ApplyBatch = struct {
     group_id: u64,
@@ -40,7 +40,7 @@ pub const SnapshotBuilder = struct {
             ptr: *anyopaque,
             group_id: u64,
             applied_index: u64,
-        ) anyerror!?raft_engine.runtime.storage_iface.SnapshotSource = null,
+        ) anyerror!?checkpoint_storage.Pin = null,
         install_snapshot: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -67,7 +67,7 @@ pub const SnapshotBuilder = struct {
         self: SnapshotBuilder,
         group_id: u64,
         applied_index: u64,
-    ) !?raft_engine.runtime.storage_iface.SnapshotSource {
+    ) !?checkpoint_storage.Pin {
         const prepare = self.vtable.prepare_snapshot orelse return null;
         return try prepare(self.ptr, group_id, applied_index);
     }

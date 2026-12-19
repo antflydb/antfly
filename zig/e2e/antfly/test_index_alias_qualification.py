@@ -48,6 +48,7 @@ from port_reservations import LoopbackPortReservations
 from test_backup_restore import (
     _create_cluster_table_when_admitted,
     _seed_cluster_docs_when_writable,
+    both_replication_backends,
 )
 from test_backup_restore import (
     three_by_three_backup_cluster as replicated_cluster_fixture,
@@ -70,11 +71,23 @@ ha_cluster = standby_cluster_fixture
 
 
 @pytest.mark.slow
+@both_replication_backends
 def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
     three_by_three_backup_cluster,
 ):
     cluster = three_by_three_backup_cluster
     table = "alias_cutover"
+
+    def metadata_worker(timeout_s):
+        if cluster.backend == "raft":
+            leader = cluster.metadata_stable_leader_id(timeout_s=timeout_s)
+            return None if leader is None else leader - 1
+        return wait_until(
+            cluster.quepaxa_metadata_work_owner_once,
+            timeout_s=timeout_s,
+            ready_when=lambda owner: owner is not None,
+        )
+
     with requests.Session() as session:
         session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _create_cluster_table_when_admitted(
@@ -86,9 +99,9 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
         _seed_cluster_docs_when_writable(
             cluster, session, table, SEED, sync_level="full_index", timeout_s=60
         )
-        leader = cluster.metadata_stable_leader_id(timeout_s=30)
-        assert leader is not None
-        snapshot = cluster.metadata_snapshot(leader - 1)
+        worker = metadata_worker(30)
+        assert worker is not None, cluster.debug_logs()
+        snapshot = cluster.metadata_snapshot(worker)
         ranges = sorted(
             (
                 entry
@@ -109,20 +122,20 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
         swap(session, base, table, "space_a", "initial")
 
         def failover():
-            old = cluster.metadata_stable_leader_id(timeout_s=30)
+            old = metadata_worker(30)
             assert old is not None
-            process = cluster.metadata_procs[old - 1]
+            process = cluster.metadata_procs[old]
             process.kill()
             process.wait(timeout=10)
             try:
-                new = cluster.metadata_stable_leader_id(timeout_s=45)
+                new = metadata_worker(45)
                 assert new is not None and new != old, cluster.debug_logs()
-                # Read through every data gateway while the old metadata leader
+                # Read through every data gateway while the former worker
                 # is absent. The caller's target remains bound per statement.
                 for gateway in cluster.data_api_urls:
                     assert query(session, gateway, table) == "space_a"
             finally:
-                cluster.restart_crashed_node(metadata=True, index=old - 1)
+                cluster.restart_crashed_node(metadata=True, index=old)
 
         print(exercise_swaps(session, base, table, failover=failover))
         # A replay after subsequent swaps reconciles the original response and
@@ -134,6 +147,18 @@ def test_index_alias_cutovers_during_ingestion_and_metadata_failover(
             == "space_a"
         )
         assert query(session, base, table) == "space_a"
+
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        recovered, peer = cluster.data_api_urls[1:]
+        assert query(session, recovered, table) == "space_a"
+        assert (
+            swap(session, recovered, table, "space_b", "swap-0-space_b", "space_a")
+            == replay
+        )
+        assert query(session, peer, table) == "space_a"
+        swap(session, recovered, table, "space_b", "after-cold-recovery", "space_a")
+        assert query(session, peer, table) == "space_b"
 
 
 @pytest.mark.objectstore_integration

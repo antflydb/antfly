@@ -673,52 +673,32 @@ pub const JsonApiClient = struct {
         return putResultFromMetadata(alloc, metadata);
     }
 
-    fn putFile(
+    fn putSourceWithThreshold(
         self: *JsonApiClient,
         alloc: Allocator,
-        io: std.Io,
         bucket: []const u8,
         key: []const u8,
-        src_path: []const u8,
-        opts: types.PutOptions,
-    ) !types.PutResult {
-        return try self.putFileWithThreshold(alloc, io, bucket, key, src_path, opts, resumable_upload_threshold);
-    }
-
-    fn putFileWithThreshold(
-        self: *JsonApiClient,
-        alloc: Allocator,
-        io: std.Io,
-        bucket: []const u8,
-        key: []const u8,
-        src_path: []const u8,
+        source: types.UploadSource,
         opts: types.PutOptions,
         resumable_threshold: u64,
     ) !types.PutResult {
         if (opts.cancellation) |token| try token.check();
-        const source = try openFilePath(io, src_path);
-        defer source.close(io);
-        const stat = try source.stat(io);
-        if (stat.size <= resumable_threshold) {
-            const body = try alloc.alloc(u8, @intCast(stat.size));
+        if (source.size <= resumable_threshold) {
+            const body = try alloc.alloc(u8, @intCast(source.size));
             defer alloc.free(body);
-            try client_mod.readPositionalAllWithCancellation(source, io, body, opts.cancellation);
-            var extra: [1]u8 = undefined;
-            if (try source.readPositionalAll(io, &extra, stat.size) != 0) return error.SourceFileChanged;
-            const current_stat = try source.stat(io);
-            if (current_stat.size != stat.size or !std.meta.eql(current_stat.mtime, stat.mtime)) return error.SourceFileChanged;
-            if (opts.cancellation) |token| try token.check();
+            try source.readExact(0, body, opts.cancellation);
+            try source.verifyEnd(opts.cancellation);
             return try self.putObject(alloc, bucket, key, body, opts);
         }
         if (opts.if_match_etag != null) return error.ConditionalResumableUploadUnsupported;
-        const required_chunk_bytes = ((stat.size - 1) / resumable_upload_target_chunks) + 1;
+        const required_chunk_bytes = ((source.size - 1) / resumable_upload_target_chunks) + 1;
         const aligned_chunk_bytes = std.mem.alignForward(u64, required_chunk_bytes, resumable_upload_chunk_alignment);
         const chunk_bytes = @max(resumable_upload_min_chunk_bytes, aligned_chunk_bytes);
         if (chunk_bytes > resumable_upload_max_chunk_bytes) return error.ObjectTooLarge;
 
         const initiate_url = try uploadResumableUrlAlloc(alloc, self.cfg, bucket, key, opts);
         defer alloc.free(initiate_url);
-        const size_text = try std.fmt.allocPrint(alloc, "{d}", .{stat.size});
+        const size_text = try std.fmt.allocPrint(alloc, "{d}", .{source.size});
         defer alloc.free(size_text);
         const upload_type = opts.content_type orelse "application/octet-stream";
         const initiate_headers = [_]HeaderPair{
@@ -758,15 +738,15 @@ pub const JsonApiClient = struct {
         var offset: u64 = 0;
         var final_response: ?TransportResponse = null;
         defer if (final_response) |*response| response.deinit(alloc);
-        while (offset < stat.size) {
+        while (offset < source.size) {
             if (opts.cancellation) |token| try token.check();
-            const wanted: usize = @intCast(@min(stat.size - offset, buffer.len));
-            if (try transfer.readPositionalAllWithCancellation(source, io, buffer[0..wanted], offset, opts.cancellation) != wanted)
-                return error.SourceFileChanged;
-            const current_stat = try source.stat(io);
-            if (current_stat.size != stat.size or !std.meta.eql(current_stat.mtime, stat.mtime)) return error.SourceFileChanged;
+            const wanted: usize = @intCast(@min(source.size - offset, buffer.len));
+            try source.readExact(offset, buffer[0..wanted], opts.cancellation);
+            if (offset + wanted == source.size) {
+                try source.verifyEnd(opts.cancellation);
+            } else try source.validate(source.ptr);
             const last = offset + wanted - 1;
-            const content_range = try std.fmt.allocPrint(alloc, "bytes {d}-{d}/{d}", .{ offset, last, stat.size });
+            const content_range = try std.fmt.allocPrint(alloc, "bytes {d}-{d}/{d}", .{ offset, last, source.size });
             defer alloc.free(content_range);
             const headers = [_]HeaderPair{.{ "Content-Range", content_range }};
             var response = try self.performWithResponseLimitAndCancellationAlloc(
@@ -779,7 +759,7 @@ pub const JsonApiClient = struct {
                 metadata_response_limit,
                 opts.cancellation,
             );
-            if (offset + wanted < stat.size) {
+            if (offset + wanted < source.size) {
                 defer response.deinit(alloc);
                 if (response.status != 308) return mapUnexpectedStatus(response.status);
             } else {
@@ -791,8 +771,7 @@ pub const JsonApiClient = struct {
             }
             offset += wanted;
         }
-        var extra: [1]u8 = undefined;
-        if (try source.readPositionalAll(io, &extra, offset) != 0) return error.SourceFileChanged;
+
         const response = &final_response.?;
         var metadata = try parseObjectMetadataResponse(alloc, bucket, response.body);
         defer metadata.deinit(alloc);
@@ -1212,7 +1191,7 @@ pub const JsonApiClient = struct {
         .bucket_exists = erasedBucketExists,
         .make_bucket = erasedMakeBucket,
         .put_object = erasedPutObject,
-        .put_file = erasedPutFile,
+        .put_source = erasedPutSource,
         .get_object = erasedGetObject,
         .get_object_attributes = erasedGetObjectAttributes,
         .stat_object = erasedStatObject,
@@ -1251,9 +1230,9 @@ pub const JsonApiClient = struct {
         return try self.putObject(alloc, bucket, key, body, opts);
     }
 
-    fn erasedPutFile(ptr: *anyopaque, alloc: Allocator, io: std.Io, bucket: []const u8, key: []const u8, src_path: []const u8, opts: types.PutOptions) !types.PutResult {
+    fn erasedPutSource(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, source: types.UploadSource, opts: types.PutOptions) !types.PutResult {
         const self: *JsonApiClient = @ptrCast(@alignCast(ptr));
-        return try self.putFile(alloc, io, bucket, key, src_path, opts);
+        return self.putSourceWithThreshold(alloc, bucket, key, source, opts, resumable_upload_threshold);
     }
 
     fn erasedGetObject(ptr: *anyopaque, alloc: Allocator, bucket: []const u8, key: []const u8, opts: types.GetOptions) !types.GetResult {
@@ -2058,6 +2037,8 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
 
     const State = struct {
         calls: usize = 0,
+        mutate: ?std.Io.File = null,
+        aborted: bool = false,
 
         fn request(
             ctx: ?*anyopaque,
@@ -2076,6 +2057,7 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
             return switch (self.calls) {
                 0 => blk: {
                     try std.testing.expectEqual(HttpMethod.POST, method);
+                    if (self.mutate) |file| try file.writePositionalAll(std.testing.io, "!", "resumable-payload".len);
                     try std.testing.expect(std.mem.indexOf(u8, url, "uploadType=resumable") != null);
                     break :blk .{
                         .status = 200,
@@ -2084,6 +2066,11 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
                     };
                 },
                 1 => blk: {
+                    if (self.mutate != null) {
+                        try std.testing.expectEqual(HttpMethod.DELETE, method);
+                        self.aborted = true;
+                        break :blk .{ .status = 204, .body = try request_alloc.alloc(u8, 0) };
+                    }
                     try std.testing.expectEqual(HttpMethod.PUT, method);
                     try std.testing.expectEqualStrings("https://upload.example/session-1", url);
                     try std.testing.expectEqualStrings("resumable-payload", body.?);
@@ -2101,11 +2088,20 @@ test "gcs file upload completes a resumable lifecycle with bounded chunks" {
     var gcs_client = JsonApiClient.initWithRequestFn(alloc, cfg, &state, State.request);
     var client = gcs_client.client();
     defer client.deinit();
-    var result = try gcs_client.putFileWithThreshold(alloc, io, "bucket", "backup/segment", source_path, .{}, 0);
+    const fd = try openFilePath(io, source_path);
+    defer fd.close(io);
+    var pinned = try types.FileUploadSource.init(io, fd);
+    var result = try gcs_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0);
     defer result.deinit(alloc);
     try std.testing.expectEqualStrings("final-etag", result.etag.?);
     try std.testing.expectEqualStrings("7", result.version_id.?);
     try std.testing.expectEqual(@as(usize, 2), state.calls);
+
+    const writable = try std.Io.Dir.openFileAbsolute(io, source_path, .{ .mode = .read_write });
+    defer writable.close(io);
+    state = .{ .mutate = writable };
+    try std.testing.expectError(error.SourceFileChanged, gcs_client.putSourceWithThreshold(alloc, "bucket", "backup/segment", pinned.source(), .{}, 0));
+    try std.testing.expect(state.aborted);
 }
 
 test "gcs local grpc reference path can be discovered when present" {
@@ -3125,6 +3121,14 @@ test "GCS metadata replacement releases every partial allocation" {
 test "gcs conditional media creates retry ambiguous responses without widening ordinary POST safety" {
     const a = std.testing.allocator;
     const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "body", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "payload", 0);
+    var pinned = try types.FileUploadSource.init(io, file);
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = "changed" });
+    try tmp.dir.rename("replacement", tmp.dir, "body", io);
     const metadata = "{\"name\":\"object\",\"generation\":\"42\",\"size\":\"7\"}";
     const Case = struct {
         create_only: bool = true,
@@ -3186,7 +3190,7 @@ test "gcs conditional media creates retry ambiguous responses without widening o
         });
         var client = json_client.client();
         defer client.deinit();
-        const result = client.putObject("bucket", "object", "payload", .{ .if_none_match = case.create_only, .cancellation = types.CancellationToken.fromAtomic(&canceled) });
+        const result = client.putSource("bucket", "object", pinned.source(), .{ .if_none_match = case.create_only, .cancellation = types.CancellationToken.fromAtomic(&canceled) });
         if (case.expected) |err| {
             try std.testing.expectError(err, result);
         } else {

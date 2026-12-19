@@ -1,0 +1,2791 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Reconcile trusted retirement audit reports against an independent scope plan.
+
+Version 1 checks each scope's selected keys. Version 2 adds fleet_retiring_keys,
+the exact union of those selections, and checks every listed key against every
+scope. Version 3 additionally requires an inventory path on each scope and
+replays coverage from those independent files before accepting a report.
+For archive-only recovery, add backup_recovery and pin report_sha256 on
+each version 3 archive scope. Live voters require a version 5 or later
+plan to combine their recovery with backup drills.
+For local inventories with destroyed copies, include destruction_records and
+destruction_records_sha256 on the version 3 scope. Preserve each receipt at
+the location specified in the independently pinned destruction registry.
+Version 4 also reconciles cold recovery of the planned live directory stores
+against an independently pinned operator report. List every other retained
+directory_key under voter_recovery.retained_directories by scope ID.
+Pin voter_recovery.rolling for a version 2 voter report with per-group
+quorum checks, successor-only restarts and a final cluster-wide check.
+Pin keyrings in each cluster for an exact available-key set per voter.
+Version 5 further requires
+restore, cold reopen and read evidence for retained local backup payloads
+and every audited S3 object version. Use stable, unique key identifiers
+across the fleet for versions 2 through 8. Version 6 adds Compute Engine
+snapshot, EBS snapshot and AWS Backup recovery point drills with independent
+restored directory audits.
+Version 7 requires artifact_recovery for every retained filesystem artifact
+and replication spool root. Versions 3 through 6 can opt into this check.
+Version 8 adds standby_recovery, a pinned inventory and CLI build for
+retained standby verifier archives. Versions 3 through 7 can opt in.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from bisect import bisect_left, bisect_right
+from datetime import UTC, datetime
+from pathlib import Path
+
+from recovery.standby import validate_pin as validate_standby_pin, verify_standby
+from recovery.archives import (
+    archive_bindings,
+    managed_table_inventory,
+    match_archive_payload,
+    reconcile_archive_restores,
+    recovery_bindings,
+    retained_archive_bindings,
+)
+from recovery.evidence import (
+    RecoveryReceiptIndex,
+    key_reference_index,
+    string_set,
+    timestamp,
+    voter_key_index,
+)
+from recovery.ebs import ebs_retirement_inventory, validate_default_key
+from recovery.native import native_probes, replay_native
+from recovery.snapshots import (
+    EBS,
+    VAULTS,
+    GCP_DISK,
+    MountedGenerations,
+    SnapshotPaths,
+    check_mounts,
+    check_shared_contents,
+    snapshot_identities,
+    snapshot_inventory,
+    snapshot_observation,
+    verify_mounted_files,
+)
+from recovery.rolling import (
+    check_rolling_recovery,
+    digest as checkpoint_digest,
+    publish_checkpoint,
+    require_continuation,
+    rotation_blockers,
+    rotation_digest,
+    voter_rows,
+)
+from recovery.key_dependency import (
+    EnvelopeDependency,
+    descriptor_fields,
+    require_descriptors,
+    native_archive_descriptors,
+)
+from recovery.retirement_targets import (
+    RetirementTargets,
+    KMS_KEY as GCS_KMS_KEY,
+    KMS_KEY_ARN,
+    NUMBER as GCS_NUMBER,
+    provider_dependencies,
+    S3,
+)
+from verify_aws_storage_encryption import (
+    VerificationError,
+    backup_vault_inventory,
+    s3_retirement_inventory,
+    s3_version_ref,
+    S3_KMS_ALGORITHMS,
+)
+from verify_gcp_disk_retirement import (
+    NAME as COMPUTE_NAME,
+    inventory_copies as compute_inventory,
+)
+from verify_gcs_retirement import (
+    AUDIT as GCS,
+    SCOPE as GCS_SCOPE,
+    generation_identities as gcs_generation_identities,
+    identity as gcs_identity,
+    inventory_copies as gcs_inventory,
+)
+from verify_retained_backup_keys import (
+    ARCHIVE_CIPHERS,
+    ARTIFACT_ROOTS,
+    LAKE_CACHE_EVIDENCE,
+    LAKE_CACHE_FORMAT,
+    ROOT_EVIDENCE,
+    BACKUP_FORMATS,
+    BACKUP_RECOVERY_CHECKS,
+    NATIVE_PRIMARY_AFE_FORMAT,
+    ORDINARY_STATE_FORMAT,
+    RAFT_ARTIFACT_FIELDS,
+    RAFT_DIRECTORY_FORMATS,
+    RAFT_DIRECTORY_SCANS,
+    RAFT_SNAPSHOT_OWNER,
+    RAFT_TRANSFER_FIELDS,
+    RAFT_WRAPPER_ROLES as RAFT_WRAPPER_ROLES,
+    RETIREMENT_CIPHERS,
+    current_generations,
+    destruction_receipt_digest,
+    directory_artifact_identity,
+    evidence_rows,
+    index_control_members,
+    inventory as local_inventory,
+    load_destruction_records,
+    local_dependencies,
+    local_components,
+    match_history_pin,
+    match_raft_snapshot,
+    native_primary_owner_groups,
+    physical_wrapper_locations as physical_wrapper_locations,
+    raft_snapshot_members,
+    raft_wrapper_cipher_fields,
+    reconcile_index_control_members,
+    recovery_generation,
+    s3_dependencies,
+    unique_fields,
+    validate_root_evidence,
+    valid_transfer_scope,
+)
+
+LOCAL = "retained-backup-keys"
+ACCOUNT_SCOPE = ("account_id", "region", "audit_principal")
+SCOPE_FIELDS = {
+    LOCAL: ("repository_roots", "directory_envelope_roots"),
+    EBS: ACCOUNT_SCOPE,
+    VAULTS: ACCOUNT_SCOPE,
+    S3: ("bucket", "bucket_owner", "region", "prefix", "recovery_role_id"),
+    GCS: GCS_SCOPE,
+    GCP_DISK: (
+        "project",
+        "require_cmek",
+        "require_key_versions",
+        "completed_snapshot_scopes",
+    ),
+}
+CLEAR = "verified_clear"
+DEPENDENCY = "retirement_dependency"
+UNVERIFIED = "unverified"
+PROGRESS = "rotation_progress"
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def read_archive_pins(entry, base):
+    """S3 inventory already pins size, digest and table names for each version."""
+    gcs = entry["audit"] == GCS
+    pins = evidence_rows(entry["archive_recoveries"])
+    if not pins:
+        raise ValueError("expected archive recovery pins")
+    for pin in pins:
+        fields = {"report", "report_sha256"}
+        digests = {"report_sha256"}
+        if gcs:
+            fields.update(("name", "generation", "archive_sha256", "archive_size"))
+            digests.add("archive_sha256")
+            if (
+                not isinstance(pin.get("name"), str)
+                or not pin["name"]
+                or not isinstance(pin.get("generation"), str)
+                or not GCS_NUMBER.fullmatch(pin["generation"])
+                or type(pin.get("archive_size")) is not int
+                or pin["archive_size"] <= 0
+            ):
+                raise ValueError("invalid GCS archive recovery pin")
+        else:
+            fields.update(("object_key", "version_id"))
+            if (
+                any(
+                    not isinstance(pin.get(k), str) or not pin[k]
+                    for k in ("object_key", "version_id")
+                )
+                or pin["version_id"] == "null"
+            ):
+                raise ValueError("invalid S3 archive recovery pin")
+        if "managed_checks_sha256" in pin:
+            digests.add("managed_checks_sha256")
+            fields.add("probe_count")
+            minimum = 1
+            if gcs:
+                fields.update(("tables", "ordinary_tables"))
+                minimum = len(managed_table_inventory(pin)[0])
+            if type(pin.get("probe_count")) is not int or pin["probe_count"] < minimum:
+                raise ValueError("invalid managed recovery probe count")
+        else:
+            digests.add("document_sha256")
+        if (
+            pin.keys() != fields | digests
+            or not isinstance(pin["report"], str)
+            or not pin["report"].strip()
+            or any(
+                not isinstance(pin[k], str) or not re.fullmatch("[0-9a-f]{64}", pin[k])
+                for k in digests
+            )
+        ):
+            raise ValueError("invalid archive recovery pin")
+        pin["report"] = (base / pin["report"]).absolute()
+
+
+def read_plan(raw, base):
+    plan = json.loads(raw, object_pairs_hook=unique_fields)
+    fields = {"version", "not_before", "valid_until", "scopes"}
+    if isinstance(plan, dict) and plan.get("version") in range(2, 9):
+        fields.add("fleet_retiring_keys")
+        if plan["version"] == 8 or (
+            plan["version"] >= 3 and "standby_recovery" in plan
+        ):
+            fields.add("standby_recovery")
+        if plan["version"] >= 7 or (
+            plan["version"] >= 3 and "artifact_recovery" in plan
+        ):
+            fields.add("artifact_recovery")
+        if plan["version"] >= 4:
+            fields.add("voter_recovery")
+        if plan["version"] >= 6:
+            fields.add("snapshot_recovery")
+        if plan["version"] >= 5 or (plan["version"] == 3 and "backup_recovery" in plan):
+            fields.add("backup_recovery")
+    if (
+        not isinstance(plan, dict)
+        or plan.keys() != fields
+        or type(plan["version"]) is not int
+        or plan["version"] not in range(1, 9)
+        or not isinstance(plan["scopes"], list)
+        or not plan["scopes"]
+    ):
+        raise ValueError(
+            "expected a version 1, 2, 3, 4, 5, 6, 7 or 8 retirement plan with required scopes"
+        )
+    start, end = timestamp(plan["not_before"]), timestamp(plan["valid_until"])
+    if start >= end:
+        raise ValueError("invalid retirement evidence window")
+    ids, paths, scopes = set(), set(), set()
+    required = {
+        "id",
+        "audit",
+        "scope",
+        "inventory_sha256",
+        "report",
+        "retiring_keys",
+        "retiring_archive_ciphers",
+    }
+    if plan["version"] >= 3:
+        required.add("inventory")
+    for entry in plan["scopes"]:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid retirement scope")
+        expected = required
+        if entry.get("audit") == GCP_DISK:
+            if (
+                plan["version"] < 3
+                or not isinstance(entry.get("report_sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", entry["report_sha256"])
+            ):
+                raise ValueError("Compute Engine needs a pinned inventory and audit")
+            expected = required | {"report_sha256"}
+        if (
+            plan["version"] >= 3
+            and entry.get("audit") in (GCS, S3)
+            and "archive_recoveries" in entry
+        ):
+            expected = required | {"archive_recoveries"}
+            if entry["audit"] == GCS and "retiring_archive_keys" in entry:
+                expected.add("retiring_archive_keys")
+                if not string_set(entry["retiring_archive_keys"]):
+                    raise ValueError("expected GCS archive wrapping keys")
+            read_archive_pins(entry, base)
+        if (
+            plan["version"] >= 3
+            and entry.get("audit") == LOCAL
+            and "destruction_records" in entry
+        ):
+            expected = required | {"destruction_records", "destruction_records_sha256"}
+            records_path = entry["destruction_records"]
+            digest = entry.get("destruction_records_sha256")
+            if (
+                not isinstance(records_path, str)
+                or not records_path.strip()
+                or not isinstance(digest, str)
+                or not re.fullmatch("[0-9a-f]{64}", digest)
+            ):
+                raise ValueError("invalid destruction registry path or digest")
+            entry["destruction_records"] = (base / records_path).absolute()
+        if (
+            plan["version"] >= 3
+            and entry.get("audit") == LOCAL
+            and "raft_snapshot_transfer_scopes" in entry
+        ):
+            expected = expected | {"raft_snapshot_transfer_scopes"}
+            pins = string_set(entry["raft_snapshot_transfer_scopes"])
+            if not pins or not all(valid_transfer_scope(pin) for pin in pins):
+                raise ValueError("invalid Raft snapshot transfer scope pins")
+        if plan["version"] == 3 and "backup_recovery" in plan:
+            if entry.get("audit") not in (LOCAL, S3, GCS) or (
+                entry.get("audit") == GCS and "archive_recoveries" not in entry
+            ):
+                raise ValueError("standalone backup recovery requires archive scopes")
+            if not isinstance(entry.get("report_sha256"), str) or not re.fullmatch(
+                "[0-9a-f]{64}", entry["report_sha256"]
+            ):
+                raise ValueError("standalone backup recovery requires pinned audits")
+            expected = expected | {"report_sha256"}
+        if "key_dependency_version" in entry:
+            if (
+                plan["version"] < 3
+                or type(entry["key_dependency_version"]) is not int
+                or entry["key_dependency_version"] != 1
+                or not (
+                    entry.get("audit") in (LOCAL, S3)
+                    or (entry.get("audit") == GCS and "archive_recoveries" in entry)
+                )
+            ):
+                raise ValueError("invalid native key dependency version pin")
+            expected = expected | {"key_dependency_version"}
+        if entry.keys() != expected:
+            raise ValueError("invalid retirement scope")
+        identity, mode, scope, report_path = (
+            entry[field] for field in ("id", "audit", "scope", "report")
+        )
+        if (
+            not isinstance(identity, str)
+            or not identity.strip()
+            or identity in ids
+            or mode not in SCOPE_FIELDS
+            or not isinstance(scope, dict)
+            or scope.keys() != set(SCOPE_FIELDS[mode])
+            or not isinstance(report_path, str)
+            or not report_path.strip()
+            or not isinstance(entry["inventory_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", entry["inventory_sha256"])
+        ):
+            raise ValueError("invalid or duplicate retirement scope")
+        path = (base / report_path).absolute()
+        if plan["version"] >= 3:
+            name = entry["inventory"]
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("invalid independent retirement inventory path")
+            entry["inventory"] = (base / name).absolute()
+        if mode == LOCAL:
+            for roots in scope.values():
+                if any(not Path(root).is_absolute() for root in string_set(roots)):
+                    raise ValueError("local coverage roots must be absolute")
+                roots.sort()
+        elif mode == GCP_DISK:
+            completed = string_set(scope["completed_snapshot_scopes"])
+            if (
+                not isinstance(scope["project"], str)
+                or not re.fullmatch(r"[a-z][-a-z0-9]{4,28}[a-z0-9]", scope["project"])
+                or type(scope["require_cmek"]) is not bool
+                or type(scope["require_key_versions"]) is not bool
+                or "global" not in completed
+                or len(completed) < 2
+                or any(
+                    not re.fullmatch(rf"regions/{COMPUTE_NAME}", name)
+                    for name in completed - {"global"}
+                )
+            ):
+                raise ValueError(
+                    "invalid Compute Engine project policy or snapshot scope"
+                )
+            scope["completed_snapshot_scopes"].sort()
+        elif any(
+            not isinstance(value, str)
+            or (not value.strip() and (mode, field, value) != (GCS, "prefix", ""))
+            for field, value in scope.items()
+        ):
+            raise ValueError("invalid cloud scope identity")
+        # Repeating a scope must not inflate evidence coverage.
+        unique_scope = (
+            mode,
+            scope["project"]
+            if mode == GCP_DISK
+            else json.dumps(
+                {
+                    k: v
+                    for k, v in scope.items()
+                    if k not in ("audit_principal", "recovery_role_id")
+                },
+                sort_keys=True,
+            ),
+            entry["inventory_sha256"] if mode == LOCAL else "",
+        )
+        resolved_path = path.resolve()
+        if resolved_path in paths or unique_scope in scopes:
+            raise ValueError("duplicate evidence report or scope")
+        keys = string_set(entry["retiring_keys"])
+        ciphers = string_set(entry["retiring_archive_ciphers"])
+        if (
+            not (keys or ciphers or entry.get("retiring_archive_keys"))
+            or ciphers.difference(
+                RETIREMENT_CIPHERS if mode == LOCAL else ARCHIVE_CIPHERS
+            )
+            or (ciphers and mode in (EBS, VAULTS, GCP_DISK))
+            or (ciphers and mode == GCS and "archive_recoveries" not in entry)
+            or (
+                mode in (GCS, GCP_DISK)
+                and any(not GCS_KMS_KEY.fullmatch(key) for key in keys)
+            )
+        ):
+            raise ValueError("invalid retirement targets for scope")
+        ids.add(identity)
+        paths.add(resolved_path)
+        scopes.add(unique_scope)
+        entry["report"] = path
+    fleet = set()
+    if plan["version"] in range(2, 9):
+        fleet = string_set(plan["fleet_retiring_keys"])
+        selected = {
+            key
+            for entry in plan["scopes"]
+            for key in (
+                *entry["retiring_keys"],
+                *entry.get("retiring_archive_keys", ()),
+            )
+        }
+        if not fleet or fleet != selected:
+            raise ValueError("fleet keys must exactly cover selected retirement keys")
+    recoveries = {}
+    for name, extra in (
+        ("voter_recovery", "roster"),
+        ("backup_recovery", "recovery_identity"),
+        ("snapshot_recovery", "recovery_identity"),
+        ("artifact_recovery", "recovery_identity"),
+        ("standby_recovery", "refs"),
+    ):
+        if name not in plan:
+            continue
+        recovery = plan[name]
+        fields = {"path", "sha256", extra}
+        if name == "standby_recovery":
+            fields.add("antfly_sha256")
+        if (
+            name == "snapshot_recovery"
+            and isinstance(recovery, dict)
+            and "verify_mounted_files" in recovery
+        ):
+            if recovery["verify_mounted_files"] is not True:
+                raise ValueError("mounted file verification must be explicitly enabled")
+            fields.add("verify_mounted_files")
+        if (
+            name == "backup_recovery"
+            and isinstance(recovery, dict)
+            and "native_probes" in recovery
+        ):
+            fields.add("native_probes")
+            # Preserve relative path semantics even when the summary is in
+            # a different directory from the trusted fleet plan.
+            for probe in native_probes(recovery).values():
+                probe["report"] = str((base / probe["report"]).absolute())
+        if name == "voter_recovery" and isinstance(recovery, dict):
+            fields.update({"retained_directories", "rolling"} & recovery.keys())
+        if (
+            not isinstance(recovery, dict)
+            or recovery.keys() != fields
+            or not isinstance(recovery["path"], str)
+            or not recovery["path"].strip()
+            or not isinstance(recovery["sha256"], str)
+            or not re.fullmatch("[0-9a-f]{64}", recovery["sha256"])
+        ):
+            raise ValueError(f"invalid {name} path, digest or {extra}")
+        if name == "standby_recovery":
+            validate_standby_pin(recovery)
+        if extra == "recovery_identity":
+            string_set([recovery[extra]])
+        recovery["path"] = (base / recovery["path"]).absolute()
+        recoveries[name] = recovery
+    return plan["scopes"], start, end, fleet, recoveries
+
+
+class FleetEvidence:
+    """Collect matches while independently validating one report's components."""
+
+    def __init__(self, targets, *, manifest=False, retiring_ciphers=()):
+        self.resources = [] if manifest else None
+        self.receipts = RecoveryReceiptIndex() if manifest else None
+        self.targets = (
+            targets
+            if isinstance(targets, RetirementTargets)
+            else RetirementTargets(targets)
+        )
+        self.retiring_ciphers = set(retiring_ciphers)
+        self.cipher_matches = []
+        self.matches = []
+        self.unresolved = []
+        self.envelope_bindings = []
+        self.directory_paths = {}
+        self.restored_from = None
+        self.snapshot_paths = SnapshotPaths()
+
+    def components(self, dependencies, *, digest, **resource):
+        for cipher in sorted(self.retiring_ciphers.intersection(dependencies.ciphers)):
+            self.cipher_matches.append((cipher, resource))
+        row = self._observe(
+            dependencies.components,
+            resource,
+            sha256=digest,
+            directory_ciphers=sorted(dependencies.directory_ciphers),
+            cipher_scope_complete=dependencies.cipher_scope_complete,
+        )
+        if self.receipts is not None:
+            self.receipts.register(row)
+
+    def provider(self, components, **resource):
+        self._observe(components, resource)
+
+    def _observe(self, components, resource, **metadata):
+        # Derive the verdict and the optional inventory from the same uses.
+        # Preserve per-role attribution but count each resource once per target.
+        matches, unresolved = set(), set()
+        rows = [] if self.resources is not None else None
+        for component in components:
+            used, unknown = self.targets.match(component)
+            matches.update(used)
+            unresolved.update(unknown)
+            if rows is not None:
+                rows.append(
+                    dict(
+                        component.manifest_record(), matched_retiring_keys=sorted(used)
+                    )
+                )
+        row = None
+        if rows is not None:
+            row = dict(resource=resource, components=rows, **metadata)
+            self.resources.append(row)
+        self.matches.extend((key, resource) for key in sorted(matches))
+        self.unresolved.extend((key, resource) for key in sorted(unresolved - matches))
+        return row
+
+
+def raft_binding(copy):
+    """Preserve wrapper assignments, independent of audit and snapshot order."""
+    fmt = copy["format"]
+    if fmt in RAFT_DIRECTORY_FORMATS:
+        descriptor = copy["descriptor"]
+        identity = {
+            **descriptor,
+            "snapshots": {s["path"]: s for s in descriptor["snapshots"]},
+        }
+        if "historical_checkpoints" in descriptor:
+            identity["historical_checkpoints"] = {
+                pin["path"]: pin["sequence"]
+                for pin in descriptor["historical_checkpoints"]
+            }
+        wrappers = {
+            (w["role"], w["path"]): w["wrapping_key_id"] for w in copy["wrappers"]
+        }
+    else:
+        identity = {field: copy[field] for field in RAFT_ARTIFACT_FIELDS[fmt]}
+        if fmt == "raft_cohort_selection":
+            identity["phase"] = copy["phase"]
+        wrappers = {w["role"]: w["wrapping_key_id"] for w in copy["wrappers"]}
+    return fmt, identity, wrappers
+
+
+def validate_s3_heads(report, identities):
+    keys = {key for key, _ in identities}
+    heads = set()
+    deleted = 0
+    for row in evidence_rows(report["latest_versions"]):
+        ref = s3_version_ref(report["prefix"], row["object_key"], row["version_id"])
+        key = ref[0]
+        marker = row["delete_marker"]
+        if type(marker) is not bool or key in heads or marker == (ref in identities):
+            raise ValueError("inconsistent S3 latest version evidence")
+        heads.add(key)
+        deleted += marker
+    count = report["delete_marker_count"]
+    if (
+        type(count) is not int
+        or count < deleted
+        or (count and not heads)
+        or not keys.issubset(heads)
+    ):
+        raise ValueError("incomplete S3 latest version evidence")
+
+
+def retained_bindings(entry, report, scan):
+    """Compare independently pinned versions as well as identical bytes."""
+    yield from scan.envelope_bindings
+    # Compare the primary key only. EBS separately records associated keys.
+    if "inventory" in entry and entry["audit"] in (EBS, VAULTS):
+        sources = (
+            report["snapshots"]
+            if entry["audit"] == EBS
+            else (
+                point
+                for vault in report["vaults"]
+                for point in vault["recovery_points"]
+            )
+        )
+        for source in sources:
+            for identity in snapshot_identities(report, source):
+                yield identity, source["kms_key_arn"]
+        return
+    # A bucket's owner, location and default key apply across prefixes,
+    # even when no retained objects overlap. After a default-key change
+    # require a consistent set of new audits before clearing the fleet.
+    if "inventory" in entry and entry["audit"] in (S3, GCS):
+        fields = (
+            ("bucket_owner", "region", "bucket_key_arn")
+            if entry["audit"] == S3
+            else (
+                "project_number",
+                "bucket_default_kms_key_name",
+                "bucket_created_at",
+                "bucket_metageneration",
+            )
+        )
+        yield (
+            ("bucket", entry["audit"], report["bucket"]),
+            # Older GCS metadata-only reports lack both revision fields.
+            # Do not combine them with a pinned bucket incarnation.
+            tuple(report.get(field) for field in fields),
+        )
+    # Overlapping prefixes may audit the same object under different roles.
+    # Bind storage keys to provider versions, never to ciphertext shared by
+    # distinct versions. GCS restore tokens distinguish soft-deleted copies.
+    if "inventory" in entry and entry["audit"] == GCS:
+        for copy in report["copies"]:
+            generation = (GCS, report["bucket"], *gcs_identity(copy)[:3])
+            yield (
+                generation,
+                (
+                    report["project_number"],
+                    copy["kms_key_name"],
+                    copy["state"],
+                ),
+            )
+            # Size and metadata revision can be absent for a soft-deleted
+            # generation. Compare each where the provider reported it.
+            for field in ("size_bytes", "metageneration"):
+                if field in copy:
+                    yield (*generation, field), copy[field]
+        return
+    if "inventory" not in entry or entry["audit"] not in (S3, LOCAL):
+        return
+    local = entry["audit"] == LOCAL
+    for copy in report["copies"]:
+        if not local:
+            version = (S3, report["bucket"], copy["object_key"], copy["version_id"])
+            if "object_encryption" in copy:
+                yield (*version, "object_encryption"), copy["object_encryption"]
+            yield (
+                version,
+                (
+                    report["bucket_owner"],
+                    report["region"],
+                    copy["sha256"],
+                    copy["size_bytes"],
+                    copy["kms_key_arn"],
+                ),
+            )
+        fmt = copy.get("format", "afe")
+        if local and copy["status"] == "destruction_confirmed":
+            continue
+        if local and fmt.startswith("directory_"):
+            # Each envelope has its own cipher even when a rewrap preserves
+            # the encrypted artifact. This also applies to an empty WAL,
+            # which has no payload frames to associate with a file digest.
+            if "envelope_cipher" in copy:
+                envelope = (
+                    copy["expected_sha256"]
+                    if fmt == "directory_key"
+                    else copy["envelope_sha256"]
+                )
+                yield ("envelope_cipher", envelope), copy["envelope_cipher"]
+            if fmt == "directory_key":
+                continue
+        if local and fmt in (
+            "directory_primary_checkpoint",
+            "directory_index_checkpoint",
+        ):
+            # The checkpoint digest covers both the manifest and all run
+            # files, even when an audit requested only key dependencies.
+            for field in ("manifest_cipher", "run_cipher_counts", "run_ids"):
+                if field in copy:
+                    yield (field, copy["expected_sha256"]), copy[field]
+            continue
+        if local and fmt == LAKE_CACHE_FORMAT:
+            # Different nodes may use the same cache root and owner. Only
+            # identical marker bytes must authenticate the same envelope.
+            proof = {k: copy[k] for k in LAKE_CACHE_EVIDENCE}
+            yield copy["expected_sha256"], (fmt, proof)
+            continue
+        if local and fmt in ARTIFACT_ROOTS:
+            # Rewraps can change every envelope byte without changing the
+            # root key. A spool key can also bind different inventory IDs.
+            yield ("root_namespace", copy["namespace"]), (fmt, copy["data_key_id"])
+            if fmt == "artifact_root":
+                yield ("artifact_data", copy["data_key_id"]), copy["namespace"]
+            # An envelope may span many generations. Only a complete tree
+            # digest pins the payload counts and observed page ciphers.
+            yield (
+                copy["envelope_sha256"],
+                (
+                    fmt,
+                    copy["namespace"],
+                    copy["data_key_id"],
+                    copy["wrapping_key_id"],
+                    copy["envelope_cipher"],
+                ),
+            )
+            yield copy["expected_sha256"], (fmt, {k: copy[k] for k in ROOT_EVIDENCE})
+            continue
+        if local and fmt == "raft_snapshot":
+            # An offline voter can retain a different cut. A fleet cannot
+            # clear a transfer key if any such inventory checked only WALs.
+            yield ("raft_snapshot_transfer_coverage",), "transfer_scope" in copy
+            transfer = tuple(copy.get(field) for field in RAFT_TRANSFER_FIELDS)
+            if "transfer_scope" in copy:
+                # The logical digest covers the cut, witness and transfer
+                # bytes before voter-specific WAL encryption. The transfer
+                # authenticates its group and scope, independent of the node.
+                group = RAFT_SNAPSHOT_OWNER.fullmatch(copy["owner"])[2]
+                yield (
+                    ("raft_snapshot_transfer", copy["digest"]),
+                    (group, copy["index"], copy["term"], transfer),
+                )
+                # WAL rewraps and independent voter encryption preserve the
+                # authenticated transfer bytes. Compare exact roles and counts,
+                # even if the same suites are present under different keys.
+                if "transfer_dependencies" in copy:
+                    yield (
+                        ("raft_transfer_dependencies", copy["digest"]),
+                        (
+                            copy["transfer_materialization"],
+                            copy["transfer_dependencies"],
+                        ),
+                    )
+                if "transfer_ciphers" in copy:
+                    yield (
+                        ("raft_transfer_ciphers", copy["digest"]),
+                        copy["transfer_ciphers"],
+                    )
+            identity = (
+                fmt,
+                copy["owner"],
+                copy["index"],
+                copy["term"],
+                copy["digest"],
+                copy["cipher"],
+                *transfer,
+            )
+            yield (
+                copy["expected_sha256"],
+                (
+                    *identity,
+                    copy["ciphertext_digest"],
+                    copy["wrapping_key_id"],
+                    copy["size_bytes"],
+                ),
+            )
+            if "envelope_cipher" in copy:
+                yield (
+                    ("envelope_cipher", copy["expected_sha256"]),
+                    copy["envelope_cipher"],
+                )
+            # A header-only rewrap may change the wrapper suite, key and total
+            # length but it preserves the encrypted frames and logical cut.
+            if copy["ciphertext_digest"] != EMPTY_SHA256:
+                yield ("raft_snapshot_payload", copy["ciphertext_digest"]), identity
+            continue
+        if local and fmt.startswith("directory_"):
+            # Rewrapping changes the envelope and wrapping key, not the
+            # authenticated store, position or contents of a retained file.
+            # An empty WAL has no authenticated frame and shares its digest
+            # with every other empty WAL, even across unrelated stores.
+            digest = copy["expected_sha256"]
+            if fmt == "directory_wal_segment" and digest == EMPTY_SHA256:
+                continue
+            _, _, fields = directory_artifact_identity(copy)
+            yield digest, (fmt, copy["object_id"], {k: copy[k] for k in fields})
+            for field in (
+                "wal_cipher_counts",
+                "manifest_cipher_counts",
+                "index_cipher",
+                "control_cipher",
+                "source_cipher",
+                "admission_checksum",
+                "segment_checksum",
+                "logical_bytes",
+            ):
+                if field in copy:
+                    yield (field, digest), copy[field]
+            if fmt == "directory_index_control":
+                # Local control references may differ. Compare authenticated
+                # membership independent of the order of segment descriptors.
+                yield (
+                    ("control_members", digest),
+                    (
+                        copy["active_extent"],
+                        copy["sealed_extents"],
+                        {
+                            (s["generation"], s.get("shard")): s
+                            for s in copy["segments"]
+                        },
+                    ),
+                )
+            continue
+        if local and (fmt in RAFT_ARTIFACT_FIELDS or fmt in RAFT_DIRECTORY_FORMATS):
+            digest = copy["expected_sha256"]
+            yield digest, raft_binding(copy)
+            if fmt in RAFT_DIRECTORY_FORMATS:
+                for name in (*RAFT_DIRECTORY_SCANS, "files"):
+                    if name in copy:
+                        yield (name, digest), copy[name]
+            for wrapper in copy["wrappers"]:
+                role = wrapper["role"]
+                member = wrapper["path"] if fmt in RAFT_DIRECTORY_FORMATS else None
+                for field in raft_wrapper_cipher_fields(role):
+                    if field in wrapper:
+                        yield (field, digest, role, member), wrapper[field]
+            continue
+        if fmt in BACKUP_FORMATS:
+            yield from retained_archive_bindings(copy, fmt, local=local)
+
+
+def conflicting_object_heads(reports):
+    """All scans covering an object must agree on its current version or deletion."""
+    buckets = {}
+    for scope_id, (entry, report, _) in reports.items():
+        provider = entry["audit"]
+        if provider in (S3, GCS):
+            buckets.setdefault((provider, report["bucket"]), {})[scope_id] = report
+    for (provider, _), scopes in buckets.items():
+        if len(scopes) < 2:
+            continue
+        # Historical copies remain independently inventoried. An S3 delete
+        # marker has an explicit version. GCS returns no live row on deletion.
+        views = {}
+        for scope_id, report in scopes.items():
+            if provider == S3:
+                views[scope_id] = {
+                    row["object_key"]: (row["version_id"], row["delete_marker"])
+                    for row in report["latest_versions"]
+                }
+            else:
+                views[scope_id] = {
+                    row["name"]: row["generation"]
+                    for row in report["copies"]
+                    if row["state"] == "live"
+                }
+        heads, counts, conflicts = {}, {}, set()
+        for view in views.values():
+            for key, head in view.items():
+                counts[key] = counts.get(key, 0) + 1
+                if heads.setdefault(key, head) != head:
+                    conflicts.add(key)
+        # Each prefix covers one contiguous interval. Count expected reports
+        # without scanning every key for every prefix.
+        keys = sorted(heads)
+        delta = [0] * (len(keys) + 1)
+        incomplete = set()
+        for scope_id, report in scopes.items():
+            prefix = report["prefix"]
+            start = bisect_left(keys, prefix)
+            end = bisect_right(keys, prefix, lo=start, key=lambda k: k[: len(prefix)])
+            delta[start] += 1
+            delta[end] -= 1
+            if end - start != len(views[scope_id]):
+                incomplete.add(scope_id)
+        covering = 0
+        for i, key in enumerate(keys):
+            covering += delta[i]
+            if covering != counts[key]:
+                conflicts.add(key)
+        for scope_id, view in views.items():
+            if scope_id in incomplete or not conflicts.isdisjoint(view):
+                yield scope_id
+
+
+def fleet_status(targets, reports, results):
+    by_key = {
+        key: {"key": key, "dependencies": [], "unresolved": []}
+        for key in sorted(targets)
+    }
+    # Copies on different voters or retained volumes can share the exact
+    # envelope bytes. Their independently authenticated identities must agree.
+    bindings, conflicts = {}, set()
+    for scope in reports.values():
+        for digest, binding in retained_bindings(*scope):
+            if bindings.setdefault(digest, binding) != binding:
+                conflicts.add(digest)
+    if conflicts:
+        for scope_id, scope in reports.items():
+            if any(digest in conflicts for digest, _ in retained_bindings(*scope)):
+                results[scope_id].update(
+                    status=UNVERIFIED, reason="conflicting fleet envelope bindings"
+                )
+    for scope_id in conflicting_object_heads(reports):
+        results[scope_id].update(
+            status=UNVERIFIED, reason="conflicting current object versions"
+        )
+    missing = []
+    for identity, result in results.items():
+        if result["status"] == UNVERIFIED:
+            missing.append(identity)
+            if identity not in reports:
+                continue
+        scan = reports[identity][2]
+        for kind, findings in (
+            ("dependencies", scan.matches),
+            ("unresolved", scan.unresolved),
+        ):
+            for key, resource in findings:
+                by_key[key][kind].append({"scope_id": identity, **resource})
+        # Preserve reported dependencies when otherwise valid audits disagree.
+        if result["status"] == UNVERIFIED:
+            continue
+        # Keep the original target-specific verdict when the wider check
+        # changes it. An unresolved Cloud KMS alias cannot clear a key.
+        if scan.unresolved or (scan.matches and result["status"] == CLEAR):
+            result["audit_status"] = reports[identity][1]["status"]
+            result["status"] = UNVERIFIED if scan.unresolved else DEPENDENCY
+    for row in by_key.values():
+        row["status"] = (
+            UNVERIFIED
+            if missing or row["unresolved"]
+            else DEPENDENCY
+            if row["dependencies"]
+            else CLEAR
+        )
+    return {
+        "unverified_scopes": [
+            identity
+            for identity, result in results.items()
+            if result["status"] == UNVERIFIED
+        ],
+        "keys": list(by_key.values()),
+    }
+
+
+def local_status(report, scope, keys, ciphers, fleet):
+    for field, expected in (
+        ("repository_coverage", scope["repository_roots"]),
+        ("directory_envelope_coverage", scope["directory_envelope_roots"]),
+    ):
+        rows = report.get(field, [])
+        if (
+            not isinstance(rows, list)
+            or string_set([row["path"] for row in rows]) != set(expected)
+            or any(row["status"] != "verified" for row in rows)
+        ):
+            raise ValueError("local inventory coverage differs from plan")
+    copies = report["copies"]
+    if not isinstance(copies, list) or not copies:
+        raise ValueError("local report has no retained copies")
+    string_set([copy["ref"] for copy in copies])
+    dependency = False
+    for copy in copies:
+        if copy["status"] == "destruction_confirmed":
+            if (
+                not re.fullmatch("[0-9a-f]{64}", report["destruction_records_sha256"])
+                or not re.fullmatch("[0-9a-f]{64}", copy["destruction_receipt_sha256"])
+                or not isinstance(copy["destruction_receipt"], str)
+                or not copy["destruction_receipt"].strip()
+                or timestamp(copy["destruction_confirmed_at"])
+                > timestamp(report["completed_at"])
+                or copy.keys()
+                & {
+                    "wrapping_key_id",
+                    "wrappers",
+                    "tables",
+                    "native_primaries",
+                    "key_dependency",
+                }
+            ):
+                raise ValueError("invalid destruction evidence")
+            continue
+        dependencies = local_components(copy, bool(ciphers))
+        references, suites = dependencies.keys, dependencies.ciphers
+        complete = dependencies.cipher_scope_complete is not False
+        if fleet:
+            fleet.components(
+                dependencies,
+                digest=copy.get("expected_sha256"),
+                ref=copy["ref"],
+                format=copy["format"],
+            )
+        matched = ciphers & suites
+        if ("matched_archive_ciphers" in copy) != bool(ciphers) or string_set(
+            copy.get("matched_archive_ciphers", [])
+        ) != matched:
+            raise ValueError("local retirement cipher evidence is inconsistent")
+        if keys & references:
+            expected = "requires_key"
+            dependency = True
+        elif matched:
+            expected = "uses_retiring_archive_cipher"
+            dependency = True
+        elif not complete:
+            raise ValueError("incomplete local cipher coverage")
+        else:
+            expected = "verified_other_key" if keys else "verified"
+        if copy["status"] != expected:
+            raise ValueError("local copy status differs from its evidence")
+    return DEPENDENCY if dependency else CLEAR
+
+
+def cloud_status(mode, report, keys, ciphers, fleet):
+    targets = RetirementTargets(keys)
+
+    def provider(references, *, require_version=False, **resource):
+        # Match the approved scope and the wider fleet independently against
+        # the same observed uses. Neither set of targets implies the other.
+        components = provider_dependencies(
+            mode, references, default="default" in resource
+        )
+        if require_version and any(c.key_version is None for c in components):
+            raise ValueError("unverified Compute Engine key version")
+        if fleet:
+            fleet.provider(components, **resource)
+        return targets.match_all(components)
+
+    def selected(row, references, **resource):
+        expected, unknown = provider(references, **resource)
+        if unknown or string_set(row["required_retiring_keys"]) != expected:
+            raise ValueError("cloud retirement key evidence is inconsistent")
+        return bool(expected)
+
+    def default_in_use(key, kind):
+        expected, unknown = provider([key], default=kind)
+        if unknown:
+            raise ValueError("unresolved default key evidence")
+        return bool(expected)
+
+    matches = []
+    if mode == EBS:
+        for name, id_field in (("volumes", "volume_id"), ("snapshots", "snapshot_id")):
+            rows = evidence_rows(report[name])
+            string_set([row[id_field] for row in rows])
+            matches.extend(
+                selected(
+                    row,
+                    [
+                        row["kms_key_arn"],
+                        *sorted(string_set(row["associated_kms_key_arns"])),
+                    ],
+                    **{id_field: row[id_field]},
+                )
+                for row in rows
+            )
+        matches.append(default_in_use(report["ebs_default_kms_key_arn"], "ebs"))
+    elif mode == VAULTS:
+        vaults = evidence_rows(report["vaults"])
+        string_set([vault["vault_arn"] for vault in vaults])
+        for vault in vaults:
+            source = vault["source_vault_arn"]
+            points = evidence_rows(vault["recovery_points"])
+            string_set([point["recovery_point_arn"] for point in points])
+            if source is not None and (
+                not isinstance(source, str)
+                or not source
+                or points
+                or vault["kms_key_arn"] is not None
+            ):
+                raise ValueError("invalid restore-access vault evidence")
+            matches.append(
+                selected(vault, [vault["kms_key_arn"]], vault_arn=vault["vault_arn"])
+            )
+            matches.extend(
+                selected(
+                    point,
+                    [point["kms_key_arn"]],
+                    vault_arn=vault["vault_arn"],
+                    recovery_point_arn=point["recovery_point_arn"],
+                )
+                for point in points
+            )
+    elif mode == GCP_DISK:
+        if (
+            report["incomplete_reasons"] != []
+            or type(report["require_cmek"]) is not bool
+            or type(report["require_key_versions"]) is not bool
+        ):
+            raise ValueError("incomplete Compute Engine evidence")
+        copies = evidence_rows(report["copies"])
+        string_set([copy["resource"] for copy in copies])
+        for copy in copies:
+            path = copy["resource"]
+            key = copy["kms_key_name"]
+            if (
+                "/instantSnapshots/" in path
+                or (
+                    "/snapshots/" in path
+                    and path.rsplit("/", 2)[0]
+                    not in report["completed_snapshot_scopes"]
+                )
+                or (key is None and report["require_cmek"])
+            ):
+                raise ValueError("unverified Compute Engine resource or key version")
+            matched, unresolved = provider(
+                [key],
+                require_version=report["require_key_versions"],
+                project=report["project"],
+                resource=path,
+                id=copy["id"],
+            )
+            if (
+                unresolved
+                or copy["unresolved_retiring_keys"] != []
+                or string_set(copy["required_retiring_keys"]) != set(matched)
+            ):
+                raise ValueError("inconsistent Compute Engine key evidence")
+            matches.append(bool(matched))
+    elif mode == GCS:
+        if report["incomplete_reasons"] != []:
+            raise ValueError("GCS generation coverage is incomplete")
+        if "bucket_created_at" in report or "bucket_metageneration" in report:
+            if (
+                not isinstance(report.get("bucket_created_at"), str)
+                or not report["bucket_created_at"].strip()
+                or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+            ):
+                raise ValueError("invalid GCS bucket revision")
+        copies = evidence_rows(report["copies"])
+        gcs_generation_identities(copies, report["prefix"])
+        matched, unresolved = provider(
+            [report["bucket_default_kms_key_name"]], default="bucket"
+        )
+        if (
+            unresolved
+            or report["bucket_default_unresolved_retiring_keys"] != []
+            or string_set(report["bucket_default_required_retiring_keys"])
+            != set(matched)
+        ):
+            raise ValueError("GCS bucket default key evidence is inconsistent")
+        matches.append(bool(matched))
+        for copy in copies:
+            if (
+                "metageneration" in copy
+                and not GCS_NUMBER.fullmatch(copy["metageneration"])
+            ) or (
+                "size_bytes" in copy
+                and (type(copy["size_bytes"]) is not int or copy["size_bytes"] < 0)
+            ):
+                raise ValueError("invalid GCS generation metadata")
+            # A soft-deleted name and generation can identify several copies.
+            # Preserve the same identity used by inventory and fleet bindings.
+            resource = {k: copy[k] for k in ("name", "generation", "state")}
+            if copy.get("restore_token") is not None:
+                resource["restore_token"] = copy["restore_token"]
+            matched, unresolved = provider([copy["kms_key_name"]], **resource)
+            if (
+                unresolved
+                or copy["unresolved_retiring_keys"] != []
+                or string_set(copy["required_retiring_keys"]) != set(matched)
+            ):
+                raise ValueError("GCS generation key evidence is inconsistent")
+            matches.append(bool(matched))
+    else:
+        copies = evidence_rows(report["copies"])
+        identities = {(copy["object_key"], copy["version_id"]) for copy in copies}
+        if len(identities) != len(copies):
+            raise ValueError("duplicate S3 version evidence")
+        validate_s3_heads(report, identities)
+        if fleet:
+            string_set([report["bucket_key_arn"]])
+        matches.append(default_in_use(report["bucket_key_arn"], "bucket"))
+        for copy in copies:
+            if (
+                "object_encryption" in copy
+                and copy["object_encryption"] not in S3_KMS_ALGORITHMS
+            ):
+                raise ValueError("invalid S3 object encryption evidence")
+            dependencies = s3_dependencies(copy, bool(ciphers))
+            if fleet and (
+                not isinstance(copy["object_key"], str)
+                or not copy["object_key"].startswith(report["prefix"])
+                or not isinstance(copy["version_id"], str)
+                or not copy["version_id"].strip()
+            ):
+                raise ValueError("incomplete or out-of-scope S3 key evidence")
+            used = bool(ciphers & dependencies.ciphers)
+            if copy["uses_retiring_archive_cipher"] is not used:
+                raise ValueError("S3 retirement cipher evidence is inconsistent")
+            # S3 archive evidence also includes application envelopes.
+            # Its wire verdict uses the exact IDs returned by the archive.
+            if fleet:
+                fleet.components(
+                    dependencies,
+                    digest=copy.get("sha256"),
+                    object_key=copy["object_key"],
+                    version_id=copy["version_id"],
+                )
+            expected = keys.intersection(dependencies.keys)
+            if string_set(copy["required_retiring_keys"]) != expected:
+                raise ValueError("cloud retirement key evidence is inconsistent")
+            matches.extend((bool(expected), used))
+    return DEPENDENCY if any(matches) else CLEAR
+
+
+def match_report(entry, report, start, end, now, fleet):
+    if not isinstance(report, dict) or report.get("status") == UNVERIFIED:
+        raise ValueError("audit did not verify its scope")
+    mode, scope = entry["audit"], entry["scope"]
+    if (
+        report["audit"] != mode
+        or report["inventory_sha256"] != entry["inventory_sha256"]
+    ):
+        raise ValueError("audit type or inventory digest differs from plan")
+    if (
+        not start
+        <= timestamp(report["started_at"])
+        <= timestamp(report["completed_at"])
+        <= min(now, end)
+    ):
+        raise ValueError("audit is outside the evidence window")
+    keys = string_set(entry["retiring_keys"])
+    ciphers = string_set(entry["retiring_archive_ciphers"])
+    # The local auditor retains its original singular spelling for one key.
+    if "retiring_key" in report and "retiring_keys" in report:
+        raise ValueError("ambiguous retiring key evidence")
+    reported_keys = report.get(
+        "retiring_keys", [report["retiring_key"]] if "retiring_key" in report else []
+    )
+    # The GCS listing only authenticates provider metadata. Archive cipher
+    # targets are checked separately against each pinned restore report.
+    audit_ciphers = set() if mode == GCS else ciphers
+    if keys != string_set(reported_keys) or audit_ciphers != string_set(
+        report.get("retiring_archive_ciphers", [])
+    ):
+        raise ValueError("retirement targets differ from plan")
+    if mode == LOCAL:
+        status = local_status(report, scope, keys, ciphers, fleet)
+        if "inventory" not in entry and any(
+            copy.get("format") in (LAKE_CACHE_FORMAT, "directory_source_artifact")
+            for copy in report["copies"]
+        ):
+            raise ValueError("artifact owner requires a pinned inventory")
+    else:
+        if any(report.get(field) != value for field, value in scope.items()):
+            raise ValueError("cloud scope or audit identity differs from plan")
+        status = cloud_status(mode, report, keys, ciphers, fleet)
+    if mode in (LOCAL, S3) and "key_dependency_version" in entry:
+        for copy in report["copies"]:
+            if mode != LOCAL or copy["status"] != "destruction_confirmed":
+                require_descriptors(copy)
+    expected_status = "inventory_verified" if mode == GCS and not keys else status
+    if report["status"] != expected_status:
+        raise ValueError("audit status differs from its evidence")
+    return status
+
+
+def match_local_artifact(item, row):
+    """Compare authenticated identifiers without coercing boolean or float IDs."""
+    fmt = item["format"]
+    EnvelopeDependency.read(row, fmt, owner=item.get("owner"))
+    match_history_pin(item, row)
+    if fmt == "raft_snapshot":
+        match_raft_snapshot(item, row)
+        return
+    if fmt == "native_repository":
+        wrappers = row["wrappers"]
+        paths = string_set([w["path"] for w in wrappers])
+        string_set([w["content_sha256"] for w in wrappers])
+        if (
+            row["manifest_sha256"] != item["sha256"]
+            or "catalog.afe" not in paths
+            or len(paths) < 2
+        ):
+            raise ValueError("incomplete native manifest evidence")
+        for wrapper in wrappers:
+            path = wrapper["path"]
+            if (
+                (path != "catalog.afe" and not re.fullmatch(r"shard-[0-9]+\.afe", path))
+                or wrapper["role"]
+                != ("catalog" if path == "catalog.afe" else "encrypted_shard")
+                or not re.fullmatch("[0-9a-f]{64}", wrapper["content_sha256"])
+                or not re.fullmatch("[0-9a-f]{32}", wrapper["stream_id"])
+            ):
+                raise ValueError("invalid native repository blob evidence")
+        return
+    if fmt in RAFT_ARTIFACT_FIELDS:
+        fields = RAFT_ARTIFACT_FIELDS[fmt]
+        if any(w.get("cipher") not in ARCHIVE_CIPHERS for w in row["wrappers"]):
+            raise ValueError("invalid Raft wrapper cipher")
+        if fmt == "raft_cohort_selection" and row.get("phase") not in (
+            "selected",
+            "fenced",
+        ):
+            raise ValueError("invalid retained selection phase")
+    elif fmt == LAKE_CACHE_FORMAT:
+        fields = ("owner",)
+    elif fmt in ARTIFACT_ROOTS:
+        fields = ("namespace", "envelope_sha256")
+    elif fmt == "directory_index_checkpoint":
+        fields = ("envelope_sha256", "lsm_scope", "index_name")
+    elif fmt.startswith("directory_") and fmt not in (
+        "directory_key",
+        "directory_primary_checkpoint",
+    ):
+        _, _, identifiers = directory_artifact_identity(item)
+        fields = ("envelope_sha256", *identifiers)
+        for optional in ("lsm_scope", "index_name", "shard", "control_ref"):
+            if (optional in item) != (optional in row):
+                raise ValueError("unexpected or missing directory artifact qualifier")
+        if "control_ref" in item:
+            fields += ("control_ref",)
+        if fmt == "directory_index_control":
+            index_control_members(item, row)
+        if fmt == "directory_wal_segment" and "wal_cipher_counts" in row:
+            counts = row["wal_cipher_counts"]
+            nonempty = item["sha256"] != EMPTY_SHA256
+            if not isinstance(counts, dict) or any(counts.values()) != nonempty:
+                raise ValueError("WAL cipher counts disagree with content digest")
+    else:
+        return
+    for field in fields:
+        if type(row.get(field)) is not type(item[field]) or row[field] != item[field]:
+            raise ValueError(f"retained {fmt} {field} differs from inventory")
+
+
+def match_repository_coverage(inventory_dir, expected, copies, coverage):
+    """Recompute each covered repository's distinct retained objects."""
+    manifests, blobs = {}, {}
+    for item in expected:
+        if item["format"] not in ("native_repository", "afe"):
+            continue
+        path = (inventory_dir / item["path"]).absolute()
+        if item["format"] == "native_repository":
+            # An entirely destroyed repository still has a root audit.
+            members = manifests.setdefault(path, set())
+            if item.get("disposition") != "destroyed":
+                members.add(item["sha256"])
+                blobs.setdefault(path, set()).update(
+                    wrapper["content_sha256"]
+                    for wrapper in copies[item["ref"]]["wrappers"]
+                )
+        elif (
+            item.get("disposition") != "destroyed"
+            and path.name == item["sha256"]
+            and path.parent.parts[-2:] == ("blobs", "sha256")
+        ):
+            # Orphans only count at their exact content-addressed path.
+            blobs.setdefault(path.parent.parent.parent, set()).add(path.name)
+    if manifests.keys() != {Path(row["path"]) for row in coverage}:
+        raise ValueError("native repository roots differ from inventory")
+    for row in coverage:
+        root = Path(row["path"])
+        if (
+            row.keys() != {"path", "status", "manifest_count", "blob_count"}
+            or type(row["manifest_count"]) is not int
+            or type(row["blob_count"]) is not int
+            or row["manifest_count"] != len(manifests[root])
+            or row["blob_count"] != len(blobs.get(root, ()))
+        ):
+            raise ValueError("native repository coverage differs from inventory")
+
+
+def match_local_inventory(
+    raw, report, directory_paths=None, *, inventory_dir=None, snapshot_paths=None
+):
+    copies = {row["ref"]: row for row in report["copies"]}
+    expected = local_inventory(raw)
+    if copies.keys() != {item["ref"] for item in expected}:
+        raise ValueError("local retention references differ from inventory")
+    envelopes = set()
+    bindings = []
+    controls, members = [], []
+    for item in expected:
+        row = copies[item["ref"]]
+        destroyed = item.get("disposition") == "destroyed"
+        if (
+            row["format"] != item["format"]
+            or row["expected_sha256"] != item["sha256"]
+            or destroyed != (row["status"] == "destruction_confirmed")
+            or any(
+                row.get(field) != item.get(field)
+                for field in (
+                    "recovery_profile",
+                    "transfer_recovery_profile",
+                    "field_recovery_profile",
+                    "primary_recovery_profile",
+                )
+            )
+        ):
+            raise ValueError(
+                "local copy identity or disposition differs from inventory"
+            )
+        if destroyed:
+            continue
+        match_local_artifact(item, row)
+        if snapshot_paths is not None:
+            snapshot_paths.register(inventory_dir, item, row)
+        if "quepaxa_history" in item:
+            # All voters sealed one ready cut for this catalog group and
+            # epoch. Each manifest fixes the node and snapshot presence,
+            # while envelope rewraps may change the digest and key ID.
+            history = item["quepaxa_history"]
+            _, catalog, application, group, epoch, _ = item["owner"].split("/")
+            bindings.append(
+                (
+                    ("quepaxa_predecessor", catalog, group, epoch),
+                    (application, history["voters"], history["ready"]),
+                )
+            )
+            bindings.append(
+                (
+                    ("quepaxa_manifest", history["manifest_sha256"]),
+                    (item["owner"], history),
+                )
+            )
+        if item["format"] in (
+            "aflite",
+            "afe",
+            "managed_afe",
+            NATIVE_PRIMARY_AFE_FORMAT,
+        ) and not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
+            raise ValueError("invalid archive or Lite file identity")
+        if directory_paths is not None and item["format"] == "directory_key":
+            directory_paths[item["ref"]] = item["path"]
+        if item["format"] == "directory_index_control" or "control_ref" in item:
+            controls.append(item)
+            members.append(row.copy())
+        if item["format"] in (
+            "directory_primary_checkpoint",
+            "directory_index_checkpoint",
+        ):
+            digest = row["envelope_sha256"]
+            if not re.fullmatch("[0-9a-f]{64}", digest) or digest != item.get(
+                "envelope_sha256", digest
+            ):
+                raise ValueError("invalid checkpoint envelope digest")
+            # Both checkpoint formats hash the envelope into the cut. Two
+            # mirrors cannot name different envelopes for the same digest.
+            bindings.append(
+                (
+                    item["sha256"],
+                    (
+                        item["format"],
+                        digest,
+                        item.get("lsm_scope"),
+                        item.get("index_name"),
+                    ),
+                )
+            )
+        if item["format"] == "directory_key" or (
+            item["format"].startswith("directory_") and "envelope_sha256" in row
+        ):
+            # Compare all claims at fleet reconciliation, including distinct
+            # claims in this scope, so a conflict preserves known dependencies.
+            digest = (
+                item["sha256"]
+                if item["format"] == "directory_key"
+                else row["envelope_sha256"]
+            )
+            if not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
+                raise ValueError("invalid directory store identity")
+            envelopes.add(
+                (digest, item["owner"], row["object_id"], row["wrapping_key_id"])
+            )
+        if row["format"] == "managed_afe":
+            actual = managed_table_inventory(
+                {**row, "tables": [table["table"] for table in row["tables"]]}
+            )
+            if actual != managed_table_inventory(item):
+                raise ValueError("managed table coverage differs from inventory")
+        elif row["format"] == NATIVE_PRIMARY_AFE_FORMAT:
+            groups = {primary["group_id"] for primary in row["native_primaries"]}
+            if groups != native_primary_owner_groups(item["native_primary_owners"]):
+                raise ValueError("native primary coverage differs from inventory")
+            owners = {p["group_id"]: p["owner"] for p in item["native_primary_owners"]}
+            native_archive_descriptors(row, owners=owners)
+            for primary in row["native_primaries"]:
+                digest = primary["envelope_sha256"]
+                if not re.fullmatch("[0-9a-f]{64}", digest):
+                    raise ValueError("invalid native primary envelope digest")
+                owner = owners[primary["group_id"]]
+                bindings.append(
+                    (digest, ("directory_key", owner, primary["wrapping_key_id"]))
+                )
+        elif row["format"] in RAFT_DIRECTORY_FORMATS:
+            descriptor = item["descriptor"]
+            if row["format"] == ORDINARY_STATE_FORMAT:
+                descriptor = {"cohort": None, "scope": None, **descriptor}
+            if row["descriptor"] != descriptor:
+                raise ValueError("Raft generation differs from inventory")
+
+    if inventory_dir is not None:
+        for coverage in report.get("directory_envelope_coverage", []):
+            voters, payloads = raft_snapshot_members(
+                Path(coverage["path"]), expected, inventory_dir
+            )
+            # Older directory-only audits cannot attest even an empty
+            # snapshot set for a protected ordinary voter.
+            if (voters or payloads or "raft_snapshot_refs" in coverage) and string_set(
+                coverage.get("raft_snapshot_refs")
+            ) != {item["ref"] for item in payloads.values()}:
+                raise ValueError("Raft snapshot coverage differs from inventory")
+    if any(
+        item["format"] == "native_repository" for item in expected
+    ) and not report.get("repository_coverage"):
+        raise ValueError("native retention requires complete repository coverage")
+    if coverage := report.get("repository_coverage"):
+        if inventory_dir is None:
+            raise ValueError("missing native repository inventory location")
+        match_repository_coverage(inventory_dir, expected, copies, coverage)
+    # Replay control membership in inventory order. Never modify the supplied
+    # evidence when the local auditor invalidates a control or a linked file.
+    reconcile_index_control_members(controls, members)
+    if any(row["status"] == UNVERIFIED for row in members):
+        raise ValueError("retained index control membership differs from inventory")
+    # The native inspector authenticates owner and key but does not expose
+    # the store ID. Compare that additional identity across direct copies.
+    for digest, owner, store_id, key_id in envelopes:
+        bindings.append((digest, ("directory_key", owner, key_id)))
+        bindings.append((("store_id", digest), store_id))
+        # A rewrap preserves both physical identity and authenticated owner.
+        # Transferring to a different owner creates a fresh store and key.
+        # The reverse is not unique: an owner can have retained generations.
+        bindings.append((("store_owner", store_id), owner))
+    return bindings
+
+
+def match_inventory(entry, report, raw, directory_paths=None, *, snapshot_paths=None):
+    """Replay each auditor's inventory parser after validating report uniqueness."""
+    if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
+        raise ValueError("independent inventory digest differs from plan")
+    mode, scope = entry["audit"], entry["scope"]
+    if mode == LOCAL:
+        if "raft_snapshot_transfer_scopes" in entry:
+            # A separately approved plan must still reject an inventory and
+            # report that both omitted every historical transfer dependency.
+            observed = {
+                row.get("transfer_scope")
+                for row in report["copies"]
+                if row["format"] == "raft_snapshot"
+                and row["status"] != "destruction_confirmed"
+            }
+            if observed != set(entry["raft_snapshot_transfer_scopes"]):
+                raise ValueError("Raft transfer coverage differs from retirement plan")
+        return match_local_inventory(
+            raw,
+            report,
+            directory_paths,
+            inventory_dir=entry["inventory"].parent,
+            snapshot_paths=snapshot_paths,
+        )
+    if mode in (EBS, S3):
+        # The default is a dependency even if no resource has been created yet.
+        key, flag = (
+            ("ebs_default_kms_key_arn", "ebs_default_uses_retiring_key")
+            if mode == EBS
+            else ("bucket_key_arn", "bucket_default_uses_retiring_key")
+        )
+        if mode == EBS:
+            # Older inventory reports omitted the reference for direct ARNs.
+            validate_default_key(
+                report.get("ebs_default_key_reference", report[key]),
+                report[key],
+                scope["account_id"],
+                scope["region"],
+            )
+        elif not isinstance(report[key], str) or not KMS_KEY_ARN.fullmatch(report[key]):
+            raise ValueError("invalid S3 default key ARN")
+        if report[flag] is not (report[key] in entry["retiring_keys"]):
+            raise ValueError("inconsistent default key dependency")
+    if mode == EBS:
+        expected = ebs_retirement_inventory(raw, scope["account_id"], scope["region"])
+        actual = tuple(
+            {
+                row[identity]: (
+                    row["kms_key_arn"],
+                    tuple(sorted(row["associated_kms_key_arns"])),
+                )
+                for row in report[name]
+            }
+            for name, identity in (
+                ("volumes", "volume_id"),
+                ("snapshots", "snapshot_id"),
+            )
+        )
+    elif mode == VAULTS:
+        expected = backup_vault_inventory(raw, scope["account_id"], scope["region"])
+        actual = {
+            vault["vault_arn"]: (
+                vault["kms_key_arn"],
+                vault["source_vault_arn"],
+                {
+                    point["recovery_point_arn"]: point["kms_key_arn"]
+                    for point in vault["recovery_points"]
+                },
+            )
+            for vault in report["vaults"]
+        }
+    elif mode == GCP_DISK:
+        inventory = json.loads(raw, object_pairs_hook=unique_fields)
+        expected = compute_inventory(inventory)
+        if inventory["project"] != scope["project"]:
+            raise ValueError("Compute Engine project differs from plan")
+        actual = {row["resource"]: row["id"] for row in report["copies"]}
+    elif mode == GCS:
+        inventory = json.loads(raw, object_pairs_hook=unique_fields)
+        expected = gcs_inventory(inventory)
+        if any(inventory[field] != value for field, value in scope.items()):
+            raise ValueError("GCS inventory scope differs from plan")
+        actual = {gcs_identity(row) for row in report["copies"]}
+    else:
+        expected = s3_retirement_inventory(raw, argparse.Namespace(**scope))
+        # S3 audits preserve the complete inventory row, including managed
+        # table names and recovery profile, and add authenticated evidence.
+        actual = {}
+        for row in report["copies"]:
+            identity = row["object_key"], row["version_id"]
+            if identity not in expected or type(row["size_bytes"]) is not int:
+                raise ValueError("unexpected S3 version evidence")
+            if not re.fullmatch("[0-9a-f]{32}", row["object_id"]):
+                raise ValueError("invalid S3 archive stream identity")
+            actual[identity] = {field: row[field] for field in expected[identity]}
+            for field in ("format", "ordinary_tables"):
+                if field in row and field not in expected[identity]:
+                    raise ValueError("unexpected S3 inventory metadata")
+    if actual != expected:
+        raise ValueError("retained resource evidence differs from inventory")
+
+
+def match_destruction_records(entry, report, sources, result):
+    """Replay the trusted receipt chain. The local auditor checks physical absence."""
+    destroyed = [
+        row for row in report["copies"] if row["status"] == "destruction_confirmed"
+    ]
+    if "destruction_records" not in entry:
+        if destroyed:
+            raise ValueError("missing independent destruction registry")
+        return
+    records, registry, digest = load_destruction_records(entry["destruction_records"])
+    if digest != entry["destruction_records_sha256"] or digest != report.get(
+        "destruction_records_sha256"
+    ):
+        raise ValueError("destruction registry digest differs from plan or report")
+    sources.append(registry)
+    receipts = {}
+    for row in destroyed:
+        # local_status validated receipt fields and timestamps. match_local_inventory
+        # bound this row to the expected disposition, format, ref and content digest.
+        record = records.get(row["ref"])
+        if not isinstance(record, dict) or any(
+            record.get(field) != row[reported]
+            for field, reported in (
+                ("format", "format"),
+                ("sha256", "expected_sha256"),
+                ("receipt", "destruction_receipt"),
+                ("receipt_sha256", "destruction_receipt_sha256"),
+                ("confirmed_at", "destruction_confirmed_at"),
+            )
+        ):
+            raise ValueError("destruction record differs from retained copy evidence")
+        # Use only receipt paths from the independently pinned registry. Batch
+        # destruction can legitimately reference one receipt for many copies.
+        path = registry[0].parent / record["receipt"]
+        if path not in receipts:
+            sources.append(recovery_generation(path))
+            receipts[path] = destruction_receipt_digest(path)
+        if receipts[path] != record["receipt_sha256"]:
+            raise ValueError("destruction receipt digest differs from registry")
+    result["destruction_records_sha256"] = digest
+    result["verified_destructions"] = len(destroyed)
+
+
+def audited_directory_stores(entry, report, scan):
+    """Only envelopes under audited roots can stand for live voter storage."""
+    roots = {
+        Path(row["path"]): row["envelope_count"]
+        for row in report.get("directory_envelope_coverage", [])
+    }
+    members = {root: set() for root in roots}
+    by_ref = {}
+    for copy in report["copies"]:
+        ref = copy["ref"]
+        if ref not in scan.directory_paths:
+            continue
+        path = entry["inventory"].parent / scan.directory_paths[ref]
+        if path.name != "directory.key" or ".." in path.parts:
+            continue
+        for parent in path.parents:
+            if parent in members:
+                if path in members[parent]:
+                    raise ValueError("duplicate voter directory path")
+                members[parent].add(path)
+                by_ref[ref] = copy
+    for root, count in roots.items():
+        if type(count) is not int or count <= 0 or count != len(members[root]):
+            raise ValueError("voter directory coverage differs from inventory")
+    return by_ref
+
+
+def match_voter_recovery(
+    recovery, raw, reports, targets, now, progress=False, record_steps=False
+):
+    """Join each operator observation to an independently audited live envelope."""
+    if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
+        raise ValueError("voter recovery digest differs from plan")
+    document = json.loads(raw, object_pairs_hook=unique_fields)
+    rolling = "rolling" in recovery
+    fields = {"version", "voters", "final"} if rolling else {"version", "voters"}
+    if (
+        not isinstance(document, dict)
+        or document.keys() != fields
+        or type(document["version"]) is not int
+        or document["version"] != (2 if rolling else 1)
+    ):
+        raise ValueError("invalid voter recovery report")
+    planned = voter_rows(recovery["roster"], observed=False)
+    if progress and not rolling:
+        raise ValueError("rotation progress requires a rolling plan")
+    observed = (
+        {}
+        if progress and document["voters"] == []
+        else voter_rows(document["voters"], observed=True, rolling=rolling)
+    )
+    if not observed.keys() <= planned.keys() or (
+        not progress and planned.keys() != observed.keys()
+    ):
+        raise ValueError("voter recovery roster differs from plan")
+
+    # Account for every directory envelope in the independent inventories.
+    # The operator's observations cannot declare an omitted store historical.
+    # Retained copies stay in the fleet-wide key dependency calculation.
+    retained = recovery.get("retained_directories", {})
+    if not isinstance(retained, dict):
+        raise ValueError("invalid retained directory classification")
+    remaining, indexes = {}, {}
+    for scope, (entry, report, scan) in reports.items():
+        if entry["audit"] != LOCAL:
+            continue
+        remaining[scope] = set(scan.directory_paths)
+        indexes[scope] = audited_directory_stores(entry, report, scan)
+    retained_count = 0
+    for scope, refs in retained.items():
+        selected = string_set(refs)
+        if scope not in remaining or not selected or not selected <= remaining[scope]:
+            raise ValueError("unexpected retained directory scope or reference")
+        remaining[scope] -= selected
+        retained_count += len(selected)
+
+    store_ids = set()
+    retiring = RetirementTargets(targets)
+    for identity, member in planned.items():
+        row = observed.get(identity)
+        scope = member["scope_id"]
+        if scope not in reports or reports[scope][0]["audit"] != LOCAL:
+            raise ValueError("missing audited local scope for voter")
+        entry, report, scan = reports[scope]
+        if row is not None and (
+            row["scope_id"] != scope
+            or row["rollout"] != member["rollout"]
+            or row["inventory_sha256"] != entry["inventory_sha256"]
+            or not timestamp(report["completed_at"])
+            <= timestamp(row["recovered_at"])
+            <= now
+            or any(
+                row[k] is not True
+                for k in ("cold_reopen", "local_read", "quorum_healthy")
+            )
+            or row["stores"].keys() != member["stores"].keys()
+        ):
+            raise ValueError("incomplete or stale voter recovery")
+        # Even a pending voter must have an audited, successor-only store.
+        used, unknown = retiring.application(member["stores"].values())
+        if used or unknown:
+            raise ValueError("missing, reused or mismatched voter store")
+        for ref, key in member["stores"].items():
+            copy = indexes[scope].get(ref)
+            if (
+                copy is None
+                or "quepaxa_history" in copy
+                or ref not in remaining[scope]
+                or copy["object_id"] in store_ids
+                or key != copy["wrapping_key_id"]
+                or (
+                    row is not None
+                    and row["stores"][ref]
+                    != {
+                        "store_id": copy["object_id"],
+                        "envelope_sha256": copy["expected_sha256"],
+                        "wrapping_key_id": key,
+                    }
+                )
+            ):
+                raise ValueError("missing, reused or mismatched voter store")
+            remaining[scope].remove(ref)
+            store_ids.add(copy["object_id"])
+    if any(remaining.values()):
+        raise ValueError(
+            "directory envelope missing from voter roster or retained directories"
+        )
+    result = {
+        "status": PROGRESS if progress else "verified",
+        "voter_count": len(planned),
+        "retained_directory_count": retained_count,
+        "store_count": len(store_ids),
+    }
+    if rolling:
+        result["rolling"] = check_rolling_recovery(
+            recovery["rolling"],
+            document["final"],
+            planned,
+            observed,
+            reports,
+            targets,
+            now,
+            progress=progress,
+            record_steps=record_steps,
+        )
+        if progress or record_steps:
+            result["rolling"]["voter_key_index"] = voter_key_index(
+                recovery["rolling"], planned, indexes
+            )
+    # Attach only after the complete roster and any rolling quorum checks
+    # have passed. Historical directories are never live restart evidence.
+    if not progress:
+        for scope, (entry, report, scan) in reports.items():
+            if scan.receipts is None or scope not in retained:
+                continue
+            refs = set(retained[scope])
+            for copy in report["copies"]:
+                if copy["ref"] in refs:
+                    scan.receipts.retained(copy)
+        for (cluster, _), receipt in observed.items():
+            index = reports[receipt["scope_id"]][2].receipts
+            if index is not None:
+                final = document["final"][cluster] if rolling else None
+                for ref in receipt["stores"]:
+                    index.voter(ref, receipt, recovery["sha256"], final)
+    return result
+
+
+def read_restore_receipt(pin, audit, sources, now):
+    source = recovery_generation(pin["report"])
+    sources.append(source)
+    raw = source[0].read_bytes()
+    if hashlib.sha256(raw).hexdigest() != pin["report_sha256"]:
+        raise ValueError("restore report digest differs from plan")
+    report = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(report, dict)
+        or report.get("status") != "verified"
+        or not timestamp(audit["completed_at"])
+        <= timestamp(report["started_at"])
+        <= timestamp(report["completed_at"])
+        <= now
+    ):
+        raise ValueError("missing or stale successful archive restore")
+    return report
+
+
+def match_gcs_restore(pin, audit, copy, sources, now):
+    report = read_restore_receipt(pin, audit, sources, now)
+    if (
+        report["audit"] != "gcs-restore"
+        or report["credential_source"] != "google_application_default"
+        or any(
+            report[k] != audit[k]
+            for k in (
+                "project_number",
+                "bucket",
+                "bucket_created_at",
+                "bucket_metageneration",
+            )
+        )
+        or not isinstance(report["bucket_created_at"], str)
+        or not report["bucket_created_at"]
+        or not GCS_NUMBER.fullmatch(report["bucket_metageneration"])
+        or report["object"] != copy["name"]
+        or report["generation"] != copy["generation"]
+        or report["metageneration"] != copy["metageneration"]
+        or not GCS_NUMBER.fullmatch(report["metageneration"])
+        or report["kms_key_name"] != copy["kms_key_name"]
+        or not GCS_KMS_KEY.fullmatch(report["kms_key_name"])
+    ):
+        raise ValueError("GCS recovery differs from audited generation")
+    return (*match_archive_payload(pin, report, copy), report)
+
+
+def match_s3_restore(pin, audit, copy, sources, now):
+    """Compare the archive observed during recovery with the independent S3 audit."""
+    report = read_restore_receipt(pin, audit, sources, now)
+    managed = "managed_checks_sha256" in pin
+    fmt = "managed_afe" if managed else "afe"
+    if (
+        copy.get("format", "afe") != fmt
+        or report["audit"] != ("s3-managed-restore" if managed else "s3-restore")
+        or any(
+            report[k] != audit[k]
+            for k in (
+                "bucket",
+                "bucket_owner",
+                "bucket_key_arn",
+                "region",
+                "recovery_role_id",
+            )
+        )
+        or report["object_key"] != copy["object_key"]
+        or report["version"] != copy["version_id"]
+        or report["object_key_arn"] != copy["kms_key_arn"]
+        or report["object_encryption"] not in S3_KMS_ALGORITHMS
+        or copy.get("object_encryption", report["object_encryption"])
+        != report["object_encryption"]
+        or type(report["verified_recovery_bytes"]) is not int
+        or report["verified_recovery_bytes"] != copy["size_bytes"]
+    ):
+        raise ValueError("S3 restore differs from audited version or role")
+    # The stable role ID is pinned by the plan. STS session names can change
+    # between the listing and the subsequent recovery job.
+    role = r"(arn:[^:]+:sts::[0-9]{12}:assumed-role/[^/]+)/[^/]+"
+    principal = re.fullmatch(role, report["recovery_principal"])
+    audited = re.fullmatch(role, audit["recovery_principal"])
+    if not principal or not audited or principal[1] != audited[1]:
+        raise ValueError("S3 recovery principal differs from audited role")
+    expected = dict(pin, archive_size=copy["size_bytes"], archive_sha256=copy["sha256"])
+    if managed:
+        tables, ordinary = managed_table_inventory(copy)
+        if pin["probe_count"] < len(tables):
+            raise ValueError("missing S3 managed table probes")
+        expected.update(tables=tables, ordinary_tables=ordinary)
+    _, retained, lite = match_archive_payload(expected, report, copy)
+    # Both observations must be complete. Reject different table generations,
+    # wrapper identities or cipher requirements even for identical ciphertext.
+    require_descriptors(copy)
+    require_descriptors(retained)
+    local_dependencies(retained, True)
+    s3_dependencies(copy, True)
+    if dict(archive_bindings(copy, fmt, local=False)) != dict(
+        archive_bindings(retained, fmt, local=True)
+    ):
+        raise ValueError("S3 restored archive differs from audited dependencies")
+    if lite is not None:
+        EnvelopeDependency.read(lite, "aflite", required=True)
+    return report
+
+
+def match_s3_archives(entry, audit, scan, sources, result, now):
+    def verify(pin, copy):
+        receipt = match_s3_restore(pin, audit, copy, sources, now)
+        encryption = receipt["object_encryption"]
+        if scan.receipts is not None:
+            scan.receipts.verified_archive(pin, receipt)
+        version = (S3, audit["bucket"], copy["object_key"], copy["version_id"])
+        scan.envelope_bindings.append(((*version, "object_encryption"), encryption))
+        scan.envelope_bindings.extend(recovery_bindings(receipt))
+
+    count, errors = reconcile_archive_restores(
+        audit["copies"],
+        entry["archive_recoveries"],
+        provider="S3",
+        identity=lambda row: (row["object_key"], row["version_id"]),
+        verify=verify,
+    )
+    result["archive_recovery_count"] = count
+    if errors:
+        result.update(status=UNVERIFIED, reason=errors[0])
+
+
+def match_gcs_archives(entry, audit, scan, sources, result, now):
+    # Never let a failed recovery erase known provider or archive dependencies.
+    # Restoring a soft-deleted generation requires a distinct provider operation.
+    required = [copy for copy in audit["copies"] if copy["state"] != "soft_deleted"]
+    ciphers = set(entry["retiring_archive_ciphers"])
+    dependencies = []
+
+    def verify(pin, copy):
+        archive, retained, lite, receipt = match_gcs_restore(
+            pin, audit, copy, sources, now
+        )
+        if lite is not None:
+            # A Lite drill attests both the source stream and the temporary
+            # restored file. Treat mixed legacy/v1 evidence as incomplete.
+            pinned = (
+                "key_dependency_version" in entry
+                or "key_dependency" in archive
+                or "key_dependency" in lite
+            )
+            EnvelopeDependency.read(archive, "afe", required=pinned)
+            EnvelopeDependency.read(lite, "aflite", required=pinned)
+        components = local_components(retained, True)
+        suites = components.ciphers
+        for suite in sorted(suites.intersection(ciphers)):
+            dependencies.append(
+                {
+                    "name": copy["name"],
+                    "generation": copy["generation"],
+                    "state": copy["state"],
+                    "cipher": suite,
+                }
+            )
+        scan.components(
+            components,
+            digest=archive["sha256"],
+            name=copy["name"],
+            generation=copy["generation"],
+            state=copy["state"],
+            format=retained["format"],
+        )
+        digest = archive["sha256"]
+        if scan.receipts is not None:
+            scan.receipts.verified_archive(pin, receipt)
+        scan.envelope_bindings.extend(
+            archive_bindings(retained, retained["format"], local=True)
+        )
+        scan.envelope_bindings.append(
+            (
+                ("gcs_archive", audit["bucket"], *gcs_identity(copy)[:3]),
+                (digest, archive["size_bytes"]),
+            )
+        )
+        scan.envelope_bindings.extend(recovery_bindings(receipt))
+
+    count, errors = reconcile_archive_restores(
+        required,
+        entry["archive_recoveries"],
+        provider="GCS",
+        identity=lambda row: (row["name"], row["generation"]),
+        verify=verify,
+    )
+    if len(required) != len(audit["copies"]):
+        errors.insert(0, "soft-deleted GCS generation needs separate recovery")
+    result["archive_recovery_count"] = count
+    if ciphers:
+        result["archive_cipher_dependencies"] = dependencies
+        if dependencies:
+            result["status"] = DEPENDENCY
+    if errors:
+        result.update(status=UNVERIFIED, reason=errors[0])
+
+
+def recovery_rows(recovery, raw):
+    if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
+        raise ValueError("copy recovery digest differs from plan")
+    document = json.loads(raw, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(document, dict)
+        or document.keys() != {"version", "recovery_identity", "copies"}
+        or type(document["version"]) is not int
+        or document["version"] != 1
+        or document["recovery_identity"] != recovery["recovery_identity"]
+    ):
+        raise ValueError("invalid copy recovery report or identity")
+    return evidence_rows(document["copies"])
+
+
+def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generations=None):
+    """Join each snapshot restore to the independent envelope audit of its mounted copy."""
+    rows = recovery_rows(recovery, raw)
+    if not isinstance(retained, dict):
+        raise TypeError("invalid retained directories")
+    required = snapshot_inventory(reports)
+    if not required or len(required) != len(rows):
+        raise ValueError("snapshot recovery coverage differs from audited inventory")
+
+    checks = BACKUP_RECOVERY_CHECKS
+    fields = checks | {
+        "scope_id",
+        "inventory_sha256",
+        "source",
+        "restored_at",
+        "recovered_at",
+        "local_scope_id",
+        "local_inventory_sha256",
+    }
+    used = set()
+    restored_copies = {}
+    mounted_keys = {}
+    mounted_inventory = SnapshotPaths()
+    envelope_count = 0
+    for row in rows:
+        entry, audit, _ = reports[row["scope_id"]]
+        identity, keys = snapshot_observation(entry["audit"], row, fields)
+        if (
+            required.pop(identity, None) != keys
+            or row["inventory_sha256"] != entry["inventory_sha256"]
+            or any(row[check] is not True for check in checks)
+        ):
+            raise ValueError("missing, duplicate or inconsistent snapshot recovery")
+
+        # Require a dedicated retained scope per restore. The normal local
+        # audit contributes its inner key dependencies to the fleet decision.
+        local = row["local_scope_id"]
+        local_entry, local_audit, scan = reports[local]
+        if (
+            local in used
+            or local_entry["audit"] != LOCAL
+            or row["local_inventory_sha256"] != local_entry["inventory_sha256"]
+            or not timestamp(audit["completed_at"])
+            <= timestamp(row["restored_at"])
+            <= timestamp(local_audit["started_at"])
+            <= timestamp(local_audit["completed_at"])
+            <= timestamp(row["recovered_at"])
+            <= now
+        ):
+            raise ValueError("missing, reused or stale restored directory audit")
+        stores = audited_directory_stores(local_entry, local_audit, scan)
+        if (
+            not stores
+            or stores.keys() != scan.directory_paths.keys()
+            or stores.keys() != string_set(retained.get(local, []))
+        ):
+            raise ValueError("incomplete retained snapshot envelope coverage")
+        if recovery.get("verify_mounted_files"):
+            mounted_inventory.include(scan.snapshot_paths)
+            for ref, store in stores.items():
+                path = local_entry["inventory"].parent / scan.directory_paths[ref]
+                mounted_keys[path] = store["expected_sha256"]
+        for provider_id in snapshot_identities(audit, row["source"]):
+            restored_copies.setdefault(provider_id, []).append(local_audit["copies"])
+        if scan.resources is not None:
+            # The provider manifest resource and the local audit share this
+            # identity. Publish the link only after all recovery checks pass.
+            scan.restored_from = {
+                "scope_id": row["scope_id"],
+                "resource": row["source"],
+                "snapshot_recovery_sha256": recovery["sha256"],
+                "restored_at": row["restored_at"],
+                "recovered_at": row["recovered_at"],
+            }
+        used.add(local)
+        envelope_count += len(stores)
+
+    for mounts in restored_copies.values():
+        check_shared_contents(mounts)
+    owners = check_mounts(
+        (
+            (scope, entry["scope"], scan.snapshot_paths.paths)
+            for scope, (entry, _, scan) in reports.items()
+            if entry["audit"] == LOCAL
+        ),
+        used,
+    )
+    result = {
+        "status": "verified",
+        "copy_count": len(rows),
+        "envelope_count": envelope_count,
+    }
+    if recovery.get("verify_mounted_files"):
+        result["mounted_files"] = verify_mounted_files(
+            owners,
+            used,
+            mounted_keys,
+            inventory=mounted_inventory,
+            generations=generations,
+        )
+    return result
+
+
+def match_artifact_recovery(recovery, raw, reports, now):
+    """Bind each cold-open verification to its own audited copy, even for mirrors."""
+    rows = recovery_rows(recovery, raw)
+    required = {}
+    for scope_id, (entry, report, _) in reports.items():
+        if entry["audit"] != LOCAL:
+            continue
+        for copy in report["copies"]:
+            if (
+                copy["status"] == "destruction_confirmed"
+                or copy["format"] not in ARTIFACT_ROOTS
+            ):
+                continue
+            required[scope_id, copy["ref"]] = (
+                entry["inventory_sha256"],
+                timestamp(report["completed_at"]),
+                {
+                    "format": copy["format"],
+                    "sha256": copy["expected_sha256"],
+                    **descriptor_fields(copy),
+                    **{field: copy[field] for field in ROOT_EVIDENCE},
+                },
+            )
+    if not required or len(rows) != len(required):
+        raise ValueError("artifact recovery coverage differs from audited inventory")
+    fields = {"scope_id", "ref", "inventory_sha256", "recovered_at", "verification"}
+    for row in rows:
+        if row.keys() != fields or not isinstance(row["verification"], dict):
+            raise ValueError("invalid artifact recovery observation")
+        expected = required.pop((row["scope_id"], row["ref"]), None)
+        if expected is None:
+            raise ValueError("unexpected or duplicate recovered artifact root")
+        digest, completed, proof = expected
+        verification = row["verification"]
+        # Validate independently before comparison: JSON true equals 1 in Python.
+        validate_root_evidence(verification)
+        EnvelopeDependency.read(verification, proof["format"])
+        if (
+            row["inventory_sha256"] != digest
+            or not completed <= timestamp(row["recovered_at"]) <= now
+            or verification != proof
+        ):
+            raise ValueError("stale or mismatched artifact recovery")
+        index = reports[row["scope_id"]][2].receipts
+        if index is not None:
+            index.artifact(row, recovery["sha256"])
+    return {"status": "verified", "copy_count": len(rows)}
+
+
+def cloud_archive_counts(entries, reports, results, *, rolling):
+    """Count pinned cloud receipts separately from generic backup observations."""
+    counts = {}
+    for audit, field in ((S3, "s3_archive_count"), (GCS, "gcs_archive_count")):
+        total = 0
+        for entry in entries:
+            if entry["audit"] != audit:
+                continue
+            scope = entry["id"]
+            result = results[scope]
+            count = result.get("archive_recovery_count", 0)
+            if (
+                scope not in reports
+                or result["status"] == UNVERIFIED
+                or count != len(reports[scope][1]["copies"])
+            ):
+                if rolling:
+                    provider = "S3" if audit == S3 else "GCS"
+                    raise ValueError(
+                        f"incomplete {provider} archive recovery for rotation"
+                    )
+                # A non-rolling S3 plan can use generic receipts for an
+                # unpinned scope. GCS has no generic recovery representation.
+                if audit == GCS:
+                    total = 0
+                    break
+                continue
+            total += count
+        if total:
+            counts[field] = total
+    return counts
+
+
+def match_backup_recovery(
+    recovery, raw, reports, now, *, allow_empty=False, sources=None
+):
+    """Require a restore for every audited backup, even byte-identical copies."""
+    copies = recovery_rows(recovery, raw)
+    native = native_probes(recovery)
+    observed = sources if sources is not None else []
+    # Derive the required set from the independently reconciled inventories.
+    # A manifest represents the complete repository restore, not one blob.
+    required = {}
+    for scope_id, (entry, report, _) in reports.items():
+        if entry["audit"] not in (LOCAL, S3) or "archive_recoveries" in entry:
+            continue
+        completed = timestamp(report["completed_at"])
+        for copy in report["copies"]:
+            if entry["audit"] == LOCAL:
+                if (
+                    copy["status"] == "destruction_confirmed"
+                    or copy["format"] not in BACKUP_FORMATS
+                ):
+                    continue
+                source = {"ref": copy["ref"]}
+                digest = copy["expected_sha256"]
+            else:
+                source = {
+                    "object_key": copy["object_key"],
+                    "version_id": copy["version_id"],
+                    "recovery_role_id": entry["scope"]["recovery_role_id"],
+                }
+                digest = copy["sha256"]
+            required[scope_id, tuple(sorted(source.items()))] = (
+                entry["inventory_sha256"],
+                digest,
+                completed,
+                copy
+                if entry["audit"] == LOCAL and copy["format"] == "native_repository"
+                else None,
+            )
+    if not required and not copies and not native and allow_empty:
+        return {"status": "not_applicable", "copy_count": 0}
+    if not required or len(copies) != len(required):
+        raise ValueError("backup recovery coverage differs from audited inventory")
+    checks = BACKUP_RECOVERY_CHECKS
+    fields = checks | {
+        "scope_id",
+        "inventory_sha256",
+        "source",
+        "sha256",
+        "recovered_at",
+    }
+    for row in copies:
+        if not isinstance(row["source"], dict):
+            raise ValueError("invalid backup recovery observation")
+        identity = row["scope_id"], tuple(sorted(row["source"].items()))
+        expected = required.pop(identity, None)
+        if expected is None:
+            raise ValueError("unexpected or duplicate recovered backup")
+        inventory_digest, digest, completed, manifest = expected
+        if row.keys() != (fields | {"native_report_sha256"} if manifest else fields):
+            raise ValueError("invalid backup recovery observation")
+        native_restore = None
+        if manifest:
+            native_restore = replay_native(
+                native.pop((row["scope_id"], manifest["ref"]), None),
+                row,
+                manifest,
+                completed,
+                recovery["recovery_identity"],
+                observed,
+            )
+        if (
+            row["inventory_sha256"] != inventory_digest
+            or row["sha256"] != digest
+            or not completed <= timestamp(row["recovered_at"]) <= now
+            or any(row[check] is not True for check in checks)
+        ):
+            raise ValueError("incomplete, stale or mismatched backup recovery")
+        scan = reports[row["scope_id"]][2]
+        if scan is not None and scan.receipts is not None:
+            scan.receipts.backup(
+                row["source"],
+                digest,
+                "backup_recovery",
+                recovery["sha256"],
+                row["recovered_at"],
+                native_restore=native_restore,
+            )
+    if native:
+        raise ValueError("unexpected native recovery pins")
+    if sources is None and not current_generations(observed):
+        raise ValueError("native recovery evidence changed")
+    return {"status": "verified", "copy_count": len(copies)}
+
+
+def reconcile(
+    plan_path,
+    clock,
+    *,
+    dependency_manifest=False,
+    rotation_progress=False,
+    resume_from=None,
+    antfly=None,
+):
+    plan_source = recovery_generation(plan_path.absolute())
+    raw = plan_source[0].read_bytes()
+    entries, start, end, targets, recoveries = read_plan(raw, plan_path.parent)
+    if antfly is not None and "standby_recovery" not in recoveries:
+        raise ValueError("--antfly requires a standby recovery inventory")
+    if resume_from is not None and "rolling" not in recoveries.get(
+        "voter_recovery", {}
+    ):
+        raise ValueError("resume-from requires a rolling plan")
+    if rotation_progress and (
+        dependency_manifest or "rolling" not in recoveries.get("voter_recovery", {})
+    ):
+        raise ValueError(
+            "rotation progress requires a rolling plan without manifest export"
+        )
+    if dependency_manifest and (
+        not targets or any("inventory" not in entry for entry in entries)
+    ):
+        raise ValueError(
+            "dependency manifest requires a version 3 or newer fleet inventory"
+        )
+    now = clock()
+    if not start <= now <= end:
+        raise ValueError("retirement plan is outside its evidence window")
+
+    def verification_time():
+        nonlocal now
+        current = clock()
+        if current < now or current > end:
+            raise ValueError(
+                "retirement clock moved backwards or its evidence window expired"
+            )
+        now = current
+        return current
+
+    results, reports, observed = {}, {}, {}
+    retiring = RetirementTargets(targets) if targets else None
+    for entry in entries:
+        identity = entry["id"]
+        result = {"id": identity, "audit": entry["audit"], "status": UNVERIFIED}
+        results[identity] = result
+        try:
+            source = recovery_generation(entry["report"])
+            evidence = source[0].read_bytes()
+            result["report_sha256"] = hashlib.sha256(evidence).hexdigest()
+            if (
+                "report_sha256" in entry
+                and result["report_sha256"] != entry["report_sha256"]
+            ):
+                raise ValueError("audit digest differs from plan")
+            report = json.loads(evidence, object_pairs_hook=unique_fields)
+            fleet = (
+                FleetEvidence(
+                    retiring,
+                    manifest=dependency_manifest,
+                    retiring_ciphers=entry["retiring_archive_ciphers"],
+                )
+                if targets
+                else None
+            )
+            status = match_report(entry, report, start, end, verification_time(), fleet)
+            if (
+                "backup_recovery" in recoveries
+                and "voter_recovery" not in recoveries
+                and entry["audit"] == LOCAL
+                and (
+                    entry["scope"]["directory_envelope_roots"]
+                    or any(
+                        copy["format"] not in BACKUP_FORMATS
+                        for copy in report["copies"]
+                    )
+                )
+            ):
+                raise ValueError(
+                    "standalone backup recovery cannot qualify live stores"
+                )
+            sources = [source]
+            if (
+                entry["audit"] == LOCAL
+                and "inventory" not in entry
+                and any(
+                    copy["format"] == "native_repository" for copy in report["copies"]
+                )
+            ):
+                raise ValueError("native retirement requires a pinned inventory")
+            if "inventory" in entry:
+                inventory = recovery_generation(entry["inventory"])
+                bindings = match_inventory(
+                    entry,
+                    report,
+                    inventory[0].read_bytes(),
+                    fleet.directory_paths if "voter_recovery" in recoveries else None,
+                    snapshot_paths=fleet.snapshot_paths
+                    if "snapshot_recovery" in recoveries
+                    else None,
+                )
+                if bindings:
+                    fleet.envelope_bindings = bindings
+                sources.append(inventory)
+                result["inventory_sha256"] = entry["inventory_sha256"]
+                if entry["audit"] == LOCAL:
+                    match_destruction_records(entry, report, sources, result)
+            result["status"] = status
+            if "archive_recoveries" in entry:
+                result["audit_status"] = report["status"]
+                match = (
+                    match_gcs_archives if entry["audit"] == GCS else match_s3_archives
+                )
+                match(entry, report, fleet, sources, result, verification_time())
+            reports[identity] = (entry, report, fleet)
+            observed[identity] = sources
+        except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
+            result.update(status=UNVERIFIED, reason=str(error))
+    for identity, sources in observed.items():
+        try:
+            if current_generations(sources):
+                continue
+        except OSError:
+            pass
+        if "archive_recoveries" in reports[identity][0]:
+            reason = "cloud audit, inventory or recovery report changed"
+        elif len(sources) > 2:
+            reason = (
+                "evidence report, inventory, destruction registry or receipt changed"
+            )
+        elif len(sources) == 2:
+            reason = "evidence report or inventory changed"
+        else:
+            reason = "evidence report changed"
+        results[identity].update(status=UNVERIFIED, reason=reason)
+        reports.pop(identity)
+
+    # Restore-access views contain no independent copy. Require an audit of
+    # their owning vault that checks every key selected in the view's scope.
+    owned_vaults = {
+        vault["vault_arn"]: set(entry["retiring_keys"])
+        for entry, report, _ in reports.values()
+        if entry["audit"] == VAULTS
+        for vault in report["vaults"]
+        if vault["source_vault_arn"] is None
+    }
+    for identity, (entry, report, _) in reports.items():
+        if entry["audit"] != VAULTS:
+            continue
+        keys = set(entry["retiring_keys"])
+        missing = {
+            source
+            for vault in report["vaults"]
+            if (source := vault["source_vault_arn"]) is not None
+            and not keys <= owned_vaults.get(source, set())
+        }
+        if missing:
+            results[identity].update(
+                status=UNVERIFIED,
+                reason="missing source vault evidence",
+                source_vaults=sorted(missing),
+            )
+    fleet_result = fleet_status(targets, reports, results) if targets else None
+    recovery_sources = []
+    mounts = MountedGenerations()
+    if resume_from is not None:
+        checkpoint = recovery_generation(resume_from.absolute())
+        recovery_sources.append(checkpoint)
+        previous = json.loads(
+            checkpoint[0].read_bytes(), object_pairs_hook=unique_fields
+        )
+
+    def observe_standby(path):
+        source = recovery_generation(path)
+        recovery_sources.append(source)
+        return source[1]
+
+    for name, recovery in recoveries.items():
+        try:
+            source = recovery_generation(recovery["path"])
+            recovery_sources.append(source)
+            evidence = source[0].read_bytes()
+            if name == "standby_recovery":
+                outcome = verify_standby(recovery, evidence, antfly, observe_standby)
+            elif name in ("voter_recovery", "artifact_recovery"):
+                if any(
+                    entry["audit"] == LOCAL
+                    and results[entry["id"]]["status"] == UNVERIFIED
+                    for entry in entries
+                ):
+                    raise ValueError(
+                        f"missing or inconsistent local audit for {name.replace('_', ' ')}"
+                    )
+                if name == "artifact_recovery":
+                    outcome = match_artifact_recovery(
+                        recovery, evidence, reports, verification_time()
+                    )
+                else:
+                    outcome = match_voter_recovery(
+                        recovery,
+                        evidence,
+                        reports,
+                        targets,
+                        verification_time(),
+                        rotation_progress,
+                        resume_from is not None,
+                    )
+            elif name == "snapshot_recovery":
+                if any(
+                    entry["audit"] in (LOCAL, EBS, VAULTS, GCP_DISK)
+                    and results[entry["id"]]["status"] == UNVERIFIED
+                    for entry in entries
+                ):
+                    raise ValueError(
+                        "missing or inconsistent snapshot audit for recovery"
+                    )
+                outcome = match_snapshot_recovery(
+                    recovery,
+                    evidence,
+                    reports,
+                    recoveries["voter_recovery"].get("retained_directories", {}),
+                    verification_time(),
+                    generations=mounts,
+                )
+            else:
+                if any(
+                    entry["audit"] in (LOCAL, S3)
+                    and results[entry["id"]]["status"] == UNVERIFIED
+                    for entry in entries
+                ):
+                    raise ValueError(
+                        "missing or inconsistent backup audit for recovery"
+                    )
+                cloud = cloud_archive_counts(
+                    entries,
+                    reports,
+                    results,
+                    rolling="rolling" in recoveries.get("voter_recovery", {}),
+                )
+                outcome = match_backup_recovery(
+                    recovery,
+                    evidence,
+                    reports,
+                    verification_time(),
+                    allow_empty="snapshot_recovery" in recoveries or bool(cloud),
+                    sources=recovery_sources,
+                )
+                if cloud:
+                    outcome.update(cloud, status="verified")
+            if dependency_manifest:
+                for _, _, scan in reports.values():
+                    scan.receipts.require_complete(name)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            outcome = {"status": UNVERIFIED, "reason": str(error)}
+            # Preserve known dependencies even when a recovery check fails.
+            for row in fleet_result["keys"]:
+                row["status"] = UNVERIFIED
+        fleet_result[name] = {**outcome, "sha256": recovery["sha256"]}
+    statuses = {result["status"] for result in results.values()}
+    if any(fleet_result[name]["status"] == UNVERIFIED for name in recoveries):
+        statuses.add(UNVERIFIED)
+    status = (
+        UNVERIFIED
+        if UNVERIFIED in statuses
+        else DEPENDENCY
+        if DEPENDENCY in statuses
+        else CLEAR
+    )
+    plan_digest = hashlib.sha256(raw).hexdigest()
+    manifest = None
+    if dependency_manifest and status != UNVERIFIED:
+        manifest = {
+            "version": 1,
+            "plan_sha256": plan_digest,
+            "scopes": [
+                {
+                    "id": identity,
+                    "audit": entry["audit"],
+                    "inventory_sha256": results[identity]["inventory_sha256"],
+                    "report_sha256": results[identity]["report_sha256"],
+                    "resources": scan.resources,
+                    **(
+                        {"restored_from": scan.restored_from}
+                        if scan.restored_from
+                        else {}
+                    ),
+                    "provider_only": entry["audit"] in (EBS, VAULTS, GCP_DISK)
+                    or (entry["audit"] == GCS and "archive_recoveries" not in entry),
+                }
+                for identity, (entry, _, scan) in reports.items()
+            ],
+        }
+        manifest["key_index"] = key_reference_index(manifest["scopes"])
+
+    def check_current():
+        if (
+            fleet_result
+            and fleet_result.get("snapshot_recovery", {}).get("status") == "verified"
+        ):
+            mounts.check()
+        if not current_generations(
+            [source for key in reports for source in observed[key]] + recovery_sources
+        ):
+            raise ValueError("retirement evidence changed during fleet reconciliation")
+        if not current_generations([plan_source]):
+            raise ValueError("retirement plan changed during fleet reconciliation")
+        verification_time()
+
+    if rotation_progress or resume_from is not None:
+        # Never expose a clearance (even per key) from partial restart evidence.
+        # A retained dependency may persist until after the live rollout.
+        if status == UNVERIFIED:
+            check_current()
+            failures = [
+                {"check": name, "reason": row.get("reason", UNVERIFIED)}
+                for name, row in [
+                    *results.items(),
+                    *((name, fleet_result[name]) for name in recoveries),
+                ]
+                if row["status"] == UNVERIFIED
+            ]
+            return {
+                "status": UNVERIFIED,
+                "plan_sha256": plan_digest,
+                "failures": failures,
+            }
+        voters = fleet_result["voter_recovery"]
+        progress = {
+            "status": PROGRESS,
+            "version": 3,
+            "retirement_blockers": rotation_blockers(fleet_result["keys"], reports),
+            "voter_key_index": voters["rolling"].pop("voter_key_index"),
+            "rotation_sha256": rotation_digest(json.loads(raw), results),
+            "plan_sha256": plan_digest,
+            "report_sha256": voters["sha256"],
+            "clusters": voters["rolling"].pop("steps"),
+            "retained_dependency": status == DEPENDENCY,
+        }
+        if rotation_progress:
+            if resume_from is not None:
+                require_continuation(previous, progress, recoveries["voter_recovery"])
+            check_current()
+            return progress
+        # The ordinary verifier already required the entire roster and final
+        # reads. Demand the exact completed checkpoint for this approval.
+        if checkpoint_digest(previous) != checkpoint_digest(progress):
+            raise ValueError(
+                "final verification requires the matching completed checkpoint"
+            )
+    check_current()
+    return {
+        "status": status,
+        "plan_sha256": plan_digest,
+        "scopes": list(results.values()),
+        **({"fleet": fleet_result} if fleet_result else {}),
+        **({"dependency_manifest": manifest} if manifest else {}),
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("plan", type=Path)
+    parser.add_argument(
+        "--antfly",
+        type=Path,
+        help="trusted local Antfly executable for pinned standby recovery",
+    )
+    parser.add_argument(
+        "--dependency-manifest",
+        action="store_true",
+        help="include component keys and their resource index for reconciled v3+ inventories",
+    )
+    parser.add_argument(
+        "--rotation-progress",
+        action="store_true",
+        help="verify the completed rolling restart prefix and report voter keys, retirement blockers and next checks (exit 3, never clearance)",
+    )
+    parser.add_argument(
+        "--resume-from",
+        type=Path,
+        help="extend a trusted checkpoint in progress mode or require the exact completed checkpoint at retirement",
+    )
+    parser.add_argument(
+        "--checkpoint-out",
+        type=Path,
+        help="durably publish verified rotation progress to a new file in trusted operator storage",
+    )
+    parser.add_argument(
+        "--retry-checkpoint",
+        action="store_true",
+        help="retry --checkpoint-out after an interrupted sync, accepting only identical verified private output",
+    )
+    args = parser.parse_args(argv)
+    try:
+        if args.retry_checkpoint and args.checkpoint_out is None:
+            raise ValueError("--retry-checkpoint requires --checkpoint-out")
+        if args.checkpoint_out is not None and not args.rotation_progress:
+            raise ValueError("--checkpoint-out requires --rotation-progress")
+        report = reconcile(
+            args.plan,
+            lambda: datetime.now(UTC),
+            antfly=args.antfly,
+            dependency_manifest=args.dependency_manifest,
+            rotation_progress=args.rotation_progress,
+            resume_from=args.resume_from,
+        )
+        if args.checkpoint_out is not None and report["status"] == PROGRESS:
+            publish_checkpoint(
+                args.checkpoint_out,
+                report,
+                retry=args.retry_checkpoint,
+                resume_from=args.resume_from,
+            )
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        report = {"status": UNVERIFIED, "reason": str(error)}
+    json.dump(report, sys.stdout, sort_keys=True)
+    print()
+    return {CLEAR: 0, DEPENDENCY: 1, UNVERIFIED: 2, PROGRESS: 3}[report["status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

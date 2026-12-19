@@ -1,0 +1,245 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Durable, bounded source materialization. Only manifest-declared primary and
+//! catalog files are needed to decode rows; fresh targets rebuild projections.
+//! Local portable transfer spool. Only complete authenticated frames enter
+//! the artifact file. A repository's short intermediate suffix travels in
+//! the encrypted, atomically replaced progress record.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const fs = @import("antfly_runtime_fs").fs_paths;
+const native = local.storage_db_native_backup;
+pub const Cipher = local.storage_lite_file_cipher.FileCipher;
+const record = local.common_secret_record;
+const FileReader = local.storage_backup_codec.FileReader;
+pub const block_bytes = 64 * 1024;
+pub const overhead = Cipher.overhead;
+const record_bytes = block_bytes + overhead;
+const body_domain = "antfly/restore/spool/body/v1";
+pub const key_name = "source.spool.key";
+const key_domain = "antfly/restore/spool/key/v1";
+const key_payload_bytes = 49;
+const max_key_bytes = record.header_bytes + key_domain.len + 2 * local.common_secret_contract.max_identity_bytes +
+    record.max_wrapped_key_bytes + key_payload_bytes + std.crypto.aead.chacha_poly.XChaCha20Poly1305.tag_length;
+const Buffer = struct {
+    sealed: [record_bytes]u8 = undefined,
+    plain: [block_bytes]u8 = undefined,
+};
+
+/// Open the wrapping-key-backed cipher before opening its authenticated work
+/// file. A missing envelope for an existing file is a recovery error.
+pub fn openCipher(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protected_path: []const u8, managed: local.common_directory_key.Managed) !Cipher {
+    const key_path = try std.fs.path.join(alloc, &.{ root, key_name });
+    defer alloc.free(key_path);
+    const binding: record.Identity = .{ .scope = key_domain, .key = managed.owner, .revision = 1 };
+    const existing = native.readFileAlloc(alloc, io, key_path, max_key_bytes) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+    if (existing) |bytes| {
+        defer alloc.free(bytes);
+        return unpack(alloc, managed.provider, binding, bytes);
+    }
+    if (try present(io, protected_path)) return error.InvalidRestoreSourceCheckpoint;
+    const selected = managed.required_wal_cipher orelse managed.wal_cipher orelse .xchacha20_poly1305;
+    var cipher = try Cipher.createWithSuite(io, if (selected == .aes256_gcm) .aes256_gcm else .xchacha20_poly1305);
+    errdefer cipher.deinit();
+    var secret: [key_payload_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &secret);
+    secret[0] = if (cipher.suite == .aes256_gcm) 2 else 1;
+    secret[1..17].* = cipher.file_id;
+    secret[17..49].* = cipher.key;
+    const sealed = try record.seal(alloc, io, managed.provider, binding, &secret);
+    defer alloc.free(sealed);
+    const proposed = try std.fs.path.join(alloc, &.{ root, key_name ++ ".next" });
+    defer alloc.free(proposed);
+    _ = try native.writeFileDurable(io, proposed, sealed);
+    try std.Io.Dir.rename(.cwd(), proposed, .cwd(), key_path, io);
+    try fs.syncDirPortable(io, root);
+    return cipher;
+}
+
+pub fn requireUnprotected(alloc: std.mem.Allocator, io: std.Io, root: []const u8, protected_path: []const u8) !void {
+    const key_path = try std.fs.path.join(alloc, &.{ root, key_name });
+    defer alloc.free(key_path);
+    if (try present(io, key_path) or try present(io, protected_path)) return error.LsmDirectoryKeyRequired;
+}
+
+fn present(io: std.Io, path: []const u8) !bool {
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn unpack(alloc: std.mem.Allocator, provider: record.KeyProvider, binding: record.Identity, bytes: []const u8) !Cipher {
+    var secret = try record.open(alloc, provider, binding, bytes);
+    defer secret.deinit(alloc);
+    if (secret.bytes.len != key_payload_bytes) return error.InvalidRestoreSourceCheckpoint;
+    return .{ .file_id = secret.bytes[1..17].*, .key = secret.bytes[17..49].*, .suite = switch (secret.bytes[0]) {
+        1 => .xchacha20_poly1305,
+        2 => .aes256_gcm,
+        else => return error.InvalidRestoreSourceCheckpoint,
+    } };
+}
+
+pub const Spool = struct {
+    file: std.Io.File,
+    io: std.Io,
+    total: u64,
+    alloc: std.mem.Allocator,
+    cipher: ?Cipher = null,
+    buffer: ?*Buffer = null,
+    cached_block: ?u64 = null,
+
+    pub fn open(alloc: std.mem.Allocator, io: std.Io, root: []const u8, total: u64, key: ?local.common_directory_key.Managed) !Spool {
+        const path = try std.fs.path.join(alloc, &.{ root, if (key == null) "source.afb" else "source.afb.enc" });
+        defer alloc.free(path);
+        var cipher: ?Cipher = if (key) |managed| try openCipher(alloc, io, root, path, managed) else unprotected: {
+            const protected_path = try std.fs.path.join(alloc, &.{ root, "source.afb.enc" });
+            defer alloc.free(protected_path);
+            try requireUnprotected(alloc, io, root, protected_path);
+            break :unprotected null;
+        };
+        errdefer if (cipher) |*value| value.deinit();
+        const buffer = if (key != null) try alloc.create(Buffer) else null;
+        errdefer if (buffer) |owned| alloc.destroy(owned);
+        const file = try fs.createFilePortable(io, path, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+        return .{ .file = file, .io = io, .total = total, .alloc = alloc, .cipher = cipher, .buffer = buffer };
+    }
+
+    /// Each staged file has its own cipher under the one wrapped tree key.
+    pub fn openTreeFile(alloc: std.mem.Allocator, io: std.Io, path: []const u8, total: u64, tree: *const Cipher, identity: []const u8, read_only: bool) !Spool {
+        var cipher: Cipher = .{ .file_id = tree.file_id, .key = undefined, .suite = tree.suite };
+        errdefer cipher.deinit();
+        var derive = std.crypto.auth.hmac.sha2.HmacSha256.init(&tree.key);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&derive));
+        derive.update("antfly/restore/vector-file/v1\x00");
+        derive.update(identity);
+        derive.final(&cipher.key);
+
+        const buffer = try alloc.create(Buffer);
+        errdefer alloc.destroy(buffer);
+        const file = if (read_only)
+            try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false, .allow_directory = false })
+        else
+            try fs.createFilePortable(io, path, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) });
+        errdefer file.close(io);
+        var spool: Spool = .{ .file = file, .io = io, .total = total, .alloc = alloc, .cipher = cipher, .buffer = buffer };
+        std.crypto.secureZero(u8, &cipher.key);
+        errdefer if (spool.cipher) |*key| key.deinit();
+        if (read_only) {
+            const info = try file.stat(io);
+            if (info.kind != .file or info.size != try spool.physicalSize(total)) return error.InvalidRestoreSourceCheckpoint;
+        }
+        return spool;
+    }
+
+    pub fn deinit(self: *Spool) void {
+        self.file.close(self.io);
+        if (self.cipher) |*cipher| cipher.deinit();
+        if (self.buffer) |buffer| {
+            std.crypto.secureZero(u8, &buffer.plain);
+            self.alloc.destroy(buffer);
+        }
+    }
+
+    pub fn physicalSize(self: *const Spool, offset: u64) !u64 {
+        if (offset > self.total) return error.InvalidRestoreSourceCheckpoint;
+        if (self.cipher == null) return offset;
+        const complete_blocks = offset / block_bytes;
+        const full_size = try std.math.mul(u64, complete_blocks, record_bytes);
+        const tail = offset % block_bytes;
+        return if (tail != 0 and offset == self.total) try std.math.add(u64, full_size, tail + overhead) else full_size;
+    }
+
+    /// The supplied tail contains the acknowledged short frame, recovered
+    /// from progress. It remains recoverable until the caller commits progress.
+    pub fn append(self: *Spool, offset: u64, bytes: []const u8, tail: []u8) !usize {
+        if (bytes.len == 0 or offset > self.total or bytes.len > self.total - offset)
+            return error.InvalidRestoreSourceCheckpoint;
+        if (self.cipher == null) {
+            try self.file.writePositionalAll(self.io, bytes, offset);
+            return 0;
+        }
+        const buffer = self.buffer.?;
+        const prefix: usize = @intCast(offset % block_bytes);
+        if (tail.len != 0 and tail.len != block_bytes or (prefix != 0 and tail.len == 0)) return error.InvalidRestoreSourceCheckpoint;
+        var pending = bytes;
+        var position = offset - prefix;
+        if (prefix != 0) {
+            const added = @min(block_bytes - prefix, pending.len);
+            @memcpy(tail[prefix..][0..added], pending[0..added]);
+            pending = pending[added..];
+            const length = prefix + added;
+            if (length < block_bytes and position + length != self.total) return length;
+            try self.writeFrame(position, tail[0..length], &buffer.sealed);
+            position += length;
+        }
+        while (pending.len != 0) {
+            const length = @min(pending.len, block_bytes);
+            if (length < block_bytes and position + length != self.total) {
+                if (tail.len == 0) return error.InvalidRestoreSourceCheckpoint;
+                @memcpy(tail[0..length], pending);
+                return length;
+            }
+            try self.writeFrame(position, pending[0..length], &buffer.sealed);
+            pending = pending[length..];
+            position += length;
+        }
+        return 0;
+    }
+
+    fn writeFrame(self: *Spool, offset: u64, plain: []const u8, storage: *[record_bytes]u8) !void {
+        const sealed = storage[0 .. plain.len + overhead];
+        try self.cipher.?.sealAt(self.io, body_domain, offset, &[0]u8{}, plain, sealed);
+        try self.file.writePositionalAll(self.io, sealed, try self.physicalSize(offset));
+        self.cached_block = null;
+    }
+
+    pub fn reader(self: *Spool) FileReader {
+        var raw = FileReader.init(self.io, self.file, self.total);
+        if (self.cipher != null) raw.view = .{ .context = self, .read = readView };
+        return raw;
+    }
+
+    fn readView(ptr: *anyopaque, output: []u8, offset: u64) anyerror!usize {
+        const self: *Spool = @ptrCast(@alignCast(ptr));
+        if (offset >= self.total) return 0;
+        const out = output[0..@min(output.len, self.total - offset)];
+        const buffer = self.buffer.?;
+        var cursor: usize = 0;
+        while (cursor < out.len) {
+            const position = offset + cursor;
+            const start = position - position % block_bytes;
+            const length: usize = @intCast(@min(block_bytes, self.total - start));
+            const skip: usize = @intCast(position - start);
+            if (self.cached_block != start) {
+                self.cached_block = null;
+                const sealed = buffer.sealed[0 .. length + overhead];
+                if (try self.file.readPositionalAll(self.io, sealed, try self.physicalSize(start)) != sealed.len)
+                    return error.SourceSnapshotCorrupt;
+                self.cipher.?.openAt(body_domain, start, &[0]u8{}, sealed, buffer.plain[0..length]) catch return error.SourceSnapshotCorrupt;
+                self.cached_block = start;
+            }
+            const count = @min(length - skip, out.len - cursor);
+            @memcpy(out[cursor..][0..count], buffer.plain[skip..][0..count]);
+            cursor += count;
+        }
+        return out.len;
+    }
+};

@@ -475,6 +475,7 @@ const Mock = struct {
             .columns = &.{.{ .name = "n", .type = .integer }},
             .setting_epoch = self.settingEpoch(),
             .is_select = true,
+            .cursor_readable = self.cursor_readable,
         };
         if (self.probe_change_at != null or self.replace_before_setting_execute) return .{
             .stamp = .{ .catalog = .{ .catalog_revision = self.catalog_revision, .relation_epoch = .{ .incarnation = @splat(if (self.replace_incarnation) @intCast(self.catalog_revision) else 1), .revision = self.catalog_revision } }, .authority = 1, .reusable = !self.replace_before_setting_execute },
@@ -2490,6 +2491,38 @@ test "repeated Execute checks cancellation after validating an exhausted portal"
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "57014") != null);
 }
 
+test "pgwire portal closes a non-detachable SELECT barred from SQL cursors" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try parse(&input.writer, "q", "SELECT 1", false);
+    try bind(&input.writer, "p", "q", null);
+    try execute(&input.writer, "p", 1);
+    try execute(&input.writer, "p", 1);
+    try execute(&input.writer, "p", 1);
+    try frame(&input.writer, 'S', "");
+    try frame(&input.writer, 'Q', "DECLARE held CURSOR WITH HOLD FOR SELECT 1\x00");
+    try frame(&input.writer, 'X', "");
+
+    var mock: Mock = .{
+        .guarded_select_stream = true,
+        .stream_rows = 2,
+        .stream_without_detach = true,
+        .cursor_readable = false,
+    };
+    var output = try run(&mock, input.written(), .{});
+    defer output.deinit();
+    const messages = try tags(std.testing.allocator, output.written());
+    defer std.testing.allocator.free(messages);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, messages, "D"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, messages, "s"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, messages, "E"));
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "42601") != null);
+    try std.testing.expectEqual(@as(usize, 2), mock.stream_pulls);
+    try std.testing.expectEqual(@as(usize, 1), mock.stream_closes);
+    try std.testing.expectEqual(@as(usize, 0), mock.stream_detaches);
+}
+
 test "Describe Portal accepts cancellation during retained-reader validation" {
     var input = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer input.deinit();
@@ -2660,6 +2693,31 @@ test "pgwire pending DDL returns error receipt without successful command comple
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "55000") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "\"schema_version\":8") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "do not replay") != null);
+}
+
+test "pgwire pending managed CREATE returns an exact retry receipt" {
+    var input = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer input.deinit();
+    try startup(&input.writer);
+    try frame(&input.writer, 'Q', "CREATE TABLE records (notes bytea NOT NULL)\x00");
+    try frame(&input.writer, 'X', "");
+    const receipt = "{\"state\":\"pending\",\"table_id\":\"19\",\"idempotency_key\":\"04040404040404040404040404040404\"}";
+    var mock: Mock = .{ .result_override = .{
+        .command_tag = "DDL PENDING",
+        .mutation_outcome = .committed_pending,
+        .ddl_receipt_json = receipt,
+        .resumable_managed_create = true,
+    } };
+    var output = try run(&mock, input.written(), .{});
+    defer output.deinit();
+    const observed = try tags(std.testing.allocator, output.written());
+    defer std.testing.allocator.free(observed);
+    try std.testing.expect(mock.completion_safe_after_run);
+    try std.testing.expect(std.mem.indexOfScalar(u8, observed, 'E') != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, observed, 'C') == null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "55000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), "repeat the exact CREATE TABLE") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output.written(), receipt) != null);
 }
 
 test "pgwire original prepared DDL defers execution and preserves pending receipt" {

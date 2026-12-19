@@ -7208,7 +7208,7 @@
           "gate": "sql-qualified-enum-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog named enum publication retains cold order identity and exact outcomes",
           "gate": "sql-qualified-enum-catalog-debug"
         },
@@ -7235,7 +7235,7 @@
           "gate": "sql-qualified-enum-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog named enum publication retains cold order identity and exact outcomes",
           "gate": "sql-qualified-enum-catalog-debug"
         },
@@ -7282,7 +7282,7 @@
           "gate": "sql-qualified-enum-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog named enum publication retains cold order identity and exact outcomes",
           "gate": "sql-qualified-enum-catalog-debug"
         },
@@ -7329,7 +7329,7 @@
           "gate": "sql-qualified-enum-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog named enum publication retains cold order identity and exact outcomes",
           "gate": "sql-qualified-enum-catalog-debug"
         },
@@ -7510,7 +7510,7 @@
           "gate": "sql-original-database-defaults-kernel-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL database defaults decoder fences native baseline patches preserves definitions and survives cold replay",
           "gate": "sql-original-database-defaults-metadata-debug"
         },
@@ -8159,7 +8159,7 @@
           "gate": "sql-cast-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog database casts retain typed dependencies and exact cold retirement",
           "gate": "sql-routine-native-debug"
         },
@@ -8186,7 +8186,7 @@
           "gate": "sql-cast-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog database casts retain typed dependencies and exact cold retirement",
           "gate": "sql-routine-native-debug"
         },
@@ -8213,7 +8213,7 @@
           "gate": "sql-cast-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog database casts retain typed dependencies and exact cold retirement",
           "gate": "sql-routine-native-debug"
         },
@@ -8262,7 +8262,7 @@
           "gate": "sql-qualified-column-comment-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL COMMENT column writer fences decoder epoch and stable identity without changing table definition",
           "gate": "sql-qualified-column-comment-admission-debug"
         },
@@ -8289,7 +8289,7 @@
       "reason": "The unchanged original COMMENT binds the authorized table incarnation, stable index/constraint identity and structural directory epoch. Native point annotations preserve schema definitions and user-row bytes; explicit NULL suppresses inline descriptions. PostgreSQL 18 and authenticated public SQL agree on command results, quoted/Unicode text, NULL/empty removal, permissions and missing-object errors. Drop/recreate never reuses annotation identity. CHECK, UNIQUE/backing-index and FK renames retain distinct comments and native allocations; a real paused readiness ACK survives independent cold metadata/session/data reopen, reserves the future name until release, and completes through the original durable receipt with zero row records/scans. Existing and newly declared FKs remain enforced. LIKE copies actual accepting-cut CHECK/index notes atomically using bounded source-at-a-time preparation, including NULL, while following PostgreSQL UNIQUE-comment semantics. Native every-write faults, snapshots, stale IDs, proposed/preimage rejection and indexed name-admission races are qualified. This does not qualify standalone per-table portable annotation backup, owning-table sequence CASCADE, or arbitrary multi-node faults.",
       "evidence": [
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "relational index publication native owner binding snapshot uses its format floor independently of claim delivery",
           "gate": "sql-qualified-object-comments-admission-debug"
         },
@@ -8314,12 +8314,12 @@
           "gate": "sql-qualified-object-comments-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "system catalog SQL object annotations fence recreation abort every note write and survive checkpoints and cold snapshots",
           "gate": "sql-qualified-object-comments-admission-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "catalog object annotation index name admission rejects late namespace collisions without publishing or poisoning replay",
           "gate": "sql-qualified-object-comments-admission-debug"
         },
@@ -8346,7 +8346,7 @@
       "reason": "The unchanged original COMMENT binds the authorized table incarnation, stable index/constraint identity and structural directory epoch. Native point annotations preserve schema definitions and user-row bytes; explicit NULL suppresses inline descriptions. PostgreSQL 18 and authenticated public SQL agree on command results, quoted/Unicode text, NULL/empty removal, permissions and missing-object errors. Drop/recreate never reuses annotation identity. CHECK, UNIQUE/backing-index and FK renames retain distinct comments and native allocations; a real paused readiness ACK survives independent cold metadata/session/data reopen, reserves the future name until release, and completes through the original durable receipt with zero row records/scans. Existing and newly declared FKs remain enforced. LIKE copies actual accepting-cut CHECK/index notes atomically using bounded source-at-a-time preparation, including NULL, while following PostgreSQL UNIQUE-comment semantics. Native every-write faults, snapshots, stale IDs, proposed/preimage rejection and indexed name-admission races are qualified. This does not qualify standalone per-table portable annotation backup, owning-table sequence CASCADE, or arbitrary multi-node faults.",
       "evidence": [
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "relational index publication native owner binding snapshot uses its format floor independently of claim delivery",
           "gate": "sql-qualified-object-comments-admission-debug"
         },
@@ -8371,12 +8371,12 @@
           "gate": "sql-qualified-object-comments-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "system catalog SQL object annotations fence recreation abort every note write and survive checkpoints and cold snapshots",
           "gate": "sql-qualified-object-comments-admission-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "catalog object annotation index name admission rejects late namespace collisions without publishing or poisoning replay",
           "gate": "sql-qualified-object-comments-admission-debug"
         },
@@ -8408,7 +8408,7 @@
           "gate": "sql-qualified-resource-comment-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "system catalog resource comments use three atomic writes retain receipts and recover cold snapshots",
           "gate": "sql-qualified-resource-comment-boundary-debug"
         },
@@ -8435,7 +8435,7 @@
           "gate": "sql-qualified-resource-comment-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "system catalog resource comments use three atomic writes retain receipts and recover cold snapshots",
           "gate": "sql-qualified-resource-comment-boundary-debug"
         },
@@ -8489,7 +8489,7 @@
           "gate": "sql-qualified-type-comment-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog named enum publication retains cold order identity and exact outcomes",
           "gate": "sql-qualified-type-comment-catalog-debug"
         },
@@ -11958,7 +11958,7 @@
           "gate": "sql-qualified-sequence-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "sequence catalog native declarations share atomic metadata standalone raft cold and snapshot owners",
           "gate": "sql-qualified-sequence-boundary-debug"
         },
@@ -11980,7 +11980,7 @@
           "gate": "sql-qualified-sequence-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "sequence catalog native declarations share atomic metadata standalone raft cold and snapshot owners",
           "gate": "sql-qualified-sequence-boundary-debug"
         },
@@ -12002,7 +12002,7 @@
           "gate": "sql-qualified-sequence-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "sequence catalog native declarations share atomic metadata standalone raft cold and snapshot owners",
           "gate": "sql-qualified-sequence-boundary-debug"
         },
@@ -12024,7 +12024,7 @@
           "gate": "sql-qualified-sequence-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "sequence catalog native declarations share atomic metadata standalone raft cold and snapshot owners",
           "gate": "sql-qualified-sequence-boundary-debug"
         },
@@ -12046,7 +12046,7 @@
           "gate": "sql-qualified-sequence-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "sequence catalog native declarations share atomic metadata standalone raft cold and snapshot owners",
           "gate": "sql-qualified-sequence-boundary-debug"
         },
@@ -12068,7 +12068,7 @@
           "gate": "sql-qualified-sequence-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "sequence catalog native declarations share atomic metadata standalone raft cold and snapshot owners",
           "gate": "sql-qualified-sequence-boundary-debug"
         },
@@ -12090,7 +12090,7 @@
           "gate": "sql-qualified-sequence-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "sequence catalog native declarations share atomic metadata standalone raft cold and snapshot owners",
           "gate": "sql-qualified-sequence-boundary-debug"
         },
@@ -12688,7 +12688,7 @@
           "gate": "sql-population-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL view catalog materialized hidden generation atomically publishes empty backing and definition",
           "gate": "sql-materialized-catalog-debug"
         },
@@ -12715,7 +12715,7 @@
           "gate": "sql-population-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL view catalog materialized hidden generation atomically publishes empty backing and definition",
           "gate": "sql-materialized-catalog-debug"
         },
@@ -12742,7 +12742,7 @@
           "gate": "sql-population-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL view catalog materialized hidden generation atomically publishes empty backing and definition",
           "gate": "sql-materialized-catalog-debug"
         },
@@ -12803,7 +12803,7 @@
           "gate": "sql-population-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL view catalog materialized hidden generation atomically publishes empty backing and definition",
           "gate": "sql-materialized-catalog-debug"
         },
@@ -12830,7 +12830,7 @@
           "gate": "sql-population-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL view catalog materialized hidden generation atomically publishes empty backing and definition",
           "gate": "sql-materialized-catalog-debug"
         },
@@ -12857,7 +12857,7 @@
           "gate": "sql-population-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL view catalog materialized hidden generation atomically publishes empty backing and definition",
           "gate": "sql-materialized-catalog-debug"
         },
@@ -12884,7 +12884,7 @@
           "gate": "sql-population-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL view catalog materialized hidden generation atomically publishes empty backing and definition",
           "gate": "sql-materialized-catalog-debug"
         },
@@ -13124,12 +13124,12 @@
           "gate": "sql-qualified-like-lifetime-postgres"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "initial FK counter effects stay hidden through cold owners and publish one counter cut",
           "gate": "sql-qualified-initial-counter-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "initial FK counter cancellation releases hidden names without creating counters",
           "gate": "sql-qualified-initial-counter-native-debug"
         },
@@ -13144,12 +13144,12 @@
           "gate": "sql-qualified-initial-counter-postgres"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "initial FK copied counters borrow SERIAL through cold publication without allocating a counter",
           "gate": "sql-qualified-copied-counter-native-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "initial FK copied counters cancel fresh identity names after source retirement",
           "gate": "sql-qualified-copied-counter-native-debug"
         },
@@ -13240,7 +13240,7 @@
           "gate": "sql-copy-freeze-decision-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "relational integrity restore staging publishes catalog cohort and prepared outcome atomically",
           "gate": "sql-copy-freeze-population-debug"
         },
@@ -13770,7 +13770,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13797,7 +13797,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13824,7 +13824,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13851,7 +13851,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13878,7 +13878,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13905,7 +13905,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13932,7 +13932,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13959,7 +13959,7 @@
           "gate": "sql-routine-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -13986,7 +13986,7 @@
           "gate": "sql-trigger-functions-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog trigger contracts preserve capability fencing generation outcomes and cold row-return bodies",
           "gate": "sql-trigger-functions-native-debug"
         },
@@ -14018,7 +14018,7 @@
           "gate": "sql-trigger-functions-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog trigger contracts preserve capability fencing generation outcomes and cold row-return bodies",
           "gate": "sql-trigger-functions-native-debug"
         },
@@ -14050,7 +14050,7 @@
           "gate": "sql-trigger-functions-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog trigger contracts preserve capability fencing generation outcomes and cold row-return bodies",
           "gate": "sql-trigger-functions-native-debug"
         },
@@ -14082,7 +14082,7 @@
           "gate": "sql-trigger-functions-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog trigger contracts preserve capability fencing generation outcomes and cold row-return bodies",
           "gate": "sql-trigger-functions-native-debug"
         },
@@ -14114,7 +14114,7 @@
           "gate": "sql-trigger-functions-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog trigger contracts preserve capability fencing generation outcomes and cold row-return bodies",
           "gate": "sql-trigger-functions-native-debug"
         },
@@ -14146,7 +14146,7 @@
           "gate": "sql-trigger-functions-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog trigger contracts preserve capability fencing generation outcomes and cold row-return bodies",
           "gate": "sql-trigger-functions-native-debug"
         },
@@ -14229,7 +14229,7 @@
           "gate": "sql-procedure-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -14256,7 +14256,7 @@
           "gate": "sql-procedure-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -14283,7 +14283,7 @@
           "gate": "sql-procedure-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -14310,7 +14310,7 @@
           "gate": "sql-procedure-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -14337,7 +14337,7 @@
           "gate": "sql-procedure-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -14364,7 +14364,7 @@
           "gate": "sql-procedure-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -14391,7 +14391,7 @@
           "gate": "sql-procedure-public-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL routine catalog overloads replacements and bounded outcomes survive native cold reopen",
           "gate": "sql-routine-native-debug"
         },
@@ -19138,7 +19138,7 @@
           "gate": "sql-native-full-text-binding-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL native index namespace source digest tracks selected incarnations only",
           "gate": "sql-native-full-text-catalog-debug"
         },
@@ -19180,7 +19180,7 @@
           "gate": "sql-native-full-text-binding-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL native index namespace source digest tracks selected incarnations only",
           "gate": "sql-native-full-text-catalog-debug"
         },
@@ -20298,7 +20298,7 @@
           "gate": "sql-table-trigger-originals-metadata-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL relation OID committed replay keeps predecessor tables readable and activates fresh identities only at actual174",
           "gate": "sql-table-trigger-originals-metadata-debug"
         },
@@ -20325,7 +20325,7 @@
           "gate": "sql-table-trigger-originals-metadata-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL relation OID committed replay keeps predecessor tables readable and activates fresh identities only at actual174",
           "gate": "sql-table-trigger-originals-metadata-debug"
         },
@@ -20352,7 +20352,7 @@
           "gate": "sql-table-trigger-originals-metadata-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL relation OID committed replay keeps predecessor tables readable and activates fresh identities only at actual174",
           "gate": "sql-table-trigger-originals-metadata-debug"
         },
@@ -20773,7 +20773,7 @@
           "gate": "sql-original-prepared-transaction-owner-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL prepared transaction native registry freezes cohorts decisions receipts and cold handoffs",
           "gate": "sql-original-prepared-transaction-registry-debug"
         },
@@ -20805,7 +20805,7 @@
           "gate": "sql-original-prepared-transaction-owner-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL prepared transaction native registry freezes cohorts decisions receipts and cold handoffs",
           "gate": "sql-original-prepared-transaction-registry-debug"
         },
@@ -20837,7 +20837,7 @@
           "gate": "sql-original-prepared-transaction-owner-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "SQL prepared transaction native registry freezes cohorts decisions receipts and cold handoffs",
           "gate": "sql-original-prepared-transaction-registry-debug"
         },
@@ -28590,7 +28590,7 @@
           "gate": "sql-qualified-graph-cut-capability-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "row-policy graph publication requires durable data-owner capability and rejects downgrade across cold restore",
           "gate": "sql-qualified-graph-cut-capability-debug"
         }
@@ -28617,7 +28617,7 @@
           "gate": "sql-qualified-graph-cut-capability-debug"
         },
         {
-          "path": "zig/pkg/antfly/src/metadata/storage/raft_apply_store.zig",
+          "path": "zig/pkg/antfly/src/metadata/storage/apply_store.zig",
           "test": "row-policy graph publication requires durable data-owner capability and rejects downgrade across cold restore",
           "gate": "sql-qualified-graph-cut-capability-debug"
         }

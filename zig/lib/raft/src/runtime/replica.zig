@@ -111,11 +111,13 @@ pub const SnapshotBootstrap = struct {
     fetch_immediately: bool = true,
 
     pub fn clone(self: SnapshotBootstrap, alloc: std.mem.Allocator) !SnapshotBootstrap {
+        const snapshot_id = try alloc.dupe(u8, self.locator.snapshot_id);
+        errdefer alloc.free(snapshot_id);
         return .{
             .from = self.from,
             .term = self.term,
             .locator = .{
-                .snapshot_id = try alloc.dupe(u8, self.locator.snapshot_id),
+                .snapshot_id = snapshot_id,
                 .uri = try alloc.dupe(u8, self.locator.uri),
                 .format = self.locator.format,
             },

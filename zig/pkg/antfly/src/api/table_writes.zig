@@ -5144,9 +5144,8 @@ var hosted_managed_db_cache_registry_mutex: std.atomic.Mutex = .unlocked;
 var hosted_managed_db_cache_registry: std.ArrayListUnmanaged(*HostedManagedDbCache) = .empty;
 
 pub fn closeHostedManagedDbCacheForRoot(replica_root_dir: []const u8) void {
-    // Control-only runtime units never instantiate the legacy physical hosted
-    // DB cache; their lifecycle is owned by ProvisionedKernelOwnerSource.
-    if (comptime control_only_storage_sources) return;
+    // The routed control plane can own background jobs even in a
+    // control-only unit. Join those jobs before releasing the registry entry.
     const alloc = std.heap.page_allocator;
     var removed: ?*HostedManagedDbCache = null;
     lockAtomic(&hosted_managed_db_cache_registry_mutex);
@@ -6111,7 +6110,11 @@ const LegacyTableWriteSource = struct {
     }
 };
 
-pub const RaftBatcher = struct {
+/// Data-plane batch admission shared by the replication engines. The request
+/// selects the completion level. A successful `.write` includes the applied
+/// command outcome. The legacy `.propose` level can acknowledge earlier,
+/// with an engine-specific guarantee, and callers cannot infer application.
+pub const ReplicatedBatcher = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -6134,9 +6137,11 @@ pub const RaftBatcher = struct {
             req: db_mod.types.BatchRequest,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!void = null,
+        /// Check cohort support before the first multi-shard BEGIN.
+        transaction_protocol_ready: ?*const fn (*anyopaque, std.mem.Allocator, u64, db_mod.types.CancellationToken) anyerror!bool = null,
         /// First-party public mutations must carry the immutable catalog
-        /// capability used to select this group. Implementations validate it
-        /// at the mutation leader immediately before Raft proposal.
+        /// capability used to select this group. The receiving adapter
+        /// validates the route before ordering the mutation.
         batch_group_routed_with_cancellation: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -6207,10 +6212,21 @@ pub const RaftBatcher = struct {
             db_mod.types.CancellationToken,
             u128,
         ) anyerror!void = null,
+        /// Deliver ordered transaction evidence to a participant, including
+        /// across disjoint voter sets. Unknown outcomes return to the caller
+        /// so it can reconcile against the same transaction.
+        batch_group_participant: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            metadata_api.CatalogRouteFence,
+            []const u8,
+            db_mod.types.BatchRequest,
+            db_mod.types.CancellationToken,
+        ) anyerror!void = null,
     };
 
     pub fn batchGroup(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6220,7 +6236,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupWithCancellation(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6233,7 +6249,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupRoutedWithCancellation(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         fence: metadata_api.CatalogRouteFence,
         table_name: []const u8,
@@ -6247,7 +6263,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupIdentified(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         fence: metadata_api.CatalogRouteFence,
         table_name: []const u8,
@@ -6262,8 +6278,21 @@ pub const RaftBatcher = struct {
         });
     }
 
+    pub fn batchGroupParticipant(
+        self: ReplicatedBatcher,
+        alloc: std.mem.Allocator,
+        fence: metadata_api.CatalogRouteFence,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+    ) !void {
+        const fn_ptr = self.vtable.batch_group_participant orelse return error.UnsupportedOperation;
+        try fence.validate();
+        return BoundaryAbi.call("batch_group_participant", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, fence, table_name, req, cancellation });
+    }
+
     pub fn batchGroupLocal(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6273,7 +6302,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupLocalWithCancellation(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6286,7 +6315,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn batchGroupLocalWithPreDecisionContext(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6299,7 +6328,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroup(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6310,7 +6339,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroupUntil(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6323,7 +6352,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroupLocal(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6334,7 +6363,7 @@ pub const RaftBatcher = struct {
     }
 
     pub fn txnStatusGroupLocalUntil(
-        self: RaftBatcher,
+        self: ReplicatedBatcher,
         alloc: std.mem.Allocator,
         group_id: u64,
         table_name: []const u8,
@@ -6346,6 +6375,8 @@ pub const RaftBatcher = struct {
         return BoundaryAbi.call("txn_status_group_local_until", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, txn_id, deadline_ns });
     }
 };
+
+pub const RaftBatcher = ReplicatedBatcher;
 
 const ensurePreDecisionContextActive = @import("antfly_local_sources").api_local_table_writes.ensurePreDecisionContextActive;
 
@@ -6519,6 +6550,7 @@ pub const ProvisionedTableWriteSource = struct {
 
         ptr: *anyopaque,
         classify: *const fn (ptr: *anyopaque, group_id: u64) anyerror!State,
+        validate_native_initial: ?*const fn (ptr: *anyopaque, group_id: u64, proof: InitialFkRetirementProof, cleanup: bool) anyerror!void = null,
         classify_initial_fk: ?*const fn (ptr: *anyopaque, group_id: u64, proof: InitialFkRetirementProof) anyerror!State = null,
 
         fn state(self: @This(), group_id: u64, proof: ?InitialFkRetirementProof) !State {
@@ -7056,6 +7088,7 @@ pub const ProvisionedTableWriteSource = struct {
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
     routed_backup_source: ?TableWriteSource = null,
+    routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
     // foreground opens and persistent dropped-table recovery jobs.
@@ -7097,6 +7130,7 @@ pub const ProvisionedTableWriteSource = struct {
     /// may only be cooperatively cancellable, so structural lifecycle must not
     /// inherit the maintenance group's draining or shutdown semantics.
     structural_reconcile_work_group: Io.Group = .init,
+    structural_reconcile_node_id: ?u64 = null,
     restore_repair_shutdown: std.atomic.Value(bool) = .init(false),
     restore_repair_completion_mutex: Io.Mutex = .init,
     restore_repair_completion_group: Io.Group = .init,
@@ -7168,7 +7202,7 @@ pub const ProvisionedTableWriteSource = struct {
     } = null,
     local_change_hook: ?LocalChangeHook = null,
     local_index_repair_debt_hook: ?LocalIndexRepairDebtHook = null,
-    raft_batcher: ?RaftBatcher = null,
+    replicated_batcher: ?ReplicatedBatcher = null,
     completion_coordinator: ?@import("completion_admission.zig").Coordinator = null,
     /// Set only after startup proves this process is the non-Raft standalone
     /// data owner. A temporarily absent Raft callback is not that proof.
@@ -7207,6 +7241,7 @@ pub const ProvisionedTableWriteSource = struct {
     context_host: ?*@import("context_host.zig").Host = null,
     entity_sink: ?db_mod.EntitySink = null,
     promotion_leadership_source: ?PromotionLeadershipSource = null,
+    index_activation_ownership: ?PromotionLeadershipSource = null,
     coordinated_ttl: ?server_coordinated_ttl.Port = null,
     replication_write_gate: ?db_mod.ReplicationWriteGate = null,
     hot_standby_async_mirror: ?db_mod.ReplicationAsyncEffectMirror = null,
@@ -7967,8 +8002,8 @@ pub const ProvisionedTableWriteSource = struct {
         db.setQueryVisibilityHook(self.managedDerivedVisibilityHook(&owner_state.visibility_binding, table_name, group_id, db));
     }
 
-    pub fn withRaftBatcher(self: *ProvisionedTableWriteSource, batcher: ?RaftBatcher) *ProvisionedTableWriteSource {
-        self.raft_batcher = batcher;
+    pub fn withReplicatedBatcher(self: *ProvisionedTableWriteSource, batcher: ?ReplicatedBatcher) *ProvisionedTableWriteSource {
+        self.replicated_batcher = batcher;
         return self;
     }
 
@@ -8057,7 +8092,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (comptime control_only_storage_sources) {
             const backend_runtime = self.backend_runtime orelse return .{};
             if (backend_runtime.io() == null or !self.isOpen()) return .{};
-            const replicated = self.raft_batcher != null;
+            const replicated = self.replicated_batcher != null;
             return .{
                 .enabled = true,
                 .lease_owned = !replicated,
@@ -8124,21 +8159,21 @@ pub const ProvisionedTableWriteSource = struct {
     fn serverTransactionRecoveryConfig(self: *ProvisionedTableWriteSource) @import("../storage/server_transaction_recovery.zig").Config {
         const backend_runtime = self.backend_runtime orelse return .{};
         if (backend_runtime.io() == null or !self.isOpen()) return .{};
-        var config = ScheduledRecovery.config(self, self.raft_batcher != null);
+        var config = ScheduledRecovery.config(self, self.replicated_batcher != null);
         config.clock = backend_runtime.clock();
         return config;
     }
 
     const RecoveryRoute = struct {
         source: *ProvisionedTableWriteSource,
-        batcher: ?RaftBatcher,
+        batcher: ?ReplicatedBatcher,
         ownership: ?PromotionLeadershipSource,
     };
 
     /// A consensus host drives this bounded page with a batcher and ownership
     /// check scoped to its observed prefix. The shared source retains its normal
     /// lifecycle, caches and callbacks during dispatch.
-    pub fn recoverReplicatedTransactionPage(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, db: anytype, group: u64, batcher: RaftBatcher, ownership: PromotionLeadershipSource, now_ns: u64, after: ?transactions_mod.TxnId, limit: usize) !@import("../storage/server_transaction_recovery.zig").RunSummary {
+    pub fn recoverReplicatedTransactionPage(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, db: anytype, group: u64, batcher: ReplicatedBatcher, ownership: PromotionLeadershipSource, now_ns: u64, after: ?transactions_mod.TxnId, limit: usize) !@import("../storage/server_transaction_recovery.zig").RunSummary {
         if (!self.isOpen()) return error.Canceled;
         if (!ownership.isLocalLeader(group)) return error.NotLeader;
         var route = RecoveryRoute{ .source = self, .batcher = batcher, .ownership = ownership };
@@ -8158,7 +8193,7 @@ pub const ProvisionedTableWriteSource = struct {
             fn context(ptr: *anyopaque) RecoveryRoute {
                 const ctx: *Context = @ptrCast(@alignCast(ptr));
                 if (Context == RecoveryRoute) return ctx.*;
-                return .{ .source = ctx, .batcher = ctx.raft_batcher, .ownership = ctx.promotion_leadership_source };
+                return .{ .source = ctx, .batcher = ctx.replicated_batcher, .ownership = ctx.promotion_leadership_source };
             }
 
             fn config(ptr: *Context, replicated: bool) @import("../storage/server_transaction_recovery.zig").Config {
@@ -8378,6 +8413,19 @@ pub const ProvisionedTableWriteSource = struct {
         return self.local_write_source orelse self.localWriteOwnerSource();
     }
 
+    fn localStructuralGroups(self: *const ProvisionedTableWriteSource, alloc: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) !?std.AutoHashMapUnmanaged(u64, void) {
+        const node_id = self.structural_reconcile_node_id orelse return null;
+        if (table.sql_persistence) |descriptor|
+            return if (descriptor.owner_node_id == node_id) null else .empty;
+        var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        errdefer groups.deinit(alloc);
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.local_node_id == node_id and intent.serving_state != .retiring)
+                try groups.put(alloc, intent.record.group_id, {});
+        }
+        return groups;
+    }
+
     fn reconcileTableGroupsImmediately(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -8397,7 +8445,15 @@ pub const ProvisionedTableWriteSource = struct {
         );
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
+        var placement = if (self.structural_reconcile_node_id != null) try self.catalog.adminSnapshot() else null;
+        defer if (placement) |*snapshot| self.catalog.freeAdminSnapshot(snapshot);
+        var local_groups = if (placement) |*snapshot|
+            try self.localStructuralGroups(alloc, snapshot, tables_api.findTableByName(snapshot, table_name) orelse return error.StorageKernelReconcilePending)
+        else
+            null;
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (group_ids) |group_id| {
+            if (local_groups) |groups| if (!groups.contains(group_id)) continue;
             const result = (try local_source.reconcileTableGroupLocal(
                 group_id,
                 table_name,
@@ -8809,6 +8865,12 @@ pub const ProvisionedTableWriteSource = struct {
         proof: ?InitialFkRetirementProof,
         purpose: InitialChildRetirementPurpose,
     ) !void {
+        // A lost native image has no Raft owner. Validate its exact cold
+        // stamp and canceled metadata plan without a serving DB open.
+        if (proof) |identity| if (self.replicaRetirementOwnershipSnapshot()) |ownership| {
+            if (ownership.validate_native_initial) |validate|
+                return validate(ownership.ptr, group_id, identity, purpose == .physical_cleanup);
+        };
         const group_path = try std.fmt.allocPrint(alloc, "{s}/group-{d}", .{ self.replica_root_dir, group_id });
         defer alloc.free(group_path);
         const io = self.tableActivityIo();
@@ -17259,7 +17321,7 @@ pub const ProvisionedTableWriteSource = struct {
     fn applyRestoreStagingBatch(self: *ProvisionedTableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, req: db_mod.types.BatchRequest, context: distributed_txn.PreDecisionContext) !void {
         const scope = req.restore_staging_scope orelse return error.RestoreStagingScopeChanged;
         if (comptime control_only_storage_sources) {
-            if (self.raft_batcher) |batcher| {
+            if (self.replicated_batcher) |batcher| {
                 return batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, context);
             }
             const owner_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
@@ -17270,7 +17332,7 @@ pub const ProvisionedTableWriteSource = struct {
         defer lease.release(alloc);
         try lease.db.validateRestoreStagingScope(alloc, scope);
         if (lease.db.core.identity_namespace.shard_id != group_id) return error.RestoreStagingScopeChanged;
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, context);
         } else {
             // This is a primary admission, not replay. Preserve native HA
@@ -19190,7 +19252,7 @@ pub const ProvisionedTableWriteSource = struct {
         // One whole-table ReadIndex fence admits each bounded quantum. Runtime
         // observations remain owned and invisible until a second whole-table
         // fence accepts every mutation completed by this quantum.
-        if (!try self.structuralReconcilePlanStillCurrent(request.table_name, &request.plan.?)) {
+        if (!try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?)) {
             self.resetStructuralReconcilePlan(request, alloc);
             return .blocked;
         }
@@ -19335,7 +19397,7 @@ pub const ProvisionedTableWriteSource = struct {
             // retracts acknowledgements collected under the obsolete group
             // set (including a replacement which reused the numeric group).
             if (attempted != 0 and
-                !try self.structuralReconcilePlanStillCurrent(request.table_name, &request.plan.?))
+                !try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?))
             {
                 try self.renewTargetedStructuralFence(request.table_name, index_name);
                 self.resetStructuralReconcilePlan(request, alloc);
@@ -19428,7 +19490,7 @@ pub const ProvisionedTableWriteSource = struct {
             // authoritative acknowledgement for the new serving owner.
             if (!self.exactActivationOwnershipCurrent(request.*)) return .discarded;
             const plan = &request.plan.?;
-            const plan_current = self.structuralReconcilePlanStillCurrent(request.table_name, plan) catch |err| {
+            const plan_current = self.structuralReconcilePlanStillCurrent(alloc, request.table_name, plan) catch |err| {
                 self.resetStructuralReconcilePlan(request, alloc);
                 return err;
             };
@@ -19463,8 +19525,8 @@ pub const ProvisionedTableWriteSource = struct {
         request: StructuralReconcileRequest,
     ) bool {
         const group_id = request.group_id orelse return true;
-        const leadership = self.promotion_leadership_source orelse return true;
-        return leadership.isLocalLeader(group_id);
+        const ownership = self.index_activation_ownership orelse self.promotion_leadership_source orelse return true;
+        return ownership.isLocalLeader(group_id);
     }
 
     fn committedActivationOwnershipCurrent(
@@ -19550,9 +19612,8 @@ pub const ProvisionedTableWriteSource = struct {
         const schema_json = try alloc.dupe(u8, table.schema_json);
         errdefer alloc.free(schema_json);
 
-        // Router ownership can change independently of the catalog snapshot.
-        // Build the owned set in one pass so a handoff between a count pass
-        // and a fill pass cannot under-allocate or leave uninitialized slots.
+        // The catalog group set fences whole-table publication. A local
+        // reconcile works on this node's placements within that set.
         var owned_groups = std.ArrayListUnmanaged(StructuralReconcileGroup).empty;
         errdefer {
             for (owned_groups.items) |*group| group.deinit(alloc);
@@ -19560,6 +19621,11 @@ pub const ProvisionedTableWriteSource = struct {
         }
         var catalog_group_ids = std.ArrayListUnmanaged(u64).empty;
         errdefer catalog_group_ids.deinit(alloc);
+        var local_groups = if (requested_group_id == null and self.structural_reconcile_dispatcher == null)
+            try self.localStructuralGroups(alloc, &snapshot, table)
+        else
+            null;
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
             try catalog_group_ids.append(alloc, range.group_id);
@@ -19569,6 +19635,7 @@ pub const ProvisionedTableWriteSource = struct {
                 if (!std.meta.eql(tableIdentityNamespaceForRangeId(table.table_id, range), target.identity_namespace))
                     return error.StaleIndexActivationTarget;
             }
+            if (local_groups) |groups| if (!groups.contains(range.group_id)) continue;
             // Reserve before cloning so allocation failure cannot leak the
             // owned range record between the two operations.
             try owned_groups.ensureUnusedCapacity(alloc, 1);
@@ -19617,13 +19684,13 @@ pub const ProvisionedTableWriteSource = struct {
         const table = tables_api.findTableByName(&snapshot, table_name) orelse
             return try alloc.alloc(u64, 0);
 
-        // As above, local ownership is live router state rather than part of
-        // the immutable catalog snapshot. A one-pass collection makes the
-        // result memory-safe across concurrent replica handoff.
         var owned_group_ids = std.ArrayListUnmanaged(u64).empty;
         defer owned_group_ids.deinit(alloc);
+        var local_groups = try self.localStructuralGroups(alloc, &snapshot, table);
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
+            if (local_groups) |groups| if (!groups.contains(range.group_id)) continue;
             try owned_group_ids.append(alloc, range.group_id);
         }
         const group_ids = try owned_group_ids.toOwnedSlice(alloc);
@@ -19633,9 +19700,12 @@ pub const ProvisionedTableWriteSource = struct {
 
     fn structuralReconcilePlanStillCurrent(
         self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
         table_name: []const u8,
         plan: *const StructuralReconcilePlan,
     ) !bool {
+        const local_placement_scope = self.structural_reconcile_node_id != null and
+            plan.requested_group_id == null and self.structural_reconcile_dispatcher == null;
         if (self.catalog.vtable.requires_linearizable_publication_fence and
             self.catalog.vtable.validate_table_publication == null)
         {
@@ -19652,7 +19722,9 @@ pub const ProvisionedTableWriteSource = struct {
                 .indexes_json = plan.indexes_json,
                 .topology = plan.topology,
             })) return false;
-            return true;
+            // Placement can change while the table's ranges remain identical.
+            // Rebuild a local plan when its assigned group set changes.
+            if (!local_placement_scope) return true;
         }
 
         var snapshot = try self.catalog.adminSnapshot();
@@ -19670,9 +19742,18 @@ pub const ProvisionedTableWriteSource = struct {
             return false;
 
         var matching_groups: usize = 0;
+        var local_groups = if (local_placement_scope)
+            try self.localStructuralGroups(alloc, &snapshot, table)
+        else
+            null;
+        defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != plan.table_id) continue;
-            const group = structuralReconcilePlanGroup(plan, range.group_id) orelse continue;
+            const selected = structuralReconcilePlanGroup(plan, range.group_id);
+            if (local_groups) |groups| {
+                if (groups.contains(range.group_id) != (selected != null)) return false;
+            }
+            const group = selected orelse continue;
             matching_groups += 1;
             if (!metadata_table_manager.rangeRecordsEqual(group.range, range)) return false;
         }
@@ -20172,6 +20253,8 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_index_activation_source) |routed|
+            return try routed.requestTableIndexStructuralReconcile(std.heap.page_allocator, table_name, index_name);
         if (self.localWriteOwnerSource()) |owner| return try owner.requestTableIndexStructuralReconcile(std.heap.page_allocator, table_name, index_name);
         // This queue reconciles desired state in either direction. It owns a
         // dedicated control-plane lane, so activation does not join
@@ -20726,8 +20809,8 @@ pub const ProvisionedTableWriteSource = struct {
             // Ordered and hot-standby control need their durable apply/mirror
             // path. Never silently mutate retention through a local handle.
             if (comptime control_only_storage_sources) return error.ChangefeedCapabilityUnsupported;
-            if (!self.owner.native_history_owner or self.owner.raft_batcher != null or
-                self.storage_owner.raft_batcher != null or self.storage_owner.replication_write_gate != null or
+            if (!self.owner.native_history_owner or self.owner.replicated_batcher != null or
+                self.storage_owner.replicated_batcher != null or self.storage_owner.replication_write_gate != null or
                 self.storage_owner.groupLocalWriteSource() != null or self.storage_owner.write_cache == null)
                 return error.ChangefeedCapabilityUnsupported;
         }
@@ -20816,7 +20899,7 @@ pub const ProvisionedTableWriteSource = struct {
             .ptr = self,
             .prepares_rows_atomically = if (self.groupLocalWriteSource()) |local| local.prepares_rows_atomically else !control_only_storage_sources and self.write_cache != null,
             .supports_transaction_producers = true,
-            .supports_sql_range_guards = if (self.raft_batcher) |batcher|
+            .supports_sql_range_guards = if (self.replicated_batcher) |batcher|
                 batcher.vtable.batch_group_routed_with_cancellation != null
             else
                 self.standalone_sql_range_guards and (self.groupLocalWriteSource() != null or self.write_cache != null),
@@ -20826,6 +20909,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .create_table = createTable,
                 .update_schema = updateSchema,
                 .create_index = createIndex,
+                .accept_committed_index_mutation = routeCommittedIndexMutation,
                 .put_artifact_enrichment = putArtifactEnrichment,
                 .delete_artifact_enrichment = deleteArtifactEnrichment,
                 .drop_index = dropIndex,
@@ -21613,6 +21697,19 @@ pub const ProvisionedTableWriteSource = struct {
         }
     }
 
+    fn routeCommittedIndexMutation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
+        index_json: ?[]const u8,
+        stamp: metadata_api.CatalogMutationStamp,
+    ) !?void {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        const routed = self.routed_index_activation_source orelse return null;
+        return try routed.acceptCommittedIndexMutation(alloc, table_name, index_name, index_json, stamp);
+    }
+
     pub fn createIndex(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -21621,6 +21718,7 @@ pub const ProvisionedTableWriteSource = struct {
         index_json: []const u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_index_activation_source) |routed| return try routed.createIndex(alloc, table_name, index_name, index_json);
         if (comptime control_only_storage_sources) {
             try self.enqueueTableIndexStructuralReconcile(table_name, index_name);
             return {};
@@ -21643,6 +21741,7 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        if (self.routed_index_activation_source) |routed| return try routed.dropIndex(alloc, table_name, index_name);
         if (comptime control_only_storage_sources) {
             try self.enqueueTableIndexStructuralReconcile(table_name, index_name);
             return {};
@@ -22347,7 +22446,7 @@ pub const ProvisionedTableWriteSource = struct {
     fn activateRangeTracking(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try context.ensureActive();
-        const batcher = self.raft_batcher;
+        const batcher = self.replicated_batcher;
         if (batcher) |owner| {
             if (owner.vtable.batch_group_routed_with_cancellation == null) return error.SqlRangeTrackingRequired;
         } else if (!self.standalone_sql_range_guards or (self.groupLocalWriteSource() == null and self.write_cache == null)) return error.SqlRangeTrackingRequired;
@@ -22396,13 +22495,13 @@ pub const ProvisionedTableWriteSource = struct {
         const control_group: ?u64 = if (req.online_source) |command| command.scope().fence.owner_group_id else if (req.relational_topology) |command| command.fence.owner_group_id else if (req.relational_generation_gc) |page| page.owner_group_id else null;
         if (control_group) |group_id| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
-            if (self.raft_batcher) |batcher| {
+            if (self.replicated_batcher) |batcher| {
                 try batcher.batchGroupWithCancellation(alloc, group_id, table_name, req, cancellation);
                 return {};
             }
             return try batchGroupLocal(self, alloc, group_id, table_name, req);
         }
-        if (self.raft_batcher == null) {
+        if (self.replicated_batcher == null) {
             if (self.local_write_owner) |owner| return try owner.batchWithVisibilityCancellation(alloc, table_name, req, cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
@@ -22471,7 +22570,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (expected_group) |id| {
             if (grouped.items.len != 1 or grouped.items[0].group_id != id) return error.TopologyChanged;
         }
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             var accepted_groups: usize = 0;
             for (grouped.items) |group| {
                 batcher.batchGroupRoutedWithCancellation(alloc, group.route_fence orelse return error.CatalogRouteFenceRequired, table_name, .{
@@ -22522,7 +22621,7 @@ pub const ProvisionedTableWriteSource = struct {
 
     fn documentBatchAdmission(self: *ProvisionedTableWriteSource, group: GroupBatch, req: db_mod.types.BatchRequest) bool {
         const local_route = group.route_fence != null and group.route_fence.?.route.execution == .native_local;
-        if ((!local_route and self.raft_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
+        if ((!local_route and self.replicated_batcher != null) or self.hot_standby_async_mirror != null or self.replication_write_gate != null or
             req.writes.len == 0 or req.sync_level != .write) return false;
         // Only the ordinary public write shape can overlap. New private
         // controls automatically fall back to serialized operation admission.
@@ -23165,6 +23264,13 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
+    fn transactionProtocolReady(ptr: *anyopaque, a: std.mem.Allocator, group: u64, cancellation: db_mod.types.CancellationToken) !bool {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        const batcher = self.replicated_batcher orelse return false;
+        const probe = batcher.vtable.transaction_protocol_ready orelse return false;
+        return ReplicatedBatcher.BoundaryAbi.call("transaction_protocol_ready", batcher.boundary_dispatch, probe, .{ batcher.ptr, a, group, cancellation });
+    }
+
     fn commitTransactionInCatalog(
         self: *ProvisionedTableWriteSource,
         catalog: table_catalog.CatalogSource,
@@ -23197,6 +23303,12 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
+                .transaction_protocol = if (live_catalog and attempt == .ephemeral and self.replicated_batcher != null and
+                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null and tables.len == 1 and
+                    tables[0].source_producer == .ordinary)
+                    .{ .ptr = self, .probe = transactionProtocolReady }
+                else
+                    null,
                 .completion = if (live_catalog) self.completion_coordinator else null,
                 .completion_context = .{ .cancellation = cancellation },
                 .retain_terminal = attempt != .ephemeral,
@@ -23283,8 +23395,8 @@ pub const ProvisionedTableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
-        if (self.raft_batcher != null)
-            return try self.commitSingleGroupTransactionViaRaftBatcher(alloc, tables, sync_level, cancellation);
+        if (self.replicated_batcher != null)
+            return try self.commitSingleGroupTransactionViaReplicatedBatcher(alloc, tables, sync_level, cancellation);
         // A forwarding facade does not own the activity fence for the local
         // writer. Leave it on the normal participant route until the hosted
         // path has an equivalent single-shard callback.
@@ -23384,7 +23496,7 @@ pub const ProvisionedTableWriteSource = struct {
         return .{ .committed = .{ .participant_count = 1 } };
     }
 
-    fn commitSingleGroupTransactionViaRaftBatcher(
+    fn commitSingleGroupTransactionViaReplicatedBatcher(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
@@ -23466,7 +23578,7 @@ pub const ProvisionedTableWriteSource = struct {
         else
             return .{ .committed = .{ .participant_count = 0 } };
 
-        const batcher = self.raft_batcher orelse return null;
+        const batcher = self.replicated_batcher orelse return null;
         const req: db_mod.types.BatchRequest = .{
             .source_producer = table_req.source_producer,
             .seed_report = table_req.seed_report,
@@ -23513,7 +23625,7 @@ pub const ProvisionedTableWriteSource = struct {
         req: db_mod.types.BatchRequest,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
             try batcher.batchGroupLocal(alloc, group_id, table_name, req);
             return {};
@@ -23546,7 +23658,7 @@ pub const ProvisionedTableWriteSource = struct {
             const owner = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return try owner.replicatedBatchGroupLocal(alloc, group_id, table_name, req, metadata_prepared, entry);
         } else {
-            if (metadata_prepared or self.raft_batcher != null or
+            if (metadata_prepared or self.replicated_batcher != null or
                 (self.replication_write_gate != null and self.hot_standby_async_mirror == null) or
                 req.row_policy_publication == null or req.row_policy_install_bundle.len == 0 or
                 req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or
@@ -23917,7 +24029,7 @@ pub const ProvisionedTableWriteSource = struct {
         encoded: []const u8,
     ) !void {
         if (comptime control_only_storage_sources) {
-            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null);
+            return try self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, null, 0, null, false, null);
         }
         return try self.installRaftSnapshotGroupLocalLegacy(alloc, group_id, encoded);
     }
@@ -23932,7 +24044,39 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, false, null);
+    }
+
+    pub fn installNativeQuePaxaSnapshotGroupLocal(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        projection_store: *anyopaque,
+        group_id: u64,
+        expected_applied_index: u64,
+        encoded: []const u8,
+    ) !void {
+        if (expected_applied_index == 0) return error.InvalidGroupStateSnapshot;
+        if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, expected_applied_index, null, true, null);
+    }
+
+    pub const QuePaxaSnapshotWitness = struct {
+        encoded: []const u8,
+        committed_term: u64,
+    };
+
+    pub fn installQuePaxaEnrollmentSnapshotGroupLocal(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        projection_store: *anyopaque,
+        group_id: u64,
+        applied_index: u64,
+        encoded: []const u8,
+        witness: QuePaxaSnapshotWitness,
+    ) !void {
+        if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
+        if (applied_index == 0 or witness.encoded.len == 0 or witness.committed_term == 0) return error.InvalidGroupStateSnapshot;
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, applied_index, null, false, witness);
     }
 
     pub fn installNativeRaftImportGroupLocal(
@@ -23946,7 +24090,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !void {
         if (comptime !control_only_storage_sources) return error.StorageKernelSnapshotUnavailable;
         if (cut == 0 or std.mem.allEqual(u8, &origin, 0)) return error.InvalidGroupStateSnapshot;
-        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin);
+        return self.installRaftSnapshotGroupLocalKernel(alloc, group_id, encoded, projection_store, cut, origin, false, null);
     }
 
     fn installRaftSnapshotGroupLocalLegacy(
@@ -24103,11 +24247,18 @@ pub const ProvisionedTableWriteSource = struct {
         projection_store: ?*anyopaque,
         expected_applied_index: u64,
         import_origin: ?[32]u8,
+        allow_missing_bounds: bool,
+        quepaxa_witness: ?QuePaxaSnapshotWitness,
     ) !void {
         const snapshot_source = self.storage_snapshot_source orelse return error.StorageKernelSnapshotUnavailable;
-        const state = try shard_state_store.GroupStateSnapshotStream.init(encoded);
-        if ((state.native_primary != null) != (projection_store != null)) return error.NativeSnapshotRequired;
-        try shard_state_store.validateGroupStateSnapshotStream(alloc, group_id, state);
+        // Only the recipient kernel can authenticate and inspect protected
+        // snapshots. Pass the independently captured catalog range with it.
+        const raft_transfer = quepaxa_witness == null and try @import("../replication/native_snapshot_delegate.zig").Image.classify(encoded) == .protected_native;
+        const plaintext = if (quepaxa_witness == null and !raft_transfer) try shard_state_store.GroupStateSnapshotStream.init(encoded) else null;
+        if (plaintext) |state| {
+            if ((state.native_primary != null) != (projection_store != null)) return error.NativeSnapshotRequired;
+            try shard_state_store.validateGroupStateSnapshotStream(alloc, group_id, state);
+        } else if (projection_store == null or import_origin != null) return error.NativeSnapshotRequired;
 
         var discovery_snapshot = try self.catalog.adminSnapshot();
         var discovery_snapshot_owned = true;
@@ -24135,11 +24286,16 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
-        if (!std.mem.eql(u8, state.byte_range.start, catalog_contract.range.start_key) or
-            !std.mem.eql(u8, state.byte_range.end, catalog_contract.range.end_key orelse ""))
-        {
-            return error.SnapshotRangeMismatch;
-        }
+        const expected_range: shard_state_store.AppliedDataRange = .{ .start = catalog_contract.range.start_key, .end = catalog_contract.range.end_key orelse "" };
+        const repaired = if (plaintext) |state| repaired: {
+            if (std.mem.eql(u8, state.byte_range.start, expected_range.start) and std.mem.eql(u8, state.byte_range.end, expected_range.end)) break :repaired null;
+            if (!allow_missing_bounds) return error.SnapshotRangeMismatch;
+            // Preserve the staged package and its durable claim. The compiled
+            // installer independently checks these bounds against the native
+            // checkpoint before publishing either image.
+            break :repaired try state.withMissingNativeBounds(alloc, expected_range);
+        } else null;
+        defer if (repaired) |bytes| alloc.free(bytes);
         const identity_namespace = tableIdentityNamespaceForRangeId(
             catalog_contract.table_id,
             catalog_contract.range,
@@ -24156,6 +24312,13 @@ pub const ProvisionedTableWriteSource = struct {
             .projection_store = projection_store,
             .expected_applied_index = expected_applied_index,
             .import_origin = import_origin,
+            .raft_bounds = if (raft_transfer) .{ .start = expected_range.start, .end = expected_range.end } else null,
+            .quepaxa_enrollment = if (quepaxa_witness) |witness| .{
+                .range_start = expected_range.start,
+                .range_end = expected_range.end,
+                .witness = witness.encoded,
+                .committed_term = witness.committed_term,
+            } else null,
             .path = path,
             .table_name = table_name,
             .group_id = group_id,
@@ -24167,7 +24330,7 @@ pub const ProvisionedTableWriteSource = struct {
             },
             .schema_json = catalog_contract.schema_json,
             .indexes_json = catalog_contract.indexes_json,
-            .encoded_snapshot = encoded,
+            .encoded_snapshot = repaired orelse encoded,
         });
         defer prepared.deinit();
 
@@ -24429,7 +24592,7 @@ pub const ProvisionedTableWriteSource = struct {
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnBeginGroupLocalWithPreDecisionContext(alloc, group_id, table_name, txn_id, begin_timestamp, topology_epoch, retain_terminal, participants, context);
         };
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, .{
                 .transaction = .{ .begin = .{
                     .ordinary_producer = context.source_producer == .ordinary,
@@ -24552,7 +24715,7 @@ pub const ProvisionedTableWriteSource = struct {
             const deadline = self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse self.catalog.budget(null).nowNs() +| std.time.ns_per_s * 5;
             // A gated Raft writer prepares outside catalog admission. The
             // DataServer reacquires this exact route fence after inference.
-            if (req.commit_requires != .direct_enrichments or self.raft_batcher == null)
+            if (req.commit_requires != .direct_enrichments or self.replicated_batcher == null)
                 guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
         }
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
@@ -24572,7 +24735,7 @@ pub const ProvisionedTableWriteSource = struct {
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnPrepareGroupLocalWithPreDecisionContext(alloc, group_id, table_name, txn_id, topology_epoch, req, context);
         };
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req.asBatch(txn_id, topology_epoch), context);
             return {};
         }
@@ -24666,7 +24829,7 @@ pub const ProvisionedTableWriteSource = struct {
             const native = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return native.txnResolveGroupLocalWithRequest(alloc, group_id, table_name, request, cancellation);
         };
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             // Resolution is idempotent and may arrive through a stale hosted
             // route after leadership changes. Use the same leader-aware Raft
             // dispatcher as begin/prepare; the transaction ID and replicated
@@ -24827,7 +24990,7 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse
+        const batcher = self.replicated_batcher orelse
             return try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
         return try batcher.txnStatusGroup(alloc, group_id, table_name, txn_id);
     }
@@ -24842,7 +25005,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse {
+        const batcher = self.replicated_batcher orelse {
             const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
             if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
             return status;
@@ -24858,7 +25021,7 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
     ) !?db_mod.types.TxnStatus {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse
+        const batcher = self.replicated_batcher orelse
             return try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
         return try batcher.txnStatusGroupLocal(alloc, group_id, table_name, txn_id);
     }
@@ -24873,7 +25036,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?db_mod.types.TxnStatus {
         if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const batcher = self.raft_batcher orelse {
+        const batcher = self.replicated_batcher orelse {
             const status = try txnStatusGroupLocal(ptr, alloc, group_id, table_name, txn_id);
             if (platform_time.monotonicNs() >= deadline_ns) return error.Timeout;
             return status;
@@ -24891,7 +25054,7 @@ pub const ProvisionedTableWriteSource = struct {
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
-        if (self.raft_batcher) |batcher| {
+        if (self.replicated_batcher) |batcher| {
             try batcher.batchGroupLocal(alloc, group_id, table_name, .{
                 .sync_level = .write,
                 .transaction = .{ .acknowledge = .{ .txn_id = txn_id, .participant = participant } },
@@ -26899,6 +27062,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .sql_maintenance_group_local = sqlMaintenanceGroupLocal,
                 .graph_metric_maintenance_group_local = graphMetricMaintenanceGroupLocal,
                 .resolver_operation_group_local = resolverOperationGroupLocal,
+                .request_table_index_structural_reconcile = requestIndexReconcile,
                 .accept_committed_index_mutation = acceptCommittedIndexMutation,
                 .commit_transaction = commitTransaction,
                 .commit_transaction_with_cancellation = commitTransactionWithCancellation,
@@ -27383,17 +27547,22 @@ pub const HostedProvisionedTableWriteSource = struct {
         alloc: std.mem.Allocator,
         table_name: []const u8,
         index_name: []const u8,
-        index_json: []const u8,
+        _: []const u8,
+    ) !?void {
+        return try requestIndexReconcile(ptr, alloc, table_name, index_name);
+    }
+
+    fn requestIndexReconcile(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        table_name: []const u8,
+        index_name: []const u8,
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const hosted_cache = try hostedManagedDbCacheForRoot(self.replica_root_dir);
-        const control_plane = try self.persistentIndexControlPlane(hosted_cache);
-        // Legacy/local callers have no authoritative catalog receipt. They
-        // may request convergence, but cannot supersede an exact committed
-        // activation owned through acceptCommittedIndexMutation.
+        const cache = try hostedManagedDbCacheForRoot(self.replica_root_dir);
+        const control_plane = try self.persistentIndexControlPlane(cache);
+        // A convergence hint cannot supersede an exact committed mutation.
         try control_plane.enqueueTableIndexStructuralReconcile(table_name, index_name);
-        _ = index_json;
-        _ = alloc;
         return {};
     }
 
@@ -27463,14 +27632,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         table_name: []const u8,
         index_name: []const u8,
     ) !?void {
-        const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
-        const hosted_cache = try hostedManagedDbCacheForRoot(self.replica_root_dir);
-        const control_plane = try self.persistentIndexControlPlane(hosted_cache);
-        // Without a receipt this is only a convergence hint. Public catalog
-        // mutations use acceptCommittedIndexMutation and carry exact ordering.
-        try control_plane.enqueueTableIndexStructuralReconcile(table_name, index_name);
-        _ = alloc;
-        return {};
+        return try requestIndexReconcile(ptr, alloc, table_name, index_name);
     }
 
     fn activateRangeTrackingHosted(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
@@ -35735,7 +35897,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
             fixture.allow_admin = false;
             fixture.stopped.store(false, .release);
-            _ = source.withRaftBatcher(.{ .ptr = &fixture, .vtable = &.{ .batch_group = Fixture.batch, .batch_group_local = Fixture.batch } });
+            _ = source.withReplicatedBatcher(.{ .ptr = &fixture, .vtable = &.{ .batch_group = Fixture.batch, .batch_group_local = Fixture.batch } });
             try std.testing.expectError(error.Canceled, source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, token));
             fixture.stopped.store(false, .release);
             var native_req = req;
@@ -35784,20 +35946,20 @@ fn consumerTests() type {
                 try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{req}, .write, .none)) == null);
                 var routed_source = ProvisionedTableWriteSource.init("unused-native-fast-path", catalog.source());
                 defer routed_source.deinit();
-                _ = routed_source.withRaftBatcher(.{ .ptr = &effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
-                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{req}, .write, .none)) == null);
+                _ = routed_source.withReplicatedBatcher(.{ .ptr = &effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
+                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{req}, .write, .none)) == null);
                 var captured = req;
                 captured.sql_persistence = descriptor;
                 try std.testing.expect((try local_source.commitSingleGroupBatch(std.testing.allocator, &.{captured}, .write, .none)) == null);
-                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{captured}, .write, .none)) == null);
+                try std.testing.expect((try routed_source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{captured}, .write, .none)) == null);
                 try std.testing.expectEqual(@as(usize, 0), effects.calls);
                 try std.testing.expect(catalog.calls >= 2);
             }
             var ordinary_effects: Effects = .{};
             var ordinary = ProvisionedTableWriteSource.init("unused-native-fast-path", ProvisionedWriteCoalesceTestCatalog.iface());
             defer ordinary.deinit();
-            _ = ordinary.withRaftBatcher(.{ .ptr = &ordinary_effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
-            const result = (try ordinary.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }}, .write, .none)) orelse return error.TestUnexpectedResult;
+            _ = ordinary.withReplicatedBatcher(.{ .ptr = &ordinary_effects, .vtable = &.{ .batch_group = Effects.group, .batch_group_routed_with_cancellation = Effects.routed, .batch_group_local = Effects.group } });
+            const result = (try ordinary.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{ .table_name = "docs", .writes = &.{.{ .key = "doc:a", .value = "{}" }} }}, .write, .none)) orelse return error.TestUnexpectedResult;
             try std.testing.expect(result == .committed);
             try std.testing.expectEqual(@as(usize, 1), ordinary_effects.calls);
         }
@@ -35852,7 +36014,7 @@ fn consumerTests() type {
             var capture: Capture = .{};
             var source = ProvisionedTableWriteSource.init("unused", ProvisionedWriteCoalesceTestCatalog.iface());
             defer source.deinit();
-            _ = source.withRaftBatcher(.{
+            _ = source.withReplicatedBatcher(.{
                 .ptr = &capture,
                 .vtable = &.{
                     .batch_group = Capture.batchGroup,
@@ -35871,20 +36033,20 @@ fn consumerTests() type {
                     },
                 }},
             };
-            const graph = (try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{graph_request}, .write, .none)) orelse return error.TestUnexpectedResult;
+            const graph = (try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{graph_request}, .write, .none)) orelse return error.TestUnexpectedResult;
             try std.testing.expect(graph == .committed);
             try std.testing.expectEqual(@as(usize, 1), capture.calls);
             try std.testing.expectEqual(@as(usize, 1), capture.transforms);
 
             var protected = graph_request;
             protected.row_policy_principal_proof = "must-not-drop";
-            try std.testing.expect((try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
             protected = graph_request;
             protected.schema_version = 1;
-            try std.testing.expect((try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
             protected = graph_request;
             protected.restore_staging_plan_id = @splat(1);
-            try std.testing.expect((try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
+            try std.testing.expect((try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{protected}, .write, .none)) == null);
             var local = ProvisionedTableWriteSource.init("unused", ProvisionedWriteCoalesceTestCatalog.iface());
             defer local.deinit();
             const handoff: @import("antfly_local_sources").storage_document_revision_reservation.Handoff = .{ .scope = .{
@@ -35931,7 +36093,7 @@ fn consumerTests() type {
             try std.testing.expect(seeded == .committed);
             try std.testing.expectEqual(1, seed.reports);
 
-            const ordinary = (try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
+            const ordinary = (try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
                 .table_name = "docs",
                 .transforms = &.{.{
                     .key = "doc:a",
@@ -35943,7 +36105,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), capture.transforms);
             capture.expected_transforms = 0;
             for ([_]db_mod.types.CommitRequires{ .direct_enrichments, .none }) |requirement| {
-                _ = try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
+                _ = try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
                     .table_name = "docs",
                     .commit_requires = requirement,
                     .writes = &.{.{ .key = "doc:a", .value = "{}" }},
@@ -35951,7 +36113,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(requirement, capture.requirement.?);
             }
             const before_empty = capture.calls;
-            _ = try source.commitSingleGroupTransactionViaRaftBatcher(std.testing.allocator, &.{.{
+            _ = try source.commitSingleGroupTransactionViaReplicatedBatcher(std.testing.allocator, &.{.{
                 .table_name = "docs",
                 .commit_requires = .direct_enrichments,
             }}, .write, .none);
@@ -36034,7 +36196,7 @@ fn consumerTests() type {
             var source = ProvisionedTableWriteSource.init("unused", Catalog.iface());
             defer source.deinit();
             var batcher = Batcher{ .failures_remaining = 2 };
-            _ = source.withRaftBatcher(.{
+            _ = source.withReplicatedBatcher(.{
                 .ptr = &batcher,
                 .vtable = &.{
                     .batch_group = Batcher.batchGroup,
@@ -36696,7 +36858,7 @@ fn consumerTests() type {
                 .failed_group_id = 7002,
                 .failure = error.LeaderUnavailable,
             };
-            _ = source.withRaftBatcher(.{
+            _ = source.withReplicatedBatcher(.{
                 .ptr = &capture,
                 .vtable = &.{
                     .batch_group = Capture.batchGroup,
@@ -38051,11 +38213,23 @@ fn consumerTests() type {
             source.endGroupOperation("docs", 7001);
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
 
+            // Already committed entries must drain behind a queued table
+            // reservation even while it fences fresh client proposals.
+            try std.testing.expect(!source.tryBeginTableRequest("docs"));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
+            source.endGroupOperation("docs", 7001);
             source.beginReservedStructuralReconcileActivity("docs");
             try std.testing.expect(source.tryBeginGroupRefreshActivity("docs", 7001) == null);
             // The reconcile owner uses the explicitly read-compatible path to advance
             // one bounded shard quantum while its table reservation remains active.
             try std.testing.expect(source.tryBeginReadCompatibleGroupOperation("docs", 7001, @src().fn_name));
+            try std.testing.expect(!source.tryBeginReplicatedApplyOperation("docs", 7001, null));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7002, null));
+            source.endGroupOperation("docs", 7002);
+            source.endGroupOperation("docs", 7001);
+            // The same shard resumes before the table opens for new proposals.
+            try std.testing.expect(!source.tryBeginTableRequest("docs"));
+            try std.testing.expect(source.tryBeginReplicatedApplyOperation("docs", 7001, null));
             source.endGroupOperation("docs", 7001);
             source.endStructuralReconcileActivity("docs");
 
@@ -39529,7 +39703,7 @@ fn consumerTests() type {
 
             var plan = (try source.captureStructuralReconcilePlan(alloc, "docs")) orelse return error.TestUnexpectedResult;
             defer plan.deinit(alloc);
-            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent("docs", &plan)));
+            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent(alloc, "docs", &plan)));
         }
 
         test "structural reconcile production topology fence rejects ranges added after capture" {
@@ -39543,7 +39717,7 @@ fn consumerTests() type {
 
             var plan = (try source.captureStructuralReconcilePlan(alloc, "docs")) orelse return error.TestUnexpectedResult;
             defer plan.deinit(alloc);
-            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent("docs", &plan)));
+            try std.testing.expect(!(try source.structuralReconcilePlanStillCurrent(alloc, "docs", &plan)));
             try std.testing.expectEqual(@as(u32, 1), catalog.validation_calls.load(.monotonic));
         }
 
@@ -39560,7 +39734,7 @@ fn consumerTests() type {
             defer plan.deinit(alloc);
             try std.testing.expectError(
                 error.CatalogPublicationFenceUnavailable,
-                source.structuralReconcilePlanStillCurrent("docs", &plan),
+                source.structuralReconcilePlanStillCurrent(alloc, "docs", &plan),
             );
         }
 
@@ -41072,7 +41246,7 @@ fn consumerTests() type {
                 var source = ProvisionedTableWriteSource.init("unused", table_catalog.emptyCatalogSource());
                 defer source.deinit();
                 var probe = Probe{ .source = &source, .cancel = cancel };
-                _ = source.withRaftBatcher(.{ .ptr = &probe, .vtable = &.{
+                _ = source.withReplicatedBatcher(.{ .ptr = &probe, .vtable = &.{
                     .batch_group = Probe.batch,
                     .batch_group_local = Probe.batch,
                 } });
@@ -43191,13 +43365,13 @@ fn implementationTests() type {
             defer source.deinit();
             try std.testing.expect(!source.source().supports_sql_range_guards);
             try std.testing.expectError(error.SqlRangeTrackingRequired, source.source().activateRangeTracking(std.testing.allocator, "docs", .{}));
-            _ = source.withRaftBatcher(.{ .ptr = &capture, .vtable = &.{
+            _ = source.withReplicatedBatcher(.{ .ptr = &capture, .vtable = &.{
                 .batch_group = Capture.unexpected,
                 .batch_group_local = Capture.unexpected,
             } });
             try std.testing.expect(!source.source().supports_sql_range_guards);
             try std.testing.expectError(error.SqlRangeTrackingRequired, source.source().activateRangeTracking(std.testing.allocator, "docs", .{}));
-            _ = source.withRaftBatcher(.{ .ptr = &capture, .vtable = &.{
+            _ = source.withReplicatedBatcher(.{ .ptr = &capture, .vtable = &.{
                 .batch_group = Capture.unexpected,
                 .batch_group_routed_with_cancellation = Capture.routed,
                 .batch_group_local = Capture.unexpected,
@@ -43210,7 +43384,7 @@ fn implementationTests() type {
             // Lite has no data-Raft proposal. Its direct owner can still make
             // the same durable activation under the catalog/table cutover
             // admission, and only that source advertises guarded SQL.
-            _ = source.withRaftBatcher(null);
+            _ = source.withReplicatedBatcher(null);
             _ = source.withLocalWriteSource(.{ .ptr = &capture, .vtable = &.{ .batch = undefined, .batch_group_local = Capture.local } });
             try std.testing.expect(!source.source().supports_sql_range_guards);
             _ = source.withStandaloneSqlRangeGuards(true);
@@ -46699,7 +46873,7 @@ fn implementationTests() type {
             const native = @import("../metadata/native_source_delivery.zig");
             const admission = @import("antfly_local_sources").api_local_table_writes.source_admission;
             const control = @import("../metadata/source_control.zig");
-            const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+            const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
             const Context = struct {
                 cancellation: db_mod.types.CancellationToken = .none,
                 pub fn ensureActive(_: @This()) !void {}
@@ -47142,7 +47316,7 @@ fn implementationTests() type {
         test "native history consumer control adapter recovers metadata and root after lost progress replies" {
             const root_adapter = @import("../metadata/native_changefeed_root.zig");
             const control = @import("../metadata/changefeed_control.zig");
-            const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+            const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
             const Table = @import("../metadata/domain.zig").TableRecord;
             const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
             const Harness = struct {
@@ -55280,7 +55454,7 @@ fn implementationTests() type {
             };
 
             var raft_capture = RaftCapture.State{};
-            _ = outer_source.withRaftBatcher(.{
+            _ = outer_source.withReplicatedBatcher(.{
                 .ptr = &raft_capture,
                 .vtable = &.{
                     .batch_group = RaftCapture.batchGroup,

@@ -39,7 +39,7 @@ pub const Registry = struct {
     actor: registry.Actor = .{ .session_user = .bootstrap, .credential = "" },
     database_id: u64,
     native_admin: bool = false,
-    graph_admission: ?transactions.ExternalPreparationSeal = null,
+    stateless_admission: ?transactions.ExternalPreparationSeal = null,
     // A head is an admission window, not an equality precondition. Reuse it
     // across this bounded controller pass instead of adding a quorum read for
     // every phase. Durable CAS still fences the exact job revision.
@@ -72,24 +72,13 @@ pub const Registry = struct {
         try cohort.bindPublication(a, transaction, bindings);
     }
 
-    fn historyTransport(self: *@This(), fallback: *@import("../../table_router.zig").CatalogBackedGroupRouter) !@import("../../hosted_completion.zig").Hosted {
-        const server = self.server;
-        fallback.* = @import("../../table_router.zig").CatalogBackedGroupRouter.init(server.catalogSource(), server.localSessionNodeId());
-        return .{
-            .catalog = server.catalogSource(),
-            .router = server.cfg.session_router orelse fallback.router(),
-            .executor = server.cfg.session_executor orelse return error.ChangefeedCapabilityUnsupported,
-            .secret = server.cfg.internal_service_secret,
-            .issuer = server.cfg.internal_service_issuer,
-        };
+    fn historyCoordinator(self: *@This()) !@import("../../completion_admission.zig").Coordinator {
+        return self.server.cfg.routed_history orelse error.ChangefeedCapabilityUnsupported;
     }
 
     fn bindHistory(self: *@This(), a: A, cut: registry.Snapshot, transaction_id: [16]u8, begin_timestamp: u64, cohort: *distributed.ExternalPreparation) !void {
         if (cut.standalone or self.server.cfg.native_history_owner == null or cohort.manifest.len == 0) return;
-        var fallback: @import("../../table_router.zig").CatalogBackedGroupRouter = undefined;
-        var transport = try self.historyTransport(&fallback);
-        var coordinator = transport.coordinator();
-        if (self.server.cfg.routed_history_owner) |owner| coordinator.owners = owner;
+        const coordinator = try self.historyCoordinator();
         try cohort.bindHistory(a, coordinator, transaction_id, begin_timestamp, self.publicationContext());
     }
 
@@ -97,9 +86,7 @@ pub const Registry = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         var context = try self.publicationContext().platformDeadline();
         if (deadline) |limit| context.deadline_ns = @min(context.deadline_ns orelse limit, limit);
-        var fallback: @import("../../table_router.zig").CatalogBackedGroupRouter = undefined;
-        var transport = try self.historyTransport(&fallback);
-        const recovery = transport.coordinator().recovery;
+        const recovery = (try self.historyCoordinator()).recovery;
         const fence = if (request.transaction.? == .publish_completion) blk: {
             const owner = member.routed_owner orelse return error.InvalidParticipant;
             var budget = recovery.catalog.budget(null);
@@ -118,9 +105,7 @@ pub const Registry = struct {
         const decision = record.decision orelse return error.InvalidPreparedTransactionPhase;
         if (record.phase != .resolved or decision.status != .committed or record.resolutions != record.mask())
             return error.InvalidPreparedTransactionPhase;
-        var fallback: @import("../../table_router.zig").CatalogBackedGroupRouter = undefined;
-        var transport = try self.historyTransport(&fallback);
-        return transport.coordinator().recovery.publishExternal(a, admission, decision.version, self.publicationContext());
+        return (try self.historyCoordinator()).recovery.publishExternal(a, admission, decision.version, self.publicationContext());
     }
 
     fn reserveCapture(raw: *anyopaque, a: A, part: registry.Participant, request: Publication.Capacity.Request) anyerror!Publication.Proofs.CapacityReceipt {
@@ -188,7 +173,14 @@ pub const Registry = struct {
             private.sql_command_fence = null;
         }
         try private.ensureActive();
-        const bytes = try self.server.source.systemCatalog(a, private, .{ .sql_prepared_mutate = request });
+        const bytes = self.server.source.systemCatalog(a, private, .{ .sql_prepared_mutate = request }) catch |err| observe: {
+            if (err != error.MetadataMutationOutcomeUnknown) return err;
+            // The operation row can already be gone after a successful
+            // handoff. Read the journal for this exact nonce and command
+            // while the caller still has budget to observe it.
+            private.ensureActive() catch return err;
+            break :observe self.server.source.systemCatalog(a, private, .{ .sql_prepared_outcome = request }) catch return err;
+        };
         defer a.free(bytes);
         const outcome = (try std.json.parseFromSliceLeaky(?registry.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
         _ = try outcome.result();
@@ -204,8 +196,8 @@ pub const Registry = struct {
 
     fn admit(raw: *anyopaque, a: A, identity: registry.Identity, participants: []const registry.Participant) anyerror!registry.Record {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        const sealed = if (identity.kind == .graph_commit)
-            self.graph_admission orelse return error.InvalidTransactionSessionRecord
+        const sealed = if (identity.kind == .graph_commit or identity.kind == .relational_activation)
+            self.stateless_admission orelse return error.InvalidTransactionSessionRecord
         else session: {
             // SQL admission must match the plan committed in the local session.
             const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id)) orelse return error.InvalidTransactionSessionRecord;
@@ -1170,7 +1162,9 @@ pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../s
 /// Each advancement compares the durable revision and checks the native
 /// participant owner, including when QuePaxa data workers race on the same work.
 pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
-    if (!canRunMaintenance(server)) return;
+    const general_maintenance = canRunMaintenance(server);
+    const graph_resolver = if (server.mutationBackgroundExecutionPermitted()) server.cfg.dag_source_resolver else null;
+    if (!general_maintenance and graph_resolver == null) return;
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
@@ -1186,6 +1180,19 @@ pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
     source.database_id = record.identity.database_id;
     const now_ns = time.realtimeNs();
     if ((record.phase == .preparing or record.phase == .prepared) and registry.recoveryDecision(record, now_ns) == null) return;
+    if (record.identity.kind == .graph_commit) {
+        const resolver = graph_resolver orelse return;
+        // Select the same source group on every contender. Its current owner
+        // wakes delivery, while the registry revision and exact decision fence
+        // every durable step across a work handoff.
+        const source_member = for (record.participants) |member| {
+            if (member.dag) |dag| if (dag.capturesSource()) break member;
+        } else return error.InvalidCatalogRecord;
+        if (resolver.may_schedule) |may_schedule| {
+            if (!try may_schedule(resolver.ptr, source_member.route.route.group_id)) return;
+        }
+        source.context.deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s;
+    } else if (!general_maintenance) return;
     if (record.identity.kind != .named) if (record.identity.lock_scope) |ref| {
         // An exact live command lease still owns its private completion.
         // Named prepared decisions can be resolved independently of that scope.
@@ -1256,7 +1263,10 @@ pub fn commitGraphMutation(
     const catalog = server.catalogSource();
     const deadline = catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
     try context.ensureActive();
-    var routes = try catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline);
+    var routes = catalog_mod.RoutingSession.initForRoute(a, catalog, tables[0].table_name, .table, deadline) catch |err| switch (err) {
+        error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout => return error.PreDispatchDecisionAdmissionUnavailable,
+        else => return err,
+    };
     defer routes.deinit();
     var route_budget = catalog.budget(deadline);
     route_budget.cancellation = context.cancellation;
@@ -1285,17 +1295,86 @@ pub fn commitGraphMutation(
     } else return null;
 
     const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
+    return commitStateless(server, scratch, context, actor, tables, sync, id, &cohort, .graph_commit);
+}
+
+/// This entry point is exclusive to the internal activation worker. Only a
+/// page checkpoint plus its predicates and integrity effects can use it.
+pub fn commitActivationPage(server: *http.ApiHttpServer, a: A, context: local.api_operation.RequestContext, tables: []const distributed.TableCommitRequest) !?distributed.CommitOutcome {
+    try context.ensureActive();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const bound = try scratch.dupe(distributed.TableCommitRequest, tables);
+    try bindActivationPage(bound);
+    var id: [16]u8 = undefined;
+    try server.embedding_provider_runtime.io.randomSecure(&id);
+    var cohort = try distributed.ExternalPreparation.init(scratch, server.catalogSource(), bound);
+    defer cohort.deinit(scratch);
+    try context.ensureActive();
+    return commitStateless(server, scratch, context, .{ .session_user = .bootstrap, .credential = "" }, bound, .write, id, &cohort, .relational_activation);
+}
+
+fn bindActivationPage(tables: []distributed.TableCommitRequest) !void {
+    var sources: usize = 0;
+    for (tables) |*table| {
+        // The registry checks schema_version against the target definition
+        // even while the previous read schema remains installed. Participants
+        // independently check the relational generation and page predicates.
+        const version = table.relational_schema_version orelse return error.InvalidConstraintActivation;
+        if (table.schema_version) |prior| if (prior != version) return error.CatalogGenerationChanged;
+        table.schema_version = version;
+        if (table.relational_activation != null) sources += 1;
+        if (table.sql_persistence) |descriptor| try descriptor.requireConnectionOwner(null);
+        if (table.writes.len != 0 or table.deletes.len != 0 or table.transforms.len != 0 or
+            table.graph_writes.len != 0 or table.graph_deletes.len != 0 or table.dag_owners.len != 0 or
+            table.relational_repair or table.relational_retirement != null or table.relational_index_maintenance != null or
+            table.restore_staging_scope != null or table.restore_staging_plan_id != null or
+            table.trigger_receipts.len != 0 or table.source_admission != null or table.document_revision_handoffs.len != 0)
+            return error.InvalidConstraintActivation;
+    }
+    if (sources != 1) return error.InvalidConstraintActivation;
+}
+
+test "distributed txn activation pins every schema version and refuses unrelated mutations" {
+    var requests = [_]distributed.TableCommitRequest{
+        .{ .table_name = "child", .relational_schema_version = 3, .relational_activation = .{ .routing_key = "", .expected = null, .next = "next" } },
+        .{ .table_name = "parent", .relational_schema_version = 2 },
+    };
+    try bindActivationPage(&requests);
+    try std.testing.expectEqual(@as(?u32, 3), requests[0].schema_version);
+    try std.testing.expectEqual(@as(?u32, 2), requests[1].schema_version);
+    requests[1].deletes = &.{"forbidden"};
+    try std.testing.expectError(error.InvalidConstraintActivation, bindActivationPage(&requests));
+    requests[1].deletes = &.{};
+    requests[1].relational_schema_version = 4;
+    try std.testing.expectError(error.CatalogGenerationChanged, bindActivationPage(&requests));
+    requests[1].relational_schema_version = null;
+    try std.testing.expectError(error.InvalidConstraintActivation, bindActivationPage(&requests));
+}
+
+fn commitStateless(
+    server: *http.ApiHttpServer,
+    scratch: A,
+    context: local.api_operation.RequestContext,
+    actor: registry.Actor,
+    tables: []const distributed.TableCommitRequest,
+    sync: local.storage_db_types.SyncLevel,
+    id: [16]u8,
+    cohort: *distributed.ExternalPreparation,
+    kind: registry.Kind,
+) !?distributed.CommitOutcome {
     var source: Registry = .{ .server = server, .context = context, .database_id = 1, .actor = actor };
     const cut = try source.snapshot(scratch, .{ .operation = id });
     if (cut.records.len != 0 or cut.receipts.len != 0) return error.PreDispatchDecisionAdmissionUnavailable;
-    try source.bindPublication(scratch, cut, id, &cohort);
+    if (kind == .graph_commit) try source.bindPublication(scratch, cut, id, cohort);
     for (cohort.manifest) |part| if (part.publication_capture != null) return error.GraphConstraintNotReady;
     const time = @import("antfly_platform").time;
     const now = time.realtimeNs();
     const encoded = try transactions.encodeExecutionPlan(scratch, tables);
     const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);
     const identity: registry.Identity = .{
-        .kind = .graph_commit,
+        .kind = kind,
         .commit_sync_level = if (sync == .propose) .write else sync,
         .gid = "",
         .database_id = source.database_id,
@@ -1308,14 +1387,15 @@ pub fn commitGraphMutation(
         .plan_digest = try registry.planDigest(encoded),
         .manifest_digest = try registry.manifestDigest(scratch, cohort.manifest, incarnation),
     };
-    source.graph_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
+    source.stateless_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
     var transport: ParticipantTransport = undefined;
     try transport.init(server);
     const worker = transport.worker();
     const authority = source.authority();
     const normalized = try context.platformDeadline();
     const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
-    _ = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
+    const prepared = cohort.prepare(scratch, worker, authority, identity, options) catch |err| {
+        std.log.debug("Stateless transaction preparation failed err={s}", .{@errorName(err)});
         // Abort only a still-undecided preparation. A lost metadata response
         // may already have made PREPARED irrevocably commit-bound.
         const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
@@ -1325,13 +1405,27 @@ pub fn commitGraphMutation(
         // abort alone leaves an immediately following reparent blocked until
         // the next recovery sweep. Failed deliveries remain in the registry.
         _ = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |delivery_err| {
-            std.log.warn("DAG abort delivery deferred err={s}", .{@errorName(delivery_err)});
+            std.log.warn("Stateless abort delivery deferred err={s}", .{@errorName(delivery_err)});
         };
-        return if (err == error.IntentConflict) error.GraphConstraintBusy else err;
+        return if (kind == .graph_commit and err == error.IntentConflict) error.GraphConstraintBusy else err;
     };
-    const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch {
-        const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
-        if (pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
+    const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |err| {
+        std.log.debug("Stateless transaction delivery failed err={s}", .{@errorName(err)});
+        const observed = source.snapshot(scratch, .{ .operation = id }) catch return error.CommitDecisionUnknown;
+        Registry.checkRealm(observed, prepared.identity) catch return error.CommitDecisionUnknown;
+        if (observed.records.len == 0) {
+            // A prepared auto-commit record can only be removed by the
+            // committed handoff in this incarnation. Keep the response
+            // conservative about visibility because its repair state retired.
+            if (prepared.phase == .prepared and prepared.identity.autoCommit())
+                return error.CommitPropagationIncomplete;
+            return error.CommitDecisionUnknown;
+        }
+        if (observed.records.len != 1) return error.CommitDecisionUnknown;
+        const pending = observed.records[0];
+        const expected_owner = prepared.identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        const observed_owner = pending.identity.owner(scratch) catch return error.CommitDecisionUnknown;
+        if (!expected_owner.eql(observed_owner) or pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
         return error.CommitPropagationIncomplete;
     };
     if (record.phase != .retired or record.decision == null or record.decision.?.status != .committed) return error.CommitDecisionUnknown;
@@ -1344,12 +1438,12 @@ pub fn commitGraphMutation(
 
 pub fn driveGeneratedGraphPublication(server: *http.ApiHttpServer, input: @import("../../kernel_abi.zig").GeneratedDagPublicationInput) !bool {
     if (input.authorities) |authorities| {
-        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source orelse return error.InvalidDagDomain, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, authorities);
+        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source orelse return error.InvalidDagDomain, .{ .upload = input.upload, .source_binding_digest = input.source_binding_digest orelse return error.InvalidDagDomain }, input.standby_journal, authorities);
         defer cohort.deinit(input.allocator);
         try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort);
         return true;
     }
-    return resumeGeneratedGraphPublication(server, input.allocator, input.context, input.table, input.transaction, input.upload);
+    return resumeGeneratedGraphPublication(server, input.allocator, input.context, input.table, input.transaction, input.upload, input.standby_journal);
 }
 
 pub fn resumeGeneratedGraphPublication(
@@ -1359,10 +1453,12 @@ pub fn resumeGeneratedGraphPublication(
     table: []const u8,
     transaction: [16]u8,
     upload: local.storage_db_artifact_publication_transport.DagCustody,
+    standby_journal: bool,
 ) !bool {
     var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
     const prior = (try Registry.read(&source, a, transaction)) orelse return false;
-    if (prior.identity.kind != .graph_commit) return error.ExternalTransactionDecisionChanged;
+    if (prior.identity.kind != .graph_commit or prior.journalsGeneratedDagUpload() != standby_journal)
+        return error.ExternalTransactionDecisionChanged;
     var seal: ?local.storage_db_artifact_publication_transport.DagSeal = null;
     var owner: ?local.metadata_catalog_route_contract.CatalogRouteFence = null;
     var authorities: std.ArrayList(distributed.ExternalPreparation.GeneratedAuthority) = .empty;
@@ -1377,7 +1473,7 @@ pub fn resumeGeneratedGraphPublication(
         }
         if (dag.votesAsAuthority()) try authorities.append(a, .{ .route = participant.route, .domains = dag.domains });
     }
-    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, seal orelse return error.ExternalTransactionDecisionChanged, authorities.items);
+    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, seal orelse return error.ExternalTransactionDecisionChanged, standby_journal, authorities.items);
     defer cohort.deinit(a);
     try commitGeneratedGraphPublication(server, a, context, transaction, &cohort);
     return true;
@@ -1426,7 +1522,7 @@ pub fn commitGeneratedGraphPublication(
             .manifest_digest = manifest_digest,
         };
     };
-    source.graph_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = source.actor, .participants = cohort.manifest };
+    source.stateless_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = source.actor, .participants = cohort.manifest };
     if (cut.records.len == 0 or cut.records[0].phase == .preparing) {
         _ = cohort.prepare(a, worker, authority, identity, options) catch |err| {
             if (err == error.GraphCycle or err == error.GraphConstraintRevisionChanged) {

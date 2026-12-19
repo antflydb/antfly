@@ -1281,10 +1281,7 @@ fn AgentTaskProvider(comptime Server: type, comptime Identity: type) type {
 
         fn restoreTask(self: *@This(), alloc: std.mem.Allocator, raw_id: []const u8, cancel_job: bool) !?mcp.tasks.Task {
             const job_id = std.fmt.parseUnsigned(u64, raw_id, 10) catch return null;
-            if (self.identity) |identity| {
-                if (!(try self.server.restoreJobAllowed(alloc, identity, job_id))) return null;
-            }
-            var response = try self.server.handlePublicRestoreJob(job_id, cancel_job);
+            var response = try self.server.handlePublicRestoreJob(job_id, cancel_job, self.identity);
             defer response.deinit(self.server.alloc);
             if (response.status == 404) return null;
             if (response.status < 200 or response.status >= 300) return error.RestoreJobUnavailable;

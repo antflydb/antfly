@@ -1,0 +1,5299 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Retention checks must describe the same file before and after a native scan."""
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import verify_key_retirement_evidence as fleet
+import verify_retained_backup_keys as retention
+from recovery.key_dependency import cohort_identity, snapshot_identity
+
+
+@pytest.fixture
+def native_inventory(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    (root / "manifests").mkdir(parents=True)
+    (root / "blobs" / "sha256").mkdir(parents=True)
+    (tmp_path / "active-policy").write_text("{}")
+    (tmp_path / "manifest.sigset").write_bytes(b"signed")
+    (tmp_path / "catalog").write_text("{}")
+    (tmp_path / "shards").write_text("{}")
+    objects, blobs, reports = [], [], {}
+    for logical_path, role, key in (
+        ("catalog.afe", "catalog", "catalog-recovery"),
+        ("shard-4.afe", "encrypted_shard", "archive-recovery"),
+    ):
+        wire = logical_path.encode()
+        digest = hashlib.sha256(wire).hexdigest()
+        path = root / "blobs" / "sha256" / digest
+        path.write_bytes(wire)
+        objects.append(
+            dict(
+                logical_path=logical_path,
+                role=role,
+                content_sha256=digest,
+                logical_size_bytes=len(wire),
+            )
+        )
+        blobs.append(
+            dict(
+                content_sha256=digest,
+                storage_sha256=digest,
+                stored_size_bytes=len(wire),
+                compression="none",
+            )
+        )
+        reports[path] = dict(
+            format="afe",
+            payload_format="other",
+            cipher="aes256-gcm" if role == "catalog" else "xchacha20-poly1305",
+            envelope_cipher="aes256-gcm",
+            sha256=digest,
+            size_bytes=len(wire),
+            wrapping_key_id=key,
+            stream_id="ab" * 16,
+        )
+    manifest = json.dumps(
+        {
+            "backup_id": "daily",
+            "representation": "portable",
+            "mode": "full",
+            "compatibility": {"storage_engine": "native-encrypted-portable"},
+            "compression": "none",
+            "catalog_sha256": objects[0]["content_sha256"],
+            "shards": [{"group_id": 4, "object_paths": ["shard-4.afe"]}],
+            "objects": objects,
+            "blobs": blobs,
+        }
+    ).encode()
+    digest = hashlib.sha256(manifest).hexdigest()
+    (root / "manifests" / digest).write_bytes(manifest)
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "daily:1",
+                        "format": "native_repository",
+                        "path": root.name,
+                        "sha256": digest,
+                        "policy": "active-policy",
+                        "signature_set": "manifest.sigset",
+                    }
+                ],
+            }
+        )
+    )
+    calls = []
+
+    def native_scan(command, **kwargs):
+        calls.append(command)
+        if command[3] == "verify-manifest":
+            assert command[command.index("--manifest-sha256") + 1] == digest
+            assert (
+                command[command.index("--signature-set") + 1]
+                == tmp_path / "manifest.sigset"
+            )
+            report = dict(
+                manifest_sha256=digest, backup_id="daily", policy_generation=1
+            )
+        else:
+            report = reports[command[command.index("--input") + 1]]
+            expected = (
+                "catalog"
+                if report["wrapping_key_id"] == "catalog-recovery"
+                else "shards"
+            )
+            assert Path(command[command.index("--keyring") + 1]) == tmp_path / expected
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    return inventory, reports, calls, native_scan
+
+
+def native_audit_args(inventory, retiring):
+    args = [
+        str(inventory),
+        "--archive-keyring",
+        str(inventory.parent / "shards"),
+        "--native-catalog-keyring",
+        str(inventory.parent / "catalog"),
+        "--manifest-openssl-library",
+        "/lib/libcrypto.so.3",
+    ]
+    return args if retiring is None else [*args, "--retiring-key", retiring]
+
+
+@pytest.mark.parametrize(
+    "name", ["catalog", "shards", "active-policy", "manifest.sigset"]
+)
+def test_native_rechecks_trust_inputs_after_coverage(
+    native_inventory, monkeypatch, capsys, name
+):
+    inventory, _, _, _ = native_inventory
+    original = retention.reconcile_native_repositories
+
+    def change_after_scan(*args):
+        coverage = original(*args)
+        (inventory.parent / name).write_bytes(b"changed")
+        return coverage
+
+    monkeypatch.setattr(retention, "reconcile_native_repositories", change_after_scan)
+    args = [
+        *native_audit_args(inventory, "retiring"),
+        "--require-complete-native-repositories",
+    ]
+    assert retention.main(args) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert report["copies"][0]["reason"] == "source_changed"
+    assert report["repository_coverage"][0]["status"] == "unverified"
+
+
+def test_pinned_native_repository_reconciles_independently_verified_streams(
+    native_inventory, capsys
+):
+    inventory, reports, _, _ = native_inventory
+    args = [*native_audit_args(inventory, "other"), "--require-key-descriptors"]
+    for index, report in enumerate(reports.values(), 1):
+        report["stream_id"] = f"{index:032x}"
+        report["key_dependency"] = dict(
+            version=1,
+            role="backup_stream",
+            scope="antfly/backup-stream-key/v1",
+            member=report["stream_id"],
+            revision=1,
+            key_reference=report["wrapping_key_id"],
+            key_version=None,
+            cipher=report["envelope_cipher"],
+            recovery="restore_and_read",
+        )
+    assert retention.main(args) == 0
+    copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert copy["status"] == "verified_other_key"
+    assert {row["key_dependency"]["member"] for row in copy["wrappers"]} == {
+        report["stream_id"] for report in reports.values()
+    }
+
+    # Both envelopes still match their individual verifier reports, but the
+    # signed cut must not account for two different objects as one stream.
+    catalog, shard = reports.values()
+    shard["stream_id"] = shard["key_dependency"]["member"] = catalog["stream_id"]
+    assert retention.main(args) == 2
+    rejected = json.loads(capsys.readouterr().out)["copies"][0]
+    assert rejected["status"] == "unverified"
+
+
+@pytest.mark.parametrize(
+    ("retiring", "exit_code"),
+    [("catalog-recovery", 1), ("archive-recovery", 1), ("other", 0)],
+)
+def test_native_backup_audit_checks_signed_manifest_and_every_afe(
+    native_inventory, capsys, retiring, exit_code
+):
+    inventory, _, calls, _ = native_inventory
+    assert retention.main(native_audit_args(inventory, retiring)) == exit_code
+    copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert [command[3] for command in calls] == ["verify-manifest", "verify", "verify"]
+    assert [(item["path"], item["wrapping_key_id"]) for item in copy["wrappers"]] == [
+        ("catalog.afe", "catalog-recovery"),
+        ("shard-4.afe", "archive-recovery"),
+    ]
+    assert copy["manifest_sha256"] == copy["expected_sha256"]
+    assert copy["manifest_policy_generation"] == 1
+    assert all(
+        w["payload_format"] == "other" and w["size_bytes"] > 0 for w in copy["wrappers"]
+    )
+    assert copy["scope"] == "archive_wrapping_keys"
+    assert copy["verified_object_count"] == 2
+    assert [item["role"] for item in copy["wrappers"]] == ["catalog", "encrypted_shard"]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "reason"),
+    [
+        ("complete", 0, None),
+        ("empty_publish_locks", 0, None),
+        ("omitted_manifest", 2, "incomplete_repository_manifests"),
+        ("omitted_blob", 2, "incomplete_repository_blobs"),
+        ("verified_orphan", 1, None),
+        ("unverified_orphan", 2, "incomplete_repository_blobs"),
+        ("changed_during_verification", 2, "repository_contents_changed"),
+        ("changed_publish_lock", 2, "repository_contents_changed"),
+        ("symlink_blob", 2, "invalid_repository_layout"),
+        ("nonempty_publish_lock", 2, "invalid_repository_layout"),
+    ],
+)
+def test_exhaustive_native_repository_audit_requires_every_retained_member(
+    native_inventory, monkeypatch, capsys, scenario, exit_code, reason
+):
+    inventory, reports, _, scan = native_inventory
+    root = inventory.parent / "repo"
+    extra = b"unreferenced archive ciphertext"
+    digest = hashlib.sha256(extra).hexdigest()
+    blob = root / "blobs" / "sha256" / digest
+    if scenario == "omitted_manifest":
+        (root / "manifests" / digest).write_bytes(extra)
+    if scenario == "symlink_blob":
+        linked = inventory.parent / "linked"
+        linked.write_bytes(extra)
+        blob.symlink_to(linked)
+    if scenario == "empty_publish_locks":
+        for directory in (root / "manifests", blob.parent):
+            (directory / f"{digest}.publish.lock").touch()
+    if scenario == "nonempty_publish_lock":
+        blob.with_name(f"{digest}.publish.lock").write_bytes(extra)
+    if scenario == "changed_publish_lock":
+        blob.with_name(f"{digest}.publish.lock").touch()
+    if scenario in ("omitted_blob", "verified_orphan", "unverified_orphan"):
+        blob.write_bytes(extra)
+    if scenario in ("verified_orphan", "unverified_orphan"):
+        entries = json.loads(inventory.read_text())
+        entries["copies"].append(
+            dict(
+                ref="orphan",
+                format="afe",
+                path=str(blob.relative_to(inventory.parent)),
+                sha256=digest,
+            )
+        )
+        inventory.write_text(json.dumps(entries))
+        if scenario == "verified_orphan":
+            reports[blob] = dict(
+                format="afe",
+                payload_format="other",
+                sha256=digest,
+                size_bytes=len(extra),
+                cipher="xchacha20-poly1305",
+                envelope_cipher="aes256-gcm",
+                wrapping_key_id="retiring",
+                stream_id="ab" * 16,
+            )
+
+    def verify(command, **kwargs):
+        if scenario == "unverified_orphan" and blob in command:
+            raise subprocess.CalledProcessError(1, command)
+        reply = scan(command, **kwargs)
+        if (
+            scenario == "changed_during_verification"
+            and command[3] == "verify-manifest"
+        ):
+            blob.write_bytes(extra)
+        if scenario == "changed_publish_lock" and command[3] == "verify-manifest":
+            blob.with_name(f"{digest}.publish.lock").write_bytes(extra)
+        return reply
+
+    monkeypatch.setattr(retention.subprocess, "run", verify)
+    assert (
+        retention.main(
+            [
+                *native_audit_args(inventory, "retiring"),
+                "--require-complete-native-repositories",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)
+    (coverage,) = result["repository_coverage"]
+    assert coverage["path"] == str(root)
+    if reason is None:
+        assert coverage["status"] == "verified"
+        assert coverage["manifest_count"] == 1
+        assert coverage["blob_count"] == (3 if scenario == "verified_orphan" else 2)
+    else:
+        assert coverage["status"] == "unverified"
+        assert coverage["reason"] == reason
+    assert result["copies"][0]["status"] == "verified_other_key"
+    if scenario == "verified_orphan":
+        assert result["copies"][1]["status"] == "requires_key"
+
+
+PROTECTED_STORES = (
+    "api-transaction-sessions",
+    "api-transaction-sessions.restore-stage-2a-F",
+    "data-apply-store",
+    "metadata/metadata-apply-store",
+    "data-apply-groups/group-1",
+    "group-1/node-4/wal",
+    "wal.restore-stage-f-1",
+    "group-1/table-db.restore-stage-1-f",
+    "group-1/table-db.restore-stage-2-a/change_journal",
+)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "reason"),
+    [
+        ("complete", 0, None),
+        ("historical", 1, None),
+        ("omitted", 2, "incomplete_directory_envelopes"),
+        ("missing_enrolled", 2, "incomplete_directory_envelopes"),
+        ("missing_archive", 2, "incomplete_directory_envelopes"),
+        ("missing_raft_wal", 2, "incomplete_directory_envelopes"),
+        *((store, 2, "incomplete_directory_envelopes") for store in PROTECTED_STORES),
+        ("duplicate", 2, "incomplete_directory_envelopes"),
+        ("changed", 2, "directory_envelope_contents_changed"),
+        ("new_envelope", 2, "directory_envelope_contents_changed"),
+        ("late_rotation", 2, "unverified_directory_envelope"),
+        ("bad_digest", 2, "unverified_directory_envelope"),
+        ("symlink", 2, "invalid_directory_envelope_layout"),
+        ("empty", 2, "empty_directory_envelope_root"),
+        ("aliased_entry", 2, "unexpected_directory_envelope_path"),
+    ],
+)
+def test_directory_envelope_coverage(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, reason
+):
+    root = tmp_path / "replica"
+    group = root / "group-1"
+    primary = group / "table-db"
+    journal = primary / "change_journal"
+    journal.mkdir(parents=True)
+    (group / "table-directory-key.enrolled").touch()
+    first = primary / "directory.key"
+    second = journal / "directory.key"
+    first.write_bytes(b"encrypted primary")
+    second.write_bytes(b"encrypted journal")
+    ring = tmp_path / "keyring"
+    ring.touch()
+    entries = [
+        {
+            "ref": ref,
+            "format": "directory_key",
+            "path": str(path.relative_to(tmp_path)),
+            "owner": ref,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for ref, path in (("primary", first), ("journal", second))
+    ]
+    if scenario == "omitted":
+        entries.pop()
+    # Index WALs inherit protection from the primary.
+    (primary / "index").mkdir()
+    (primary / "index" / "wal.protection").touch()
+    if scenario in PROTECTED_STORES:
+        store = root / scenario
+        store.mkdir(parents=True)
+        (store / "wal.protection").touch()
+    if scenario == "missing_raft_wal":
+        wal = group / "node-4" / "raft-log" / "state-wal"
+        wal.mkdir(parents=True)
+        (wal / "wal.protection").touch()
+    if scenario == "missing_archive":
+        archived = root / "quepaxa-history-archives" / "42-1" / "wal"
+        archived.mkdir(parents=True)
+        (archived / "wal.protection").touch()
+    if scenario == "missing_enrolled":
+        entries.pop()
+        second.unlink()
+    if scenario == "duplicate":
+        entries.append({**entries[1], "ref": "journal-duplicate"})
+    if scenario == "bad_digest":
+        entries[1]["sha256"] = "0" * 64
+    if scenario == "symlink":
+        (group / "follow").symlink_to(tmp_path, target_is_directory=True)
+    if scenario == "empty":
+        root = tmp_path / "wrong-root"
+        root.mkdir()
+    if scenario == "aliased_entry":
+        other = tmp_path / "elsewhere"
+        (other / "deep").mkdir(parents=True)
+        # The copy's spelling normalizes to the actual journal entry but
+        # resolving through a symlink and .. reads a different physical file.
+        alias_outside = tmp_path / "alias"
+        alias_outside.symlink_to(other / "deep", target_is_directory=True)
+        entries[1]["path"] = str(
+            tmp_path
+            / "alias"
+            / ".."
+            / root.name
+            / "group-1"
+            / "table-db"
+            / "change_journal"
+            / "directory.key"
+        )
+        alternate = other / "replica" / "group-1" / "table-db" / "change_journal"
+        alternate.mkdir(parents=True)
+        (alternate / "directory.key").write_bytes(second.read_bytes())
+
+    def verify_envelope(command, **_):
+        requested = Path(command[3])
+        digest = hashlib.sha256(requested.read_bytes()).hexdigest()
+        if requested == first and scenario == "changed":
+            first.write_bytes(b"replacement envelope")
+        if requested == first and scenario == "new_envelope":
+            (group / "directory.key").write_bytes(b"unlisted during audit")
+        report = {
+            "format": "directory_key",
+            "sha256": digest,
+            "store_id": "12" * 16,
+            "wrapping_key_id": "old" if requested == second else "successor",
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=entries)))
+    monkeypatch.setattr(retention.subprocess, "run", verify_envelope)
+    if scenario == "late_rotation":
+        original = retention.reconcile_directory_envelopes
+
+        def rotate(*args):
+            coverage = original(*args)
+            ring.write_bytes(b"new keyring")
+            return coverage
+
+        monkeypatch.setattr(retention, "reconcile_directory_envelopes", rotate)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(ring),
+                "--retiring-key",
+                "old" if scenario == "historical" else "retired",
+                "--directory-envelope-root",
+                str(root),
+            ]
+        )
+        == exit_code
+    )
+    report = json.loads(capsys.readouterr().out)
+    (coverage,) = report["directory_envelope_coverage"]
+    if reason is None:
+        assert coverage["status"] == "verified"
+        assert coverage["envelope_count"] == 2
+    else:
+        assert coverage["status"] == "unverified"
+        assert coverage["reason"] == reason
+    if scenario == "omitted":
+        assert coverage["unlisted_envelopes"] == [
+            "group-1/table-db/change_journal/directory.key"
+        ]
+    if scenario == "missing_raft_wal":
+        assert coverage["missing_enrollment_envelopes"] == [
+            "group-1/node-4/raft-log/state-wal/directory.key"
+        ]
+    if scenario == "missing_archive":
+        assert coverage["missing_enrollment_envelopes"] == [
+            "quepaxa-history-archives/42-1/wal/directory.key"
+        ]
+    if scenario == "missing_enrolled":
+        assert coverage["missing_enrollment_envelopes"] == [
+            "group-1/table-db/change_journal/directory.key"
+        ]
+
+
+@pytest.mark.parametrize("failure", ["signature", "digest", "replacement"])
+def test_native_backup_audit_rejects_incomplete_or_changed_evidence(
+    native_inventory, monkeypatch, capsys, failure
+):
+    inventory, reports, calls, native_scan = native_inventory
+    catalog, shard = reports
+    if failure == "digest":
+        reports[shard]["sha256"] = "0" * 64
+
+    def intervene(command, **kwargs):
+        if failure == "signature" and command[3] == "verify-manifest":
+            raise subprocess.CalledProcessError(1, command)
+        result = native_scan(command, **kwargs)
+        if (
+            failure == "replacement"
+            and command[3] == "verify"
+            and command[command.index("--input") + 1] == shard
+        ):
+            with catalog.open("ab") as file:
+                file.write(b"changed")
+        return result
+
+    monkeypatch.setattr(retention.subprocess, "run", intervene)
+    assert retention.main(native_audit_args(inventory, "archive-recovery")) == 2
+    copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert copy["status"] == "unverified"
+    assert "wrappers" not in copy
+    assert len(calls) == (0 if failure == "signature" else 3)
+
+
+@pytest.mark.parametrize("replace_keyring", [False, True])
+def test_native_reuses_only_unchanged_archive_and_keyring_verification(
+    native_inventory, monkeypatch, capsys, replace_keyring
+):
+    inventory, _, calls, native_scan = native_inventory
+    contents = json.loads(inventory.read_text())
+    contents["copies"].append({**contents["copies"][0], "ref": "daily:2"})
+    inventory.write_text(json.dumps(contents))
+
+    def rotate_recovery_keyring(command, **kwargs):
+        result = native_scan(command, **kwargs)
+        if replace_keyring and len(calls) == 4:
+            (inventory.parent / "shards").write_text('{"rotated":true}')
+        return result
+
+    monkeypatch.setattr(retention.subprocess, "run", rotate_recovery_keyring)
+    assert retention.main(native_audit_args(inventory, "archive-recovery")) == (
+        2 if replace_keyring else 1
+    )
+    copies = json.loads(capsys.readouterr().out)["copies"]
+    if replace_keyring:
+        assert [entry["status"] for entry in copies] == ["unverified", "unverified"]
+    else:
+        assert [entry["status"] for entry in copies] == ["requires_key", "requires_key"]
+    assert [command[3] for command in calls] == [
+        "verify-manifest",
+        "verify",
+        "verify",
+        "verify-manifest",
+    ]
+
+
+def test_native_profiles_bind_each_copy_to_its_policy_and_role_keyrings(
+    native_inventory, monkeypatch, capsys
+):
+    manifest, reports, _, _ = native_inventory
+    root = manifest.parent
+    profile_path = root / "profiles.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "previous": dict(
+                    policy="previous-policy",
+                    catalog_keyring="previous-catalog",
+                    shard_keyring="shards",
+                ),
+                "current": dict(
+                    policy="active-policy",
+                    catalog_keyring="catalog",
+                    shard_keyring="shards",
+                ),
+            }
+        )
+    )
+    for name in ("previous-policy", "previous-catalog"):
+        (root / name).touch()
+    inventory = json.loads(manifest.read_text())
+    copy = inventory["copies"][0]
+    copy.pop("policy")
+    inventory["copies"] = [
+        {**copy, "ref": name, "recovery_profile": name}
+        for name in ("previous", "current", "unknown")
+    ]
+    manifest.write_text(json.dumps(inventory))
+    commands = []
+
+    def scan(command, **kwargs):
+        if command[3] == "verify-manifest":
+            used = command[command.index("--policy") + 1]
+            assert used.parent == root
+            previous = used.name == "previous-policy"
+            report = dict(
+                manifest_sha256=copy["sha256"],
+                backup_id="daily",
+                policy_generation=1 if previous else 2,
+            )
+        else:
+            used = command[command.index("--keyring") + 1]
+            assert used.parent == root
+            report = reports[command[command.index("--input") + 1]]
+        commands.append(used.name)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                *native_audit_args(manifest, "archive-recovery"),
+                "--native-recovery-profiles",
+                str(profile_path),
+            ]
+        )
+        == 2
+    )
+    assert commands == [
+        "previous-policy",
+        "previous-catalog",
+        "shards",
+        "active-policy",
+        "catalog",
+    ]
+    result = json.loads(capsys.readouterr().out)["copies"]
+    assert [entry["manifest_policy_generation"] for entry in result[:2]] == [1, 2]
+    assert result[-1]["reason"] == "missing_recovery_configuration"
+
+
+@pytest.mark.parametrize(
+    "scenario", ["payload", "envelope", "missing_payload", "missing_envelope"]
+)
+def test_native_audit_checks_both_ciphers_across_all_signed_objects(
+    native_inventory, capsys, scenario
+):
+    inventory, reports, _, _ = native_inventory
+    missing_cipher = scenario.startswith("missing")
+    if missing_cipher:
+        reports[next(iter(reports))].pop(
+            "cipher" if scenario == "missing_payload" else "envelope_cipher"
+        )
+    elif scenario == "envelope":
+        for report in reports.values():
+            report["cipher"], report["envelope_cipher"] = (
+                report["envelope_cipher"],
+                report["cipher"],
+            )
+    args = [
+        *native_audit_args(inventory, None),
+        "--retiring-archive-cipher",
+        "xchacha20-poly1305",
+    ]
+    assert retention.main(args) == (2 if missing_cipher else 1)
+    result = json.loads(capsys.readouterr().out)
+    assert result["retiring_archive_ciphers"] == ["xchacha20-poly1305"]
+    copy = result["copies"][0]
+    if missing_cipher:
+        assert copy["reason"] == "archive_cipher_unverified"
+    else:
+        assert copy["status"] == "uses_retiring_archive_cipher"
+        assert copy["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+        for field, source in (
+            ("archive_cipher", "payload"),
+            ("envelope_cipher", "envelope"),
+        ):
+            assert [wrapper[field] for wrapper in copy["wrappers"]] == [
+                "aes256-gcm",
+                "xchacha20-poly1305" if scenario == source else "aes256-gcm",
+            ]
+
+
+@pytest.mark.parametrize("elapsed", [0.9, 1.0, 1.1])
+def test_per_copy_deadline_includes_cleanup_and_cache_publication(monkeypatch, elapsed):
+    now = 10.0
+    sources = {}
+    cache = {}
+
+    def scan(copy, args, verified_sources, blob_reports):
+        nonlocal now
+        verified_sources[copy["ref"]] = ["generation"]
+        blob_reports["blob"] = "authenticated"
+        now += elapsed
+        return {"status": "verified_clear"}
+
+    monkeypatch.setattr(retention, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(retention, "verify", scan)
+    result = retention.verify_with_deadline(
+        {"ref": "scan", "format": "native_repository"},
+        SimpleNamespace(timeout=1),
+        sources,
+        cache,
+    )
+    if elapsed < 1:
+        assert result == {"status": "verified_clear"}
+        assert sources and cache
+    else:
+        assert result == {"status": "unverified", "reason": "verification_timeout"}
+        assert not sources and not cache
+
+
+@pytest.mark.parametrize(
+    ("payload_format", "reason"),
+    [
+        (None, "archive_payload_unverified"),
+        ("unknown_embedded", "archive_payload_unverified"),
+        ("managed_embedded", "managed_inventory_required"),
+    ],
+)
+def test_plain_archive_retirement_requires_non_managed_evidence(
+    tmp_path, monkeypatch, capsys, payload_format, reason
+):
+    archive = tmp_path / "test.afe"
+    archive.write_bytes(b"retained ciphertext")
+    keyring = tmp_path / "keys"
+    keyring.write_text("{}")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[
+                    dict(ref="test", format="afe", path=archive.name, sha256=digest),
+                ],
+            )
+        )
+    )
+    report = dict(
+        format="afe", sha256=digest, stream_id="ab" * 16, wrapping_key_id="outer"
+    )
+    if payload_format is not None:
+        report["payload_format"] = payload_format
+    monkeypatch.setattr(
+        retention.subprocess,
+        "run",
+        lambda command, **kwargs: subprocess.CompletedProcess(
+            command, 0, stdout=json.dumps(report)
+        ),
+    )
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--archive-keyring",
+                str(keyring),
+                "--retiring-key",
+                "inner",
+            ]
+        )
+        == 2
+    )
+    assert json.loads(capsys.readouterr().out)["copies"][0]["reason"] == reason
+
+
+def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_formats(
+    tmp_path, monkeypatch, capsys
+):
+    source = tmp_path / "image"
+    source.write_bytes(b"retained ciphertext")
+    archive_keyring = tmp_path / "archive-keyring"
+    file_keyring = tmp_path / "file-keyring"
+    for keyring in (archive_keyring, file_keyring):
+        keyring.write_text("{}")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = tmp_path / "inventory.json"
+    copy = dict(ref="copy:1", path=source.name, format="afe", sha256=digest)
+    archive = dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm")
+    lite_cipher = {
+        "cipher": "xchacha20-poly1305",
+        "envelope_cipher": "xchacha20-poly1305",
+    }
+
+    directory = dict(
+        format="directory_key",
+        store_id="ab" * 16,
+        sha256=digest,
+        wrapping_key_id="active-key",
+        required_wal_cipher="aes256-gcm",
+    )
+
+    def native_scan(command, **kwargs):
+        if "verify-directory-key" in command:
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(directory))
+        if command[3] == "inspect":
+            report = {
+                "completeness": {"scan_complete": True},
+                "source": {
+                    "format": "lite",
+                    "sha256": digest,
+                    "file_protection": {
+                        "file_id": "ab" * 16,
+                        "wrapping_key_id": "active-key",
+                        **lite_cipher,
+                    },
+                },
+            }
+        else:
+            report = dict(
+                format="afe",
+                payload_format="other",
+                sha256=digest,
+                stream_id="ab" * 16,
+                wrapping_key_id="active-key",
+                **archive,
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
+    args = [
+        str(manifest),
+        "--archive-keyring",
+        str(archive_keyring),
+        "--retiring-archive-cipher",
+    ]
+    assert retention.main([*args, "xchacha20-poly1305"]) == 0
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "verified"
+    assert retention.main([*args, "aes256-gcm", "--retiring-key", "active-key"]) == 1
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == "requires_key"
+    assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+    archive["envelope_cipher"] = "xchacha20-poly1305"
+    assert retention.main([*args, "xchacha20-poly1305"]) == 1
+    entry = json.loads(capsys.readouterr().out)["copies"][0]
+    assert entry["archive_cipher"] == "aes256-gcm"
+    assert entry["envelope_cipher"] == "xchacha20-poly1305"
+    assert entry["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+    del archive["envelope_cipher"]
+    assert retention.main([*args, "xchacha20-poly1305"]) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
+    assert retention.main([*args[:-1], "--retiring-key", "active-key"]) == 1
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "requires_key"
+    copy["format"] = "aflite"
+    manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
+    physical_args = [
+        "--file-keyring",
+        str(file_keyring),
+        "--staging-dir",
+        str(tmp_path),
+    ]
+    assert retention.main([*args, "xchacha20-poly1305", *physical_args]) == 1
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["archive_cipher"]
+        == "xchacha20-poly1305"
+    )
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 0
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "verified"
+    lite_cipher["envelope_cipher"] = "aes256-gcm"
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 1
+    entry = json.loads(capsys.readouterr().out)["copies"][0]
+    assert entry["envelope_cipher"] == "aes256-gcm"
+    assert entry["archive_cipher"] == "xchacha20-poly1305"
+    assert entry["matched_archive_ciphers"] == ["aes256-gcm"]
+    assert entry["status"] == "uses_retiring_archive_cipher"
+    assert retention.local_dependencies(entry, True)[1] == {
+        "xchacha20-poly1305",
+        "aes256-gcm",
+    }
+    del entry["envelope_cipher"]
+    with pytest.raises(ValueError):
+        retention.local_dependencies(entry, True)
+    del lite_cipher["envelope_cipher"]
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
+    lite_cipher.clear()
+    assert retention.main([*args, "aes256-gcm", *physical_args]) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
+    copy.update(format="directory_key", owner="directory-owner")
+    manifest.write_text(json.dumps(dict(version=1, copies=[copy])))
+    directory_args = [*args, "aes256-gcm", "--directory-keyring", str(file_keyring)]
+    assert retention.main(directory_args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "archive_cipher_unverified"
+    )
+    directory["envelope_cipher"] = "xchacha20-poly1305"
+    assert retention.main(directory_args) == 2
+    unknown = json.loads(capsys.readouterr().out)["copies"][0]
+    assert unknown["matched_archive_ciphers"] == []
+    assert unknown["cipher_scope_complete"] is False
+    directory["envelope_cipher"] = "aes256-gcm"
+    assert retention.main(directory_args) == 1
+    blocked = json.loads(capsys.readouterr().out)["copies"][0]
+    assert blocked["matched_archive_ciphers"] == ["aes256-gcm"]
+    assert blocked["cipher_scope_complete"] is False
+    assert retention.local_dependencies(blocked, True) == (
+        {"active-key"},
+        {"aes256-gcm"},
+        False,
+    )
+    with pytest.raises(ValueError):
+        retention.local_dependencies({**blocked, "cipher_scope_complete": True}, True)
+
+
+def _directory_envelope_fields(mode):
+    if mode == "missing_envelope_cipher":
+        return {}
+    return {
+        "envelope_cipher": {
+            "envelope_only": "xchacha20-poly1305",
+            # Valid for a run but never for the wrapping record.
+            "invalid_envelope_cipher": "chacha20-poly1305",
+        }.get(mode, "aes256-gcm")
+    }
+
+
+@pytest.mark.parametrize(
+    ("retiring", "mode", "exit_code", "status"),
+    [
+        ("chacha20-poly1305", "complete", 1, "uses_retiring_archive_cipher"),
+        ("xchacha20-poly1305", "complete", 0, "verified"),
+        ("xchacha20-poly1305", "envelope_only", 1, "uses_retiring_archive_cipher"),
+        ("xchacha20-poly1305", "missing_envelope_cipher", 2, "unverified"),
+        ("xchacha20-poly1305", "invalid_envelope_cipher", 2, "unverified"),
+        ("xchacha20-poly1305", "wrong_envelope_digest", 2, "unverified"),
+        ("aes256-gcm", "complete", 1, "uses_retiring_archive_cipher"),
+        ("aes256-gcm", "changed_run", 2, "unverified"),
+        ("aes256-gcm", "wrong_order_member", 2, "unverified"),
+        ("aes256-gcm", "boolean_run_id", 2, "unverified"),
+        ("aes256-gcm", "missing_run_evidence", 2, "unverified"),
+        ("aes256-gcm", "different_digest", 2, "unverified"),
+    ],
+)
+@pytest.mark.parametrize(
+    "scope", [None, "text_catalog", "graph_forward", "graph_reverse", "change_journal"]
+)
+def test_directory_checkpoint_audits_manifest_and_runs(
+    tmp_path, monkeypatch, capsys, retiring, mode, exit_code, status, scope
+):
+    source = tmp_path / "checkpoint"
+    runs = source / "runs"
+    runs.mkdir(parents=True)
+    run = runs / "1.tbl"
+    envelope = tmp_path / "directory.key" if scope else source / "directory.key"
+    # Distinguish the embedded envelope digest from the other cut members.
+    envelope.write_bytes(b"wrappedkey")
+    (source / "manifest.bin").write_bytes(b"manifest")
+    run.write_bytes(b"retained-run")
+    ring = tmp_path / "keyring"
+    ring.touch()
+    inventory = tmp_path / "inventory.json"
+    envelope_digest = hashlib.sha256(envelope.read_bytes()).hexdigest()
+    checkpoint_format = (
+        "directory_index_checkpoint" if scope else "directory_primary_checkpoint"
+    )
+    name = "change_journal" if scope == "change_journal" else "profiles"
+    identity = (
+        {"lsm_scope": scope, "index_name": name, "envelope_sha256": envelope_digest}
+        if scope
+        else {}
+    )
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "cut1",
+                        "path": source.name,
+                        "format": checkpoint_format,
+                        "owner": "primary",
+                        "sha256": "ab" * 32,
+                        **({"envelope": envelope.name, **identity} if scope else {}),
+                    }
+                ],
+            }
+        )
+    )
+
+    def scan(command, **kwargs):
+        expected = [
+            "storage",
+            "verify-directory-index-checkpoint"
+            if scope
+            else "verify-directory-checkpoint",
+            source,
+        ]
+        if scope:
+            expected.append(envelope)
+        expected.extend(("primary", str(ring)))
+        if scope:
+            expected.extend(("--lsm-scope", scope, "--index-name", name))
+        assert command[1:] == expected + ["--max-input-bytes", "100"]
+        if mode == "changed_run":
+            run.write_bytes(b"different bytes")
+        report = dict(
+            run_ids={"wrong_order_member": [2], "boolean_run_id": [True]}.get(
+                mode, [1]
+            ),
+            format=checkpoint_format,
+            manifest_cipher="aes256-gcm",
+            size_bytes=30,
+            store_id="cd" * 16,
+            wrapping_key_id="key",
+            sha256=("ff" if mode == "different_digest" else "ab") * 32,
+            aes256_gcm_runs=0,
+            chacha20_poly1305_runs=int(mode != "missing_run_evidence"),
+            **identity,
+            **_directory_envelope_fields(mode),
+        )
+        if mode == "wrong_envelope_digest":
+            report["envelope_sha256"] = "ff" * 32
+        elif mode != "missing_envelope_cipher":
+            report["envelope_sha256"] = envelope_digest
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(ring),
+        "--max-input-bytes",
+        "100",
+    ]
+    assert retention.main([*args, "--retiring-archive-cipher", retiring]) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if mode in ("complete", "envelope_only"):
+        assert result["manifest_cipher"] == "aes256-gcm"
+        assert result["envelope_cipher"] == (
+            "xchacha20-poly1305" if mode == "envelope_only" else "aes256-gcm"
+        )
+        assert result["run_ids"] == [1]
+        assert result["run_cipher_counts"] == {"aes256-gcm": 0, "chacha20-poly1305": 1}
+        assert result["envelope_sha256"] == envelope_digest
+        for field, value in identity.items():
+            assert result[field] == value
+        assert result["matched_archive_ciphers"] == (
+            [retiring] if exit_code == 1 else []
+        )
+    else:
+        assert "run_cipher_counts" not in result
+        if mode == "missing_envelope_cipher":
+            # Older receipts can still prove wrapping-key dependencies.
+            assert retention.main([*args, "--retiring-key", "key"]) == 1
+            legacy = json.loads(capsys.readouterr().out)["copies"][0]
+            assert legacy["status"] == "requires_key"
+            assert "envelope_cipher" not in legacy
+
+
+@pytest.mark.parametrize(
+    "name", ["SOURCE_CHECKPOINT", "SOURCE_DIRECTORY", "GC_DEADLINE"]
+)
+@pytest.mark.parametrize("same_name", [True, False])
+def test_directory_source_control_requires_original_name(
+    tmp_path, monkeypatch, capsys, name, same_name
+):
+    control, envelope, keyring = (
+        tmp_path / name for name in ("retained", "directory.key", "keys")
+    )
+    for path in (control, envelope, keyring):
+        path.write_bytes(b"ciphertext")
+    inventory = tmp_path / "inventory.json"
+    copy = dict(
+        ref="source",
+        path=control.name,
+        format="directory_source_control",
+        owner="primary",
+        envelope=envelope.name,
+        sha256="aa" * 32,
+        envelope_sha256="bb" * 32,
+        control_name=name,
+    )
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-source-control",
+            control,
+            envelope,
+            "primary",
+            str(keyring),
+            name,
+            "--max-input-bytes",
+            "200",
+        ]
+        report = dict(
+            format=copy["format"],
+            size_bytes=10,
+            store_id="cc" * 16,
+            wrapping_key_id="wrapping",
+            sha256=copy["sha256"],
+            envelope_sha256=copy["envelope_sha256"],
+            control_cipher="aes256-gcm",
+            envelope_cipher="xchacha20-poly1305",
+            control_name=name
+            if same_name
+            else next(
+                other for other in retention.SOURCE_CONTROL_NAMES if other != name
+            ),
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert retention.main(
+        [
+            str(inventory),
+            "--directory-keyring",
+            str(keyring),
+            "--retiring-archive-cipher",
+            "aes256-gcm",
+            "--max-input-bytes",
+            "200",
+        ]
+    ) == (1 if same_name else 2)
+    report = json.loads(capsys.readouterr().out)["copies"][0]
+    if same_name:
+        assert report["status"] == "uses_retiring_archive_cipher"
+        assert report["control_name"] == name
+        assert retention.local_dependencies(report, True)[1] == {
+            "aes256-gcm",
+            "xchacha20-poly1305",
+        }
+    else:
+        assert report["reason"] == "invalid_identity"
+
+
+@pytest.mark.parametrize("kind", ["exact_vector", "source_vector", "hbc_posting"])
+@pytest.mark.parametrize(
+    ("mode", "failure"),
+    [
+        ("complete", None),
+        ("legacy_posting_checksum", None),
+        ("empty_active", None),
+        ("missing_active", "index_control_extent_mismatch"),
+        ("wrong_length", "index_control_extent_mismatch"),
+        ("wrong_store", "index_control_extent_mismatch"),
+        ("wrong_wal_cipher", "index_control_extent_mismatch"),
+        ("wrong_segment_cipher", "index_control_segment_mismatch"),
+        ("duplicate_extent", "index_control_extent_mismatch"),
+        ("extra_extent", "index_control_extent_mismatch"),
+        ("unlinked_extent", "index_control_extent_mismatch"),
+        ("missing_segment", "index_control_segment_mismatch"),
+        ("wrong_segment_identity", "index_control_segment_mismatch"),
+        ("wrong_segment_descriptor", "index_control_segment_mismatch"),
+        ("wrong_segment_checksum", "index_control_segment_mismatch"),
+        ("duplicate_segment", "index_control_segment_mismatch"),
+        ("extra_segment", "index_control_segment_mismatch"),
+        ("invalid_metadata", "invalid_identity"),
+        ("changed_control", "source_changed"),
+    ],
+)
+def test_index_control_requires_authenticated_member_inventory(
+    tmp_path, monkeypatch, capsys, kind, mode, failure
+):
+    control = tmp_path / "CURRENT"
+    envelope = tmp_path / "directory.key"
+    keyring = tmp_path / "keyring"
+    for path in (control, envelope, keyring):
+        path.write_bytes(b"retained")
+    index = {"index_name": "profiles"} if kind == "hbc_posting" else {}
+    identity = {
+        "kind": kind,
+        "owner": "primary",
+        "envelope": envelope.name,
+        "sha256": "aa" * 32,
+        "envelope_sha256": "bb" * 32,
+        **index,
+    }
+    copies = [
+        dict(
+            identity, ref="control", path=control.name, format="directory_index_control"
+        )
+    ]
+    sealed = {
+        "generation": 3 if mode != "invalid_metadata" else 4,
+        "committed_bytes": 20,
+    }
+    active = {"generation": 4, "committed_bytes": 0 if mode == "empty_active" else 10}
+    entries = [(3, 21 if mode == "wrong_length" else 20)]
+    if mode not in ("empty_active", "missing_active"):
+        entries.append((4, 10))
+    if mode == "duplicate_extent":
+        entries.append((3, 20))
+    if mode == "extra_extent":
+        entries.append((5, 10))
+    wal_copies = {}
+    for number, (generation, committed_bytes) in enumerate(entries):
+        segment = tmp_path / f"{number}.log"
+        segment.write_bytes(b"retained")
+        copy = dict(
+            identity,
+            ref=f"wal-{number}",
+            path=segment.name,
+            format="directory_index_wal",
+            generation=generation,
+            committed_bytes=committed_bytes,
+        )
+        if mode != "unlinked_extent" or number != 0:
+            copy["control_ref"] = "control"
+        copies.append(copy)
+        wal_copies[segment] = copy
+    sharded = kind != "hbc_posting"
+    segment_descriptor = {
+        "generation": 9,
+        **({"shard": 2, "logical_bytes": 19} if sharded else {}),
+    }
+    if not sharded and mode == "legacy_posting_checksum":
+        segment_descriptor["segment_checksum"] = 31
+    else:
+        segment_descriptor["admission_checksum"] = 73
+    segment_copies = {}
+    segment_ids = [] if mode == "missing_segment" else [9]
+    if mode == "duplicate_segment":
+        segment_ids.append(9)
+    if mode == "extra_segment":
+        segment_ids.append(10)
+    if mode == "wrong_segment_identity" or (
+        mode == "wrong_segment_descriptor" and not sharded
+    ):
+        segment_ids = [10]
+    for number, segment_id in enumerate(segment_ids):
+        path = tmp_path / f"{number}.segment"
+        path.write_bytes(b"retained")
+        entry = dict(
+            identity,
+            ref=f"segment-{number}",
+            path=path.name,
+            format="directory_index_artifact",
+            kind=retention.CONTROL_SEGMENT_KINDS[kind],
+            artifact_id=segment_id,
+            control_ref="control",
+        )
+        if sharded:
+            entry["shard"] = 2
+        segment_copies[path] = entry
+        copies.append(entry)
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+
+    def scan(command, **kwargs):
+        source = command[3]
+        if source == control:
+            expected = [
+                "storage",
+                "verify-directory-index-control",
+                control,
+                envelope,
+                "primary",
+                str(keyring),
+                kind,
+            ]
+            report = dict(
+                format="directory_index_control",
+                control_cipher="aes256-gcm",
+                active_extent=active,
+                sealed_extents=[sealed],
+                segments=[segment_descriptor],
+            )
+        elif source in segment_copies:
+            copy = segment_copies[source]
+            expected = [
+                "storage",
+                "verify-directory-index-artifact",
+                source,
+                envelope,
+                "primary",
+                str(keyring),
+                copy["kind"],
+                str(copy["artifact_id"]),
+                str(copy["shard"]) if sharded else index["index_name"],
+            ]
+            report = dict(
+                format=copy["format"],
+                artifact_id=copy["artifact_id"],
+                index_cipher="chacha20-poly1305",
+                logical_bytes=20 if mode == "wrong_segment_descriptor" else 19,
+                admission_checksum=74 if mode == "wrong_segment_checksum" else 73,
+            )
+            if sharded:
+                report["shard"] = copy["shard"]
+            else:
+                report["segment_checksum"] = 31
+        else:
+            copy = wal_copies[source]
+            expected = [
+                "storage",
+                "verify-directory-index-wal",
+                source,
+                envelope,
+                "primary",
+                str(keyring),
+                kind,
+                str(copy["generation"]),
+                str(copy["committed_bytes"]),
+            ]
+            report = dict(
+                format="directory_index_wal",
+                generation=copy["generation"],
+                committed_bytes=copy["committed_bytes"],
+                aes256_gcm_records=0,
+                xchacha20_poly1305_records=1,
+            )
+            if mode == "changed_control":
+                control.write_bytes(b"changed control")
+        if index and source not in segment_copies:
+            expected.extend(("--index-name", index["index_name"]))
+        assert command[1:] == expected
+        report.update(
+            kind=segment_copies[source]["kind"] if source in segment_copies else kind,
+            size_bytes=8,
+            store_id=("dd" if mode == "wrong_store" and source != control else "cc")
+            * 16,
+            wrapping_key_id="key",
+            sha256="aa" * 32,
+            envelope_sha256="bb" * 32,
+            envelope_cipher="xchacha20-poly1305",
+            **index,
+        )
+        if (mode == "wrong_wal_cipher" and source in wal_copies) or (
+            mode == "wrong_segment_cipher" and source in segment_copies
+        ):
+            # Same envelope digest and key ID cannot imply different suites.
+            report["envelope_cipher"] = "aes256-gcm"
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert retention.main(
+        [
+            str(inventory),
+            "--directory-keyring",
+            str(keyring),
+            "--retiring-archive-cipher",
+            "aes256-gcm",
+        ]
+    ) == (2 if failure else 1)
+    report = json.loads(capsys.readouterr().out)
+    if not failure:
+        fleet.match_local_inventory(inventory.read_bytes(), report)
+    result, *member_results = report["copies"]
+    if failure:
+        assert result["reason"] == failure
+        assert "active_extent" not in result
+        assert all(
+            member["reason"] == "index_control_unverified"
+            for member, copy in zip(member_results, copies[1:])
+            if "control_ref" in copy
+        )
+    else:
+        assert result["status"] == "uses_retiring_archive_cipher"
+        assert all(
+            row["envelope_cipher"] == "xchacha20-poly1305" for row in report["copies"]
+        )
+        assert result["active_extent"] == active
+        assert result["sealed_extents"] == [sealed]
+        assert result["segments"] == [segment_descriptor]
+        assert all(
+            member["status"] == "verified" and member["control_ref"] == "control"
+            for member in member_results
+        )
+
+
+@pytest.mark.parametrize(
+    ("mode", "exit_code", "status"),
+    [
+        ("mixed", 1, "uses_retiring_archive_cipher"),
+        ("aes_only", 0, "verified"),
+        ("envelope_only", 1, "uses_retiring_archive_cipher"),
+        ("missing_envelope_cipher", 2, "unverified"),
+        ("invalid_envelope_cipher", 2, "unverified"),
+        ("wrong_envelope", 2, "unverified"),
+        ("changed_segment", 2, "unverified"),
+        ("wrong_position", 2, "unverified"),
+    ],
+)
+@pytest.mark.parametrize("kind", [None, "exact_vector", "source_vector", "hbc_posting"])
+def test_directory_wal_retirement_requires_exact_envelope_and_segment(
+    tmp_path, monkeypatch, capsys, mode, exit_code, status, kind
+):
+    segment = tmp_path / "segment.log"
+    envelope = tmp_path / "directory.key"
+    keyring = tmp_path / "keyring"
+    for path in (segment, envelope, keyring):
+        path.write_bytes(b"retained")
+    format_name = "directory_index_wal" if kind else "directory_wal_segment"
+    identity = (
+        {"kind": kind, "generation": 4, "committed_bytes": 3}
+        if kind
+        else {"lane": "changefeed", "segment": 4}
+    )
+    if kind == "hbc_posting":
+        identity["index_name"] = "profiles"
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "frozen-wal",
+                        "path": segment.name,
+                        "format": format_name,
+                        "envelope": envelope.name,
+                        "sha256": "aa" * 32,
+                        "envelope_sha256": "bb" * 32,
+                        "owner": "primary",
+                        **identity,
+                    }
+                ],
+            }
+        )
+    )
+
+    def scan(command, **kwargs):
+        expected = [
+            "storage",
+            "verify-directory-index-wal" if kind else "verify-directory-wal-segment",
+            segment,
+            envelope,
+            "primary",
+            str(keyring),
+        ]
+        expected.extend((kind, "4", "3") if kind else ("changefeed", "4"))
+        if kind == "hbc_posting":
+            expected.extend(("--index-name", "profiles"))
+        assert command[1:] == expected + ["--max-input-bytes", "100"]
+        if mode == "changed_segment":
+            segment.write_bytes(b"different contents")
+        report = dict(
+            format=format_name,
+            size_bytes=8,
+            store_id="cc" * 16,
+            wrapping_key_id="key",
+            sha256="aa" * 32,
+            envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
+            aes256_gcm_records=1,
+            xchacha20_poly1305_records=int(mode == "mixed"),
+            **identity,
+            **_directory_envelope_fields(mode),
+        )
+        if mode == "wrong_position":
+            report["committed_bytes" if kind else "segment"] += 1
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "xchacha20-poly1305",
+                "--max-input-bytes",
+                "100",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if mode in ("mixed", "aes_only", "envelope_only"):
+        assert result["envelope_sha256"] == "bb" * 32
+        assert result["envelope_cipher"] == (
+            "xchacha20-poly1305" if mode == "envelope_only" else "aes256-gcm"
+        )
+        assert result["matched_archive_ciphers"] == (
+            [] if mode == "aes_only" else ["xchacha20-poly1305"]
+        )
+        assert result["wal_cipher_counts"]["xchacha20-poly1305"] == int(mode == "mixed")
+    else:
+        assert "wal_cipher_counts" not in result
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode", "exit_code", "status"),
+    [
+        ("journal", "verified", 1, "uses_retiring_archive_cipher"),
+        ("checkpoint", "verified", 0, "verified"),
+        ("journal", "wrong_sequence", 2, "unverified"),
+        ("checkpoint", "wrong_count", 2, "unverified"),
+        ("journal", "wrong_envelope", 2, "unverified"),
+    ],
+)
+def test_directory_manifest_audit_covers_both_formats(
+    tmp_path, monkeypatch, capsys, kind, mode, exit_code, status
+):
+    artifact = tmp_path / "manifest"
+    envelope = tmp_path / "directory.key"
+    keyring = tmp_path / "keyring"
+    for path in (artifact, envelope, keyring):
+        path.write_bytes(b"retained")
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "manifest:4",
+                        "path": artifact.name,
+                        "format": "directory_manifest_artifact",
+                        "envelope": envelope.name,
+                        "sha256": "aa" * 32,
+                        "envelope_sha256": "bb" * 32,
+                        "owner": "primary",
+                        "kind": kind,
+                        "manifest_id": 4,
+                        "sequence": 0,
+                    }
+                ],
+            }
+        )
+    )
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-manifest",
+            artifact,
+            envelope,
+            "primary",
+            str(keyring),
+            kind,
+            "4",
+            "0",
+        ]
+        report = dict(
+            format="directory_manifest_artifact",
+            size_bytes=8,
+            store_id="cc" * 16,
+            wrapping_key_id="key",
+            kind=kind,
+            manifest_id=4,
+            sequence=int(mode == "wrong_sequence"),
+            sha256="aa" * 32,
+            envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
+            envelope_cipher="xchacha20-poly1305",
+            aes256_gcm_frames=2 if mode == "wrong_count" else 1,
+            chacha20_poly1305_frames=int(kind == "journal"),
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "chacha20-poly1305",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if mode == "verified":
+        assert result["envelope_cipher"] == "xchacha20-poly1305"
+        assert result["manifest_cipher_counts"] == {
+            "aes256-gcm": 1,
+            "chacha20-poly1305": int(kind == "journal"),
+        }
+        assert result["sequence"] == 0
+    else:
+        assert "manifest_cipher_counts" not in result
+
+
+@pytest.mark.parametrize(
+    ("kind", "cipher", "valid_selector", "exit_code"),
+    [
+        ("text_segment", "chacha20-poly1305", True, 1),
+        ("leann_graph", "aes256-gcm", True, 0),
+        ("exact_vector_block", "chacha20-poly1305", True, 1),
+        ("source_vector_block", "chacha20-poly1305", True, 1),
+        ("hbc_posting_segment", "aes256-gcm", True, 0),
+        ("exact_vector_block", "aes256-gcm", False, 2),
+        ("source_vector_block", "aes256-gcm", False, 2),
+        ("text_segment", "aes256-gcm", False, 2),
+    ],
+)
+def test_directory_index_audit_requires_the_format_specific_scope(
+    tmp_path, monkeypatch, capsys, kind, cipher, valid_selector, exit_code
+):
+    artifact, envelope, keyring = (
+        tmp_path / name for name in ("artifact", "directory.key", "keyring")
+    )
+    for path in (artifact, envelope, keyring):
+        path.write_bytes(b"retained")
+    inventory = tmp_path / "inventory.json"
+    vector = kind in ("exact_vector_block", "source_vector_block")
+    identity = 0 if kind == "leann_graph" else 4
+    selector = "shard" if vector else "index_name"
+    expected_selector = 7 if vector else "profiles"
+    selector_report = (
+        expected_selector if valid_selector else (8 if vector else "visits")
+    )
+    manifest = {
+        "ref": "index:4",
+        "path": artifact.name,
+        "format": "directory_index_artifact",
+        "envelope": envelope.name,
+        "sha256": "aa" * 32,
+        "envelope_sha256": "bb" * 32,
+        "owner": "primary",
+        "kind": kind,
+        "artifact_id": identity,
+        selector: expected_selector,
+    }
+    inventory.write_text(json.dumps({"version": 1, "copies": [manifest]}))
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-index-artifact",
+            artifact,
+            envelope,
+            "primary",
+            str(keyring),
+            kind,
+            str(identity),
+            str(expected_selector),
+        ]
+        report = dict(
+            format="directory_index_artifact",
+            size_bytes=8,
+            store_id="cc" * 16,
+            wrapping_key_id="key",
+            kind=kind,
+            artifact_id=identity,
+            sha256="aa" * 32,
+            envelope_sha256="bb" * 32,
+            envelope_cipher="xchacha20-poly1305",
+            index_cipher=cipher,
+            **{selector: selector_report},
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "chacha20-poly1305",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    if exit_code == 2:
+        assert result["reason"] == "invalid_identity"
+        assert "index_cipher" not in result
+    else:
+        assert result["index_cipher"] == cipher
+        assert retention.local_dependencies(result, True)[1] == {
+            cipher,
+            "xchacha20-poly1305",
+        }
+        assert result[selector] == expected_selector
+        assert result["matched_archive_ciphers"] == ([cipher] if exit_code == 1 else [])
+
+
+@pytest.mark.parametrize(
+    ("format_name", "scope", "reported_scope", "exit_code"),
+    [
+        ("directory_wal_segment", "text_wal", "text_wal", 1),
+        ("directory_manifest_artifact", "text_catalog", "text_catalog", 1),
+        ("directory_index_artifact", "sparse", "sparse", 1),
+        ("directory_index_artifact", "hbc_compatibility", "sparse", 2),
+        ("directory_wal_segment", "text_wal", None, 2),
+        ("directory_wal_segment", "graph_forward", "graph_forward", 1),
+        ("directory_wal_segment", "graph_reverse", "graph_reverse", 1),
+        ("directory_wal_segment", "graph_reverse", "graph_forward", 2),
+        ("directory_manifest_artifact", "graph_forward", "graph_forward", 1),
+        ("directory_manifest_artifact", "graph_reverse", "graph_reverse", 1),
+        ("directory_manifest_artifact", "graph_forward", "graph_reverse", 2),
+        ("directory_index_artifact", "graph_forward", "graph_forward", 1),
+        ("directory_index_artifact", "graph_reverse", "graph_reverse", 1),
+        ("directory_index_artifact", "graph_reverse", "graph_forward", 2),
+        ("directory_wal_segment", "change_journal", "change_journal", 1),
+        ("directory_manifest_artifact", "change_journal", "change_journal", 1),
+        ("directory_index_artifact", "change_journal", "change_journal", 1),
+        ("directory_index_artifact", "change_journal", "text_wal", 2),
+    ],
+)
+def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
+    tmp_path, monkeypatch, capsys, format_name, scope, reported_scope, exit_code
+):
+    artifact, envelope, keyring = (
+        tmp_path / name for name in ("artifact", "directory.key", "keyring")
+    )
+    for path in (artifact, envelope, keyring):
+        path.write_bytes(b"retained")
+    inventory = tmp_path / "inventory.json"
+    name = "change_journal" if scope == "change_journal" else "profiles"
+    common = {
+        "ref": "index",
+        "path": artifact.name,
+        "format": format_name,
+        "envelope": envelope.name,
+        "sha256": "aa" * 32,
+        "envelope_sha256": "bb" * 32,
+        "owner": "primary",
+        "lsm_scope": scope,
+        "index_name": name,
+    }
+    position = {
+        "directory_wal_segment": {"lane": "main", "segment": 4},
+        "directory_manifest_artifact": {
+            "kind": "journal",
+            "manifest_id": 6,
+            "sequence": 9,
+        },
+        "directory_index_artifact": {"kind": "lsm_run", "artifact_id": 12},
+    }[format_name]
+    inventory.write_text(json.dumps({"version": 1, "copies": [{**common, **position}]}))
+    command_tail = {
+        "directory_wal_segment": [
+            "main",
+            "4",
+            "--lsm-scope",
+            scope,
+            "--index-name",
+            name,
+        ],
+        "directory_manifest_artifact": [
+            "journal",
+            "6",
+            "9",
+            "--lsm-scope",
+            scope,
+            "--index-name",
+            name,
+        ],
+        "directory_index_artifact": ["lsm_run", "12", name, "--lsm-scope", scope],
+    }[format_name]
+    command_name = {
+        "directory_wal_segment": "verify-directory-wal-segment",
+        "directory_manifest_artifact": "verify-directory-manifest",
+        "directory_index_artifact": "verify-directory-index-artifact",
+    }[format_name]
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            command_name,
+            artifact,
+            envelope,
+            "primary",
+            str(keyring),
+            *command_tail,
+        ]
+        report = {
+            **common,
+            **position,
+            "lsm_scope": reported_scope,
+            "size_bytes": 8,
+            "store_id": "cc" * 16,
+            "wrapping_key_id": "key",
+            "envelope_cipher": "xchacha20-poly1305",
+            "aes256_gcm_records": 1,
+            "xchacha20_poly1305_records": 0,
+            "aes256_gcm_frames": 1,
+            "chacha20_poly1305_frames": 0,
+            "index_cipher": "aes256-gcm",
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--directory-keyring",
+                str(keyring),
+                "--retiring-archive-cipher",
+                "aes256-gcm",
+            ]
+        )
+        == exit_code
+    )
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    if exit_code == 1:
+        assert result["lsm_scope"] == scope and result["index_name"] == name
+        assert result["matched_archive_ciphers"] == ["aes256-gcm"]
+        if scope in ("graph_forward", "graph_reverse", "change_journal"):
+            (dependency,) = retention.retained_dependencies(result, True).components
+            assert dependency.role == scope
+            assert dependency.member == name
+            assert dependency.key_reference == "key"
+            assert dependency.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+        if scope == "change_journal":
+            bad = {**common, **position, "index_name": "some-index"}
+            with pytest.raises(ValueError, match="invalid index LSM scope"):
+                retention.inventory(json.dumps({"version": 1, "copies": [bad]}))
+            for invalid in ({"format": "directory_key"}, {"index_name": "some-index"}):
+                with pytest.raises(ValueError, match="invalid index LSM scope"):
+                    retention.retained_dependencies({**result, **invalid}, True)
+    else:
+        assert result["reason"] == "invalid_identity"
+        assert "lsm_scope" not in result
+
+
+@pytest.mark.parametrize(
+    ("format_name", "ordinary_tables"),
+    [
+        ("managed_afe", "ordinary"),
+        ("managed_afe", ["ordinary", "ordinary"]),
+        ("managed_afe", ["reports"]),
+        ("afe", ["ordinary"]),
+    ],
+)
+def test_mixed_archive_inventory_rejects_invalid_classification(
+    format_name, ordinary_tables
+):
+    copy = dict(
+        ref="mixed",
+        path="archive.afe",
+        format=format_name,
+        sha256="ab" * 32,
+        tables=["reports"],
+        ordinary_tables=ordinary_tables,
+    )
+    with pytest.raises(ValueError, match="managed_afe"):
+        retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+
+
+MANAGED_TABLE_CIPHERS = (
+    "file_cipher",
+    "file_envelope_cipher",
+    "file_scope_cipher",
+    "field_envelope_cipher",
+    "field_value_cipher",
+)
+
+
+@pytest.mark.parametrize(
+    ("mode", "exit_code", "status"),
+    [
+        ("complete", 1, "requires_key"),
+        ("changed_keyring", 2, "unverified"),
+        ("failed_restore", 2, "unverified"),
+        ("unexpected_tables", 2, "unverified"),
+        ("other_file_cipher", 0, "verified"),
+        ("invalid_field_value_cipher", 2, "unverified"),
+        *[
+            case
+            for field in ("envelope_cipher", *MANAGED_TABLE_CIPHERS)
+            for case in (
+                (f"retiring_{field}", 1, "uses_retiring_archive_cipher"),
+                (f"missing_{field}", 2, "unverified"),
+            )
+        ],
+    ],
+)
+def test_managed_archive_audits_restored_keys_and_cleans_scratch(
+    tmp_path, monkeypatch, capsys, mode, exit_code, status
+):
+    source = tmp_path / "table.afe"
+    source.write_bytes(b"retained ciphertext")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[
+                    dict(
+                        ref="copy:1",
+                        path=source.name,
+                        format="managed_afe",
+                        sha256=digest,
+                        tables=["reports"],
+                    )
+                ],
+            )
+        )
+    )
+    options = tmp_path / "options.json"
+    options.write_text(json.dumps(dict(file_keyring="file", field_keyring="field")))
+    for name in ("file", "field", "archive", "operator"):
+        (tmp_path / name).touch()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    # The current field codec always needs XChaCha20, even for an empty table.
+    target, other = (
+        ("xchacha20-poly1305", "aes256-gcm")
+        if mode == "retiring_field_value_cipher"
+        else ("aes256-gcm", "xchacha20-poly1305")
+    )
+    cipher_audit = mode.endswith("_cipher")
+
+    def scan(command, **kwargs):
+        if command[2] == "--managed-restore-worker":
+            sent_options, tables, ordinary_tables = json.loads(kwargs["input"])
+            assert tables == ["reports"]
+            assert ordinary_tables == []
+            assert sent_options["field_keyring"] == str(tmp_path / "field")
+            (Path(command[5]) / "temporary-database").touch()
+            if mode == "failed_restore":
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if mode == "changed_keyring":
+                (tmp_path / "field").write_bytes(b"changed")
+            report = (
+                []
+                if mode == "unexpected_tables"
+                else [
+                    dict(
+                        file_id="cd" * 16,
+                        policy_id="ef" * 16,
+                        file_wrapping_key_id="file",
+                        field_wrapping_key_id="retiring",
+                    )
+                ]
+            )
+            if cipher_audit:
+                for field in MANAGED_TABLE_CIPHERS:
+                    if mode != f"missing_{field}":
+                        report[0][field] = (
+                            target if mode == f"retiring_{field}" else other
+                        )
+                if mode == "invalid_field_value_cipher":
+                    report[0]["field_value_cipher"] = "aes256-gcm"
+        else:
+            report = dict(
+                format="afe",
+                sha256=digest,
+                stream_id="ab" * 16,
+                wrapping_key_id="archive",
+                cipher=other,
+            )
+            if mode != "missing_envelope_cipher":
+                report["envelope_cipher"] = (
+                    target if mode == "retiring_envelope_cipher" else other
+                )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    retirement = (
+        ["--retiring-archive-cipher", target]
+        if cipher_audit
+        else ["--retiring-key", "retiring"]
+    )
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--archive-keyring",
+                str(tmp_path / "archive"),
+                "--managed-options",
+                str(options),
+                "--managed-operator-secret",
+                str(tmp_path / "operator"),
+                "--staging-dir",
+                str(scratch),
+                *retirement,
+            ]
+        )
+        == exit_code
+    )
+    assert list(scratch.iterdir()) == []
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == status
+    if mode == "complete":
+        assert result["wrapping_key_id"] == "archive"
+        assert result["tables"] == [
+            dict(
+                table="reports",
+                file_id="cd" * 16,
+                policy_id="ef" * 16,
+                file_wrapping_key_id="file",
+                field_wrapping_key_id="retiring",
+            )
+        ]
+    elif mode.startswith("missing_"):
+        assert result["reason"] == "archive_cipher_unverified"
+    elif mode == "invalid_field_value_cipher":
+        assert "tables" not in result
+    elif cipher_audit:
+        assert result["archive_cipher"] == other
+        assert result["envelope_cipher"] == (
+            target if mode == "retiring_envelope_cipher" else other
+        )
+        for field in MANAGED_TABLE_CIPHERS:
+            assert result["tables"][0][field] == (
+                target if mode == f"retiring_{field}" else other
+            )
+        assert result["matched_archive_ciphers"] == ([target] if exit_code == 1 else [])
+    else:
+        assert "tables" not in result and "wrapping_key_id" not in result
+
+
+def test_managed_recovery_profiles_require_the_inventorys_exact_selection(
+    tmp_path, monkeypatch, capsys
+):
+    source = tmp_path / "table.afe"
+    source.write_bytes(b"retained ciphertext")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    profiles = {}
+    for name in ("historical", "active"):
+        home = trusted / name
+        home.mkdir()
+        profiles[name] = dict(
+            archive_keyring=f"{name}/archive",
+            options=f"{name}/options",
+            operator_secret=f"{name}/operator",
+        )
+        (home / "options").write_text(
+            json.dumps(dict(file_keyring="file", field_keyring="field"))
+        )
+        for file in ("archive", "operator", "file", "field"):
+            (home / file).touch()
+    config = trusted / "profiles.json"
+    config.write_text(json.dumps(profiles))
+    entries = [
+        dict(
+            ref=name,
+            path=source.name,
+            format="managed_afe",
+            sha256=digest,
+            tables=["reports"],
+            recovery_profile=name,
+        )
+        for name in ("historical", "active", "unknown")
+    ]
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(json.dumps(dict(version=1, copies=entries)))
+    calls = []
+
+    def scan(command, **kwargs):
+        if command[2] == "--managed-restore-worker":
+            name = Path(command[4]).parent.name
+            assert Path(command[6]) == trusted / name / "operator"
+            sent_options, _, ordinary_tables = json.loads(kwargs["input"])
+            assert ordinary_tables == []
+            assert sent_options["field_keyring"] == str(trusted / name / "field")
+            report = [
+                dict(
+                    file_id="cd" * 16,
+                    policy_id="ef" * 16,
+                    file_wrapping_key_id="file",
+                    field_wrapping_key_id=name,
+                )
+            ]
+        else:
+            name = Path(command[command.index("--keyring") + 1]).parent.name
+            calls.append(name)
+            report = dict(
+                format="afe",
+                sha256=digest,
+                stream_id="ab" * 16,
+                wrapping_key_id="archive",
+            )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--managed-recovery-profiles",
+                str(config),
+                "--staging-dir",
+                str(tmp_path),
+                "--retiring-key",
+                "historical",
+                "--archive-keyring",
+                "unused-default",
+                "--managed-options",
+                "unused-default",
+                "--managed-operator-secret",
+                "unused-default",
+            ]
+        )
+        == 2
+    )
+    report = json.loads(capsys.readouterr().out)["copies"]
+    assert calls == ["historical", "active"]
+    assert [copy["recovery_profile"] for copy in report] == [
+        "historical",
+        "active",
+        "unknown",
+    ]
+    assert [copy["status"] for copy in report] == [
+        "requires_key",
+        "verified_other_key",
+        "unverified",
+    ]
+    assert report[-1]["reason"] == "missing_recovery_configuration"
+
+
+@pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
+def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
+    tmp_path, monkeypatch, capsys, fmt
+):
+    source = tmp_path / "retained"
+    source.write_bytes(b"retained ciphertext")
+    sha = hashlib.sha256(source.read_bytes()).hexdigest()
+    catalog = tmp_path / "retention.json"
+    catalog.write_text(
+        json.dumps(
+            dict(
+                version=1,
+                copies=[
+                    dict(
+                        ref=name,
+                        format=fmt,
+                        owner="owner",
+                        path=source.name,
+                        sha256=sha,
+                        recovery_profile=name,
+                    )
+                    for name in ("historical", "unknown")
+                ],
+            )
+        )
+    )
+    selected = tmp_path / "historical.keys"
+    selected.touch()
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps(dict(historical=dict(keyring=selected.name))))
+    common = dict(sha256=sha, wrapping_key_id="historical")
+    identity = "aa" * 16
+    evidence = {
+        "directory_key": dict(format=fmt, store_id=identity, **common),
+        "afe": dict(format=fmt, stream_id=identity, payload_format="other", **common),
+        "aflite": dict(
+            completeness=dict(scan_complete=True),
+            source=dict(
+                format="lite",
+                sha256=sha,
+                file_protection=dict(file_id=identity, wrapping_key_id="historical"),
+            ),
+        ),
+    }
+    calls = []
+
+    def scan(command, **kwargs):
+        calls.append(command)
+        assert selected in command and "unused-default" not in command
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(evidence[fmt]))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    assert (
+        retention.main(
+            [
+                str(catalog),
+                "--keyring-profiles",
+                str(profiles),
+                "--staging-dir",
+                str(tmp_path),
+                "--archive-keyring",
+                "unused-default",
+                "--file-keyring",
+                "unused-default",
+                "--directory-keyring",
+                "unused-default",
+                "--retiring-key",
+                "historical",
+            ]
+        )
+        == 2
+    )
+    assert len(calls) == 1
+    verified, missing = json.loads(capsys.readouterr().out)["copies"]
+    assert (
+        verified["status"] == "requires_key"
+        and verified["wrapping_key_id"] == "historical"
+    )
+    if fmt in ("aflite", "afe"):
+        assert verified["size_bytes"] == source.stat().st_size
+    if fmt == "afe":
+        assert verified["payload_format"] == "other"
+    assert missing["reason"] == "missing_recovery_configuration"
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("verified", None),
+        ("native", None),
+        ("missing", "missing_destruction_record"),
+        ("wrong_copy", "invalid_destruction_record"),
+        ("future", "invalid_destruction_record"),
+        ("changed_receipt", "destruction_receipt_digest_mismatch"),
+        ("still_present", "copy_still_present"),
+        ("reappeared", "source_changed"),
+    ],
+)
+def test_destruction_records_require_matching_stable_evidence(
+    tmp_path, monkeypatch, capsys, mode, reason
+):
+    source = tmp_path / "copy"
+    digest = "01" * 32
+    fmt = "native_repository" if mode == "native" else "afe"
+    if mode == "native":
+        (source / "manifests").mkdir(parents=True)
+    if mode == "still_present":
+        source.write_bytes(b"still here")
+    receipt = tmp_path / "receipt.txt"
+    receipt.write_text("confirmed destruction")
+    record = dict(
+        sha256=digest,
+        format=fmt,
+        receipt=receipt.name,
+        receipt_sha256=hashlib.sha256(receipt.read_bytes()).hexdigest(),
+        confirmed_at="2001-01-01T00:00:00Z",
+    )
+    if mode == "wrong_copy":
+        record["sha256"] = "02" * 32
+    if mode == "future":
+        record["confirmed_at"] = "2099-01-01T00:00:00Z"
+    if mode == "changed_receipt":
+        receipt.write_text("different receipt")
+    records = tmp_path / "trusted-destruction.json"
+    records.write_text(
+        json.dumps({"other" if mode == "missing" else "removed": record})
+    )
+    copies = [
+        dict(
+            ref="removed",
+            format=fmt,
+            path=source.name,
+            sha256=digest,
+            disposition="destroyed",
+        )
+    ]
+    if mode == "reappeared":
+        later = tmp_path / "later.afe"
+        later.write_bytes(b"another retained backup")
+        later_digest = hashlib.sha256(later.read_bytes()).hexdigest()
+        copies.append(
+            dict(ref="later", format="afe", path=later.name, sha256=later_digest)
+        )
+    keyring = tmp_path / "recovery"
+    keyring.write_text("{}")
+
+    def native_scan(command, **kwargs):
+        assert mode == "reappeared"
+        source.write_bytes(b"copy reappeared during verification")
+        report = dict(
+            format="afe",
+            payload_format="other",
+            sha256=later_digest,
+            stream_id="ab" * 16,
+            wrapping_key_id="active",
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    catalog = tmp_path / "retention.json"
+    catalog.write_text(json.dumps(dict(version=1, copies=copies)))
+    assert retention.main(
+        [
+            str(catalog),
+            "--destruction-records",
+            str(records),
+            "--archive-keyring",
+            str(keyring),
+            "--retiring-key",
+            "historic",
+        ]
+    ) == (0 if reason is None else 2)
+    report = json.loads(capsys.readouterr().out)
+    assert (
+        report["destruction_records_sha256"]
+        == hashlib.sha256(records.read_bytes()).hexdigest()
+    )
+    evidence = report["copies"][0]
+    if reason is None:
+        assert evidence["status"] == "destruction_confirmed"
+        assert evidence["destruction_receipt_sha256"] == record["receipt_sha256"]
+    else:
+        assert evidence["status"] == "unverified" and evidence["reason"] == reason
+        assert "destruction_receipt" not in evidence
+
+
+@pytest.mark.parametrize("fmt", ["directory_key", "afe", "aflite"])
+@pytest.mark.parametrize("replaced_input", ["copy", "keyring"])
+def test_native_result_cannot_certify_replaced_inputs(
+    tmp_path, monkeypatch, fmt, replaced_input
+):
+    source = tmp_path / "copy"
+    source.write_bytes(b"original")
+    keyring = tmp_path / "recovery.json"
+    keyring.write_text("{}")
+    original = source if replaced_input == "copy" else keyring
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(original.read_bytes())
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    common = {"wrapping_key_id": "new-key"}
+    object_id = "ab" * 16
+    reports = {
+        "directory_key": {
+            "format": fmt,
+            "store_id": object_id,
+            "sha256": digest,
+            **common,
+        },
+        "afe": {
+            "format": fmt,
+            "stream_id": object_id,
+            "sha256": digest,
+            "payload_format": "other",
+            **common,
+        },
+        "aflite": {
+            "completeness": {"scan_complete": True},
+            "source": {
+                "format": "lite",
+                "sha256": digest,
+                "file_protection": {"file_id": object_id, **common},
+            },
+        },
+    }
+
+    def native_scan(command, **kwargs):
+        if replacement.exists():
+            os.replace(replacement, original)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(reports[fmt]))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory.json",
+        retiring_keys={"old-key"},
+        antfly="antfly",
+        file_keyring=str(keyring),
+        archive_keyring=str(keyring),
+        directory_keyring=str(keyring),
+        staging_dir=tmp_path,
+        max_input_bytes=None,
+        max_expanded_bytes=None,
+        timeout=1,
+    )
+    copy = {
+        "ref": "copy:1",
+        "format": fmt,
+        "path": source.name,
+        "owner": "directory-owner",
+        "sha256": digest,
+    }
+    assert retention.verify(copy, args, {}) == {
+        "status": "unverified",
+        "reason": "source_changed",
+    }
+    assert retention.verify(copy, args, {})["status"] == "verified_other_key"
+
+
+def test_multiple_retiring_ids_are_checked_against_one_inventory(
+    tmp_path, monkeypatch, capsys
+):
+    source = tmp_path / "copy.afe"
+    source.write_bytes(b"retained data")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    manifest = tmp_path / "retention.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "copy:1",
+                        "format": "afe",
+                        "path": source.name,
+                        "sha256": digest,
+                    }
+                ],
+            }
+        )
+    )
+    calls = []
+
+    def native_scan(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                {
+                    "format": "afe",
+                    "payload_format": "other",
+                    "sha256": digest,
+                    "stream_id": "ab" * 16,
+                    "wrapping_key_id": "alias-used-by-copy",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    keyring = tmp_path / "recovery.json"
+    keyring.write_text("{}")
+    common = [str(manifest), "--archive-keyring", str(keyring)]
+    assert retention.main([*common, "--retiring-key", "primary-id"]) == 0
+    single = json.loads(capsys.readouterr().out)
+    assert single["retiring_key"] == "primary-id"
+    assert "retiring_keys" not in single
+
+    assert (
+        retention.main(
+            [
+                *common,
+                "--retiring-key",
+                "primary-id",
+                "--retiring-key",
+                "alias-used-by-copy",
+            ]
+        )
+        == 1
+    )
+    multiple = json.loads(capsys.readouterr().out)
+    assert multiple["inventory_sha256"] == single["inventory_sha256"]
+    assert multiple["retiring_keys"] == ["primary-id", "alias-used-by-copy"]
+    assert multiple["copies"][0]["status"] == "requires_key"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("replaced_input", ["copy", "keyring"])
+def test_inventory_rechecks_previous_copies_at_end(
+    tmp_path, monkeypatch, capsys, replaced_input
+):
+    first = tmp_path / "first.afe"
+    second = tmp_path / "second.afe"
+    keyring = tmp_path / "recovery.json"
+    keyring.write_text("{}")
+    replacement = tmp_path / "replacement"
+    for path in (first, second):
+        path.write_bytes(b"immutable version")
+    original = first if replaced_input == "copy" else keyring
+    replacement.write_bytes(original.read_bytes())
+    digest = hashlib.sha256(first.read_bytes()).hexdigest()
+    manifest = tmp_path / "retention.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": source.stem,
+                        "format": "afe",
+                        "path": source.name,
+                        "sha256": digest,
+                    }
+                    for source in (first, second)
+                ],
+            }
+        )
+    )
+
+    def native_scan(command, **kwargs):
+        path = command[command.index("--input") + 1]
+        if path == second:
+            os.replace(replacement, original)
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                {
+                    "format": "afe",
+                    "payload_format": "other",
+                    "sha256": digest,
+                    "stream_id": "ab" * 16,
+                    "wrapping_key_id": "other-key" if path == first else "retiring-key",
+                }
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    assert (
+        retention.main(
+            [
+                str(manifest),
+                "--archive-keyring",
+                str(keyring),
+                "--retiring-key",
+                "retiring-key",
+            ]
+        )
+        == 2
+    )
+    report = json.loads(capsys.readouterr().out)
+    replaced, retained = report["copies"]
+    assert replaced == {
+        "ref": "first",
+        "format": "afe",
+        "expected_sha256": digest,
+        "status": "unverified",
+        "reason": "source_changed",
+    }
+    if replaced_input == "keyring":
+        assert retained["status"] == "unverified"
+        assert retained["reason"] == "source_changed"
+    else:
+        assert retained["status"] == "requires_key"
+        assert retained["wrapping_key_id"] == "retiring-key"
+
+
+@pytest.mark.parametrize(
+    ("retiring", "expected_code"),
+    [
+        ("wal", 1),
+        ("manifest", 1),
+        ("projection", 1),
+        ("primary", 1),
+        ("unrelated", 0),
+        (None, 1),
+    ],
+)
+def test_raft_cohort_snapshot_checks_every_wrapper(
+    tmp_path, monkeypatch, capsys, retiring, expected_code
+):
+    snapshot = tmp_path / "retained.snap"
+    snapshot.write_bytes(b"retained managed cohort snapshot")
+    snapshot_keys = tmp_path / "wal-keys.json"
+    transfer_keys = tmp_path / "transfer-keys.json"
+    for path in (snapshot_keys, transfer_keys):
+        path.write_text("{}")
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"transfer-2026": {"keyring": transfer_keys.name}}))
+    identity = dict(
+        owner="wal-owner",
+        group=17,
+        term=2,
+        index=27,
+        donor=5,
+        cohort="31" * 32,
+        scope="12" * 16,
+    )
+    digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    copy = dict(
+        ref="snapshot-27",
+        path=snapshot.name,
+        format="raft_cohort_snapshot",
+        sha256=digest,
+        transfer_recovery_profile="transfer-2026",
+        **identity,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+    report = dict(
+        format=copy["format"],
+        sha256=digest,
+        **identity,
+        **{
+            role: {
+                "wrapping_key_id": wrapper,
+                "cipher": "aes256-gcm" if role == "primary" else "xchacha20-poly1305",
+            }
+            for role, wrapper in zip(
+                retention.RAFT_COHORT_ROLES,
+                ("wal", "manifest", "projection", "primary"),
+            )
+        },
+    )
+    streams = ("snapshot", "projection", "primary")
+    if retiring is None:
+        for role in streams:
+            report[role]["envelope_cipher"] = "xchacha20-poly1305"
+    calls = []
+
+    def native_scan(command, **_):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(snapshot_keys),
+        "--keyring-profiles",
+        str(profiles),
+        "--max-input-bytes",
+        "1024",
+        *(
+            ("--retiring-key", retiring)
+            if retiring
+            else ("--retiring-archive-cipher", "aes256-gcm")
+        ),
+    ]
+    assert retention.main(args) == expected_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert [item["wrapping_key_id"] for item in result["wrappers"]] == [
+        "wal",
+        "manifest",
+        "projection",
+        "primary",
+    ]
+    assert calls == [
+        [
+            "antfly",
+            "storage",
+            "verify-raft-cohort-snapshot",
+            snapshot,
+            "wal-owner",
+            str(snapshot_keys),
+            transfer_keys,
+            "17",
+            "2",
+            "27",
+            "5",
+            identity["cohort"],
+            identity["scope"],
+            "--max-input-bytes",
+            "1024",
+        ]
+    ]
+
+    if retiring is None:
+        # A rewrap can be the only occurrence of the retiring suite.
+        report["primary"]["cipher"] = "xchacha20-poly1305"
+        assert retention.main(args) == 0
+        capsys.readouterr()
+        for role in streams:
+            del report[role]["envelope_cipher"]
+            assert retention.main(args) == 2
+            assert (
+                json.loads(capsys.readouterr().out)["copies"][0]["status"]
+                == "unverified"
+            )
+            report[role]["envelope_cipher"] = "aes256-gcm"
+            assert retention.main(args) == 1
+            row = json.loads(capsys.readouterr().out)["copies"][0]
+            assert row["matched_archive_ciphers"] == ["aes256-gcm"]
+            wrapper = next(w for w in row["wrappers"] if w["role"] == role)
+            assert wrapper["envelope_cipher"] == "aes256-gcm"
+            assert wrapper["cipher"] == "xchacha20-poly1305"
+            report[role]["envelope_cipher"] = "xchacha20-poly1305"
+
+    strict = [*args, "--require-key-descriptors"]
+    assert retention.main(strict) == 2
+    capsys.readouterr()
+    for role in retention.RAFT_COHORT_ROLES:
+        if role in streams:
+            report[role]["envelope_cipher"] = "xchacha20-poly1305"
+        add_cohort_descriptor(report, role)
+    assert retention.main(strict) == (expected_code if retiring else 0)
+    strict_copy = json.loads(capsys.readouterr().out)["copies"][0]
+    for row in strict_copy["wrappers"]:
+        assert row["key_dependency"] == report[row["role"]]["key_dependency"]
+    del report["primary"]["key_dependency"]
+    assert retention.main(args) == 2
+    capsys.readouterr()
+
+    report["index"] = 28
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "invalid_identity"
+    )
+    report["index"] = 27
+    report["sha256"] = "ab" * 32
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "digest_mismatch"
+    )
+    report["sha256"] = digest
+    del report["projection"]
+    assert retention.main(args) == 2
+    assert json.loads(capsys.readouterr().out)["copies"][0]["status"] == "unverified"
+    inventory.write_text(
+        json.dumps(
+            {"version": 1, "copies": [{**copy, "transfer_recovery_profile": "unknown"}]}
+        )
+    )
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"]
+        == "missing_recovery_configuration"
+    )
+    inventory.write_text(json.dumps({"version": 1, "copies": [{**copy, "term": True}]}))
+    assert retention.main(args) == 2
+    assert "invalid Raft cohort snapshot identity" in capsys.readouterr().err
+
+
+def add_cohort_descriptor(report, role):
+    scope, member = cohort_identity(report, role)
+    row = report[role]
+    row["key_dependency"] = dict(
+        version=1,
+        role="raft_" + role,
+        scope=scope,
+        member=member,
+        revision=1,
+        key_reference=row["wrapping_key_id"],
+        key_version=None,
+        cipher=row.get("envelope_cipher", row["cipher"]),
+        recovery="cold_reopen_and_read",
+    )
+
+
+@pytest.mark.parametrize("fmt", ["raft_cohort_selection", "raft_rotation_capture"])
+def test_raft_rotation_control_audit_checks_wrapper_and_retained_identity(
+    tmp_path, monkeypatch, capsys, fmt
+):
+    source = tmp_path / "retained"
+    keyring = tmp_path / "keys.json"
+    keyring.write_text("{}")
+    if fmt == "raft_cohort_selection":
+        source.write_bytes(b"encrypted selection")
+        identity = dict(
+            group=17, enrollment="11" * 32, cohort="22" * 32, file_id="33" * 16
+        )
+        roles = ("selection",)
+        extra = {"phase": "fenced"}
+        components = [source]
+        keyring_flag = "--directory-keyring"
+    else:
+        source.mkdir()
+        components = [source / name for name in retention.RAFT_CAPTURE_FILES]
+        for path in components:
+            path.write_bytes(path.name.encode())
+        identity = dict(
+            group=17,
+            term=2,
+            index=27,
+            donor=5,
+            cohort="22" * 32,
+            scope="34" * 16,
+            sequence=1,
+        )
+        roles = ("manifest", "projection", "primary")
+        extra = {}
+        keyring_flag = "--snapshot-transfer-keyring"
+    digest = "ab" * 32
+    entry = dict(
+        ref="test-control", path=source.name, format=fmt, sha256=digest, **identity
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [entry]}))
+    report = dict(format=fmt, sha256=digest, **identity, **extra)
+    for index, role in enumerate(roles):
+        report[role] = dict(
+            wrapping_key_id="retiring" if index == len(roles) - 1 else "current",
+            cipher="aes256-gcm",
+        )
+    change = False
+
+    def native_scan(command, **_):
+        assert command == [
+            "antfly",
+            "storage",
+            f"verify-{fmt.replace('_', '-')}",
+            source,
+            str(keyring),
+            *(str(value) for value in identity.values()),
+        ]
+        if change:
+            components[-1].write_bytes(b"replacement")
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", native_scan)
+    args = [str(inventory), keyring_flag, str(keyring), "--retiring-key", "retiring"]
+    assert retention.main(args) == 1
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result["status"] == "requires_key"
+    assert [item["role"] for item in result["wrappers"]] == list(roles)
+    assert all(result[field] == value for field, value in extra.items())
+
+    cipher_args = [*args[:-2], "--retiring-archive-cipher", "xchacha20-poly1305"]
+    if fmt == "raft_rotation_capture":
+        report["projection"]["envelope_cipher"] = "aes256-gcm"
+        assert retention.main(cipher_args) == 2
+        capsys.readouterr()
+        report["primary"]["envelope_cipher"] = "xchacha20-poly1305"
+        assert retention.main(cipher_args) == 1
+        row = json.loads(capsys.readouterr().out)["copies"][0]
+        assert row["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+        report["primary"]["envelope_cipher"] = "aes256-gcm"
+    for role in roles:
+        add_cohort_descriptor(report, role)
+    assert retention.main([*args, "--require-key-descriptors"]) == 1
+    strict_copy = json.loads(capsys.readouterr().out)["copies"][0]
+    assert all(
+        row["key_dependency"] == report[row["role"]]["key_dependency"]
+        for row in strict_copy["wrappers"]
+    )
+    assert retention.main(cipher_args) == 0
+    capsys.readouterr()
+
+    report["group"] += 1
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "invalid_identity"
+    )
+    report["group"] -= 1
+    change = True
+    assert retention.main(args) == 2
+    assert (
+        json.loads(capsys.readouterr().out)["copies"][0]["reason"] == "source_changed"
+    )
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected"),
+    [
+        ("valid", 1, "requires_key"),
+        ("missing", 2, "incomplete_scan"),
+        ("duplicate", 2, "incomplete_scan"),
+        ("changed", 2, "source_changed"),
+    ],
+)
+def test_physical_generation_requires_complete_stable_wrapper_inventory(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected
+):
+    source = tmp_path / "generation"
+    source.mkdir()
+    member = source / "primary.aflite"
+    member.write_bytes(b"primary")
+    keyring = tmp_path / "keys.json"
+    keyring.write_text("{}")
+    descriptor = {
+        "group": 17,
+        "snapshots": [{"path": "snapshots/state-27-2.snap"}],
+    }
+    digest = "ab" * 32
+    copy = dict(
+        ref="physical",
+        path=source.name,
+        format="raft_physical_generation",
+        sha256=digest,
+        descriptor=descriptor,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+    wrappers = [
+        dict(
+            role=role,
+            path=path,
+            wrapping_key_id="old" if role == "primary_field" else "new",
+        )
+        for role, path in sorted(retention.physical_wrapper_locations(descriptor))
+    ]
+
+    def scan(command, **kwargs):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-raft-physical-generation",
+            source,
+            str(keyring),
+            str(keyring),
+            str(keyring),
+        ]
+        assert json.loads(kwargs["input"]) == descriptor
+        if scenario == "changed":
+            member.write_bytes(b"replacement")
+        if scenario == "missing":
+            wrappers.pop()
+        if scenario == "duplicate":
+            wrappers.append(wrappers[0])
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                dict(
+                    format=copy["format"],
+                    sha256=digest,
+                    descriptor=descriptor,
+                    files=20,
+                    wrappers=wrappers,
+                )
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(keyring),
+        "--field-keyring",
+        str(keyring),
+        "--snapshot-transfer-keyring",
+        str(keyring),
+        "--retiring-key",
+        "old",
+    ]
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result.get("reason", result["status"]) == expected
+
+
+@pytest.mark.parametrize("fmt", ["raft_ordinary_state", "raft_physical_generation"])
+@pytest.mark.parametrize(
+    ("scenario", "exit_code"),
+    [
+        ("clear", 0),
+        ("wal", 1),
+        ("manifest", 1),
+        ("sealed", 1),
+        ("run", 1),
+        ("snapshot", 1),
+        ("snapshot_envelope", 1),
+        ("projection_envelope", 1),
+        ("primary_envelope", 1),
+        ("missing_envelope", 2),
+        ("invalid_envelope", 2),
+        ("checkpoint_unknown", 2),
+        ("checkpoint_unknown_with_match", 1),
+        ("pinned_history", 0),
+        ("missing_pinned_history", 2),
+        ("missing_wrapper", 2),
+        ("missing_cipher", 2),
+        ("missing_wal", 2),
+        ("missing_manifest", 2),
+        ("missing_run", 2),
+        ("missing_counter", 2),
+        ("missing_sealed_counter", 2),
+        ("missing_manifest_owner", 2),
+        ("missing_journal", 2),
+        ("missing_frames", 2),
+        ("extra_xchacha", 2),
+        ("missing_sealed_frames", 2),
+        ("missing_checkpoint_frames", 2),
+        ("insufficient_files", 2),
+        ("records_without_segments", 2),
+        ("negative_count", 2),
+        ("boolean_count", 2),
+        ("unknown_counter", 2),
+    ],
+)
+def test_raft_directory_cipher_retirement(
+    tmp_path, monkeypatch, capsys, fmt, scenario, exit_code
+):
+    ordinary = fmt == "raft_ordinary_state"
+    source = tmp_path / "replica"
+    source.mkdir()
+    for tree in ("raft-log", "managed-apply", "snapshots"):
+        (source / tree).mkdir()
+    keyring = tmp_path / "keys.json"
+    keyring.write_text("{}")
+    cut = dict(index=27, term=2, donor=4)
+    descriptor = dict(
+        group=17,
+        wal_owner="wal",
+        apply_scope="ab" * 16,
+        cohort="cd" * 32,
+        scope="ef" * 16,
+        snapshots=[dict(path="snapshots/state-27-2.snap", cut=cut)],
+    )
+    if not ordinary:
+        descriptor.update(
+            kind="document", primary_binding="cc" * 32, file_id="dd" * 16, base_cut=cut
+        )
+    if scenario in ("pinned_history", "missing_pinned_history"):
+        descriptor["historical_checkpoints"] = [
+            dict(path="raft-log/state-wal/manifest-7.checkpoint", sequence=5)
+        ]
+    digest = "01" * 32
+    copy = dict(
+        ref="copy", format=fmt, path=source.name, sha256=digest, descriptor=descriptor
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[copy])))
+    target = (
+        "aes256-gcm"
+        if scenario in ("wal", "snapshot", "sealed") or scenario.endswith("_envelope")
+        else "chacha20-poly1305"
+    )
+    other = "xchacha20-poly1305" if target == "aes256-gcm" else "aes256-gcm"
+    wrappers = [
+        dict(role=role, path=path, wrapping_key_id="new", cipher=other)
+        for role, path in sorted(
+            retention.physical_wrapper_locations(descriptor, ordinary=ordinary)
+        )
+    ]
+    roles = {w["role"]: w for w in wrappers}
+    for role in ("snapshot", "projection", "primary"):
+        roles[role]["envelope_cipher"] = (
+            target if scenario == f"{role}_envelope" else other
+        )
+    if not ordinary:
+        roles["primary_file"].update(envelope_cipher=other, scope_cipher=other)
+        roles["primary_field"]["value_cipher"] = "xchacha20-poly1305"
+    unknown = scenario.startswith("checkpoint_unknown")
+    counters = dict(
+        wal_ciphers=dict(
+            segments=2,
+            aes256_gcm_records=int(scenario == "wal"),
+            xchacha20_poly1305_records=4,
+        ),
+        manifest_ciphers=dict(
+            journals=3,
+            checkpoints=3,
+            sealed_manifests=0,
+            unverified_checkpoints=int(unknown),
+            links=3,
+            aes256_gcm_frames=3,
+            xchacha20_poly1305_frames=0,
+            chacha20_poly1305_frames=int(scenario == "manifest"),
+        ),
+        run_ciphers=dict(
+            aes256_gcm_files=2,
+            chacha20_poly1305_files=int(
+                scenario in ("run", "checkpoint_unknown_with_match")
+            ),
+        ),
+    )
+    manifest = counters["manifest_ciphers"]
+    if scenario == "pinned_history":
+        manifest.update(checkpoints=4, aes256_gcm_frames=4)
+    if target == "aes256-gcm":
+        # Keep AES isolated to the selected wrapper, WAL, or sealed manifest.
+        manifest.update(
+            journals=0,
+            checkpoints=0,
+            links=0,
+            sealed_manifests=3,
+            aes256_gcm_frames=int(scenario == "sealed"),
+            xchacha20_poly1305_frames=3 - int(scenario == "sealed"),
+        )
+        counters["run_ciphers"]["aes256_gcm_files"] = 0
+    if scenario == "snapshot":
+        roles["snapshot"]["cipher"] = target
+    elif scenario == "missing_wrapper":
+        wrappers.remove(roles["apply_group"])
+    elif scenario == "missing_cipher":
+        del roles["projection"]["cipher"]
+    elif scenario == "missing_envelope":
+        del roles["primary"]["envelope_cipher"]
+    elif scenario == "invalid_envelope":
+        roles["snapshot"]["envelope_cipher"] = "chacha20-poly1305"
+    elif scenario in ("missing_wal", "missing_manifest", "missing_run"):
+        del counters[scenario.removeprefix("missing_") + "_ciphers"]
+    elif scenario == "missing_counter":
+        del counters["manifest_ciphers"]["unverified_checkpoints"]
+    elif scenario == "missing_sealed_counter":
+        del manifest["xchacha20_poly1305_frames"]
+    elif scenario == "missing_manifest_owner":
+        manifest["checkpoints"] = 2
+    elif scenario == "missing_journal":
+        manifest["journals"] = 2
+    elif scenario == "missing_frames":
+        manifest.update(checkpoints=2, sealed_manifests=1, aes256_gcm_frames=2)
+    elif scenario == "extra_xchacha":
+        manifest["xchacha20_poly1305_frames"] = 1
+    elif scenario == "missing_sealed_frames":
+        manifest.update(
+            checkpoints=1,
+            sealed_manifests=2,
+            aes256_gcm_frames=1,
+            chacha20_poly1305_frames=2,
+        )
+    elif scenario == "missing_checkpoint_frames":
+        manifest.update(
+            checkpoints=2,
+            sealed_manifests=1,
+            aes256_gcm_frames=1,
+            xchacha20_poly1305_frames=2,
+        )
+    elif scenario == "records_without_segments":
+        counters["wal_ciphers"]["segments"] = 0
+    elif scenario == "negative_count":
+        counters["wal_ciphers"]["segments"] = -1
+    elif scenario == "boolean_count":
+        counters["run_ciphers"]["aes256_gcm_files"] = True
+    elif scenario == "unknown_counter":
+        counters["manifest_ciphers"]["future_frames"] = 3
+
+    # 3 keys, 1 snapshot, 3 manifests, 9 links/journals/checkpoints,
+    # 2 runs and 2 WAL segments, plus the physical primary and cohort.
+    minimum_files = 20 if ordinary else 22
+    files = {"clear": minimum_files, "insufficient_files": minimum_files - 1}.get(
+        scenario, 36
+    )
+
+    def scan(command, **kwargs):
+        assert command[:4] == [
+            "antfly",
+            "storage",
+            "verify-" + fmt.replace("_", "-"),
+            source,
+        ]
+        assert command[4:-3] == [str(keyring)] * (2 if ordinary else 3)
+        assert sorted(command[-3:]) == [
+            "--audit-manifest-ciphers",
+            "--audit-run-ciphers",
+            "--audit-wal-ciphers",
+        ]
+        assert json.loads(kwargs["input"]) == descriptor
+        report = dict(
+            format=fmt,
+            sha256=digest,
+            descriptor=descriptor,
+            files=files,
+            wrappers=wrappers,
+            **counters,
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(keyring),
+        "--snapshot-transfer-keyring",
+        str(keyring),
+        "--retiring-archive-cipher",
+        target,
+    ]
+    if not ordinary:
+        args.extend(("--field-keyring", str(keyring)))
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert (
+        result["status"]
+        == ("verified", "uses_retiring_archive_cipher", "unverified")[exit_code]
+    )
+    if exit_code == 2 and not unknown:
+        return
+    assert result["matched_archive_ciphers"] == ([target] if exit_code == 1 else [])
+    assert result["cipher_scope_complete"] is not unknown
+    assert {name: result[name] for name in counters} == counters
+    assert fleet.local_dependencies(result, True)[2] is not unknown
+    if scenario == "pinned_history":
+        (pin,) = descriptor["historical_checkpoints"]
+        for pins in (
+            [],
+            [pin, pin],
+            [dict(pin, sequence=True)],
+            [dict(pin, sequence=-1)],
+            [
+                dict(
+                    pin,
+                    path="managed-apply/data-apply-groups/group-18/manifest-7.checkpoint",
+                )
+            ],
+            [dict(pin, path="raft-log/state-wal/../manifest-7.checkpoint")],
+        ):
+            with pytest.raises(ValueError):
+                retention.physical_wrapper_locations(
+                    dict(descriptor, historical_checkpoints=pins), ordinary=ordinary
+                )
+    if not ordinary and scenario == "clear":
+        by_role = {w["role"]: w for w in result["wrappers"]}
+        for role, field in (
+            ("primary_file", "envelope_cipher"),
+            ("primary_file", "scope_cipher"),
+            ("primary_field", "value_cipher"),
+        ):
+            wrapper = by_role[role]
+            value = wrapper.pop(field)
+            with pytest.raises(ValueError):
+                fleet.local_dependencies(result, True)
+            wrapper[field] = value
+    result["cipher_scope_complete"] = unknown
+    with pytest.raises(ValueError):
+        fleet.local_dependencies(result, True)
+
+
+PRIMARY_SUITES = {
+    "page": ("primary_file", "cipher"),
+    "envelope": ("primary_file", "envelope_cipher"),
+    "scope": ("primary_file", "scope_cipher"),
+    "field": ("primary_field", "cipher"),
+    "value": ("primary_field", "value_cipher"),
+}
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected"),
+    [
+        ("uses_old_field_key", 1, "requires_key"),
+        ("cipher_clear", 0, "verified"),
+        *[
+            case
+            for name in PRIMARY_SUITES
+            for case in (
+                (f"cipher_{name}", 1, "uses_retiring_archive_cipher"),
+                (f"missing_{name}", 2, "unverified"),
+                (f"invalid_{name}", 2, "unverified"),
+            )
+        ],
+        ("changed_primary_identity", 2, "invalid_identity"),
+        ("missing_field_wrapper", 2, "verification_failed"),
+    ],
+)
+def test_managed_primary_retirement_checks_file_and_field_wrappers(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected
+):
+    primary = tmp_path / "primary.aflite"
+    primary.write_bytes(b"retained encrypted primary")
+    directory_keys = tmp_path / "directory.keys"
+    field_keys = tmp_path / "field.keys"
+    for keyring in (directory_keys, field_keys):
+        keyring.write_text("{}")
+    identity = dict(kind="relational", primary_binding="ab" * 32, file_id="cd" * 16)
+    entry = dict(
+        ref="ordinary-primary",
+        format="raft_managed_primary",
+        path=primary.name,
+        sha256="01" * 32,
+        field_recovery_profile="predecessor",
+        **identity,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [entry]}))
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"predecessor": {"keyring": str(field_keys)}}))
+    report = dict(
+        format=entry["format"],
+        sha256=entry["sha256"],
+        **identity,
+        primary_file=dict(wrapping_key_id="new", cipher="aes256-gcm"),
+        primary_field=dict(wrapping_key_id="old", cipher="xchacha20-poly1305"),
+    )
+    if scenario == "changed_primary_identity":
+        report["file_id"] = "ef" * 16
+    if scenario == "missing_field_wrapper":
+        del report["primary_field"]
+
+    target = None
+    operation, _, name = scenario.partition("_")
+    if name in PRIMARY_SUITES or scenario == "cipher_clear":
+        # Only the requested component should match. Managed field values
+        # always use XChaCha20, independently of the field key envelope.
+        target = "xchacha20-poly1305" if name == "value" else "aes256-gcm"
+        other = "aes256-gcm" if name == "value" else "xchacha20-poly1305"
+        for suite, (role, field) in PRIMARY_SUITES.items():
+            report[role][field] = target if suite == name else other
+        if operation == "missing":
+            role, field = PRIMARY_SUITES[name]
+            del report[role][field]
+        elif operation == "invalid":
+            role, field = PRIMARY_SUITES[name]
+            report[role][field] = "aes256-gcm" if name == "value" else "unknown"
+
+    def scan(command, **kwargs):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-raft-managed-primary",
+            primary,
+            str(directory_keys),
+            field_keys,
+            *identity.values(),
+        ]
+        assert kwargs["input"] is None
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(directory_keys),
+        "--keyring-profiles",
+        str(profiles),
+    ]
+    if target:
+        args.extend(["--retiring-archive-cipher", target])
+    else:
+        args.extend(["--retiring-key", "old"])
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    if target:
+        assert result["status"] == expected
+        if exit_code != 2:
+            assert result["matched_archive_ciphers"] == ([target] if exit_code else [])
+            wrappers = {w["role"]: w for w in result["wrappers"]}
+            for role, field in PRIMARY_SUITES.values():
+                assert wrappers[role][field] == report[role][field]
+            dependencies = retention.retained_dependencies(result, True)
+            for component in dependencies.components:
+                assert component.ciphers == {
+                    report[role][field]
+                    for role, field in PRIMARY_SUITES.values()
+                    if role == component.role
+                }
+        return
+    assert result.get("reason", result["status"]) == expected
+    if exit_code == 1:
+        assert [item["wrapping_key_id"] for item in result["wrappers"]] == [
+            "new",
+            "old",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("scenario", "exit_code", "expected"),
+    [
+        ("without_snapshots", 1, "requires_key"),
+        ("verified_snapshot", 1, "requires_key"),
+        ("missing_snapshot_wrapper", 2, "incomplete_scan"),
+        ("changed_wal", 2, "source_changed"),
+    ],
+)
+def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
+    tmp_path, monkeypatch, capsys, scenario, exit_code, expected
+):
+    node = tmp_path / "node-4"
+    wal = node / "raft-log" / "state-wal"
+    wal.mkdir(parents=True)
+    (node / "managed-apply").mkdir()
+    (node / "snapshots").mkdir()
+    member = wal / "manifest.bin"
+    member.write_bytes(b"retained encrypted WAL manifest")
+    # Rotation artifacts have their own inventory entries.
+    (node / "cohort-rotation").mkdir()
+    (node / "cohort-rotation" / "opaque").symlink_to("missing")
+    directory_keys = tmp_path / "directory.keys"
+    transfer_keys = tmp_path / "transfer.keys"
+    directory_keys.write_text("{}")
+    with_snapshot = scenario in ("verified_snapshot", "missing_snapshot_wrapper")
+    descriptor = dict(
+        group=17, wal_owner="ordinary-wal", apply_scope="ab" * 16, snapshots=[]
+    )
+    if with_snapshot:
+        transfer_keys.write_text("{}")
+        relative = "snapshots/state-27-2.snap"
+        descriptor.update(
+            cohort="cd" * 32,
+            scope="ef" * 16,
+            snapshots=[dict(path=relative, cut=dict(index=27, term=2, donor=4))],
+        )
+        (node / relative).write_bytes(b"retained encrypted snapshot")
+    entry = dict(
+        ref="ordinary-state",
+        format="raft_ordinary_state",
+        path=node.name,
+        sha256="01" * 32,
+        descriptor=descriptor,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [entry]}))
+    locations = [
+        ("consensus_wal", "raft-log/state-wal/directory.key"),
+        ("apply_sentinel", "managed-apply/data-apply-store/directory.key"),
+        ("apply_group", "managed-apply/data-apply-groups/group-17/directory.key"),
+    ]
+    if with_snapshot:
+        locations.extend(
+            (role, relative)
+            for role in ("snapshot", "manifest", "projection", "primary")
+        )
+    if scenario == "missing_snapshot_wrapper":
+        locations.pop()
+
+    def scan(command, **kwargs):
+        assert command == [
+            "antfly",
+            "storage",
+            "verify-raft-ordinary-state",
+            node,
+            str(directory_keys),
+            str(transfer_keys) if with_snapshot else "-",
+        ]
+        request = {"cohort": None, "scope": None, **descriptor}
+        assert json.loads(kwargs["input"]) == request
+        if scenario == "changed_wal":
+            member.write_bytes(b"replacement")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=json.dumps(
+                dict(
+                    format=entry["format"],
+                    sha256=entry["sha256"],
+                    descriptor=request,
+                    files=5,
+                    wrappers=[
+                        dict(role=role, path=path, wrapping_key_id="old")
+                        for role, path in locations
+                    ],
+                )
+            ),
+        )
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(directory_keys),
+        "--retiring-key",
+        "old",
+    ]
+    if with_snapshot:
+        args.extend(("--snapshot-transfer-keyring", str(transfer_keys)))
+    assert retention.main(args) == exit_code
+    result = json.loads(capsys.readouterr().out)["copies"][0]
+    assert result.get("reason", result["status"]) == expected
+
+
+@pytest.mark.parametrize(
+    ("receipt_change", "exit_code", "status", "reason"),
+    [
+        (None, 1, "requires_key", None),
+        ("missing_group", 2, "unverified", "incomplete_native_primary_inventory"),
+        ("digest_mismatch", 2, "unverified", "digest_mismatch"),
+        ("incomplete_scan", 2, "unverified", "incomplete_scan"),
+        ("cipher_run", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_outer_envelope", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_projection", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_wal", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_zero_extents", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_missing_extents", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_invalid_extents", 1, "uses_retiring_archive_cipher", None),
+        ("cipher_wal_no_match", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_invalid_projection", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_complete", 0, "verified_other_key", None),
+        ("cipher_control", 0, "verified_other_key", None),
+        ("cipher_invalid_control", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_unclassified", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_run", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_projection", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_wal", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_missing_controls", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_future_run", 2, "unverified", "archive_cipher_unverified"),
+        ("cipher_partial_dependency", 1, "uses_retiring_archive_cipher", None),
+        ("changed_keyring", 2, "unverified", "source_changed"),
+        ("unrelated_key", 0, "verified_other_key", None),
+    ],
+)
+def test_native_primary_archive_checks_inner_keys(
+    tmp_path, monkeypatch, capsys, receipt_change, exit_code, status, reason
+):
+    archive = tmp_path / "sealed.afe"
+    archive.write_bytes(b"test ciphertext")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    archive_ring = tmp_path / "archive-ring.json"
+    archive_ring.write_text("{}")
+    primary_ring = tmp_path / "primary-ring.json"
+    primary_ring.write_text("{}")
+    profiles = tmp_path / "profiles.json"
+    profiles.write_text(json.dumps({"primary": {"keyring": primary_ring.name}}))
+    bindings = [
+        {"group_id": 7, "owner": "voter-1/shard-7"},
+        {"group_id": 8, "owner": "voter-2/shard-8"},
+    ]
+    manifest = tmp_path / "inventory.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "copies": [
+                    {
+                        "ref": "archive/1",
+                        "path": archive.name,
+                        "format": "native_primary_afe",
+                        "sha256": digest,
+                        "native_primary_owners": bindings,
+                        "primary_recovery_profile": "primary",
+                    }
+                ],
+            }
+        )
+    )
+    calls = []
+
+    def scan(command, timeout):
+        calls.append(command)
+        assert command[2:4] == ["backup", "inspect"]
+        assert command[command.index("--keyring") + 1] == str(archive_ring)
+        assert (
+            Path(command[command.index("--native-primary-keyring") + 1]) == primary_ring
+        )
+        owner_path = command[command.index("--native-primary-owners") + 1]
+        assert json.loads(owner_path.read_text()) == {"version": 1, "shards": bindings}
+        if receipt_change == "changed_keyring":
+            primary_ring.write_text('{"changed":true}')
+        protection = {
+            "envelope_cipher": "aes256-gcm",
+            "projection_ciphers": {
+                "wal_extents": 0,
+                "wal_ciphers": {
+                    "aes256_gcm_records": 0,
+                    "xchacha20_poly1305_records": 0,
+                },
+                "cipher_free_controls": 0,
+                "aes256_gcm_artifacts": 2,
+                "chacha20_poly1305_artifacts": int(
+                    receipt_change == "cipher_projection"
+                ),
+                "xchacha20_poly1305_artifacts": 0
+                if receipt_change != "cipher_invalid_projection"
+                else -1,
+            },
+            "checkpoint_ciphers": {
+                "manifest_cipher": "aes256-gcm",
+                "aes256_gcm_runs": 1,
+                "chacha20_poly1305_runs": int(receipt_change == "cipher_run"),
+            }
+            if receipt_change != "cipher_missing_run"
+            else None,
+        }
+        if receipt_change == "cipher_missing_projection":
+            del protection["projection_ciphers"]
+        if receipt_change == "cipher_missing_wal":
+            del protection["projection_ciphers"]["wal_extents"]
+            del protection["projection_ciphers"]["wal_ciphers"]
+            del protection["projection_ciphers"]["cipher_free_controls"]
+        if receipt_change == "cipher_missing_controls":
+            del protection["projection_ciphers"]["cipher_free_controls"]
+        if receipt_change == "cipher_future_run":
+            protection["checkpoint_ciphers"]["future_cipher_runs"] = 1
+        if receipt_change == "cipher_partial_dependency":
+            del protection["checkpoint_ciphers"]
+            protection["projection_ciphers"]["chacha20_poly1305_artifacts"] = 1
+        if receipt_change in (
+            "cipher_wal",
+            "cipher_wal_no_match",
+            "cipher_zero_extents",
+            "cipher_missing_extents",
+            "cipher_invalid_extents",
+        ):
+            projection = protection["projection_ciphers"]
+            projection["wal_ciphers"]["xchacha20_poly1305_records"] = 1
+            if receipt_change == "cipher_missing_extents":
+                del projection["wal_extents"]
+            elif receipt_change == "cipher_invalid_extents":
+                projection["wal_extents"] = True
+            elif receipt_change == "cipher_wal":
+                projection["wal_extents"] = 1
+        if receipt_change in ("cipher_control", "cipher_invalid_control"):
+            protection["projection_ciphers"].update(
+                wal_extents=0,
+                wal_ciphers={"aes256_gcm_records": 0, "xchacha20_poly1305_records": 0},
+                cipher_free_controls=1 if receipt_change == "cipher_control" else True,
+            )
+        return {
+            "completeness": {"scan_complete": receipt_change != "incomplete_scan"},
+            "source": {
+                "format": "native",
+                "archive_protection": {
+                    "ciphertext_sha256": "00" * 32
+                    if receipt_change == "digest_mismatch"
+                    else digest,
+                    "ciphertext_size_bytes": archive.stat().st_size,
+                    "stream_id": "22" * 16,
+                    "wrapping_key_id": "outer",
+                    "cipher": "aes256-gcm",
+                    "envelope_cipher": "xchacha20-poly1305"
+                    if receipt_change == "cipher_outer_envelope"
+                    else "aes256-gcm",
+                },
+                "native_cipher_unclassified_artifacts": (
+                    2 if receipt_change in ("cipher_unclassified", "cipher_run") else 0
+                ),
+                "native_primary_protection": [
+                    {
+                        **protection,
+                        "group_id": 7,
+                        "wrapping_key_id": "inner-old",
+                        "envelope_sha256": "33" * 32,
+                    },
+                    *(
+                        []
+                        if receipt_change == "missing_group"
+                        else [
+                            {
+                                **protection,
+                                "group_id": 8,
+                                "wrapping_key_id": "inner-new",
+                                "envelope_sha256": "44" * 32,
+                            },
+                        ]
+                    ),
+                ],
+            },
+        }
+
+    monkeypatch.setattr(retention, "native_report", scan)
+    cipher_audit = bool(receipt_change and receipt_change.startswith("cipher_"))
+    flags = [
+        str(manifest),
+        "--archive-keyring",
+        str(archive_ring),
+        "--staging-dir",
+        str(tmp_path),
+        "--keyring-profiles",
+        str(profiles),
+        "--retiring-key",
+        "unrelated"
+        if cipher_audit or receipt_change == "unrelated_key"
+        else "inner-old",
+    ]
+    if cipher_audit:
+        target = (
+            "xchacha20-poly1305"
+            if receipt_change
+            in (
+                "cipher_wal",
+                "cipher_outer_envelope",
+                "cipher_zero_extents",
+                "cipher_missing_extents",
+                "cipher_invalid_extents",
+            )
+            else "chacha20-poly1305"
+        )
+        flags.extend(("--retiring-archive-cipher", target))
+    assert retention.main(flags) == exit_code
+    (copy,) = json.loads(capsys.readouterr().out)["copies"]
+    assert copy["status"] == status
+    assert copy.get("reason") == reason
+    assert len(calls) == 1
+    if cipher_audit:
+        assert copy["cipher_scope_complete"] is (
+            receipt_change
+            in (
+                "cipher_complete",
+                "cipher_projection",
+                "cipher_wal",
+                "cipher_control",
+                "cipher_outer_envelope",
+            )
+        )
+        assert copy["matched_archive_ciphers"] == (
+            [target] if status == "uses_retiring_archive_cipher" else []
+        )
+    if status == "requires_key":
+        assert copy["wrapping_key_id"] == "outer"
+        assert [primary["wrapping_key_id"] for primary in copy["native_primaries"]] == [
+            "inner-old",
+            "inner-new",
+        ]
+
+
+@pytest.fixture
+def sealed_history(tmp_path):
+    root = tmp_path / "archive"
+    wal = root / "wal"
+    wal.mkdir(parents=True)
+    (wal / "directory.key").write_bytes(b"envelope")
+    (wal / "run.tbl").write_bytes(b"journal")
+    (root / "archive.v1.json").write_bytes(b"manifest")
+    ring = tmp_path / "ring"
+    ring.write_text("{}")
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory.json",
+        antfly="antfly",
+        directory_keyring=str(ring),
+        file_keyring=None,
+        archive_keyring=None,
+        retiring_keys={"old"},
+        timeout=10,
+        max_input_bytes=None,
+    )
+    pin = dict(
+        manifest_sha256="ab" * 32,
+        node=1,
+        voters=3,
+        compacted=True,
+        ready=dict(
+            group=42,
+            predecessor_epoch=7,
+            plan_digest=[17] * 32,
+            cut=dict(index=33, hash=[37] * 32),
+        ),
+    )
+    copy = dict(
+        ref="sealed",
+        format="directory_key",
+        path="archive/wal/directory.key",
+        owner="quepaxa-history-archive/" + "ce" * 32 + "/2/42/7/1",
+        sha256="ef" * 32,
+        quepaxa_history=pin,
+    )
+    return args, copy, wal
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "node",
+        "hash",
+        "path",
+        "owner",
+        "incarnation",
+        "application",
+        "application_overflow",
+        "extra",
+        "epoch",
+        "voters",
+        "compacted",
+    ],
+)
+def test_invalid_history_pin_rejected(sealed_history, fault):
+    _, copy, _ = sealed_history
+    pin = copy["quepaxa_history"]
+    if fault == "missing":
+        del copy["quepaxa_history"]
+    elif fault == "hash":
+        pin["ready"]["cut"]["hash"][0] = True
+    elif fault == "epoch":
+        pin["ready"]["predecessor_epoch"] = 8
+    elif fault == "owner":
+        copy["owner"] = "ordinary"
+    elif fault == "incarnation":
+        copy["owner"] = copy["owner"].replace("ce" * 32, "ce" * 31)
+    elif fault in ("application", "application_overflow"):
+        application = "02" if fault == "application" else str(2**64)
+        copy["owner"] = copy["owner"].replace("/2/", f"/{application}/")
+    elif fault == "path":
+        copy["path"] = "directory.key"
+    else:
+        pin[fault] = dict(node=True, voters=4, extra=1, compacted=1)[fault]
+    with pytest.raises(ValueError):
+        retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "changed",
+        "wrong_plan",
+        "wrong_node",
+        "wrong_envelope",
+        "failed",
+        "symlink",
+        "limit",
+    ],
+)
+def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fault):
+    args, copy, wal = sealed_history
+    retention.inventory(json.dumps(dict(version=1, copies=[copy])))
+    pin = copy["quepaxa_history"]
+    envelope = dict(
+        format="directory_key",
+        store_id="aa" * 16,
+        wrapping_key_id="new",
+        sha256=copy["sha256"],
+    )
+    calls = []
+    if fault == "symlink":
+        (wal / "alias").symlink_to(wal / "run.tbl")
+    if fault == "limit":
+        args.max_input_bytes = 10
+
+    def native(command, timeout, *, request=None):
+        calls.append(command[2])
+        if command[2] == "verify-directory-key":
+            assert command[4] == copy["owner"]
+            return envelope
+        assert command[3:] == [
+            wal.parent,
+            args.directory_keyring,
+            pin["manifest_sha256"],
+        ]
+        assert json.loads(request) == pin["ready"]
+        replay = json.loads(json.dumps(dict(version=1, envelope=envelope, **pin)))
+        if fault == "failed":
+            raise subprocess.CalledProcessError(1, command)
+        if fault == "changed":
+            (wal / "run.tbl").write_bytes(b"changed journal")
+        if fault == "wrong_plan":
+            replay["ready"]["plan_digest"][0] ^= 1
+        if fault == "wrong_node":
+            replay["node"] = True
+        if fault == "wrong_envelope":
+            replay["envelope"]["store_id"] = "ee" * 16
+        return replay
+
+    monkeypatch.setattr(retention, "native_report", native)
+    sources = {}
+    result = retention.verify(copy, args, sources)
+    if fault:
+        assert result["status"] == "unverified"
+        assert not sources
+        return
+    assert calls == ["verify-directory-key", "verify-quepaxa-history"]
+    assert result["status"] == "verified_other_key"
+    assert result["quepaxa_history"] == pin
+    (wal / "run.tbl").write_bytes(b"later change")
+    assert not retention.current_generations(sources["sealed"])
+
+
+@pytest.mark.parametrize(
+    ("change", "exit_code"),
+    [
+        ("rewrapped", 0),
+        ("historical", 1),
+        ("omitted", 2),
+        ("omitted_retained", 2),
+        ("omitted_normalized", 2),
+        ("duplicate", 2),
+        ("different_owner", 2),
+        ("wrong_term", 2),
+        ("different_size", 2),
+        ("invalid_digest", 2),
+        ("replaced_during_scan", 2),
+        ("staged", 2),
+        ("unexpected_directory", 2),
+        ("unexpected_retained_directory", 2),
+        ("narrow_root", 2),
+    ],
+)
+def test_raft_snapshot_audit_includes_current_and_retained_paths(
+    tmp_path, monkeypatch, capsys, change, exit_code
+):
+    node = tmp_path / "group-17" / "node-4"
+    wal = node / "raft-log" / "state-wal"
+    wal.mkdir(parents=True)
+    (wal / "wal.protection").touch()
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"envelope")
+    current = node / "snapshots" / "state-27-2.snap"
+    current.parent.mkdir()
+    current.write_bytes(b"snapshot")
+    retained = current.parent / "retained" / ("af" * 32 + ".snap")
+    retained.parent.mkdir()
+    retained.hardlink_to(current)
+    keys = tmp_path / "keys"
+    keys.touch()
+    owner = f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4"
+    copies = [
+        {
+            "ref": "wal",
+            "path": str(envelope),
+            "format": "directory_key",
+            "owner": owner,
+            "sha256": hashlib.sha256(envelope.read_bytes()).hexdigest(),
+        }
+    ]
+    for ref, path in (("current", current), ("retained", retained)):
+        copies.append(
+            {
+                "ref": ref,
+                "path": str(path),
+                "format": "raft_snapshot",
+                "owner": owner,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "index": 27,
+                "term": 2,
+            }
+        )
+    if change == "omitted":
+        copies.pop(1)
+    if change in ("omitted_retained", "omitted_normalized"):
+        copies.pop()
+    if change == "omitted_normalized":
+        copies[0]["path"] = str(wal / ".." / "state-wal" / "directory.key")
+    if change == "duplicate":
+        copies.append({**copies[-1], "ref": "alias"})
+    if change == "different_owner":
+        copies[-1]["owner"] = owner[:-1] + "5"
+    if change == "staged":
+        current.with_suffix(".snap.tmp-1").touch()
+    if change in ("unexpected_directory", "unexpected_retained_directory"):
+        parent = (
+            retained.parent
+            if change == "unexpected_retained_directory"
+            else current.parent
+        )
+        (parent / "nested").mkdir()
+        (parent / "nested" / current.name).hardlink_to(current)
+
+    def verify(command, timeout):
+        assert timeout > 0
+        path = command[3]
+        report = {
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "wrapping_key_id": "old"
+            if change == "historical" and path == retained
+            else "current",
+        }
+        if path.name == "directory.key":
+            return dict(**report, format="directory_key", store_id="ff" * 16)
+        assert command[1:3] == ["storage", "verify-raft-snapshot"]
+        assert command[5:] == [str(keys), "27", "2", "--max-input-bytes", "100"]
+        if change == "replaced_during_scan" and path == retained:
+            retained.unlink()
+            retained.write_bytes(b"replacement")
+        return dict(
+            **report,
+            format="raft_snapshot",
+            owner=command[4],
+            term=True if change == "wrong_term" else 2,
+            index=27,
+            digest="11" * 32,
+            ciphertext_digest="bad" if change == "invalid_digest" else "22" * 32,
+            changed=False,
+            cipher="aes256-gcm",
+            size_bytes=9 if change == "different_size" else 8,
+        )
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+    assert (
+        retention.main(
+            [
+                str(inventory),
+                "--retiring-key",
+                "old",
+                "--directory-keyring",
+                str(keys),
+                "--directory-envelope-root",
+                str(wal if change == "narrow_root" else node),
+                "--max-input-bytes",
+                "100",
+            ]
+        )
+        == exit_code
+    )
+    report = json.loads(capsys.readouterr().out)
+    (coverage,) = report["directory_envelope_coverage"]
+    if exit_code == 2:
+        assert coverage["status"] == "unverified"
+    else:
+        assert coverage["status"] == "verified"
+        assert coverage["raft_snapshot_refs"] == ["current", "retained"]
+        assert coverage["envelope_count"] == 1
+        fleet.match_local_inventory(
+            inventory.read_bytes(), report, inventory_dir=tmp_path
+        )
+        scan = fleet.FleetEvidence({"old"})
+        assert (
+            fleet.local_status(
+                report,
+                {"repository_roots": [], "directory_envelope_roots": [str(node)]},
+                {"old"},
+                set(),
+                scan,
+            )
+            == report["status"]
+        )
+        assert [r["ref"] for _, r in scan.matches] == (
+            ["retained"] if change == "historical" else []
+        )
+        with pytest.raises(ValueError):
+            fleet.local_dependencies(report["copies"][-1], True)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("payload", 1),
+        ("witness", 1),
+        ("primary", 1),
+        ("frozen", 1),
+        ("shared", 1),
+        ("logical", 0),
+        ("missing_primary", 2),
+        ("missing_frozen", 2),
+        ("invalid_primary", 2),
+        ("invalid_frozen", 2),
+        ("orphan_witness", 2),
+        ("orphan_frozen", 2),
+        ("named", 0),
+        ("unknown_profile", 2),
+        ("missing_keyring", 2),
+        ("missing_witness", 2),
+        ("invalid_witness", 2),
+        ("invalid_payload", 2),
+        ("wrong_scope", 2),
+        ("outer_only", 2),
+        ("changed_keyring", 2),
+        ("changed_profile", 2),
+    ],
+)
+def test_raft_snapshot_transfer_keys(tmp_path, monkeypatch, capsys, change, expected):
+    snapshot = tmp_path / "state-27-2.snap"
+    snapshot.write_bytes(b"encrypted snapshot")
+    wal = tmp_path / "wal.json"
+    transfer = tmp_path / "transfer.json"
+    profiles = tmp_path / "profiles.json"
+    wal.touch()
+    transfer.touch()
+    profiles.write_text(json.dumps({"next": {"keyring": transfer.name}}))
+    identity = {
+        "format": "raft_snapshot",
+        "owner": f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4",
+        "index": 27,
+        "term": 2,
+        "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+    }
+    scope = "cd" * 16
+    copy = dict(**identity, ref="cut", path=snapshot.name, transfer_scope=scope)
+    inventory = tmp_path / "inventory.json"
+    args = [str(inventory), "--retiring-key", "old", "--directory-keyring", str(wal)]
+    if change != "missing_keyring":
+        args.extend(["--snapshot-transfer-keyring", str(transfer)])
+    if change in ("named", "unknown_profile", "changed_profile"):
+        copy["transfer_recovery_profile"] = (
+            "bad" if change == "unknown_profile" else "next"
+        )
+        args[-1] = str(wal)
+        args.extend(["--keyring-profiles", str(profiles)])
+    inventory.write_text(json.dumps({"version": 1, "copies": [copy]}))
+
+    def verify(command, timeout):
+        assert timeout > 0 and change not in ("missing_keyring", "unknown_profile")
+        assert command[1:8] == [
+            "storage",
+            "verify-raft-snapshot",
+            snapshot,
+            identity["owner"],
+            str(wal),
+            "27",
+            "2",
+        ]
+        assert list(map(str, command[8:])) == [
+            "--transfer-keyring",
+            str(transfer),
+            "--transfer-scope",
+            scope,
+        ]
+        receipt = dict(
+            **identity,
+            changed=False,
+            wrapping_key_id="wal",
+            size_bytes=snapshot.stat().st_size,
+            digest="ab" * 32,
+            ciphertext_digest="cc" * 32,
+            cipher="aes256-gcm",
+        )
+        if change != "outer_only":
+            receipt.update(
+                transfer_scope=scope if change != "wrong_scope" else "ef" * 16,
+                payload_key_id="old" if change == "payload" else "new",
+                witness_key_id=None,
+                primary_key_id=None,
+                frozen_key_id=None,
+            )
+        if change in ("primary", "witness", "frozen", "shared"):
+            receipt.update(
+                primary_key_id="old" if change in ("primary", "shared") else "live",
+                frozen_key_id="old" if change in ("frozen", "shared") else None,
+                witness_key_id="old" if change in ("witness", "shared") else None,
+            )
+        if change in ("orphan_witness", "orphan_frozen"):
+            receipt[change.removeprefix("orphan_") + "_key_id"] = "other"
+        if change in ("missing_witness", "missing_primary", "missing_frozen"):
+            del receipt[change.removeprefix("missing_") + "_key_id"]
+        if change in ("invalid_witness", "invalid_primary", "invalid_frozen"):
+            receipt["primary_key_id"] = "live"
+            receipt[change.removeprefix("invalid_") + "_key_id"] = False
+        if change == "invalid_payload":
+            receipt["payload_key_id"] = " "
+        if change == "changed_keyring":
+            transfer.write_text("changed")
+        if change == "changed_profile":
+            profiles.write_text("changed")
+        return receipt
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    assert retention.main(args) == expected
+    report = json.loads(capsys.readouterr().out)
+    row = report["copies"][0]
+    if expected == 2:
+        assert row["status"] == "unverified"
+    else:
+        fleet.match_local_inventory(inventory.read_bytes(), report)
+        references, _, _ = fleet.local_dependencies(row, False)
+        if change == "shared":
+            assert retention.raft_transfer_keys(row) == ("new", "old")
+        assert (
+            references
+            == {
+                "payload": {"wal", "old"},
+                "witness": {"wal", "old", "new", "live"},
+                "primary": {"wal", "old", "new"},
+                "frozen": {"wal", "old", "new", "live"},
+                "shared": {"wal", "old", "new"},
+                "logical": {"wal", "new"},
+                "named": {"wal", "new"},
+            }[change]
+        )
+
+
+@pytest.mark.parametrize(
+    "layer,target,code",
+    [
+        ("wal", "aes256-gcm", 1),
+        ("wal", "xchacha20-poly1305", 1),
+        ("wal", "chacha20-poly1305", 2),
+        ("logical", "chacha20-poly1305", 0),
+        ("logical", "xchacha20-poly1305", 1),
+        ("native", "chacha20-poly1305", 1),
+        ("native", "aes256-gcm", 1),
+        ("native", "xchacha20-poly1305", 1),
+    ],
+)
+def test_raft_snapshot_cipher_retirement(
+    tmp_path, monkeypatch, capsys, layer, target, code
+):
+    snapshot = tmp_path / "state-27-2.snap"
+    snapshot.write_bytes(b"encrypted snapshot")
+    wal = tmp_path / "wal.json"
+    transfer = tmp_path / "transfer.json"
+    wal.touch()
+    transfer.touch()
+    identity = dict(
+        format="raft_snapshot",
+        owner=f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4",
+        index=27,
+        term=2,
+        sha256=hashlib.sha256(snapshot.read_bytes()).hexdigest(),
+    )
+    if layer != "wal":
+        identity["transfer_scope"] = "cd" * 16
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(
+        json.dumps(
+            dict(version=1, copies=[dict(**identity, ref="cut", path=snapshot.name)])
+        )
+    )
+    receipt = dict(
+        **identity,
+        changed=False,
+        wrapping_key_id="wal",
+        size_bytes=snapshot.stat().st_size,
+        digest="ab" * 32,
+        ciphertext_digest="cc" * 32,
+        cipher="aes256-gcm",
+        envelope_cipher="xchacha20-poly1305" if layer == "wal" else "aes256-gcm",
+    )
+    if layer != "wal":
+        receipt.update(
+            payload_key_id="payload",
+            primary_key_id=None,
+            frozen_key_id=None,
+            witness_key_id=None,
+            transfer_ciphers=dict(
+                payload=dict(cipher="aes256-gcm", envelope_cipher="xchacha20-poly1305"),
+                primary=None,
+                frozen=None,
+                witness=None,
+            ),
+        )
+    if layer == "native":
+        receipt.update(
+            primary_key_id="live", frozen_key_id="base", witness_key_id="payload"
+        )
+        checkpoint = dict(
+            envelope_cipher="aes256-gcm",
+            manifest_cipher="xchacha20-poly1305",
+            runs=1,
+            aes256_gcm_runs=1,
+            chacha20_poly1305_runs=0,
+        )
+        receipt["transfer_ciphers"].update(
+            primary=checkpoint,
+            frozen=dict(checkpoint, runs=2, chacha20_poly1305_runs=1),
+            witness="xchacha20-poly1305",
+        )
+
+    def verify(command, timeout):
+        assert ("--transfer-scope" in command) == (layer != "wal")
+        return receipt
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(wal),
+        "--snapshot-transfer-keyring",
+        str(transfer),
+        "--retiring-archive-cipher",
+        target,
+    ]
+    scope_name, member = snapshot_identity(identity)
+    receipt["key_dependency"] = dict(
+        version=1,
+        role="raft_snapshot",
+        scope=scope_name,
+        member=member,
+        revision=1,
+        key_reference="wal",
+        key_version=None,
+        cipher=receipt["envelope_cipher"],
+        recovery="cold_reopen_and_read",
+    )
+    if layer != "wal":
+        receipt["transfer_materialization"] = "ef" * 16
+        cut = f"{identity['transfer_scope']}/group-17/index-27"
+        evidence = receipt["transfer_dependencies"] = {}
+        for role, suite in receipt["transfer_ciphers"].items():
+            if suite is None:
+                evidence[role] = None
+                continue
+            scope, name = "antfly/directory-primary-key/v1", f"raft/native/{cut}/{role}"
+            if role == "payload":
+                scope, name = "antfly/data-raft/apply-snapshot/v1", cut
+            if role == "witness":
+                scope = "antfly/data-raft/apply-snapshot-witness/v1"
+                name = f"{cut}/{receipt['transfer_materialization']}"
+            evidence[role] = dict(
+                receipt["key_dependency"],
+                role=f"raft_transfer_{role}",
+                scope=scope,
+                member=name,
+                key_reference=receipt[f"{role}_key_id"],
+                cipher=suite if role == "witness" else suite["envelope_cipher"],
+            )
+    args.append("--require-key-descriptors")
+    assert retention.main(args) == code
+    report = json.loads(capsys.readouterr().out)
+    (row,) = report["copies"]
+    assert row["key_dependency"] == receipt["key_dependency"]
+    assert row["cipher_scope_complete"] is (layer != "wal")
+    assert row["matched_archive_ciphers"] == ([target] if code == 1 else [])
+    with pytest.raises(ValueError):
+        fleet.local_dependencies(dict(row, cipher_scope_complete=layer == "wal"), True)
+    legacy = dict(row)
+    del legacy["envelope_cipher"]
+    with pytest.raises(ValueError):
+        fleet.local_dependencies(legacy, True)
+    scope = {"repository_roots": [], "directory_envelope_roots": []}
+    if code == 2:
+        assert row["reason"] == "archive_cipher_unverified"
+        with pytest.raises(ValueError):
+            fleet.local_status(report, scope, set(), {target}, None)
+    else:
+        fleet.match_local_inventory(inventory.read_bytes(), report)
+        assert (
+            fleet.local_status(report, scope, set(), {target}, None) == report["status"]
+        )
+    if layer != "wal":
+        assert row["transfer_dependencies"] == evidence
+        retention.require_descriptors(row)
+        legacy = dict(row)
+        del legacy["transfer_dependencies"], legacy["transfer_materialization"]
+        with pytest.raises(ValueError):
+            retention.require_descriptors(legacy)
+        with pytest.raises(ValueError, match="missing required transfer"):
+            retention.retained_dependencies(legacy, False)
+        del legacy["key_dependency"]
+        assert retention.retained_dependencies(legacy, False).keys == (
+            retention.retained_dependencies(row, False).keys
+        )
+        for field in (
+            "transfer_dependencies",
+            "transfer_materialization",
+            "transfer_ciphers",
+            "key_dependency",
+        ):
+            incomplete = dict(row)
+            del incomplete[field]
+            with pytest.raises(ValueError):
+                retention.retained_dependencies(incomplete, False)
+        for role, descriptor in evidence.items():
+            if descriptor is None:
+                continue
+            for field, wrong in (
+                ("role", "raft_snapshot"),
+                ("key_reference", "different"),
+                ("member", "stale"),
+                ("scope", "other"),
+                ("revision", 2),
+                ("cipher", "wrong"),
+            ):
+                changed = dict(evidence)
+                changed[role] = {**descriptor, field: wrong}
+                with pytest.raises(ValueError):
+                    fleet.local_dependencies(
+                        dict(row, transfer_dependencies=changed), False
+                    )
+    if layer == "native":
+        with pytest.raises(ValueError):
+            retention.retained_dependencies(
+                dict(row, transfer_materialization="bc" * 16), False
+            )
+        assert {
+            item.role: item.envelope.role
+            for item in retention.retained_dependencies(row, True).components
+        } == {
+            "wal": "raft_snapshot",
+            **{role: "raft_transfer_" + role for role in evidence},
+        }
+    if layer == "native":
+        # Both voters can present internally consistent descriptors. Identical
+        # logical digests must still agree about the witness materialization.
+        mirror = json.loads(json.dumps(row))
+        targets = {"old"}
+        rows = {"source": row, "mirror": mirror}
+        reports = {
+            name: (
+                {"audit": fleet.LOCAL, "inventory": name},
+                {"copies": [copy]},
+                fleet.FleetEvidence(targets),
+            )
+            for name, copy in rows.items()
+        }
+        results = {name: {"status": fleet.CLEAR} for name in rows}
+        assert not fleet.fleet_status(targets, reports, results)["unverified_scopes"]
+        mirror["transfer_materialization"] = "bc" * 16
+        mirror["transfer_dependencies"]["witness"]["member"] = f"{cut}/{'bc' * 16}"
+        retention.require_descriptors(mirror)
+        assert set(
+            fleet.fleet_status(targets, reports, results)["unverified_scopes"]
+        ) == set(rows)
+        dependencies = retention.retained_dependencies(row, True)
+        assert {entry.role: entry.ciphers for entry in dependencies.components} == {
+            "wal": {"aes256-gcm"},
+            "payload": {"aes256-gcm", "xchacha20-poly1305"},
+            "primary": {"aes256-gcm", "xchacha20-poly1305"},
+            "frozen": set(retention.RETIREMENT_CIPHERS),
+            "witness": {"xchacha20-poly1305"},
+        }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "extra_role",
+        "missing_none",
+        "orphan_witness",
+        "missing_primary",
+        "unknown_witness",
+        "extra_field",
+        "missing_envelope",
+        "bad_manifest",
+        "boolean",
+        "negative",
+        "too_many",
+        "under_count",
+        "over_count",
+        "missing_count",
+        "unscoped",
+    ],
+)
+def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
+    checkpoint = dict(
+        envelope_cipher="aes256-gcm",
+        manifest_cipher="xchacha20-poly1305",
+        runs=1,
+        aes256_gcm_runs=1,
+        chacha20_poly1305_runs=0,
+    )
+    transfer = dict(
+        payload=dict(cipher="aes256-gcm", envelope_cipher="xchacha20-poly1305"),
+        primary=checkpoint,
+        frozen=None,
+        witness=None,
+    )
+    row = dict(
+        format="raft_snapshot",
+        wrapping_key_id="wal",
+        cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        transfer_ciphers=transfer,
+    )
+    if change != "unscoped":
+        row.update(
+            transfer_scope="ab" * 16,
+            payload_key_id="p",
+            primary_key_id="primary",
+            frozen_key_id=None,
+            witness_key_id=None,
+        )
+    if change == "extra_role":
+        transfer["secondary"] = None
+    elif change == "missing_none":
+        del transfer["frozen"]
+    elif change == "orphan_witness":
+        transfer["witness"] = "aes256-gcm"
+    elif change == "missing_primary":
+        transfer["primary"] = None
+    elif change == "unknown_witness":
+        row["witness_key_id"] = "witness"
+        transfer["witness"] = "chacha20-poly1305"
+    elif change == "extra_field":
+        checkpoint["extra"] = 0
+    elif change == "missing_envelope":
+        del transfer["payload"]["envelope_cipher"]
+    elif change == "bad_manifest":
+        checkpoint["manifest_cipher"] = None
+    elif change == "boolean":
+        checkpoint["aes256_gcm_runs"] = True
+    elif change == "negative":
+        checkpoint.update(aes256_gcm_runs=2, chacha20_poly1305_runs=-1)
+    elif change == "too_many":
+        checkpoint.update(runs=999999, aes256_gcm_runs=999999)
+    elif change == "under_count":
+        checkpoint["runs"] = 2
+    elif change == "over_count":
+        checkpoint["runs"] = 0
+    elif change == "missing_count":
+        del checkpoint["chacha20_poly1305_runs"]
+    for check in (True, False):
+        with pytest.raises(ValueError):
+            retention.retained_dependencies(row, check)
+
+
+def test_raft_snapshot_transfer_inventory_requires_complete_scopes():
+    copy = {
+        "ref": "cut",
+        "path": "state-27-2.snap",
+        "format": "raft_snapshot",
+        "owner": f"antfly/data-raft/wal/v1/{'ab' * 16}/17/4",
+        "index": 27,
+        "term": 2,
+        "sha256": "ab" * 32,
+    }
+    for fields in [
+        {"transfer_scope": value}
+        for value in ("00" * 16, "DD" * 16, "ab" * 15, None, False)
+    ] + [{"transfer_recovery_profile": "next"}]:
+        with pytest.raises(ValueError, match="transfer scope"):
+            retention.inventory(
+                json.dumps({"version": 1, "copies": [{**copy, **fields}]})
+            )
+    link = {**copy, "ref": "link", "path": "retained.snap", "transfer_scope": "ef" * 16}
+    with pytest.raises(ValueError, match="transfer coverage"):
+        retention.inventory(json.dumps({"version": 1, "copies": [copy, link]}))
+
+
+@pytest.mark.parametrize("changed_cipher", MANAGED_TABLE_CIPHERS)
+def test_managed_keys_keep_role_and_cipher_across_local_and_s3_reports(changed_cipher):
+    tables = [
+        dict(
+            table="invoices",
+            file_wrapping_key_id="shared",
+            field_wrapping_key_id="shared",
+            **dict.fromkeys(MANAGED_TABLE_CIPHERS, "aes256-gcm"),
+        )
+    ]
+    tables[0][changed_cipher] = "xchacha20-poly1305"
+    tables[0]["field_value_cipher"] = "xchacha20-poly1305"
+    local = dict(
+        format="managed_afe",
+        wrapping_key_id="archive-v12",
+        archive_cipher="aes256-gcm",
+        envelope_cipher="xchacha20-poly1305",
+        tables=tables,
+    )
+    cloud = dict(
+        format="managed_afe",
+        wrapping_key_id="archive-v12",
+        cipher="aes256-gcm",
+        envelope_cipher="xchacha20-poly1305",
+        tables=["invoices"],
+        managed_tables=tables,
+        kms_key_arn="provider",
+        version_id="object-version",
+    )
+    dependencies = retention.retained_dependencies(local, True)
+    uploaded = retention.s3_dependencies(cloud, True)
+    assert uploaded.components[:-1] == dependencies.components
+    assert uploaded.keys == {"provider", "shared", "archive-v12"}
+    archive, file, field, provider = uploaded.components
+    assert provider.member == "object-version"
+    assert all(item.key_version is None for item in uploaded.components)
+    assert all(item.scope == "managed_afe" for item in uploaded.components)
+    assert all(
+        item.recovery_checks == {"restored", "cold_reopen", "data_verified"}
+        for item in uploaded.components
+    )
+    assert archive.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+    assert file.member == field.member == "invoices"
+    assert (file.role, field.role, provider.role) == ("file", "field", "s3_kms")
+    assert file.ciphers == (
+        {"aes256-gcm", "xchacha20-poly1305"}
+        if changed_cipher.startswith("file_")
+        else {"aes256-gcm"}
+    )
+    assert field.ciphers == (
+        {"xchacha20-poly1305"}
+        if changed_cipher == "field_envelope_cipher"
+        else {"aes256-gcm", "xchacha20-poly1305"}
+    )
+    assert not provider.ciphers
+    # The object version and the suffix of the opaque archive ID are
+    # independent of the wrapping key version.
+    assert archive.key_reference == "archive-v12"
+    args = SimpleNamespace(
+        retiring_keys={"shared"}, retiring_archive_ciphers=["xchacha20-poly1305"]
+    )
+    report = retention.retirement_result(args, local, local)
+    assert report["status"] == "requires_key"
+    assert report["matched_archive_ciphers"] == ["xchacha20-poly1305"]
+    assert fleet.local_dependencies(report, True) == (
+        dependencies.keys,
+        dependencies.ciphers,
+        True,
+    )
+
+
+def test_snapshot_role_bindings_survive_key_deduplication():
+    receipt = dict(
+        format="raft_snapshot",
+        wrapping_key_id="wal",
+        cipher="aes256-gcm",
+        transfer_scope="ab" * 16,
+        payload_key_id="shared",
+        witness_key_id="shared",
+        frozen_key_id=None,
+        primary_key_id="shared",
+    )
+    deps = retention.retained_dependencies(receipt, False)
+    assert deps.keys == {"wal", "shared"}
+    assert deps.cipher_scope_complete is None
+    wal, *inner = deps.components
+    assert wal.ciphers == {"aes256-gcm"}
+    assert {item.role for item in inner} == {"payload", "witness", "primary"}
+    assert all(item.member == receipt["transfer_scope"] for item in inner)
+    assert all(not item.ciphers and not item.recovery_checks for item in inner)
+    with pytest.raises(ValueError, match="cannot establish cipher coverage"):
+        retention.retained_dependencies(receipt, True)
+
+
+def test_partial_cipher_evidence_stays_with_the_correct_native_primary():
+    evidence = dict(
+        format="native_primary_afe",
+        wrapping_key_id="archive",
+        archive_cipher="aes256-gcm",
+        envelope_cipher="aes256-gcm",
+        native_unclassified_artifacts=1,
+        native_primaries=[
+            dict(
+                group_id=3,
+                wrapping_key_id="key-a",
+                envelope_cipher="xchacha20-poly1305",
+            ),
+            dict(group_id=5, wrapping_key_id="key-b"),
+        ],
+    )
+    deps = retention.retained_dependencies(evidence, True)
+    with pytest.raises(ValueError):
+        retention.retained_dependencies(
+            {k: v for k, v in evidence.items() if k != "envelope_cipher"}, True
+        )
+    _, first, second = deps.components
+    assert first.member == 3 and first.ciphers == {"xchacha20-poly1305"}
+    assert second.member == 5 and not second.ciphers
+    assert deps.cipher_scope_complete is False
+    args = SimpleNamespace(
+        retiring_keys=set(), retiring_archive_ciphers=["chacha20-poly1305"]
+    )
+    report = retention.retirement_result(args, evidence, evidence)
+    assert report["status"] == "unverified"
+    assert report["cipher_scope_complete"] is False
+    assert fleet.local_dependencies(report, True)[2] is False
+    report["cipher_scope_complete"] = True
+    with pytest.raises(ValueError, match="inconsistent native cipher coverage"):
+        fleet.local_dependencies(report, True)
+
+
+@pytest.mark.parametrize("fmt", ["artifact_root", "pgwire_spool"])
+def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
+    root = tmp_path / "root"
+    root.mkdir()
+    for name in ("artifact.key", "artifact.key.lock", "identity", "payload"):
+        (root / name).write_bytes(b"example")
+    ring = tmp_path / "keyring"
+    ring.write_text("{}")
+    copy = dict(
+        ref="daily",
+        format=fmt,
+        path="root",
+        sha256="ab" * 32,
+        namespace="cd" * 32,
+        envelope_sha256="ee" * 32,
+    )
+    raw = json.dumps(dict(version=1, copies=[copy]))
+    assert retention.inventory(raw) == [copy]
+    for field in ("namespace", "envelope_sha256"):
+        with pytest.raises(ValueError):
+            retention.inventory(
+                json.dumps(dict(version=1, copies=[{**copy, field: "00" * 32}]))
+            )
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=1,
+        antfly="antfly",
+        max_input_bytes=35,
+        retiring_keys={"old"},
+        retiring_archive_ciphers=["chacha20-poly1305"],
+        keyring_profiles={},
+        artifact_keyring=None,
+        spool_keyring=None,
+    )
+    assert retention.verify(copy, args, {})["status"] == "unverified"
+    command, option = retention.ARTIFACT_ROOTS[fmt]
+    setattr(args, option, ring)
+    report = dict(
+        copy,
+        wrapping_key_id="old",
+        data_key_id="artifact-data:v1:" + "a1" * 32,
+        envelope_cipher="aes256-gcm",
+        object_cipher_counts={"aes256-gcm": 0, "chacha20-poly1305": 1},
+        verified_object_count=1,
+        file_count=4,
+        logical_bytes=3,
+        physical_bytes=28,
+    )
+
+    def native(argv, timeout):
+        assert argv == [
+            "antfly",
+            "storage",
+            command,
+            root,
+            copy["namespace"],
+            ring,
+            "--max-input-bytes",
+            "35",
+        ]
+        return report
+
+    monkeypatch.setattr(retention, "native_report", native)
+    sources = {}
+    row = {
+        **copy,
+        "expected_sha256": copy["sha256"],
+        **retention.verify(copy, args, sources),
+    }
+    assert row["status"] == "requires_key"
+    assert row["matched_archive_ciphers"] == ["chacha20-poly1305"]
+    assert retention.current_generations(sources["daily"])
+    assert (
+        len(sources["daily"]) == 2
+    )  # One keyring and one root, independent of file count.
+    assert isinstance(sources["daily"][-1][1], retention.RootGeneration)
+    fleet.match_local_artifact(copy, row)
+    with pytest.raises(ValueError):
+        fleet.match_local_artifact(copy, dict(row, namespace="ff" * 32))
+    bindings = dict(
+        fleet.retained_bindings(
+            {"audit": fleet.LOCAL, "inventory": "plan"},
+            {"copies": [row]},
+            SimpleNamespace(envelope_bindings=[]),
+        )
+    )
+    assert bindings[copy["envelope_sha256"]] == (
+        fmt,
+        copy["namespace"],
+        report["data_key_id"],
+        "old",
+        "aes256-gcm",
+    )
+    assert bindings[copy["sha256"]][1]["verified_object_count"] == 1
+    # Rewrapping changes both inventory digests. Independent scopes must
+    # still agree on the data key behind the same authenticated namespace.
+    rewrapped = dict(
+        row,
+        wrapping_key_id="new",
+        envelope_sha256="ae" * 32,
+        expected_sha256="bb" * 32,
+    )
+    reports = {
+        name: (
+            {"audit": fleet.LOCAL, "inventory": name},
+            {"copies": [item]},
+            fleet.FleetEvidence({"unrelated"}),
+        )
+        for name, item in (("before", row), ("after", rewrapped))
+    }
+    results = {name: {"status": fleet.CLEAR} for name in reports}
+    assert (
+        fleet.fleet_status({"unrelated"}, reports, results)["unverified_scopes"] == []
+    )
+    rewrapped["data_key_id"] = "artifact-data:v1:" + "de" * 32
+    verdict = fleet.fleet_status({"unrelated"}, reports, results)
+    assert set(verdict["unverified_scopes"]) == set(reports)
+    assert verdict["keys"][0]["status"] == fleet.UNVERIFIED
+    deps = retention.retained_dependencies(row, True)
+    assert {dep.role: dep.ciphers for dep in deps.components} == {
+        "root_envelope": {"aes256-gcm"},
+        "root_data": {"chacha20-poly1305"},
+    }
+    args.retiring_keys = {report["data_key_id"]}
+    assert retention.verify(copy, args, {})["status"] == "requires_key"
+    args.retiring_keys = {"other"}
+    assert retention.verify(copy, args, {})["status"] == "uses_retiring_archive_cipher"
+    args.retiring_archive_ciphers = []
+    assert retention.verify(copy, args, {})["status"] == "verified_other_key"
+    for field, value in (
+        ("verified_object_count", True),
+        ("object_cipher_counts", {"aes256-gcm": 1}),
+        ("data_key_id", None),
+        ("data_key_id", "artifact-data:v1:" + "00" * 32),
+        ("data_key_id", "artifact-data:v1:" + "AA" * 32),
+        ("data_key_id", "artifact-data:v1:1234"),
+        ("file_count", 5),
+        ("physical_bytes", 29),
+        ("sha256", "ff" * 32),
+        ("namespace", "ff" * 32),
+        ("envelope_sha256", "ff" * 32),
+        ("format", "other"),
+        ("envelope_cipher", "unknown"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(report, field, value)
+            assert retention.verify(copy, args, {})["status"] == "unverified"
+    (root / "late").write_bytes(b"late")
+    assert not retention.current_generations(sources["daily"])
+    (root / "late").unlink()
+
+    def mutate(argv, timeout):
+        (root / "payload").write_bytes(b"changed")
+        return report
+
+    monkeypatch.setattr(retention, "native_report", mutate)
+    assert retention.verify(copy, args, {})["reason"] == "source_changed"
+    (root / "link").symlink_to(ring)
+    assert retention.verify(copy, args, {})["status"] == "unverified"
+
+
+def test_root_generation_nested_members_and_limits(tmp_path):
+    root = tmp_path / "store"
+    nested = root / "objects" / "private"
+    nested.mkdir(parents=True)
+    (root / "empty").mkdir()
+    (root / "lock").touch()
+    payload = nested / "payload"
+    payload.write_bytes(b"old")
+    pin = retention.root_generation(root, 3, 2)
+    assert (pin.files, pin.size) == (2, 3)
+    assert pin.matches(root)
+    with pytest.raises(ValueError, match="scan limits"):
+        retention.root_generation(root, 2, 2)
+    with pytest.raises(ValueError, match="scan limits"):
+        retention.root_generation(root, 3, 1)
+    # Preserve the length and mtime. A replacement still changes the generation.
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new")
+    stamp = payload.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    replacement.replace(payload)
+    assert not pin.matches(root)
+    pin = retention.root_generation(root, 3)
+    (root / "empty").rmdir()
+    assert not pin.matches(root)
+    pin = retention.root_generation(root, 3)
+    (nested / "alias").symlink_to(payload)
+    assert not retention.current_generations([(root, pin)])
+    with pytest.raises(ValueError, match="unexpected artifact"):
+        retention.root_generation(root, 3)
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    assert not pin.matches(alias)
+
+
+def test_root_generation_detects_mutation_during_enumeration(tmp_path, monkeypatch):
+    root = tmp_path / "store"
+    root.mkdir()
+    (root / "file").touch()
+    scan = os.scandir
+
+    def change_directory(path):
+        (root / "late").touch()
+        os.utime(root, ns=(0, 0))
+        return scan(path)
+
+    monkeypatch.setattr(retention.os, "scandir", change_directory)
+    with pytest.raises(ValueError, match="directory changed"):
+        retention.root_generation(root, 100)
+
+
+def test_lake_cache_retirement_pins_and_profile(tmp_path, monkeypatch):
+    root = tmp_path / "cache"
+    marker = root / "encrypted-v1" / "lake-range.key"
+    marker.parent.mkdir(parents=True)
+    marker.write_bytes(b"marker")
+    ring = tmp_path / "ring"
+    ring.write_bytes(b"ring")
+    profiles = tmp_path / "profiles"
+    profiles.write_bytes(b"profiles")
+    copy = {
+        "format": "lake_cache_key",
+        "ref": "reader",
+        "path": "cache",
+        "sha256": hashlib.sha256(marker.read_bytes()).hexdigest(),
+        "owner": "ab" * 32,
+        "recovery_profile": "reader",
+    }
+    assert retention.inventory(json.dumps({"version": 1, "copies": [copy]})) == [copy]
+    for owner in (None, "0" * 64, "AB" * 32, "ab"):
+        with pytest.raises(ValueError, match="cache owner"):
+            retention.inventory(
+                json.dumps({"version": 1, "copies": [dict(copy, owner=owner)]})
+            )
+    args = SimpleNamespace(
+        inventory=tmp_path / "inventory",
+        timeout=1,
+        antfly="antfly",
+        retiring_keys={"old"},
+        max_input_bytes=6,
+        keyring_profiles={"reader": {"keyring": ring}},
+        keyring_profiles_generation=retention.recovery_generation(profiles),
+    )
+    proof = {
+        "scope": "antfly/lake-range-cache/v1",
+        "revision": 1,
+        "owner": copy["owner"],
+        "sha256": copy["sha256"],
+        "wrapping_key_id": "new",
+        "cipher": "aes256-gcm",
+        "recovery": "disposable",
+    }
+
+    def verify(command, timeout):
+        assert command == ["antfly", "storage", "verify-lake-cache-key", root, ring]
+        return proof
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    sources = {}
+    result = retention.verify(copy, args, sources)
+    assert result["status"] == "verified_other_key"
+    assert {path for path, _ in sources["reader"]} == {profiles, ring, marker}
+    for field, bad in (
+        ("owner", "cd" * 32),
+        ("sha256", "ee" * 32),
+        ("revision", True),
+        ("scope", "antfly/lake-range-cache/v2"),
+        ("cipher", "unknown"),
+        ("wrapping_key_id", ""),
+        ("recovery", "required"),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setitem(proof, field, bad)
+            observed = {}
+            assert retention.verify(copy, args, observed)["status"] == "unverified"
+            assert not observed
+
+    args.retiring_archive_ciphers = {"aes256-gcm", "xchacha20-poly1305"}
+    result = retention.verify(copy, args, {})
+    assert result["status"] == "uses_retiring_archive_cipher"
+    assert result["matched_archive_ciphers"] == sorted(args.retiring_archive_ciphers)
+    args.max_input_bytes = 5
+    assert retention.verify(copy, args, {})["reason"] == "input_limit_exceeded"
+    args.max_input_bytes = 6
+
+    def replace_marker(command, timeout):
+        marker.write_bytes(b"replacement")
+        return proof
+
+    monkeypatch.setattr(retention, "native_report", replace_marker)
+    assert retention.verify(copy, args, {})["reason"] == "source_changed"
+    assert not retention.current_generations(sources["reader"])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "published",
+        "retained_ref",
+        "stale_inventory",
+        "missing_seal",
+        "wrong_seal",
+        "changed_ref",
+        "existing",
+        "bad_signature",
+        "changed_blob",
+        "source_rotated",
+        "wrong_digest",
+        "staged_seal_changed",
+        "input_limit",
+        "profile",
+    ],
+)
+def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys, case):
+    import stage_native_recovery as staging
+
+    inventory, reports, _, _ = native_inventory
+    doc = json.loads(inventory.read_bytes())
+    copy = doc["copies"][0]
+    digest = copy["sha256"]
+    root = tmp_path / "repo"
+    dest = tmp_path / "staged"
+    (root / "seals").mkdir()
+    (root / "refs").mkdir()
+    seal = root / "seals" / digest
+    seal.write_bytes(
+        staging.canonical(
+            dict(
+                schema_version=1,
+                manifest_sha256=digest,
+                blob_count=len(reports),
+                representation="portable",
+            )
+        )
+    )
+    ref = root / "refs/daily"
+    original = staging.canonical(
+        dict(
+            schema_version=1,
+            backup_id="daily",
+            manifest_sha256=digest,
+            generation=2,
+            updated_at_unix_ns=123,
+        )
+    )
+    ref.write_bytes(original)
+    (root / "refs/unrelated").write_text("unrelated")
+    extra = []
+    if case == "profile":
+        profile = tmp_path / "profiles.json"
+        profile.write_text(
+            json.dumps(
+                {
+                    "archived": dict(
+                        policy=copy.pop("policy"),
+                        catalog_keyring="catalog",
+                        shard_keyring="shards",
+                    )
+                }
+            )
+        )
+        copy["recovery_profile"] = "archived"
+        inventory.write_text(json.dumps(doc))
+        extra = ["--native-recovery-profiles", str(profile)]
+    if case == "input_limit":
+        extra = ["--max-input-bytes", "1"]
+    if case == "missing_seal":
+        seal.unlink()
+    if case == "wrong_seal":
+        seal.write_bytes(
+            seal.read_bytes().replace(b'"blob_count":2', b'"blob_count":1')
+        )
+    if case in ("changed_ref", "retained_ref"):
+        ref.write_bytes(original.replace(digest.encode(), b"0" * 64))
+        if case == "retained_ref":
+            retained = tmp_path / "retained"
+            retained.write_bytes(original)
+            extra = ["--reference-file", str(retained)]
+    if case == "existing":
+        dest.mkdir()
+        (dest / "preserve").write_text("keep")
+    if case == "changed_blob":
+        path = next(iter(reports))
+        path.write_bytes(b"x" * path.stat().st_size)
+
+    def verify(command, timeout):
+        assert timeout > 0
+        assert not (dest / "refs/daily").exists()
+        if command[3] == "verify-manifest":
+            assert (
+                command[command.index("--manifest") + 1] == dest / "manifests" / digest
+            )
+            assert (
+                command[command.index("--signature-set") + 1].read_bytes() == b"signed"
+            )
+            if case == "bad_signature":
+                raise subprocess.CalledProcessError(1, command)
+            return dict(manifest_sha256=digest, backup_id="daily", policy_generation=3)
+        blob = command[command.index("--input") + 1]
+        assert blob.parent == dest / "blobs/sha256"
+        if case == "staged_seal_changed":
+            (dest / "seals" / digest).write_bytes(b"{}")
+        if case == "source_rotated":
+            ref.write_bytes(original)
+        return {
+            **reports[root / "blobs/sha256" / blob.name],
+            "sha256": hashlib.sha256(blob.read_bytes()).hexdigest(),
+        }
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    pin = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    if case == "wrong_digest":
+        (root / "manifests" / digest).write_bytes(b"{}")
+    if case == "stale_inventory":
+        inventory.write_bytes(inventory.read_bytes() + b" ")
+    status = staging.main(
+        [
+            str(inventory),
+            "--inventory-sha256",
+            pin,
+            "--ref",
+            "daily:1",
+            "--destination",
+            str(dest),
+            "--antfly",
+            "antfly",
+            "--manifest-openssl-library",
+            "libcrypto",
+            "--native-catalog-keyring",
+            str(tmp_path / "catalog"),
+            "--archive-keyring",
+            str(tmp_path / "shards"),
+            *extra,
+        ]
+    )
+    console = capsys.readouterr()
+    if case in ("published", "retained_ref", "profile"):
+        assert status == 0, console.err
+        report = json.loads(console.out)
+        assert report["verified_object_count"] == 2
+        assert report["status"] == "staged"
+        assert (dest / "refs/daily").read_bytes() == original
+        assert (dest / "attestations/v1/3" / digest).read_bytes() == b"signed"
+        assert not (dest / "refs/unrelated").exists()
+        assert (dest / "seals" / digest).read_bytes() == seal.read_bytes()
+    else:
+        assert status == 2
+        assert not console.out
+        assert str(tmp_path) not in console.err
+        if case == "existing":
+            assert (dest / "preserve").read_text() == "keep"
+        else:
+            assert not dest.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "shared",
+        "separate_keys",
+        "changed_first_ref",
+        "changed_first_blob",
+        "changed_pending_ref",
+        "second_signature",
+        "duplicate",
+        "same_backup_id",
+        "mixed_roots",
+        "ambiguous_reference",
+        "unknown",
+    ],
+)
+def test_stage_native_set_publishes_only_complete_selection(
+    native_inventory, tmp_path, monkeypatch, capsys, case
+):
+    import stage_native_recovery as staging
+
+    inventory, reports, _, _ = native_inventory
+    document = json.loads(inventory.read_bytes())
+    first = document["copies"][0]
+    root = tmp_path / first["path"]
+    dest = tmp_path / "selection"
+    (root / "refs").mkdir()
+    (root / "seals").mkdir()
+    manifest = json.loads((root / "manifests" / first["sha256"]).read_bytes())
+    if case != "same_backup_id":
+        manifest["backup_id"] = "weekly"
+    encoded = json.dumps(manifest).encode()
+    digest = hashlib.sha256(encoded).hexdigest()
+    second = dict(first, ref="weekly:1", sha256=digest)
+    if case == "mixed_roots":
+        second["path"] = "other"
+    if case == "separate_keys":
+        for copy, profile in ((first, "a"), (second, "b")):
+            del copy["policy"]
+            copy["recovery_profile"] = profile
+    document["copies"].append(second)
+    inventory.write_text(json.dumps(document))
+    (root / "manifests" / digest).write_bytes(encoded)
+    for item, name in ((first, "daily"), (second, manifest["backup_id"])):
+        (root / "refs" / name).write_bytes(
+            staging.canonical(
+                dict(
+                    schema_version=1,
+                    backup_id=name,
+                    manifest_sha256=item["sha256"],
+                    generation=1,
+                    updated_at_unix_ns=1,
+                )
+            )
+        )
+        (root / "seals" / item["sha256"]).write_bytes(
+            staging.canonical(
+                dict(
+                    schema_version=1,
+                    manifest_sha256=item["sha256"],
+                    blob_count=len(reports),
+                    representation="portable",
+                )
+            )
+        )
+    verified = []
+    scans = []
+
+    def verify(command, timeout):
+        assert not (dest / "refs").exists()
+        if command[3] == "verify-manifest":
+            path = command[command.index("--manifest") + 1]
+            backup_id = json.loads(path.read_bytes())["backup_id"]
+            verified.append(backup_id)
+            if backup_id == "weekly":
+                if case == "second_signature":
+                    raise subprocess.CalledProcessError(1, command)
+                if case == "changed_first_ref":
+                    (root / "refs/daily").write_bytes(b"changed")
+                if case == "changed_first_blob":
+                    (dest / "blobs/sha256" / next(iter(reports)).name).write_bytes(
+                        b"changed"
+                    )
+                if case == "changed_pending_ref":
+                    (dest / "refs.pending/daily").write_bytes(b"changed")
+            return dict(
+                manifest_sha256=path.name,
+                backup_id=backup_id,
+                policy_generation=len(verified),
+            )
+        blob = command[command.index("--input") + 1]
+        scans.append(blob.name)
+        return reports[root / "blobs/sha256" / blob.name]
+
+    monkeypatch.setattr(retention, "native_report", verify)
+    other = {"duplicate": first["ref"], "unknown": "absent"}.get(case, second["ref"])
+    args = [
+        str(inventory),
+        "--inventory-sha256",
+        hashlib.sha256(inventory.read_bytes()).hexdigest(),
+        "--destination",
+        str(dest),
+        "--antfly",
+        "antfly",
+        "--manifest-openssl-library",
+        "crypto",
+        "--ref",
+        first["ref"],
+        "--ref",
+        other,
+    ]
+    if case == "separate_keys":
+        (tmp_path / "other-shards").write_text("{}")
+        profiles = tmp_path / "profiles.json"
+        profiles.write_text(
+            json.dumps(
+                {
+                    name: dict(
+                        policy="active-policy",
+                        catalog_keyring="catalog",
+                        shard_keyring=shards,
+                    )
+                    for name, shards in (("a", "shards"), ("b", "other-shards"))
+                }
+            )
+        )
+        args.extend(["--native-recovery-profiles", str(profiles)])
+    else:
+        args.extend(
+            [
+                "--archive-keyring",
+                str(tmp_path / "shards"),
+                "--native-catalog-keyring",
+                str(tmp_path / "catalog"),
+            ]
+        )
+    if case == "ambiguous_reference":
+        args.extend(["--reference-file", str(root / "refs/daily")])
+    status = staging.main(args)
+    output = capsys.readouterr()
+    if case not in ("shared", "separate_keys"):
+        assert status == 2 and not output.out and not dest.exists()
+        if case.startswith("changed_") or case == "second_signature":
+            assert verified == ["daily", "weekly"]
+        return
+    assert status == 0, output.err
+    report = json.loads(output.out)
+    assert report["blob_count"] == len(reports)
+    assert verified == ["daily", "weekly"]
+    assert [row["ref"] for row in report["generations"]] == [
+        first["ref"],
+        second["ref"],
+    ]
+    assert len(scans) == len(reports) + int(case == "separate_keys")
+    assert {p.name for p in (dest / "refs").iterdir()} == set(verified)
+    for generation, item in enumerate((first, second), 1):
+        assert (
+            dest / "attestations/v1" / str(generation) / item["sha256"]
+        ).read_bytes() == b"signed"
+
+
+@pytest.mark.parametrize("pin", [None, "", "ab" * 31, "AB" * 32, "0" * 64, 42])
+def test_directory_source_artifact_requires_valid_pin(pin):
+    item = dict(
+        format="directory_source_artifact",
+        ref="source",
+        path="retained",
+        owner="primary",
+        envelope="directory.key",
+        sha256="aa" * 32,
+        envelope_sha256="bb" * 32,
+        source_pin=pin,
+    )
+    with pytest.raises(ValueError, match="source pin"):
+        retention.inventory(json.dumps(dict(version=1, copies=[item])))
+
+
+@pytest.mark.parametrize(
+    "logical,change",
+    [
+        (4096, {}),
+        (65536, {}),
+        (65537, {}),
+        (4096, {"source_pin": "ab" * 32}),
+        (4096, {"source_cipher": "other"}),
+        (4096, {"envelope_cipher": "other"}),
+        (4096, {"sha256": "ab" * 32}),
+        (4096, {"envelope_sha256": "ab" * 32}),
+        (4096, {"logical_bytes": True}),
+        (4096, {"logical_bytes": 0}),
+        (4096, {"logical_bytes": 105, "size_bytes": 201}),
+        (65537, {"logical_bytes": 65536}),
+        (4096, {"key_dependency": None}),
+        (4096, {"key_dependency": {"member": "other"}}),
+        (4096, {"key_dependency": {"key_reference": "other"}}),
+        (4096, {"key_dependency": {"cipher": "aes256-gcm"}}),
+        (4096, {"key_dependency": {"recovery": "disposable"}}),
+        (4096, {"wrapping_key_id": "other"}),
+        (4096, {"envelope_cipher": "aes256-gcm"}),
+        (4096, {"size_bytes": 4193, "logical_bytes": 4097}),
+        (65537, {"size_bytes": 65672}),
+    ],
+)
+def test_directory_source_artifact_binds_pages_and_envelope(
+    tmp_path, monkeypatch, capsys, logical, change
+):
+    source, envelope, keyring = (
+        tmp_path / name for name in ("retained", "directory.key", "keys")
+    )
+    envelope.write_bytes(b"envelope")
+    keyring.write_bytes(b"keys")
+    size = logical + (96 if logical <= 65536 else 136)
+    source.write_bytes(b"x" * size)
+    item = dict(
+        ref="source",
+        path=source.name,
+        format="directory_source_artifact",
+        owner="primary",
+        envelope=envelope.name,
+        sha256="aa" * 32,
+        envelope_sha256="bb" * 32,
+        source_pin="dc" * 32,
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps(dict(version=1, copies=[item])))
+
+    def scan(command, **kwargs):
+        assert command[1:] == [
+            "storage",
+            "verify-directory-source-artifact",
+            source,
+            envelope,
+            "primary",
+            str(keyring),
+            item["source_pin"],
+            "--max-input-bytes",
+            "70000",
+        ]
+        report = dict(
+            format=item["format"],
+            source_pin=item["source_pin"],
+            size_bytes=size,
+            logical_bytes=logical,
+            store_id="cc" * 16,
+            wrapping_key_id="wrapping",
+            sha256=item["sha256"],
+            envelope_sha256=item["envelope_sha256"],
+            source_cipher="aes256-gcm",
+            envelope_cipher="xchacha20-poly1305",
+            key_dependency=dict(
+                version=1,
+                scope="antfly/directory-primary-key/v1",
+                role="directory",
+                member="primary",
+                revision=1,
+                key_reference="wrapping",
+                key_version=None,
+                cipher="xchacha20-poly1305",
+                recovery="cold_reopen_and_read",
+            ),
+        )
+        if "key_dependency" in change:
+            if change["key_dependency"] is None:
+                del report["key_dependency"]
+            else:
+                report["key_dependency"].update(change["key_dependency"])
+        else:
+            report.update(change)
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
+
+    monkeypatch.setattr(retention.subprocess, "run", scan)
+    args = [
+        str(inventory),
+        "--directory-keyring",
+        str(keyring),
+        "--max-input-bytes",
+        "70000",
+    ]
+    # Key-only audits must also verify the page framing and owner binding.
+    assert retention.main([*args, "--retiring-key", "wrapping"]) == (2 if change else 1)
+    key_row = json.loads(capsys.readouterr().out)["copies"][0]
+    assert key_row["status"] == ("unverified" if change else "requires_key")
+    assert retention.main([*args, "--retiring-archive-cipher", "aes256-gcm"]) == (
+        2 if change else 1
+    )
+    row = json.loads(capsys.readouterr().out)["copies"][0]
+    if change:
+        assert row["status"] == "unverified"
+    else:
+        assert row["status"] == "uses_retiring_archive_cipher"
+        (component,) = retention.local_components(row, True).components
+        assert component.member == item["source_pin"]
+        assert component.envelope.member == "primary"
+        assert component.key_reference == "wrapping"
+        assert component.ciphers == {"aes256-gcm", "xchacha20-poly1305"}
+        assert row["logical_bytes"] == logical and row["size_bytes"] == size

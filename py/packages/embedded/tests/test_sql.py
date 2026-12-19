@@ -416,12 +416,17 @@ def test_database_backup_preserves_catalog_constraints_and_atomic_restore(
         assert imported.sql("SELECT name FROM parents")["rows"] == [["first"]]
 
 
+@pytest.mark.parametrize("archive_format", ["afb", "afe"])
 @pytest.mark.parametrize("destination_storage", [af.Storage.LITE, af.Storage.DIRECTORY])
 def test_database_backup_rebuilds_indexes_and_enrichments_before_readonly_open(
-    require_native, tmp_path, destination_storage
+    require_native, tmp_path, destination_storage, archive_format
 ):
     source_path = tmp_path / "indexed.aflite"
-    backup_path = tmp_path / "indexed.afb"
+    backup_path = tmp_path / f"indexed.{archive_format}"
+    archive_key = tmp_path / "archive-key.json" if archive_format == "afe" else None
+    if archive_key:
+        with os.fdopen(os.open(archive_key, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as ring:
+            json.dump({"active": "fixture", "keys": [{"id": "fixture", "key": "ab" * 32}]}, ring)
     with af.create(source_path, no_sync=True) as source:
         source.create_table("named", {})
         for name in ("default", "named"):
@@ -461,10 +466,15 @@ def test_database_backup_rebuilds_indexes_and_enrichments_before_readonly_open(
         txn_id = b"0123456789abcdef"
         source.begin_transaction(txn_id, 3)
         source.write_transaction(txn_id, [af.WriteIntent(key="pending", value=b'{"title":"pending"}')])
-        source.backup_to_file(backup_path)
+        source.backup_to_file(backup_path, keyring=archive_key)
         source.resolve_transaction(txn_id, af.TxnStatus.ABORTED, 0)
     destination = tmp_path / ("indexed-copy.aflite" if destination_storage == af.Storage.LITE else "indexed-copy")
-    af.restore_file(destination, backup_path, storage=destination_storage)
+    if archive_key:
+        opener = af.create if destination_storage == af.Storage.LITE else af.open
+        with opener(destination, storage=destination_storage) as target:
+            target.import_encrypted_file(backup_path, keyring=archive_key)
+    else:
+        af.restore_file(destination, backup_path, storage=destination_storage)
     with af.open_with_options(
         destination, af.OpenOptions(storage=destination_storage, mode=af.OpenMode.READONLY)
     ) as restored:

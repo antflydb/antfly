@@ -190,6 +190,15 @@ export interface NativeLibrary {
   errorCodeDescription: KoffiFunc<(code: number) => string>;
   openOptionsInit: KoffiFunc<(options: object) => number>;
 
+  liteCreateWithKeyring?: KoffiFunc<
+    (path: string, fileKeyring: string, options: object, outHandle: unknown[]) => number
+  >;
+  liteOpenWithKeyring?: KoffiFunc<
+    (path: string, fileKeyring: string, options: object, outHandle: unknown[]) => number
+  >;
+  dbOpenWithKeyring?: KoffiFunc<
+    (path: string, owner: string, keyring: string, options: object, outHandle: unknown[]) => number
+  >;
   dbOpenWithOptions: KoffiFunc<(path: string, options: object, outHandle: unknown[]) => number>;
   dbCreateWithOptions: KoffiFunc<(path: string, options: object, outHandle: unknown[]) => number>;
   liteOpenHosted: KoffiFunc<(path: string, outHandle: unknown[]) => number>;
@@ -223,6 +232,12 @@ export interface NativeLibrary {
   dbStatusJson: KoffiFunc<(handle: unknown, out: object) => number>;
   dbCapabilitiesJson: KoffiFunc<(handle: unknown, out: object) => number>;
   dbBackup: KoffiFunc<(handle: unknown, out: object) => number>;
+  dbBackupEncryptedFile?: KoffiFunc<
+    (handle: unknown, path: string, keyring: string, options: object) => number
+  >;
+  dbImportEncryptedFile?: KoffiFunc<
+    (handle: unknown, path: string, keyring: string, stagingDir: string) => number
+  >;
   dbImportBackup: KoffiFunc<(handle: unknown, backup: object) => number>;
   restoreBackupJson: KoffiFunc<
     (
@@ -496,6 +511,47 @@ function buildNative(): NativeLibrary {
   const handle = koffi.load(resolved.path);
 
   const f = handle.func.bind(handle);
+  let dbOpenWithKeyring: NativeLibrary["dbOpenWithKeyring"];
+  try {
+    dbOpenWithKeyring = f("antfly_db_open_with_keyring", "uint32_t", [
+      "str",
+      "str",
+      "str",
+      PAntflyOpenOptions,
+      PAntflyDbOut,
+    ]);
+  } catch {
+    dbOpenWithKeyring = undefined;
+  }
+  let liteOpenWithKeyring: NativeLibrary["liteOpenWithKeyring"];
+  let liteCreateWithKeyring: NativeLibrary["liteCreateWithKeyring"];
+  try {
+    const args = ["str", "str", PAntflyOpenOptions, PAntflyDbOut];
+    liteOpenWithKeyring = f("antfly_lite_open_with_keyring", "uint32_t", args);
+    liteCreateWithKeyring = f("antfly_lite_create_with_keyring", "uint32_t", args);
+  } catch {
+    liteOpenWithKeyring = undefined;
+    liteCreateWithKeyring = undefined;
+  }
+  let dbBackupEncryptedFile: NativeLibrary["dbBackupEncryptedFile"];
+  let dbImportEncryptedFile: NativeLibrary["dbImportEncryptedFile"];
+  try {
+    dbBackupEncryptedFile = f("antfly_db_backup_encrypted_file", "uint32_t", [
+      PAntflyDb,
+      "str",
+      "str",
+      AntflySlice,
+    ]);
+    dbImportEncryptedFile = f("antfly_db_import_encrypted_file", "uint32_t", [
+      PAntflyDb,
+      "str",
+      "str",
+      "str",
+    ]);
+  } catch {
+    dbBackupEncryptedFile = undefined;
+    dbImportEncryptedFile = undefined;
+  }
   let dbArtifactOriginCountsJson: NativeLibrary["dbArtifactOriginCountsJson"];
   try {
     dbArtifactOriginCountsJson = f("antfly_db_artifact_origin_counts_json", "uint32_t", [
@@ -544,6 +600,7 @@ function buildNative(): NativeLibrary {
     errorCodeDescription: f("antfly_error_code_description", "str", ["uint32_t"]),
     openOptionsInit: f("antfly_open_options_init", "uint32_t", [PAntflyOpenOptionsOut]),
 
+    dbOpenWithKeyring,
     dbOpenWithOptions: f("antfly_db_open_with_options", "uint32_t", [
       "str",
       PAntflyOpenOptions,
@@ -554,6 +611,8 @@ function buildNative(): NativeLibrary {
       PAntflyOpenOptions,
       PAntflyDbOut,
     ]),
+    liteOpenWithKeyring,
+    liteCreateWithKeyring,
     liteOpenHosted: f("antfly_lite_open_hosted", "uint32_t", ["str", PAntflyDbOut]),
     liteCreateHosted: f("antfly_lite_create_hosted", "uint32_t", ["str", PAntflyDbOut]),
 
@@ -593,6 +652,8 @@ function buildNative(): NativeLibrary {
 
     dbStatusJson: f("antfly_db_status_json", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
     dbCapabilitiesJson: f("antfly_db_capabilities_json", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
+    dbBackupEncryptedFile,
+    dbImportEncryptedFile,
     dbBackup: f("antfly_db_backup", "uint32_t", [PAntflyDb, PAntflyBufferOut]),
     dbImportBackup: f("antfly_db_import_backup", "uint32_t", [PAntflyDb, AntflySlice]),
     restoreBackupJson: f("antfly_restore_backup_json", "uint32_t", [

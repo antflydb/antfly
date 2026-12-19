@@ -35,6 +35,7 @@ pub const Fragment = struct {
     document_version_floor: u64 = 0,
     integrity: []const pages.IntegrityEffect,
     artifact_effects: []const pages.IntegrityEffect,
+    context_audience_keys: []const []const u8 = &.{},
     tail: pages.Tail,
     frame_complete: bool,
     scope: online.Scope,
@@ -124,7 +125,7 @@ pub const Fragment = struct {
             .writes = self.writes,
             .deletes = self.deletes,
             .merge_replication = context,
-            .merge_page = .{ .source = source, .sequence = sequence, .phase = .tail, .exhausted = false, .digest = @splat(0), .timestamps = self.timestamps, .ttl_sources = self.ttl_sources, .document_version_floor = self.document_version_floor, .tail = self.tail, .integrity = self.integrity, .artifact_effects = self.artifact_effects },
+            .merge_page = .{ .source = source, .sequence = sequence, .phase = .tail, .exhausted = false, .digest = @splat(0), .timestamps = self.timestamps, .ttl_sources = self.ttl_sources, .document_version_floor = self.document_version_floor, .tail = self.tail, .integrity = self.integrity, .artifact_effects = self.artifact_effects, .context_audience_keys = self.context_audience_keys },
         };
         result.merge_page.?.digest = pages.commandDigest(result);
         return result;
@@ -255,6 +256,7 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const owned = arena.allocator();
+        var context_audience_keys: std.ArrayList([]const u8) = .empty;
         var writes: std.ArrayList(types.BatchWrite) = .empty;
         var deletes: std.ArrayList([]const u8) = .empty;
         var timestamps: std.ArrayList(u64) = .empty;
@@ -280,6 +282,18 @@ pub const Session = struct {
             const is_vector = @import("online_vector_artifacts.zig").isKey(key);
             const is_graph = @import("online_graph_artifacts.zig").isKey(key) or @import("group_source_transfer.zig").isKey(key);
             const is_artifact = is_vector or is_graph;
+            if (retained.isContextAudienceKey(key)) {
+                if (!view.context_audiences or !self.admission.context_audiences or effect.timestamp != 0 or effect.ttl_source != null or effect.value_len != 0)
+                    return error.RetainedEffectsCorrupt;
+                @import("enrichment/context_dependency_store.zig").validatePublicationAudienceEntry(key, "") catch return error.RetainedEffectsCorrupt;
+                if (count != 0 and key.len > max_bytes -| size) break;
+                try context_audience_keys.append(owned, key);
+                size += key.len;
+                count += 1;
+                previous = key;
+                last_key = key;
+                continue;
+            }
             if (!is_integrity and !is_artifact and !internal.isStoredSourceRowKey(key)) return error.RetainedEffectsCorrupt;
             if (effect.ttl_source != null and (!internal.isPrimaryDocumentKey(key) or effect.value_len == null)) return error.RetainedEffectsCorrupt;
             if (effect.value_len == null and effect.timestamp != 0 and (!view.ttl_sources or !internal.isPrimaryDocumentKey(key))) return error.RetainedEffectsCorrupt;
@@ -364,6 +378,7 @@ pub const Session = struct {
             .document_version_floor = document_version_floor,
             .integrity = integrity.items,
             .artifact_effects = artifact_effects.items,
+            .context_audience_keys = context_audience_keys.items,
             .tail = .{ .fragment = .{ .sequence = self.sequence, .offset = self.offset, .total_effects = self.total, .frame_digest = self.frameDigest() } },
             .frame_complete = self.offset + count == self.total,
             .scope = self.scope,

@@ -214,7 +214,7 @@ impl Database {
 
     // -- Open / create ---------------------------------------------------
 
-    /// Opens an existing Antfly Lite database using explicit options.
+    /// Opens a Lite file or directory database using explicit options.
     pub fn open(path: impl AsRef<Path>, options: &OpenOptions) -> Result<Database> {
         Self::open_with(path.as_ref(), options, false)
     }
@@ -329,7 +329,34 @@ impl Database {
         }
 
         let mut handle: *mut antfly_db = std::ptr::null_mut();
-        let code = if create {
+        let code = if let Some(directory) = &options.directory_keyring {
+            if create
+                || options.storage != crate::Storage::Directory
+                || options.file_keyring.is_some()
+            {
+                return Err(Error::InvalidArgument);
+            }
+            let ring = path_to_cstring(&directory.path)?;
+            let owner = std::ffi::CString::new(directory.owner.as_bytes())
+                .map_err(|_| Error::InvalidArgument)?;
+            unsafe {
+                sys::antfly_db_open_with_keyring(
+                    c_path.as_ptr(),
+                    owner.as_ptr(),
+                    ring.as_ptr(),
+                    &c_opts,
+                    &mut handle,
+                )
+            }
+        } else if let Some(keyring) = &options.file_keyring {
+            let ring = path_to_cstring(keyring)?;
+            let open = if create {
+                sys::antfly_lite_create_with_keyring
+            } else {
+                sys::antfly_lite_open_with_keyring
+            };
+            unsafe { open(c_path.as_ptr(), ring.as_ptr(), &c_opts, &mut handle) }
+        } else if create {
             unsafe { sys::antfly_db_create_with_options(c_path.as_ptr(), &c_opts, &mut handle) }
         } else {
             unsafe { sys::antfly_db_open_with_options(c_path.as_ptr(), &c_opts, &mut handle) }
@@ -389,6 +416,42 @@ impl Database {
     pub fn backup_json(&self, options: impl AsRef<[u8]>) -> Result<Vec<u8>> {
         self.with_input_output(options.as_ref(), |h, input, out| unsafe {
             sys::antfly_db_backup_json(h, input, out)
+        })
+    }
+
+    /// Stream a database backup into a new .afe file. Empty options select all tables.
+    pub fn backup_encrypted_file(
+        &self,
+        path: impl AsRef<Path>,
+        keyring: impl AsRef<Path>,
+        options: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        let path = path_to_cstring(path.as_ref())?;
+        let keyring = path_to_cstring(keyring.as_ref())?;
+        self.with_input(options.as_ref(), |handle, options| unsafe {
+            sys::antfly_db_backup_encrypted_file(handle, path.as_ptr(), keyring.as_ptr(), options)
+        })
+    }
+
+    /// Stream into an unpublished generation of the empty database. Pass an empty string for streaming-only restore. Older libraries require protected plaintext scratch.
+    pub fn import_encrypted_file(
+        &self,
+        path: impl AsRef<Path>,
+        keyring: impl AsRef<Path>,
+        staging_dir: impl AsRef<Path>,
+    ) -> Result<()> {
+        let path = path_to_cstring(path.as_ref())?;
+        let keyring = path_to_cstring(keyring.as_ref())?;
+        let stage = path_to_cstring(staging_dir.as_ref())?;
+        self.with_handle(|handle| {
+            check(unsafe {
+                sys::antfly_db_import_encrypted_file(
+                    handle,
+                    path.as_ptr(),
+                    keyring.as_ptr(),
+                    stage.as_ptr(),
+                )
+            })
         })
     }
 

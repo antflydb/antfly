@@ -24,13 +24,58 @@ const publisher = local.system_catalog_logical_replication_publisher;
 const attestation = @import("../metadata/store_root_attestation.zig");
 const signing = local.storage_db_root_signing_identity;
 const A = std.mem.Allocator;
-pub const ObservationProof = attestation.ProofFor("antfly/logical-capture-observation/signature/v1\x00", "antfly/logical-capture-observation/accepted/v1\x00");
-pub const GuardProof = attestation.ProofFor("antfly/logical-capture-owner/signature/v1\x00", "antfly/logical-capture-owner/accepted/v1\x00");
-pub const CapacityProof = attestation.ProofFor("antfly/logical-capture-capacity/signature/v1\x00", "antfly/logical-capture-capacity/accepted/v1\x00");
+
+/// Detached evidence authenticates the existing accepted-root commitment.
+/// Keep the wire member absent on classical receipts and out of the logical
+/// digest so retries and retained decisions keep their original identity.
+fn ReceiptEvidence(comptime Receipt: type, comptime family: @import("../metadata/hybrid_proof.zig").detached.Family) type {
+    if (@FieldType(Receipt, "proof") != attestation.ProofFor(@field(attestation.Family, @tagName(family))))
+        @compileError("detached and classical receipt families must agree");
+    const field = if (family == .logical_collection) "logical_collection_mldsa87" else "logical_capture_mldsa87";
+    return struct {
+        fn nativeJsonSkipField(self: Receipt, comptime name: []const u8) bool {
+            return std.mem.eql(u8, name, field) and @field(self, field) == null;
+        }
+
+        fn jsonStringify(self: Receipt, writer: anytype) @TypeOf(writer.*).Error!void {
+            try @import("../metadata/store_root_enrollment.zig").writeFields(self, writer);
+        }
+
+        fn countersign(self: *Receipt, a: A, pq: *const signing.PqIdentity) !void {
+            if (@field(self.*, field) != null or pq.root_incarnation != self.proof.identity.root_incarnation)
+                return error.Forbidden;
+            // Validate the signed image here. The accepting owner separately
+            // joins it to the authorized control or observation request.
+            switch (family) {
+                .logical_capture_owner => try self.validate(.{ .action = self.value.action, .binding = self.value.binding }, a),
+                .logical_capture_observation => try self.validate(self.value.request, a),
+                else => try self.validate(a),
+            }
+            const encoded = try family.sign(pq, &try self.proof.commitment(try self.logicalDigest(a)));
+            @field(self.*, field) = try a.dupe(u8, &encoded);
+        }
+
+        fn verifyCountersignature(self: Receipt, a: A, public: ?*const signing.PqPublicKey) !void {
+            if (try family.admitSlice(public, @field(self, field))) |evidence|
+                try evidence.verify(&try self.proof.commitment(try self.logicalDigest(a)));
+        }
+    };
+}
+
+pub const ObservationProof = attestation.ProofFor(.logical_capture_observation);
+pub const GuardProof = attestation.ProofFor(.logical_capture_owner);
+pub const CapacityProof = attestation.ProofFor(.logical_capture_capacity);
 pub const CapacityReceipt = struct {
     value: local.system_catalog_logical_replication_capacity.Observation,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
     proof: CapacityProof,
+    logical_capture_mldsa87: ?[]const u8 = null,
+
+    const Evidence = ReceiptEvidence(@This(), .logical_capture_capacity);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
         return capture.canonicalDigest(a, "antfly/logical-capture-capacity-receipt/v1\x00", .{ .value = self.value, .completed = self.completed });
@@ -47,6 +92,7 @@ pub const CapacityReceipt = struct {
 
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         var result = self;
+        result.logical_capture_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.logicalDigest(a));
         try result.validate(a);
         return result;
@@ -57,7 +103,7 @@ pub const CapacityReceipt = struct {
     }
 };
 
-pub const OutboxProof = attestation.ProofFor("antfly/logical-capture-outbox/signature/v1\x00", "antfly/logical-capture-outbox/accepted/v1\x00");
+pub const OutboxProof = attestation.ProofFor(.logical_capture_outbox);
 fn requireImage(proof: anytype, namespace: local.storage_db_doc_identity.Namespace, root: u128, position: local.storage_db_receipt_position.Position, incarnation: [32]u8) !void {
     try position.requireNamespace(namespace);
     if (!std.mem.eql(u8, &proof.identity.metadata_incarnation, &incarnation) or root == 0 or
@@ -79,6 +125,18 @@ fn requireImage(proof: anytype, namespace: local.storage_db_doc_identity.Namespa
 pub const GuardReceipt = struct {
     value: capture.Receipt,
     proof: GuardProof,
+    logical_capture_mldsa87: ?[]const u8 = null,
+
+    const Evidence = ReceiptEvidence(@This(), .logical_capture_owner);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
+
+    fn logicalDigest(self: @This(), a: A) ![32]u8 {
+        return self.value.digest(a);
+    }
+
     pub fn validate(self: @This(), control: capture.Control, a: A) !void {
         try self.value.require(control);
         try requireImage(self.proof, self.value.binding.namespace, self.value.physical_root_incarnation, self.value.position, self.value.binding.scope.realm.incarnation);
@@ -86,6 +144,7 @@ pub const GuardReceipt = struct {
     }
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         var result = self;
+        result.logical_capture_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.value.digest(a));
         return result;
     }
@@ -99,6 +158,14 @@ pub const GuardReceipt = struct {
 pub const OutboxReceipt = struct {
     reference: publisher.CaptureRef,
     proof: OutboxProof,
+    logical_capture_mldsa87: ?[]const u8 = null,
+
+    const Evidence = ReceiptEvidence(@This(), .logical_capture_outbox);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
+
     pub fn logicalDigest(self: @This(), a: A) ![32]u8 {
         try self.reference.validate();
         return capture.canonicalDigest(a, "antfly/logical-capture-outbox-reference/v1\x00", self.reference);
@@ -110,6 +177,7 @@ pub const OutboxReceipt = struct {
     }
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         var result = self;
+        result.logical_capture_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.logicalDigest(a));
         return result;
     }
@@ -121,12 +189,19 @@ pub const OutboxReceipt = struct {
     }
 };
 
-pub const TerminalProof = attestation.ProofFor("antfly/logical-capture-terminal/signature/v1\x00", "antfly/logical-capture-terminal/accepted/v1\x00");
+pub const TerminalProof = attestation.ProofFor(.logical_capture_terminal);
 
 pub const TerminalReceipt = struct {
     value: publisher.OrderedTerminal,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
     proof: TerminalProof,
+    logical_capture_mldsa87: ?[]const u8 = null,
+
+    const Evidence = ReceiptEvidence(@This(), .logical_capture_terminal);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
         return capture.canonicalDigest(a, "antfly/logical-capture-terminal-receipt/v1\x00", .{ .value = self.value, .completed = self.completed });
@@ -145,6 +220,7 @@ pub const TerminalReceipt = struct {
 
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         var result = self;
+        result.logical_capture_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.logicalDigest(a));
         try result.validate(a);
         return result;
@@ -155,12 +231,19 @@ pub const TerminalReceipt = struct {
     }
 };
 
-pub const AbortFenceProof = attestation.ProofFor("antfly/logical-capture-abort-fence/signature/v1\x00", "antfly/logical-capture-abort-fence/accepted/v1\x00");
+pub const AbortFenceProof = attestation.ProofFor(.logical_capture_abort_fence);
 
 pub const AbortFenceReceipt = struct {
     value: local.system_catalog_logical_replication_capacity.AbortAbsence,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
     proof: AbortFenceProof,
+    logical_capture_mldsa87: ?[]const u8 = null,
+
+    const Evidence = ReceiptEvidence(@This(), .logical_capture_abort_fence);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
         return capture.canonicalDigest(a, "antfly/logical-capture-abort-fence/v1\x00", .{ .value = self.value, .completed = self.completed });
@@ -178,6 +261,7 @@ pub const AbortFenceReceipt = struct {
 
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         var result = self;
+        result.logical_capture_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.logicalDigest(a));
         try result.validate(a);
         return result;
@@ -190,12 +274,19 @@ pub const AbortFenceReceipt = struct {
 
 pub const TerminalResult = union(enum) { captured: TerminalReceipt, absent: AbortFenceReceipt };
 
-pub const CollectionProof = attestation.ProofFor("antfly/logical-collection/signature/v1\x00", "antfly/logical-collection/accepted/v1\x00");
+pub const CollectionProof = attestation.ProofFor(.logical_collection);
 pub const CollectionReceipt = struct {
     permission: publisher.GcPermission,
     value: publisher.GcObservation,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
     proof: CollectionProof,
+    logical_collection_mldsa87: ?[]const u8 = null,
+
+    const Evidence = ReceiptEvidence(@This(), .logical_collection);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
 
     fn logicalDigest(self: @This(), a: A) ![32]u8 {
         return capture.canonicalDigest(a, "antfly/logical-collection/v1\x00", .{ .permission_digest = try self.permission.digest(a), .value = self.value, .completed = self.completed });
@@ -213,6 +304,7 @@ pub const CollectionReceipt = struct {
 
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         var result = self;
+        result.logical_collection_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.logicalDigest(a));
         try result.validate(a);
         return result;
@@ -231,6 +323,14 @@ pub const ObservationReceipt = struct {
     value: capture.OwnerObservation,
     completed: ?local.storage_read_consistency.ReadSafetyBarrier.FrozenProof = null,
     proof: ObservationProof,
+    logical_capture_mldsa87: ?[]const u8 = null,
+
+    const Evidence = ReceiptEvidence(@This(), .logical_capture_observation);
+    pub const nativeJsonSkipField = Evidence.nativeJsonSkipField;
+    pub const jsonStringify = Evidence.jsonStringify;
+    pub const countersign = Evidence.countersign;
+    pub const verifyCountersignature = Evidence.verifyCountersignature;
+
     pub fn logicalDigest(self: @This(), a: A) ![32]u8 {
         return capture.canonicalDigest(a, "antfly/logical-capture-observation/v1\x00", .{ .value = self.value, .completed = self.completed });
     }
@@ -262,6 +362,7 @@ pub const ObservationReceipt = struct {
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
         try self.value.validate();
         var result = self;
+        result.logical_capture_mldsa87 = null;
         result.proof = try self.proof.sign(root, try self.logicalDigest(a));
         return result;
     }
@@ -602,6 +703,30 @@ test "SQL logical replication capture receipts bind exact owner images and contr
     const command = @import("../system_catalog/catalog_mutations.zig").publicationCollectionAckCommand(collected);
     const command_bytes = try std.json.Stringify.valueAlloc(scratch, command, .{});
     try std.testing.expect(@import("../metadata/schema_reader_wire.zig").requiresSqlPublicationCollection(command_bytes));
+    try std.testing.expect(std.mem.indexOf(u8, command_bytes, "logical_collection_mldsa87") == null);
+    const public = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(52))).public_key.toBytes();
+    var pq: signing.PqIdentity = .{ .seed = @splat(52), .root_incarnation = root.root_incarnation, .key_id = signing.pqKeyId(&public) };
+    try collected.verifyCountersignature(a, null);
+    try std.testing.expectError(error.Forbidden, collected.verifyCountersignature(a, &public));
+    var hybrid = collected;
+    pq.root_incarnation += 1;
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(scratch, &pq));
+    pq.root_incarnation = root.root_incarnation;
+    try hybrid.countersign(scratch, &pq);
+    try std.testing.expectError(error.Forbidden, hybrid.countersign(scratch, &pq));
+    try std.testing.expectError(error.Forbidden, hybrid.verifyCountersignature(a, null));
+    const wire = try std.json.Stringify.valueAlloc(scratch, hybrid, .{});
+    const decoded = try std.json.parseFromSliceLeaky(CollectionReceipt, scratch, wire, .{});
+    try decoded.validate(a);
+    try decoded.verifyCountersignature(a, &public);
+    var modified = decoded;
+    modified.completed.applied_index += 1;
+    modified = try modified.sign(root, a);
+    try std.testing.expect(modified.logical_collection_mldsa87 == null);
+    modified.logical_collection_mldsa87 = decoded.logical_collection_mldsa87;
+    try std.testing.expectError(error.Forbidden, modified.verifyCountersignature(a, &public));
+    modified.logical_collection_mldsa87 = "short";
+    try std.testing.expectError(error.Forbidden, modified.verifyCountersignature(a, &public));
     try Journal.acceptCollection(scratch, &abort_txn, cleanup, collected.value);
     try Journal.acceptCollection(scratch, &abort_txn, cleanup, collected.value);
     try std.testing.expect((try Journal.authorizeCollection(scratch, &abort_txn, request.scope.realm.group_id, incarnation, cleanup)) == null);
@@ -702,6 +827,27 @@ test "SQL logical replication capture receipts bind exact owner images and contr
         .signature = undefined,
     } }).sign(root, a);
     try receipt.validate(control, a);
+    inline for (.{ capacity, outbox_receipt, terminal, absent, observation, receipt }) |classical| {
+        const original = try std.json.Stringify.valueAlloc(scratch, classical, .{});
+        try std.testing.expect(std.mem.indexOf(u8, original, "logical_capture_mldsa87") == null);
+        try classical.verifyCountersignature(a, null);
+        try std.testing.expectError(error.Forbidden, classical.verifyCountersignature(a, &public));
+        var signed = classical;
+        try signed.countersign(scratch, &pq);
+        try std.testing.expectError(error.Forbidden, signed.countersign(scratch, &pq));
+        try std.testing.expectError(error.Forbidden, signed.verifyCountersignature(a, null));
+        const serialized = try std.json.Stringify.valueAlloc(scratch, signed, .{});
+        const round_trip = try std.json.parseFromSliceLeaky(@TypeOf(signed), scratch, serialized, .{});
+        try round_trip.verifyCountersignature(a, &public);
+        var renewed = round_trip;
+        renewed.proof.reporter_incarnation += 1;
+        renewed = try renewed.sign(root, scratch);
+        try std.testing.expect(renewed.logical_capture_mldsa87 == null);
+        renewed.logical_capture_mldsa87 = round_trip.logical_capture_mldsa87;
+        try std.testing.expectError(error.Forbidden, renewed.verifyCountersignature(a, &public));
+        renewed.logical_capture_mldsa87 = "truncated";
+        try std.testing.expectError(error.Forbidden, renewed.verifyCountersignature(a, &public));
+    }
     var foreign = receipt;
     foreign.proof.authority = .{ .native = @splat(42) };
     foreign = try foreign.sign(root, a);
