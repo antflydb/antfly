@@ -160,6 +160,10 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 					t.Fatal(err, stat)
 				}
 				if problem == "" {
+					visual, _ := selectPipeline("captions_v1")
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", captionProfile(), visual, record, base); err == nil {
+						t.Fatal("reused cached rows without validating the caption producer")
+					}
 					if err := os.WriteFile(base+".jsonl", []byte("truncated"), 0600); err != nil {
 						t.Fatal(err)
 					}
@@ -326,7 +330,7 @@ func TestExportUnitProjection(t *testing.T) {
 			}))
 			defer server.Close()
 			out := recordExport{enc: json.NewEncoder(io.Discard), generation: 1, first: 1}
-			_, err := walkProducerUnits(t.Context(), server.Client(), server.URL, "doc", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, &out)
+			_, err := walkQualifiedUnits(t.Context(), server.Client(), server.URL, "doc", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, &out, -1)
 			if tc == "blank" && err != nil || tc == "missing" && (err == nil || !strings.Contains(err.Error(), "missing unit text")) {
 				t.Fatal(err)
 			}
