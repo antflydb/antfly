@@ -14345,10 +14345,11 @@ pub const AntflyApiHandler = struct {
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
         const resolved = (try self.resolvePublicTable(ctx, table_name, &authenticated_identity, .{ .lookup = key })) orelse return ctx.response.build();
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const binding = switch (resolved) {
             .ordinary => |ordinary| ordinary,
-            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt),
-            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt),
+            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt, admission),
+            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt, admission),
             .encrypted_batch, .native_drop => unreachable,
         };
         defer binding.deinit(alloc);
@@ -14400,6 +14401,10 @@ pub const AntflyApiHandler = struct {
                 response.deinit(self.api_server.alloc);
                 return textResponse(ctx, 400, "object document lookup does not support row policies or field projection");
             }
+            if (admission) |live| live.checkAgent() catch {
+                response.deinit(self.api_server.alloc);
+                return textResponse(ctx, 403, "forbidden");
+            };
             return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
         }
 
@@ -14485,7 +14490,7 @@ pub const AntflyApiHandler = struct {
         };
         defer result.deinit(alloc);
 
-        return formatDocumentLookup(ctx, result.json, result.version);
+        return formatDocumentLookup(ctx, admission, result.json, result.version);
     }
 
     fn lookupManagedDocument(
@@ -14494,6 +14499,7 @@ pub const AntflyApiHandler = struct {
         selection: @FieldType(PublicTableSelection, "managed"),
         identity: ?*const AuthenticatedIdentity,
         decrypt: bool,
+        admission: ?ApiHttpServer.ManagedReadFence,
     ) !httpx.Response {
         const a = ctx.allocator;
         var routing = selection.routing;
@@ -14525,7 +14531,7 @@ pub const AntflyApiHandler = struct {
         defer owned.deinit();
         const version = owned.row.version orelse return textResponse(ctx, 503, "managed document version unavailable");
         return if (options.opts.fields.len == 0)
-            formatDocumentLookup(ctx, owned.row.json, version)
+            formatDocumentLookup(ctx, admission, owned.row.json, version)
         else blk: {
             var decoded = try std.json.parseFromSlice(std.json.Value, a, owned.row.json, .{});
             defer decoded.deinit();
@@ -14537,11 +14543,11 @@ pub const AntflyApiHandler = struct {
                 if (decrypt) std.crypto.secureZero(u8, json);
                 a.free(json);
             }
-            break :blk formatDocumentLookup(ctx, json, version);
+            break :blk formatDocumentLookup(ctx, admission, json, version);
         };
     }
 
-    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool) !httpx.Response {
+    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool, admission: ?ApiHttpServer.ManagedReadFence) !httpx.Response {
         const a = ctx.allocator;
         var routing = selection.routing;
         defer routing.deinit();
@@ -14606,16 +14612,17 @@ pub const AntflyApiHandler = struct {
             if (!try server.docJsonMatchesRowFilter(selection.key, visible, row_filter))
                 return textResponse(ctx, 404, "not found");
         }
-        if (options.opts.fields.len == 0) return formatDocumentLookup(ctx, visible, result.row.version);
+        if (options.opts.fields.len == 0) return formatDocumentLookup(ctx, admission, visible, result.row.version);
         const document_query = @import("antfly_local_sources").storage_db_document_query;
         var projected = try document_query.projectLookupView(a, decoded.value, options.opts);
         defer document_query.deinitProjectionView(a, &projected);
         const json = try std.json.Stringify.valueAlloc(a, projected, .{});
         defer a.free(json);
-        return formatDocumentLookup(ctx, json, result.row.version);
+        return formatDocumentLookup(ctx, admission, json, result.row.version);
     }
 
-    fn formatDocumentLookup(ctx: *httpx.Context, json: []const u8, version: u64) !httpx.Response {
+    fn formatDocumentLookup(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, json: []const u8, version: u64) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch return textResponse(ctx, 403, "forbidden");
         try ctx.setHeader("content-type", "application/json");
         const header = try std.fmt.allocPrint(ctx.allocator, "{d}", .{version});
         defer ctx.allocator.free(header);
@@ -14635,6 +14642,16 @@ pub const AntflyApiHandler = struct {
         return std.mem.allEqual(u8, &version, 0);
     }
 
+    // Even a freshness timeout can include source names. Check the original
+    // admission after polling and serialization, before publishing any body.
+    fn releaseArtifactRead(ctx: *httpx.Context, admission: ?ApiHttpServer.ManagedReadFence, resp: *public_table_http.OwnedResponse) !httpx.Response {
+        if (admission) |live| live.checkAgent() catch {
+            resp.deinit(ctx.allocator);
+            return textResponse(ctx, 403, "forbidden");
+        };
+        return respondOwnedApiResponse(ctx, resp);
+    }
+
     pub fn getDocumentArtifactManifest(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: metadata_server_openapi.server.GetDocumentArtifactManifestParams) !httpx.Response {
         _ = params;
         var authenticated_identity: ?AuthenticatedIdentity = null;
@@ -14643,6 +14660,7 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer alloc.free(decoded_table_name);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         if (!try self.privacyArtifactInspectionAllowed(ctx, decoded_table_name, authenticated_identity)) return textResponse(ctx, 403, "Privacy artifact inspection requires table administration permission");
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_key);
@@ -14666,7 +14684,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("not found");
         }
         var resp = try public_table_http.handleDocumentArtifactManifest(alloc, decoded_table_name, decoded_key, decoded_artifact_name, opts, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
-        return respondOwnedApiResponse(ctx, &resp);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     pub fn getArtifactDependencies(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: metadata_server_openapi.server.GetArtifactDependenciesParams) !httpx.Response {
@@ -14676,6 +14694,7 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer alloc.free(decoded_table_name);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_key);
         const decoded_artifact_name = (try decodePathParamOrBadRequest(ctx, artifact_name)) orelse return ctx.text("invalid path parameter");
@@ -14688,7 +14707,7 @@ pub const AntflyApiHandler = struct {
         // only callers who may see the source document itself get it.
         if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) return textResponse(ctx, 404, "not found");
         var resp = self.api_server.handlePublicArtifactDependencies(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| return dependencyFailure(ctx, err);
-        return respondOwnedApiResponse(ctx, &resp);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     pub fn analyzeDependencyImpact(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
@@ -14698,9 +14717,10 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer alloc.free(decoded_table_name);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const body_data = (try ctx.body()) orelse return textResponse(ctx, 400, "request body required");
         var resp = self.api_server.handlePublicDependencyImpact(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, body_data) catch |err| return dependencyFailure(ctx, err);
-        return respondOwnedApiResponse(ctx, &resp);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     fn dependencyFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
@@ -14724,6 +14744,7 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
         defer alloc.free(decoded_table_name);
+        const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         if (!try self.privacyArtifactInspectionAllowed(ctx, decoded_table_name, authenticated_identity)) return textResponse(ctx, 403, "Privacy artifact inspection requires table administration permission");
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
         defer alloc.free(decoded_key);
@@ -14742,7 +14763,7 @@ pub const AntflyApiHandler = struct {
             return ctx.text("not found");
         }
         var resp = try public_table_http.handleDocumentArtifactManifests(alloc, decoded_table_name, decoded_key, opts, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
-        return respondOwnedApiResponse(ctx, &resp);
+        return releaseArtifactRead(ctx, admission, &resp);
     }
 
     pub fn listArtifactEnrichments(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
@@ -26710,6 +26731,49 @@ test "httpx schema rewrite accepted job atomically stores draft and preserves id
     try std.testing.expectEqualStrings(source_schema, source.schema_json.?);
     try std.testing.expectEqual(@as(u32, 0), writes.reconcile_calls.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 0), writes.synchronous_update_calls.load(.monotonic));
+}
+
+test "httpx document and artifact release rejects stale admission after policy restoration" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try auth.manager.createUser("viewer", "secret", &.{permission});
+    defer user.deinit(a);
+    const admission = ApiHttpServer.ManagedReadFence.agent(.{
+        .username = @constCast("viewer"),
+        .credential_principal = @constCast("basic:viewer"),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+        .admitted_revision = auth.manager.authorization_revision.load(.acquire),
+    }).?;
+    try admission.checkAgent();
+    try auth.manager.setRowFilter("viewer", "docs", "{}");
+    for ([_]u16{ 200, 409 }) |status| {
+        if (status == 409) try auth.manager.removeRowFilter("viewer", "docs");
+        var request = try httpx.Request.init(a, .GET, "/");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var owned = public_table_http.OwnedResponse{ .status = status, .body = try a.dupe(u8, "private-source") };
+        var response = try AntflyApiHandler.releaseArtifactRead(&ctx, admission, &owned);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+        try std.testing.expectEqualStrings("forbidden", response.body.?);
+    }
+    var request = try httpx.Request.init(a, .GET, "/");
+    defer request.deinit();
+    var ctx = httpx.Context.init(a, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try AntflyApiHandler.formatDocumentLookup(&ctx, admission, "private-projection", 42);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    try std.testing.expectEqualStrings("forbidden", response.body.?);
+    try std.testing.expect(response.headers.get("X-Antfly-Version") == null);
 }
 
 test "httpx schema rewrite authorizes incoming dependencies before source admission" {

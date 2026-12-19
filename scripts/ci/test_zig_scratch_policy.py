@@ -819,6 +819,43 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             )
             self.assertIn("checkManagedRangeRoute(", flow[delivery:])
 
+    def test_document_and_lineage_reads_check_admission_after_projection(self):
+        source = (ROOT / "antfly/src/api/httpx_handler.zig").read_text()
+        for handler, read in (
+            ("getDocumentArtifactManifest", "handleDocumentArtifactManifest"),
+            ("listDocumentArtifactManifests", "handleDocumentArtifactManifests"),
+            ("getArtifactDependencies", "handlePublicArtifactDependencies"),
+            ("analyzeDependencyImpact", "handlePublicDependencyImpact"),
+        ):
+            flow = function_flow(source, handler)
+            start = flow.index(read + "(")
+            self.assertIn(
+                "ManagedReadFence.agent(authenticated_identity)", flow[:start]
+            )
+            self.assertIn(
+                "returnreleaseArtifactRead(ctx,admission,&resp)", flow[start:]
+            )
+            self.assertNotIn("respondOwnedApiResponse(", flow)
+        release = function_flow(source, "releaseArtifactRead")
+        check = release.index("live.checkAgent()")
+        self.assertIn("resp.deinit(ctx.allocator)", release[check:])
+        self.assertLess(check, release.index("respondOwnedApiResponse("))
+        for handler in (
+            "lookupKeyImpl",
+            "lookupManagedDocument",
+            "lookupNativeDocument",
+        ):
+            flow = function_flow(source, handler)
+            self.assertGreater(flow.count("formatDocumentLookup("), 0)
+            self.assertEqual(
+                flow.count("formatDocumentLookup("),
+                flow.count("formatDocumentLookup(ctx,admission,"),
+            )
+        document = function_flow(source, "formatDocumentLookup")
+        self.assertLess(
+            document.index("live.checkAgent()"), document.index("ctx.setHeader(")
+        )
+
     def test_model_handoffs_recheck_the_original_admission(self):
         api = ROOT / "antfly/src/api"
         server = (api / "http_server.zig").read_text()

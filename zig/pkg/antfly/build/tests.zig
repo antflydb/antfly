@@ -3308,6 +3308,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "staged restore native handoff",
         "httpx antfly schema update returns full table status after projection",
         "httpx antfly schema update owns self partial support and requires coordinated publication",
+        "httpx document and artifact release rejects stale admission after policy restoration",
         "httpx schema rewrite authorizes incoming dependencies before source admission",
         "httpx schema rewrite accepted job atomically stores draft and preserves idempotent live schema",
         "httpx restore owner accepts bounded rewrite source chunks above legacy control limit",

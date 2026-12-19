@@ -7236,6 +7236,14 @@ coordinator still owns its own users and roles. A revocation on one
 coordinator does not edit another coordinator's independent accounts.
 Writes already admitted to Raft continue through deterministic replay.
 
+For locally authenticated HTTP callers, the coordinator checks the
+admitted credential and revision again after document projection and
+before handing the response to HTTP. The same check covers single and
+list manifest reads, dependency impact and freshness waits. Both a
+current result and a timeout can name source documents. If authorization
+changed, either result becomes HTTP 403 without the source names. This
+check cannot retract a response already handed to the transport.
+
 Use [revoke_cluster_access.py](../scripts/revoke_cluster_access.py) with
 Python and Requests to remove one direct assignment on every listed
 coordinator. Supply the password through `ANTFLY_POLICY_ADMIN_PASSWORD`
