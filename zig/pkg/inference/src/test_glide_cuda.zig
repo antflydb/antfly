@@ -17,6 +17,7 @@ test "GLiDE CUDA focused test closure" {
     _ = @import("architectures/session_factory.zig");
     _ = @import("models/load_plan.zig");
     _ = @import("finetune/glide_training.zig");
+    _ = @import("finetune/decider_training.zig");
     _ = @import("pipelines/glide_images.zig");
     _ = @import("ops/cuda/cuda_compute.zig");
     _ = @import("ops/cuda/families/qwen35/glide/delta.zig");
@@ -239,6 +240,10 @@ test "Decider CUDA v1.2 joint token and probability parity" {
     // Bisect three questions into [1,2] and keep both groups in request order.
     const split = try pipeline.execute(a, gpa, session, tok, &config, states[0..1], questions, null, .{ .max_input_tokens = cases[0].ids.len - 1 });
     try std.testing.expectEqual(2, split.execution_chunks);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states[0..1], questions, null, .{
+        .max_input_tokens = cases[0].ids.len - 1,
+        .split_joint = false,
+    }));
     for (split.probabilities, questions) |probs, q| try std.testing.expectEqual(q.options.len, probs.len);
     try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states, questions, null, .{ .max_input_tokens = 1 }));
     for ([_]usize{ 1, pipeline.default_token_budget }) |budget| {

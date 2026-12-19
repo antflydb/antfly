@@ -61,7 +61,7 @@ pub fn imageGeometry(config: Config, dtype: @import("../backends/tensor.zig").DT
     return projector.patchTensorGeometryWithLimit(config, shape[0..2], image_limits.max_merged_tokens);
 }
 
-/// Final-norm hidden states at `readout_index[b]` for every row: [batch * hidden] f32.
+/// Final-norm hidden states in row-major marker order, [readout_index.len, hidden].
 pub fn readoutHidden(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -98,7 +98,7 @@ pub fn jointLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, conf
 
 fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, input_ids: []const i64, attention_mask: []const i64, batch: usize, seq_len: usize, readout_index: []const i64, last_ffn_input: bool, midloop: bool, project: bool) ![]f32 {
     if (!config.isQwen35() or !config.qwen35_has_linear_attention) return error.UnsupportedGlideBackbone;
-    if (batch == 0 or seq_len == 0 or (!project and readout_index.len != batch) or
+    if (batch == 0 or seq_len == 0 or (midloop and readout_index.len != batch) or
         input_ids.len != batch * seq_len or attention_mask.len != batch * seq_len) return error.InvalidInputShape;
 
     var plan = try Plan.init(allocator, input_ids, attention_mask, batch, seq_len, readout_index);

@@ -829,6 +829,9 @@ const GlideCudaWeightInventory = struct {
         .tensors = @import("glide.zig").metadata_budget_tensors,
     };
     device: usize = margin,
+    nf4: bool = false,
+    packed_host: usize = 0,
+    largest_projection: usize = 0,
     largest_staging: usize = 0,
     largest_mapped_import: usize = 0,
     owned_host_copies: usize = 0,
@@ -849,6 +852,18 @@ const GlideCudaWeightInventory = struct {
         if (bytes == 0) return false;
         const vector = dtype == .f32;
         const projection = dtype == .f16;
+        if (projection and self.nf4) {
+            // Two nibbles per byte plus one F32 absmax per 64 weights.
+            // The host encoder fallback widens one projection to F32.
+            const n = bytes / 2;
+            const packed_bytes = (n + 1) / 2 + 4 * ((n + 63) / 64);
+            self.packed_host = try std.math.add(usize, self.packed_host, packed_bytes);
+            self.largest_projection = @max(self.largest_projection, bytes);
+            const staging = try std.math.mul(usize, bytes, 2);
+            self.largest_staging = @max(self.largest_staging, staging);
+            self.largest_mapped_import = @max(self.largest_mapped_import, try std.math.add(usize, bytes, staging));
+            return true;
+        }
         // Packed vectors retain both their BF16 source and widened F32 slot.
         const device_bytes = if (vector) try std.math.mul(usize, bytes, 3) else bytes;
         const alignment = @import("../ops/cuda/buffer.zig").DeviceBuffer.allocation_alignment;
@@ -868,9 +883,13 @@ const GlideCudaWeightInventory = struct {
 /// The 27B CUDA uploader keeps BF16 matrices at two bytes per element and
 /// widens vectors. The bound covers both packed and per-tensor upload paths.
 fn glideDecoderCudaLoadPlan(man: manifest_mod.ModelManifest) !?ModelLoadAdmissionPlan {
+    return glideDecoderPlanForPrecision(man, @import("glide.zig").deciderNf4Enabled(man.decider_joint));
+}
+
+fn glideDecoderPlanForPrecision(man: manifest_mod.ModelManifest, nf4: bool) !?ModelLoadAdmissionPlan {
     if ((!man.glide_midloop and !man.decider_joint) or man.glide_unsupported or man.nativeCompanion() != .none or
         @import("antfly_platform").env.getenvBool("ANTFLY_GLIDE_CUDA_FP32")) return null;
-    var inventory: GlideCudaWeightInventory = .{};
+    var inventory: GlideCudaWeightInventory = .{ .nf4 = nf4 };
     var budget = GlideCudaWeightInventory.metadata_budget;
     var encoded: usize = 0;
     switch (man.nativeWeightArtifactKind() orelse return null) {
@@ -898,10 +917,17 @@ fn glideDecoderCudaLoadPlan(man: manifest_mod.ModelManifest) !?ModelLoadAdmissio
         else => return null,
     }
     const source = if (inventory.all_mapped) inventory.largest_mapped_import else try std.math.add(usize, try std.math.add(usize, encoded, inventory.owned_host_copies), inventory.largest_staging);
-    const host = try std.math.add(usize, source, GlideCudaWeightInventory.margin);
+    // At most four simultaneous input projections plus the output matrix.
+    // Allow an extra F16 weight on the host for the non-SM80 decode path.
+    if (inventory.nf4) {
+        const expanded = try std.math.mul(usize, inventory.largest_projection, 5);
+        inventory.device = try std.math.add(usize, inventory.device, expanded);
+    }
+    const resident_host = try std.math.add(usize, try std.math.add(usize, GlideCudaWeightInventory.margin, inventory.packed_host), inventory.largest_projection);
+    const host = try std.math.add(usize, source, resident_host);
     return .{
         .peak = .{ .host_weight_bytes = host, .backend_weight_bytes = inventory.device },
-        .resident = .{ .host_weight_bytes = GlideCudaWeightInventory.margin, .backend_weight_bytes = inventory.device },
+        .resident = .{ .host_weight_bytes = resident_host, .backend_weight_bytes = inventory.device },
         .limit_floor = .{
             .host_limit_bytes = host,
             .backend_limit_bytes = inventory.device,
@@ -1156,6 +1182,11 @@ test "GLiDE CUDA admission counts merged F16 projections with BF16 vectors and i
     const peak_host = if (c_file.supports_posix_file_advice) 32 else raw.len + 16;
     try std.testing.expectEqual(GlideCudaWeightInventory.margin + peak_host, plan.peak.host_weight_bytes);
     try std.testing.expectEqual(plan.peak.backend_weight_bytes, plan.resident.backend_weight_bytes);
+    // One partial block covers eight weights with four code bytes and one F32 scale.
+    const quant = (try glideDecoderPlanForPrecision(man, true)).?;
+    try std.testing.expectEqual(GlideCudaWeightInventory.margin + 8 + 16, quant.resident.host_weight_bytes);
+    try std.testing.expectEqual(GlideCudaWeightInventory.margin + 3 * 4 + 255 + 5 * 16, quant.resident.backend_weight_bytes);
+    try std.testing.expect(quant.peak.host_weight_bytes >= quant.resident.host_weight_bytes + 48);
     // With an odd data offset both tensors get aligned host copies. They
     // survive together until the host session is released after CUDA upload.
     var unaligned: [raw.len + 1]u8 = undefined;

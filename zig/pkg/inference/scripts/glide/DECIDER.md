@@ -3,8 +3,9 @@
 Use a local, unmodified BF16 safetensors checkpoint with Antfly's typed decision
 API and the CUDA backend. Keep the tokenizer, config, shard index, all model
 shards, `readout.safetensors`, `decision_config.json` and `joint_config.json`
-together. This adapter accepts text inputs. It does not enable images, training,
-GGUF or quantized checkpoints.
+together. The adapter supports text decisions. Training and optional NF4
+inference start from these same dense files. Images, GGUF and prequantized
+checkpoints are unsupported.
 
 | Checkpoint | Hidden width | Layers | Key and value heads in linear attention |
 | --- | ---: | ---: | ---: |
@@ -39,6 +40,124 @@ each half. The effective limit is the smaller of the executor limit and 40,000
 tokens. A single oversized question fails before any forward pass. Token usage
 counts the actual sequences, including any repeated state and template tokens.
 The padded batch budget controls grouping of complete sequences.
+
+## Training and distillation
+
+Use the existing Zig CUDA trainer. Each JSONL line holds one state and its
+questions. For example, a training line can combine gold and teacher labels.
+
+```json
+{"text":"I was charged twice.","questions":[{"instruction":"Who owns this?","options":[{"key":"billing","description":"payments"},{"key":"support","description":"technical issues"}],"target":0},{"kind":"noul","instruction":"Is this urgent?","options":[{"key":"true","description":"Yes"},{"key":"false","description":"No"}],"teacher_probs":[0.15,0.85]}]}
+```
+
+- Use `choice` (default), `score` or `noul` and 2 to 255 ordered options.
+  For `noul`, list `true` then `false`. Both zero-based `target` and
+  `teacher_probs` follow the supplied order. The trainer handles the checkpoint's
+  reversed predicate codes. Supply one finite probability per option summing to one.
+- A single label source has full weight. When both are present, `teacher_weight`
+  (default 0.5, range 0 to 1) mixes teacher probabilities with the one-hot
+  target. Loss is cross-entropy over valid options at checkpoint temperature.
+  Evaluation prefers gold labels. Without gold, accuracy measures agreement
+  with the teacher's top option.
+- Each state must fit a single joint prompt. Keep training and evaluation
+  prompts disjoint. Each split is limited to 64 MiB. The frozen backbone runs
+  once per state for feature extraction. Optimizer batches count decisions.
+
+To generate soft labels, run the teacher first. The input may omit all labels.
+The exporter preserves gold targets and replaces any existing teacher probabilities.
+Use a fresh output directory for each command. The teacher and student can
+run sequentially on the same GPU. Set `TEACHER` and `STUDENT` to absolute
+checkpoint directories and place your data under `$R`.
+
+```sh
+# Run from zig/pkg/inference
+R="$(git rev-parse --show-toplevel)/.benchmark-results/decider"
+mkdir -p "$R"
+zig build train-glide -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- \
+  --teacher "$TEACHER" "$R/train.jsonl" "$R/distill"
+
+cat > "$R/job.json" <<EOF
+{
+  "model_dir": "$STUDENT",
+  "train_file": "$R/distill/teacher.jsonl",
+  "eval_file": "$R/eval.jsonl",
+  "output_dir": "$R/adapter",
+  "method": "lora",
+  "rank": 8, "alpha": 16, "epochs": 3, "batch_size": 8,
+  "learning_rate": 0.0001, "teacher_weight": 0.5
+}
+EOF
+zig build train-glide -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast -- "$R/job.json"
+zig build merge-glide -Doptimize=ReleaseFast -- "$STUDENT" "$R/adapter" "$R/merged"
+```
+
+For supervised training, point `train_file` directly at your labeled JSONL.
+Each job writes `report.json` with train and evaluation metrics.
+
+| Method | Updated parameters | Deployment |
+| --- | --- | --- |
+| `readout` (default) | Active rows of the 255-way decision head | Replace `readout.safetensors` in a private copy of the base checkpoint and discard the stale release manifest |
+| `lora` | Final decoder block's gate, up and down MLP adapters | Merge into the original base with `merge-glide` |
+| `qlora` | Same adapters over frozen NF4 projections | Merge into the original base to materialize dense F16 projections |
+
+Adapter training freezes the decision head. To train both, merge the adapters
+first and use the merged directory as the base for a separate readout job.
+
+### Flash training checks on GB10
+
+For a short qualification run, set `"capture_trajectory": true` in the job.
+This saves frozen features, gradients and weights at each step. Keep these
+local since the files contain training data and grow with the update count.
+Use PyTorch and safetensors to replay the updates from the captured features.
+
+```sh
+# Run the check that matches the completed job
+python3 scripts/glide/check_readout_training.py "$R/readout-job.json"
+python3 scripts/glide/check_adapter_training.py "$R/job.json" --device cuda
+# Check adapter gradients on CPU at each native step and isolate AdamW arithmetic
+python3 scripts/glide/check_adapter_training.py "$R/job.json" --local-replay
+```
+
+A smoke run used five training decisions across two joint states, three
+evaluation decisions in a separate state, one epoch and batches of three
+then two. Four training labels mixed 40% teacher probabilities with gold.
+One used only the teacher. Flash supplied both teacher and student weights.
+The adapters used rank 2 and alpha 4.
+
+The readout replay passed on CPU with all 252 unused rows unchanged.
+Independent PyTorch CUDA replay of the adapter updates agreed within
+2.99e-8 for gradients and 5.06e-7 for weights. CPU replay with identical
+optimizer inputs agreed within 3.73e-9 for weights. In an independent CPU
+LoRA run, one gate projection gradient changed from 2.54e-9 to -5.41e-10.
+AdamW amplified this into a 2.54e-5 weight difference, above the 2e-5
+absolute tolerance. Independent CPU QLoRA replay passed.
+
+After reloading each head or merged checkpoint, serving and training
+evaluation loss differed by less than 0.00005. All three runs reduced
+training loss and increased evaluation loss. Use a larger held-out set
+to assess quality. The 27B training path remains unqualified.
+
+## Experimental NF4 inference
+
+Set `ANTFLY_DECIDER_CUDA_NF4=1` before loading a Decider CUDA session to
+compress decoder projections into host memory. Each 64-weight block stores
+32 code bytes and one F32 scale. CUDA expands weights to F16 as needed for
+the existing GEMMs. Embeddings, normalization and the F32 readout retain
+their usual precision. This trades transfer and expansion work for lower
+resident projection memory. Disk usage stays unchanged.
+
+The flag also applies to teacher export. Leave it unset for a dense reference
+and for checkpoints merged from QLoRA to avoid another quantization pass.
+Training selects precision by method. Strict F32 mode conflicts with NF4.
+Check probability drift on held-out examples before using confidence thresholds.
+
+On GB10, Flash compressed 248 projections to 2,007,613,440 host bytes.
+Using the three short states below plus the 2,048-token state, the dense and
+NF4 paths both matched all 12 reference winners. The maximum absolute
+probability error against BF16 rose from 0.00662 to 0.14318. An offline
+comparison that rounded only MLP weights to NF4 reached 0.08518. Both
+quantization experiments exceeded the 0.05 parity limit. Keep dense inference
+for probability-sensitive decisions.
 
 ## Numerical checks
 

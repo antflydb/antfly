@@ -38,6 +38,11 @@ const safetensors = @import("safetensors.zig");
 const tensor_mod = @import("../backends/tensor.zig");
 const c_file = @import("../util/c_file.zig");
 
+/// Opt-in host-resident NF4 projections for joint CUDA inference.
+pub fn deciderNf4Enabled(joint: bool) bool {
+    return joint and @import("antfly_platform").env.getenvBool("ANTFLY_DECIDER_CUDA_NF4");
+}
+
 /// CUDA packing and QLoRA export must select the same decoder matrices.
 pub fn isProjectionWeight(name: []const u8, rank: usize) bool {
     return rank == 2 and (std.mem.startsWith(u8, name, "model.layers.") or
@@ -367,7 +372,11 @@ pub fn loadHead(allocator: std.mem.Allocator, model_dir: []const u8, hidden_size
 
 /// Load the same readout used by native sessions from browser-provided bytes.
 pub fn loadHeadBytes(allocator: std.mem.Allocator, config_json: []const u8, readout_bytes: []const u8, hidden_size: usize) !*Head {
-    var config = try parseDecisionConfig(allocator, config_json);
+    return loadHeadSidecars(allocator, config_json, null, readout_bytes, hidden_size);
+}
+
+pub fn loadHeadSidecars(allocator: std.mem.Allocator, config_json: []const u8, joint_json: ?[]const u8, readout_bytes: []const u8, hidden_size: usize) !*Head {
+    var config = try parseDecisionSidecars(allocator, config_json, joint_json);
     errdefer config.deinit(allocator);
     var reader = try safetensors.MMapReader.fromBorrowedBytesLimited(allocator, readout_bytes, 64 * 1024);
     defer reader.deinit();

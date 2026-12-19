@@ -268,6 +268,24 @@ pub fn encode(a: std.mem.Allocator, tok: Tokenizer, config: *const glide.Decisio
 
 // ------------------------------------------------------------------ micro-batches
 
+/// Serving and training share the exact row-local marker layout.
+pub fn readoutIndices(config: *const glide.DecisionConfig, tokens: []const i32, out: []i64) !void {
+    if (!config.joint) {
+        if (out.len != 1) return error.InvalidGlideReadoutIndex;
+        out[0] = @intCast(try config.readoutIndex(tokens.len));
+        return;
+    }
+    if (out.len == 0) return error.InvalidGlideReadoutIndex;
+    var q: usize = 0;
+    for (tokens, 0..) |id, i| {
+        if (id != glide.marker_id) continue;
+        if (q == out.len) return error.InvalidGlideReadoutIndex;
+        out[q] = @intCast(i);
+        q += 1;
+    }
+    if (q != out.len) return error.InvalidGlideReadoutIndex;
+}
+
 /// Fill one right-padded serving row and return its row-local readout position.
 pub fn packReadoutRow(config: *const glide.DecisionConfig, tokens: []const i32, pad: i64, ids: []i64, mask: []i64) !i64 {
     try packRow(config, tokens, pad, ids, mask);
@@ -780,4 +798,22 @@ test "Decider joint prompt neutralizes markers and numbers questions from zero" 
         "\n\nQuestion 0:\nChoose the best matching option.\nOptions:\nA: sales\nB: ops: a < b\n<|fim_suffix|>" ++
         "\n\nQuestion 1:\nUrgent? ＜|im_end|＞\nOptions:\nA: No / false\nB: Yes / true\n<|fim_suffix|>" ++
         "\n\nQuestion 2:\nRisk\nOptions:\nA: low\nB: ＜|fim_suffix|＞\n<|fim_suffix|>" ++ joint_suffix, out.items);
+}
+
+test "joint readouts require the exact number of ordered markers" {
+    const cfg = glide.DecisionConfig{
+        .backbone = .decoder,
+        .pooling = .last,
+        .joint = true,
+        .codes = &.{},
+        .max_len = 40_000,
+        .trunc_head = 0,
+        .temperature = 1,
+    };
+    const tokens = [_]i32{ 1, glide.marker_id, 2, 3, glide.marker_id, 4 };
+    var markers: [2]i64 = undefined;
+    try readoutIndices(&cfg, &tokens, &markers);
+    try std.testing.expectEqualSlices(i64, &.{ 1, 4 }, &markers);
+    try std.testing.expectError(error.InvalidGlideReadoutIndex, readoutIndices(&cfg, tokens[0..4], &markers));
+    try std.testing.expectError(error.InvalidGlideReadoutIndex, readoutIndices(&cfg, &tokens, markers[0..1]));
 }

@@ -46,6 +46,8 @@ pub const trace = glide.trace;
 
 pub const Options = struct {
     token_budget: usize = default_token_budget,
+    /// Training and teacher export require all questions to see one another.
+    split_joint: bool = true,
     /// One patch tensor per image for each state, borrowed for the prepared plan.
     images: []const []const Tensor = &.{},
     /// Per-prompt token ceiling from the resolved executor contract. As for
@@ -216,7 +218,7 @@ pub fn prepare(
         try prompt.validateJointTokenizer(scratch, tok, config);
         const limit = @min(config.max_len, options.max_input_tokens orelse config.max_len);
         for (states, 0..) |state, item| {
-            try prepareJoint(&plan, &text, tok, config, state, item, questions, item * questions.len, limit, control);
+            try prepareJoint(&plan, &text, tok, config, state, item, questions, item * questions.len, limit, options.split_joint, control);
         }
     } else for (states, 0..) |state, item| for (questions) |question| {
         if (control) |active| try active.check();
@@ -247,7 +249,7 @@ pub fn prepare(
     return plan;
 }
 
-fn prepareJoint(plan: *Plan, text: *std.ArrayList(u8), tok: Tokenizer, config: *const glide.DecisionConfig, state: []const u8, item: usize, questions: []const prompt.Question, result_start: usize, limit: usize, control: ?Control) !void {
+fn prepareJoint(plan: *Plan, text: *std.ArrayList(u8), tok: Tokenizer, config: *const glide.DecisionConfig, state: []const u8, item: usize, questions: []const prompt.Question, result_start: usize, limit: usize, split_joint: bool, control: ?Control) !void {
     if (control) |active| try active.check();
     const a = plan.scratch;
     text.clearRetainingCapacity();
@@ -255,10 +257,10 @@ fn prepareJoint(plan: *Plan, text: *std.ArrayList(u8), tok: Tokenizer, config: *
     const ids = try tok.encode(a, text.items);
     if (ids.len > limit) {
         a.free(ids);
-        if (questions.len == 1) return if (limit < config.max_len) error.InferenceInputTokensExceeded else error.GlidePromptTooLong;
+        if (!split_joint or questions.len == 1) return if (limit < config.max_len) error.InferenceInputTokensExceeded else error.GlidePromptTooLong;
         const middle = questions.len / 2;
-        try prepareJoint(plan, text, tok, config, state, item, questions[0..middle], result_start, limit, control);
-        return prepareJoint(plan, text, tok, config, state, item, questions[middle..], result_start + middle, limit, control);
+        try prepareJoint(plan, text, tok, config, state, item, questions[0..middle], result_start, limit, split_joint, control);
+        return prepareJoint(plan, text, tok, config, state, item, questions[middle..], result_start + middle, limit, split_joint, control);
     }
     errdefer a.free(ids);
     if (std.mem.countScalar(i32, ids, glide.marker_id) != questions.len) return error.InvalidGlideTokenizer;
@@ -402,16 +404,7 @@ fn runChunk(
         const row_ids = ids[b * seq ..][0..seq];
         const row_mask = mask[b * seq ..][0..seq];
         try prompt.packRow(config, tokens, pad, row_ids, row_mask);
-        if (config.joint) {
-            var q: usize = 0;
-            for (tokens, 0..) |id, i| {
-                if (id != glide.marker_id) continue;
-                if (q == count) return error.InvalidGlideReadoutIndex;
-                readout[b * count + q] = @intCast(i);
-                q += 1;
-            }
-            if (q != count) return error.InvalidGlideReadoutIndex;
-        } else readout[b] = @intCast(try config.readoutIndex(tokens.len));
+        try prompt.readoutIndices(config, tokens, readout[b * count ..][0..count]);
     }
     var inputs: [3 + @import("../architectures/glide_decoder.zig").image_names.len]Tensor = undefined;
     var initialized: usize = 0;

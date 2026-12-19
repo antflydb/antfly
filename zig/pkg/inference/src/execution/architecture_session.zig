@@ -736,7 +736,11 @@ pub fn createCudaSession(allocator: std.mem.Allocator, model_path: []const u8) !
 }
 
 pub fn createGlideNf4TrainingSession(a: std.mem.Allocator, model_path: []const u8) !Session {
-    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .glide_nf4 = true });
+    return createGlideTrainingSession(a, model_path, true);
+}
+
+pub fn createGlideTrainingSession(a: std.mem.Allocator, model_path: []const u8, nf4: bool) !Session {
+    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .glide_nf4 = nf4 });
 }
 
 pub const GlideTailShape = struct { layer: u32, hidden: u32, intermediate: u32, eps: f32 };
@@ -8605,7 +8609,7 @@ fn runGlideReadout(
     return result;
 }
 
-/// Extract one frozen feature per prompt with the same padded layout and
+/// Extract one frozen feature per decision with the same padded layout and
 /// checkpoint-specific pooling positions as a batched serving request.
 pub fn glideTrainingFeatures(session: Session, cb: *ops.ComputeBackend, a: std.mem.Allocator, rows: []const []const i32, pad: i64) ![]f32 {
     return glideTrainingFeatureRows(session, cb, a, rows, pad, &.{}, false);
@@ -8625,11 +8629,14 @@ pub fn glideTrainingFeatureRows(session: Session, cb: *ops.ComputeBackend, a: st
     defer a.free(ids);
     const mask = try a.alloc(i64, count);
     defer a.free(mask);
-    const readout = try a.alloc(i64, rows.len);
+    const prompt = @import("../pipelines/glide_prompt.zig");
+    const markers = if (head.config.joint) std.mem.countScalar(i32, rows[0], glide_mod.marker_id) else 1;
+    const readout = try a.alloc(i64, try std.math.mul(usize, rows.len, markers));
     defer a.free(readout);
     var real_tokens: usize = 0;
-    for (rows, readout, 0..) |row, *index, b| {
-        index.* = try @import("../pipelines/glide_prompt.zig").packReadoutRow(&head.config, row, pad, ids[b * seq_len ..][0..seq_len], mask[b * seq_len ..][0..seq_len]);
+    for (rows, 0..) |row, b| {
+        try prompt.packRow(&head.config, row, pad, ids[b * seq_len ..][0..seq_len], mask[b * seq_len ..][0..seq_len]);
+        try prompt.readoutIndices(&head.config, row, readout[b * markers ..][0..markers]);
         real_tokens += row.len;
     }
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));

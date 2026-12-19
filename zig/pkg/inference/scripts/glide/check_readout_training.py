@@ -37,6 +37,46 @@ def records(path):
     return [json.loads(line) for line in lines if line.strip()]
 
 
+def training_records(job, split):
+    """Align one supervised row to each captured marker in the checkpoint's order."""
+    examples = records(job[f"{split}_file"])
+    if not (Path(job["model_dir"]) / "joint_config.json").is_file():
+        return examples
+    fraction = job.get("teacher_weight", 0.5) if split == "train" else 0.0
+    rows = []
+    for example in examples:
+        for question in example["questions"]:
+            count = len(question["options"])
+            target = question.get("target")
+            teacher = question.get("teacher_probs")
+            if target is None and teacher is None:
+                raise ValueError("missing decision supervision")
+            if question.get("kind") == "noul":
+                if target is not None:
+                    target = 1 - target
+                if teacher is not None:
+                    teacher = teacher[::-1]
+            row = {"options": question["options"], "target": target}
+            if teacher is not None:
+                probs = torch.tensor(teacher, dtype=torch.float64)
+                if (
+                    len(teacher) != count
+                    or not (probs >= 0).all()
+                    or not (probs <= 1).all()
+                    or not math.isclose(probs.sum().item(), 1.0, abs_tol=1e-5)
+                ):
+                    raise ValueError("invalid teacher distribution")
+                probs /= probs.sum()
+                if target is None:
+                    row["target"] = probs.argmax().item()
+                else:
+                    probs *= fraction
+                    probs[target] += 1 - fraction
+                row["distribution"] = probs
+            rows.append(row)
+    return rows
+
+
 def publisher_request(row, split_file):
     request = {
         "state": row.get("text", ""),
@@ -88,8 +128,12 @@ def cross_entropy(scores, rows, temperature):
     losses = []
     for logits, row in zip(scores, rows, strict=True):
         count = len(row["options"])
-        log_probs = (logits[:count] / temperature).log_softmax(0)
-        losses.append(-log_probs[row["target"]])
+        if "distribution" in row:
+            log_probs = (logits[:count].double() / temperature).log_softmax(0)
+            losses.append(-log_probs.dot(row["distribution"].to(logits.device)))
+        else:
+            log_probs = (logits[:count] / temperature).log_softmax(0)
+            losses.append(-log_probs[row["target"]])
     return torch.stack(losses).mean()
 
 
@@ -100,7 +144,7 @@ def check(job, local_replay=False):
     )
     report = json.loads((run / "report.json").read_text())
     features = load_file(run / "features.safetensors")
-    train, validation = records(job["train_file"]), records(job["eval_file"])
+    train, validation = training_records(job, "train"), training_records(job, "eval")
     initial = load_file(base / "readout.safetensors")["weight"].float()
     weight = initial.clone().requires_grad_()
     optimizer = torch.optim.AdamW(
@@ -441,6 +485,10 @@ if __name__ == "__main__":
     job = json.loads(args.job.read_text())
     if not job.get("capture_trajectory"):
         parser.error("the completed job must have capture_trajectory enabled")
+    if (Path(job["model_dir"]) / "joint_config.json").is_file() and (
+        args.decisions_fixture or args.serving_benchmark or args.publisher_backbone
+    ):
+        parser.error("Decider supports replay on captured features only")
     result = check(job, args.local_replay)
     if args.decisions_fixture:
         base, run = Path(job["model_dir"]), Path(job["output_dir"])
