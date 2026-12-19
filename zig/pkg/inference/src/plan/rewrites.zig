@@ -42,10 +42,16 @@ pub fn forConverted(backend: *const ops.ComputeBackend) []const Rewrite {
     // Linear chains closed by a residual layer norm run as the backend's
     // fused slot entries, as the eager encoders call them.
     const norms = slots and decoder.ensureLayerNormSlot != null and decoder.applyLinearLayerNorm != null and decoder.applyFfnLayerNorm != null;
-    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_linear_rules);
-    if (norms) return &(layer_norm_rules ++ resident_linear_rules);
-    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules);
-    if (slots) return &resident_linear_rules;
+    // A fused Q/K/V projection (BERT's `linearTriple`) through the same
+    // resident slots, as the eager encoder's `applyLinearQkv` call does.
+    // `applyResidentLinearTriple` declines gracefully (falling back to the
+    // node's ordinary, unmirrored call) wherever the backend lacks
+    // `applyLinearQkv`, so it is always offered alongside the single-linear
+    // rules rather than adding its own runtime-conditional rule set.
+    if (norms and heads) return &(head_norm_rope_rules ++ layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (norms) return &(layer_norm_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (slots and heads) return &(head_norm_rope_rules ++ resident_linear_rules ++ resident_linear_triple_rules);
+    if (slots) return &(resident_linear_rules ++ resident_linear_triple_rules);
     return forBackend(backend);
 }
 
@@ -145,6 +151,44 @@ fn applyResidentLinear(match: *const Match) anyerror!?ops.CT {
     const backend = match.backend();
     const slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
     return backend.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = args[1], .in_dim = in_dim, .out_dim = out_dim });
+}
+
+/// `linearTriple` (BERT's fused Q/K/V projection): the one multi-output op
+/// a rewrite here replaces. Its pattern's single node is the whole match, so
+/// `Node.extra` (the K and V results) is this rule's to fill in alongside
+/// the Q result it returns; `matchPattern` allows `extra` on an output node
+/// only. Without this rule the three weights go through the backend's
+/// per-request, unmirrored dynamic linear slot (`ensureDynamicLinearSlot`,
+/// `prefer_dense_mirror` always false there) instead of the resident,
+/// provider-cached mirror the eager encoder's own `applyLinearQkv` call
+/// gets, rebuilding all three every request.
+const resident_linear_triple_rules = [_]Rewrite{.{
+    .name = "resident-linear-triple",
+    .pattern = &.{.{ .op = .linearTriple }},
+    .apply = applyResidentLinearTriple,
+}};
+
+fn applyResidentLinearTriple(match: *const Match) anyerror!?ops.CT {
+    const args = try match.args(.linearTriple, 0);
+    const rows: usize, const in_dim: usize, const out_dim: usize = .{ args[8], args[9], args[10] };
+    if (rows < resident_linear_min_rows) return null;
+    const backend = match.backend();
+    const q_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[2], .bias = args[3], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const k_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[4], .bias = args[5], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const v_slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = args[6], .bias = args[7], .in_dim = in_dim, .out_dim = out_dim, .prefer_dense_mirror = true })) orelse return null;
+    const projected = (try backend.decoderRuntimeApplyLinearQkv(&.{
+        .q_slot = q_slot,
+        .k_slot = k_slot,
+        .v_slot = v_slot,
+        .input = args[1],
+        .in_dim = in_dim,
+        .q_out_dim = out_dim,
+        .kv_out_dim = out_dim,
+    })) orelse return null;
+    const root = match.nodes[match.nodes.len - 1];
+    root.extra[0].inner = projected.second;
+    root.extra[1].inner = projected.third;
+    return projected.first;
 }
 
 /// A head-wise RMS norm followed by RoPE, as the query and key norms of

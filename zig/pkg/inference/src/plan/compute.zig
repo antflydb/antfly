@@ -1870,7 +1870,12 @@ pub const PlanCompute = struct {
         while (i > 0) {
             i -= 1;
             const node = matched[i] orelse return false;
-            if (node.op != pattern[i].op or node.extra.len != 0 or node.done or node.absorbed) return false;
+            // Only the pattern's output node may carry further results
+            // (`Node.extra`): a rewrite's apply can fill them in alongside
+            // the primary result it returns. An intermediate node's further
+            // results are not tracked by the pattern's read counts below, so
+            // it still may not have any.
+            if (node.op != pattern[i].op or (i != pattern.len - 1 and node.extra.len != 0) or node.done or node.absorbed) return false;
             if (i + 1 != pattern.len and node.rewrite != null) return false;
             for (pattern[i].inputs) |edge| {
                 if (edge.from >= i or edge.operand >= node.inputs.len) return false;
@@ -1945,6 +1950,9 @@ pub const PlanCompute = struct {
         // Never materialized.
         for (intermediates) |node| self.destroyHandle(node.out);
         self.produced(root.out, more);
+        // A rewrite of a multi-output root (e.g. `linearTriple`) fills in
+        // `root.extra` itself, alongside the primary result it returns.
+        for (root.extra) |other| self.produced(other, more);
     }
 
     fn tryFuse(self: *PlanCompute, nodes: []*Node, index: usize) !bool {
