@@ -163,3 +163,46 @@ def test_retry_rejects_untrusted_or_changed_checkpoint(tmp_path, monkeypatch, fa
     with pytest.raises(ValueError, match="checkpoint"):
         rolling.publish_checkpoint(output, current, retry=True)
     assert not list(tmp_path.glob(".rotation-*"))
+
+
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize(
+    "change", ["replace", "redirect", "permissions", "alias", "rewrite"]
+)
+def test_rotation_checkpoint_must_survive_directory_sync(
+    tmp_path, monkeypatch, retry, change
+):
+    from recovery import rolling
+
+    root = tmp_path / "operator"
+    root.mkdir()
+    output = root / "progress"
+    current = checkpoint(1)
+    if retry:
+        rolling.publish_checkpoint(output, current)
+    peer = tmp_path / "same-progress"
+    rolling.publish_checkpoint(peer, current)
+    sync = rolling.os.fsync
+
+    def change_publication(fd):
+        sync(fd)
+        if not rolling.stat.S_ISDIR(rolling.os.fstat(fd).st_mode):
+            return
+        if change == "replace":
+            peer.replace(output)
+        elif change == "redirect":
+            root.rename(tmp_path / "previous")
+            root.mkdir()
+            peer.replace(output)
+        elif change == "permissions":
+            output.chmod(0o644)
+        elif change == "alias":
+            (tmp_path / "alias").hardlink_to(output)
+        else:
+            output.write_bytes(b"other checkpoint")
+
+    monkeypatch.setattr(rolling.os, "fsync", change_publication)
+    with pytest.raises(ValueError, match="checkpoint"):
+        rolling.publish_checkpoint(output, current, retry=retry)
+    assert output.exists()
+    assert not list(tmp_path.rglob(".rotation-*"))

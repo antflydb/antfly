@@ -34,15 +34,9 @@ def digest(value):
     ).hexdigest()
 
 
-def _confirm_checkpoint(directory, name, progress, resume_from):
-    """Retry the sync after an uncertain publication, never replace an existing cut."""
-    # Reconcile the plan and all evidence before calling this. An existing
-    # output is never itself trusted as input to the resumed operation.
-    expected = (json.dumps(progress, sort_keys=True, allow_nan=False) + "\n").encode()
-    try:
-        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
+def _verify_publication(directory, path, stream, expected, resume_from, *, retry):
+    """Confirm the open file is still the private checkpoint at the requested path."""
+    info = os.fstat(stream.fileno())
     if (
         not stat.S_ISREG(info.st_mode)
         or info.st_mode & 0o077
@@ -53,20 +47,38 @@ def _confirm_checkpoint(directory, name, progress, resume_from):
     ):
         raise ValueError("expected distinct private rotation checkpoint")
     generation = file_generation(info)
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    stream.seek(0)
+    if stream.read(len(expected) + 1) != expected:
+        raise ValueError("checkpoint differs from verified rotation progress")
+    if retry:
+        os.fsync(stream.fileno())
+    os.fsync(directory)
+    # Check through the caller's path too. The open directory can outlive
+    # its name, and a replacement can even contain identical progress.
+    if (
+        file_generation(os.fstat(stream.fileno())) != generation
+        or file_generation(path.lstat()) != generation
+    ):
+        raise ValueError("checkpoint changed during sync")
+
+
+def _confirm_checkpoint(directory, path, expected, resume_from):
+    """Retry an uncertain publication only after reconciling the original evidence."""
+    try:
+        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("expected regular rotation checkpoint")
+    fd = os.open(
+        path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+    )
     with os.fdopen(fd, "rb") as existing:
-        if (
-            file_generation(os.fstat(fd)) != generation
-            or existing.read(len(expected) + 1) != expected
-        ):
-            raise ValueError("checkpoint differs from verified rotation progress")
-        os.fsync(fd)
-        os.fsync(directory)
-        if (
-            file_generation(os.stat(name, dir_fd=directory, follow_symlinks=False))
-            != generation
-        ):
-            raise ValueError("checkpoint changed during sync")
+        if file_generation(os.fstat(fd)) != file_generation(info):
+            raise ValueError("checkpoint changed before sync")
+        _verify_publication(
+            directory, path, existing, expected, resume_from, retry=True
+        )
     return True
 
 
@@ -76,26 +88,26 @@ def publish_checkpoint(path, progress, *, retry=False, resume_from=None):
         raise ValueError("only verified progress can be checkpointed")
     if not hasattr(os, "O_DIRECTORY"):
         raise OSError("checkpoint publication requires directory sync support")
+    expected = (json.dumps(progress, sort_keys=True, allow_nan=False) + "\n").encode()
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        if retry and _confirm_checkpoint(directory, path.name, progress, resume_from):
+        if retry and _confirm_checkpoint(directory, path, expected, resume_from):
             return
         # A same-directory hard link gives atomic create-if-absent semantics,
         # including when a concurrent operator publishes to the same name.
         name = ".rotation-" + secrets.token_hex(16)
-        fd = os.open(
-            name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as pending:
-                json.dump(progress, pending, sort_keys=True, allow_nan=False)
-                pending.write("\n")
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "w+b") as pending:
+            try:
+                pending.write(expected)
                 pending.flush()
-                os.fsync(pending.fileno())
-            os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-        finally:
-            os.unlink(name, dir_fd=directory)
-        os.fsync(directory)
+                os.fsync(fd)
+                os.link(name, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                os.unlink(name, dir_fd=directory)
+            _verify_publication(
+                directory, path, pending, expected, resume_from, retry=False
+            )
     finally:
         os.close(directory)
 

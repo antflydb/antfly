@@ -779,7 +779,10 @@ checkpoint on failure. A progress report never authorizes key removal.
 Use `--checkpoint-out` in a trusted operator directory on a filesystem
 supporting hard links and directory sync. It creates a private file,
 syncs its contents, publishes the new name without replacing any existing
-file and syncs the directory. The JSON on stdout remains available.
+file and syncs the directory. Before acknowledging publication it verifies
+the private file contents and confirms that the requested path still names
+the same file, even if the containing directory moved during sync.
+The JSON on stdout remains available.
 If the process is interrupted or the final sync fails, the new name may
 already exist. Continue from the last acknowledged checkpoint. Choose
 a fresh output name or repeat the same command with `--retry-checkpoint`.
