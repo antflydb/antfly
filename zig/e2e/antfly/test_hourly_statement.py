@@ -426,19 +426,21 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     # the matching odd hour, regardless of how far replay is behind.
     committed = 0
 
-    def write(ids, shift):
-        nonlocal committed
-        docs = {
+    def documents(ids, shift):
+        return {
             prefixes[i % 12] + str(i): {
                 "at": hours[2 * shift if tagged else (i + shift) % 24],
                 "other": hours[2 * shift + 1 if tagged else 0],
             }
             for i in ids
         }
+
+    def write(ids, shift):
+        nonlocal committed
         confirm_batch(
             api,
             name,
-            docs,
+            documents(ids, shift),
             indexed=distributed_indexed or mode in ("indexed", "empty_ranges"),
         )
 
@@ -959,6 +961,64 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             "restart_indexed",
         }
         require_retirement(api, (n + 4999) // 5000 + rounds)
+
+    crash = os.getenv("ANTFLY_HOURLY_CRASH_DECISION")
+    if qualified and tagged and crash:
+        # Stop only the disposable local fixture. Verify the intended cut
+        # from the complete trace before starting either process again.
+        assert crash in {"commit", "seal"}
+        marker = b" event=" + crash.encode("ascii")
+        assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1"
+        assert os.getenv("ANTFLY_E2E_DISABLE_PROCESS_REUSE") == "1"
+        server = api._server
+        rounds += 1
+        with server.data_log_path.open("rb") as trace, ThreadPoolExecutor(1) as pool:
+            trace.seek(0, os.SEEK_END)
+            start = trace.tell()
+            pending = pool.submit(
+                api.s.post,
+                api.url + table + "/batch",
+                json={
+                    "inserts": documents(range(n), rounds),
+                    "sync_level": "full_index",
+                },
+                timeout=30,
+            )
+            until = time.monotonic() + 30
+            line = b""
+            while time.monotonic() < until:
+                line += trace.readline()
+                if b"statement_terminal id=" in line and marker in line:
+                    server.pause(crash=True)
+                    break
+                if line.endswith(b"\n"):
+                    line = b""
+                elif pending.done():
+                    pytest.fail("writer returned before decision crash")
+                else:
+                    time.sleep(0.001)
+            else:
+                pytest.fail("no coordinator decision observed")
+            trace.seek(start)
+            evidence = trace.read()
+            assert evidence.count(b" event=commit") == 1
+            assert evidence.count(b" event=seal") == int(crash == "seal")
+            assert b" event=retire" not in evidence
+            with pytest.raises(requests.ConnectionError):
+                pending.result(timeout=10)
+        api.s.close()
+        api.resume_server()
+        require_retirement(api, rounds + 1)
+        committed = rounds
+        recovered = {}
+        result = read(api.s, restrict=True, proof=recovered, minimum=final_cut)
+        assert successful(result), result
+        scanned = {}
+        exact = read(
+            api.s, restrict=True, compound=True, minimum=recovered, proof=scanned
+        )
+        assert successful(exact) and scanned == recovered, (exact, scanned, recovered)
+        print(f"hourly crash after {crash} recovered without resubmission")
 
     if qualified and mode == "restart_indexed":
         # Create a combination no coordinator has queried. The single-key
