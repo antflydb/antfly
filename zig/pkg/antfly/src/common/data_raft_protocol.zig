@@ -83,7 +83,10 @@ pub const batch_split_finalize_ack_protocol_version: u16 = 80;
 pub const batch_split_cancel_protocol_version: u16 = 81;
 /// Version 82 qualifies the private split destination's typed apply results.
 pub const batch_split_destination_protocol_version: u16 = 82;
-// Keep 83 through 97 reserved for the earlier draft's advertisements.
+/// Every replica must decode recovery-bearing document units before
+/// installing the corresponding ordered catalog.
+pub const batch_ocr_recovery_protocol_version: u16 = 83;
+// Keep 84 through 97 reserved for the earlier draft's advertisements.
 /// Version 98 binds an ordered context artifact's exact bytes to its
 /// lineage in the same write transaction.
 pub const batch_context_artifact_output_binding_protocol_version: u16 = 98;

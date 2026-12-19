@@ -12738,7 +12738,8 @@ remains a deployment gate.
 
 Upgrades preserve upstream data Raft protocols 80 through 82 for split
 finalization acknowledgments, cancellation, and destination apply results.
-Context and artifact gates begin at protocol 98. Versions 83 through 97
+Protocol 83 adds OCR recovery. Context and artifact gates begin at
+protocol 98. Versions 84 through 97
 are reserved for advertisements from draft builds. Draft encryption
 protocols are unsupported as migration sources.
 

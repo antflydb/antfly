@@ -5169,3 +5169,22 @@ const QuePaxaWorkHandoff = struct {
         return error.RaftReturnApplyDidNotFinish;
     }
 };
+
+test "OCR recovery catalog requires every replica to decode duf11" {
+    const protocol = @import("common/data_raft_protocol.zig");
+    const sources = @import("antfly_local_sources");
+    const inventory = sources.storage_db_artifact_inventory;
+    var request: sources.storage_db_selected_root.db.types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = .{},
+        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.document_reader_provenance_protocol },
+    } };
+    try std.testing.expect((try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request)) < protocol.batch_ocr_recovery_protocol_version);
+    request.artifact_catalog.?.binding.effect_protocol = inventory.ocr_recovery_protocol;
+    try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    // An OCR catalog cannot lower the decoder floor of its ordered publication.
+    request.bind_context_artifact_output = true;
+    try std.testing.expectEqual(protocol.batch_context_artifact_output_binding_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    request.record_context_artifact_audience = true;
+    try std.testing.expectEqual(protocol.batch_context_artifact_audience_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+}

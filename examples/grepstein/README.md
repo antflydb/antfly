@@ -339,6 +339,45 @@ the failure page number is relative to the current document window.
 | `RenderedPageOutputTooLarge` | Check the encoded attachment cap. Test `model_input` and compare text quality before changing render bounds. |
 | `PdfRenderTimeout` | Isolate the slow PDF and measure rendering separately from inference. |
 
+#### Verify page publication and recovery
+
+A converged manifest can survive a failed publication. For PDFs, `qualify`
+also walks the selected producer's unit children in batches of 100, requesting
+the source URL, page number and extraction status. It checks consecutive window-relative
+pages, then checks the generation and source version again. Blank pages count.
+A `document_artifact_publication_failed` conflict blocks qualification. Inspect
+the producer's repair issues and compare the requested generation with the
+published generation before retrying. For `InvalidReadResultCount`, check that
+the reader returns one result per input image before resubmitting the record.
+
+When OCR returns at least four Markdown images with numbered filename labels
+for fewer than half, the page enters review under `uncovered_text_regions`
+with the additional reason `missing_contact_labels`. Generated image targets
+do not count as labels. This heuristic can flag unlabeled galleries. Compare
+the original before making a correction. Previously published pages retain
+their stored classifications until refreshed.
+
+With a pinned reader, alternate OCR model and positive region budget, eligible
+contact sheets get one full-page alternate read within that budget. Existing
+native tables and grounded spans are protected. Acceptance requires preserving
+the original tokens in order and a visible numbered label for each image. If
+the alternate rewrites cells, keep the original for review.
+
+Inspect the unit's `provenance.ocr_recovery` for the latest pass. It records
+the route, call count, outcome and SHA-256 of the configured model reference.
+Compare the digest to the exact configured string without a trailing newline.
+It does not attest which weights served a request. An absent record gives no
+evidence of an alternate invocation. New units with this metadata use the
+`duf11` fingerprint. Upgrade readers before writing them.
+
+#### Rolling out OCR recovery diagnostics
+
+Upgrade all replicas before relying on per-page recovery diagnostics. Ordered
+publication gates the new unit fingerprint (duf11) on catalog protocol 23.
+During a rolling upgrade the existing transcript and warnings remain available.
+Older pages retain their recorded diagnostics and retry counts. Reprocessing
+creates fresh diagnostics. No corpus rewrite is required for the upgrade.
+
 #### Qualify the OCR ladder
 
 For a small comparison table, pass
@@ -1616,3 +1655,15 @@ grid checks. Sample prior successes alongside failures. Block expansion on
 any lost text, identifier mismatch, missing redaction, grid regression,
 unexpected read on a blank control or budget overrun. Record model calls,
 peak memory and latency against the serving generation before promotion.
+
+### Passage evidence and paging
+
+Text search scopes phrases, AND, OR, NOT and trailing prefix stars to one
+passage. A match may include `_highlights.text` with a UTF-8 byte offset
+in `_source.text` and half-open byte spans relative to the fragment. Render
+plain text when absent, including semantic results and older servers.
+
+Pages 1–50 share 20 results across independently ranked collections. Unused
+slots go to other collections. Follow `has_more` for the next page. Later
+multi-collection pages probe the preceding source IDs without loading their
+passages. Paging reflects current data and can shift during indexing.

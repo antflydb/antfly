@@ -113,6 +113,7 @@ pub const decoder_version = five_voter_successor_decoder_version;
 fn validActivatedWriteProtocol(version: u16) bool {
     return version <= restore_write_decoder_version or version == protected_snapshot_decoder_version;
 }
+
 const restore_protocol = protocol.batch_document_retirement_protocol_version;
 const restore = local.storage_db_restore_staging_contract;
 
@@ -1467,7 +1468,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, binding.table, proposal, required, time, descriptor.view());
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
-            const destination_protocol = protocol.batch_split_destination_protocol_version;
+            const destination_protocol = @max(required, protocol.batch_split_destination_protocol_version);
             if (active < destination_protocol) {
                 try quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, destination_protocol });
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, binding.table, destination_protocol);

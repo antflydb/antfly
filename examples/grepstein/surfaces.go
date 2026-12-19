@@ -38,6 +38,8 @@ const platformURL = "https://platform.grepstein.io"
 const webURL = "https://grepstein.io"
 const adminURL = "https://admin.grepstein.io"
 
+const maxPublicPages = 50
+
 type publicPage struct{}
 type cacheOriginal struct{}
 
@@ -47,10 +49,10 @@ func webHandler() http.Handler {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src "+platformURL+"; img-src 'self' "+platformURL+"; media-src "+platformURL+"; frame-src "+platformURL+"; frame-ancestors 'none'; base-uri 'none'")
 		html := strings.Replace(explorerHTML, `<option value="graph">Graph evidence</option>`, "", 1)
-		html = strings.Replace(html, " and explore extracted\n    relationships", "", 1)
-		html = strings.Replace(html, "<button>Search", `<label>Page <input id="page" type="number" value="1" min="1" max="50" required></label><button>Search`, 1)
-		fmt.Fprint(w, strings.Replace(html, "<main", `<nav><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></nav><main`, 1))
+		html = strings.Replace(html, `<span id="graph-note"> Extracted relationships are model outputs, not verified claims.</span>`, "", 1)
+		fmt.Fprint(w, strings.Replace(html, "<script", `<footer><a href="https://platform.grepstein.io/docs">Developer API</a> · <a href="https://platform.grepstein.io/v1/grep.json">GrepAF configuration</a></footer><script`, 1))
 	})
+	m.HandleFunc("GET /favicon.svg", serveFavicon)
 	m.HandleFunc("GET /explorer.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript")
 		fmt.Fprintf(w, "globalThis.grepsteinPlatform=%q;\n%s", platformURL, explorerJS)
@@ -103,6 +105,31 @@ func publicFields(m map[string]any, keys ...string) map[string]any {
 	}
 	return out
 }
+
+type passageFragment struct {
+	Text   string `json:"text"`
+	Offset int    `json:"offset"`
+	Spans  []struct {
+		Start int `json:"start"`
+		End   int `json:"end"`
+	} `json:"spans"`
+}
+
+// Never forward unprojected text or invalid byte offsets from a shard.
+func (f passageFragment) valid(text string) bool {
+	if len(f.Text) > 326 || f.Offset < 0 || f.Offset > len(text) || !strings.HasPrefix(text[f.Offset:], f.Text) || len(f.Spans) == 0 {
+		return false
+	}
+	end := 0
+	for _, span := range f.Spans {
+		if span.Start < end || span.Start >= span.End || span.End > len(f.Text) || !utf8.RuneStart(f.Text[span.Start]) || span.End < len(f.Text) && !utf8.RuneStart(f.Text[span.End]) {
+			return false
+		}
+		end = span.End
+	}
+	return true
+}
+
 func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 	var hits struct {
 		Hits []struct {
@@ -110,8 +137,9 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 			Source    map[string]any `json:"_source"`
 			Hierarchy struct {
 				Matches []struct {
-					Source    struct{ Text string } `json:"_source"`
-					Hierarchy struct {
+					Highlights map[string][]passageFragment `json:"_highlights"`
+					Source     struct{ Text string }        `json:"_source"`
+					Hierarchy  struct {
 						Ancestors struct {
 							Unit struct {
 								Artifact   string `json:"artifact_name"`
@@ -149,7 +177,11 @@ func publicHits(raw json.RawMessage, limit int) (json.RawMessage, error) {
 			if spans, ok := p["transcript_spans"].([]any); ok && len(spans) > 0 {
 				evidence["transcript_spans"] = []any{publicFields(object(spans[0]), "start_ms", "end_ms")}
 			}
-			matches = append(matches, map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}})
+			match := map[string]any{"_source": map[string]string{"text": m.Source.Text}, "hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"artifact_name": u.Artifact, "provenance": evidence}}}}
+			if f := m.Highlights["text"]; len(f) == 1 && f[0].valid(m.Source.Text) {
+				match["_highlights"] = map[string]any{"text": f}
+			}
+			matches = append(matches, match)
 		}
 		out = append(out, map[string]any{"_id": h.ID, "_source": src, "hierarchy": map[string]any{"matches": matches}})
 	}
@@ -225,7 +257,7 @@ func platformHandler(cs []explorerCollection, client *http.Client, read http.Han
 				if q.Has("page") {
 					var e error
 					page, e = strconv.Atoi(q.Get("page"))
-					if e != nil || page < 1 || page > 50 {
+					if e != nil || page < 1 || page > maxPublicPages {
 						http.Error(w, "Page must be 1–50", 400)
 						return
 					}

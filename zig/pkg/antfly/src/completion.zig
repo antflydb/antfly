@@ -96,6 +96,7 @@ pub const commands = [_]Command{
     .{ .name = "backup", .description = "Back up tables and inspect backup files", .route = .cli, .subcommands = &backup_subcommands },
     .{ .name = "restore", .description = "Restore tables", .route = .cli },
     .{ .name = "sync", .description = "Stage a complete one-way Lite replacement", .route = .cli },
+    .{ .name = "doctor", .description = "Validate offline storage manifests", .route = .storage },
     .{ .name = "storage", .description = "Manage table storage", .route = .storage, .subcommands = &.{ "migrate", "verify-lake-cache-key", "rewrap-lake-cache-key", "verify-artifacts", "verify-pgwire-spool", "provision-artifacts", "encrypt-artifacts", "rekey-artifacts", "rewrap-artifacts", "provision-pgwire-spool", "rewrap-pgwire-spool" } },
     .{ .name = "sources", .description = "Configure source inference", .route = .cli, .subcommands = &.{ "configure", "settings" } },
     .{ .name = "secrets", .description = "Manage source secrets", .route = .cli, .subcommands = &.{"set"} },
@@ -289,6 +290,7 @@ fn writeFish(writer: *std.Io.Writer) !void {
 test "command table drives routes and completion entries" {
     try std.testing.expect(findCommand("swarm") == null);
     try std.testing.expectEqual(Route.cli, findCommand("table").?.route);
+    try std.testing.expectEqual(Route.storage, findCommand("doctor").?.route);
     try std.testing.expectEqual(Route.storage, findCommand("storage").?.route);
     try std.testing.expectEqualStrings("migrate", findCommand("storage").?.subcommands[0]);
     try std.testing.expectEqual(Route.completion, findCommand("completion").?.route);

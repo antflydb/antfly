@@ -5549,6 +5549,7 @@ pub fn parseRemoteHierarchyMatchesAlloc(
     for (matches, 0..) |match, i| {
         var hit: db_mod.types.ChunkHit = .{ .id = try alloc.dupe(u8, match._id) };
         errdefer hit.deinit(alloc);
+        hit.highlights = try parseRemoteHighlightsAlloc(alloc, match._highlights);
         hit.score = match._score;
         hit.distance = match._distance;
         hit.stored_data = if (match._source) |source| try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(source, .{})}) else null;

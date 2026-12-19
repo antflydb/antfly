@@ -22,6 +22,13 @@ grepaf --table-config grep.json 'search phrase'
 ```
 
 * `GET /v1/collections` lists public IDs. Use `GET /v1/search?q=…&collection=all&mode=text&page=1`.
+  Full text requires all words in one indexed passage. Use `"Eric Trump"` for an
+  ordered phrase, `Eric OR Trump` for either word, or
+  `("Palm Beach" OR Manhattan) AND flight*` for a grouped prefix search.
+  Operators are uppercase. Group mixed operators explicitly. Prefixes need
+  two characters. Searches allow 64 words, four prefixes and eight group levels.
+  Field overrides and arbitrary wildcards are disabled. Invalid syntax returns
+  HTTP 400 with a correction hint. Semantic input is sent unchanged.
   Text and semantic searches accept up to 2048 bytes and pages 1 through 50.
   Each collection gets an equal share of 20 results. Rankings may move between
   requests. For exhaustive PDF text traversal use GrepAF.
@@ -71,7 +78,7 @@ Discovery visits four sources per batch and up to 100 units per source. Its
 recovery share describes just that batch. Use the sealed publication check
 for corpus-wide qualification. The selected document retry can incur OCR
 charges. Deploy the Antfly server with exact_key support on all nodes before
-enabling selective retries. RC.6 lacks this option and rejects the request.
+enabling selective retries with `GREPSTEIN_EXACT_KEY=true` on admin. RC.6 lacks this option and rejects the request.
 The dashboard never falls back to forced regeneration. A backfill starts paused, with an exclusive lower key, inclusive upper
 key and up to 20 records per shard per advance. Check job status after an
 ambiguous response before retrying. Cloud usage, daily cost and import views

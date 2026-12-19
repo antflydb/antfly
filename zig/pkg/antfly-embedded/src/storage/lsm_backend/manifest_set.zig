@@ -69,6 +69,24 @@ pub const header_len = 28;
 pub const max_segments = 64;
 pub const max_sealed_manifest_bytes = sealed_manifest.max_manifest_bytes;
 
+/// Location of the last check attempted. Keep paths and record contents out
+/// of the error identity sent to remote clients.
+pub const Diagnostic = struct {
+    file: ?Kind = null,
+    id: u64 = 0,
+    checkpoint: u64 = 0,
+    offset: u64 = 0,
+    check: []const u8 = "read_descriptor",
+
+    pub fn format(self: Diagnostic, writer: *std.Io.Writer) !void {
+        try writer.writeAll("file=");
+        if (self.file) |kind| {
+            try writer.print("manifest-{d}.{s}", .{ self.id, @tagName(kind) });
+        } else try writer.writeAll("manifest.bin");
+        try writer.print(" checkpoint={d} offset={d} check={s}", .{ self.checkpoint, self.offset, self.check });
+    }
+};
+
 pub const Descriptor = struct {
     checkpoint: u64,
     first_segment: u64,
@@ -85,7 +103,16 @@ pub const Descriptor = struct {
     }
 
     pub fn decode(raw: []const u8) !@This() {
-        if (raw.len != 36 or !std.mem.eql(u8, raw[0..8], magic) or Crc32.hash(raw[0..32]) != std.mem.readInt(u32, raw[32..36], .little)) return error.InvalidManifest;
+        var diagnostic: Diagnostic = .{};
+        return decodeWithDiagnostic(raw, &diagnostic);
+    }
+
+    pub fn decodeWithDiagnostic(raw: []const u8, diagnostic: *Diagnostic) !@This() {
+        diagnostic.* = .{ .check = "descriptor_header" };
+        if (raw.len != 36 or !std.mem.eql(u8, raw[0..8], magic)) return error.InvalidManifest;
+        diagnostic.check = "descriptor_checksum";
+        if (Crc32.hash(raw[0..32]) != std.mem.readInt(u32, raw[32..36], .little)) return error.InvalidManifest;
+        diagnostic.check = "descriptor_ids";
         const out = Descriptor{
             .checkpoint = std.mem.readInt(u64, raw[8..16], .little),
             .first_segment = std.mem.readInt(u64, raw[16..24], .little),
@@ -164,6 +191,9 @@ pub fn nextSegmentScoped(allocator: Allocator, storage: Storage, root: []const u
     const len = segmentHeaderLen(scope);
     const raw = storage.readFileAlloc(allocator, path, len + 1) catch |err| switch (err) {
         error.FileNotFound => return null,
+        // A link has exactly one fixed-size header. The storage drivers
+        // signal an oversized read differently, but both mean a bad link.
+        error.StreamTooLong, error.FileTooBig => return error.InvalidManifest,
         else => return err,
     };
     defer allocator.free(raw);

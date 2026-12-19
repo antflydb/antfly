@@ -58279,7 +58279,8 @@ pub const DB = struct {
         const options = req.highlight orelse return;
         // Deferred unit grouping carries a private revision envelope in
         // `_source`, not the document.
-        if (req.defer_hierarchy_child_hydration) return;
+        const passages = types.projectsPassageText(req);
+        if (req.defer_hierarchy_child_hydration and !passages) return;
         if (result.hits.len == 0) return;
 
         if (req.full_text == null and req.full_text_queries.len == 0) return;
@@ -58290,7 +58291,7 @@ pub const DB = struct {
         const needs_full_documents = !req.include_stored or (!req.include_all_fields and !req.defer_stored_projection);
         var sources: ?[]?[]u8 = null;
         defer if (sources) |items| freeOptionalOwnedBytes(alloc, items);
-        if (needs_full_documents) {
+        if (needs_full_documents and !req.defer_hierarchy_child_hydration) {
             const keys = try alloc.alloc([]const u8, result.hits.len);
             defer alloc.free(keys);
             for (result.hits, keys) |hit, *key| key.* = hit.id;
@@ -58342,12 +58343,19 @@ pub const DB = struct {
             });
         }
         if (indexed_queries.items.len == 0) return;
-        try db_query_search.attachHighlightsWithIndexQueries(
+        if (passages) {
+            try db_query_search.attachPassageHighlights(alloc, options, indexed_queries.items, result.hits, req.cancellation orelse .none);
+        }
+        // Only the parent is a private revision envelope. Matching children
+        // have already been materialized on the expansion shard.
+        if (req.defer_hierarchy_child_hydration) return;
+        try db_query_search.attachHighlightsWithIndexQueriesControlled(
             alloc,
             options,
             indexed_queries.items,
             result.hits,
             sources,
+            req.cancellation orelse .none,
         );
     }
 
@@ -190201,4 +190209,22 @@ test "db query capture per-index distances gate votes and grouped evidence befor
         defer parsed.deinit(alloc);
         try std.testing.expectError(error.GraphWorkBudgetExceeded, db.search(alloc, parsed.req));
     }
+}
+
+test "highlight deferred unit expansion keeps private parent out of evidence" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "passage_text", .kind = .full_text, .config_json = "{}" });
+    var chunks = [_]types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"alpha bird\"}") }};
+    defer types.freeHighlights(a, chunks[0].highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("unit"), .stored_data = @constCast("{\"text\":\"alpha private\"}"), .chunk_hits = &chunks }};
+    defer types.freeHighlights(a, hits[0].highlights);
+    var result = types.SearchResult{ .alloc = a, .hits = &hits, .total_hits = 1 };
+    try db.attachSearchHighlights(a, .{ .index_name = "passage_text", .full_text = .{ .match = .{ .field = "text", .text = "alpha" } }, .highlight = .{}, .hierarchy_grouped_matches = true, .hierarchy_group_level = .unit, .return_mode = .unit_with_chunks, .defer_hierarchy_child_hydration = true, .hierarchy_match_include_all_fields = false, .hierarchy_match_fields = &.{"text"} }, &result);
+    try std.testing.expectEqual(@as(usize, 0), hits[0].highlights.len);
+    try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
+    try std.testing.expectEqualStrings("alpha bird", chunks[0].highlights[0].fragments[0].text);
 }

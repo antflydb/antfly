@@ -1108,7 +1108,7 @@ pub const Status = enum(u32) {
     split_replication_sequence_gap = 1154,
     conflicting_split_transition = 1155,
     lite_retirement_backlog_exceeded = 1156,
-    managed_apply_snapshot_protection_required = 1157,
+    invalid_manifest = 1157,
     invalid_checkpoint_activation = 1158,
     invalid_checkpoint_verifier = 1159,
     checkpoint_activation_changed = 1160,
@@ -1127,6 +1127,7 @@ pub const Status = enum(u32) {
     artifact_key_required = 1173,
     artifact_store_read_only = 1174,
     lsm_directory_key_missing = 1175,
+    managed_apply_snapshot_protection_required = 1176,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1165,6 +1166,12 @@ pub const FailureIdentity = extern struct {
         return self.error_name[0..@min(self.error_name_len, failure_error_name_capacity)];
     }
 };
+
+test "offline manifest diagnostics preserve the upstream status across protected snapshot errors" {
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u32, 1157), @backingInt(Status.invalid_manifest));
+    try testing.expect(@backingInt(Status.managed_apply_snapshot_protection_required) > @backingInt(Status.lsm_directory_key_missing));
+}
 
 test "concurrent main and SQL statuses retain distinct wire identities" {
     const std_test = @import("std");

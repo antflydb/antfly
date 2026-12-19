@@ -126,6 +126,7 @@ pub const BorrowedObsoletePathMeta = struct {
 
 pub const BorrowedManifest = struct {
     raw: []u8,
+    torn_tail_bytes: usize = 0,
     next_run_id: u64,
     runs: []BorrowedRunMeta,
     obsolete_paths: []BorrowedObsoletePathMeta,
@@ -458,6 +459,7 @@ fn decodeJournalBorrowed(allocator: std.mem.Allocator, raw: []u8) !BorrowedManif
     var paths: std.StringHashMapUnmanaged(BorrowedObsoletePathMeta) = .empty;
     defer paths.deinit(allocator);
     var cursor: usize = journal_magic.len;
+    var valid_end = cursor;
     var sequence: u64 = 0;
     var first = true;
     var next_run_id: u64 = 0;
@@ -499,6 +501,7 @@ fn decodeJournalBorrowed(allocator: std.mem.Allocator, raw: []u8) !BorrowedManif
         sequence = std.math.add(u64, sequence, 1) catch return error.InvalidManifest;
         first = false;
         cursor += body.len + 4;
+        valid_end = cursor;
     }
     if (first) return error.InvalidManifest;
     const result_runs = try allocator.alloc(BorrowedRunMeta, runs.count());
@@ -508,7 +511,7 @@ fn decodeJournalBorrowed(allocator: std.mem.Allocator, raw: []u8) !BorrowedManif
     const result_paths = try allocator.alloc(BorrowedObsoletePathMeta, paths.count());
     var path_iter = paths.valueIterator();
     for (result_paths) |*path| path.* = path_iter.next().?.*;
-    return .{ .raw = raw, .next_run_id = next_run_id, .runs = result_runs, .obsolete_paths = result_paths };
+    return .{ .raw = raw, .torn_tail_bytes = raw.len - valid_end, .next_run_id = next_run_id, .runs = result_runs, .obsolete_paths = result_paths };
 }
 
 fn readTombstoneCount(raw: []const u8, cursor: *usize, entry_count: u32) !?u32 {
