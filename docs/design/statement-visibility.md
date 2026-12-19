@@ -1075,10 +1075,12 @@ parent. A child receives no history before this instant. A retained parent
 database must match the exact drained receipt and clock again at install.
 New roots install the same floor through ordinary baseline apply. Both
 paths atomically bind the local ordered receipt, row floor and close.
-One fixed-size handoff record per database identifies the destination
-bounds, local predecessor, retained receiver ordinal (if any) and ordered
-parent receipts with their owners and both clocks. Each subsequent
-handoff replaces it. Validate this record together with the live head on
+The checksummed STL4 installation head includes the destination bounds,
+local predecessor, retained receiver ordinal (if any) and ordered parent
+receipts with their owners and both clocks. Truncation cannot turn it
+into an initial activation. The next ordered effect replaces this head
+with an ordinary STL3 record, reclaiming the 203 extra bytes. All replicas
+must recognize STL4 before admitting handoffs. Validate this head on
 duplicate apply and read-only acknowledgment recovery. Equal floors alone
 cannot distinguish a different contributing parent or an initial baseline.
 The first new assignment must exceed the inherited floor. Never compare

@@ -156,10 +156,12 @@ const State = struct {
     // advances the lower bound of the visible row image.
     row_since: Time,
     const size = 148;
+    const successor_size = size + @sizeOf(SuccessorRecord);
     const position_size = 132;
     const legacy_size = 124;
     fn recognizable(b: []const u8) bool {
-        return (b.len == size and std.mem.eql(u8, b[0..4], "STL3")) or
+        return (b.len == successor_size and std.mem.eql(u8, b[0..4], "STL4")) or
+            (b.len == size and std.mem.eql(u8, b[0..4], "STL3")) or
             (b.len == position_size and std.mem.eql(u8, b[0..4], "STL2")) or
             (b.len == legacy_size and std.mem.eql(u8, b[0..4], "STL1"));
     }
@@ -182,6 +184,17 @@ const State = struct {
         return b;
     }
 
+    // Only the exact installation can be acknowledged. The next ordered
+    // effect emits an ordinary head, reclaiming this extension immediately.
+    fn encodeSuccessor(s: State, record: *const SuccessorRecord) [successor_size]u8 {
+        var bytes: [successor_size]u8 = undefined;
+        bytes[0 .. size - 8].* = s.encode()[0 .. size - 8].*;
+        bytes[0..4].* = "STL4".*;
+        bytes[size - 8 .. successor_size - 8].* = record.*;
+        std.mem.writeInt(u64, bytes[successor_size - 8 ..], std.hash.XxHash64.hash(0, bytes[0 .. successor_size - 8]), .big);
+        return bytes;
+    }
+
     fn decode(b: []const u8, owner: Owner) !State {
         if (!recognizable(b)) return error.InvalidTimelineRecord;
         const body = b[0 .. b.len - 8];
@@ -200,7 +213,7 @@ const State = struct {
             .row_position = if (b.len == legacy_size) std.mem.readInt(u64, b[44..52], .big) else std.mem.readInt(u64, b[116..124], .big),
             .last = try decodeTime(b[52..68]),
             // Neither older head distinguishes the last vote from a write.
-            .row_since = try decodeTime(if (b.len == size) b[124..140] else b[52..68]),
+            .row_since = try decodeTime(if (b.len >= size) b[124..140] else b[52..68]),
             .closed = try decodeTime(b[68..84]),
             .close_position = std.mem.readInt(u64, b[84..92], .big),
             .debts = std.mem.readInt(u64, b[92..100], .big),
@@ -505,8 +518,13 @@ pub const Progress = struct {
 
 /// A later applied receipt proves ordering, but it cannot attest that
 /// the requested baseline was installed. Only acknowledge the exact cut.
-pub fn verifyBaseline(txn: anytype, entry: Entry, instant: Time) !void {
-    const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, entry.owner);
+pub fn verifyInstall(txn: anytype, entry: Entry, instant: Time, expected: ?*const SuccessorRecord) !void {
+    const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
+    const state = try State.decode(bytes, entry.owner);
+    if (expected) |record| {
+        if (bytes.len != State.successor_size or !std.mem.eql(u8, bytes[State.size - 8 .. bytes.len - 8], record))
+            return error.InvalidTimelineBaseline;
+    } else if (bytes.len == State.successor_size) return error.InvalidTimelineBaseline;
     if (state.entry.term != entry.term or state.entry.index != entry.index or
         state.row_position != entry.index or state.close_position != entry.index or
         state.debts != 0 or state.closed != instant or state.last != instant or state.row_since != instant)
@@ -548,7 +566,7 @@ fn requireDrained(txn: anytype) !void {
         return error.TimelineDrainRequired;
 }
 
-fn installDrained(txn: anytype, entry: Entry, instant: Time) !void {
+fn installDrained(txn: anytype, entry: Entry, instant: Time, successor: ?*const SuccessorRecord) !void {
     const initial = State{
         .entry = entry,
         .closed = instant,
@@ -558,6 +576,7 @@ fn installDrained(txn: anytype, entry: Entry, instant: Time) !void {
         .close_position = entry.index,
         .debts = 0,
     };
+    if (successor) |record| return txn.put(&state_key, &initial.encodeSuccessor(record));
     try txn.put(&state_key, &initial.encode());
 }
 
@@ -583,8 +602,7 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
 
 // A floor is not a handoff identity. Keep only the current installation
 // alongside the ordered receipt. All other entry fields are checked by
-// verifyBaseline and State.decode. Encode without native struct padding.
-pub const successor_key = prefix ++ [_]u8{5};
+// verifyInstall and State.decode. Encode without native struct padding.
 pub const SuccessorRecord = [43 + 2 * 80]u8;
 
 pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, receiver: ?usize) !SuccessorRecord {
@@ -610,15 +628,6 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
     return bytes;
 }
 
-pub fn verifyInstall(txn: anytype, entry: Entry, instant: Time, expected: ?*const SuccessorRecord) !void {
-    try verifyBaseline(txn, entry, instant);
-    const record = try raw(txn, &successor_key);
-    if (expected) |bytes| {
-        if (!std.mem.eql(u8, record orelse return error.InvalidTimelineBaseline, bytes))
-            return error.InvalidTimelineBaseline;
-    } else if (record != null) return error.InvalidTimelineBaseline;
-}
-
 /// Input is the complete authenticated parent cover from the transition.
 /// A split has one source and a merge has two. Only logical clocks cross
 /// ranges. Raft terms, indices and physical identities remain local.
@@ -640,7 +649,7 @@ pub fn successorFloor(owner: Owner, parents: []const Progress) !Time {
 
 /// Reuse a drained parent database only at its exact certified receipt.
 /// A new destination uses ordinary baseline installation instead.
-pub fn rebindParent(txn: anytype, entry: Entry, parent: Progress, floor: Time) !void {
+pub fn rebindParent(txn: anytype, entry: Entry, parent: Progress, floor: Time, record: *const SuccessorRecord) !void {
     try entry.owner.validate();
     if (!std.meta.eql(parent.owner.lineage, entry.owner.lineage)) return error.InvalidTimelineOwner;
     if (entry.predecessor != parent.position.index or entry.index <= entry.predecessor or entry.term < parent.position.term)
@@ -648,10 +657,10 @@ pub fn rebindParent(txn: anytype, entry: Entry, parent: Progress, floor: Time) !
     if (!valid(floor) or @backingInt(floor) < @backingInt(parent.last) or @backingInt(floor) < @backingInt(parent.closed))
         return error.InvalidTimelineBaseline;
     if (!std.meta.eql(parent, try drainedParent(txn, parent.owner))) return error.InvalidTimelinePosition;
-    try installDrained(txn, entry, floor);
+    try installDrained(txn, entry, floor, record);
 }
 
-pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
+pub fn stage(txn: anytype, entry: Entry, command: Command, successor: ?*const SuccessorRecord) !void {
     try entry.owner.validate();
     if (entry.term == 0 or entry.index <= entry.predecessor) return error.InvalidTimelinePosition;
     const bytes = try raw(txn, &state_key);
@@ -671,7 +680,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command) !void {
         // earlier control-plane sample cannot exclude a racing BEGIN or
         // an unresolved participant whose rows are not yet visible.
         try requireDrained(txn);
-        try installDrained(txn, entry, command.baseline);
+        try installDrained(txn, entry, command.baseline, successor);
         return;
     };
     if (s.entry.index != entry.predecessor or s.entry.term > entry.term) return error.InvalidTimelinePosition;
@@ -881,6 +890,11 @@ test "docstore statement timeline head upgrade never certifies rows before its r
     };
     const encoded = state.encode();
     try std.testing.expectEqualDeep(state, try State.decode(&encoded, owner));
+    var installed = state.encodeSuccessor(&@as(SuccessorRecord, @splat(1)));
+    try std.testing.expectEqualDeep(state, try State.decode(&installed, owner));
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(installed[0..State.size], owner));
+    installed[State.size] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineRecord, State.decode(&installed, owner));
     var previous: [State.position_size]u8 = undefined;
     @memcpy(previous[0..124], encoded[0..124]);
     @memcpy(previous[0..4], "STL2");

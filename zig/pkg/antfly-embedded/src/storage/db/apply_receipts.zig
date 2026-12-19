@@ -88,8 +88,7 @@ fn stageCommand(txn: anytype, entry: visibility.Entry, command: visibility.Comma
         if (entry.term < last.term or last.index != entry.predecessor)
             return error.InvalidTimelinePosition;
     } else if (command != .baseline or entry.predecessor != 0) return error.MissingTimelineBaseline;
-    try visibility.stage(txn, entry, command);
-    if (successor) |bytes| try txn.put(&visibility.successor_key, bytes);
+    try visibility.stage(txn, entry, command, successor);
     return writeMarker(txn, marker);
 }
 
@@ -109,8 +108,7 @@ pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, bounds: [32]u8, par
         try visibility.verifyInstall(txn, entry, floor, &record);
         return .already_applied;
     }
-    try visibility.rebindParent(txn, entry, parent, floor);
-    try txn.put(&visibility.successor_key, &record);
+    try visibility.rebindParent(txn, entry, parent, floor, &record);
     return writeMarker(txn, marker);
 }
 
