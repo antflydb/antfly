@@ -145,24 +145,6 @@ fn AdapterFor(comptime Group: type) type {
             return runRequest(void, self, request, quorum, .{self});
         }
 
-        fn readAvailabilityError(err: anyerror) anyerror {
-            return switch (err) {
-                error.QuorumUnavailable,
-                error.ReadSlotUnavailable,
-                error.PayloadUnavailable,
-                error.ProposalBudgetExhausted,
-                error.ReadApplyBudgetExhausted,
-                error.ConfigurationSealed,
-                error.CatalogGenerationChanged,
-                error.CatalogPublicationProofPending,
-                error.RecoveryRequired,
-                error.ApplicationRecoveryRequired,
-                error.NoSpaceLeft,
-                => error.MetadataSnapshotUnavailable,
-                else => err,
-            };
-        }
-
         fn quorum(self: *Group) !void {
             _ = self.readBarrier() catch |err| return readAvailabilityError(err);
         }
@@ -2230,6 +2212,24 @@ fn AdapterFor(comptime Group: type) type {
             const self: *Group = @ptrCast(@alignCast(raw));
             api.freeSnapshot(self.peer.alloc, snapshotSource(self, 0), owned);
         }
+    };
+}
+
+pub fn readAvailabilityError(err: anyerror) anyerror {
+    return switch (err) {
+        error.QuorumUnavailable,
+        error.ReadSlotUnavailable,
+        error.PayloadUnavailable,
+        error.ProposalBudgetExhausted,
+        error.ReadApplyBudgetExhausted,
+        error.ConfigurationSealed,
+        error.CatalogGenerationChanged,
+        error.CatalogPublicationProofPending,
+        error.RecoveryRequired,
+        error.ApplicationRecoveryRequired,
+        error.NoSpaceLeft,
+        => error.MetadataSnapshotUnavailable,
+        else => err,
     };
 }
 

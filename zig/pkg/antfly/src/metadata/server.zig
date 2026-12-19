@@ -1111,7 +1111,11 @@ const MetadataAdminHttpRuntime = struct {
         // A present follower row can be arbitrarily stale after leadership
         // handoff. Job detail polls need the same authority as list/mutations.
         if (!local_leader) return self.metadataNotLeader(ctx);
-        return next.call(ctx);
+        return next.call(ctx) catch |err| {
+            if (!metadata_authority.retryRestoreRead(ctx.request.method == .GET, err)) return err;
+            try ctx.setHeader("Retry-After", "1");
+            return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
+        };
     }
 
     fn metadataNotLeader(_: *MetadataAdminHttpRuntime, ctx: *httpx.Context) !httpx.Response {

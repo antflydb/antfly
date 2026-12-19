@@ -99,7 +99,12 @@ pub const ServiceAuth = struct {
                     return ctx.status(503).json(.{ .@"error" = "metadata worker unavailable" });
                 }
                 // The mounted handler checks service auth for privacy and user auth for public routes.
-                return next.call(ctx);
+                return next.call(ctx) catch |err| {
+                    if (!public_routes.isPublicRestorePath(path) or
+                        !@import("authority.zig").retryRestoreRead(ctx.request.method == .GET, catalog_http.readAvailabilityError(err))) return err;
+                    try ctx.setHeader("Retry-After", "1");
+                    return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
+                };
             }
         }
         var token: ?[]const u8 = null;
