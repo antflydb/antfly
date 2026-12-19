@@ -1267,18 +1267,48 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 witnessed.update(batch)
                 require_peer_traffic(recovered)
 
-            def check_rows(*phases):
+                # Do not introduce another outage until every voter has applied
+                # the writes and every public route serves them again.
+                check_rows(phase)
+
+            def check_rows(transition):
+                topology = wait_until(
+                    lambda: cluster.fully_replicated_topology(table, shard_count=1),
+                    timeout_s=45,
+                )
+                assert topology, cluster.debug_logs()
+                _assert_group_local_rows(cluster, topology, witnessed)
                 for base in cluster.data_api_urls:
-                    for phase in phases:
-                        assert wait_until(
-                            lambda base=base, phase=phase: (
-                                _lookup_doc_from_url(
-                                    api, base, table, phase, timeout_s=2
+                    for key, expected in witnessed.items():
+                        observations = {}
+
+                        def matches(
+                            base=base,
+                            key=key,
+                            expected=expected,
+                            observations=observations,
+                        ):
+                            cluster.assert_processes_alive()
+                            try:
+                                response = api.get(
+                                    f"{base}/tables/{table}/documents/{key}",
+                                    timeout=2,
                                 )
-                                == {"phase": phase}
-                            ),
-                            timeout_s=30,
-                        ), cluster.debug_logs()
+                                if response.status_code == 200:
+                                    if response.json() == expected:
+                                        return True
+                                    reason = "content mismatch"
+                                else:
+                                    reason = f"HTTP {response.status_code}"
+                            except (requests.RequestException, ValueError) as exc:
+                                reason = type(exc).__name__
+                            observations[reason] = observations.get(reason, 0) + 1
+                            return False
+
+                        assert wait_until(matches, timeout_s=30), (
+                            f"after {transition}, row {key!r} at {base}, "
+                            f"observations={observations}\n{cluster.debug_logs()}"
+                        )
 
             witnessed = {"before": {"phase": "before"}}
 
@@ -1380,7 +1410,6 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                     "after-leaf",
                     identity=classical_pem,
                 )
-                check_rows(*witnessed)
                 control_proxy.close()
                 rotated_control = control_proxy.enter_context(
                     cluster.control("control-rotated", new_pem)
@@ -1439,13 +1468,6 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
             cluster.restart_crashed_nodes(metadata=False, indices=range(3))
             require_peer_traffic(current_control, discovery)
             exercise_peers("retired", group, "SSL handshake failure", "rotated")
-            check_rows(*witnessed)
-            topology = wait_until(
-                lambda: cluster.fully_replicated_topology(table, shard_count=1),
-                timeout_s=45,
-            )
-            assert topology, cluster.debug_logs()
-            _assert_group_local_rows(cluster, topology, witnessed)
             success = True
         finally:
             cluster.stop(test_failed=not success)

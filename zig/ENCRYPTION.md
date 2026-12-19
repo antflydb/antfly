@@ -3059,6 +3059,23 @@ enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
+On macOS arm64, the stripped Debug CLI `6901ef2d7462` passed 30 of
+31 server cases in the expanded local runner. The data-only Raft write
+that had returned `Unavailable` on the earlier build passed unchanged.
+The cause of that transient failure is still unconfirmed. Rolling
+QuePaxa passed after the store status worker began deferring an
+interrupted TLS read without advancing its acknowledgment. The focused
+runtime test checks the delay and propagation of TLS alert and record
+authentication errors.
+
+The cold QuePaxa case timed out on a public read after successive
+listener changes. The drill now verifies local application on every
+voter and exact public reads on every route after each recovery before
+injecting the next outage. The focused cold rerun passed in 67.37 s.
+The runner stopped before the embedded phase on the failed server run.
+The separate KMS evidence below does not establish a combined pass on
+this CLI. Recheck the complete matrix at the next release checkpoint.
+
 The [combined local runner](e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
 passed all 40 cases on macOS arm64 with CLI `341c4bc308bb`, stripped
 ReleaseFast embedded library `0998d7700acd`, released v0.3.10 writer
