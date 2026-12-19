@@ -11421,6 +11421,13 @@ fn cudaKeepQ6KQuantizedByName(name: []const u8) bool {
     // quantized too, through the same generic Q6_K dispatch.
     if (std.mem.endsWith(u8, name, ".attn_qkv_gate.weight")) return true;
     if (std.mem.endsWith(u8, name, ".attn_v.weight")) return true;
+    // gpt.zig (Qwen2/Qwen3/LLaMA/Mistral/Gemma/bitnet) renames the GGUF
+    // "attn_v.weight" tensor to this HF-style key (see cuda_info.zig's
+    // ggufSuffixToHfName) before it reaches resident_weights, so the
+    // check above never matches it. Qwen3-0.6B Q4_K_M stores roughly half
+    // its layers' attn_v as Q6_K; those were silently dequantizing to F32
+    // on upload and losing the Q6_K row-GEMV route every decode step.
+    if (std.mem.endsWith(u8, name, ".self_attn.v_proj.weight")) return true;
     if (std.mem.endsWith(u8, name, ".ffn_down_shexp.weight")) return true;
     return false;
 }
@@ -11450,6 +11457,14 @@ test "Qwen4 Q6_K generic tensors keep their quantized storage on upload" {
     try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.39.attn_qkv_gate.weight", q6_storage));
     try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.3.attn_v.weight", q6_storage));
     try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.0.ffn_down_shexp.weight", q6_storage));
+    // gpt.zig renames the GGUF "attn_v.weight" tensor to this HF-style key
+    // (cuda_info.zig's ggufSuffixToHfName) for Qwen2/Qwen3/LLaMA/Mistral/
+    // Gemma/bitnet before it reaches resident_weights, so it needs its own
+    // check: Qwen3-0.6B Q4_K_M's GGUF stores attn_v as Q6_K on about half
+    // its layers, and those were silently losing the Q6_K row-GEMV route to
+    // an F32 dequantize-on-upload fallback.
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("model.layers.3.self_attn.v_proj.weight", q6_storage));
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("model.layers.27.self_attn.v_proj.weight", q6_storage));
     // Unrelated tensor roles are untouched: still dequantized when Q6_K, and
     // the new suffixes must not match on substring alone.
     try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.3.attn_q.weight", q6_storage));
@@ -11458,6 +11473,8 @@ test "Qwen4 Q6_K generic tensors keep their quantized storage on upload" {
     try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.0.ssm_out.weight", q6_storage));
     try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.0.not_attn_v.weight", q6_storage));
     try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.0.ffn_gate_inp.weight", q6_storage));
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("model.layers.3.self_attn.q_proj.weight", q6_storage));
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("model.layers.3.self_attn.k_proj.weight", q6_storage));
 
     // Q4_K storage for the same names is unaffected by this predicate (it
     // only gates Q6_K); the Q4_K dispatch path decides those independently.
