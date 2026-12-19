@@ -725,6 +725,39 @@ offline voter. The totals exclude process logs and symlinks. They measure
 retained files at that cut. Use the sampled disk counters below for live
 traffic. Filesystem allocation and time spent in fsync need separate measurements.
 
+#### Paired ReleaseFast results on macOS arm64, December 19
+
+All [16 trials](results/hosted-paired-failover-2026-12-19-macos-arm64.jsonl) passed cold verification with one stripped executable
+(`59b7a2a0edbf0316b39c68214e76873a38ac303415ddcc7ba001b2b8db9d9b35`).
+Each cell gives the two rounds in chronological order. The second round
+ran QuePaxa first. Both engines used the same shared development host.
+
+| Profile and metric | Raft | QuePaxa |
+| --- | ---: | ---: |
+| Independent documents, mixed operations/s | 661, 675 | 816, 864 |
+| Independent documents, update p99 (ms) | 58, 59 | 62, 50 |
+| Independent documents, strong read p99 (ms) | 50, 65 | 40, 30 |
+| Independent documents, sampled peak cluster RSS (MiB) | 1,536, 1,545 | 2,763, 2,646 |
+| Independent documents, sampled cluster disk writes (MiB) | 79, 83 | 38, 37 |
+| Shared document, mixed operations/s | 610, 149 | 365, 351 |
+| Shared document, update p99 (ms) | 66, 454 | 106, 148 |
+| Shared document, strong read p99 (ms) | 61, 422 | 32, 41 |
+| Shared document, sampled peak cluster RSS (MiB) | 1,533, 1,537 | 2,459, 2,539 |
+| Shared document, sampled cluster disk writes (MiB) | 89, 89 | 134, 137 |
+| Metadata voter loss, first new catalog commit (ms) | 3,803, 3,560 | 20, 36 |
+| Data voter loss, acknowledged writes/s | 59, 83 | 428, 444 |
+| Data voter loss, first new write acknowledgment (ms) | 5,341, 3,533 | 20, 24 |
+| Data voter loss, longest acknowledgment gap (ms) | 5,341, 3,533 | 32, 26 |
+| Data voter loss, acknowledged write p99 (ms) | 187, 132 | 78, 73 |
+
+QuePaxa sustained 23% and 28% higher throughput on independent documents
+and used 80% and 71% more peak resident memory in those rounds. With a
+shared document, QuePaxa sustained 351–365 operations/s. Raft varied from
+149 to 610 operations/s. The ordering changed between rounds, and QuePaxa
+wrote more bytes in both shared-document trials. These observations leave
+contention performance open. Neither the local interruption times nor the
+sampled resource costs establish multi-host capacity.
+
 #### Paired ReleaseFast results on macOS arm64, December 18
 
 The [12 individual trials](results/hosted-paired-failover-2026-12-18-macos-arm64.jsonl) used
