@@ -252,26 +252,10 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
         ).raise_for_status()
         snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
 
-        def owner(excluded=None):
-            if cluster.backend == "raft":
-                report = cluster.wait_for_group_leader(group, timeout_s=10)
-                voter = cluster.data_node_ids.index(int(report["leader_store_id"]))
-                return voter if voter != excluded else None
-            for voter in range(len(cluster.data_procs)):
-                if voter != excluded and cluster.acquire_quepaxa_work(
-                    session, table, snapshot, group, voter
-                ):
-                    return voter
-            return None
-
         def wait_owner(excluded=None):
-            found = wait_until(
-                lambda: owner(excluded),
-                timeout_s=30,
-                ready_when=lambda v: v is not None,
+            return cluster.wait_for_group_work_owner(
+                session, table, group, snapshot=snapshot, excluded=excluded
             )
-            assert found is not None, cluster.debug_logs()
-            return found
 
         def assignment(voter):
             return cluster.quepaxa_work_token(session, table, snapshot, group, voter)

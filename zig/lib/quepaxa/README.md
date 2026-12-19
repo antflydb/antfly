@@ -636,6 +636,13 @@ must show no published artifact while the replacement response is held.
 After release, each gateway must return the replacement result. The source
 revision stays unchanged throughout the test on both engines.
 
+A second QuePaxa test returns ownership to the original voter before releasing
+the first response. It checks the same incarnation and node with a higher
+assignment generation. The in-memory output cache keys both pending attempts
+and completed outputs by the rendered input and work token. This lets a retry
+reuse the response within one assignment and prevents a later assignment
+from resubmitting that response under fresh authority.
+
 Antfly's QuePaxa metadata job adapter supplies the existing replicated job persistence interface. All four job application versions store the current worker node and generation in the metadata projection. Groups provisioned for `AFMJOBS2`, `AFMJOBS3`, or `AFMJOBS4` require a committed metadata incarnation to issue tokens and require a token to mutate agent job rows. The earlier `AFMJOBS1` retains its generation-only contract. A successful handoff assigns its committed slot index as the new generation. The adapter reserves the ownership key and admits document and agent job keys. The host owns the local apply cursor and chooses when a member should claim a new generation. [Metadata job adapter](../../pkg/antfly/src/metadata/quepaxa_jobs.zig).
 
 Managed metadata job voters use `quepaxa_jobs.Voter` with an ordered `AFMJOBS3` or `AFMJOBS4` group and a control-plane-provisioned metadata incarnation. The QPL5 WAL manifest includes all 32 bytes of that identity. It binds the directory claim and peer authentication key before the first vote. The first worker grant requires the matching incarnation in the replicated projection. A joining voter checks the authenticated donor incarnation against its assignment and carries it into the successor WAL. Existing unscoped configurations retain their original manifest, wire encoding and keys. Every voter joining the scoped group must support QPL5. Provision it in a fresh directory or recover its original QPL5 directory. An existing unscoped metadata history needs an explicit migration before it can use this profile.
@@ -1502,9 +1509,11 @@ handoff completes.
 The test verifies retention of a graph write during the paused snapshot and
 traversal of the replayed edge after cutover. The QuePaxa donor-owned case also
 moves cycle authority into the receiver. The DAG cases stop all data voters
-and reopen a quorum on their original disks, leaving the last reported Raft
-leader offline in the Raft case. The recovered quorum serves the replayed edge
-and rejects a new cycle.
+and reopen an exact majority on their original disks. They leave the last
+reported Raft leader or the identified QuePaxa work owner of the surviving
+authority group offline. The recovered quorum serves the replayed edge and
+rejects a new cycle. The five-voter QuePaxa fixture exercises initial cycle
+authority on the donor, the receiver and a third shard.
 [Active graph merge test](../../e2e/antfly/test_online_merge_recovery.py)
 
 Stripped ReleaseFast data and metadata servers from `e038941a8e` passed

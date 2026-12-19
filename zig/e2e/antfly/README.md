@@ -285,10 +285,11 @@ separate fault, SQL semantics and durability suites.
 
 For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
 library and add `--include-recovery` to the same command. This also runs
-[20 paired workflows](replication_recovery_matrix.txt) covering PDF region
+[22 paired workflows](replication_recovery_matrix.txt) covering PDF region
 recovery after a cold restart, grouped sources, foreign keys, row policies,
 schema publication with a lost reply or coordinator crash, SQL extension
-loading and catalog lifecycle. The same binary and paired-operation checks
+loading, catalog lifecycle, enrichment worker handoff and rolling restarts.
+The same binary and paired-operation checks
 apply to every added case. Check
 `matrix.include_recovery` in the report to distinguish the two runs.
 

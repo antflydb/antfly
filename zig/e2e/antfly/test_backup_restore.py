@@ -2359,6 +2359,33 @@ class ThreeByThreeBackupCluster:
             ready_when=lambda value: value is not None,
         )
 
+    def wait_for_group_work_owner(
+        self, session, table, group, *, snapshot=None, excluded=None
+    ):
+        """Return the voter index holding authority, acquiring it on QuePaxa if vacant."""
+        if self.backend == "quepaxa" and snapshot is None:
+            snapshot = self.metadata_snapshot(0, request_timeout_s=10)
+
+        def owner():
+            if self.backend == "raft":
+                report = self.wait_for_group_leader(group, timeout_s=10)
+                voter = self.data_node_ids.index(int(report["leader_store_id"]))
+                return voter if voter != excluded else None
+            for voter in range(len(self.data_procs)):
+                if voter != excluded and self.acquire_quepaxa_work(
+                    session, table, snapshot, group, voter
+                ):
+                    return voter
+            return None
+
+        found = wait_until(
+            owner,
+            timeout_s=30,
+            ready_when=lambda v: v is not None,
+        )
+        assert found is not None, self.debug_logs()
+        return found
+
     def acquire_quepaxa_work(self, session, table, snapshot, group, voter):
         return (
             self.quepaxa_work_token(session, table, snapshot, group, voter) is not None

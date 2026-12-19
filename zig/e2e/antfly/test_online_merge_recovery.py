@@ -3384,10 +3384,11 @@ def test_online_merge_moves_active_graph_index(
     indirect=True,
 )
 @pytest.mark.parametrize("owner_link_fault", ["snapshot"], indirect=True)
-def test_five_voter_merge_recovers_donor_owned_dag(
-    faulted_merge_cluster, owner_link_fault
+@pytest.mark.parametrize("authority", ["donor", "receiver", "third-shard"])
+def test_five_voter_merge_recovers_active_dag(
+    faulted_merge_cluster, owner_link_fault, authority
 ):
-    _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, "donor")
+    _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority)
 
 
 def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, authority):
@@ -3579,14 +3580,11 @@ def _exercise_active_graph_merge(faulted_merge_cluster, owner_link_fault, author
         ), cluster.debug_logs()
 
         if dag:
-            # Reopen an exact majority. Exclude the last reported Raft
-            # leader so its local projection cannot serve reads.
+            # A cold majority must recover cycle state without the voter
+            # that held authority immediately before the restart.
             assert surviving_group is not None
-            excluded = cluster.data_node_ids[0]
-            if cluster.backend == "raft":
-                leader = cluster.wait_for_group_leader(surviving_group)
-                excluded = int(leader["leader_store_id"])
-                assert excluded in cluster.data_node_ids, leader
+            owner = cluster.wait_for_group_work_owner(session, table, surviving_group)
+            excluded = cluster.data_node_ids[owner]
             majority = len(cluster.data_node_ids) // 2 + 1
             voters = tuple(
                 index
