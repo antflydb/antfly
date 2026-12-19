@@ -5510,6 +5510,38 @@ pub const IndexManager = struct {
         );
     }
 
+    /// Sample the affected postings once after enrichment, including
+    /// generated artifacts. Replay can already be beyond the primary write.
+    /// The vector file is shared, so only the highest local target matters.
+    /// The caller pins the catalog for this short observation.
+    pub fn vectorPublicationTarget(self: *IndexManager, through: u64, scope: ?[]const types.IndexTargetVisibility) u64 {
+        if (self.vector_block_storage == null or through == 0) return 0;
+        var target: u64 = 0;
+        for (self.dense_indexes.items) |*entry| {
+            if (!denseIndexUsesVectorBlocks(entry) or !entry.index.experimentalPostingWalAuthoritative() or self.repairUnavailable(entry.config.name)) continue;
+            if (scope) |identities| {
+                for (identities) |id| {
+                    if (std.mem.eql(u8, id.index_name, entry.config.name)) break;
+                } else continue;
+            }
+            const posted = entry.index.experimentalPostingDurableAppliedSequence() orelse continue;
+            if (posted >= through) target = @max(target, posted);
+        }
+        return target;
+    }
+
+    fn supportsDenseSnapshot(generation: *const SharedVectorBlockGeneration, sequence: u64) bool {
+        return vectorBlockGenerationExactAtSequence(generation, sequence) and generation.opened.scorePrecision() == .authoritative_float32;
+    }
+
+    pub fn vectorPublicationReached(self: *IndexManager, target: u64) bool {
+        if (target == 0) return true;
+        const generation = self.acquireVectorBlockGeneration() orelse return false;
+        defer generation.release();
+        const seq = generation.opened.store.covered_source_sequence;
+        return seq >= target and supportsDenseSnapshot(generation, seq);
+    }
+
     pub fn vectorBlockBaseMaintenanceNeeded(self: *IndexManager) bool {
         if (self.vector_block_storage == null) return false;
         for (self.dense_indexes.items) |*entry| {
@@ -21849,9 +21881,7 @@ pub const IndexManager = struct {
         const generation = self.acquireVectorBlockGeneration() orelse return declineSnapshotCapture("no_vector_generation", sequence);
         var generation_owned = true;
         defer if (generation_owned) generation.release();
-        if (!vectorBlockGenerationExactAtSequence(generation, sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32)
-        {
+        if (!supportsDenseSnapshot(generation, sequence)) {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=vector target={d} actual={d} precision={s}", .{ sequence, generation.opened.store.covered_source_sequence, @tagName(generation.opened.scorePrecision()) });
             return null;
         }

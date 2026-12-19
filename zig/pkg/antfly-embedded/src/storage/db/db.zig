@@ -49613,8 +49613,60 @@ pub const DB = struct {
                     try self.drainScheduledTextMergesWithin(wait);
                     try wait.check();
                 }
+                if (!served_inline) try self.waitForVectorPublication(sequence, sync_targets, wait);
                 try self.waitForLeannGraphCoverage(wait);
             },
+        }
+    }
+
+    /// A replay checkpoint alone cannot serve an immutable ANN reader.
+    /// Join the online publisher outside apply, including when startup
+    /// catch-up has no background maintenance worker. Never chase the tip.
+    fn waitForVectorPublication(self: *DB, through: u64, targets: ManagedSyncTargets, wait: derived_executor_mod.VisibilityWait) !void {
+        const Check = struct {
+            wait: derived_executor_mod.VisibilityWait,
+            fn requested(raw: *anyopaque) bool {
+                const state: *@This() = @ptrCast(@alignCast(raw));
+                state.wait.check() catch return true;
+                return false;
+            }
+        };
+        var check = Check{ .wait = wait };
+        var target: ?u64 = null;
+        var joined = false;
+        var delay: i64 = 1;
+        while (true) {
+            try wait.check();
+            if (self.async_context.background_closing.load(.acquire)) return error.Canceled;
+            if (self.tryAcquireIndexCatalogReadLease()) |lease| {
+                var held = lease;
+                const manager = self.async_context.index_manager;
+                if (target == null) {
+                    const scoped = if (self.replacementTargetsCurrent(targets)) targets.target_identities else null;
+                    target = manager.vectorPublicationTarget(through, scoped);
+                }
+                const ready = manager.vectorPublicationReached(target.?);
+                held.release();
+                if (ready) return;
+                if (!joined) {
+                    const result = try self.publishVectorBlockBasesOnlineReported(.{
+                        .require_quiescence = false,
+                        .cancel_check = .{ .ptr = &check, .is_requested = Check.requested },
+                    });
+                    try wait.check();
+                    if (!result.busy) {
+                        joined = true;
+                        continue;
+                    }
+                } else if (self.async_context.native_projection_owner.enabled) {
+                    // A claim may have completed only a sibling checkpoint.
+                    // Wake the coalescing owner while the exact plane lags.
+                    scheduleNativeProjectionMaintenance(self.async_context);
+                } else return error.StorageBusy;
+            }
+            const io = self.backend_runtime.controlIo() orelse self.backend_runtime.io() orelse return error.BackendRuntimeIoUnavailable;
+            try io.sleep(.fromMilliseconds(delay), .awake);
+            delay = @min(16, delay * 2);
         }
     }
 
@@ -63534,6 +63586,12 @@ pub const DB = struct {
         parent: u64,
     };
 
+    fn textCutCovered(entry: *const index_manager_mod.IndexManager.TextIndex, txn: *docstore_mod.DocStore.Txn, applied: u64, through: u64) !bool {
+        if (applied >= through) return true;
+        if (entry.source_artifact_names.len != 0 or entry.chunk_name != null) return false;
+        return !(try docstore_mod.DocStore.replayHintRecordBetweenAtCut(txn, .full_text, applied, through) orelse true);
+    }
+
     fn captureTextReaderLocked(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, selected: ?[]const u8, term: types.TextQuery, frontier: TextReaderFrontier) !TextStatement {
         const request = try self.searchRequestAtCurrentIdentityGeneration(req);
         // An empty owner can have no summary. The pinned identity
@@ -63555,7 +63613,14 @@ pub const DB = struct {
         defer if (frontier != .hybrid) {
             if (cached) |cut| cut.release();
         };
-        const applied = self.executor.appliedSequence(name) orelse try self.managedIndexAppliedSequence(a, name);
+        // A synchronous restore or catch-up can checkpoint the writer
+        // directly while the background executor still reports an older
+        // cursor. Only consult durable progress on a cache miss or lag.
+        const resident = self.executor.appliedSequence(name);
+        const applied = if (resident == null or resident.? < seq)
+            @max(resident orelse 0, try self.core.loadAppliedSequence(a, name))
+        else
+            resident.?;
         // A rebuilding writer cannot supply a new snapshot. Its previous
         // immutable reader remains usable while the original schema, identity
         // and index incarnation still satisfy all checks below.
@@ -63593,12 +63658,16 @@ pub const DB = struct {
         // only with its own journal sequence and an unchanged text writer.
         var fresh: ?docstore_mod.DocStore.Txn = null;
         defer if (fresh) |*read| read.abort();
-        const acquired = !backfilling and can_refresh and !reuse and applied == seq and entry.apply_mutex.tryLock();
+        const acquired = !backfilling and can_refresh and !reuse and applied <= seq and entry.apply_mutex.tryLock();
         defer if (acquired) entry.apply_mutex.unlock();
         if (acquired) {
             fresh = try self.core.store.beginReadTxn();
             const actual = try self.core.store.lastReplaySequenceFromTxn(&fresh.?, 0);
-            if (actual != seq) {
+            // A non-text journal entry can advance primary visibility
+            // without changing a single posting. Prove that gap on the
+            // pinned transaction without advancing the replay cursor.
+            const covered = actual == seq and try textCutCovered(entry, &fresh.?, applied, seq);
+            if (!covered) {
                 seq = @max(seq, actual);
                 fresh.?.abort();
                 fresh = null;
@@ -63613,7 +63682,7 @@ pub const DB = struct {
                 entry.retireCutBefore(cut.revision +| 1);
                 return error.IndexRebuilding;
             }
-            if (cut.revision > seq or cut.revision > applied or cut.revision < (req.minimum_revision orelse 0) or
+            if (cut.revision > seq or cut.revision < (req.minimum_revision orelse 0) or
                 !std.meta.eql(binding, cut.binding) or
                 (req.identity_read_generation != null and req.identity_read_generation.? != cut.identity)) return error.IndexRebuilding;
             resolved.identity_read_generation = cut.identity;
@@ -63621,6 +63690,9 @@ pub const DB = struct {
         var txn = if (previous) |cut| try cut.primary.forkStatementRead() else fresh.?;
         fresh = null;
         errdefer txn.abort();
+        if (previous) |cut| {
+            if (!try textCutCovered(entry, &txn, applied, cut.revision)) return error.IndexRebuilding;
+        }
         const source: db_query_search.PinnedTextSource = blk: {
             var analysis = entry.text_analysis;
             const fields = analysis.field_analyzers;
@@ -63630,13 +63702,37 @@ pub const DB = struct {
             const copies = try scratch.alloc(@TypeOf(fields[0]), fields.len);
             for (fields, copies) |mapping, *copy| copy.* = .{ .field_name = try scratch.dupe(u8, mapping.field_name), .analyzer_name = try scratch.dupe(u8, mapping.analyzer_name) };
             analysis.field_analyzers = copies;
-            if (entry.runtime_schema) |runtime| if (schema == null or runtime.version != schema.?.version()) return error.UnsupportedQueryRequest;
+            // During migration the historical index can serve reads
+            // while the primary uses a newer layout. Pin the selected
+            // analyzer schema for the lifetime of all source clones.
+            const Layout = struct {
+                allocator: Allocator,
+                view: schema_registry_mod.SchemaView,
+
+                fn release(raw: *anyopaque) void {
+                    const layout: *@This() = @ptrCast(@alignCast(raw));
+                    layout.view.release();
+                    layout.allocator.destroy(layout);
+                }
+            };
             const field = if (entry.selected_field) |field| try arena.allocator().dupe(u8, field) else null;
             var pin = db_query_search.PinnedTextSource{ .name = name, .snapshot = if (previous) |cut| cut.snapshot.?.retain() else entry.persistent.writer.acquireStatementSnapshotControlled(.{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }) catch |err| switch (err) {
                 error.Canceled => return error.Cancelled,
                 else => return err,
-            }, .selected_field = field, .text_analysis = analysis, .runtime_schema = if (entry.runtime_schema != null) schema.?.tableSchema().* else null, .value_projection_scope = entry.valueProjectionScope() };
+            }, .selected_field = field, .text_analysis = analysis, .runtime_schema = null, .value_projection_scope = entry.valueProjectionScope() };
             errdefer pin.deinit();
+            if (entry.runtime_schema) |runtime| {
+                if (schema != null and runtime.version == schema.?.version()) {
+                    pin.runtime_schema = schema.?.tableSchema().*;
+                } else {
+                    const layout = try a.create(Layout);
+                    errdefer a.destroy(layout);
+                    layout.* = .{ .allocator = a, .view = try self.core.acquireSchemaVersionView(runtime.version) orelse return error.UnsupportedQueryRequest };
+                    pin.runtime_schema = layout.view.tableSchema().*;
+                    pin.owner = layout;
+                    pin.release_owner = Layout.release;
+                }
+            }
             break :blk try pin.share(a);
         };
         if (previous == null and seq != 0 and !pressured)

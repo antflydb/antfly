@@ -2353,6 +2353,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db runtime relabel cannot reuse cached index serviceability",
             "provisioned read cache retirement is allocation-free after entry installation",
             "provisioned group storage prunes stale visible root generations",
+            "provisioned Raft snapshot install retains the right side during an active split",
             "provisioned Raft snapshot install publishes a fenced group generation",
             "provisioned Raft snapshot install rejects a changed catalog contract",
             "prepared generation publication rolls back before serving admission",

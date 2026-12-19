@@ -3929,8 +3929,15 @@ pub const DocStore = struct {
         if (from_sequence >= through) return false;
         var txn = try self.beginReadTxn();
         defer txn.abort();
-        if (!(try replay_journal_format.state(&txn)).isCurrent()) return null;
-        if (try replay_journal_format.baseWroteSince(&txn)) return null;
+        return replayHintRecordBetweenAtCut(&txn, hint, from_sequence, through);
+    }
+
+    /// Check only the journal owned by this statement. Unknown coverage
+    /// cannot certify a reader, even when a newer store view has caught up.
+    pub fn replayHintRecordBetweenAtCut(txn: *Txn, hint: change_journal_mod.TargetHint, from_sequence: u64, through: u64) !?bool {
+        if (from_sequence >= through) return false;
+        if (!(try replay_journal_format.state(txn)).isCurrent()) return null;
+        if (try replay_journal_format.baseWroteSince(txn)) return null;
         const floor_raw = txn.get(internal_keys.replay_hint_index_floor_key[0..]) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,

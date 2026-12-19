@@ -24012,8 +24012,11 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
-        if (!std.mem.eql(u8, state.byte_range.start, catalog_contract.range.start_key) or
-            !std.mem.eql(u8, state.byte_range.end, catalog_contract.range.end_key orelse ""))
+        // A split's raw route can already be narrowed. Only restore the
+        // document span still owned by this catalog generation.
+        const documents = try state.documentRange(group_id);
+        if (!std.mem.eql(u8, documents.start, catalog_contract.range.start_key) or
+            !std.mem.eql(u8, documents.end, catalog_contract.range.end_key orelse ""))
         {
             return error.SnapshotRangeMismatch;
         }
@@ -24073,9 +24076,9 @@ pub const ProvisionedTableWriteSource = struct {
                 if (chunk_len == 0) break;
                 const writes = writes_buffer[0..chunk_len];
                 if (parsed_schema) |schema| try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
-                try staged_db.appendStagedSnapshotDocuments(&staged, state.byte_range, writes);
+                try staged_db.appendStagedSnapshotDocuments(&staged, documents, writes);
             }
-            try staged_db.finishStagedSnapshotRange(&staged, state.byte_range);
+            try staged_db.finishStagedSnapshotRange(&staged, documents);
             try staged_db.sync(true);
             try staged_db.syncIndexes(true);
         }
@@ -24159,8 +24162,11 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
-        if (!std.mem.eql(u8, state.byte_range.start, catalog_contract.range.start_key) or
-            !std.mem.eql(u8, state.byte_range.end, catalog_contract.range.end_key orelse ""))
+        // A split's raw route can already be narrowed. Only restore the
+        // document span still owned by this catalog generation.
+        const documents = try state.documentRange(group_id);
+        if (!std.mem.eql(u8, documents.start, catalog_contract.range.start_key) or
+            !std.mem.eql(u8, documents.end, catalog_contract.range.end_key orelse ""))
         {
             return error.SnapshotRangeMismatch;
         }
@@ -29159,7 +29165,13 @@ pub const HostedProvisionedTableWriteSource = struct {
         var result = try cached.db.repairArtifactIssuesWithRequestOptions(alloc, req, options);
         errdefer result.deinit(alloc);
         if (result.scanned > 0 and !result.observed_only) {
-            try drainManagedDbBeforeClose(cached.db);
+            if (options.defer_durable_index_repair_execution) {
+                // runUntilIdle would execute queued repairs under the group guard.
+                // Flush index changes and leave provider work to the maintenance owner.
+                try cached.db.core.index_manager.syncAll(true);
+            } else {
+                try drainManagedDbBeforeClose(cached.db);
+            }
             self.invalidateManagedCache(table_name);
         }
         return result;
@@ -42352,6 +42364,45 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        fn fixtureEmbeddingProvider(provider: anytype) managed_embedder.AntflyProvider {
+            const Fake = @TypeOf(provider.*);
+            const Adapter = struct {
+                const Work = @import("antfly_inference_work");
+
+                fn capabilities(_: *anyopaque, _: std.mem.Allocator, _: []const u8, task: Work.Task) anyerror!Work.InferenceCapabilities {
+                    return .{
+                        .task = task,
+                        .input_modalities = .{ .text = true },
+                        .accepted_mime_types = .{ .text_plain = true },
+                        .input_granularity = .item,
+                        .output = .embedding,
+                    };
+                }
+
+                fn controlledCapabilities(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, task: Work.Task, context: managed_embedder.RequestContext) anyerror!Work.InferenceCapabilities {
+                    try context.check();
+                    return capabilities(ptr, alloc, model, task);
+                }
+
+                fn controlledDense(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, texts: []const []const u8, context: managed_embedder.EmbeddingRequestContext) anyerror![][]f32 {
+                    try context.check();
+                    return Fake.dense(ptr, alloc, model, texts);
+                }
+
+                fn sparse(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) anyerror![]db_embedder.SparseEmbedding {
+                    return alloc.alloc(db_embedder.SparseEmbedding, 0);
+                }
+            };
+            return .{
+                .ptr = provider,
+                .embed_dense_texts = Fake.dense,
+                .embed_dense_texts_with_context = Adapter.controlledDense,
+                .embed_sparse_texts = Adapter.sparse,
+                .model_capabilities = Adapter.capabilities,
+                .model_capabilities_with_context = Adapter.controlledCapabilities,
+            };
+        }
+
         test "history page wire owns binary images through every allocation failure" {
             try @import("antfly_local_sources").api_local_table_writes.table_write_source.history_page_wire.test_support.allocationFailures();
         }
@@ -43337,9 +43388,15 @@ fn implementationTests() type {
             try std.testing.expect(try owner.db.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
             _ = try owner.db.finishRestoreStaging(alloc, scope.digest(), .validated);
             _ = try owner.db.finishRestoreStaging(alloc, scope.digest(), .published);
-            var result = try owner.db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "keyword" } }, .limit = 1 });
-            defer result.deinit();
-            try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+            // The first admission publishes the cut. Reuse must preserve
+            // coverage even when the executor checkpoint is still behind.
+            for (0..2) |_| {
+                var result = try owner.db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "keyword" } }, .limit = 1 });
+                defer result.deinit();
+                try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+                try std.testing.expectEqual(@as(?u64, owner.db.core.nextDerivedSequence()), result.read_revision);
+                try std.testing.expectEqual(result.read_revision, result.target_revision);
+            }
         }
 
         test "restore staging private provisioning rebuilds both migration read mappings after restart" {
@@ -45751,6 +45808,51 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("{\"name\":\"alpha\"}", result.json);
         }
 
+        test "provisioned Raft snapshot install retains the right side during an active split" {
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const replica_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/split-replica", .{tmp.sub_path});
+            defer alloc.free(replica_root);
+            const raw_path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/split-raw", .{tmp.sub_path}, 0);
+            defer alloc.free(raw_path);
+            const raw = @import("antfly_local_sources").storage_docstore;
+            var projected = try raw.DocStore.open(alloc, raw_path.ptr, .{});
+            defer projected.close();
+            const row = "{\"name\":\"right\"}";
+            try shard_state_store.replaceGroupSnapshot(&projected, alloc, 7001, .{ .start = "", .end = "" }, &.{.{ .key = "doc:z", .value = row }});
+            var writes: std.ArrayListUnmanaged(raw.OwnedKVPair) = .empty;
+            defer shard_state_store.freeOwnedWrites(alloc, &writes);
+            var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (deletes.items) |key| alloc.free(key);
+                deletes.deinit(alloc);
+            }
+            try shard_state_store.appendOperationEffects(&projected, alloc, 7001, &.{
+                .{ .prepare_split = .{ .transition_id = 1, .attempt_epoch = 1, .new_shard_id = 7002, .split_key = @constCast("doc:m") } },
+                .{ .start_split = .{ .transition_id = 1, .attempt_epoch = 1, .new_shard_id = 7002, .split_key = @constCast("doc:m") } },
+            }, &writes, &deletes);
+            try shard_state_store.putOwnedBatch(&projected, alloc, writes.items, deletes.items);
+            const encoded = try shard_state_store.buildSnapshot(&projected, alloc, 7001);
+            defer alloc.free(encoded);
+            const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
+            try std.testing.expectEqualStrings("doc:m", snapshot.byte_range.end);
+
+            var catalog = RaftSnapshotInstallTestCatalog{};
+            var generations = RaftSnapshotInstallGenerationTracker{};
+            var source = ProvisionedTableWriteSource.init(replica_root, catalog.iface());
+            defer source.deinit();
+            _ = source.withGroupVisibleRootGeneration(generations.iface());
+            try source.installRaftSnapshotGroupLocal(alloc, 7001, encoded);
+            const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, replica_root, 7001);
+            defer alloc.free(path);
+            var db = try openManagedDbForTableGroupWithRuntime(alloc, path, catalog.iface(), "docs", 7001, null);
+            defer db.close();
+            var result = (try db.lookup(alloc, "doc:z", .{})) orelse return error.MissingSplitDocument;
+            defer result.deinit(alloc);
+            try std.testing.expectEqualStrings(row, result.json);
+        }
+
         test "provisioned single-group commit batch uses atomic shard fast path" {
             const alloc = std.testing.allocator;
             var path_tmp = try TestDirectory.init("antfly-api-provisioned-single-group-commit-fast-path");
@@ -46059,23 +46161,6 @@ fn implementationTests() type {
                     _ = self.rate_limited_count.fetchAdd(1, .monotonic);
                     return error.ResourceTemporarilyUnavailable;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
 
             const indexes_json =
@@ -46092,7 +46177,7 @@ fn implementationTests() type {
                 null,
                 .default,
                 null,
-                provider.interface(),
+                fixtureEmbeddingProvider(&provider),
                 null,
                 null,
             );
@@ -54835,23 +54920,6 @@ fn implementationTests() type {
                     }
                     return vectors;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
 
             var provider = Provider{};
@@ -54868,7 +54936,7 @@ fn implementationTests() type {
                 null,
                 .default,
                 null,
-                provider.interface(),
+                fixtureEmbeddingProvider(&provider),
                 null,
                 null,
             );
@@ -60194,23 +60262,6 @@ fn implementationTests() type {
                     }
                     return vectors;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
             var provider = Provider{};
 
@@ -60225,7 +60276,7 @@ fn implementationTests() type {
                     null,
                     .default,
                     null,
-                    provider.interface(),
+                    fixtureEmbeddingProvider(&provider),
                     null,
                     null,
                     identity_namespace,
@@ -60248,7 +60299,7 @@ fn implementationTests() type {
             defer source.deinit();
             source.bindWriteCaches(&write_cache, &startup_cache);
             source.runtime_status_cache = &snapshot_cache;
-            _ = source.withAntflyProvider(provider.interface());
+            _ = source.withAntflyProvider(fixtureEmbeddingProvider(&provider));
 
             const result = try source.catchUpTableGroupBestEffortWithMetadata(alloc, 7001, "docs", .{
                 .indexes_json = indexes_json,
@@ -63338,23 +63389,6 @@ fn implementationTests() type {
                         }
                         return vectors;
                     }
-
-                    fn sparse(
-                        _: *anyopaque,
-                        allocator: std.mem.Allocator,
-                        _: []const u8,
-                        _: []const []const u8,
-                    ) anyerror![]db_embedder.SparseEmbedding {
-                        return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                    }
-
-                    fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                        return .{
-                            .ptr = self,
-                            .embed_dense_texts = dense,
-                            .embed_sparse_texts = sparse,
-                        };
-                    }
                 };
 
                 const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/create-managed-runtime-race/{t}", .{ tmp.sub_path, open_mode });
@@ -63428,7 +63462,7 @@ fn implementationTests() type {
                 var source = ProvisionedTableWriteSource.init(replica_root_dir, Catalog.iface());
                 defer source.deinit();
                 source.write_cache = &write_cache;
-                _ = source.withAntflyProvider(provider.interface());
+                _ = source.withAntflyProvider(fixtureEmbeddingProvider(&provider));
 
                 {
                     var stale_owner = try write_cache.getOrOpenLockedMode(
@@ -63494,6 +63528,14 @@ fn implementationTests() type {
                 defer artifact_result.deinit();
                 try std.testing.expectEqual(@as(usize, 1), artifact_result.hits.len);
                 try std.testing.expectEqualStrings("doc:a", artifact_result.hits[0].id);
+                // An empty replacement is still a publication. The two
+                // previous results stay alive until the end of this scope.
+                _ = try source.source().batch(alloc, "docs", .{ .deletes = &.{"doc:a"}, .sync_level = .full_index });
+                for ([_][]const u8{ "title_body", "artifact_vectors" }) |name| {
+                    var empty = try entry.db.search(alloc, .{ .index_name = name, .dense = .{ .vector = query_vec[0..], .k = 1 }, .limit = 1 });
+                    defer empty.deinit();
+                    try std.testing.expectEqual(@as(usize, 0), empty.hits.len);
+                }
             }
         }
 
@@ -64937,7 +64979,8 @@ fn implementationTests() type {
                     const checkpoint = writer.db.async_context.index_repair_checkpoint.?;
                     var state = try repair_state.loadAt(alloc, checkpoint);
                     defer state.deinit(alloc);
-                    const existing = state.entries.items[state.findIndex("text").?];
+                    const pending_index = state.findIndex("text") orelse return error.MissingDeferredRepairIntent;
+                    const existing = state.entries.items[pending_index];
                     const old = existing.intent;
                     var terminal = existing;
                     terminal.intent.phase = .terminal;
