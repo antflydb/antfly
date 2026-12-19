@@ -136,7 +136,7 @@ func explorerHandlerWithStorage(tableURL string, client *http.Client, bucket str
 func (c explorerCollection) handler(client *http.Client, bucket string, storageClient func(context.Context) (*http.Client, error)) http.Handler {
 	tableURL, profile := c.tableURL, c.Profile
 	mux := http.NewServeMux()
-	if profile == "pdf" {
+	if profile == "pdf" || profile == "captions" {
 		mux.HandleFunc("GET /api/page-regions", c.pageRegions(client))
 	}
 	if handler := reviewHandler(tableURL, client); profile == "pdf" && handler != nil {
@@ -356,6 +356,9 @@ func explorerQuery(q, mode string) (map[string]any, error) {
 }
 func (c explorerCollection) query(q, mode string) (map[string]any, error) {
 	profile := c.Profile
+	if profile == "captions" && mode != "" && mode != "text" {
+		return nil, fmt.Errorf("captions support text search only")
+	}
 	payload := map[string]any{"limit": 20, "fields": []string{"title", "original_url", "metadata", "version"}}
 	switch mode {
 	case "", "text":
@@ -400,6 +403,7 @@ var originalObjectPath = regexp.MustCompile(`^/objects/sha256/[a-f0-9]{64}\.([a-
 var singleMediaRange = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)$`)
 
 var explorerMediaTypes = map[string]map[string]string{
+	"captions":      {"pdf": "application/pdf"},
 	"pdf":           {"pdf": "application/pdf"},
 	"transcription": {"wav": "audio/wav", "mp3": "audio/mpeg", "m4a": "audio/mp4", "ogg": "audio/ogg", "opus": "audio/ogg", "aac": "audio/aac", "aif": "audio/aiff", "aiff": "audio/aiff", "caf": "audio/x-caf", "flac": "audio/flac"},
 	"images":        {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"},

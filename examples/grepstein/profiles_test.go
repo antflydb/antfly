@@ -269,6 +269,9 @@ func TestImageProfileNativeGrounding(t *testing.T) {
 		{"![image](0,12,825,950) Disk\n![footer](892,968,992,989)\tAB123456", true},
 		{"![image](1,2,3,4)body", false},
 		{"![image](1,2,3,4) ![text](0,1,2,3) other", false},
+		{"![image](1,10,1000,952) Hard drive\n![footer](0,952,1000,1000)\nID", true},
+		{"![image](1,10,1000,952)hard drive", false},
+		{"![image](1,10,1000,952) car ![unknown](0,1,2,3)", false},
 		{imageFixtureGrounding, true}, {"unstructured description", false},
 		{"![image](0,0,1001,1000)\nDescription", false},
 		{"![image](10,0,1,1000)\nDescription", false},
@@ -387,5 +390,52 @@ func TestCandidateEvidence(t *testing.T) {
 	}
 	if err := candidateEvidence("ordinary", 1, ""); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCaptionQualification(t *testing.T) {
+	const source = "gs://originals/test.pdf?generation=1"
+	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "attempt", "missing", "count", "null"} {
+		t.Run(problem, func(t *testing.T) {
+			page := func(n int, method, state, text string) map[string]any {
+				return map[string]any{"_id": method, "_source": map[string]any{"text": text, "provenance": map[string]any{"source_url": source, "page_number": n, "method": method, "ocr_attempted": method != "visual_skipped", "extraction_status": state}}}
+			}
+			good := page(1, "visual_description", "completed", "Car")
+			prov := good["_source"].(map[string]any)["provenance"].(map[string]any)
+			prov["ocr_used"] = true
+			prov["reader_model"] = "lightonai/LightOnOCR-3-4B:safetensors"
+			prov["reader_revision"] = strings.Repeat("a", 40)
+			region := map[string]any{"bbox": []int{1, 1, 12, 45}, "span": []int{0, 3}}
+			prov["text_regions"] = []any{region}
+			state := "completed_no_text"
+			attempts := 2
+			switch problem {
+			case "attempt":
+				prov["ocr_attempted"] = false
+			case "missing":
+				delete(prov, "ocr_attempted")
+			case "count":
+				attempts++
+			case "null":
+				region["span"] = []any{nil, 3}
+			case "verified":
+				prov["quality"] = map[string]bool{"human_verified": true}
+			case "offset":
+				region["span"] = []int{0, 4}
+			case "failed":
+				state = "failed_ocr"
+			case "unbound":
+				delete(prov, "reader_revision")
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits := []any{good, page(2, "visual_skipped", "", ""), page(3, "visual_abstained", state, "")}
+				json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
+			}))
+			defer server.Close()
+			count, err := walkQualifiedUnits(context.Background(), server.Client(), server.URL, "test", source, 3, captionProfile(), "document_units_captions_v1", nil, attempts)
+			if (err == nil) != (problem == "") || err == nil && count != 1 {
+				t.Fatalf("count=%d err=%v", count, err)
+			}
+		})
 	}
 }
