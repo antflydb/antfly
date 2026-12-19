@@ -30,6 +30,7 @@ from verify_retained_backup_keys import (
     recovery_generation,
 )
 
+from recovery.evidence import canonical_json_sha256 as document_digest
 from recovery.evidence import VerificationError, unique_fields
 from recovery.archives import (
     PLAIN_AFE_PAYLOADS,
@@ -169,17 +170,6 @@ def check_lite_document(
     if found.returncode:
         raise VerificationError("Antfly could not read the recovery document")
     verify_lite_document(found.stdout, document_key, document_sha256)
-
-
-def document_digest(source):
-    document = json.dumps(
-        source,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
-    return hashlib.sha256(document.encode("utf-8")).hexdigest()
 
 
 def verify_lite_document(raw, document_key, document_sha256):

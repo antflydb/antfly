@@ -15,23 +15,15 @@
 
 """Validate rolling recovery receipts and derive the next evidence boundary."""
 
-import hashlib
 import json
 import os
 import re
 import secrets
 import stat
 
+from recovery.evidence import canonical_json_sha256 as digest
 from recovery.evidence import file_generation, string_set, timestamp
 from recovery.retirement_targets import RetirementTargets
-
-
-def digest(value):
-    return hashlib.sha256(
-        json.dumps(
-            value, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode()
-    ).hexdigest()
 
 
 def _verify_publication(directory, path, stream, expected, resume_from, *, retry):

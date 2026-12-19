@@ -15,6 +15,8 @@
 
 """Shared recovery evidence validation and manifest receipt attribution."""
 
+import hashlib
+import json
 import re
 from datetime import UTC, datetime
 
@@ -23,6 +25,26 @@ from .key_dependency import BACKUP_FORMATS, ROOT_MEMBERS
 
 class VerificationError(Exception):
     """Provider or recovery evidence could not be verified."""
+
+
+def canonical_json_sha256(value):
+    """Hash the existing sorted ASCII JSON representation incrementally.
+
+    The encoder still sorts each object and can emit a whole string token.
+    Bound the additional byte copy even for a single large document field.
+    """
+    encoder = json.JSONEncoder(
+        sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+    digest = hashlib.sha256()
+    chunk = 64 * 1024
+    for token in encoder.iterencode(value):
+        if len(token) <= chunk:
+            digest.update(token.encode("ascii"))
+        else:
+            for start in range(0, len(token), chunk):
+                digest.update(token[start : start + chunk].encode("ascii"))
+    return digest.hexdigest()
 
 
 def enrollment_envelopes(marker):

@@ -38,6 +38,7 @@ from recovery.archives import (
     managed_table_inventory,
     validate_archive_metadata,
 )
+from recovery.evidence import canonical_json_sha256 as recovery_json_sha256
 from recovery.evidence import enrollment_envelopes, file_generation, unique_fields
 from recovery.key_dependency import (
     MANAGED_CIPHERS,
@@ -1362,13 +1363,6 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             "wrappers": wrappers,
         },
     )
-
-
-def recovery_json_sha256(value):
-    canonical = json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    )
-    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def read_managed_proof(path):
