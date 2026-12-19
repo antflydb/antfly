@@ -377,7 +377,10 @@ pub const Adaptive = struct {
         if (pressure == .query and depth == 0) return .busy;
         if (self.last_full and depth == 0 and wal < full_bytes) return .accumulate;
         const f = self.full orelse return .bootstrap;
-        const d = self.delta orelse return .bootstrap;
+        // A sustained burst may already exceed full_bytes on every turn.
+        // Once the full cost is known, sample a delta instead of perpetually
+        // bootstrapping full rewrites with no comparison point.
+        const d = self.delta orelse return .delta;
         // Estimate sequential duration from the retained footprint. Delta
         // work scales with the captured suffix. Charge an extra quarter of
         // delta work per existing patch layer, up to one extra pass.
@@ -404,6 +407,7 @@ test "checkpoint patch window adaptive selection protects foreground and account
     try std.testing.expectEqual(Adaptive.Choice.bootstrap, a.choose(full_bytes, limit_bytes, 0, .idle));
     a.published(true, limit_bytes, full_bytes, 100);
     try std.testing.expectEqual(Adaptive.Choice.accumulate, a.choose(full_bytes, limit_bytes, 0, .idle));
+    try std.testing.expectEqual(Adaptive.Choice.delta, a.choose(full_bytes, full_bytes, 0, .idle));
     a.published(false, limit_bytes, limit_bytes, 95);
     try std.testing.expectEqual(Adaptive.Choice.delta, a.choose(full_bytes, limit_bytes, 0, .idle));
     try std.testing.expectEqual(Adaptive.Choice.cheaper, a.choose(full_bytes, limit_bytes, 2, .idle));

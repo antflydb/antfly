@@ -33,18 +33,31 @@ def stable_postings(r):
     layout = end.get("layout") or {}
     gen = layout.get("checkpoint_generation")
     count = layout.get("segments")
+    target = r["replacement_status"]["dense_replay_target_sequence"]
+
+    def matches_layout(v):
+        state = v.get("layout") or {}
+        return (
+            v["target"] == v["consolidated"] == v["searchable"] == target
+            and state.get("checkpoint_generation") == gen
+            and state.get("segments") == count
+            and all(
+                state.get(k) == 0
+                for k in ("overlay_depth", "debt_runs", "debt_chunks", "debt_leaves")
+            )
+        )
+
     if not (
         type(gen) is int
         and gen > 0
         and type(count) is int
         and count > 0
-        and end["target"]
-        == end["consolidated"]
-        == end["searchable"]
-        == r["replacement_status"]["dense_replay_target_sequence"]
+        and type(target) is int
+        and target > 0
         and all(
-            layout.get(k) == 0
-            for k in ("overlay_depth", "debt_runs", "debt_chunks", "debt_leaves")
+            matches_layout(r[phase][boundary])
+            for phase in ("replacement_warm", "reopened_warm")
+            for boundary in ("start", "end")
         )
     ):
         return None
@@ -70,14 +83,7 @@ def stable_postings(r):
         if not same(w["files"]):
             break
         # Reopening can verify scans without changing the published generation.
-        if any(
-            (v.get("layout") or {}).get("checkpoint_generation") != gen
-            or v["target"] != end["target"]
-            or v["searchable"] != end["target"]
-            or v["consolidated"] != end["target"]
-            or v["layout"].get("segments") != count
-            for v in (w["before"], w["after"])
-        ):
+        if not all(matches_layout(v) for v in (w["before"], w["after"])):
             break
         stable.append(w["elapsed_s"])
     if len(stable) < 2:
@@ -108,13 +114,15 @@ def metrics(r):
     target = r["replacement_status"]["dense_replay_target_sequence"]
     covered = None
     for window in windows:
+        for v in (window["before"], window["after"]):
+            check(
+                v["target"] == target == v["searchable"], "replacement coverage changed"
+            )
+            if v["consolidated"] != target:
+                covered = None
         v = window["after"]
-        check(v["target"] == target == v["searchable"], "replacement coverage changed")
-        if v["consolidated"] == target:
-            if covered is None:
-                covered = window["elapsed_s"]
-        else:
-            covered = None
+        if v["consolidated"] == target and covered is None:
+            covered = window["elapsed_s"]
     retained = None
     settled = None
     if probe["outcome"] == "observed":
@@ -182,6 +190,20 @@ def compare(a, b):
     for r in (a, b):
         check(r["flags"] == arm_args(r["arm"]), "wrong flags")
         check(
+            len(r["shutdown"]) == 2
+            and all(s["code"] == "0" for s in r["shutdown"])
+            and r["recovered_witnesses"] > 0
+            and r["replacement_rankings"]["checked"] == 1000
+            and not r["replacement_rankings"]["changed"]
+            and not r["posting_lifecycle"]["changed"],
+            "incomplete recovery or changed rankings",
+        )
+        device = r["read_cap"]["initial"]["device"]
+        check(
+            device in r["load_and_drain_io"] and device in r["posting_lifecycle"]["io"],
+            "missing device accounting",
+        )
+        check(
             r["audit_mode"] == "vectors"
             and recovery_evidence(r)["vectors"] == r["rows"],
             "missing recovery audit",
@@ -189,6 +211,11 @@ def compare(a, b):
     check(
         a["recovery_audit"]["ids_sha256"] == b["recovery_audit"]["ids_sha256"],
         "different recovered IDs",
+    )
+    check(
+        a["replacement_rankings"]["before_sha256"]
+        == b["replacement_rankings"]["before_sha256"],
+        "different ordered replacement rankings",
     )
     return {
         "shipping": metrics(a),

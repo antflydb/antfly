@@ -19,7 +19,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from vdb_retirement import INVENTORY, inventory, observe_lifecycle, retired
+from vdb_retirement import (
+    check_validation,
+    INVENTORY,
+    inventory,
+    observe_lifecycle,
+    retired,
+)
 from vdb_scale import arm_args
 
 
@@ -97,6 +103,11 @@ class Retirement(unittest.TestCase):
         self.assertEqual(r["changed"], 32)
         self.assertEqual(r["retained"], self.files)
 
+    def test_probe_to_recall_handoff(self):
+        result = {"rankings": ["a", "b"], "changed": 0}
+        check_validation(result, ["a", "c", "d"])
+        self.assertEqual(result["changed"], 1)
+
     def test_publication_during_query_cannot_certify_retirement(self):
         states = iter([self.view, dict(self.view, consolidated=8)] * 10)
         r = self.simulate(lambda: next(states))
@@ -132,6 +143,10 @@ class Retirement(unittest.TestCase):
             (root / "maps").write_text(d + "/file (deleted)\n")
             v = inventory(run, "fixture")
             self.assertTrue(v["deleted_mapping"])
+            self.assertEqual(v["segment_sets"], [["segment-5.afps"]])
+            (f.parent / "segment-6.afps").hardlink_to(f)
+            v = inventory(run, "fixture")
+            self.assertEqual(v["segment_sets"], [["segment-5.afps", "segment-6.afps"]])
             self.assertEqual(v["posting_bytes"], f.stat().st_blocks * 512)
 
     def test_live_delta_is_not_an_obsolete_file(self):
@@ -146,7 +161,8 @@ class Retirement(unittest.TestCase):
         probe = dict(pre_restart=files, post_restart=files, windows=windows)
         r = dict(
             posting_lifecycle=probe,
-            reopened_warm={"end": view},
+            replacement_warm={"start": view, "end": view},
+            reopened_warm={"start": view, "end": view},
             replacement_status={"dense_replay_target_sequence": 9},
         )
         self.assertEqual(stable_postings(r)["segments"], 2)
@@ -158,5 +174,85 @@ class Retirement(unittest.TestCase):
             probe["post_restart"] = changed
             self.assertIsNone(stable_postings(r))
         probe["post_restart"] = files
+        debt = dict(view, layout=dict(view["layout"], debt_leaves=1))
+        r["replacement_warm"]["end"] = debt
+        self.assertIsNone(stable_postings(r))
+        r["replacement_warm"]["end"] = view
+        windows[0]["before"] = debt
+        self.assertIsNone(stable_postings(r))
         windows[0]["before"] = self.view
         self.assertIsNone(stable_postings(r))
+
+    def test_report_checks_ordered_results_and_device_before_pairing(self):
+        from passage_write_stall import summary
+        from vdb_control import MATCH
+        from vdb_lifecycle_report import compare
+        from vdb_scale import MATCHED_LIMITS
+
+        cap = dict(MATCHED_LIMITS, device="8:1", path="/dev/sda", riops=3000)
+        io = {"8:1": {"rbytes": 20}}
+        probe = self.simulate(lambda: self.view)
+        probe.update(
+            changed=0,
+            probe_sha256="a" * 64,
+            io=io,
+            pre_restart=self.files,
+            post_restart=self.files,
+        )
+        times = [10] * 128
+        wave = dict(start=self.view, end=self.view, ordered_ms=times, ms=summary(times))
+        r = dict.fromkeys(MATCH, "same")
+        r.update(
+            arm="shipping",
+            flags=[],
+            rows=1250000,
+            initial_rows=1000000,
+            acknowledged=250000,
+            seed_sha256="a" * 64,
+            read_cap=dict.fromkeys(("initial", "pre_restart", "reopened"), cap),
+            audit_mode="vectors",
+            recovery_audit=dict(
+                documents=1250000,
+                vectors=1250000,
+                ids_sha256="a" * 64,
+                pages=10000,
+                elapsed_s=4,
+            ),
+            posting_lifecycle=probe,
+            replacement_status={"dense_replay_target_sequence": 9},
+            replacement_rankings=dict(checked=1000, changed=0, before_sha256="b" * 64),
+            replacement_warm=wave,
+            reopened_warm=wave,
+            verified=True,
+            shutdown=[{"code": "0"}] * 2,
+            recovered_witnesses=1,
+            load_and_drain_io=io,
+            drain_outcome="ready",
+            ingestion_s=5,
+            catchup_s=2,
+            checkpoints={"written_bytes": 100},
+            search_ms={},
+            writes_ms={},
+            skips=0,
+            errors=0,
+            recall_at_100=1,
+            document_s=1,
+        )
+        other = dict(r, arm="legacy_checkpoint", flags=arm_args("legacy_checkpoint"))
+        report = compare(r, other)
+        self.assertEqual(report["shipping"]["retirement_delay_s"], 5)
+        self.assertEqual(report["shipping"]["stable_across_restart"]["observations"], 5)
+        with self.assertRaisesRegex(ValueError, "ordered"):
+            compare(
+                r,
+                dict(
+                    other,
+                    replacement_rankings=dict(
+                        r["replacement_rankings"], before_sha256="c" * 64
+                    ),
+                ),
+            )
+        with self.assertRaisesRegex(ValueError, "device"):
+            compare(r, dict(other, load_and_drain_io={}))
+        with self.assertRaisesRegex(ValueError, "changed rankings"):
+            compare(r, dict(other, posting_lifecycle=dict(probe, changed=1)))

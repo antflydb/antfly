@@ -9136,3 +9136,12 @@ no evidence of deleted mappings. This leaves the original single-segment
 outcome intact. A live delta can be fully covered indefinitely. Compare
 the first four complete waves after the first stable observation across
 arms when available. These short samples include any competing maintenance.
+
+The probe compares the eight ordered rankings with the first eight
+recall results as well as across waves. Keep the effort sweep enabled
+to capture the restart rankings. The paired report requires clean
+shutdowns, recovered witnesses, matching ordered results across arms
+and restarts, and counters for the capped device during both load and
+observation. It checks coverage and zero debt at the warm boundaries
+on either side of restart before labeling a chain stable. A frozen
+lifecycle control includes the exact probe source used for that run.

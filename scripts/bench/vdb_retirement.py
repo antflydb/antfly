@@ -25,6 +25,7 @@ from passage_write_stall import summary
 INVENTORY = r"""
 import os, stat, json
 seen=set()
+posting_seen=set()
 segments={}
 allocated=postings=deleted=0
 unstable=False
@@ -35,11 +36,14 @@ def account(path):
         unstable=True
         return
     key=st.st_dev,st.st_ino
-    if not stat.S_ISREG(st.st_mode) or key in seen:return
-    seen.add(key)
-    allocated+=st.st_blocks*512
+    if not stat.S_ISREG(st.st_mode):return
+    if key not in seen:
+        seen.add(key)
+        allocated+=st.st_blocks*512
     if '/posting-segments/' in path:
-        postings+=st.st_blocks*512
+        if key not in posting_seen:
+            posting_seen.add(key)
+            postings+=st.st_blocks*512
         if path.endswith('.afps'):
             segments.setdefault(os.path.dirname(path),[]).append(os.path.basename(path))
 def fail(err):
@@ -57,7 +61,9 @@ for fd in os.scandir('/proc/1/fd'):
             unstable=True
             continue
         key=st.st_dev,st.st_ino
-        if key not in seen:
+        if st.st_nlink:
+            unstable=True
+        elif key not in seen:
             seen.add(key)
             deleted+=st.st_blocks*512
 mapped=any('/data/db/' in line and line.rstrip().endswith(' (deleted)') for line in open('/proc/1/maps'))
@@ -118,7 +124,8 @@ def observe_lifecycle(
     )
     previous = None
     settled_windows = 0
-    ranks = {}
+    ranks = []
+    result["rankings"] = ranks
     times = {}
     result.update(outcome="pending", windows=[], changed=0)
     while True:
@@ -129,7 +136,9 @@ def observe_lifecycle(
             began = clock()
             rank = query(i)
             readings.append((clock() - began) * 1000)
-            if ranks.setdefault(i, rank) != rank:
+            if i == len(ranks):
+                ranks.append(rank)
+            elif ranks[i] != rank:
                 result["changed"] += 1
         after = view()
         elapsed = clock() - start
@@ -169,3 +178,11 @@ def observe_lifecycle(
     result["latency_ms"] = {k: summary(v) for k, v in times.items()}
     result["io"] = difference(first, sample())
     save()
+
+
+def check_validation(result, rankings):
+    """Include the handoff from the last probe wave to the recall sweep."""
+    baseline = result["rankings"]
+    result["changed"] += sum(
+        x != y for x, y in zip(baseline, rankings[: len(baseline)], strict=True)
+    )
