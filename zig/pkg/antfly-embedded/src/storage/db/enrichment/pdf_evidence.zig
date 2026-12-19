@@ -19,7 +19,7 @@ const extraction = @import("document_extraction.zig");
 
 /// A unique standalone stamped line in the native layer can disambiguate a
 /// split prefix or dropped padding. Never derive digits from a file name.
-fn nativeStamp(text: []const u8) ?[]const u8 {
+pub fn nativeStamp(text: []const u8) ?[]const u8 {
     var lines = std.mem.tokenizeAny(u8, text, "\r\n");
     var found: ?[]const u8 = null;
     while (lines.next()) |line| {
@@ -65,6 +65,7 @@ pub const Projection = struct {
     pub fn quality(self: Projection, a: Allocator, base: []const u8, original: []const u8) ![]u8 {
         // Keep the original reader response out of literal text and chunks.
         // Bound repeated provenance for very large or malformed responses.
+        if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return error.InvalidDocumentExtractionManifest;
         const detail = try std.json.Stringify.valueAlloc(a, .{
             .generated_figure = self.figure,
             .native_stamp_restored = self.repaired,
@@ -73,7 +74,7 @@ pub const Projection = struct {
             .reader_bytes = original.len,
         }, .{});
         defer a.free(detail);
-        return std.mem.concat(a, u8, &.{ base[0 .. base.len - 1], ",\"pdf_evidence\":", detail, "}" });
+        return std.mem.concat(a, u8, &.{ base[0 .. base.len - 1], if (base.len == 2) "\"pdf_evidence\":" else ",\"pdf_evidence\":", detail, "}" });
     }
 };
 
