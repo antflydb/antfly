@@ -1463,33 +1463,8 @@ def test_resolver_entity_state_requires_source_scopes_on_api_keys(auth_api: Auth
         assert "private source text" not in str(owned)
 
 
-@pytest.mark.parametrize("candidate_search", ["exact_key", "prefix"])
-def test_resolver_query_enforces_destination_scopes_and_row_filters(
-    auth_api: AuthApi, candidate_search
-):
-    api = auth_api
-    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
-    api.s.headers["Authorization"] = admin
-    api.create_table("resolver_entities")
-    api.batch_write(
-        "resolver_entities",
-        {
-            "inserts": {
-                "concept/alpha": {
-                    "entity_type": "concept",
-                    "canonical_name": "CONFIDENTIAL_ENTITY",
-                    "tier": "private",
-                },
-                "concept/beta": {
-                    "entity_type": "concept",
-                    "canonical_name": "Public entity",
-                    "tier": "public",
-                },
-            },
-            "sync_level": "full_index",
-        },
-    )
-    graph = {
+def _resolver_graph(candidate_search):
+    return {
         "type": "graph",
         "source": {
             "artifact": "kg",
@@ -1513,13 +1488,160 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
                 "key_template": "concept/{{uslug _entity.text}}",
                 "candidate_search": candidate_search,
                 "scorer": {
-                    "comparisons": [],
-                    "combine": {"bias": 5},
+                    "comparisons": [
+                        {
+                            "name": "name",
+                            "left": "canonical_text",
+                            "right": "match_name",
+                            "levels": [
+                                {"when": "exact", "weight": 8.0},
+                                {"else": True, "weight": -6.0},
+                            ],
+                        }
+                    ],
+                    "combine": {"bias": -3.0},
                     "decision": {"match": 0.9, "review": 0.6},
                 },
             }
         ],
     }
+
+
+def test_resolver_rejects_regrant_during_extraction(auth_api: AuthApi):
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from helpers import start_http_server
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class Extractor(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            entered.set()
+            if not release.wait(20):
+                return self.send_error(504)
+            entity = {
+                "label": "concept",
+                "text": "Alpha",
+                "start": 0,
+                "end": 5,
+                "score": 1.0,
+            }
+            result = {"offset_unit": "utf8_bytes", "entities": [entity]}
+            if "id" in body["inputs"][0]:
+                result["id"] = body["inputs"][0]["id"]
+            data = json.dumps(
+                {
+                    "object": "extraction",
+                    "model": body["model"],
+                    "schema_version": 2,
+                    "data": [result],
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    api = auth_api
+    api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.create_table("resolver_entities")
+    with ThreadingHTTPServer(("127.0.0.1", 0), Extractor) as server:
+        thread = start_http_server(server)
+        try:
+            graph = _resolver_graph("exact_key")
+            # Register the producer before the graph so the same named
+            # enrichment is available to the interactive resolver.
+            del graph["artifact"]
+            asset = {
+                "kind": "asset",
+                "content_type": "application/json",
+                "field": "body",
+                "producer": {
+                    "type": "extractor",
+                    "config": {
+                        "model": "fixture",
+                        "provider": "antfly",
+                        "schema_version": 2,
+                        "schema": {"entities": ["concept"]},
+                        "api_url": f"http://127.0.0.1:{server.server_port}",
+                    },
+                },
+            }
+            api.create_table("resolver_notes", {"num_shards": 1})
+            api.put("/tables/resolver_notes/artifacts/kg/enrichment", asset)
+            api.post("/tables/resolver_notes/indexes/knowledge", graph)
+            api.post(
+                "/auth/v1/users/query_reader",
+                {
+                    "password": "password123",
+                    "initial_policies": [
+                        {"resource": "*", "resource_type": "table", "type": "read"}
+                    ],
+                },
+            )
+
+            def resolve():
+                return requests.post(
+                    api.url + "/tables/resolver_notes/resolvers/concepts:resolve",
+                    auth=("query_reader", "password123"),
+                    json={"text": "Alpha"},
+                    timeout=30,
+                )
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(resolve)
+                try:
+                    assert entered.wait(10), pending.result().text
+                    path = "/auth/v1/users/query_reader/row-filters/resolver_entities"
+                    api.put(path, {"term": {"tier": "public"}})
+                    api.delete(path)
+                finally:
+                    release.set()
+                stale = pending.result()
+            assert stale.status_code == 403, stale.text
+            assert "Alpha" not in stale.text
+            fresh = resolve()
+            assert fresh.status_code == 200, fresh.text
+            assert "Alpha" in fresh.text
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("candidate_search", ["exact_key", "prefix"])
+def test_resolver_query_enforces_destination_scopes_and_row_filters(
+    auth_api: AuthApi, candidate_search
+):
+    api = auth_api
+    admin = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    api.s.headers["Authorization"] = admin
+    api.create_table("resolver_entities")
+    api.batch_write(
+        "resolver_entities",
+        {
+            "inserts": {
+                "concept/alpha": {
+                    "entity_type": "concept",
+                    "canonical_name": "CONFIDENTIAL_ENTITY",
+                    "match_name": "Alpha",
+                    "tier": "private",
+                },
+                "concept/beta": {
+                    "entity_type": "concept",
+                    "canonical_name": "Public entity",
+                    "match_name": "Beta",
+                    "tier": "public",
+                },
+            },
+            "sync_level": "full_index",
+        },
+    )
+    graph = _resolver_graph(candidate_search)
     api.create_table(
         "resolver_notes", {"num_shards": 1, "indexes": {"knowledge": graph}}
     )
@@ -1618,6 +1740,7 @@ def test_resolver_query_enforces_destination_scopes_and_row_filters(
                 "concept/redirect": {
                     "entity_type": "concept",
                     "canonical_name": "Redirect",
+                    "match_name": "Redirect",
                     "tier": "public",
                     "merged_into": "concept/hidden",
                     "merged_into_table": "private_survivors",

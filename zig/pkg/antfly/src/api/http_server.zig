@@ -70852,7 +70852,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     defer server.deinit();
     const Run = struct {
         fn call(owner: *ApiHttpServer, op: resources.Operation, table: []const u8, name: []const u8, key: []const u8, body: []const u8, expected: u16) !void {
-            var result = try resources.handle(owner, std.testing.allocator, op, table, name, key, body, "", .{});
+            var result = try resources.handle(owner, std.testing.allocator, op, table, name, key, body, "", .{}, .{});
             defer result.deinit(std.testing.allocator);
             if (result.status != expected) std.debug.print("curation response {d}: {s}\n", .{ result.status, result.body });
             try std.testing.expectEqual(expected, result.status);
@@ -70870,7 +70870,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         // Creating a proposal is queue-only, but establishes destination-owned
         // judgments. Source-only edits cannot bypass that authority before the
         // first entity action has materialized a namespace policy.
-        var queued = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/queued\"}", "", .{});
+        var queued = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/queued\"}", "", .{}, .{});
         defer queued.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), queued.status);
         try std.testing.expect(std.mem.indexOf(u8, source.tables[1].indexes_json, "_resolver_namespaces") == null);
@@ -70905,7 +70905,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     try Run.call(&server, .suppress, "source", "concepts", "", "{\"texts\":[\"private source text\"]}", 202);
     source.fail_after_commit = error.TableNotFound;
     const before_source_failure = source.commits;
-    var accepted_source = try resources.handle(&server, alloc, .suppress, "source", "concepts", "", "{\"texts\":[\"post-commit source failure\"]}", "", .{});
+    var accepted_source = try resources.handle(&server, alloc, .suppress, "source", "concepts", "", "{\"texts\":[\"post-commit source failure\"]}", "", .{}, .{});
     defer accepted_source.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 202), accepted_source.status);
     try std.testing.expectEqual(before_source_failure + 1, source.commits);
@@ -70925,7 +70925,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         source.forbid_snapshot = false;
         for ([_]StatusSource{ source.iface(), source.narrowIface() }) |iface| {
             server.source = iface;
-            var denied_legacy = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "destination-only" }, .table_read_authorization = .{ .ptr = &read_context, .allows = DestinationOnly.allows } });
+            var denied_legacy = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "destination-only" }, .table_read_authorization = .{ .ptr = &read_context, .allows = DestinationOnly.allows } }, .{});
             defer denied_legacy.deinit(alloc);
             try std.testing.expectEqual(@as(u16, 403), denied_legacy.status);
             try std.testing.expect(std.mem.indexOf(u8, denied_legacy.body, "private source text") == null);
@@ -70944,7 +70944,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         source.stress_pages = 2;
         source.stress_width = 2;
         source.reverse_read_batches = 0;
-        var legacy = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "all-sources" }, .table_read_authorization = .{ .ptr = &read_context, .allows = AllowAll.allows } });
+        var legacy = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "all-sources" }, .table_read_authorization = .{ .ptr = &read_context, .allows = AllowAll.allows } }, .{});
         defer legacy.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), legacy.status);
         try std.testing.expectEqual(@as(usize, 3), source.reverse_read_batches);
@@ -70968,11 +70968,11 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     };
     var authority_context: u8 = 0;
     const before_denial = source.commits;
-    var denied = try resources.handle(&server, alloc, .entity_suppress, "entities", "", "concept/private", "{}", "", .{ .principal = .{ .kind = .user, .subject = "limited" }, .table_write_authorization = .{ .ptr = &authority_context, .allows = Denied.allows } });
+    var denied = try resources.handle(&server, alloc, .entity_suppress, "entities", "", "concept/private", "{}", "", .{ .principal = .{ .kind = .user, .subject = "limited" }, .table_write_authorization = .{ .ptr = &authority_context, .allows = Denied.allows } }, .{});
     defer denied.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 403), denied.status);
     try std.testing.expectEqual(before_denial, source.commits);
-    var denied_read = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "limited" }, .table_read_authorization = .{ .ptr = &authority_context, .allows = Denied.allows } });
+    var denied_read = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "limited" }, .table_read_authorization = .{ .ptr = &authority_context, .allows = Denied.allows } }, .{});
     defer denied_read.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 403), denied_read.status);
     try std.testing.expect(std.mem.indexOf(u8, denied_read.body, "private source text") == null);
@@ -70981,7 +70981,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
             return std.mem.eql(u8, name, "entities");
         }
     };
-    var allowed_read = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "source-reader" }, .table_read_authorization = .{ .ptr = &authority_context, .allows = ReadSource.allows } });
+    var allowed_read = try resources.handle(&server, alloc, .entity_redirects, "entities", "", "concept/noise", "", "", .{ .principal = .{ .kind = .user, .subject = "source-reader" }, .table_read_authorization = .{ .ptr = &authority_context, .allows = ReadSource.allows } }, .{});
     defer allowed_read.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), allowed_read.status);
     try std.testing.expect(std.mem.indexOf(u8, allowed_read.body, "private source text") == null);
@@ -71015,7 +71015,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         const before_failure = source.commits;
         const key = try std.fmt.allocPrint(alloc, "concept/observation-{s}", .{@errorName(failure)});
         defer alloc.free(key);
-        var accepted = try resources.handle(&server, alloc, .entity_suppress, "entities", "", key, "{}", "", .{});
+        var accepted = try resources.handle(&server, alloc, .entity_suppress, "entities", "", key, "{}", "", .{}, .{});
         defer accepted.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 202), accepted.status);
         try std.testing.expectEqual(before_failure + 1, source.commits);
@@ -71054,7 +71054,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     };
     var budget: Budget = .{};
     source.stress_pages = 64;
-    var bounded = try resources.handle(&server, budget.allocator(), .entity_suppress, "entities", "", "concept/bounded", "{}", "", .{});
+    var bounded = try resources.handle(&server, budget.allocator(), .entity_suppress, "entities", "", "concept/bounded", "{}", "", .{}, .{});
     try std.testing.expectEqual(@as(u16, 202), bounded.status);
     try std.testing.expectEqual(@as(usize, 64), source.stress_reads);
     const bounded_result = try std.json.parseFromSlice(std.json.Value, alloc, bounded.body, .{});
@@ -71062,7 +71062,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     try std.testing.expectEqual(@as(usize, 64), bounded_result.value.object.get("results").?.array.items.len);
     bounded.deinit(budget.allocator());
     try std.testing.expectEqual(@as(usize, 0), budget.live);
-    var bounded_get = try resources.handle(&server, budget.allocator(), .entity_redirects, "entities", "", "concept/bounded", "", "", .{});
+    var bounded_get = try resources.handle(&server, budget.allocator(), .entity_redirects, "entities", "", "concept/bounded", "", "", .{}, .{});
     try std.testing.expectEqual(@as(u16, 200), bounded_get.status);
     bounded_get.deinit(budget.allocator());
     try std.testing.expectEqual(@as(usize, 0), budget.live);
@@ -71072,7 +71072,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     source.stress_pages = 2;
     source.incompatible_last_page = true;
     const before_cycle = source.commits;
-    var cycle = try resources.handle(&server, alloc, .entity_merge, "entities", "", "concept/cycle-source", "{\"into\":\"concept/cycle-target\"}", "", .{});
+    var cycle = try resources.handle(&server, alloc, .entity_merge, "entities", "", "concept/cycle-source", "{\"into\":\"concept/cycle-target\"}", "", .{}, .{});
     defer cycle.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 400), cycle.status);
     try std.testing.expectEqual(before_cycle, source.commits);
@@ -71083,7 +71083,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     // The authoritative CAS succeeds before the clipped observation expires.
     source.expire_wait = true;
     const before_wait = source.commits;
-    var timed_out = try resources.handle(&server, alloc, .entity_merge, "entities", "", "concept/wait", "{\"into\":\"concept/target\",\"wait\":{\"timeout_ms\":1}}", "", .{});
+    var timed_out = try resources.handle(&server, alloc, .entity_merge, "entities", "", "concept/wait", "{\"into\":\"concept/target\",\"wait\":{\"timeout_ms\":1}}", "", .{}, .{});
     defer timed_out.deinit(alloc);
     source.expire_wait = false;
     try std.testing.expectEqual(@as(u16, 202), timed_out.status);
@@ -71095,7 +71095,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
     // terminal history while queue-only edits leave policy revisions alone.
     {
         const before = source.commits;
-        var created = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"merge\",\"key\":\"concept/review-a\",\"into\":\"concept/review-b\",\"actor\":\"judge\",\"evidence\":{\"resolvers\":[{\"invalid\":true}]}}", "", .{});
+        var created = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"merge\",\"key\":\"concept/review-a\",\"into\":\"concept/review-b\",\"actor\":\"judge\",\"evidence\":{\"resolvers\":[{\"invalid\":true}]}}", "", .{}, .{});
         defer created.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), created.status);
         try std.testing.expectEqual(before + 1, source.commits);
@@ -71105,7 +71105,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         const before_retry = source.commits;
         try Run.call(&server, .proposal_create, "entities", "", "", "{\"action\":\"merge\",\"key\":\"concept/review-a\",\"into\":\"concept/review-b\"}", 200);
         try std.testing.expectEqual(before_retry, source.commits);
-        var accepted = try resources.handle(&server, alloc, .proposal_accept, "entities", "", proposal_id, "{\"actor\":\"curator\",\"reason\":\"confirmed\"}", "", .{});
+        var accepted = try resources.handle(&server, alloc, .proposal_accept, "entities", "", proposal_id, "{\"actor\":\"curator\",\"reason\":\"confirmed\"}", "", .{}, .{});
         defer accepted.deinit(alloc);
         if (accepted.status != 202) std.debug.print("proposal accept {d}: {s}\n", .{ accepted.status, accepted.body });
         try std.testing.expectEqual(@as(u16, 202), accepted.status);
@@ -71113,12 +71113,12 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expect(std.mem.indexOf(u8, accepted.body, "\"state\":\"accepted\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, source.tables[1].indexes_json, "\"origin\":\"review\"") != null);
         try Run.call(&server, .entity_suppress, "entities", "", "concept/review-b", "{}", 400);
-        var cascade = try resources.handle(&server, alloc, .entity_suppress, "entities", "", "concept/review-b", "{\"absorbed\":\"suppress\",\"actor\":\"user\"}", "", .{});
+        var cascade = try resources.handle(&server, alloc, .entity_suppress, "entities", "", "concept/review-b", "{\"absorbed\":\"suppress\",\"actor\":\"user\"}", "", .{}, .{});
         defer cascade.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 202), cascade.status);
         try std.testing.expect(std.mem.indexOf(u8, cascade.body, "\"disposition\":\"suppress\"") != null);
         const before_terminal = source.commits;
-        var retried = try resources.handle(&server, alloc, .proposal_accept, "entities", "", proposal_id, "{}", "", .{});
+        var retried = try resources.handle(&server, alloc, .proposal_accept, "entities", "", proposal_id, "{}", "", .{}, .{});
         defer retried.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 202), retried.status);
         const retry_result = try std.json.parseFromSlice(std.json.Value, alloc, retried.body, .{});
@@ -71134,7 +71134,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         server.source = source.narrowIface();
         source.forbid_snapshot = true;
         source.stress_pages = 64;
-        var bounded_retry = try resources.handle(&server, budget.allocator(), .proposal_accept, "entities", "", proposal_id, "{}", "", .{});
+        var bounded_retry = try resources.handle(&server, budget.allocator(), .proposal_accept, "entities", "", proposal_id, "{}", "", .{}, .{});
         try std.testing.expectEqual(@as(u16, 202), bounded_retry.status);
         const bounded_replay = try std.json.parseFromSlice(std.json.Value, alloc, bounded_retry.body, .{});
         defer bounded_replay.deinit();
@@ -71145,7 +71145,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         source.forbid_snapshot = false;
         server.source = source.iface();
         source.expire_wait = true;
-        var waited = try resources.handle(&server, alloc, .proposal_accept, "entities", "", proposal_id, "{\"wait\":{\"timeout_ms\":100}}", "", .{});
+        var waited = try resources.handle(&server, alloc, .proposal_accept, "entities", "", proposal_id, "{\"wait\":{\"timeout_ms\":100}}", "", .{}, .{});
         defer waited.deinit(alloc);
         source.expire_wait = false;
         try std.testing.expectEqual(@as(u16, 202), waited.status);
@@ -71153,17 +71153,17 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try Run.call(&server, .proposal_accept, "entities", "", proposal_id, "{\"wait\":{\"timeout_ms\":0}}", 400);
         try std.testing.expectEqual(before_terminal, source.commits);
         try Run.call(&server, .proposal_reject, "entities", "", proposal_id, "{}", 409);
-        var denied_proposal = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/forbidden\"}", "", .{ .principal = .{ .kind = .user, .subject = "limited" }, .table_write_authorization = .{ .ptr = &authority_context, .allows = Denied.allows } });
+        var denied_proposal = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/forbidden\"}", "", .{ .principal = .{ .kind = .user, .subject = "limited" }, .table_write_authorization = .{ .ptr = &authority_context, .allows = Denied.allows } }, .{});
         defer denied_proposal.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 403), denied_proposal.status);
         try std.testing.expectEqual(before_terminal, source.commits);
-        var screened = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/screened\"}", "", .{});
+        var screened = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/screened\"}", "", .{}, .{});
         defer screened.deinit(alloc);
         const screening = try std.json.parseFromSlice(std.json.Value, alloc, screened.body, .{});
         defer screening.deinit();
         const screen_id = screening.value.object.get("id").?.string;
         const before_reject = source.commits;
-        var rejected = try resources.handle(&server, alloc, .proposal_reject, "entities", "", screen_id, "{\"reason\":\"specific project term\"}", "", .{});
+        var rejected = try resources.handle(&server, alloc, .proposal_reject, "entities", "", screen_id, "{\"reason\":\"specific project term\"}", "", .{}, .{});
         defer rejected.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 200), rejected.status);
         const rejection = try std.json.parseFromSlice(std.json.Value, alloc, rejected.body, .{});
@@ -71174,7 +71174,7 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expect(rejection.value.object.get("applied").?.bool);
         try std.testing.expectEqual(@as(usize, 0), rejection.value.object.get("results").?.array.items.len);
         try std.testing.expectEqual(before_reject + 1, source.commits);
-        var reject_retry = try resources.handle(&server, alloc, .proposal_reject, "entities", "", screen_id, "{}", "", .{});
+        var reject_retry = try resources.handle(&server, alloc, .proposal_reject, "entities", "", screen_id, "{}", "", .{}, .{});
         defer reject_retry.deinit(alloc);
         const reject_receipt = try std.json.parseFromSlice(std.json.Value, alloc, reject_retry.body, .{});
         defer reject_receipt.deinit();
@@ -71185,14 +71185,14 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expectEqual(before_reject + 1, source.commits);
         // A pinned rejection has policy replay even when the retry body
         // omits pin_distinct. Its durable decision, not this body, owns that.
-        var pin_created = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"merge\",\"key\":\"concept/pin-a\",\"into\":\"concept/pin-b\"}", "", .{});
+        var pin_created = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"merge\",\"key\":\"concept/pin-a\",\"into\":\"concept/pin-b\"}", "", .{}, .{});
         defer pin_created.deinit(alloc);
         const pin_record = try std.json.parseFromSlice(std.json.Value, alloc, pin_created.body, .{});
         defer pin_record.deinit();
         const pin_id = pin_record.value.object.get("id").?.string;
         try Run.call(&server, .proposal_reject, "entities", "", pin_id, "{\"pin_distinct\":true}", 202);
         const before_pin_retry = source.commits;
-        var pin_retry = try resources.handle(&server, alloc, .proposal_reject, "entities", "", pin_id, "{}", "", .{});
+        var pin_retry = try resources.handle(&server, alloc, .proposal_reject, "entities", "", pin_id, "{}", "", .{}, .{});
         defer pin_retry.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 202), pin_retry.status);
         const pin_receipt = try std.json.parseFromSlice(std.json.Value, alloc, pin_retry.body, .{});
@@ -71201,19 +71201,19 @@ test "resolver curation HTTP resources share atomic metadata revisions and retir
         try std.testing.expect(!pin_receipt.value.object.get("applied").?.bool);
         try std.testing.expectEqual(@as(usize, 1), pin_receipt.value.object.get("results").?.array.items.len);
         try std.testing.expectEqual(before_pin_retry, source.commits);
-        var repeated = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/screened\"}", "", .{});
+        var repeated = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/screened\"}", "", .{}, .{});
         defer repeated.deinit(alloc);
         try std.testing.expect(std.mem.indexOf(u8, repeated.body, "\"state\":\"rejected\"") != null);
-        var proposed_direct = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/direct\"}", "", .{});
+        var proposed_direct = try resources.handle(&server, alloc, .proposal_create, "entities", "", "", "{\"action\":\"suppress\",\"key\":\"concept/direct\"}", "", .{}, .{});
         defer proposed_direct.deinit(alloc);
         const direct = try std.json.parseFromSlice(std.json.Value, alloc, proposed_direct.body, .{});
         defer direct.deinit();
         const direct_id = direct.value.object.get("id").?.string;
         try Run.call(&server, .entity_suppress, "entities", "", "concept/direct", "{\"actor\":\"user\"}", 202);
-        var superseded = try resources.handle(&server, alloc, .proposal, "entities", "", direct_id, "", "", .{});
+        var superseded = try resources.handle(&server, alloc, .proposal, "entities", "", direct_id, "", "", .{}, .{});
         defer superseded.deinit(alloc);
         try std.testing.expect(std.mem.indexOf(u8, superseded.body, "\"state\":\"superseded\"") != null);
-        var listed = try resources.handle(&server, alloc, .proposals, "entities", "", "", "", "state=all&limit=1", .{});
+        var listed = try resources.handle(&server, alloc, .proposals, "entities", "", "", "", "state=all&limit=1", .{}, .{});
         defer listed.deinit(alloc);
         const page = try std.json.parseFromSlice(std.json.Value, alloc, listed.body, .{});
         defer page.deinit();

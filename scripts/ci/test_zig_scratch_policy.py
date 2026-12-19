@@ -1498,6 +1498,28 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             ],
         )
 
+    def test_resolver_preserves_original_admission_through_release(self):
+        api = ROOT / "antfly/src/api"
+        derive = function_flow((api / "query_authorization.zig").read_text(), "derive")
+        self.assertIn("operation:Operation)", derive)
+        http = function_flow((api / "httpx_handler.zig").read_text(), "resolverRequest")
+        dispatch = http.index(".handle(")
+        self.assertIn("ManagedReadFence.agent(identity)", http[:dispatch])
+        self.assertIn("generationControl(&admission)", http[dispatch:])
+        self.assertIn("releaseArtifactRead(ctx,admission,&result)", http[dispatch:])
+        resolve = function_flow((api / "resolvers.zig").read_text(), "resolveQuery")
+        self.assertIn(".confirm=Bridge.confirm", resolve)
+        self.assertIn("self.admission.check()", resolve)
+        source = (api / "distributed_candidate_source.zig").read_text()
+        for name, dispatch, release in (
+            ("queryCandidates", "reads.query(", "returnresult;"),
+            ("scanPrefixFn", "reads.scan(", "resultorelsereturn"),
+            ("consumeQueryHits", "for(", "tryconsume("),
+        ):
+            flow = function_flow(source, name)
+            start = flow.index(dispatch)
+            self.assertIn(".confirmRead()", flow[start : flow.index(release, start)])
+
     def test_new_request_guard_detects_literal_and_inferred_construction(self):
         source = """
             test "fixture" { _ = SearchRequest{}; }

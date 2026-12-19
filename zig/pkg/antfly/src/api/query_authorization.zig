@@ -31,42 +31,191 @@ pub const Membership = enum {
     authorized_rows,
 };
 
-const controls = .{
-    "authorization_filter_query_json",
-    "graph_table_read_authorizer",
-    "derived_release",
-    "recorded_context_audience",
-    "privacy_policy_version",
-    "index_alias_fences",
-    "prepared_read_table_id",
-    "identity_read_generation",
-    "remote_snapshot",
-    "native_query_cut",
-    "lake_read",
-    "graph_owning_table",
-    "graph_ttl_now_ns",
-    "execution_deadline_ns",
-    "cancellation",
+const RequestField = std.meta.FieldEnum(Request);
+const Source = enum { inherit, operation, selector, retrieval, predicate, reset };
+
+/// Every new request field must choose its source before a derived read can
+/// compile. In particular, cached decisions, physical plans and hydration
+/// authority never cross from a prior execution into a fresh operation.
+fn fieldSource(comptime field: RequestField) Source {
+    return switch (field) {
+        .authorization_filter_query_json,
+        .graph_table_read_authorizer,
+        .derived_release,
+        .recorded_context_audience,
+        .privacy_policy_version,
+        .index_alias_fences,
+        .prepared_read_table_id,
+        .identity_read_generation,
+        .remote_snapshot,
+        .native_query_cut,
+        .lake_read,
+        .graph_owning_table,
+        .graph_ttl_now_ns,
+        .execution_deadline_ns,
+        .cancellation,
+        => .inherit,
+        .query,
+        .index_name,
+        .primary_text_index_name,
+        .dense,
+        .dense_queries,
+        .graph_queries,
+        .graph_execution_limits,
+        .graph_metric_rerank,
+        .return_mode,
+        .aggregations_json,
+        .fields,
+        .include_all_fields,
+        .include_stored,
+        .order_by,
+        .search_after,
+        .limit,
+        .offset,
+        => .operation,
+        .filter_prefix,
+        .filter_doc_ids,
+        .filter_doc_ids_positive,
+        => .selector,
+        .doc_filter_bindings,
+        .parsed_filters,
+        .exclusion_query_json,
+        .exclude_doc_ids,
+        => .retrieval,
+        .filter_query_json,
+        .parsed_filter,
+        .parsed_exclusion,
+        => .predicate,
+        .inference_binding,
+        .graph_work_budget,
+        .value_search_execution,
+        .value_search_candidate_keys,
+        .value_search_work,
+        .primary_value_scan,
+        .value_search_scope,
+        .native_text_tie_rank,
+        .text_navigation_plan,
+        .text_pattern_programs,
+        .text_pattern_membership,
+        .document_authority_mode,
+        .document_authority_group,
+        .document_output_allocator,
+        .document_output_exact,
+        .preserve_json_numbers,
+        .document_projection_plan,
+        .field_projection_json,
+        .field_projection_plan,
+        .field_projection_transport,
+        .evaluation_json,
+        .evaluation_limit,
+        .evaluation_matches,
+        .evaluation_graph,
+        .document_lookup_groups,
+        .response_table_name,
+        .response_live_read,
+        .omit_resolved_indexes,
+        .graph_index_complete_snapshot,
+        .minimum_competitive_score,
+        .competitive_sort_boundary,
+        .doc_value_aggregations_json,
+        .aggregation_doc_value_scan,
+        .count_only,
+        .profile,
+        .full_text,
+        .filter_text,
+        .exclusion_text,
+        .full_text_queries,
+        .sparse,
+        .sparse_queries,
+        .graph_retrievers,
+        .graph_retrievers_json,
+        .list_filters,
+        .graph_metric_queries,
+        .graph_physical_scan_observation,
+        .graph_query_transport,
+        .merge_config,
+        .reranker,
+        .reranker_query_text,
+        .rerank_order,
+        .fusion_union,
+        .relation_aggregations_json,
+        .relation_aggregation_sources,
+        .captured_relations,
+        .pruner,
+        .max_chunks_per_parent,
+        .hierarchy_include_source,
+        .hierarchy_include_unit,
+        .hierarchy_omit_implicit_source_ancestor_document,
+        .hierarchy_match_fields,
+        .hierarchy_match_include_all_fields,
+        .hierarchy_grouped_matches,
+        .hierarchy_group_level,
+        .hierarchy_children,
+        .hierarchy_parent_admitted,
+        .hierarchy_lease_continuation,
+        .defer_hierarchy_child_hydration,
+        .hierarchy_source_fields,
+        .hierarchy_source_include_all_fields,
+        .hierarchy_unit_fields,
+        .hierarchy_unit_include_all_fields,
+        .highlight,
+        .search_before,
+        .defer_stored_projection,
+        .search_effort,
+        .distance_over,
+        .distance_under,
+        .filter_ids,
+        .exclude_ids,
+        .resolved_doc_filter,
+        .resolved_text_doc_filter,
+        .native_key_predicate,
+        .resolved_doc_filter_owned,
+        .resolved_doc_filter_wire_context,
+        .graph_query_diagnostic_sink,
+        .public_query_started_ns,
+        .require_algebraic_filter_resolution,
+        .distributed_text_stats,
+        => .reset,
+    };
+}
+
+/// Project only the operator inputs from SearchRequest, preserving the engine
+/// types and defaults. An operator cannot supply a grant or a resolved filter.
+pub const Operation = blk: {
+    @setEvalBranchQuota(20000);
+    const info = @typeInfo(Request).@"struct";
+    var names: [info.field_names.len]@TypeOf(info.field_names[0]) = undefined;
+    var field_types: [info.field_names.len]type = undefined;
+    var attrs: [info.field_names.len]@TypeOf(info.field_attrs[0]) = undefined;
+    var count: usize = 0;
+    for (info.field_names, 0..) |name, i| {
+        switch (fieldSource(@field(RequestField, name))) {
+            .operation, .selector => {
+                names[count] = name;
+                field_types[count] = info.field_types[i];
+                attrs[count] = info.field_attrs[i];
+                count += 1;
+            },
+            .inherit, .retrieval, .predicate, .reset => {},
+        }
+    }
+    break :blk @Struct(.auto, null, names[0..count], field_types[0..count], attrs[0..count]);
 };
 
-/// Copy the admission checks, never a previous check's result or an owned
-/// filter. A later owner read must recheck the original version and audience.
-/// Result projections and physical execution plans belong to the operation.
-pub fn derive(parent: Request, comptime scope: Membership, operation: Request) Request {
-    var child = operation;
-    inline for (controls) |field| @field(child, field) = @field(parent, field);
-    // Parsed and resolved membership is valid only for the exact predicate
-    // that created it. Never let a reused operation supply an admission result.
-    child.parsed_filter = null;
-    child.parsed_exclusion = null;
-    child.parsed_filters = null;
-    child.exclusion_query_json = "";
-    child.resolved_doc_filter = null;
-    child.resolved_doc_filter_owned = false;
-    child.resolved_doc_filter_wire_context = null;
-    child.resolved_text_doc_filter = null;
-    child.native_key_predicate = null;
-    child.value_search_candidate_keys = &.{};
+pub fn derive(parent: Request, comptime scope: Membership, operation: Operation) Request {
+    @setEvalBranchQuota(20000);
+    var child: Request = .{};
+    inline for (@typeInfo(Request).@"struct".field_names) |name| {
+        switch (comptime fieldSource(@field(RequestField, name))) {
+            .inherit => @field(child, name) = @field(parent, name),
+            .operation => @field(child, name) = @field(operation, name),
+            .selector => @field(child, name) = if (scope == .retrieval) @field(parent, name) else @field(operation, name),
+            .retrieval => if (scope == .retrieval) {
+                @field(child, name) = @field(parent, name);
+            },
+            .predicate, .reset => {},
+        }
+    }
     child.filter_query_json = parent.authorization_filter_query_json;
     if (scope == .retrieval) {
         if (parent.filter_query_json.len != 0) {
@@ -75,13 +224,18 @@ pub fn derive(parent: Request, comptime scope: Membership, operation: Request) R
                 if (parsed.matches(child.filter_query_json)) child.parsed_filter = parsed;
             }
         }
-        inline for (.{
-            "doc_filter_bindings",     "parsed_filters",  "parsed_exclusion",
-            "exclusion_query_json",    "filter_prefix",   "filter_doc_ids",
-            "filter_doc_ids_positive", "exclude_doc_ids",
-        }) |field| @field(child, field) = @field(parent, field);
+        if (parent.parsed_exclusion) |parsed| {
+            if (parsed.matches(child.exclusion_query_json)) child.parsed_exclusion = parsed;
+        }
     }
     return child;
+}
+
+test "artifact graph expansion operators cannot supply their own authorization or execution state" {
+    inline for (.{ "authorization_filter_query_json", "graph_table_read_authorizer", "derived_release", "recorded_context_audience", "privacy_policy_version", "remote_snapshot", "parsed_filter", "parsed_exclusion", "cancellation", "execution_deadline_ns" }) |field| {
+        try std.testing.expect(@hasField(Request, field));
+        try std.testing.expect(!@hasField(Operation, field));
+    }
 }
 
 test "artifact graph expansion never borrows stale parsed membership for row policy" {
@@ -90,24 +244,39 @@ test "artifact graph expansion never borrows stale parsed membership for row pol
         \\{"doc_id":["stale"]}
     );
     defer predicates.destroyOwned(std.testing.allocator, stale);
-    const operation = Request{
+    const operation = Operation{ .filter_doc_ids = &.{"candidate"}, .filter_doc_ids_positive = true };
+    var parent = Request{
         .parsed_filter = stale,
-        .filter_query_json = stale.source,
+        .parsed_exclusion = stale,
+        .filter_doc_ids = &.{"parent"},
+        .value_search_candidate_keys = &.{"stale"},
+        .primary_value_scan = true,
+        .document_authority_group = 17,
+        .hierarchy_parent_admitted = true,
+        .resolved_doc_filter_owned = true,
         .resolved_doc_filter = stale,
         .resolved_text_doc_filter = stale,
-    };
-    var parent = Request{ .authorization_filter_query_json =
+        .authorization_filter_query_json =
         \\{"doc_id":["allowed"]}
+        ,
     };
     inline for (.{ Membership.authorized_rows, Membership.retrieval }) |scope| {
         const child = derive(parent, scope, operation);
         try std.testing.expectEqualStrings(parent.authorization_filter_query_json, child.filter_query_json);
-        try std.testing.expect(child.parsed_filter == null);
+        try std.testing.expect(child.parsed_filter == null and child.parsed_exclusion == null);
+        try std.testing.expectEqualStrings(if (scope == .retrieval) "parent" else "candidate", child.filter_doc_ids[0]);
+        try std.testing.expectEqual(scope == .authorized_rows, child.filter_doc_ids_positive);
+        try std.testing.expect(!child.resolved_doc_filter_owned and !child.primary_value_scan);
+        try std.testing.expect(!child.hierarchy_parent_admitted and child.document_authority_group == 0);
+        try std.testing.expect(child.value_search_candidate_keys.len == 0);
         try std.testing.expect(child.resolved_doc_filter == null and child.resolved_text_doc_filter == null);
     }
     parent.filter_query_json = parent.authorization_filter_query_json;
     parent.parsed_filter = stale;
     try std.testing.expect(derive(parent, .retrieval, .{}).parsed_filter == null);
+    parent.exclusion_query_json = stale.source;
+    try std.testing.expect(derive(parent, .retrieval, .{}).parsed_exclusion == stale);
+    try std.testing.expect(derive(parent, .authorized_rows, .{}).parsed_exclusion == null);
     parent.filter_query_json = stale.source;
     try std.testing.expect(derive(parent, .retrieval, .{}).parsed_filter == stale);
 }

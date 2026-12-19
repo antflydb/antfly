@@ -7420,7 +7420,34 @@ through other grants require separate review. There is no cluster-wide
 atomic commit.
 
 The query coordinator also carries its release check through derived
-search requests. It checks source and graph permissions before rendering
+search requests. Derived operators supply a restricted set of query
+parameters. Each new search field requires an explicit choice of how to
+populate it. Operators cannot override the caller's authorization predicate,
+release callback, snapshot or deadline.
+
+Interactive resolver reads retain the original local credential revision
+across catalog binding, extraction and candidate lookup. The adapter
+checks again after owner queries and scans, including missing results,
+before handing each candidate to a consumer and before model dispatch.
+The HTTP handler checks the serialized response before release. This
+applies to reads, including administrative lists. A completed mutation
+keeps its original status.
+
+Stripped Debug CLI `24e714692540` passed four local [resolver HTTP
+cases](e2e/antfly/test_auth.py). A loopback extractor held a request
+while an administrator added and removed a destination row filter. The
+original request returned 403 without the extracted text. A new request
+returned 200 with the text. The other cases cover source scopes, exact
+and prefix candidates, and redirects to another table. These checks
+exercise standalone local authentication. They do not establish when
+a remote issuer or another API process observes a policy change.
+
+The same package passed eight [encrypted Raft cases](e2e/antfly/test_context_sources_auth.py)
+covering graph targets and ranked index source grants on one and three
+shards, revocation and regrant during generation, retry and fallback
+checks, and a lineage wait that lost its original admission.
+
+The coordinator checks source and graph permissions before rendering
 custom reranker templates and again before handing candidates to the
 model. A denial prevents fallback delivery on that admission.
 For locally authenticated requests, agent generation checks the

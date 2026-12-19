@@ -15210,6 +15210,7 @@ pub const AntflyApiHandler = struct {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*value| value.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &identity)) |denied| return denied;
+        const admission = if (@import("resolvers.zig").releasesRead(op)) ApiHttpServer.ManagedReadFence.agent(identity) else null;
         const table = (try self.resolvePublicTableName(ctx, table_name, &identity)) orelse return ctx.response.build();
         defer ctx.allocator.free(table);
         const name = if (resolver_name.len > 0) (try decodePathParamOrBadRequest(ctx, resolver_name)) orelse return ctx.text("invalid resolver name") else try ctx.allocator.dupe(u8, "");
@@ -15218,8 +15219,8 @@ pub const AntflyApiHandler = struct {
         defer ctx.allocator.free(entity_key);
         var request = tableMutationContext(ctx, &identity);
         request.fanout_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&ctx.io);
-        var result = try @import("resolvers.zig").handle(self.api_server, ctx.allocator, op, table, name, entity_key, (try ctx.body()) orelse "", ctx.request.uri.query orelse "", request);
-        return respondOwnedApiResponse(ctx, &result);
+        var result = try @import("resolvers.zig").handle(self.api_server, ctx.allocator, op, table, name, entity_key, (try ctx.body()) orelse "", ctx.request.uri.query orelse "", request, ApiHttpServer.ManagedReadFence.generationControl(&admission));
+        return releaseArtifactRead(ctx, admission, &result);
     }
 
     pub fn listResolvers(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
