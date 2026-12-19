@@ -57,6 +57,7 @@ git archive "$rev" zig | tar -x -C "$work"
 cp zig/tools/bench_hbc_quick.zig "$work/zig/tools/"
 # Keep counters identical across revisions without replacing engine code.
 cp "$device" "$work/zig/pkg/antfly-embedded/src/storage/quick_device_io.zig"
+build_cache="$PWD/zig/.zig-cache"
 cd "$work/zig"
 # Reuse the isolated module graph even on branches predating the benchmark.
 python3 - <<'PY'
@@ -69,6 +70,17 @@ p.write_text(s.replace("tools/bench_hbc_publication.zig","tools/bench_hbc_quick.
 # archive only. No production executable accepts this override.
 io=Path("pkg/antfly-embedded/src/storage/lsm_backend/storage_io.zig")
 adapter=io.parent.parent/"hbc_adapter.zig"
+# Older release branches retain the checkpoint descriptor only in tests.
+# Capture it alongside the opened segments in this benchmark executable too.
+# Reading the writer's current checkpoint twice would hide a stale generation.
+source = adapter.read_text()
+if "peer_checkpoint:" not in source:
+    state = "    retained_segments: []posting_segment_store_mod.RetainedSegment,"
+    opened = ".retained_segments = opened.segments,"
+    if source.count(state) != 1 or source.count(opened) != 1:
+        raise RuntimeError("cannot identify the pinned HBC checkpoint")
+    source = source.replace(state, state + "\n    peer_checkpoint: ?vectorindex_posting_wal.Checkpoint = null,")
+    adapter.write_text(source.replace(opened, ".peer_checkpoint = opened.store.checkpoint,\n            " + opened))
 if io.exists() and "pub fn capEdgeBudgetForTest" in io.read_text():
     guard='if (!builtin.is_test) @compileError("test-only edge pressure");'
     source=io.read_text()
@@ -217,7 +229,7 @@ pub fn quickWait(idx: *HBCIndex) !struct { queued_ns: u64, completed_ns: u64 } {
 ZIG
 set -- bench-hbc-publication -j3 -Doptimize="$opt"
 if [[ "$target" != native ]]; then set -- "$@" "-Dtarget=$target"; fi
-zig build "$@"
+zig build --cache-dir "$build_cache" "$@"
 cp zig-out/bin/bench_hbc_publication "$cache.$$"
 mv "$cache.$$" "$cache"
 run_or_export
