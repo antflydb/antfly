@@ -1625,3 +1625,108 @@ test "DB index request races VOPR exact replays tenant job redelivery and grant 
         replay.deinit();
     }
 }
+
+// Model two workers and a cancellation that all observed the same pending
+// record. Cutover has already copied the source head. Replaying a conflicted
+// cutover after the four contenders must preserve every committed document.
+const HandoffRace = struct {
+    const log = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log;
+    pub const name: []const u8 = "db-index-tenant-handoff";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".worker", name ++ ".retry", name ++ ".cancel", name ++ ".cutover", name ++ ".resume" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    const Status = enum { pending, completed, canceled };
+    pub const World = struct {
+        seen: [5]bool = @splat(false),
+        steps: u8 = 0,
+        status: Status = .pending,
+        source: log.Head = .{ .sequence = 40, .durable_from = 1 },
+        replica: u64 = 40,
+        released: bool = false,
+        expect_write: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 4 or w.steps == 4)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        if (w.steps == 0) w.expect_write = i < 2;
+        switch (i) {
+            // Pending record CAS and the missing handoff are checked
+            // together with the observed source head in a worker commit.
+            0, 1 => if (w.status == .pending and !w.released and w.source.sequence == 40) {
+                w.status = .completed;
+                w.source.sequence += 1;
+            },
+            2 => if (w.status == .pending) {
+                w.status = .canceled;
+            },
+            3 => if (w.source.sequence == w.replica) {
+                w.released = true;
+            },
+            4 => if (!w.released) {
+                try w.source.validate(w.replica);
+                w.replica = w.source.sequence;
+                w.released = true;
+            },
+            else => unreachable,
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, w.source.sequence == 40 + @as(u64, @intFromBool(w.expect_write)) and
+            (w.status == .completed) == w.expect_write and (!w.released or w.replica == w.source.sequence) and
+            (!done(w) or (w.released and w.status != .pending)));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".source", @intCast(w.source.sequence));
+        try b.addNamed(a, name ++ ".replica", @intCast(w.replica));
+        try b.addNamed(a, name ++ ".status", @backingInt(w.status));
+        try b.addNamed(a, name ++ ".released", @intFromBool(w.released));
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = !w.released or w.source.sequence == w.replica, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant completion cancellation and write handoff" {
+    const S = HandoffRace;
+    const a = std.testing.allocator;
+    var count: usize = 0;
+    for (0..4) |i| for (0..4) |j| for (0..4) |k| {
+        if (i == j or j == k or i == k) continue;
+        const order = [_]u64{ S.ids[i], S.ids[j], S.ids[k], S.ids[6 - i - j - k], S.ids[4] };
+        var script = vopr.choice.Scripted{ .selections = &order };
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 5, .source_revision = "tenant-handoff-v1", .target = "native", .optimize = @tagName(builtin.mode) });
+        defer artifact.deinit();
+        try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
+        var replay = try vopr.replay.exact(S, a, &artifact);
+        replay.deinit();
+        count += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 24), count);
+}

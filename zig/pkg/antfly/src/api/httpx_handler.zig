@@ -1628,14 +1628,14 @@ pub const AntflyApiHandler = struct {
         var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
         var region = std.heap.ArenaAllocator.init(budget.allocator());
         defer region.deinit();
-        const context = if (route.op == .batch or route.op == .reindex or route.op == .changes or route.sqlWrite()) tableMutationContext(ctx, identity) else tableReadContext(ctx, identity);
+        const context = if (route.maintenance() or route.op == .batch or route.op == .reindex or route.op == .changes or route.sqlWrite()) tableMutationContext(ctx, identity) else tableReadContext(ctx, identity);
         const result = tenant_docs.execute(region.allocator(), self.api_server, identity, context, route, ctx.request.uri.query orelse "", body) catch |err| {
             if (budget.exhausted) return jsonErrorResponse(ctx, 413, "tenant request exceeds memory budget");
             return switch (err) {
                 error.TenantOverloaded => jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
                 error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.RowPolicyUnsupported, error.InvalidTenantClaim, error.InvalidTenantPolicy, error.TableNotFound, error.UndefinedTable => jsonErrorResponse(ctx, 403, "tenant operation unavailable"),
-                error.CursorExpired, error.VersionConflict, error.IntentConflict, error.RowPolicyCatalogChanged, error.CatalogGenerationChanged => jsonErrorResponse(ctx, 409, "tenant state changed"),
-                error.InvalidQueryRequest, error.InvalidSqlParameters, error.SqlTypeMismatch => jsonErrorResponse(ctx, 400, "invalid tenant operation"),
+                error.CursorExpired, error.VersionConflict, error.UniqueConstraintViolation, error.IntentConflict, error.RowPolicyCatalogChanged, error.CatalogGenerationChanged => jsonErrorResponse(ctx, 409, "tenant state changed"),
+                error.InvalidQueryRequest, error.InvalidSqlParameters, error.SqlTypeMismatch, error.UnsupportedSqlExecution, error.UnsupportedSqlShape, error.UndefinedColumn, error.SqlStatementSnapshotRequired => jsonErrorResponse(ctx, 400, "invalid tenant operation"),
                 error.SqlProgramLimitExceeded => jsonErrorResponse(ctx, 413, "tenant operation exceeds limit"),
                 else => blk: {
                     std.log.warn("tenant document request unavailable operation={s} err={s}", .{ @tagName(route.op), @errorName(err) });
@@ -1644,6 +1644,7 @@ pub const AntflyApiHandler = struct {
             };
         };
         try ctx.setHeader("cache-control", "no-store");
+        if (result.sql_result) return jsonResponse(ctx, result.status, result.body);
         if (route.sqlWrite() or route.op == .reindex) {
             return ctx.status(result.status).json(sql_wire.SQLResponse{
                 .mutation_outcome = result.outcome,
@@ -1660,9 +1661,14 @@ pub const AntflyApiHandler = struct {
                 .transaction_status = .idle,
             });
         }
-        if (route.op == .search or route.op == .changes) {
+        if (route.maintenance() or route.op == .search or route.op == .changes) {
             return ctx.status(200).json(sql_wire.SQLResponse{
-                .columns = &.{.{ .name = if (route.op == .search) "retrieval" else "changes", .type = .string }},
+                .columns = &.{.{ .name = switch (route.op) {
+                    .search => "retrieval",
+                    .changes => "changes",
+                    .sync_replica, .cutover => "replica",
+                    else => "job",
+                }, .type = .string }},
                 .rows = &.{&.{.{ .string = result.body }}},
                 .rows_affected = 0,
                 .command_tag = "SELECT",
@@ -10197,23 +10203,44 @@ pub const AntflyApiHandler = struct {
         if (tenant_lease != null and (request.connection_id != null or request.session_id != null))
             return jsonErrorResponse(ctx, 403, "tenant profile requires one-shot statements");
         const tenant_policy = @import("sql/catalog/tenant_policy.zig");
+        if (std.mem.eql(u8, request.statement orelse "", "SHOW TENANT MIGRATION FENCE $1 ON $2")) {
+            if (owner_mode or mode != .statement or identity == null or tenant_lease != null or request.connection_id != null or request.session_id != null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > 4096) return jsonErrorResponse(ctx, 403, "migration inspection requires a local operator");
+            const status = @import("sql/catalog/tenant_fence.zig").inspect(preparation_alloc, self.api_server, identity.?, operationContext(ctx, identity), request.parameters orelse &.{}) catch |err| {
+                return jsonErrorResponse(ctx, if (err == error.Forbidden) 403 else 503, "migration fence unavailable");
+            };
+            try ctx.setHeader("cache-control", "no-store");
+            return ctx.status(200).json(sql_wire.SQLResponse{
+                .columns = &.{.{ .name = "migration_fence", .type = .string }},
+                .rows = &.{&.{.{ .string = status }}},
+                .rows_affected = 0,
+                .command_tag = "SELECT",
+                .transaction_status = .idle,
+            });
+        }
         const dml = @import("sql/execution/tenant_dml.zig");
         if (tenant_lease != null and dml.candidate(request.statement orelse "")) {
             if (request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null) return jsonErrorResponse(ctx, 403, "tenant write requires default scope");
             var compiled = sql_compiler.compile(preparation_alloc, request.statement.?, .{}) catch return jsonErrorResponse(ctx, 400, "invalid tenant statement");
             defer compiled.deinit();
-            const plan = dml.plan(parsed.arena.allocator(), compiled, request.parameters orelse &.{}) catch |err| return jsonErrorResponse(ctx, if (err == error.Forbidden) 403 else 400, "unsupported tenant mutation");
+            const plan = dml.plan(parsed.arena.allocator(), &compiled, request.parameters orelse &.{}) catch |err| return jsonErrorResponse(ctx, if (err == error.Forbidden) 403 else 400, "unsupported tenant mutation");
             return self.serveTenantDocuments(ctx, &identity, plan.route, plan.body);
         }
         const docs = tenant_retrieval.document_search;
         const reindex = std.mem.eql(u8, request.statement orelse "", "INDEX TENANT DOCUMENTS $1 ON $2");
-        if (reindex or std.mem.eql(u8, request.statement orelse "", docs.search_statement) or std.mem.eql(u8, request.statement orelse "", docs.changes_statement)) {
+        const work = std.StaticStringMap(tenant_docs.Operation).initComptime(.{
+            .{ "SUBMIT TENANT JOB $1 ON $2", .submit_job },
+            .{ "TENANT JOB STATUS $1 ON $2", .job_status },
+            .{ "CANCEL TENANT JOB $1 ON $2", .cancel_job },
+            .{ "SYNC TENANT REPLICA $1 ON $2", .sync_replica },
+            .{ "CUTOVER TENANT REPLICA $1 ON $2", .cutover },
+        }).get(request.statement orelse "");
+        if (work != null or reindex or std.mem.eql(u8, request.statement orelse "", docs.search_statement) or std.mem.eql(u8, request.statement orelse "", docs.changes_statement)) {
             if (tenant_lease == null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > 65536) return jsonErrorResponse(ctx, 403, "tenant statement requires the default scope");
             const params = request.parameters orelse return jsonErrorResponse(ctx, 400, "missing tenant parameters");
             if (params.len != 2) return jsonErrorResponse(ctx, 400, "invalid tenant parameters");
             const table = tenant_policy.identifier(params[1]) catch return jsonErrorResponse(ctx, 400, "invalid tenant table");
             const data = try std.json.Stringify.valueAlloc(parsed.arena.allocator(), params[0], .{});
-            return self.serveTenantDocuments(ctx, &identity, .{ .table = table, .op = if (reindex) .reindex else if (std.mem.eql(u8, request.statement.?, docs.search_statement)) .search else .changes }, data);
+            return self.serveTenantDocuments(ctx, &identity, .{ .table = table, .admission = &tenant_lease, .op = work orelse if (reindex) .reindex else if (std.mem.eql(u8, request.statement.?, docs.search_statement)) .search else .changes }, data);
         }
         var retrieval: ?tenant_retrieval.Request = null;
         const indexed = std.mem.eql(u8, request.statement orelse "", tenant_retrieval.index_statement);

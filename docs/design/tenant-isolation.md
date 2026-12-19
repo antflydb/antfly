@@ -102,11 +102,29 @@ writing. The owner evaluates existing and proposed documents with the signed
 mutation proof. With `sql_writes` the SQL compiler admits a single VALUES
 row with an explicit `_id` or an UPDATE or DELETE whose complete predicate
 is equality on `_id`. Inspect the parsed statement before lowering. Reject
-expressions, joined sources, RETURNING, conflicts and missing predicates.
+expressions, joined sources, RETURNING, conflicts and missing predicates on this point path.
 INSERT requires an absent primary. UPDATE and DELETE first read the complete
 visible image and fence the transaction with its version and digest. A missing
 visible image affects zero rows. The same transaction handles HTTP batches,
 point SQL mutations and their corresponding index and change records.
+
+With `sql_set_writes` the native binder and executor can also plan
+multi-row INSERT, INSERT SELECT, UPDATE FROM and DELETE USING, expressions,
+predicates and RETURNING. The dispatcher supplies a restricted catalog
+backend. Only the named document target can publish, once, for up to 128
+rows. Reads of up to eight other managed document tables require their own
+permissions, policy proof and tenant range. Bind source stream heads before
+opening cursors and predicate the commit on those heads too. This detects
+inserts and deletes in the scanned tenant range that per-key version checks
+could miss. The transaction can conflict with an unrelated write in that
+same tenant. Out-of-band operator writes do not participate in this protocol.
+
+Prepare the proposed images with the target's pinned schema validator.
+Reject sequences, advisory operations, triggers, incoming foreign keys
+and conflict clauses. Supply the signed SQL operation and the SELECT
+requirement to storage for every mutation. Validate the tenant column and
+the prefix on every write. Check the grant and every bound policy again
+before releasing RETURNING rows. Set mutations are one-shot HTTP operations.
 
 A transaction includes the primary writes, a predicate on the credential
 grant version and digest, and a compare-and-swap on a private stream head
@@ -130,7 +148,8 @@ as `durable_from`. Later entries use `log/<sequence>` under the same prefix.
 Old ring positions are checked relative to the end of the ring period.
 An older reader must never interpret the durable segment as a new ring.
 Durable records consume storage until operator retirement of the stream.
-They retain keys privately. Delivery can hydrate current images under the
+They retain keys privately, including the deleted IDs needed for replay.
+Delivery can hydrate current images under the
 same proof as lookup. Historical images and invisible delete keys cannot
 be recovered from this interface.
 
@@ -142,12 +161,37 @@ serializes acknowledgments. The scope identifies a checkpoint and grants
 no access. A replacement grant starts a fresh consumer at the beginning
 of the durable segment. Work is at least once. Use idempotent effects and
 rebuild state on invalidations. A worker that acknowledges a page is trusted
-to have processed it. The database never executes user-submitted programs.
+to have processed it. This consumer runs in the application.
 
 This feed covers writes and index backfill through this dispatcher.
 SQL changes by operators, background maintenance, permission changes and general CDC require separate
 refresh or invalidation. Never treat a cached result as durable permission.
 The unrestricted changefeed service remains operator-only.
+
+### Server-managed SQL jobs
+
+With `server_jobs` a local unfiltered writer can submit a single statement
+on a managed table. The private `j1/` record binds a job ID to a table ID,
+tenant, credential, user incarnation and exact grant version and digest.
+The pending record retains SQL and parameters. Treat that storage and
+backups as private. Operators own retention. A reused ID in this scope
+conflicts even after cancellation or completion.
+
+Submission and status requests schedule pending work through the existing
+bounded background scheduler. A pass keeps only owned identifiers. It reads
+the pending record again, rebuilds delegated local credentials, binds the
+current tenant, acquires admission and quota and validates the exact job
+scope. Each attempt is limited to the submitted table. It cannot gain a
+second input by waiting for another permission grant. A successful mutation
+and a completed record consume the pending version in the same transaction.
+A zero-row attempt checks the observed head too. Cancellation uses that
+same version. Only one can commit, even on different API nodes.
+
+After an interruption, poll status to request another pass. A retryable
+failure can leave a job pending. A terminal policy or statement rejection
+can mark the original attempt failed. Status never returns a stored result
+set. Jobs under a replaced grant become inaccessible. A lost response
+cannot authorize a new execution under another grant.
 
 ### Retrieval and indexes
 
@@ -185,6 +229,44 @@ owner-visible postings at every shard, including after a split or rebuild.
 A stale index may omit an eligible row even when final hydration is correct.
 Keep general index routes closed until they can prove coverage at that cut.
 
+### Tenant replication and write handoff
+
+A configured replica is an ordinary document table whose `replica_source`
+pins a different source table ID. Both use the same tenant column, managed
+writes and durable logs. Reject cycles and cascading replicas. Only an
+unfiltered local principal with read and write access to both tables and
+an explicit `replicate` grant can advance a replica. Both sides must have
+the mandatory tenant boundary, an unconditional PUBLIC SELECT allowance
+and no additional restrictive read predicate. Otherwise a missing image
+could mean either deletion or restricted access.
+
+1. Save the source head before the first page. Merge the two ordered
+   tenant key ranges, copying current source images and removing stale
+   target keys. Keep the target private until it has caught up. Each
+   page commits its position, grant condition, target writes, postings
+   and target stream advancement together.
+2. Replay the durable suffix from that first head, including private
+   deleted keys. Reread current images. A newer source write during
+   replay has its own later entry. Public change delivery continues to
+   omit deleted IDs. Missing or incompatible entries stop replay.
+3. Bind progress to the credential principal, source ID, both schema
+   versions and both serving policy generations and epochs. Check the
+   target head on each step. A new worker can resume after a crash with
+   the same authority. Rebuild into a fresh target on incompatible changes.
+4. Only a cutover request at the observed head can publish the permanent
+   handoff. Its final transaction compares that source head and the
+   absent handoff with the last target changes. All dispatcher commits
+   on the old table require absence of the handoff. Direct target writes
+   require its presence and their exact target ID. A concurrent source
+   commit either precedes the handoff and forces replay, or fails its
+   condition. A repeat of a completed cutover reads the durable result.
+
+This protocol transfers one tenant's write access between physical tables.
+It does not change names or route clients. Require uniform, upgraded
+dispatchers, prevent administrative writes, schema changes and restores
+during replication, and redirect application traffic after confirmation.
+Source reads remain subject to the original policies.
+
 ### Migration and recovery
 
 For an already isolated, correctly keyed table, publish policies through the
@@ -220,14 +302,28 @@ its throughput. It avoids an asynchronous log and an unbounded replay lag.
 The manifest is the operator's completeness assertion. Verify it independently.
 Prevent restores and DDL for the duration. If legacy applications continue
 writing directly during copy, use `Reconcile` to refresh copied ranges.
-Drain direct writers and run `ReconcileAndSeal` before opening the target.
+For a dedicated plain source, `FenceAndSeal` stages the sole PUBLIC SELECT
+policy and enables RLS. An operator-only inspection checks the table ID,
+catalog definitions and the actual active owner publication. With no
+permissive mutation policy the owners reject direct writes. Reject existing
+policies, disabled publications, profiled tables and grant storage. The
+method waits for active publication and verifies the fence before and
+after reading each page. The source stays out of the write transaction
+because even predicate-only participation requires write authorization.
+The publication freezes those images. The destination versions, absences
+and checkpoint remain guarded by the transaction. The source stays
+read-only after cutover or interruption. Exclude concurrent DDL, restores
+and background mutations such as TTL expiry. Keep the target private.
+
+For sources with other policies, drain direct writers and run
+`ReconcileAndSeal` before opening the target.
 It rereads each assigned source and destination, guards versions and
 absences, and repairs mismatched images and tombstones in bounded pages.
 The last page seals the checkpoint. Restart an interrupted reconciliation
-from the first page. This final pass needs an external write fence for the
+from the first page. The manual variant needs an external write fence for the
 whole pass and cutover since the transaction protects one page at a time.
 An administrator must switch traffic after checking the target. There is no automatic rename,
-general CDC, reference rewrite or enforcement on an out-of-band writer.
+general CDC or reference rewrite.
 The bounded change ring cannot supply that missing coordination. For a
 known commit with recovery pending, the SDK verifies every affected image
 and deletion between reads of the same checkpoint. A conflicting or
@@ -238,15 +334,16 @@ because the response was lost.
 
 The mounted SQL suite exercises cold activation, independent join filters,
 lookup, scans, foreign cursors, document queries and writes, graph expansion,
-point SQL mutations, buffered pgwire delivery, index maintenance and job
+point and set SQL mutations, buffered pgwire delivery, index maintenance and job
 acknowledgments across grant and policy changes. The SDK probe also runs
 migration reconciliation, publication reads and withdrawals. Run the [local six-process sweep](../reference/auth.md#replicated-tenant-capacity)
 and the VOPR replays alongside these tests. The 10,000-tenant sweep measures
 ordinary SQL reads on one host. Measure write contention, graph cost and
 replicated capacity independently before sizing a deployment.
 
-General SQL write plans, replication, unrestricted exports and changefeeds,
-server-managed arbitrary jobs, agents and MCP stay outside the profile.
+SQL writes outside the managed document backend, raw replication,
+unrestricted exports and changefeeds, user-supplied executable code, agents
+and MCP stay outside the profile.
 Each would require current grant checks on every resumption and independent
 owner-level qualification.
 Keep administrative operations on private credentials and listeners.

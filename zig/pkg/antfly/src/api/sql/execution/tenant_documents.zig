@@ -20,6 +20,7 @@ const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const helpers = @import("../../http_route_helpers.zig");
 const sql = @import("execution.zig");
+const jobs = @import("tenant_jobs.zig");
 const postings = @import("tenant_postings.zig");
 const grants = @import("tenant_grant.zig");
 const quota = @import("tenant_quota.zig");
@@ -32,11 +33,22 @@ const Server = http.ApiHttpServer;
 const Context = local.api_operation.RequestContext;
 const Table = local.sql_catalog.Table;
 
-pub const Operation = enum { lookup, scan, query, batch, search, changes, insert, update, delete, reindex };
+pub const Operation = enum { lookup, scan, query, batch, search, changes, insert, update, delete, reindex, submit_job, job_status, cancel_job, sync_replica, cutover };
 pub const Route = struct {
     op: Operation,
     table: S,
     key: S = "",
+    program: ?*const local.sql_compiler.Compiled = null,
+    params: []const Json = &.{},
+    attempt: ?jobs.Attempt = null,
+    admission: ?*?Server.TenantLease = null,
+    source_streams: []const Stream = &.{},
+    pub fn maintenance(self: Route) bool {
+        return switch (self.op) {
+            .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => true,
+            else => false,
+        };
+    }
     pub fn sqlWrite(self: Route) bool {
         return self.op == .insert or self.op == .update or self.op == .delete;
     }
@@ -48,6 +60,8 @@ pub const Response = struct {
     affected: usize = 0,
     outcome: ?@import("antfly_metadata_openapi").types.SQLMutationOutcome = null,
     ndjson: bool = false,
+    sql_result: bool = false,
+    pending_job: ?S = null,
 };
 fn eq(a: S, b: S) bool {
     return std.mem.eql(u8, a, b);
@@ -91,6 +105,7 @@ pub const Access = struct {
         try self.key(id);
         const opts = try helpers.parseLookupOptions(self.a, query);
         var options = opts.opts;
+        options.preserve_json_numbers = true;
         options.row_policy_principal_proof = self.proof;
         options.row_policy_database = "default";
         const row = (try self.server.lookupVisibleDocument(self.a, self.server.table_reads orelse return error.ReadUnavailable, self.table.physical_name, id, options, .read_index, self.context, self.caller)) orelse return .{ .body = "{\"error\":\"not found\"}", .status = 404 };
@@ -139,7 +154,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     if (caller.tenant_session.len == 0 or !try http.tablePermissionCurrentlyAllowed(caller.*, name, .read)) return error.Forbidden;
     const tenant = try scope.selected(a, caller.metadata_json) orelse return error.Forbidden;
     const bounds = try scope.Range.init(a, tenant, null);
-    const lease = if (req.sqlWrite() or req.op == .reindex or req.op == .search or req.op == .changes) null else try server.tenant_admission.acquire(server.owner_alloc, tenant, config.max_concurrent_requests);
+    const lease = if ((req.sqlWrite() and req.attempt == null) or req.maintenance() or req.op == .reindex or req.op == .search or req.op == .changes) null else try server.tenant_admission.acquire(server.owner_alloc, tenant, config.max_concurrent_requests);
     defer if (lease) |slot| slot.release();
     var active = try context.platformDeadline();
     const before = try grants.capture(a, server, caller.*, active);
@@ -170,6 +185,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
         },
         .batch, .insert, .update, .delete, .reindex => try mutate(access, &cuts, &adapter, req, body),
         .changes => try changes(access, body),
+        .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => try mutate(access, &cuts, &adapter, req, body),
     };
     if (held) |q| {
         held = null;
@@ -178,6 +194,17 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     try adapter.verify(a, table);
     try cuts.validate(&adapter);
     try before.recheck(try grants.capture(a, server, caller.*, active));
+    if (response.pending_job) |id| {
+        // The worker takes its own leases. Let it run even with a per-tenant
+        // concurrency limit of one, including on a synchronous runtime.
+        if (req.admission) |held_slot| {
+            if (held_slot.*) |slot| slot.release();
+            held_slot.* = null;
+        }
+        jobs.schedule(access, id) catch |err| {
+            std.log.warn("tenant job scheduling deferred err={s}", .{@errorName(err)});
+        };
+    }
     return response;
 }
 
@@ -192,7 +219,9 @@ pub const Stream = struct {
     state: log.Head = .{},
     version: u64 = 0,
     digest: ?[32]u8 = null,
-    const Event = struct { sequence: u64, keys: []const S, invalidate: bool };
+    // Deleted IDs stay in private control storage. Public delivery exposes
+    // only invalidate, since a deleted image cannot be reauthorized.
+    pub const Event = struct { sequence: u64, keys: []const S, invalidate: bool, deleted: ?[]const S = null };
     const Delivery = struct { sequence: u64, keys: []const S, invalidate: bool, documents: ?Json };
     pub fn open(x: Access) !Stream {
         if (!x.entry.document_writes or x.grant.version == 0) return error.Forbidden;
@@ -217,7 +246,7 @@ pub const Stream = struct {
 };
 
 const Predicate = local.storage_db_types.TransactionVersionPredicate;
-const Batch = struct { inserts: Json = .{ .object = .empty }, deletes: []const S = &.{}, sync_level: enum { write } = .write };
+pub const Batch = struct { inserts: Json = .{ .object = .empty }, deletes: []const S = &.{}, sync_level: enum { write } = .write };
 
 fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch {
     try x.key(req.key);
@@ -251,6 +280,16 @@ fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch {
 fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, req: Route, body: S) !Response {
     const name = (x.table.scope orelse return error.Forbidden).name;
     if (!x.entry.document_writes or x.filter != null or x.caller.gateway_policy != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+    switch (req.op) {
+        .submit_job, .job_status, .cancel_job => return jobs.command(x, req, body),
+        .sync_replica, .cutover => return @import("tenant_replica.zig").advance(x, cuts, adapter, req, body),
+        else => {},
+    }
+    if (req.attempt) |attempt| try attempt.check(x);
+    if (req.program != null) {
+        if (!x.entry.sql_set_writes) return error.Forbidden;
+        return @import("tenant_set.zig").execute(x, cuts, adapter, req);
+    }
     var guards: []const Predicate = &.{};
     const data = if (req.sqlWrite()) blk: {
         if (!x.entry.sql_writes) return error.Forbidden;
@@ -271,6 +310,51 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
         }
         break :blk items;
     } else std.json.parseFromSliceLeaky(Batch, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    return commitBatch(x, cuts, adapter, req, data, guards, try Stream.open(x), &.{});
+}
+
+// All control records share the private grants table. Extend the transaction
+// with a job acknowledgment or replica progress without another commit.
+pub const Control = struct {
+    writes: std.ArrayList(local.storage_db_types.BatchWrite) = .empty,
+    guards: std.ArrayList(Predicate) = .empty,
+
+    pub fn init(x: Access) !Control {
+        var c = Control{};
+        try c.guards.append(x.a, .{ .key = x.grant.grant_key, .expected_version = x.grant.version, .expected_content_digest = x.grant.grant_digest orelse return error.Forbidden });
+        return c;
+    }
+    pub fn pin(self: *Control, a: A, stream: Stream) !void {
+        try self.guards.append(a, .{ .key = stream.head, .expected_version = stream.version, .expected_content_digest = stream.digest, .unique_absence = stream.version == 0 });
+    }
+    pub fn observe(self: *Control, a: A, key: S, doc: ?local.api_table_read_source.LookupResponse) !void {
+        if (doc) |row| if (row.version == 0 or row.expected_content_digest == null) return error.Forbidden;
+        try self.guards.append(a, .{ .key = key, .expected_version = if (doc) |row| row.version else 0, .expected_content_digest = if (doc) |row| row.expected_content_digest else null, .unique_absence = doc == null });
+    }
+    pub fn put(self: *Control, a: A, key: S, value: anytype) !void {
+        try self.writes.append(a, .{ .key = key, .value = try std.json.Stringify.valueAlloc(a, value, .{}) });
+    }
+    pub fn commit(self: Control, x: Access, stream: Stream) !void {
+        try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
+        try x.context.ensureActive();
+        const writer = x.server.table_writes orelse return error.ReadUnavailable;
+        const result = try writer.commitTransactionWithCancellation(x.a, &.{.{ .table_name = stream.name, .writes = self.writes.items, .predicates = self.guards.items }}, .write, x.context.cancellation) orelse return error.ReadUnavailable;
+        switch (result) {
+            .conflict => return error.VersionConflict,
+            .committed => |c| if (c.propagation_pending or c.visibility_pending or c.visibility_repair_required) return error.ReadUnavailable,
+        }
+    }
+};
+
+pub fn commitBatch(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation) !Response {
+    var tx = try Control.init(x);
+    try @import("tenant_replica.zig").admit(x, stream, &tx);
+    for (req.source_streams) |src| try tx.pin(x.a, src);
+    if (req.attempt) |attempt| try attempt.done(x, &tx, data.inserts.object.count() + data.deletes.len);
+    return commitCoordinated(x, cuts, adapter, req, data, guards, stream, prepared, &tx);
+}
+
+pub fn commitCoordinated(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, req: Route, data: Batch, guards: []const Predicate, stream: Stream, prepared: []const local.sql_catalog.Mutation, tx: *Control) !Response {
     if (data.inserts != .object) return error.InvalidQueryRequest;
     const n = data.inserts.object.count();
     if (n + data.deletes.len == 0 or n + data.deletes.len > 128) return error.InvalidQueryRequest;
@@ -289,26 +373,26 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
         try x.key(key);
         if ((try seen.getOrPut(x.a, key)).found_existing) return error.InvalidQueryRequest;
     }
-    const stream = try Stream.open(x);
+    for (prepared, 0..) |item, i| if (item.row != null) {
+        if (i >= writes.len or !eq(writes[i].key, item.key)) return error.InvalidSqlBackendResponse;
+        writes[i].prepared_domain = item.prepared_domain;
+    };
     const seq = std.math.add(u64, stream.state.sequence, 1) catch return error.SqlProgramLimitExceeded;
-    const record: Stream.Event = .{ .sequence = seq, .keys = data.inserts.object.keys(), .invalidate = data.deletes.len != 0 };
-    var control: std.ArrayList(local.storage_db_types.BatchWrite) = .empty;
-    try control.appendSlice(x.a, &.{
+    const record: Stream.Event = .{ .sequence = seq, .keys = data.inserts.object.keys(), .invalidate = data.deletes.len != 0, .deleted = if (x.entry.durable_changes and data.deletes.len != 0) data.deletes else null };
+    try tx.pin(x.a, stream);
+    try tx.writes.appendSlice(x.a, &.{
         .{ .key = stream.head, .value = try std.json.Stringify.valueAlloc(x.a, log.Head{ .sequence = seq, .durable_from = stream.state.durable_from, .indexed = x.entry.search_index }, .{}) },
-        .{ .key = try stream.state.slot(x.a, stream.prefix, seq), .value = try std.json.Stringify.valueAlloc(x.a, record, .{}) },
+        .{ .key = try stream.state.slot(x.a, stream.prefix, seq), .value = try std.json.Stringify.valueAlloc(x.a, record, .{ .emit_null_optional_fields = false }) },
     });
-    if (x.entry.search_index) try postings.prepare(x, stream, &control, data.inserts, data.deletes);
-    const proof = try x.server.rowPolicyWriteProof(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version) orelse return error.Forbidden;
+    if (x.entry.search_index) try postings.prepare(x, stream, &tx.writes, data.inserts, data.deletes);
+    const proof = try x.server.rowPolicyWriteProofForPurpose(x.a, x.context, x.table.id, x.table.physical_name, "default", x.table.schema_version, if (req.program != null) .sql_write else .ordinary) orelse return error.Forbidden;
     try cuts.validate(adapter);
     try x.grant.recheck(try grants.capture(x.a, x.server, x.caller, x.context));
     try x.context.ensureActive();
     const writer = x.server.table_writes orelse return error.ReadUnavailable;
     const result = try writer.commitTransactionWithCancellation(x.a, &.{
         .{ .table_name = x.table.physical_name, .schema_version = x.table.schema_version, .writes = if (req.op == .reindex) &.{} else writes, .deletes = data.deletes, .predicates = guards, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) },
-        .{ .table_name = stream.name, .writes = control.items, .predicates = &.{
-            .{ .key = x.grant.grant_key, .expected_version = x.grant.version, .expected_content_digest = x.grant.grant_digest orelse return error.Forbidden },
-            .{ .key = stream.head, .expected_version = stream.version, .expected_content_digest = stream.digest, .unique_absence = stream.version == 0 },
-        } },
+        .{ .table_name = stream.name, .writes = tx.writes.items, .predicates = tx.guards.items },
     }, .write, x.context.cancellation) orelse return error.ReadUnavailable;
     const commit = switch (result) {
         .conflict => return error.VersionConflict,

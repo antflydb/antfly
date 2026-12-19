@@ -11451,23 +11451,29 @@ pub const ApiHttpServer = struct {
         return if (try self.submitAgentJobPass(runtime, kind, record, if (record.delegation == null) identity else null)) .scheduled else .busy;
     }
 
+    /// Caller holds agent_job_mutex through submission to serialize with shutdown.
+    pub fn reserveBackgroundPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, id: []const u8, tenant: []const u8) !?usize {
+        if (self.agent_jobs_closing.load(.acquire)) return null;
+        var tenant_passes: usize = 0;
+        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
+            if (std.mem.eql(u8, scheduled.job_id, id)) return null;
+            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
+        };
+        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return null;
+        const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
+            if (entry == null) break index;
+        } else return null;
+        if (self.agent_job_owner_id.load(.acquire) == 0) {
+            self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
+        }
+        return slot;
+    }
+
     fn submitAgentJobPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, kind: AgentJobKind, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !bool {
         const tenant = agentJobTenant(record);
         platform_sync.lockYielding(&self.agent_job_mutex);
         defer self.agent_job_mutex.unlock();
-        if (self.agent_jobs_closing.load(.acquire)) return false;
-        var tenant_passes: usize = 0;
-        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
-            if (std.mem.eql(u8, scheduled.job_id, record.job_id)) return false;
-            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
-        };
-        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return false;
-        const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
-            if (entry == null) break index;
-        } else return false;
-        if (self.agent_job_owner_id.load(.acquire) == 0) {
-            self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
-        }
+        const slot = try self.reserveBackgroundPass(runtime, record.job_id, tenant) orelse return false;
         const work = try self.alloc.create(AgentJobWork);
         errdefer self.alloc.destroy(work);
         const job_id = try self.alloc.dupe(u8, record.job_id);

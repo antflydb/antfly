@@ -168,5 +168,32 @@ func testNativeTenantMigration(t *testing.T, ctx context.Context, c *AntflyClien
 	if raw, err := m.read(ctx, c.NewTransaction(), spec.Target, m.rows[1].dest); err != nil || raw != nil {
 		t.Fatal(raw, err)
 	}
+	// The migration source is private and outside the dispatcher. Once all
+	// owners publish the SELECT-only policy even a direct batch must fail.
+	spec.Source = "migration_docs"
+	spec.SourceID = id(spec.Source)
+	spec.Owners = map[string]TenantMigrationOwner{"legacy": {"alpha", "legacy"}}
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Inserts: map[string]any{"legacy": map[string]any{"enabled": true, "revision": 1}}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	fenced := newPlan()
+	check(fenced.Begin(ctx))
+	check(fenced.Copy(ctx, 1))
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Inserts: map[string]any{"legacy": map[string]any{"enabled": false, "revision": 2}}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	if s := check(fenced.FenceAndSeal(ctx)); !s.Sealed {
+		t.Fatal(s)
+	}
+	if s := check(newPlan().FenceAndSeal(ctx)); !s.Sealed {
+		t.Fatal(s)
+	}
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Deletes: []string{"legacy"}, SyncLevel: SyncLevelWrite}); err == nil {
+		t.Fatal("direct write after source fence")
+	}
+	if row, err := c.LookupKey(ctx, spec.Target, fenced.rows[0].dest); err != nil || row["enabled"] != false || row["account"] != "alpha" {
+		t.Fatal(row, err)
+	}
+	t.Log("tenant_migration write fence and sealed replay verified")
 	t.Log("tenant_migration checkpoint, replay, mirror, tombstones and stale-writer rejection verified")
 }

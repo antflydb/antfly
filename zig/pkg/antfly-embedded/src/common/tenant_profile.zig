@@ -108,6 +108,9 @@ pub const Profile = struct {
         document_api: bool = false,
         document_writes: bool = false,
         sql_writes: bool = false,
+        sql_set_writes: bool = false,
+        server_jobs: bool = false,
+        replica_source: ?u64 = null,
         durable_changes: bool = false,
         search_index: bool = false,
         /// Only the fixed, grant-bound retrieval projection can read this
@@ -142,6 +145,13 @@ pub const Profile = struct {
             for (entry.tenant_column, 0..) |c, j| if (c != '_' and !std.ascii.isLower(c) and !(j > 0 and std.ascii.isDigit(c))) return error.InvalidConfig;
             if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
             if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
+            if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
+            if (entry.server_jobs and (!entry.sql_set_writes or !entry.durable_changes)) return error.InvalidConfig;
+            if (entry.replica_source) |source| {
+                const origin = self.lookup(source) catch return error.InvalidConfig;
+                if (source == entry.table_id or !entry.durable_changes or !origin.durable_changes or origin.replica_source != null or
+                    !std.mem.eql(u8, entry.tenant_column, origin.tenant_column)) return error.InvalidConfig;
+            }
             if ((entry.sql_writes or entry.durable_changes or entry.search_index) and !entry.document_writes) return error.InvalidConfig;
             if (entry.document_writes and (!entry.document_api or self.grants_table_id == null)) return error.InvalidConfig;
             if (entry.audience_scoped and (entry.shared_reference or self.grants_table_id == null)) return error.InvalidConfig;

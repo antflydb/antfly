@@ -25,6 +25,7 @@ const Allocator = std.mem.Allocator;
 const Publication = local.sql_runtime.tenant_retrieval.Publication;
 const Grant = struct {
     publication: ?Publication = null,
+    replicate: bool = false,
     access_digest: []const u8 = "",
     access_expires: i64 = 0,
     enabled: bool,
@@ -37,6 +38,7 @@ pub const Cut = struct {
     grant_key: []const u8 = "",
     grant_digest: ?[32]u8 = null,
     publication: ?Publication = null,
+    replicate: bool = false,
     access_digest: []const u8 = "",
     access_expires: i64 = 0,
     version: u64,
@@ -48,7 +50,7 @@ pub const Cut = struct {
         // Also detect disable + re-enable and revoke + restore at the
         // same application revision while a statement was in flight.
         if (!std.meta.eql(self.grant_digest, next.grant_digest)) return error.Forbidden;
-        if (self.version != next.version or self.revision != next.revision or
+        if (self.replicate != next.replicate or self.version != next.version or self.revision != next.revision or
             !std.mem.eql(u8, self.audience_id, next.audience_id) or
             self.access_expires != next.access_expires or
             !std.mem.eql(u8, self.access_digest, next.access_digest) or
@@ -124,7 +126,7 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
             grant.access_expires <= @divFloor(server.internalAuthRealtimeNs(), std.time.ns_per_s)) return error.Forbidden;
         for (grant.access_digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.Forbidden;
     } else if (grant.access_expires != 0) return error.Forbidden;
-    return .{ .grant_key = key, .grant_digest = found.expected_content_digest, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
+    return .{ .replicate = grant.replicate, .grant_key = key, .grant_digest = found.expected_content_digest, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
 }
 
 pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) ![]const u8 {

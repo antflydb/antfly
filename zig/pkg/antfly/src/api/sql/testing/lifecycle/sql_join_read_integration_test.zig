@@ -520,6 +520,9 @@ const GrantCampaign = struct {
             .{ .key = try grants.keyAlloc(a, "alpha", "basic:tenant-reader"), .value = grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        if (@import("antfly_platform").env.getenv("ANTFLY_TENANT_SDK_PROBE") != null) {
+            try Campaign.seed(ctx, "migration_docs", grant_schema, &.{.{ .key = "legacy", .value = grant }});
+        }
         // Live knowledge authorities are deliberately outside the SQL
         // tenant allowlist. Only the pinned publication can reach them.
         try Campaign.seed(ctx, liveInput, grant_schema, &.{.{ .key = liveKey, .value = try std.json.parseFromSliceLeaky(Json, a, liveRow, .{}) }});
@@ -991,6 +994,33 @@ const DocumentsCampaign = struct {
             .{ .key = try GrantCampaign.grants.keyAlloc(a, "alpha", "basic:tenant-writer"), .value = grant },
         });
         self.grants_id = (try fixture.waitServingSchema(ctx, "tenant_grants", 0)).table_id;
+        try Campaign.seed(ctx, "legacy_docs", schema, &.{.{ .key = "one", .value = grant }});
+        const legacy = (try fixture.waitServingSchema(ctx, "legacy_docs", 0)).table_id;
+        const lifecycle = @import("sql_policy_lifecycle_integration_test.zig");
+        const inspection = try std.fmt.allocPrint(a,
+            \\{{"statement":"SHOW TENANT MIGRATION FENCE $1 ON $2","parameters":["{d}","legacy_docs"]}}
+        , .{legacy});
+        var admin = ctx.*;
+        admin.reader_headers = ctx.admin_headers;
+        try check(&admin, sql, inspection, 200, "unprotected");
+        try lifecycle.command(ctx, ctx.admin_headers, "CREATE POLICY antfly_migration_read_only ON legacy_docs AS PERMISSIVE FOR SELECT TO PUBLIC USING (true)", null);
+        try check(&admin, sql, inspection, 200, "staged");
+        try lifecycle.command(ctx, ctx.admin_headers, "ALTER TABLE legacy_docs ENABLE ROW LEVEL SECURITY", null);
+        _ = try lifecycle.waitPublication(ctx, legacy, .active, 0);
+        try check(&admin, sql, inspection, 200, "fenced");
+        for ([_][]const u8{
+            \\{"inserts":{"one":{"enabled":false}},"sync_level":"write"}
+            ,
+            \\{"inserts":{"two":{"enabled":true}},"sync_level":"write"}
+            ,
+            \\{"deletes":["one"],"sync_level":"write"}
+        }) |change| {
+            var result = try fixture.batch(ctx.alloc, ctx.transport, ctx.admin_headers, ctx.base, "legacy_docs", change);
+            defer result.deinit(ctx.alloc);
+            errdefer std.debug.print("legacy mutation {d} {s}\n", .{ result.status, result.body });
+            try std.testing.expect(result.status >= 400 and result.status < 500);
+        }
+        try check(&admin, "/db/v1/tables/legacy_docs/documents/one", null, 200, "red");
         try self.base.publishTenantPolicy(ctx);
     }
     pub fn afterCatalogDrain(self: *@This()) !void {
@@ -1000,6 +1030,8 @@ const DocumentsCampaign = struct {
         table.document_writes = true;
         table.durable_changes = true;
         table.sql_writes = true;
+        table.sql_set_writes = true;
+        table.server_jobs = true;
         table.search_index = true;
         const a = std.testing.allocator;
         const raw = try std.json.Stringify.valueAlloc(a, .{ .enable_auth = true, .tenant_isolation = .{ .pgwire_reads = true, .grants_table_id = self.grants_id, .tables = .{table} } }, .{});
@@ -1011,7 +1043,7 @@ const DocumentsCampaign = struct {
     fn check(ctx: *fixture.Context, path: []const u8, body: ?[]const u8, status: u16, contains: ?[]const u8) !void {
         var result = try fixture.request(ctx.alloc, ctx.transport, ctx.reader_headers, ctx.base, path, if (body == null) .GET else .POST, body);
         defer result.deinit(ctx.alloc);
-        errdefer std.debug.print("tenant docs {s} expected {d} got {d} {s}\n", .{ path, status, result.status, result.body });
+        errdefer std.debug.print("tenant docs {s} expected {d} got {d} {s} input={?s}\n", .{ path, status, result.status, result.body, body });
         try std.testing.expectEqual(status, result.status);
         if (contains) |value| try std.testing.expect(std.mem.indexOf(u8, result.body, value) != null);
         try std.testing.expect(std.mem.indexOf(u8, result.body, "hidden") == null);
@@ -1085,7 +1117,7 @@ const DocumentsCampaign = struct {
         try check(&reader, search, "{\"indexed\":true,\"text\":\"new\"}", 200, "\"hits\":[]");
         try check(&reader, search, "{\"indexed\":true,\"text\":\"updated\",\"fields\":[\"label\"]}", 200, "updated");
         try check(&writer, sql,
-            \\{"statement":"DELETE FROM tenant_docs"}
+            \\{"statement":"DELETE FROM tenant_grants"}
         , 403, null);
         const remove =
             \\{"statement":"DELETE FROM tenant_docs WHERE _id = 't/YWxwaGE/ZA'"}
@@ -1117,6 +1149,35 @@ const DocumentsCampaign = struct {
         , 403, null);
         try check(&writer, sql, backfill, 200, "\"rows_affected\":1");
         try check(&reader, search, "{\"indexed\":true,\"text\":\"visible\",\"fields\":[\"label\"]}", 200, "visible");
+        try check(&writer, sql,
+            \\{"statement":"INSERT INTO tenant_docs (_id,tenant_id,label,embedding) VALUES ('t/YWxwaGE/dA','alpha','project','[1,0]'),('t/YWxwaGE/dQ','alpha','project','[0,1]') RETURNING label"}
+        , 200, "\"rows_affected\":2");
+        try check(&writer, sql,
+            \\{"statement":"UPDATE tenant_docs SET label = upper(label) WHERE label = $1 RETURNING label","parameters":["project"]}
+        , 200, "PROJECT");
+        try check(&writer, sql,
+            \\{"statement":"DELETE FROM tenant_docs WHERE label = 'PROJECT' RETURNING _id"}
+        , 200, "\"rows_affected\":2");
+        try check(&writer, sql,
+            \\{"statement":"UPDATE tenant_docs SET tenant_id='beta' WHERE label = 'visible' RETURNING label"}
+        , 403, null);
+        const submit =
+            \\{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"campaign","statement":"UPDATE tenant_docs SET label=upper(label) WHERE label=$1","parameters":["missing"]},"tenant_docs"]}
+        ;
+        try check(&reader, sql, submit, 403, null);
+        try check(&writer, sql, submit, 200, "pending");
+        try check(&writer, sql, submit, 409, null);
+        const status =
+            \\{"statement":"TENANT JOB STATUS $1 ON $2","parameters":[{"id":"campaign"},"tenant_docs"]}
+        ;
+        for (0..80) |_| {
+            var result = try fixture.request(ctx.alloc, writer.transport, writer.reader_headers, writer.base, sql, .POST, status);
+            defer result.deinit(ctx.alloc);
+            try std.testing.expectEqual(@as(u16, 200), result.status);
+            if (std.mem.indexOf(u8, result.body, "completed") != null) break;
+            try std.testing.expect(std.mem.indexOf(u8, result.body, "pending") != null);
+            try ctx.io.sleep(.fromMilliseconds(30), .awake);
+        } else return error.TenantJobTimedOut;
         const pg_backend = @import("../../../../pgwire/backend.zig");
         var pg: @import("../../transport/pgwire.zig").Adapter = .{ .server = ctx.metadata.server.owned_public_http_server.? };
         const backend = pg.backend();

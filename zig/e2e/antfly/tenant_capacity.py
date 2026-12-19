@@ -23,6 +23,7 @@ import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
@@ -172,6 +173,41 @@ def qualify(report, *, min_qps=None, max_p99_ms=None, max_retries=None):
         raise RuntimeError("\n".join(failures))
 
 
+def placement_report(endpoints, inventory):
+    """Validate an operator's physical host inventory before generating load."""
+    if not isinstance(inventory, dict) or set(inventory) != {"ingress", "replicas"}:
+        raise ValueError("expected ingress and replicas in the placement file")
+    ingress = inventory["ingress"]
+    groups = inventory["replicas"]
+    if not isinstance(ingress, dict) or set(ingress) != set(endpoints):
+        raise ValueError("placement must cover the exact benchmark endpoints")
+    if not isinstance(groups, dict) or not groups:
+        raise ValueError("missing data replica groups")
+
+    def check(hosts):
+        if (
+            not isinstance(hosts, list)
+            or len(hosts) < 2
+            or any(not isinstance(host, str) or not host.strip() for host in hosts)
+        ):
+            raise ValueError("expected at least two physical host IDs per group")
+        unique = {host.strip().casefold() for host in hosts}
+        if len(unique) != len(hosts):
+            raise ValueError("colocated nodes in placement file")
+        return unique
+
+    ingress_hosts = check(list(ingress.values()))
+    replica_hosts = set()
+    for nodes in groups.values():
+        replica_hosts.update(check(nodes))
+    return {
+        "source": "operator_inventory",
+        "ingress_hosts": len(ingress_hosts),
+        "data_hosts": len(replica_hosts),
+        "replica_groups": len(groups),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -180,6 +216,11 @@ def main():
         action="append",
         required=True,
         help="HTTPS API root including /db/v1, one per host",
+    )
+    parser.add_argument(
+        "--placement",
+        type=Path,
+        help="JSON inventory of ingress and data replica host IDs",
     )
     parser.add_argument("--clients", type=int, default=6)
     parser.add_argument("--tenants", type=int, default=10000)
@@ -209,6 +250,16 @@ def main():
         hosts.add(uri.hostname)
     if len(hosts) < 2 or len(hosts) != len(args.endpoints):
         parser.error("supply at least two distinct hostnames")
+    if args.placement:
+        try:
+            placement = placement_report(
+                args.endpoints, json.loads(args.placement.read_text())
+            )
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+    else:
+        placement = {"source": "unverified"}
+    print("tenant_placement", json.dumps(placement), flush=True)
     secret = os.environ.get("ANTFLY_TENANT_CAPACITY_SECRET", "").encode()
     if len(secret) < 32 or not args.issuer:
         parser.error(

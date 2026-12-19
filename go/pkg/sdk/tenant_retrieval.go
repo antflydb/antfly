@@ -31,6 +31,9 @@ import (
 // Bump Revision whenever the audience changes. Withdrawn removes individual
 // evidence IDs from this principal's index before resolution or traversal.
 type TenantGrant struct {
+	// Replicate authorizes an unfiltered local writer to sync and cut over
+	// configured replicas. Only grant this to a dedicated migration worker.
+	Replicate bool `json:"replicate,omitempty"`
 	// Both fields are required for a contribution-scoped publication.
 	AccessDigest  string             `json:"access_digest,omitempty"`
 	AccessExpires int64              `json:"access_expires,omitempty"`

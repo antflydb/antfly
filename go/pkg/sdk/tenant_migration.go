@@ -124,6 +124,9 @@ func (m *TenantMigration) verifyTables(ctx context.Context) error {
 }
 
 func observeMigrationKey(tx *Transaction, table, key string, version uint64) {
+	if tx == nil {
+		return
+	} // Source already frozen by owner policy.
 	tx.readSet = append(tx.readSet, oapi.TransactionReadItem{Table: table, Key: key, Version: strconv.FormatUint(version, 10)})
 }
 
@@ -405,6 +408,92 @@ func (m *TenantMigration) Seal(ctx context.Context) (TenantMigrationProgress, er
 	return m.commit(ctx, tx, s, map[string]BatchRequest{})
 }
 
+// SourceFence returns the publication state for a dedicated, previously
+// unprotected document source. Other policy sets are never accepted.
+func (m *TenantMigration) SourceFence(ctx context.Context) (string, error) {
+	id, _ := json.Marshal(strconv.FormatUint(m.spec.SourceID, 10))
+	name, _ := json.Marshal(m.spec.Source)
+	res, err := m.client.ExecuteSQL(ctx, SQLRequest{Statement: "SHOW TENANT MIGRATION FENCE $1 ON $2", Parameters: []json.RawMessage{id, name}})
+	if err != nil {
+		return "", err
+	}
+	var status string
+	if len(res.Columns) != 1 || res.Columns[0].Name != "migration_fence" || len(res.Rows) != 1 || len(res.Rows[0]) != 1 || json.Unmarshal(res.Rows[0][0], &status) != nil {
+		return "", errors.New("invalid source fence result")
+	}
+	switch status {
+	case "unprotected", "staged", "installing", "fenced":
+		return status, nil
+	default:
+		return "", errors.New("unknown source fence state")
+	}
+}
+
+// FenceAndSeal makes the *entire* source read-only, including keys outside
+// the manifest. Use a dedicated private table with no existing policies.
+// Keep the manifest complete, the target private and concurrent DDL disabled.
+// The policy remains installed after errors. Retry with the same plan to
+// resume an interrupted publication or restart the final reconciliation.
+func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProgress, error) {
+	s, err := m.Progress(ctx)
+	if err != nil {
+		return s, err
+	}
+	if s.Next != len(m.rows) {
+		return s, errors.New("finish copying before fencing the source")
+	}
+	source := `"` + m.spec.Source + `"`
+	for {
+		status, err := m.SourceFence(ctx)
+		if err != nil {
+			return s, err
+		}
+		if s.Sealed {
+			if status != "fenced" {
+				return s, errors.New("sealed migration has no verified source fence")
+			}
+			return s, nil
+		}
+		var ddl string
+		switch status {
+		case "unprotected":
+			ddl = "CREATE POLICY antfly_migration_read_only ON " + source + " AS PERMISSIVE FOR SELECT TO PUBLIC USING (true)"
+		case "staged":
+			ddl = "ALTER TABLE " + source + " ENABLE ROW LEVEL SECURITY"
+		case "installing":
+			select {
+			case <-ctx.Done():
+				return s, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+			continue
+		case "fenced":
+			for start := 0; start < len(m.rows); start += 128 {
+				if start != 0 {
+					current, err := m.SourceFence(ctx)
+					if err != nil {
+						return s, err
+					}
+					if current != "fenced" {
+						return s, errors.New("source fence changed")
+					}
+				}
+				end := min(start+128, len(m.rows))
+				s, err = m.reconcile(ctx, start, end, end == len(m.rows), true)
+				if err != nil {
+					return s, err
+				}
+			}
+			return s, nil
+		default:
+			return s, errors.New("unrecognized source fence")
+		}
+		if _, err = m.client.ExecuteSQL(ctx, SQLRequest{Statement: ddl}); err != nil {
+			return s, err
+		}
+	}
+}
+
 // ReconcileAndSeal repairs the target after an online copy with legacy
 // writers. Stop and drain direct source writes before calling and keep the
 // source fenced. Participating Write and Delete continue to use the same
@@ -413,7 +502,7 @@ func (m *TenantMigration) Seal(ctx context.Context) (TenantMigrationProgress, er
 func (m *TenantMigration) ReconcileAndSeal(ctx context.Context) (TenantMigrationProgress, error) {
 	for start := 0; ; start += 128 {
 		end := min(start+128, len(m.rows))
-		s, err := m.reconcile(ctx, start, end, end == len(m.rows))
+		s, err := m.reconcile(ctx, start, end, end == len(m.rows), false)
 		if err != nil || s.Sealed {
 			return s, err
 		}
@@ -427,10 +516,10 @@ func (m *TenantMigration) Reconcile(ctx context.Context, start, limit int) (Tena
 	if start < 0 || start >= len(m.rows) || limit < 1 || limit > 128 {
 		return TenantMigrationProgress{}, errors.New("invalid reconciliation range")
 	}
-	return m.reconcile(ctx, start, min(start+limit, len(m.rows)), false)
+	return m.reconcile(ctx, start, min(start+limit, len(m.rows)), false, false)
 }
 
-func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal bool) (TenantMigrationProgress, error) {
+func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal, fenced bool) (TenantMigrationProgress, error) {
 	tx := m.client.NewTransaction()
 	s, err := m.state(ctx, tx)
 	if err != nil {
@@ -442,9 +531,17 @@ func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal bo
 	if end > s.Next {
 		return TenantMigrationProgress{}, errors.New("range has not been copied")
 	}
+	// The SELECT-only owner rejects even a predicate-only participant
+	// in a public write transaction. In this mode the published policy
+	// freezes the source. Keep destination and checkpoint predicates in
+	// the commit and verify the freeze on both sides of the reads.
+	observations := tx
+	if fenced {
+		observations = nil
+	}
 	next := BatchRequest{Inserts: map[string]any{}, SyncLevel: SyncLevelWrite}
 	for _, row := range m.rows[start:end] {
-		source, err := m.read(ctx, tx, m.spec.Source, row.key)
+		source, err := m.read(ctx, observations, m.spec.Source, row.key)
 		if err != nil {
 			return TenantMigrationProgress{}, err
 		}
@@ -469,6 +566,15 @@ func (m *TenantMigration) reconcile(ctx context.Context, start, end int, seal bo
 	writes := map[string]BatchRequest{}
 	if len(next.Inserts)+len(next.Deletes) > 0 {
 		writes[m.spec.Target] = next
+	}
+	if fenced {
+		status, err := m.SourceFence(ctx)
+		if err != nil {
+			return s, err
+		}
+		if status != "fenced" {
+			return s, errors.New("source fence changed during reconciliation")
+		}
 	}
 	s.Sealed = seal
 	return m.commit(ctx, tx, s, writes)

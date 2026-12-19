@@ -26,6 +26,26 @@ import (
 	"testing"
 )
 
+func TestSQLAcceptedNeedsCommittedOutcome(t *testing.T) {
+	for _, outcome := range []string{"committed_pending", "committed_repair_required", "", "unknown"} {
+		body := `{"columns":[],"rows":[],"command_tag":"DDL PENDING","mutation_outcome":"` + outcome + `"}`
+		response := func() *http.Response {
+			return &http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader(body))}
+		}
+		result, err := parseSQLResponse(response())
+		if outcome == "committed_pending" || outcome == "committed_repair_required" {
+			if err != nil || string(result.MutationOutcome) != outcome {
+				t.Fatal(outcome, result, err)
+			}
+		} else if err == nil {
+			t.Fatalf("accepted unknown outcome %q", outcome)
+		}
+		if _, err := readSQLResourceResponse(response()); err == nil {
+			t.Fatal("accepted pending as a resource")
+		}
+	}
+}
+
 func TestSQLCatalogRecoveryRetainsUnknownReceiptAndNeverReplays(t *testing.T) {
 	const token = "opaque-retained-operation"
 	const receipt = `{"kind":"sequence","operation":"create","database":"postgres","namespace":"public","name":"counter","state":"unknown","recovery_token":"` + token + `","diagnostic":{"code":"40003","message":"observe only","retryable":false}}`

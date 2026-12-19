@@ -668,7 +668,7 @@ pub const Adapter = struct {
     /// arena belongs to the HTTP operation, never to the plan cache.
     pub const TenantPolicies = struct {
         const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
-        const Cut = struct { generation: u64, epoch: u64, schema: u32 };
+        const Cut = struct { generation: u64, epoch: u64, schema: u32, whole_tenant: bool = false };
         allocator: std.mem.Allocator,
         cuts: std.AutoHashMapUnmanaged(u64, Cut) = .empty,
 
@@ -2102,14 +2102,24 @@ pub const Adapter = struct {
         if (snapshot.table_id != table.id or snapshot.schema_version != table.schema_version or
             !std.mem.eql(u8, snapshot.principal, caller) or !std.mem.eql(u8, database, snapshot.database)) return error.Forbidden;
         try classification.requireServing(snapshot.policy_generation, snapshot.catalog_epoch);
+        // Replication treats missing keys as tombstones. Require evidence
+        // of complete visibility on both sides before permitting that use.
+        var boundary = false;
+        var allows_all = false;
+        var filtered = false;
         for (snapshot.records) |record| {
-            if (record.table_id != table.id or !record.isTenantBoundaryOn(ordinal, table.storage_mode == .document, classification.tenant_column)) continue;
-            if (self.tenant_policies) |cuts| {
-                try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version });
-            } else if (classification.follow_policy) return error.Forbidden;
-            return;
+            if (record.table_id != table.id) return error.Forbidden;
+            if (record.isTenantBoundaryOn(ordinal, table.storage_mode == .document, classification.tenant_column)) {
+                boundary = true;
+                continue;
+            }
+            if (!record.commands.select) continue;
+            if (!record.permissive) filtered = true else if (record.roles.len == 1 and std.mem.eql(u8, record.roles[0], "PUBLIC") and @import("../catalog/tenant_fence.zig").unconditional(record.using)) allows_all = true;
         }
-        return error.Forbidden;
+        if (!boundary) return error.Forbidden;
+        if (self.tenant_policies) |cuts| {
+            try cuts.record(table.id, .{ .generation = snapshot.policy_generation, .epoch = snapshot.catalog_epoch, .schema = snapshot.schema_version, .whole_tenant = allows_all and !filtered });
+        } else if (classification.follow_policy) return error.Forbidden;
     }
 
     fn bindResolvedTableImpl(self: *Adapter, alloc: std.mem.Allocator, target: system_catalog.Target, table: system_catalog.ResolvedTable, revision: u64, action: catalog.Action, capture_prepared: bool) !catalog.Table {
@@ -4487,6 +4497,21 @@ pub const Adapter = struct {
             self.allocator.destroy(self);
         }
     };
+
+    // The document dispatcher has no general SQL transaction or session.
+    // Normalize RETURNING images with the pinned schema. The data owner
+    // still verifies every statement intent and both row policy images.
+    pub fn prepareTenantDocuments(self: *Adapter, alloc: std.mem.Allocator, table: catalog.Table, input: []const catalog.Mutation) ![]const catalog.Mutation {
+        if (table.storage_mode != .document or table.has_triggers or table.read_authority != null or self.tenant_policies == null) return error.Forbidden;
+        for (table.columns) |column| if (column.sequence_default != null) return error.Forbidden;
+        try self.verify(alloc, table);
+        try self.requireUnprotectedMutation(alloc, table);
+        var preparation: MutationPreparation = .{ .adapter = self, .table = table, .allocator = alloc };
+        preparation.validator = try self.server.sql_schema_cache.pinValidator(self.server.sqlPlanCacheIo(), alloc, table.schema_json);
+        defer preparation.validator.?.deinit();
+        if (preparation.validator.?.validator().schema.version != table.schema_version) return error.CatalogGenerationChanged;
+        return preparation.normalizeLocal(alloc, input, false);
+    }
 
     fn openMutationPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, key: []const u8, require_visible: bool) !catalog.MutationPreparation {
         return openMutationPreparationWithVisibility(ptr, alloc, table, key, require_visible);

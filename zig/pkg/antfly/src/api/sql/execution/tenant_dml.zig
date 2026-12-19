@@ -51,7 +51,32 @@ fn add(a: A, doc: *Json, name: S, value: Json) !void {
 }
 
 pub const Plan = struct { route: docs.Route, body: S };
-pub fn plan(a: A, sql: local.sql_compiler.Compiled, params: []const Json) !Plan {
+pub fn plan(a: A, sql: *const local.sql_compiler.Compiled, params: []const Json) !Plan {
+    if (params.len != sql.parameter_count) return error.InvalidSqlParameters;
+    return point(a, sql.*, params) catch |err| switch (err) {
+        error.Forbidden => try general(sql, params),
+        else => return err,
+    };
+}
+
+pub fn general(sql: *const local.sql_compiler.Compiled, params: []const Json) !Plan {
+    const name = switch (sql.statement) {
+        .insert => |i| if (i.conflict != null) return error.Forbidden else i.table,
+        .update => |u| u.table,
+        .delete => |d| d.table,
+        else => return error.Forbidden,
+    };
+    if (!std.mem.eql(u8, name.database orelse "default", "default") or !std.mem.eql(u8, name.namespace orelse "public", "public") or sql.uses_sequences or sql.uses_advisory) return error.Forbidden;
+    const op: docs.Operation = switch (sql.statement) {
+        .insert => .insert,
+        .update => .update,
+        .delete => .delete,
+        else => unreachable,
+    };
+    return .{ .route = .{ .table = name.table, .op = op, .program = sql, .params = params }, .body = "" };
+}
+
+fn point(a: A, sql: local.sql_compiler.Compiled, params: []const Json) !Plan {
     if (params.len != sql.parameter_count) return error.InvalidSqlParameters;
     var doc: Json = .{ .object = .empty };
     var id: ?S = null;
