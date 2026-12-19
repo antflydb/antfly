@@ -64,6 +64,18 @@ validation as separate gates.
 
 ## Release evidence and remaining cases
 
+- December 18, main `e87d4ac809`. All 8 tests passed without leaks in
+  `zig build antfly-statement-frontier-test -Dstrip=true -j1`. Reject
+  cold activation snapshots with a hole, overlap, stale generation or
+  mismatched route membership even when the range digest matches.
+- December 18, main `97b675e510`. Before the fix, replaying a split
+  with a changed parent index and identical clock succeeded. Afterward
+  `zig build antfly-statement-apply-test antfly-api-ranked-cohort-test -Dstrip=true -j1`
+  passed 8 storage and 62 query/contract tests without leaks. Check
+  exact parent identity on retry and read-only recovery, including
+  retained merge after reopen. Online cutover remains blocked until
+  the drained source seal, final copied sequence and all installed
+  successor receipts are committed under one transition attempt.
 - December 18, main `9b210aa75b` (runtime `4531501e02`). Run the
   activated fixture with `-k distributed-120000`,
   `ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1 ANTFLY_HOURLY_BATCHES=400 ANTFLY_STATEMENT_PHASES=1`.
