@@ -3485,14 +3485,31 @@ export class AntflyClient {
      * @param key - Key of the record to lookup
      * @param options - Optional parameters
      * @param options.fields - Comma-separated list of fields to include (e.g., "title,author,metadata.tags")
+     * @param options.decrypt - Request authorized protected fields on a managed document table.
+     * Omit fields to request all protected fields allowed by the caller's roles.
      */
-    lookup: async (tableName: string, key: string, options?: { fields?: string }) => {
+    lookup: async (
+      tableName: string,
+      key: string,
+      options?: { fields?: string; decrypt?: boolean }
+    ) => {
+      const fields = options?.fields;
+      const decrypt = options?.decrypt === true;
+      if (
+        decrypt &&
+        fields !== undefined &&
+        (typeof fields !== "string" || fields.split(",").some((path) => !path.trim()))
+      ) {
+        throw new TypeError("Decrypted lookups require nonempty field paths");
+      }
+      const query =
+        fields || decrypt ? { ...(fields && { fields }), ...(decrypt && { decrypt }) } : undefined;
       const { data, error, response } = await this.client.GET(
         "/db/v1/tables/{tableName}/documents/{key}",
         {
           params: {
             path: { tableName, key },
-            query: options?.fields ? { fields: options.fields } : undefined,
+            query,
           },
         }
       );

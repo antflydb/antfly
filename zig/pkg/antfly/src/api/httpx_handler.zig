@@ -14510,7 +14510,8 @@ pub const AntflyApiHandler = struct {
         try ctx.setHeader("cache-control", "private, no-store");
         const user = identity orelse return textResponse(ctx, 403, "managed document authentication required");
         const query = ctx.request.uri.query orelse "";
-        var options = http_route_helpers.parseLookupOptions(a, query) catch |err| switch (err) {
+        var options = http_route_helpers.parseLookupView(a, query, decrypt) catch |err| switch (err) {
+            error.InvalidArgument, error.InvalidLookupProjection => return textResponse(ctx, 400, "invalid or repeated field projection"),
             error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid artifact_view: expected descriptive or seed"),
             else => return err,
         };
@@ -25179,14 +25180,18 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         try std.testing.expectEqual(@as(u16, 403), response.status.code);
         try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
     }
-    for ([_][]const u8{ "?decrypt", "?decrypt=True", "?decrypt=%GG", "?decrypt=true&decr%79pt=false" }) |query| {
+    for ([_][]const u8{
+        "?decrypt",               "?decrypt=True",                         "?decrypt=%GG",                                "?decrypt=true&decr%79pt=false",
+        "?decrypt=true&fields=",  "?decrypt=true&fields",                  "?decrypt=true&fields=title&fie%6Cds=details", "?decrypt=true&fields=title%2C",
+        "?decrypt=true&fields=-", "?decrypt=true&fields=details..private", "?decrypt=true&fields=%GG",                    "?decrypt=true&fields=title%2C%20-details",
+    }) |query| {
         var response = try Fixture.lookup(&handler, authorization, query);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 400), response.status.code);
     }
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try auth.manager.addRoleToUser("clinician", "clinical");
-    for ([_][]const u8{ "?fields=title%2Cdetails.private", "?fields=title%2Cdetails.private&decrypt=false", "?fields=title%2Cdetails.private&decrypt=%74rue" }, 0..) |query, i| {
+    for ([_][]const u8{ "?fields=title%2Cdetails.private", "?fields=title%2Cdetails.private&decrypt=false", "?fie%6Cds=title%2Cdetails.private&decrypt=%74rue" }, 0..) |query, i| {
         var response = try Fixture.lookup(&handler, authorization, query);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 200), response.status.code);

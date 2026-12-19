@@ -128,6 +128,13 @@ await client.tables.batch('products', {
 // Lookup a specific key
 const record = await client.tables.lookup('products', 'product:123');
 
+// Managed documents redact protected fields by default. Omitting fields
+// with decrypt enabled requests all fields your roles permit.
+const projected = await client.tables.lookup('records', 'row-1', {
+  fields: 'patient.*,-patient.notes',
+  decrypt: true,
+});
+
 // Backup and restore
 await client.tables.backup('products', {
   backup_id: 'backup-001',

@@ -583,6 +583,7 @@ const LookupOptions = struct {
     table_name: ?[]const u8 = null,
     key: ?[]const u8 = null,
     read_consistency: ?[]const u8 = null,
+    fields: ?[]const u8 = null,
     decrypt: bool = false,
 };
 
@@ -590,6 +591,7 @@ const LookupParseIssue = union(enum) {
     missing_value: []const u8,
     duplicate: []const u8,
     unknown: []const u8,
+    invalid_fields,
     invalid_read_consistency: []const u8,
 };
 
@@ -612,6 +614,16 @@ fn parseLookupOptions(iterator: std.process.Args.Iterator) LookupParseResult {
                 return .{ .issue = .{ .invalid_read_consistency = value } };
             }
             options.read_consistency = value;
+        } else if (std.mem.eql(u8, arg, "--fields")) {
+            if (options.fields != null) return .{ .issue = .{ .duplicate = arg } };
+            const fields = args.next() orelse return .{ .issue = .{ .missing_value = arg } };
+            var paths = std.mem.splitScalar(u8, fields, ',');
+            while (paths.next()) |path| {
+                if (std.mem.trim(u8, path, " \t\r\n").len != path.len or path.len == 0 or
+                    std.mem.eql(u8, path, "-") or std.mem.startsWith(u8, path, "--"))
+                    return .{ .issue = .invalid_fields };
+            }
+            options.fields = fields;
         } else if (std.mem.eql(u8, arg, "--decrypt")) {
             if (options.decrypt) return .{ .issue = .{ .duplicate = arg } };
             options.decrypt = true;
@@ -627,6 +639,7 @@ fn fatalLookupParseIssue(issue: LookupParseIssue) noreturn {
         .missing_value => |flag| cli.argumentError("{s} requires a value", .{flag}),
         .duplicate => |flag| cli.argumentError("{s} may only be provided once", .{flag}),
         .unknown => |flag| cli.argumentError("unknown lookup option: {s}", .{flag}),
+        .invalid_fields => cli.argumentError("--fields requires comma-separated paths without surrounding spaces", .{}),
         .invalid_read_consistency => |value| cli.argumentError("invalid --read-consistency {s}; expected read_index or stale", .{value}),
     }
 }
@@ -640,7 +653,7 @@ pub fn lookup(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.A
     const tbl = options.table_name orelse cli.argumentError("--table is required", .{});
     const k = options.key orelse cli.argumentError("--key is required", .{});
 
-    var resp = try client.lookupKey(tbl, k, .{ .consistency = options.read_consistency, .decrypt = if (options.decrypt) "true" else null });
+    var resp = try client.lookupKey(tbl, k, .{ .fields = options.fields, .consistency = options.read_consistency, .decrypt = if (options.decrypt) "true" else null });
     defer resp.deinit();
     cli.expectHttpSuccess(resp);
     cli.output.context = .{ .scope = .lookup, .execution = .complete };
@@ -669,11 +682,18 @@ fn writeQueryResult(allocator: std.mem.Allocator, io: std.Io, value: antfly_clie
 }
 
 test "lookup parser accepts read consistency and decryption and rejects invalid options" {
-    var valid_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--read-consistency", "stale", "--decrypt" };
+    var valid_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--read-consistency", "stale", "--decrypt", "--fields", "patient.*,-patient.notes" };
     const valid = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = valid_argv[0..] }));
     try std.testing.expectEqualStrings("doc:a", valid.value.key.?);
     try std.testing.expectEqualStrings("stale", valid.value.read_consistency.?);
     try std.testing.expect(valid.value.decrypt);
+    try std.testing.expectEqualStrings("patient.*,-patient.notes", valid.value.fields.?);
+    for ([_][*:0]const u8{ "", "title,", "title, -notes", "--decrypt", "-" }) |bad| {
+        var argv = [_][*:0]const u8{ "--fields", bad };
+        try std.testing.expect(parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = argv[0..] })).issue == .invalid_fields);
+    }
+    var repeated = [_][*:0]const u8{ "--fields", "title", "--fields", "notes" };
+    try std.testing.expectEqualStrings("--fields", parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = repeated[0..] })).issue.duplicate);
 
     var unknown_argv = [_][*:0]const u8{ "--table", "docs", "--key", "doc:a", "--typo" };
     const unknown = parseLookupOptions(std.process.Args.Iterator.init(.{ .vector = unknown_argv[0..] }));

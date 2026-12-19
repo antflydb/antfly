@@ -1940,14 +1940,31 @@ class AntflyClient:
             query_table=table,
         )
 
-    def get(self, table: str, key: str, *, fields: list[str] | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _lookup_params(fields: list[str] | None, decrypt: bool) -> dict[str, str]:
+        if not isinstance(decrypt, bool):
+            raise TypeError("decrypt must be a boolean")
+        params = {"consistency": "read_index"}
+        if decrypt:
+            params["decrypt"] = "true"
+        if fields is not None:
+            if decrypt and (
+                not isinstance(fields, list) or not fields or any(not field.strip() or "," in field for field in fields)
+            ):
+                raise ValueError("decrypted lookups require one nonempty path per field")
+            params["fields"] = ",".join(fields)
+        return params
+
+    def get(self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False) -> dict[str, Any]:
         """
         Get a single record by key.
 
         Args:
             table: Table name
             key: Record key
-            fields: Optional projection; ``["_embeddings"]`` includes persisted vectors.
+            fields: Optional projection with one path per list entry.
+            decrypt: Request authorized protected fields on managed document tables.
+                Omitting fields requests every protected field allowed by your roles.
 
         Returns:
             Record data
@@ -1958,16 +1975,18 @@ class AntflyClient:
         return self._request(
             "GET",
             f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params={"consistency": "read_index", **({"fields": ",".join(fields)} if fields is not None else {})},
+            params=self._lookup_params(fields, decrypt),
         )
 
-    def get_with_version(self, table: str, key: str) -> tuple[dict[str, Any], str]:
+    def get_with_version(
+        self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False
+    ) -> tuple[dict[str, Any], str]:
         """Read a document and its exact OCC version token without coercion."""
         headers: dict[str, str] = {}
         body = self._request(
             "GET",
             f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params={"consistency": "read_index"},
+            params=self._lookup_params(fields, decrypt),
             _response_headers=headers,
         )
         version = headers.get("x-antfly-version")

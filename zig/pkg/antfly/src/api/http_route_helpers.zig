@@ -207,6 +207,10 @@ pub fn parseLookupDecrypt(alloc: std.mem.Allocator, query: []const u8) !bool {
 }
 
 pub fn parseLookupOptions(alloc: std.mem.Allocator, query: []const u8) !OwnedLookupOptions {
+    return parseLookupView(alloc, query, false);
+}
+
+pub fn parseLookupView(alloc: std.mem.Allocator, query: []const u8, decrypt: bool) !OwnedLookupOptions {
     if (query.len == 0) return .{};
     // `artifact_view=seed` renders selected `_artifacts`/`_chunks` in their
     // seed write shapes; any other value is rejected rather than ignored.
@@ -216,11 +220,32 @@ pub fn parseLookupOptions(alloc: std.mem.Allocator, query: []const u8) !OwnedLoo
         if (!std.mem.startsWith(u8, part, "artifact_view=")) continue;
         artifact_view = @import("antfly_local_sources").storage_db_types.ArtifactView.parse(part["artifact_view=".len..]) orelse return error.InvalidQueryRequest;
     }
+    // A missing projection authorizes all readable leaves. Never collapse
+    // an ambiguous or explicitly empty decrypted selection into that case.
+    var projection: ?[]const u8 = null;
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |part| {
-        if (!std.mem.startsWith(u8, part, "fields=")) continue;
-        const raw_fields = part["fields=".len..];
-        if (raw_fields.len == 0) return .{ .opts = .{ .artifact_view = artifact_view } };
+        const sep = std.mem.indexOfScalar(u8, part, '=') orelse part.len;
+        const name = part[0..sep];
+        if (!std.mem.eql(u8, name, "fields")) {
+            if (!decrypt or std.mem.indexOfScalar(u8, name, '%') == null) continue;
+            const decoded = try decodePercentEncodedPathComponentAlloc(alloc, name);
+            defer alloc.free(decoded);
+            if (!std.mem.eql(u8, decoded, "fields")) continue;
+        }
+        if (sep == part.len) {
+            if (decrypt) return error.InvalidLookupProjection;
+            continue;
+        }
+        if (projection != null) return error.InvalidLookupProjection;
+        projection = part[sep + 1 ..];
+        if (!decrypt) break;
+    }
+    if (projection) |raw_fields| {
+        if (raw_fields.len == 0) {
+            if (decrypt) return error.InvalidLookupProjection;
+            return .{ .opts = .{ .artifact_view = artifact_view } };
+        }
         const decoded_fields = try decodePercentEncodedPathComponentAlloc(alloc, raw_fields);
         defer alloc.free(decoded_fields);
         var field_count: usize = 1;
@@ -235,6 +260,14 @@ pub fn parseLookupOptions(alloc: std.mem.Allocator, query: []const u8) !OwnedLoo
         }
         var field_it = std.mem.splitScalar(u8, decoded_fields, ',');
         while (field_it.next()) |field| {
+            if (decrypt) {
+                const path = if (std.mem.startsWith(u8, field, "-")) field[1..] else field;
+                var parts = std.mem.splitScalar(u8, path, '.');
+                while (parts.next()) |component| {
+                    if (component.len == 0 or std.mem.trim(u8, component, " \t\r\n+").len != component.len)
+                        return error.InvalidLookupProjection;
+                }
+            }
             fields[field_index] = try alloc.dupe(u8, field);
             field_index += 1;
         }

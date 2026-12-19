@@ -178,6 +178,22 @@ retention is bounded across targets. Explicitly tighter transport settings remai
 in effect, and supplied HTTP transports keep their original settings and owner.
 The connection-pool policy adds no operation retry.
 
+## Managed document lookups
+
+`LookupKey` redacts protected fields. To request selected fields, pass the
+projection and decryption opt-in together on the document client.
+
+```go
+doc, version, err := client.Antfly().LookupKeyWithVersionAndOptions(ctx, "records", "row-1", sdk.LookupKeyParams{
+    Fields: "patient.*,-patient.notes",
+    Decrypt: true,
+})
+```
+
+Use `LookupKeyWithOptions` if you do not need the version. An empty
+`Fields` string requests every field your roles permit. A projected document
+can omit values required for a full replacement.
+
 ## Internal cluster administration
 
 Use `NewInternalClientWithAdmission` for explicit limits or to share an existing

@@ -268,6 +268,12 @@ persisted vectors, and `get_with_version()` returns the document and exact OCC
 version token. Ordered pagination must replay the response's `remote_snapshot`
 alongside `search_after`; `query()` exposes both.
 
+Managed document lookups redact protected fields by default. Use
+`client.get("records", "row-1", fields=["patient.*", "-patient.notes"], decrypt=True)`
+to request authorized patient fields except notes. `get_with_version()`
+takes the same options. Omitting `fields` with `decrypt=True` requests
+every field your roles permit. Pass each path as a separate list entry.
+
 `embed()`, `rerank()`, and `models()` provide bounded public inference JSON
 access. `request()` is the public authenticated transport for other `/db/v1/`
 and `/ai/v1/` operations. Use `close()` or a context manager to release the

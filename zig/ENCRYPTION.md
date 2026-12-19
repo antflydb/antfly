@@ -7087,6 +7087,19 @@ decrypted, even when a single role covers several fields. For example,
 still needs a matching decrypt role even if the projection selects only
 public fields.
 
+The CLI accepts the same projection on both default and namespaced
+lookups. Quote wildcard patterns to keep the shell from expanding them.
+
+```sh
+antfly lookup --table records --key row-1 --decrypt --fields 'patient.*,-patient.notes'
+```
+
+The [Go](../go/pkg/sdk/README.md#managed-document-lookups),
+[Python](../py/packages/sdk/README.md) and [TypeScript](../ts/packages/sdk/README.md)
+HTTP clients also support projected decryption. Omitting `fields` requests
+every authorized leaf. A decrypted HTTP lookup rejects repeated or empty
+`fields` parameters and empty path components before grant issuance.
+
 Projected grants share the 16 KiB signed token limit. Older strict
 decoders reject the additional claim, so upgrade data owners before
 enabling projected reads on coordinators. A rejected projection never
