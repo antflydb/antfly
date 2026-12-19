@@ -186,11 +186,8 @@ test "QAT identity STE gives FP32 factor gradients and simulated input gradient"
 }
 
 const ref = @import("qat_codec.zig");
-pub const Precision = ref.Precision;
 pub const Format = ref.Format;
 pub const GraphSchedule = ref.GraphSchedule;
-pub const Schedule = ref.Schedule;
-pub const roundTrip = ref.roundTrip;
 
 test "QAT Q4_K merged bytes match GGUF weighted fit and reject crossing rows" {
     const alloc = std.testing.allocator;

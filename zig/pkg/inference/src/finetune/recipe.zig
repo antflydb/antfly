@@ -6884,10 +6884,7 @@ fn checkGemmaQat(format: @import("qat_codec.zig").Format) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const root = if (if (format == .q8_0) @import("antfly_platform").env.getenv("ANTFLY_QAT_FIXTURE_DIR") else null) |path| blk: {
-        try std.Io.Dir.cwd().createDir(io, path, .default_dir);
-        break :blk try std.Io.Dir.cwd().realPathFileAlloc(io, path, a);
-    } else try tmp.dir.realPathFileAlloc(io, ".", a);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     const model = try std.fs.path.join(a, &.{ root, "model" });
     const config_text =
         \\{"model_type":"gemma4_text","hidden_size":32,"num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"attention_head_dim":8,"intermediate_size":64,"max_position_embeddings":32,"rope_theta":10000.0,"rms_norm_eps":1e-6,"tie_word_embeddings":true,"vocab_size":64}
@@ -6940,7 +6937,6 @@ fn checkGemmaQat(format: @import("qat_codec.zig").Format) !void {
         try std.testing.expectEqual(2 * updates[i], obj.get("training_tensor_simulations").?.integer);
         try std.testing.expect(obj.get("max_grad_norm").?.float > 0);
         try std.testing.expectEqual(updates[i], obj.get("new_qat_updates").?.integer);
-        if (i < 2) std.debug.print("QAT {s} report {s} {s}\n", .{ tag, root, try std.json.Stringify.valueAlloc(a, .{ .dense = obj.get("floating").?, .gguf = obj.get("gguf").?, .training_seconds = obj.get("training_seconds").?, .peak_rss = obj.get("peak_process_rss_bytes").? }, .{}) });
     }
     for ([_][]const u8{ "adapter/adapter_model.safetensors", "training_state.safetensors", "gguf/model.gguf" }) |suffix| {
         const full = try sha256FileAlloc(a, io, try std.fs.path.join(a, &.{ root, "qat", suffix }));

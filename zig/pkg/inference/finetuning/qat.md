@@ -94,11 +94,6 @@ output directory. The staged PEFT export contains `model/qat/projections.gguf`
 and the digest in `model/antfly_gliner25_training.json`. A PEFT-only reader
 still uses floating-point factors.
 
-Run `TRAIN_GLINER25=/path/to/train-gliner25 bash scripts/test_gliner25_qat.sh /models/gliner25-base .zig-cache/gliner25-qat`
-from the package with a new work directory. The test needs Bash, jq and
-sha256sum. It checks both formats and exact Q4_K resume after the first
-of two accumulated microbatches.
-
 ## Shared native trainer
 
 Pass `.qat = .{ .schedule = .{ .format = .q8_0, .start_step = 1 } }` to
@@ -144,64 +139,15 @@ cannot publish a QAT export.
 
 ## Reproduce the checks
 
+Run from `zig/pkg/inference`. The first command exercises CPU paths and
+skips GPU-only tests. The second requires a working CUDA device.
+
 ```sh
 zig build test-qat -Dcuda=false -Dmetal=false -Doptimize=Debug --summary all
+ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-qat -Dcuda=true -Dmetal=false -Doptimize=Debug --summary all
 ```
 
-Set `QAT_FORMAT=q4_k` when running `scripts/test_gliner2_qat.sh` to exercise
-the alternate encoder.
-
-## Single-device checks on GB10
-
-The original GLiNER2.5 base checkpoint completed four microbatches and two
-optimizer steps on the checked-in small training records for each format.
-One query projection produced 626,816 bytes of Q8_0 GGUF or 331,904 bytes
-of Q4_K GGUF including the header. Resuming Q4_K after one microbatch
-reproduced the adapter, packed projection and checkpoint byte for byte.
-
-Qwen4-35B-A3B-NVFP4 reused validated frozen features for eight supervised
-tokens. A three-step run with batch two, rank four and one warm-up update
-moved training NLL from 3.35514 to 3.33976. Resuming at step two reproduced
-the adapter, optimizer state and Q8_0 overlay byte for byte. Changing the
-start step from one to zero rejected the checkpoint. The native Qwen4
-merger reproduced all 508,559,360 BF16 weights from an independent decode
-of the Q8_0 overlay. To check a new merge, run the offline command below
-with NumPy and the shard that contains `lm_head.weight`.
-
-```sh
-python3 scripts/verify_bf16_qat.py "$RUN/qat/projections.gguf" "$MERGED/model-00010-of-00011.safetensors" --count 1
-```
-
-Gemma 4 26B-A4B on the Q4_0 GGUF base completed a three-update Q8_0
-head run with the two token examples in the distributed CUDA guide.
-Two updates used simulated weights. Both final example NLLs were finite
-(1.07726 and 0.67601). These checks exercise execution and export.
-They do not measure accuracy or throughput.
-
-The Q4_K runs used the same Qwen4 features and Gemma 4 A4B examples.
-Qwen4 training NLL changed from 3.46792 to 3.45801. The split run reproduced
-the adapter, optimizer state and overlay byte for byte. An independent
-NumPy decode matched the native merge across all 508,559,360 BF16 weights.
-Gemma 4 A4B completed three updates with final example NLLs of 1.17048
-and 0.69897. EmbeddingGemma2 completed the six-row retrieval job with
-Q4_K active on the second update. Resuming from the first checkpoint
-reproduced the final state, metadata and 169-matrix GGUF byte for byte.
-
-## Earlier Q8_0 results
-
-The tests cover Gemma 4 checkpoint continuation
-and ordinary and simulated LoRA training on tiny BERT, DeBERTa, GLiNER2,
-Qwen2, LayoutLMv3 and ModernBERT fused-chunker fixtures. Each added
-fixture runs five updates, starts QAT after one update and checks a
-projection GGUF. The GLiNER2 native CLI now derives its binding cap
-from the loaded matrices matching the selected LoRA patterns and includes
-these bindings plus scratch in memory preflight. The generic 128 MiB cap
-was insufficient for the base encoder's 72 matrices. The base encoder job
-reserved 324 MiB for bindings and about 9 MiB for scratch.
-
-To exercise the full encoder on a small token-labeling fixture, run
-`TRAIN_GLINER2=/path/to/train-gliner2-autodiff scripts/test_gliner2_qat.sh MODEL NEW_DIR`.
-The script rolls a completed job back to the last warm-up checkpoint. It
-checks the best-epoch metadata, the atomic switch to a new generation and
-byte equality of both adapters and packed projections. This fixture does
-not evaluate a full-size GLiNER2 dataset or end-to-end serving bundle.
+The suite creates its own small model and data fixtures. It covers GGUF
+encoding, straight-through gradients, export and exact continuation.
+The shared graph tests exercise BERT, DeBERTa, GLiNER2, Qwen2, LayoutLMv3
+and ModernBERT. Use a separate held-out dataset to evaluate model quality.

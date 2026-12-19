@@ -5,26 +5,6 @@ GGUF will use. Use it when the deployment merges the adapter into the model.
 The ordinary recipe path stays in place when `qat` is absent. The matched PTQ
 control uses the same workflow with ordinary floating-point LoRA updates.
 
-## Reproduce the small comparison
-
-From `zig/pkg/inference`, use the repository's pinned Zig 0.17.0. The following
-commands generate a deterministic one-layer Gemma 4 text checkpoint, prepared
-training and held-out records, and all four artifacts. They need no download,
-teacher, accelerator, Python or PyTorch. The comparison script uses Bash, jq
-and sha256sum. Use a fresh fixture directory.
-
-```bash
-export ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global"
-export ANTFLY_QAT_FIXTURE_DIR="$PWD/.zig-cache/qat-demo"
-zig build test-gemma4-qat -Dcuda=false -Dmetal=false -Doptimize=Debug --summary all
-scripts/compare_gemma4_qat.sh "$ANTFLY_QAT_FIXTURE_DIR/ptq" "$ANTFLY_QAT_FIXTURE_DIR/qat"
-```
-
-The test also compares an uninterrupted 12-update run with 2 updates followed
-by 10 more. It checks byte equality of the adapter, training state and GGUF.
-The fixture contains token IDs and has no text tokenizer. It exercises native
-teacher-forced inference on reloaded weights. See [the measured CPU comparison](gemma4-qat-results.md).
-
 ## Use your own model
 
 Start with a dense, text-only Gemma 4 checkpoint in a directory containing
@@ -35,22 +15,40 @@ creates causal labels. Keep those files immutable between runs.
 ```bash
 antfly inference finetune dataset prepare gemma4-lora /models/gemma4-text /data/train.jsonl - /data/train.json --max-seq-len 128
 antfly inference finetune dataset prepare gemma4-lora /models/gemma4-text /data/held-out.jsonl - /data/held-out.json --max-seq-len 128
-cp testdata/recipe_gemma4_qat.json run.json
+```
+
+Save this example as `run.json`. Set the paths and tensor names for your
+checkpoint and choose a fresh output directory. The short schedule is for
+checking the export and resume workflow.
+
+```json
+{
+  "recipe": "lora-sft",
+  "model": {"family": "gemma4", "path": "/models/gemma4-text"},
+  "dataset": {
+    "format": "gemma4_prepared",
+    "train_path": "/data/train.json",
+    "eval_path": "/data/held-out.json"
+  },
+  "adapter": {"rank": 2, "alpha": 3},
+  "optimizer": {
+    "max_steps": 12, "learning_rate": 0.005,
+    "gradient_accumulation_steps": 2, "max_grad_norm": 1
+  },
+  "qat": {
+    "target": "gguf", "format": "q8_0", "start_step": 1,
+    "tensors": ["model.layers.0.mlp.down_proj.weight"]
+  },
+  "backend": "native",
+  "trainer": "autodiff",
+  "artifacts": {"root": "qat-run"}
+}
+```
+
+```bash
 antfly inference finetune run run.json --dry-run
 antfly inference finetune run run.json
 ```
-
-For a source build, replace `antfly inference finetune` with
-`zig build finetune -Doptimize=ReleaseSmall -Dstrip=true -Dcuda=false -Dmetal=false --`.
-On Linux ARM64, the standalone CLI compiler peaked at 11.87 GB during
-qualification. To allow headroom on a machine with sufficient RAM, add
-`-Dinference-compile-memory-mb=14336` before `--`. This is a compiler
-scheduling estimate and has no effect on the training memory budget.
-
-Edit
-[the example recipe](../testdata/recipe_gemma4_qat.json) for your model paths
-and experiment. Its learning rate and update budget are for the smoke test.
-Use a fresh output directory for each run.
 
 - `qat.tensors` lists exact safetensors weight names. The list selects both
   the trainable projections and the tensors exported in the chosen format. Do not also set
@@ -96,7 +94,8 @@ cmp qat-run/training_state.safetensors continued/training_state.safetensors
 
 jq '.qat.mode="ptq" | .qat.start_step=0 | .artifacts.root="ptq-run"' run.json > ptq.json
 antfly inference finetune run ptq.json
-scripts/compare_gemma4_qat.sh ptq-run qat-run
+jq '{mode: .plan.config.mode, dense_nll: .floating.nll, gguf_nll: .gguf.nll}' \
+  ptq-run/sft_report.json qat-run/sft_report.json
 ```
 
 Each run writes `adapter/`, the floating-point checkpoint in `merged/` and
@@ -108,7 +107,8 @@ substitutions fail the run. `sft_report.json` includes model SHA-256, file
 bytes, actual backend, supervised-token NLL, teacher-forced top-1 token accuracy,
 evaluation latency, examples/s, update time, process high-water RSS and
 simulation-to-reload loss difference. The simulation score is diagnostic only.
-The comparison uses the reloaded scores and rejects unmatched runs.
+Compare reloaded scores only when the base, data, tensor selection, optimizer
+and update budget match across both runs.
 
 ## Numerical contract
 
@@ -124,9 +124,7 @@ The surrogate derivative through rounding is the identity. The input gradient
 sees the simulated weight. No simulated weight goes into the optimizer,
 checkpoint or final merge.
 
-The CPU tests require exact reference bytes, exact independently unpacked
-values, absolute error at most 1e-6 for the small linear STE test and 1e-5
-in mean held-out NLL for the fixture reload. These numerical checks are
-separate from the 0.01 NLL task-quality tolerance. This Gemma 4 recipe has no qualified
-accelerated path or accelerated tolerance. CUDA and Metal requests fail
-during planning.
+The [native tests](qat.md#reproduce-the-checks) compare reference bytes,
+unpacked values and straight-through gradients. They require simulated and
+reloaded mean held-out NLL to agree within 1e-5 on the synthetic fixture.
+This dense recipe supports CPU execution only.

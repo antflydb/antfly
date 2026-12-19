@@ -1,6 +1,0 @@
-{"query":"red fruit","positive":{"id":"a","text":"Apples are often red."}}
-{"query":"ocean","positive":{"id":"b","text":"The sea is blue."}}
-{"query":"warm drink","positive":{"id":"c","text":"Hot tea in a cup."}}
-{"query":"bird","positive":{"id":"d","text":"A sparrow is flying."}}
-{"query":"winter","positive":{"id":"e","text":"Fresh snow on the ground."}}
-{"query":"music","positive":{"id":"f","text":"A guitar has strings."}}

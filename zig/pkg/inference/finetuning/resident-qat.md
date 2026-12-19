@@ -35,13 +35,14 @@ For EmbeddingGemma2 and Gemma 4 head jobs, set `qat.format` to `q4_k` or
 
 Start in `zig/pkg/inference`. Set `EG` to the absolute path of the complete
 pinned model directory, including `chat_template.jinja`. Set `RUN` to a
-fresh absolute working directory and create it. For an existing training
-job, add the `qat` object shown below. The following six-row fixture also
-reproduces the local test.
+fresh absolute working directory and create it. Set `PAIRS` to your retrieval
+JSONL file with a query and a positive document per line. The example needs
+at least two optimizer updates to reach the first simulated update.
+For an existing training job, add the `qat` object shown below.
 
 ```sh
 zig build prepare-embeddinggemma2-lora-inputs -Dcuda=true -Dmetal=false -- \
-  "$EG" testdata/finetune/qat-retrieval.jsonl "$RUN/prepared" \
+  "$EG" "$PAIRS" "$RUN/prepared" \
   --query-max-tokens 32 --document-max-tokens 32 --max-negatives 0
 
 jq -n --arg base "$EG" --arg run "$RUN" '{
@@ -84,14 +85,6 @@ cat testdata/finetune/inkling2/train-21.jsonl \
 "$trainer" merge-adapter "$INK" "$RUN/ink-qat" "$RUN/ink-merged"
 ```
 
-For an automated run including the PTQ control, exact continuation, merge
-and reload comparison, run the following after building the trainer.
-Use a fresh path and allow about 25 GB of output space.
-
-```sh
-scripts/qualify_inkling_qat.sh "$INK" "$RUN/ink-check"
-```
-
 For PTQ replace `--qat-q8-0-start 1` with `--ptq-q8-0`. For a split run
 train to step two, then pass `--steps 3 --resume-state PATH/training_state.safetensors`
 with a new output directory. Keep the same data, optimizer, topology and
@@ -118,7 +111,6 @@ zig-out/bin/antfly-inference-inkling2-train-cuda "$INK" \
   testdata/finetune/inkling2/train-128.jsonl "$RUN/live" \
   --targets all --arithmetic fast --rank 4 --max-tokens 256 \
   --steps 3 --save-state --qat-q4-k-start 0 --qat-expert 8:92:gate_up
-scripts/qualify_inkling_expert_qat.sh "$INK" "$RUN/expert-check"
 ```
 
 The trainer expands the selected packed matrix once. It computes top-k
@@ -149,161 +141,16 @@ checkpoint, result and adapter together. Training reload and resume use
 the original checkpoint and factors. Standalone serving of this expert
 overlay is outside this recipe.
 
-### Single-device qualification
+## Distributed checks
 
-On one GB10 with the original packed Inkling 2 Mini and rank four, layer 8
-expert 0 received zero routes on the two-example fixture. Its B factor
-stayed zero despite the decrease in aggregate loss. The qualification
-therefore requires positive route counts, positive finite expert gradient
-norms and a nonzero exported B. Expert 92 was selected using the observed
-route counts. For a new dataset, check `busiest_id` and `routes` before
-choosing a target.
-
-| Expert 92 projection | Format | Routes per update across visits | Training NLL before / after | Maximum absolute B |
-|---|---|---|---|---|
-| Gate/up | Q4_K | 49, 118, 49 | 5.11150 / 3.40395 | 0.00090149 |
-| Down | Q8_0 | 49, 108, 49 | 5.15988 / 3.63738 | 0.00090149 |
-
-Both three-update runs reloaded with identical scores. The gate/up run
-split after step two reproduced the losses, route counts, gradient norms,
-adapter, full optimizer state and GGUF exactly. Changing the resume target
-to expert 93 failed the training identity check. The fixture verifies
-execution and continuation. Its repeated prompts cannot establish quality.
-
-## Serving and distributed checks
-
-Use the model and fixture paths above. Install the native commands first.
-The serving comparison uses NumPy only as an offline GGUF decoder. It needs
-room for an extra copy of each base shard. For Inkling, use the CUDA merged
-model with no live adapter. Both Inkling merge entry points read the training
-report and verify its checkpoint identity for QAT. Live packaging of a QAT
-adapter is rejected because it would skip the merged weight simulation.
+The [distributed CUDA guide](distributed-cuda.md) covers the native launcher,
+NCCL probe and device checks. After building the trainer and running the
+probe, use the same Inkling control test with QAT enabled.
 
 ```sh
-zig build inkling2-cuda inkling2-train-cuda build-embeddinggemma2-bench \
-  install-cuda-trainers cuda-train-launch cuda-collective-smoke \
-  -Dcuda=true -Dmetal=false -Doptimize=ReleaseFast
-PREPARED="$RUN/prepared" scripts/qualify_resident_qat_serving.sh \
-  embedding "$EG" "$RUN/eg-qat" "$RUN/eg-merged" "$RUN/eg-serving"
-scripts/qualify_resident_qat_serving.sh inkling "$INK" "$RUN/ink-qat" \
-  "$RUN/ink-merged" "$RUN/ink-serving"
-scripts/compare_resident_qat.sh embedding "$RUN/eg.json" "$RUN/eg-time"
-scripts/compare_resident_qat.sh inkling "$INK" "$RUN/ink-time"
-```
-
-For physical qualification, use an idle two-GPU machine with NCCL. Preserve
-the scheduler's GPU mask. Record distinct device identities and transport
-logs during the probe. Run the training scripts only after it passes.
-
-```sh
-NCCL_DEBUG=INFO zig-out/bin/cuda-train-launch --gpus 2 --timeout 180 -- \
-  zig-out/bin/cuda-collective-smoke
-scripts/test_embeddinggemma2_qat.sh --two-gpu "$RUN/eg.json" "$RUN/eg-dual"
 ANTFLY_INKLING2_MODEL_DIR="$INK" bash scripts/test_inkling2_controls.sh --qat --two-gpu
 ```
 
-For a single GPU with sufficient memory for two full workers, use
-`bash scripts/test_cuda_ranks.sh` for the probe and substitute `--loopback`
-in both training scripts. These tests use real CUDA execution with a test
-collective transport. They cannot qualify physical NCCL or scaling.
-
-## Checks
-
-```sh
-ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-qat -Dcuda=true -Dmetal=false
-zig build test-embedding-gemma2-job -Dcuda=false -Dmetal=false
-python3 scripts/verify_bf16_qat.py "$RUN/eg-qat/qat/projections.gguf" \
-  "$RUN/eg-merged/model.safetensors" --count 169
-python3 scripts/verify_bf16_qat.py "$RUN/ink-qat/qat/projections.gguf" \
-  "$RUN/ink-merged/model-00001-of-00001.safetensors" --count 97
-```
-
-The offline GGUF comparison uses Python and NumPy. The expert fixture uses the Python standard library to inspect the exported factors and GGUF directory.
-Compare `qat/projections.gguf` with `cmp` between uninterrupted and resumed
-jobs. Also compare the final EmbeddingGemma2 checkpoint's `training.safetensors`
-and `state.json`, or Inkling's `adapter_model.safetensors` and
-`training_state.safetensors`.
-
-## Earlier Q8_0 qualification
-
-Single NVIDIA GB10, pinned Nix Zig 0.17.0. EmbeddingGemma2 training used
-Debug and its exporter used ReleaseFast. Inkling used ReleaseFast. Each
-comparison used the same initialization and a one-update warm-up.
-
-| Check | EmbeddingGemma2 | Inkling 2 Mini |
-|---|---:|---:|
-| QAT updates / total | 1 / 2 | 2 / 3 |
-| First loss, both controls | 0.18737571 | 5.40465637 |
-| Second loss, PTQ | 0.18263495 | 5.43992109 |
-| Second loss, QAT | 0.17675179 | 5.02070359 |
-| Factors changed on final update | 338 / 338 | 194 / 194 |
-| BF16 values matched to independent Q8_0 decode | 117,833,728 | 916,144,128 |
-| Byte-identical continuation | 1 + 1 | 2 + 1 |
-
-The first Inkling comparison found a 0.15158 evaluation NLL gap after
-reload even though the packed weights decoded exactly. The merged training
-path now calls the same BF16 output projection routine as ordinary training.
-After this change the fresh session's initial train NLL (3.83536728)
-and evaluation NLL (2.29003017) exactly matched the final simulated
-scores. The script checks both. One evaluation conversation and two
-training examples only establish numerical behavior on this fixture.
-
-The first EmbeddingGemma2 export exposed an undersized integer in the
-chunk byte calculation. The corrected export passed the tail test and
-the full model comparison. The local base lacked the pinned chat template.
-The test copy used the catalog revision and verified SHA-256 before export.
-CUDA context allocation failed during contention on the shared GPU.
-Retries with sufficient free memory passed.
-
-The CUDA suite passed 56 tests, including CPU pack and decode parity,
-nonfinite rejection, padding, a full export chunk plus a tail, and the
-previous graph fixtures. All 23 EmbeddingGemma2 job tests passed.
-These are short numerical checks on one GPU. They do not establish
-model quality, performance, multi-GPU parity or Metal support.
-
-## Follow-up qualification on 17 December 2026
-
-The GB10 CUDA suite passed all 60 tests. The serving oracle built a fresh
-model from the original shard plus the independent NumPy decode of the
-trainer's projection GGUF. For EmbeddingGemma2 the public CUDA session
-returned identical 768-component vectors for all six queries and six
-documents. For Inkling the native CUDA generator returned the same 16
-greedy token IDs and output bytes for the held-out snow prompt. These
-checks cover the actual merged model through inference. They do not compare
-full serving logits against the training graph.
-
-On the six-pair retrieval fixture, two loopback workers trained four updates
-with a global batch of three and one warm-up update. Restoring the first
-checkpoint reproduced the final training state and projection GGUF byte
-for byte. All four step losses and the final GGUF matched a single worker.
-Across 1,014 FP32 state tensors the maximum absolute difference between
-worker counts was 1.87e-9. The aggregate relative L2 error was 8.79e-11.
-
-Inkling used one worker accumulating twice and two workers accumulating
-once. The two-worker run matched the single worker's adapter, projection
-GGUF and held-out score. Restoring step two reproduced the final adapter,
-training state and projection GGUF byte for byte, including patience-based
-stopping at step three. The initial loopback attempt was stopped during
-memory contention with another job. A guarded retry passed. Allow room for
-two complete model replicas when testing on a shared device.
-
-### Matched update timings
-
-Nix Zig 0.17.0 ReleaseFast, one shared GB10, warmed mean milliseconds per
-update. Each mode ran twice in opposite orders with the same data, seed
-and optimizer settings. Each run trained 12 updates and omitted the first
-two from timing. Inkling reused a resident decoder. The synchronized steps
-include QAT refresh and exclude model loading, evaluation and final export.
-PTQ trains ordinary weights and applies quantization for deployment.
-
-| Model | Ordinary LoRA | PTQ | QAT from step zero | Additional tracked peak for QAT |
-|---|---:|---:|---:|---:|
-| EmbeddingGemma2 | 496.7 | 493.6 | 463.2 | 224.8 MiB |
-| Inkling 2 Mini | 2279.3 | 2318.7 | 2022.5 | 1747.4 MiB |
-
-Both models reproduced the same trajectory on repeat. Ordinary and PTQ
-training losses matched exactly. QAT changed the trajectory on both models.
-Device usage and memory pressure varied during the experiment. For example,
-the two ordinary Inkling runs averaged 2691 and 1868 ms per update. These
-measurements cannot resolve the cost of quantization or demonstrate a speedup.
-Repeat on an exclusive device before drawing performance conclusions.
+For one GPU with room for two replicas, replace `--two-gpu` with `--loopback`.
+Loopback exercises training and checkpoint agreement on one device.
+Physical NCCL transport and scaling require separate qualification.
