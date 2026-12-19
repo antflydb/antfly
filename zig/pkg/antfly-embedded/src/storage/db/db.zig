@@ -9059,6 +9059,23 @@ pub const DB = struct {
         return apply_receipts.readOrderedApplyReceiptTxn(&read);
     }
 
+    /// The caller holds the transition fence, including idle closes.
+    /// Pin the mounted parent together with its range identity. Journal
+    /// inspection may scan multiple prefixes and runs outside apply.
+    pub fn captureOrderedTimelineParent(self: *DB, owner: apply_receipts.visibility.Owner, bounds: [32]u8) !apply_receipts.visibility.Progress {
+        var read = snapshot: {
+            if (!self.core.tryLockApplyShared()) return error.StorageBusy;
+            defer self.core.unlockApplyShared();
+            const active = self.core.byteRange();
+            if (!std.meta.eql(bounds, @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end)) or
+                !std.meta.eql(self.statementBinding().domain() orelse return error.InvalidTimelineOwner, owner.incarnation))
+                return error.InvalidTimelineOwner;
+            break :snapshot try self.core.store.beginReadTxn();
+        };
+        defer read.abort();
+        return apply_receipts.visibility.drainedParent(&read, owner);
+    }
+
     pub const TimelineProbe = apply_receipts.visibility.TimelineProbe;
 
     /// Sample one consistent applied prefix without waiting behind a writer.
@@ -9113,6 +9130,21 @@ pub const DB = struct {
     }
 
     pub fn applyOrderedTimelineBaseline(self: *DB, entry: apply_receipts.visibility.Entry, instant: @import("../statement_timeline.zig").Time, bounds: [32]u8) !apply_receipts.visibility.InstalledBaseline {
+        return self.installOrderedTimeline(entry, bounds, .{ .initial = instant });
+    }
+
+    const TimelineInstall = union(enum) {
+        initial: @import("../statement_timeline.zig").Time,
+        successor: struct { parents: []const apply_receipts.visibility.Progress, receiver: ?usize },
+    };
+
+    /// The transition owner verifies the frozen cover and final row copy
+    /// before invoking this ordered step. Only the local receipt advances.
+    pub fn applyOrderedTimelineSuccessor(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, parents: []const apply_receipts.visibility.Progress, receiver: ?usize) !apply_receipts.visibility.InstalledBaseline {
+        return self.installOrderedTimeline(entry, bounds, .{ .successor = .{ .parents = parents, .receiver = receiver } });
+    }
+
+    fn installOrderedTimeline(self: *DB, entry: apply_receipts.visibility.Entry, bounds: [32]u8, install: TimelineInstall) !apply_receipts.visibility.InstalledBaseline {
         lockApply(self);
         defer self.core.unlockApply();
         // A split can change the mounted range without replacing the
@@ -9126,7 +9158,10 @@ pub const DB = struct {
         if (!std.meta.eql(domain, entry.owner.incarnation)) return error.InvalidTimelineOwner;
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
-        const disposition = try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant });
+        const disposition = switch (install) {
+            .initial => |instant| try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant }),
+            .successor => |cut| try apply_receipts.stageSuccessor(&txn, entry, cut.parents, cut.receiver),
+        };
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
         if (disposition == .apply) try txn.commit() else txn.abort();
         return .{ .binding = binding, .progress = progress };

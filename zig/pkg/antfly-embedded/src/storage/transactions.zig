@@ -5844,6 +5844,63 @@ test "docstore statement timeline baseline rejects legacy work before and after 
     try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageVisibility(&retry, entry, .{ .baseline = @import("statement_timeline.zig").Time.tick(10) }));
 }
 
+test "docstore statement timeline successors carry only drained logical time across physical roots" {
+    const a = std.testing.allocator;
+    const path = try tempTestPath(a, "statement-successor");
+    defer a.free(path);
+    cleanupTestDir(path);
+    defer cleanupTestDir(path);
+    const tl = @import("statement_timeline.zig");
+    const T = tl.Time;
+    const owner = range_visibility.Owner{ .lineage = @splat(21), .incarnation = @splat(22) };
+    const successor = range_visibility.Owner{ .lineage = owner.lineage, .incarnation = @splat(23) };
+    const original = range_visibility.Entry{ .owner = owner, .term = 3, .index = 8, .predecessor = 0 };
+    const entry = range_visibility.Entry{ .owner = successor, .term = 4, .index = 12, .predecessor = 8 };
+    var parents: [2]range_visibility.Progress = undefined;
+    {
+        var store = try DocStore.open(a, path, .{});
+        defer store.close();
+        {
+            var w = try store.beginWriteTxn();
+            errdefer w.abort();
+            _ = try visibility_receipts.stageVisibility(&w, original, .{ .baseline = T.tick(9) });
+            try w.commit();
+        }
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        parents[0] = try range_visibility.drainedParent(&txn, owner);
+        parents[1] = parents[0];
+        try std.testing.expectError(error.InvalidTimelineOwner, visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+        parents[1].owner.incarnation = @splat(24);
+        parents[1].position = .{ .term = 99, .index = 8000 };
+        parents[1].last = T.tick(11);
+        parents[1].closed = T.tick(14);
+        try std.testing.expectEqual(T.tick(14), try range_visibility.successorFloor(successor, &parents));
+        parents[1].last = T.tick(17);
+        try std.testing.expectError(error.InvalidTimelinePosition, visibility_receipts.stageSuccessor(&txn, entry, &parents, 1));
+        parents[0].closed = T.tick(10);
+        try std.testing.expectError(error.InvalidTimelinePosition, visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+        parents[0].closed = T.tick(9);
+        try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.apply, try visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+        try txn.commit();
+    }
+    var store = try DocStore.open(a, path, .{});
+    defer store.close();
+    var txn = try store.beginWriteTxn();
+    defer txn.abort();
+    try std.testing.expectEqual(visibility_receipts.OrderedApplyDisposition.already_applied, try visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+    try std.testing.expectError(error.IncompatibleTimeline, range_visibility.Progress.load(&txn, owner));
+    const after = try range_visibility.Progress.load(&txn, successor);
+    try std.testing.expectEqual(entry.index, after.position.index);
+    try std.testing.expectEqual(T.tick(17), after.closed);
+    try std.testing.expectEqual(try T.tick(17).next(), (try after.propose(1, T.tick(0))).proposed);
+    var span: [1]tl.Interval = undefined;
+    _ = try range_visibility.primary(&txn, successor, &span);
+    try std.testing.expectEqual(after.closed, span[0].since);
+    parents[1].last = T.tick(18);
+    try std.testing.expectError(error.InvalidTimelineBaseline, visibility_receipts.stageSuccessor(&txn, entry, &parents, 0));
+}
+
 test "docstore statement timeline reserves and resolves with real transaction intents" {
     const a = std.testing.allocator;
     const path = try tempTestPath(a, "ordered-visibility");
@@ -5883,6 +5940,7 @@ test "docstore statement timeline reserves and resolves with real transaction in
         try std.testing.expect(try mgr.hasIntents(id));
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
+        try std.testing.expectError(error.TimelineDrainRequired, range_visibility.drainedParent(&txn, owner));
         _ = try visibility_receipts.stageVisibility(&txn, entry(3), .{ .close = T.tick(9) });
         try txn.commit();
     }

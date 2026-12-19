@@ -178,7 +178,7 @@ pub const Participant = struct {
     fn applyTo(self: Participant, a: std.mem.Allocator, db: anytype, table: []const u8, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt) !void {
         const ordinal = try self.validate(a, fence.route.group_id);
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
-        const current = try db.probeTimeline(timeline.lineage) orelse return error.RaftApplyWriterUnavailable;
+        const current = try visibility.TimelineProbe.require(db, timeline.lineage);
         const ns = fence.route.identity_namespace;
         if (!current.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelineOwner;
         var arena = std.heap.ArenaAllocator.init(a);
@@ -344,7 +344,7 @@ pub const Completion = struct {
         try target.validate();
         const evidence = self.decision;
         const lineage = (target.fence.statement_timeline orelse return error.MissingTimelineBaseline).lineage;
-        const probe = try db.probeTimeline(lineage) orelse return error.RaftApplyWriterUnavailable;
+        const probe = try visibility.TimelineProbe.require(db, lineage);
         const ns = target.fence.route.identity_namespace;
         if (!probe.binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) or
             !std.meta.eql(lineage, evidence.owner.lineage)) return error.InvalidTimelineOwner;
@@ -747,18 +747,98 @@ pub fn terminalReplay(a: std.mem.Allocator, table: []const u8, group: u64, rows:
     }
 }
 
-pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock, rows: Request, readback: ?ParticipantProbe, plan: ?*const DecisionPlan) ![]u8 {
-    const transaction = rows.transaction orelse return proposeRows(a, target, before, probe, now, clock, rows);
-    const observed = readback orelse return error.ReadUnavailable;
+fn admitMutation(target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock) !void {
     if (!std.meta.eql(clock.lineage, probe.progress.owner.lineage)) return error.IncompatibleTimeline;
     if (before.applied_index != now.completed or last_index != now.completed or !try admission.admitsProposal(target.fence, before, probe.binding, probe.progress, now))
         return error.ReadUnavailable;
+}
+
+fn literalEnvelope(rows: Request) !Request {
     var ordinary = rows;
     ordinary.transaction = null;
     if (comptime @hasField(Request, "source_producer")) {
         if (ordinary.source_producer != .ordinary and ordinary.source_producer != .unlabelled) return error.InvalidSourceAdmission;
         ordinary.source_producer = .ordinary;
     }
+    return ordinary;
+}
+
+fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) !void {
+    const txn = rows.transaction orelse return error.InvalidTimelineVote;
+    if (txn != .prepare) return error.InvalidTimelineVote;
+    const p = txn.prepare;
+    const ordinary = try literalEnvelope(rows);
+    try requireLiteralControl(p);
+    if (p.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
+    if (observed.phase != .begun or observed.count == 0 or observed.count > 64 or observed.ordinal >= observed.count or observed.groups[observed.ordinal] != target.fence.route.group_id) return error.InvalidTimelineVote;
+    try check(.{ .rows = clock }, ordinary);
+}
+
+// The vote depends on the sampled prefix and immutable request. Encoding
+// and checking duplicate keys need no proposal lock. The caller must still
+// admit that exact prefix at append, even for an already encoded vote.
+fn encodePrepare(a: std.mem.Allocator, target: Target, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) ![]u8 {
+    try validatePrepare(target, clock, rows, observed);
+    const p = rows.transaction.?.prepare;
+    const assignment = try probe.progress.propose(clock.physical, clock.dependency);
+    const writes = try a.alloc(Participant.Write, rows.writes.len);
+    defer a.free(writes);
+    for (rows.writes, writes) |row, *out| {
+        if (row.json_null_fields.len != 0) return error.UnsupportedTimelineEffect;
+        if (comptime @hasField(@TypeOf(row), "prepared_domain")) if (row.prepared_domain != null) return error.UnsupportedTimelineEffect;
+        out.* = .{ .key = row.key, .value = row.value };
+    }
+    return encodeParticipant(a, target, .{ .id = p.txn_id, .groups = observed.groups[0..observed.count], .operation = .{ .prepare = .{
+        .physical = assignment.physical,
+        .dependency = encodeTime(assignment.dependency),
+        .proposed = encodeTime(assignment.proposed),
+        .writes = writes,
+        .deletes = rows.deletes,
+    } } });
+}
+
+pub const StagedPrepare = struct {
+    bytes: ?[]u8,
+    clock: visibility.RowClock,
+    id: [16]u8,
+    writes: @FieldType(Request, "writes"),
+    deletes: @FieldType(Request, "deletes"),
+    before: Proof,
+    probe: visibility.TimelineProbe,
+    participant: ParticipantProbe,
+    owner: [32]u8,
+
+    pub fn init(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, clock: visibility.RowClock, rows: Request, observed: ParticipantProbe) !StagedPrepare {
+        const owner = try target.admissionDigest(a);
+        const bytes = try encodePrepare(a, target, probe, clock, rows, observed);
+        return .{ .bytes = bytes, .clock = clock, .id = rows.transaction.?.prepare.txn_id, .writes = rows.writes, .deletes = rows.deletes, .before = before, .probe = probe, .participant = observed, .owner = owner };
+    }
+
+    pub fn deinit(self: *StagedPrepare, a: std.mem.Allocator) void {
+        if (self.bytes) |body| a.free(body);
+        self.bytes = null;
+    }
+
+    pub fn take(self: *StagedPrepare, target: Target, now: admission.Admission, last_index: u64, rows: Request, owner: [32]u8) ![]u8 {
+        try admitMutation(target, self.before, self.probe, now, last_index, self.clock);
+        try validatePrepare(target, self.clock, rows, self.participant);
+        // Negotiation may update the envelope but may never substitute the
+        // transaction or the immutable row slices borrowed by this attempt.
+        if (!std.meta.eql(self.owner, owner) or !std.meta.eql(self.id, rows.transaction.?.prepare.txn_id) or
+            self.writes.ptr != rows.writes.ptr or self.writes.len != rows.writes.len or
+            self.deletes.ptr != rows.deletes.ptr or self.deletes.len != rows.deletes.len)
+            return error.InvalidTimelineVote;
+        const bytes = self.bytes orelse return error.InvalidTimelineVote;
+        self.bytes = null;
+        return bytes;
+    }
+};
+
+pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock, rows: Request, readback: ?ParticipantProbe, plan: ?*const DecisionPlan) ![]u8 {
+    const transaction = rows.transaction orelse return proposeRows(a, target, before, probe, now, clock, rows);
+    const observed = readback orelse return error.ReadUnavailable;
+    try admitMutation(target, before, probe, now, last_index, clock);
+    const ordinary = try literalEnvelope(rows);
     switch (transaction) {
         .cleanup => |cleanup| {
             try visibility.MetadataReceipt.requireEnvelope(&ordinary);
@@ -812,27 +892,7 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
             try resolveRoster(a, target.table, begin.participants, &groups);
             return encodeParticipant(a, target, .{ .id = begin.txn_id, .groups = groups[0..begin.participants.len], .operation = .{ .begin = .{ .timestamp = begin.begin_timestamp, .created = begin.created_at_ns } } });
         },
-        .prepare => |p| {
-            try requireLiteralControl(p);
-            if (p.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
-            if (observed.phase != .begun or observed.count == 0 or observed.count > 64 or observed.ordinal >= observed.count or observed.groups[observed.ordinal] != now.group_id) return error.InvalidTimelineVote;
-            try check(.{ .rows = clock }, ordinary);
-            const assignment = try probe.progress.propose(clock.physical, clock.dependency);
-            const writes = try a.alloc(Participant.Write, rows.writes.len);
-            defer a.free(writes);
-            for (rows.writes, writes) |row, *out| {
-                if (row.json_null_fields.len != 0) return error.UnsupportedTimelineEffect;
-                if (comptime @hasField(@TypeOf(row), "prepared_domain")) if (row.prepared_domain != null) return error.UnsupportedTimelineEffect;
-                out.* = .{ .key = row.key, .value = row.value };
-            }
-            return encodeParticipant(a, target, .{ .id = p.txn_id, .groups = observed.groups[0..observed.count], .operation = .{ .prepare = .{
-                .physical = assignment.physical,
-                .dependency = encodeTime(assignment.dependency),
-                .proposed = encodeTime(assignment.proposed),
-                .writes = writes,
-                .deletes = rows.deletes,
-            } } });
-        },
+        .prepare => return encodePrepare(a, target, probe, clock, rows, observed),
     }
 }
 

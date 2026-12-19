@@ -85,6 +85,30 @@ pub fn stageVisibility(txn: anytype, entry: visibility.Entry, command: visibilit
             return error.InvalidTimelinePosition;
     } else if (command != .baseline or entry.predecessor != 0) return error.MissingTimelineBaseline;
     try visibility.stage(txn, entry, command);
+    return writeMarker(txn, marker);
+}
+
+/// Only called during a fenced cutover after validating the complete
+/// source cover. A retained receiver must name its own parent explicitly.
+/// Never adopt a remote receipt as the local ordered cursor.
+pub fn stageSuccessor(txn: anytype, entry: visibility.Entry, parents: []const visibility.Progress, receiver: ?usize) !OrderedApplyDisposition {
+    const floor = try visibility.successorFloor(entry.owner, parents);
+    const slot = receiver orelse return stageVisibility(txn, entry, .{ .baseline = floor });
+    if (slot >= parents.len) return error.InvalidTimelineOwner;
+    const parent = parents[slot];
+    if (entry.predecessor != parent.position.index) return error.InvalidTimelinePosition;
+    const marker = OrderedApplyReceipt{ .term = entry.term, .index = entry.index };
+    const prior = (try readOrderedApplyReceiptTxn(txn)) orelse return error.MissingTimelineBaseline;
+    if (try orderedApplyDisposition(prior, marker) == .already_applied) {
+        try visibility.verifyHead(txn, entry.owner, prior);
+        try visibility.verifyBaseline(txn, entry, floor);
+        return .already_applied;
+    }
+    try visibility.rebindParent(txn, entry, parent, floor);
+    return writeMarker(txn, marker);
+}
+
+fn writeMarker(txn: anytype, marker: OrderedApplyReceipt) !OrderedApplyDisposition {
     var buf: [ordered_apply_receipt_value_len]u8 = undefined;
     const write = orderedApplyReceiptWrite(marker, &buf);
     try txn.put(write.key, write.value);

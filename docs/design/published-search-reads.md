@@ -51,6 +51,104 @@ cannot qualify this gate.
 
 ## Release evidence and remaining cases
 
+- December 18, main working tree based on `2844775656`, after the
+  nonblocking timeline probe correction and single-key write fix.
+  Both rerank cases passed. The activated 960-row double restart passed
+  (114 reads, p99 197 ms). The 16-shard tagged and exact fallback runs
+  passed (48 and 38 reads, p99 2103 and 2096 ms). No mixed hours or
+  failed reads in these three cases. This binary predates remote probe
+  classification and range successor changes. These short runs do not
+  resolve the earlier v0.3.x timeout or qualify production.
+- [ ] **Range handoff.** Require one authenticated, fully drained parent
+  for splits or both parents for merges. Verify exact destination bounds,
+  no old-owner reads after cutover, cold replay, divergent parent clocks,
+  interrupted installation and safe retry. Keep topology changes blocked
+  until Raft verifies the complete replacement cover and installed owners.
+
+- December 18, after batched idle closes and recovery continuity.
+  Main passed 45 tagged reads (p99 3961 ms) and 61 fallback reads
+  (p99 1260 ms) on 16 shards. On v0.3.x 193 tagged reads succeeded
+  and two returned 503 during a 16440 ms batch. Fallback failed on
+  BEGIN with `MissingTimelineBaseline` then `AbortDecisionNotDurable`.
+  The owner incorrectly translated an absent nonblocking sample into
+  missing durable state. Exercise both outcomes under a held apply lock
+  and on an uninitialized owner. Check retained proof contention with
+  the original reader and deadline. Both branches passed both rerank
+  cases. The first main double restart test failed on the intervening
+  single-key write. The public seed response callback reached replicated
+  effect validation. Verify byte identity after removing it from the
+  wire copy. These failures remain qualification gates.
+
+- December 18, Colony `47c7c486f` passed the disposable PostgreSQL
+  importjobs suite, including Drive quota recovery across a manifest
+  exclusion warning. Nectar `e5022d9` passed 37 shared source tests and
+  TypeScript checking. Production discovery still lists five sources.
+  Engineering returned two hits, Slack was unavailable in combined
+  search and an explicit keyword-only query returned 503
+  `all_sources_failed`. Capability discovery alone cannot explain this.
+  All three personal Google sources remain stale without ranked methods.
+
+- December 18, controlled HTTP admission. Run
+  `zig build antfly-common-test -Dtest-filter='std http executor' -Dstrip=true -j1`.
+  Main passed 21 and v0.3.x passed 20, including bounded unsent mutation
+  admission and pooled client cancellation. This isolates transport
+  lifecycle. Repeat the cluster workload to qualify worker pressure.
+
+- [ ] After tagged cross-shard rotations, check a previously unseen cut.
+  The activated `restart_indexed` fixture writes one new key after the
+  first restart, restarts again before querying, presents the earlier
+  token and requires exactly one advancing document revision. Both the
+  materialized and the exact scan must count the new hour at the same cut.
+
+- December 18, after the OCR merges at main `2844775656` and v0.3.x
+  `a5bab620a3`, the first qualification of staged PREPARE and independent
+  window alignment passed both rerank cases per branch. Four-shard restart
+  and tagged rotations passed on main (102 and 137 reads, p99 323 and
+  2856 ms) and v0.3.x (55 and 87 reads, p99 416 and 1037 ms). On 16
+  shards main timed out before the first rotation of both tagged and
+  fallback cases, in replay and visibility admission. The replay log
+  reported 10841 ms including unwind. On v0.3.x tagged completed 25 reads
+  at p99 4888 ms, but fallback reported worker exhaustion on a write.
+  A fresh fallback run missed activation and another finished 20 rotations
+  with two HTTP 503s. These are open failures. Worker contention and idle
+  close cadence are separate hypotheses. Repeat both 16-shard cases before
+  scaling to 120k rows.
+
+- December 18, after merging OCR recovery on both branches, the focused
+  `antfly-data-runtime-test` run passed 8 tests on main and 6 on v0.3.x.
+  Use `-Dstrip=true -j1` and filters `protocol preflight`,
+  `data raft apply defers refresh contention`, `OCR recovery catalog`,
+  plus `data raft ordered history distributed txn coordinator groups`
+  on main. The tests cover metadata authority, owner changes during
+  vote collection, decoder negotiation and ambiguous BEGIN handling.
+  This run precedes moving PREPARE encoding outside the Raft mutex.
+  The hourly test now exercises tagged batches over 16 shards as well
+  as four. All four Python oracle tests passed on both branches.
+
+- December 18, main `d447e88988` and v0.3.x `ee660e45a1`.
+  `zig build antfly-data-storage-test -Dstrip=true -j1` passed 137
+  and 128 checks respectively. `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`
+  passed 53 and 52. The decision regression places one range close
+  below and another above the common vote. While resolution is partial
+  no common instant is available. Once both apply, the lower close
+  advances atomically and the higher one stays put.
+  The v0.3.x qualification binary passed both rerank cleanup cases and
+  `restart_indexed-960-4-8` (8 reads, 4 readers, 2.543 s read p99,
+  326 ms batch p99). The next fresh cluster failed before a tagged
+  rotation. BEGIN reported `TopologyChanged` and abort reported
+  `InvalidTimelineDecision`, resulting in HTTP 503. The coordinator
+  could use cached diagnostic catalog data across activation while
+  the owner checked an authoritative epoch. Retest without this path
+  before drawing a causal conclusion. No ambiguous batch was retried.
+
+  Main passed the two rerank cases, 47 reads during 8 restart-case
+  rotations (839 ms read p99), and 66 tagged reads during 10 rotations
+  (1555 ms read p99). The 16-shard exact fallback failed all 8 reads
+  across 20 batches. Admission repeatedly lost one range during capture
+  or validation and restarted all 16, sometimes over 60 times in five
+  seconds. Require the same test to pass with per-range reacquisition,
+  interval alignment and the original five-second admission limit.
+
 - December 18, isolated four-shard qualification before commit-time
   close. Both branches admitted a seed write, with intermittent failures.
   Main passed two of three fresh restart runs with 960 rows, 8 batches,

@@ -71,6 +71,23 @@ Sign the resulting installed baseline. Inspection and progress probes are
 read-only and cannot substitute for this installation receipt. Preserve
 the full 128 bits of each logical instant across the kernel boundary.
 
+A nonblocking owner probe can miss its apply turn. Treat that as
+contention and resample before submission. An absent durable baseline
+is a distinct failure. Never construct a new baseline or submit an
+abort based on a missed sample. A local response callback belongs to
+the proposing process and cannot enter replicated effect validation.
+
+An idle-close dispatch can reuse an authoritative routing snapshot for
+consecutive ranges of one table. Drop it on a table change or dispatch
+exit. Only the route lookup is shared. Each close requires fresh local
+evidence, write admission, placement validation and a matching Raft prefix.
+Finish the sweep before revisiting a contended range. A missed append
+window shortens the next idle pause without involving a query coordinator.
+
+Keep the exact reader after retrying a displaced owner or aligning windows.
+The planner may fall back to scanning that reader when a projection is
+pending. Discarding the whole cut to seek acceleration can starve reads.
+
 For row and idle-close entries, acquire the route and descriptor for the
 log position independently of the command. Reject mixed legacy envelopes
 at every decoder. Validate the stamp against the route again inside the
@@ -254,6 +271,24 @@ postimages from the proposal or replay a second ordinary write. On roots
 with producer enforcement, replicated BEGIN and PREPARE must agree on
 ordinary producer identity.
 
+Transaction routing needs a single authoritative view of transition
+records, timeline identity and sorted ranges. Remote owners must not
+derive BEGIN or decision epochs from the diagnostic cache. A coordinator
+may repeat a read-only observation of a busy peer under the same deadline.
+After fanout it samples the local prefix again and discards the plan
+if the participant, binding, owner, leadership, mount or catalog changed.
+A newer applied prefix alone can carry the same immutable vote through
+an idle close. The proposal gate validates that refreshed prefix again
+at append. An ambiguous mutation response never licenses a fresh write.
+
+The leader encodes a literal PREPARE outside the shared Raft mutex.
+It validates duplicate keys and serializes borrowed immutable rows once
+per attempt. Encoding grants no authority to append. Inside the lock,
+the leader checks the exact prefix and current-term barrier, owner
+digest, participant, transaction ID, row slices and negotiated envelope.
+The buffer belongs to the attempt until a successful check transfers
+it once. Cancellation or resampling frees any unconsumed buffer.
+
 ### Delivery and retirement
 
 Treat an acknowledgement as a request to inspect durable state. Seal the
@@ -344,6 +379,25 @@ An absent or foreign window on an activated route is a hard failure.
 This path bypasses the table-wide capture queue. Keep overlapping fences
 on legacy routes even if a participant unexpectedly returns a window.
 A reader cannot choose independent acquisition based on a partial reply.
+
+A displaced prefix or a busy range during independent capture can
+retry that participant with a fresh admission while retaining earlier
+immutable windows. Release its rejected reader, fence and unused remote
+preparation before reusing the participant. Never retry a changed
+lineage or a wrong owner as contention. Bound both attempts and total
+elapsed time by the original admission budget.
+
+When individually valid intervals do not intersect, keep the readers
+that can still cover the latest lower bound. Refresh an empty interval,
+one whose exclusive upper bound is at or before that lower bound, or
+one beyond the permitted replay lag. Recompute the intersection over
+**all** readers after replacement. Keep at most one extra pin during
+a swap. A changed domain, range, publication or schema invalidates
+the acquisition. Both the admission deadline and cancellation apply
+while aligning. No fence or structural admission survives the wait.
+This prevents a busy range from moving the target every time an idle
+peer catches up. Independent hot ranges can still require retained
+history when no combination of current readers overlaps.
 
 ### Admission from a pinned range
 
@@ -741,6 +795,14 @@ and verifies a replacement cut. Replaying an already materialized split
 or merge must leave the active ranges unchanged. This guard still leaves
 online splits and merges of active tables as a release dependency.
 
+A recovery job can advance the coordinator log itself by sealing a
+decision and retiring it. Check the current completed position against
+the last one seen by the worker. Require monotone completion, unchanged
+term, incarnation and local mount, local leadership and a current-term
+entry. This check establishes continuity between operations only. Do
+not reuse it as proposal authority. Reread the decision and roster and
+use exact append admission at each destination.
+
 Idle close dispatch has a short scheduling window. Once a lookup starts,
 give each owner operation a separate deadline. Recovery is bounded by
 the validated roster and at most three follower passes. Revalidate the
@@ -967,3 +1029,29 @@ rollback, a stale proposal, a missing history point, split and compaction.
 Check that ordinary reads append zero metadata commands and that idle
 frontiers advance. Compare #2164 hourly buckets and batch versions with an
 exact statement oracle under ingestion and replacement on both branches.
+
+
+### Replacing an activated range
+
+Freeze the affected participant set before copying the final rows. Exclude
+idle closes and new enlistment while resolving prior work. Under the mount
+lock check the physical owner and bounds and pin the primary transaction.
+Release the lock before inspecting transaction journals. A reservation,
+unretired decision, or unacknowledged delivery blocks handoff even when
+the visible rows already match.
+
+The successor starts at the greatest logical assignment or close of every
+parent. A child receives no history before this instant. A retained parent
+database must match the exact drained receipt and clock again at install.
+New roots install the same floor through ordinary baseline apply. Both
+paths atomically bind the local ordered receipt, row floor and close.
+The first new assignment must exceed the inherited floor. Never compare
+Raft indices from different groups to determine this time.
+
+These storage operations alone do not authorize route publication.
+Metadata must bind the transition attempt and prior activation to the
+exact new cover, final copy and destination receipts. Publish the cover,
+activation receipt and new route fences together and invalidate the prior
+frontier. A partial install cannot expose a child. Keep the old route
+fenced while recovering the attempt. Legacy split and merge commands
+cannot certify this change and remain blocked on activated tables.

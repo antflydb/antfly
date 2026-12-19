@@ -385,6 +385,13 @@ pub const CaptureQueue = struct {
         phase: Phase = .route,
         group: u64 = 0,
         conflicts: [@typeInfo(Phase).@"enum".field_names.len]usize = @splat(0),
+        // Scalars only. Admission diagnostics must never prolong a pin.
+        waiting_group: u64 = 0,
+        // Keep Turn compatible with the intrusive queue node alignment.
+        waiting_lower: u128 align(@alignOf(std.DoublyLinkedList.Node)) = 0,
+        waiting_upper: u128 align(@alignOf(std.DoublyLinkedList.Node)) = 0,
+        waiting_lag: u64 = 0,
+        window_retries: usize = 0,
         last_busy_group: u64 = 0,
 
         pub fn enter(self: *Turn, phase: Phase, group: u64) void {
@@ -878,7 +885,7 @@ fn sequenceDomain(opts: Options, readers: anytype) ?[16]u8 {
 
 // The windows belong to readers that have already been pinned and
 // validated. Intersect their coverage after releasing every fence. A gap
-// requires a different set of pins. Never splice a subset into this cut.
+// requires a new intersection proof after any substitution.
 fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?visibility_clock.Time {
     if (readers.len == 0) return null;
     const components = try alloc.alloc(visibility_clock.Component, readers.len);
@@ -927,7 +934,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         // fence. Never infer this mode from an untrusted first reply.
         for (participants, readers) |part, *entry| {
             try opts.check();
-            entry.* = try repin(Pin, alloc, part, opts);
+            entry.* = try captureWindow(Pin, alloc, part, opts);
             pinned += 1;
             if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
             entry.fenced = .{
@@ -980,7 +987,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     const versioned = for (readers) |entry| {
         if (entry.proof.visibility_window != null) break true;
     } else false;
-    const selected = if (versioned) try commonInstant(alloc, readers, opts) else null;
+    var selected = if (versioned) try commonInstant(alloc, readers, opts) else null;
     const domain = sequenceDomain(opts, readers);
     if (opts.minimums.len != 0 and (domain == null or !std.meta.eql(domain, opts.floor_domain)))
         return error.InvalidQueryRequest;
@@ -988,6 +995,9 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         for (opts.minimums, 0..) |floor, i| {
             if (readers[i].proof.read_revision < floor) return error.StatementFloorPending;
         }
+        try opts.check();
+        if (selected == null and opts.required_lineage != null and opts.replay_budget != null)
+            selected = try alignWindows(Pin, alloc, participants, readers, opts);
         try opts.check();
         return .{ .alloc = alloc, .readers = readers, .revision_domain = domain, .catalog_timeline = opts.required_lineage != null, .read_time = selected orelse return error.IndexRebuilding };
     }
@@ -1027,6 +1037,92 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     if (needs_target) try alignAtFence(Pin, alloc, participants, readers, opts);
     try opts.check();
     return .{ .alloc = alloc, .readers = readers, .revision_domain = domain };
+}
+
+/// Each logical window is proven independently. Losing the final
+/// owner's try-lock or frozen prefix cannot invalidate earlier windows.
+/// Only re-admit after repin has released the fence and rejected reader.
+fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options) !Reader(Pin) {
+    const budget = opts.replay_budget orelse return repin(Pin, alloc, part, opts);
+    var delay: u64 = std.time.ns_per_ms;
+    for (0..12) |attempt| {
+        try opts.check();
+        try budget.checkpoint();
+        return repin(Pin, alloc, part, opts) catch |err| {
+            if (opts.capture_turn) |turn| turn.window_retries +|= 1;
+            if (attempt == 11 or (err != error.ReadUnavailable and err != error.Backpressured)) return err;
+            if (budget.deadline_ns) |end| if (end -| budget.nowNs() <= delay) return err;
+            if (opts.deadline_ns) |end| if (end -| time.monotonicNs() <= delay) return err;
+            try budget.sleepNs(delay);
+            delay = @min(8 * std.time.ns_per_ms, delay * 2);
+            try opts.check();
+            try budget.checkpoint();
+            if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
+            try part.admit(part.ctx);
+            continue;
+        };
+    }
+    unreachable;
+}
+
+/// A busy range can advance on every new acquisition while an idle
+/// range closes just behind it. Keep the busy reader. Only durable
+/// logical intervals permit this, never a physical fence or witness.
+/// No fence spans a wait and at most one extra reader is owned at once.
+fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), readers: []Reader(Pin), opts: Options) !?visibility_clock.Time {
+    const budget = opts.replay_budget.?;
+    var delay: u64 = std.time.ns_per_ms;
+    for (0..128) |_| {
+        try opts.check();
+        budget.checkpoint() catch |err| return if (err == error.CatalogRoutingSnapshotTimeout) error.IndexRebuilding else err;
+        var wait = delay;
+        if (budget.deadline_ns) |end| wait = @min(wait, end -| budget.nowNs());
+        if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
+        if (wait != 0) try budget.sleepNs(wait);
+        try opts.check();
+        delay = @min(delay * 2, 25 * std.time.ns_per_ms);
+        // commonInstant validated every window before this pass. Empty
+        // windows are encoded as zeroes and always require a new proof.
+        var lower: u128 = 0;
+        for (readers) |entry| {
+            const proof = entry.proof;
+            if (proof.target_revision - proof.read_revision <= Frontier.max_lag)
+                lower = @max(lower, std.mem.readInt(u128, &proof.visibility_window.?.since, .big));
+        }
+        for (participants, readers) |part, *entry| {
+            const prior = entry.proof;
+            if (prior.target_revision - prior.read_revision <= Frontier.max_lag and
+                std.mem.readInt(u128, &prior.visibility_window.?.upper, .big) > lower) continue;
+            try opts.check();
+            try budget.checkpoint();
+            if (opts.capture_turn) |turn| {
+                turn.enter(.replay, part.group_id);
+                turn.window_retries +|= 1;
+                turn.waiting_group = part.group_id;
+                turn.waiting_lower = lower;
+                turn.waiting_upper = std.mem.readInt(u128, &prior.visibility_window.?.upper, .big);
+                turn.waiting_lag = prior.target_revision - prior.read_revision;
+            }
+            try part.admit(part.ctx);
+            var replacement = try captureWindow(Pin, alloc, part, opts);
+            var transferred = false;
+            defer if (!transferred) replacement.value.deinit();
+            const next = replacement.proof;
+            if (!std.meta.eql(next.sequence_domain, prior.sequence_domain) or
+                !std.meta.eql(next.range_digest, prior.range_digest) or
+                !std.meta.eql(next.publication, prior.publication) or
+                next.schema_version != prior.schema_version or next.target_revision < prior.target_revision)
+                return error.CatalogGenerationChanged;
+            if (next.read_revision < prior.read_revision) return error.IndexRebuilding;
+            replacement.fenced = .{ .revision = next.target_revision, .identity = try next.fencedIdentity() };
+            entry.value.deinit();
+            entry.* = replacement;
+            transferred = true;
+        }
+        if (opts.capture_turn) |turn| turn.enter(.visibility, 0);
+        if (try commonInstant(alloc, readers, opts)) |instant| return instant;
+    }
+    return null;
 }
 
 /// The validated, overlapping fences establish one exact primary vector.
@@ -1143,6 +1239,8 @@ const Fixture = struct {
     validated: usize = 0,
     omit_window: ?usize = null,
     windows: ?[2]visibility_clock.Window = null,
+    next_idle: ?visibility_clock.Window = null,
+    displaced: usize = 0,
     signal: std.atomic.Value(bool) = .init(false),
     alignment: enum { none, recover, overtake, replace, cancel, lost } = .none,
     fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
@@ -1185,7 +1283,7 @@ const Fixture = struct {
                 if (state.successor) |next| try std.testing.expect(next.ready(false));
                 try std.testing.expect(state.alignment != .none);
                 try std.testing.expectEqual(0, state.held);
-            } else try std.testing.expectEqual(state.width, state.admitted);
+            } else try std.testing.expectEqual(state.width + state.displaced, state.admitted);
             if (state.independent) {
                 try std.testing.expectEqual(0, state.held);
                 try std.testing.expectEqual(state.validated, state.pinned);
@@ -1206,6 +1304,11 @@ const Fixture = struct {
             try std.testing.expectEqual(if (state.independent) @as(usize, 1) else state.width, state.held);
             try std.testing.expectEqual(if (state.independent) state.validated + 1 else state.width, state.pinned);
             state.validated += 1;
+            if (state.independent and state.next_idle != null and state.validated == 2 and state.displaced == 0) {
+                state.displaced += 1;
+                state.validated -= 1;
+                return error.ReadUnavailable;
+            }
             if (state.fault == .lost and state.validated == 2) return error.ReadUnavailable;
         }
         fn release(ptr: *anyopaque) void {
@@ -1221,7 +1324,12 @@ const Fixture = struct {
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
             proof.publication = @splat(@intCast(owner.id));
             proof.sequence_domain = @splat(@intCast(owner.id));
-            if (state.windows) |pair| proof.visibility_window = if (state.omit_window == state.pinned) null else pair[state.pinned];
+            if (state.windows) |pair| {
+                if (reacquiring) {
+                    try std.testing.expectEqual(4, owner.id);
+                    proof.visibility_window = state.next_idle;
+                } else proof.visibility_window = if (state.omit_window == state.pinned) null else pair[state.pinned];
+            }
             proof.range_digest = @splat(@intCast(owner.id));
             if (state.pinned == 0) switch (state.changed) {
                 .none => {},
@@ -1291,6 +1399,39 @@ const Fixture = struct {
         try std.testing.expectError(error.CatalogGenerationChanged, cohort.reader(999));
     }
 };
+
+test "retained read client search cohort keeps a hot pin while an idle range closes" {
+    const T = visibility_clock.Time;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |replaced| {
+        var state = Fixture{ .independent = true, .alignment = if (replaced) .replace else .recover, .windows = .{
+            visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+            visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(8) }, 40, 41),
+        }, .next_idle = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42) };
+        var hot = Fixture.Owner{ .state = &state, .id = 10 };
+        var idle = Fixture.Owner{ .state = &state, .id = 4 };
+        const parts = [_]Participant(Fixture.Pin){ hot.participant("", "m"), idle.participant("m", null) };
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.replay_budget = .init(null);
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        const result = acquire(Fixture.Pin, a, &parts, opts);
+        if (replaced) {
+            try std.testing.expectError(error.CatalogGenerationChanged, result);
+        } else {
+            var cohort = try result;
+            defer cohort.deinit();
+            try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+        }
+        try std.testing.expectEqual(3, state.validated);
+        try std.testing.expectEqual(2, turn.window_retries);
+        try std.testing.expectEqual(1, state.displaced);
+        try std.testing.expectEqual(4, state.admitted);
+        try std.testing.expectEqual(0, state.pinned);
+        try std.testing.expectEqual(0, state.held);
+    }
+}
 
 test "retained read client search cohort selects a cold logical cut across unrelated owner revisions" {
     const a = std.testing.allocator;

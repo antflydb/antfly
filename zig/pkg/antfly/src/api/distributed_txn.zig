@@ -309,6 +309,10 @@ pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_ur
     return result;
 }
 
+test "retained read client search cohort only resamples a busy statement participant" {
+    try http_client_mod.expectStatementParticipantBusyForTest();
+}
+
 test "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" {
     const a = std.testing.allocator;
     const Probe = struct {

@@ -209,6 +209,9 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
         ("empty_ranges", 960, 4, 0),
         ("restart_indexed", 960, 4, 8),
         ("tagged", 960, 4, 10),
+        # At least four idle ranges alongside the populated participants.
+        # Both materialized and exact readers must see one batch identity.
+        ("tagged", 960, 16, 10),
         ("backfill", 8192, 1, 0),
         ("backfill", 8192, 4, 0),
         ("plain", 8192, 4, 40),
@@ -416,13 +419,20 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             # from the local fixture, never query payloads or storage keys.
             admission = re.findall(
                 r"statement admission expired err=\w+ local=\w+ shards=\d+ "
-                r"attempts=\d+ busy_captures=\d+ projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+)?",
+                r"attempts=\d+ busy_captures=\d+ (?:window_retries=\d+ )?projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+(?:\s*waiting_group=\d+ lower=\d+ upper=\d+ lag=\d+)?)?",
                 api.debug_logs(),
             )
             if admission:
                 print(admission[-1])
             diagnostics = re.findall(
                 r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
+            )
+            print(
+                "hourly request failed",
+                response.status_code,
+                keys,
+                diagnostics[-8:],
+                flush=True,
             )
             return (
                 f"http_{response.status_code}",
@@ -446,7 +456,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 if (
                     not isinstance(instant, str)
                     or not instant.isdecimal()
-                    or int(instant) >= 2**128 - 1
+                    or not 0 < int(instant) < 2**128 - 1
                 ):
                     errors.append("missing_logical_read_time")
                 elif observed_times is not None:
@@ -768,6 +778,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         assert all(set(ranges) == groups for ranges in tagged_versions.values())
         changed = [g for g in groups if final_cut[g] > accelerated[g]]
         assert len(changed) >= 2
+        if shards > len(prefixes):
+            assert len(changed) <= len(prefixes), (changed, accelerated, final_cut)
         for group in changed:
             for earlier, later in zip(tags, tags[1:]):
                 assert (
@@ -792,3 +804,48 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             )
             assert successful(outcome), outcome
             assert reopened == final_cut, (reopened, final_cut)
+
+    if qualified and mode == "restart_indexed":
+        # Create a combination no coordinator has queried. The single-key
+        # commit must advance exactly one row clock above the prior cross-
+        # shard transaction. The other owners must close through its time
+        # without receiving a new batch or a query to publish a witness.
+        confirm_batch(
+            api,
+            name,
+            {"a_after_rotation": {"at": hours[17], "other": hours[0]}},
+            indexed=True,
+        )
+        expected[hours[17]] += 1
+        n += 1
+        api.restart_server()
+        fresh_cut = {}
+        fresh_times = []
+        cold = read(
+            api.s,
+            restrict=True,
+            proof=fresh_cut,
+            observed_times=fresh_times,
+            minimum=final_cut,
+        )
+        assert cold == ("materialized_temporal",), cold
+        assert fresh_times[0] > final_times[0], (fresh_times, final_times)
+        assert set(fresh_cut) == set(final_cut)
+        assert fresh_cut["token"] != final_cut["token"]
+        assert (
+            sum(
+                fresh_cut[group] > final_cut[group]
+                for group in final_cut
+                if group != "token"
+            )
+            == 1
+        ), (final_cut, fresh_cut)
+        scanned_cut = {}
+        scan = read(
+            api.s,
+            restrict=True,
+            compound=True,
+            minimum=fresh_cut,
+            proof=scanned_cut,
+        )
+        assert successful(scan) and scanned_cut == fresh_cut, (scan, scanned_cut)

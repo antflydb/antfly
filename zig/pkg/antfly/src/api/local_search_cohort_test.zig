@@ -79,6 +79,28 @@ fn statsAllocationFailure(a: std.mem.Allocator) !void {
     return error.MissingStats;
 }
 
+test "retained read client search cohort successor preserves the parent clock on a new local receipt" {
+    const native = @import("antfly_local_sources").storage_statement_read_fence;
+    const visibility = native.test_receipts.visibility;
+    const T = native.timeline.Time;
+    var path = try TestDirectory.init("statement-successor");
+    defer path.cleanup();
+    var db = try db_mod.DB.open(std.testing.allocator, path.path(), .{ .identity_namespace = .{ .table_id = 7, .shard_id = 22, .range_id = 22 }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const owner = visibility.Owner{ .incarnation = db.statementBinding().domain().?, .lineage = @splat(3) };
+    const entry = visibility.Entry{ .owner = owner, .term = 2, .index = 8, .predecessor = 0 };
+    const parent = visibility.Progress{ .owner = .{ .lineage = owner.lineage, .incarnation = @splat(7) }, .position = .{ .term = 9, .index = 100 }, .last = T.tick(14), .closed = T.tick(12) };
+    const bounds = native.RankedRead.rangeDigest("", "");
+    try std.testing.expectError(error.InvalidTimelineOwner, db.applyOrderedTimelineSuccessor(entry, native.RankedRead.rangeDigest("a", "b"), &.{parent}, null));
+    const installed = try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null);
+    try std.testing.expectError(error.InvalidTimelineOwner, db.captureOrderedTimelineParent(owner, native.RankedRead.rangeDigest("a", "b")));
+    try std.testing.expectEqualDeep(installed.progress, try db.captureOrderedTimelineParent(owner, bounds));
+    try std.testing.expectEqualDeep(installed, try db.verifyOrderedTimelineBaseline(entry, T.tick(14), bounds));
+    try std.testing.expectEqualDeep(installed, try db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
+    try db.applyOrderedTimelineClose(.{ .term = 2, .index = 9 }, owner, T.tick(18));
+    try std.testing.expectError(error.InvalidTimelineBaseline, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, null));
+}
+
 test "retained read client search cohort resolves prepared documents and visibility in one database mutation" {
     const imports = @import("antfly_local_sources");
     const tx = imports.storage_transactions;
@@ -239,6 +261,7 @@ test "retained read client search cohort intersects native primary pins after co
     }
     opts.required_lineage = timeline.lineage;
     try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
+    try std.testing.expectError(error.MissingTimelineBaseline, receipts.visibility.TimelineProbe.require(&left, timeline.lineage));
     // Two independent primary checkpoints share a store signing key.
     // Migrate at one instant despite different physical receipt positions.
     const migration = @import("../metadata/storage/statement_activation.zig");
@@ -365,7 +388,14 @@ test "retained read client search cohort intersects native primary pins after co
     try std.testing.expectError(error.InvalidTimelinePosition, recovery.verifyPrimary(&binding_cut, 21, 3, &left));
     binding_cut.installed.index = 5;
     try std.testing.expectError(error.InvalidTimelinePosition, recovery.verifyPrimary(&binding_cut, 21, 7, &left));
-    const leader = try left.probeTimeline(timeline.lineage) orelse return error.ExpectedLeaderProbe;
+    {
+        // A background writer may own apply while BEGIN is sampling.
+        // Contention is safe to resample before a proposal is sent.
+        left.core.lockApply();
+        defer left.core.unlockApply();
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, receipts.visibility.TimelineProbe.require(&left, timeline.lineage));
+    }
+    const leader = try receipts.visibility.TimelineProbe.require(&left, timeline.lineage);
     const proof12: imports.storage_read_consistency.ReadSafetyBarrier.FrozenProof = .{ .incarnation = 77, .term = 2, .applied_index = 7, .local_mount = 5 };
     var admission: @import("../data/statement_close.zig").Admission = .{
         .group_id = 21,
@@ -502,8 +532,17 @@ test "retained read client search cohort intersects native primary pins after co
         var prepare_request = db_mod.types.BatchRequest{ .timestamp_ns = 25, .writes = &.{.{ .key = command.operation.prepare.writes[0].key, .value = command.operation.prepare.writes[0].value }}, .transaction = .{ .prepare = .{ .txn_id = id, .topology_epoch = destination.fence.topology_epoch } } };
         if (comptime @hasField(@TypeOf(prepare_request.transaction.?.prepare), "ordinary_producer")) prepare_request.transaction.?.prepare.ordinary_producer = true;
         try std.testing.expectError(error.InvalidTimelineVote, ordered.proposeMutation(a, destination, prepare_proof, prepared_probe, ready, index - 1, vote_clock, prepare_request, .{}, null));
-        const prepare = try ordered.proposeMutation(a, destination, prepare_proof, prepared_probe, ready, index - 1, vote_clock, prepare_request, phase, null);
+        const canonical = try ordered.proposeMutation(a, destination, prepare_proof, prepared_probe, ready, index - 1, vote_clock, prepare_request, phase, null);
+        defer a.free(canonical);
+        const owner_digest = try destination.admissionDigest(a);
+        var staged = try ordered.StagedPrepare.init(a, destination, prepare_proof, prepared_probe, vote_clock, prepare_request, phase);
+        defer staged.deinit(a);
+        try std.testing.expectError(error.ReadUnavailable, staged.take(destination, ready, index, prepare_request, owner_digest));
+        try std.testing.expectError(error.InvalidTimelineVote, staged.take(destination, ready, index - 1, prepare_request, @splat(0)));
+        const prepare = try staged.take(destination, ready, index - 1, prepare_request, owner_digest);
         defer a.free(prepare);
+        try std.testing.expectEqualSlices(u8, canonical, prepare);
+        try std.testing.expectError(error.InvalidTimelineVote, staged.take(destination, ready, index - 1, prepare_request, owner_digest));
         var participant_entry = try ordered.decode(a, destination, prepare);
         defer participant_entry.deinit(a);
         try std.testing.expect(participant_entry.rows == null);

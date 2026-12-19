@@ -6069,7 +6069,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (!residentObservationMatches(lease.entry, &descriptor)) return error.InvalidTimelineOwner;
         }
         const timeline = try lease.owner().timelineOwner(table, group);
-        const progress = try timeline.probeTimeline(lineage) orelse return error.MissingTimelineBaseline;
+        const progress = try @import("antfly_local_sources").storage_db_apply_receipts.visibility.TimelineProbe.require(timeline, lineage);
         const participant = if (id) |key| try timeline.participant(lineage, key) else null;
         try controls.check();
         return .{ .progress = progress, .participant = participant };
@@ -7284,10 +7284,15 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (input.table_id != self.route.table_id or !std.mem.eql(u8, input.table, self.table)) return error.CatalogGenerationChanged;
             const proof = self.frozen_proof;
             if (proof == null and !self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
-            try validate(self);
+            // Activated readers stay private until repin or pinRanked
+            // validates the frozen quorum proof under this same fence.
+            // Recheck local ownership around the pin without two extra
+            // quorum round trips inside the mutation barrier.
+            const activated = self.route.statement_timeline != null;
+            if (activated) try validateLocal(self) else try validate(self);
             const native = try self.native.captureRanked(alloc, input);
             errdefer native.deinit();
-            try validate(self);
+            if (activated) try validateLocal(self) else try validate(self);
             var owner = self.owner.cloneRead();
             errdefer owner.deinit();
             const name = try alloc.dupe(u8, self.table);
@@ -7422,13 +7427,43 @@ pub const ProvisionedKernelOwnerSource = struct {
         frozen_proof: ?read_gate.ReadSafetyBarrier.FrozenProof,
 
         fn check(self: *@This()) !void {
-            if (self.cancellation) |token| try token.check();
-            if (self.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
-            try self.source.validateRoutedRead(self.alloc, self.route, self.group, self.table);
-            if (self.frozen_proof) |proof| {
-                const verify = self.source.read_safety_barrier.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
-                try verify(self.source.read_safety_barrier.ptr, self.group, proof, self.deadline_ns, self.cancellation orelse .none);
-            } else if (!self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
+            const clock = @import("antfly_platform").time;
+            const cancel: db_types.CancellationToken = self.cancellation orelse .none;
+            try cancel.check();
+            const now = clock.monotonicNs();
+            const deadline = @min(self.deadline_ns orelse std.math.maxInt(u64), now +| 5 * std.time.ns_per_s);
+            if (now >= deadline) return error.DeadlineExceeded;
+            var route = self.route;
+            route.admission_deadline_ns = deadline;
+            route.admission_cancellation = cancel;
+            const proof = self.frozen_proof orelse {
+                if (!self.source.standalone_snapshot_owner) return error.SqlStatementSnapshotRequired;
+                return self.source.validateRoutedRead(self.alloc, route, self.group, self.table);
+            };
+            const barrier = self.source.read_safety_barrier;
+            const verify = barrier.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
+            const budget = self.source.catalog.budget(self.source.catalog.routeFenceDeadline(route));
+            // A retained root owns no mutation fence. Match the main
+            // authority contract. Only retry unavailable observations,
+            // keeping the same reader, owner, route, proof and deadline.
+            while (true) {
+                try cancel.check();
+                budget.checkpoint() catch {
+                    if (self.deadline_ns) |end| if (clock.monotonicNs() >= end) return error.DeadlineExceeded;
+                    return error.ReadUnavailable;
+                };
+                self.source.validateRoutedRead(self.alloc, route, self.group, self.table) catch |err| {
+                    if (err != error.ReadUnavailable) return err;
+                    budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
+                    continue;
+                };
+                verify(barrier.ptr, self.group, proof, deadline, cancel) catch |err| {
+                    if (err != error.ReadUnavailable) return err;
+                    budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
+                    continue;
+                };
+                return;
+            }
         }
         fn retainedPlacement(raw: *anyopaque) !?Read.Placement {
             const self: *@This() = @ptrCast(@alignCast(raw));
