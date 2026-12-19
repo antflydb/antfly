@@ -10332,11 +10332,16 @@ pub const DB = struct {
         return .{ .binding = binding, .progress = progress };
     }
 
+    pub fn applyOrderedTimelineSeal(self: *DB, entry: apply_receipts.visibility.Entry, action: apply_receipts.visibility.SealAction, seal: apply_receipts.visibility.SourceSeal) !apply_receipts.visibility.InstalledBaseline {
+        return self.installOrderedTimeline(entry, seal.bounds, .{ .seal = .{ .action = action, .value = seal } });
+    }
+
     pub fn applyOrderedTimelineBaseline(self: *DB, entry: apply_receipts.visibility.Entry, instant: @import("../statement_timeline.zig").Time, bounds: [32]u8) !apply_receipts.visibility.InstalledBaseline {
         return self.installOrderedTimeline(entry, bounds, .{ .initial = instant });
     }
 
     const TimelineInstall = union(enum) {
+        seal: struct { action: apply_receipts.visibility.SealAction, value: apply_receipts.visibility.SourceSeal },
         initial: @import("../statement_timeline.zig").Time,
         successor: struct { parents: []const apply_receipts.visibility.Progress, receiver: apply_receipts.visibility.Receiver },
     };
@@ -10362,6 +10367,7 @@ pub const DB = struct {
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
         const disposition = switch (install) {
+            .seal => |cut| try apply_receipts.stageSeal(&txn, entry, cut.action, cut.value),
             .initial => |instant| try apply_receipts.stageVisibility(&txn, entry, .{ .baseline = instant }),
             .successor => |cut| try apply_receipts.stageSuccessor(&txn, entry, bounds, cut.parents, cut.receiver),
         };

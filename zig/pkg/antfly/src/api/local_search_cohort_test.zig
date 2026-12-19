@@ -139,13 +139,49 @@ test "retained read client search cohort successor preserves the parent clock on
     defer db.close();
     const owner = visibility.Owner{ .incarnation = db.statementBinding().domain().?, .lineage = @splat(3) };
     const entry = visibility.Entry{ .owner = owner, .term = 2, .index = 8, .predecessor = 0 };
-    const parent = visibility.Progress{ .owner = .{ .lineage = owner.lineage, .incarnation = @splat(7) }, .position = .{ .term = 9, .index = 100 }, .last = T.tick(14), .closed = T.tick(12) };
+
     try db.updateRange(.{ .start = "m", .end = "" });
     const bounds = native.RankedRead.rangeDigest("m", "");
     const receiver = visibility.Receiver{ .split_destination = .{
         .marker = .{ .transition_id = 4, .attempt_epoch = 2, .source_group_id = 21, .destination_group_id = 22, .bootstrap_complete = true },
         .sequence = 19,
     } };
+    var source_path = try TestDirectory.init("statement-source-seal");
+    defer source_path.cleanup();
+    const options = db_mod.OpenOptions{ .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 }, .start_optional_runtimes = false, .start_index_workers = false };
+    const original = native.RankedRead.rangeDigest("", "");
+    const seal = visibility.SourceSeal{ .plan = @splat(12), .bounds = original, .copy = try visibility.SourceSeal.splitCopy(bounds, receiver.split_destination) };
+    var parent: visibility.Progress = undefined;
+    {
+        var source = try db_mod.DB.open(std.testing.allocator, source_path.path(), options);
+        defer source.close();
+        const prior = visibility.Owner{ .lineage = owner.lineage, .incarnation = source.statementBinding().domain().? };
+        const initial = try source.applyOrderedTimelineBaseline(.{ .owner = prior, .term = 8, .index = 97, .predecessor = 0 }, T.tick(14), original);
+        try std.testing.expectError(error.InvalidTimelineOwner, db.applyOrderedTimelineSuccessor(entry, bounds, &.{initial.progress}, receiver));
+        parent = (try source.applyOrderedTimelineSeal(.{ .owner = prior, .term = 9, .index = 100, .predecessor = 97 }, .freeze, seal)).progress;
+        try std.testing.expectEqual(initial.progress.last, parent.last);
+        try std.testing.expectEqual(initial.progress.closed, parent.closed);
+    }
+    {
+        var source = try db_mod.DB.open(std.testing.allocator, source_path.path(), options);
+        defer source.close();
+        const freeze = visibility.Entry{ .owner = parent.owner, .term = 9, .index = 100, .predecessor = 97 };
+        const recovered = try source.captureOrderedTimelineParent(parent.owner, original);
+        try std.testing.expectEqualDeep(parent, recovered);
+        try std.testing.expectEqualDeep(parent, (try source.applyOrderedTimelineSeal(freeze, .freeze, seal)).progress);
+        try std.testing.expect(recovered.idleClose(30) == null);
+        try std.testing.expectError(error.TimelineSealed, recovered.propose(30, T.tick(1)));
+        try std.testing.expectError(error.TimelineSealed, source.applyOrderedTimelineClose(.{ .term = 10, .index = 101 }, parent.owner, T.tick(18)));
+        var foreign = seal;
+        foreign.plan = @splat(13);
+        try std.testing.expectError(error.InvalidTimelinePosition, source.applyOrderedTimelineSeal(freeze, .freeze, foreign));
+        const release = visibility.Entry{ .owner = parent.owner, .term = 10, .index = 102, .predecessor = 100 };
+        try std.testing.expectError(error.InvalidTimelineOwner, source.applyOrderedTimelineSeal(release, .release, foreign));
+        const resumed = try source.applyOrderedTimelineSeal(release, .release, seal);
+        try std.testing.expectEqualDeep(resumed, try source.applyOrderedTimelineSeal(release, .release, seal));
+        try std.testing.expect(resumed.progress.seal == null);
+        try source.applyOrderedTimelineClose(.{ .term = 10, .index = 103 }, parent.owner, T.tick(18));
+    }
     try std.testing.expectError(error.SplitBootstrapIncomplete, db.applyOrderedTimelineSuccessor(entry, bounds, &.{parent}, receiver));
     var wrong = receiver;
     wrong.split_destination.marker.attempt_epoch += 1;

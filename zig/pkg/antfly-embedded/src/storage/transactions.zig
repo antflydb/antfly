@@ -10167,7 +10167,9 @@ test "docstore statement timeline successors carry only drained logical time acr
     const owner = range_visibility.Owner{ .lineage = @splat(21), .incarnation = @splat(22) };
     const successor = range_visibility.Owner{ .lineage = owner.lineage, .incarnation = @splat(23) };
     const original = range_visibility.Entry{ .owner = owner, .term = 3, .index = 8, .predecessor = 0 };
-    const entry = range_visibility.Entry{ .owner = successor, .term = 4, .index = 12, .predecessor = 8 };
+    const entry = range_visibility.Entry{ .owner = successor, .term = 4, .index = 12, .predecessor = 10 };
+    const freeze = range_visibility.Entry{ .owner = owner, .term = 3, .index = 10, .predecessor = 8 };
+    const seal = range_visibility.SourceSeal{ .plan = @splat(5), .bounds = @splat(2) };
     var parents: [2]range_visibility.Progress = undefined;
     {
         var store = try DocStore.open(a, path, .{});
@@ -10180,11 +10182,15 @@ test "docstore statement timeline successors carry only drained logical time acr
         }
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
+        _ = try visibility_receipts.stageSeal(&txn, freeze, .freeze, seal);
         parents[0] = try range_visibility.drainedParent(&txn, owner);
         parents[1] = parents[0];
         try std.testing.expectError(error.InvalidTimelineOwner, visibility_receipts.stageSuccessor(&txn, entry, @splat(1), &parents, .{ .retained = 0 }));
         parents[1].owner.incarnation = @splat(24);
         parents[1].position = .{ .term = 99, .index = 8000 };
+        parents[1].seal.?.plan = @splat(8);
+        try std.testing.expectError(error.InvalidTimelineOwner, range_visibility.successorFloor(successor, &parents));
+        parents[1].seal.?.plan = seal.plan;
         parents[1].last = T.tick(11);
         parents[1].closed = T.tick(14);
         try std.testing.expectEqual(T.tick(14), try range_visibility.successorFloor(successor, &parents));
@@ -10255,6 +10261,7 @@ test "docstore statement timeline reserves and resolves with real transaction in
         try std.testing.expect(try mgr.hasIntents(id));
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
+        try std.testing.expectError(error.TimelineDrainRequired, visibility_receipts.stageSeal(&txn, entry(3), .freeze, .{ .plan = @splat(5), .bounds = @splat(2) }));
         try std.testing.expectError(error.TimelineDrainRequired, range_visibility.drainedParent(&txn, owner));
         _ = try visibility_receipts.stageVisibility(&txn, entry(3), .{ .close = T.tick(9) });
         try txn.commit();

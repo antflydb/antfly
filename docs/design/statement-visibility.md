@@ -1063,12 +1063,25 @@ exact statement oracle under ingestion and replacement on both branches.
 
 ### Replacing an activated range
 
+The catalog topology epoch covers the entire partition map. A split or
+merge therefore rotates the admission target of every surviving group,
+including groups whose bounds stay unchanged. The transition must bind the
+previous logical cut, the proposed cover, the attempt and both route epochs.
 Freeze the affected participant set before copying the final rows. Exclude
 idle closes and new enlistment while resolving prior work. Under the mount
 lock check the physical owner and bounds and pin the primary transaction.
 Release the lock before inspecting transaction journals. A reservation,
 unretired decision, or unacknowledged delivery blocks handoff even when
 the visible rows already match.
+
+A drained owner records the ordered freeze with its predecessor, plan,
+original bounds and optional copy digest in the checksummed STF1 head.
+Freezing advances only the applied cursor. The row image and its safe
+interval stay readable. New row mutations, votes and idle closes are fenced
+until a matching ordered release (STR1) or a verified successor replaces
+the head. A lost reply can be recovered after reopening. Release is valid
+only under the committed decision for that same plan. A stale seal by
+itself cannot authorize a child after rollback.
 
 The successor starts at the greatest logical assignment or close of every
 parent. A child receives no history before this instant. A retained parent
@@ -1079,8 +1092,9 @@ The checksummed STL4 installation head includes the destination bounds,
 local predecessor, retained receiver ordinal (if any) and ordered parent
 receipts with their owners and both clocks. Truncation cannot turn it
 into an initial activation. The next ordered effect replaces this head
-with an ordinary STL3 record, reclaiming the 203 extra bytes. All replicas
-must recognize STL4 before admitting handoffs. Validate this head on
+with an ordinary STL3 record, reclaiming the 235 extra bytes. All replicas
+must recognize the seal, release and installation formats before admitting
+handoffs. Validate this head on
 duplicate apply and read-only acknowledgment recovery. Equal floors alone
 cannot distinguish a different contributing parent or an initial baseline.
 The first new assignment must exceed the inherited floor. Never compare
@@ -1092,10 +1106,16 @@ catch-up has finished. A repeated completion can even be a no-op. Seal
 the drained source at its final delta sequence. During initial install
 the destination verifies the persisted range, completed bootstrap,
 transition, attempt, group pair and exact copied sequence in the native
-baseline write transaction. The second parent slot of a one-parent
-split stores the copy evidence. Duplicate apply and acknowledgment
+baseline write transaction. The parent proof binds the destination
+bounds and copy evidence to the same transition. Duplicate apply and acknowledgment
 recovery use that evidence even after bootstrap marker cleanup.
-Acknowledging pages cannot substitute for the source seal.
+Acknowledging pages cannot substitute for the source seal. Use the raw
+Raft split delta sequence, which can advance by sparse log indices. Even
+zero requires an explicit sequence and acknowledgment. Validate the
+attempt and predecessor at the same cut. The embedded delta allocator can
+reserve numbers before commit. A participant decision can invalidate the
+projection, so a matching sequence alone is insufficient. Reconcile the
+authoritative native rows and verify projection root continuity first.
 Metadata must bind the transition attempt and prior activation to the
 exact new cover, final copy and destination receipts. Publish the cover,
 activation receipt and new route fences together and invalidate the prior

@@ -140,6 +140,39 @@ pub const Command = union(enum) {
     close: Time,
 };
 
+/// The data owner supplies the committed transition digest and the
+/// validated source delta. Never infer either from local clocks or copy
+/// notifications. All participants in a cover change share one plan.
+pub const SourceSeal = struct {
+    plan: [32]u8,
+    bounds: [32]u8,
+    copy: [32]u8 = @splat(0),
+
+    pub fn validate(self: SourceSeal) !void {
+        if (std.mem.allEqual(u8, &self.plan, 0) or std.mem.allEqual(u8, &self.bounds, 0))
+            return error.InvalidTimelineOwner;
+    }
+
+    pub fn splitCopy(bounds: [32]u8, progress: split_state.SplitImportProgress) ![32]u8 {
+        const m = progress.marker;
+        if (!m.bootstrap_complete or m.transition_id == 0 or m.attempt_epoch == 0 or
+            m.source_group_id == 0 or m.destination_group_id == 0 or m.source_group_id == m.destination_group_id)
+            return error.InvalidTimelineOwner;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/split-copy/v1");
+        hash.update(&bounds);
+        var marker: [33]u8 = undefined;
+        var seq: [8]u8 = undefined;
+        hash.update(split_state.encodeSplitBootstrapMarker(m, &marker));
+        hash.update(split_state.encodeSplitDeltaFinalSeq(progress.sequence, &seq));
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
+    }
+};
+
+pub const SealAction = enum { freeze, release };
+
 const State = struct {
     entry: Entry,
     last: Time,
@@ -155,12 +188,15 @@ const State = struct {
     // The assignment high-water mark includes votes. A vote alone never
     // advances the lower bound of the visible row image.
     row_since: Time,
+    seal: ?SourceSeal = null,
+    const seal_size = size + 104;
     const size = 148;
     const successor_size = size + @sizeOf(SuccessorRecord);
     const position_size = 132;
     const legacy_size = 124;
     fn recognizable(b: []const u8) bool {
-        return (b.len == successor_size and std.mem.eql(u8, b[0..4], "STL4")) or
+        return (b.len == seal_size and (std.mem.eql(u8, b[0..4], "STF1") or std.mem.eql(u8, b[0..4], "STR1"))) or
+            (b.len == successor_size and std.mem.eql(u8, b[0..4], "STL4")) or
             (b.len == size and std.mem.eql(u8, b[0..4], "STL3")) or
             (b.len == position_size and std.mem.eql(u8, b[0..4], "STL2")) or
             (b.len == legacy_size and std.mem.eql(u8, b[0..4], "STL1"));
@@ -195,6 +231,18 @@ const State = struct {
         return bytes;
     }
 
+    fn encodeSeal(s: State, action: SealAction, seal: SourceSeal) [seal_size]u8 {
+        var bytes: [seal_size]u8 = undefined;
+        bytes[0 .. size - 8].* = s.encode()[0 .. size - 8].*;
+        bytes[0..4].* = if (action == .freeze) "STF1".* else "STR1".*;
+        std.mem.writeInt(u64, bytes[140..148], s.entry.predecessor, .big);
+        bytes[148..180].* = seal.plan;
+        bytes[180..212].* = seal.bounds;
+        bytes[212..244].* = seal.copy;
+        std.mem.writeInt(u64, bytes[244..], std.hash.XxHash64.hash(0, bytes[0..244]), .big);
+        return bytes;
+    }
+
     fn decode(b: []const u8, owner: Owner) !State {
         if (!recognizable(b)) return error.InvalidTimelineRecord;
         const body = b[0 .. b.len - 8];
@@ -209,6 +257,7 @@ const State = struct {
                 .index = std.mem.readInt(u64, b[44..52], .big),
                 .predecessor = 0,
             },
+            .seal = if (b.len == seal_size and b[2] == 'F') .{ .plan = b[148..180].*, .bounds = b[180..212].*, .copy = b[212..244].* } else null,
             // An older head cannot certify any earlier generation.
             .row_position = if (b.len == legacy_size) std.mem.readInt(u64, b[44..52], .big) else std.mem.readInt(u64, b[116..124], .big),
             .last = try decodeTime(b[52..68]),
@@ -219,6 +268,11 @@ const State = struct {
             .debts = std.mem.readInt(u64, b[92..100], .big),
             .oldest = try decodeTime(b[100..116]),
         };
+        if (b.len == seal_size) {
+            const prior = std.mem.readInt(u64, b[140..148], .big);
+            if (prior == 0 or prior >= s.entry.index or s.debts != 0) return error.InvalidTimelineRecord;
+            if (s.seal) |seal| try seal.validate();
+        }
         if ((s.debts == 0) != (@backingInt(s.oldest) == 0) or @backingInt(s.oldest) > @backingInt(s.last))
             return error.InvalidTimelineRecord;
         if (!valid(s.row_since) or @backingInt(s.row_since) > @backingInt(s.last)) return error.InvalidTimelineRecord;
@@ -425,6 +479,7 @@ pub const MetadataReceipt = struct {
         if (disposition == .already_applied) return null;
         self.writes[0] = receipts.orderedApplyReceiptWrite(incoming, &self.receipt);
         var head = current orelse return self.writes[0..1];
+        if (head.seal != null) return error.TimelineSealed;
         if (incoming.term < head.entry.term) return error.InvalidTimelinePosition;
         head.entry = .{ .owner = head.entry.owner, .term = incoming.term, .index = incoming.index, .predecessor = prior.?.index };
         switch (effect) {
@@ -492,15 +547,18 @@ pub const Progress = struct {
     last: Time,
     closed: Time,
 
+    seal: ?SourceSeal = null,
+
     pub fn load(txn: anytype, owner: Owner) !Progress {
         try owner.validate();
         const s = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
         const receipt = (try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn)) orelse return error.InvalidTimelinePosition;
         if (receipt.index != s.entry.index or receipt.term != s.entry.term) return error.InvalidTimelinePosition;
-        return .{ .owner = owner, .position = receipt, .last = s.last, .closed = s.closed };
+        return .{ .owner = owner, .position = receipt, .last = s.last, .closed = s.closed, .seal = s.seal };
     }
 
     pub fn propose(self: Progress, physical: u64, dependency: Time) !Assignment {
+        if (self.seal != null) return error.TimelineSealed;
         const instant = try timeline.earliest(physical, dependency, self.last, self.closed);
         if (!valid(instant)) return error.ClockExhausted;
         return .{ .physical = physical, .dependency = dependency, .proposed = instant };
@@ -510,6 +568,7 @@ pub const Progress = struct {
     /// remain capped by their unresolved votes until resolution. Repeated
     /// or backward clock samples require no new log entry.
     pub fn idleClose(self: Progress, physical: u64) ?Time {
+        if (self.seal != null) return null;
         const tick = Time.tick(physical);
         const through = if (@backingInt(self.last) > @backingInt(tick)) self.last else tick;
         return if (@backingInt(through) > @backingInt(self.closed)) through else null;
@@ -600,6 +659,30 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
     return progress;
 }
 
+/// A seal advances the applied cursor only. Existing readers and their
+/// row/close intervals are unaffected. Release is a separate ordered
+/// decision for an unchanged owner, including a cancelled handoff.
+pub fn stageSeal(txn: anytype, entry: Entry, action: SealAction, seal: SourceSeal, duplicate: bool) !void {
+    try seal.validate();
+    if (entry.predecessor == 0 or entry.index <= entry.predecessor) return error.InvalidTimelinePosition;
+    const parent = try drainedParent(txn, entry.owner);
+    const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
+    var state = try State.decode(bytes, entry.owner);
+    state.entry = entry;
+    const encoded = state.encodeSeal(action, seal);
+    if (duplicate) {
+        if (!std.mem.eql(u8, bytes, &encoded)) return error.InvalidTimelinePosition;
+        return;
+    }
+    if (parent.position.index != entry.predecessor or parent.position.term > entry.term)
+        return error.InvalidTimelinePosition;
+    switch (action) {
+        .freeze => if (parent.seal != null) return error.TimelineSealed,
+        .release => if (!std.meta.eql(parent.seal orelse return error.InvalidTimelineOwner, seal)) return error.InvalidTimelineOwner,
+    }
+    try txn.put(&state_key, &encoded);
+}
+
 // A floor is not a handoff identity. Keep only the current installation
 // alongside the ordered receipt. All other entry fields are checked by
 // verifyInstall and State.decode. Encode without native struct padding.
@@ -609,12 +692,12 @@ pub const Receiver = union(enum) {
     split_destination: split_state.SplitImportProgress,
 };
 
-pub const SuccessorRecord = [43 + 2 * 80]u8;
+pub const SuccessorRecord = [43 + 2 * 80 + 32]u8;
 
 pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, receiver: Receiver) !SuccessorRecord {
     if (parents.len == 0 or parents.len > 2) return error.InvalidTimelineOwner;
     var bytes: SuccessorRecord = @splat(0);
-    bytes[0] = 2;
+    bytes[0] = 3;
     bytes[1] = @intCast(parents.len);
     switch (receiver) {
         .retained => |slot| {
@@ -622,16 +705,20 @@ pub fn successorRecord(entry: Entry, bounds: [32]u8, parents: []const Progress, 
             bytes[2] = @intCast(slot + 1);
         },
         .split_destination => |cut| {
-            const m = cut.marker;
-            if (parents.len != 1 or !m.bootstrap_complete or m.transition_id == 0 or m.attempt_epoch == 0 or
-                m.source_group_id == 0 or m.destination_group_id == 0 or m.source_group_id == m.destination_group_id)
-                return error.InvalidTimelineOwner;
-            // A split has one parent. Its second slot identifies the final
-            // copied delta and the exact attempt that produced it.
-            _ = split_state.encodeSplitBootstrapMarker(m, bytes[123..156]);
-            _ = split_state.encodeSplitDeltaFinalSeq(cut.sequence, bytes[156..164]);
+            if (parents.len != 1) return error.InvalidTimelineOwner;
+            const seal = parents[0].seal orelse return error.InvalidTimelineOwner;
+            if (!std.meta.eql(seal.copy, try SourceSeal.splitCopy(bounds, cut))) return error.InvalidTimelineBaseline;
         },
     }
+    var proof = std.crypto.hash.Blake3.init(.{});
+    proof.update("antfly/parent-seals/v1");
+    for (parents) |parent| {
+        const seal = parent.seal orelse return error.InvalidTimelineOwner;
+        proof.update(&seal.plan);
+        proof.update(&seal.bounds);
+        proof.update(&seal.copy);
+    }
+    proof.final(bytes[203..235]);
     bytes[3..35].* = bounds;
     std.mem.writeInt(u64, bytes[35..43], entry.predecessor, .big);
     for (parents, 0..) |parent, i| {
@@ -654,6 +741,9 @@ pub fn successorFloor(owner: Owner, parents: []const Progress) !Time {
     if (parents.len != 1 and parents.len != 2) return error.InvalidTimelineOwner;
     var floor = Time.tick(0);
     for (parents, 0..) |parent, i| {
+        const seal = parent.seal orelse return error.InvalidTimelineOwner;
+        try seal.validate();
+        if (i != 0 and !std.meta.eql(seal.plan, parents[0].seal.?.plan)) return error.InvalidTimelineOwner;
         try parent.owner.validate();
         if (!std.meta.eql(owner.lineage, parent.owner.lineage) or
             (i != 0 and std.meta.eql(parent.owner, parents[0].owner))) return error.InvalidTimelineOwner;
@@ -701,6 +791,7 @@ pub fn stage(txn: anytype, entry: Entry, command: Command, successor: ?*const Su
         try installDrained(txn, entry, command.baseline, successor);
         return;
     };
+    if (s.seal != null) return error.TimelineSealed;
     if (s.entry.index != entry.predecessor or s.entry.term > entry.term) return error.InvalidTimelinePosition;
     s.entry = entry;
     switch (command) {
