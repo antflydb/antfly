@@ -11395,6 +11395,20 @@ fn cudaKeepQ6KQuantizedByName(name: []const u8) bool {
     // the experts' footprint (Qwen4's Q6_K down experts are 1 GiB a layer
     // as F32) and send them down the per-expert fallback.
     if (std.mem.indexOf(u8, name, "_exps.weight") != null) return true;
+    // GGUF llama.cpp-style lm head: dequantizing a 2048x248320 Q6_K tensor
+    // costs 4x device memory and lands every decode step's final projection
+    // on the generic f32_cuda dense path instead of the Q6_K row-GEMV route
+    // (launchQuantMmRows / launchKQuantQ8_1Row / launchLinearQ6KTile4F32)
+    // already used for other Q6_K matrix weights above.
+    if (std.mem.eql(u8, name, "output.weight")) return true;
+    // Qwen4's Gated DeltaNet / hyper-connection linears: the imatrix
+    // quantizer stores these as Q4_K on some layers and Q6_K on others
+    // (confirmed against the GGUF tensor-info table), so the same tensor
+    // role takes a different route per layer today. Keep the Q6_K layers
+    // quantized too, through the same generic Q6_K dispatch.
+    if (std.mem.endsWith(u8, name, ".attn_qkv_gate.weight")) return true;
+    if (std.mem.endsWith(u8, name, ".attn_v.weight")) return true;
+    if (std.mem.endsWith(u8, name, ".ffn_down_shexp.weight")) return true;
     return false;
 }
 
@@ -11403,6 +11417,45 @@ fn isKnownQuantStorage(storage: weight_source_mod.QuantizedStorage, known: gguf_
         .known => |actual| actual == known,
         else => false,
     };
+}
+
+test "Qwen4 Q6_K generic tensors keep their quantized storage on upload" {
+    const q6_storage = weight_source_mod.QuantizedStorage{
+        .tensor_type = .{ .known = .Q6_K },
+        .raw_bytes = &.{},
+        .shape = &.{ 2048, 512 },
+        .allocator = std.testing.allocator,
+    };
+    // Qwen4's imatrix quantizer stores these tensor roles as Q6_K on some
+    // layers and Q4_K on others (confirmed against the checkpoint's own
+    // GGUF tensor-info table); when Q6_K, they must stay quantized through
+    // upload so the shared Q6_K dispatch (launchQuantMmRows /
+    // launchKQuantQ8_1Row / launchLinearQ6KTile4F32) can run them instead
+    // of a 4x-larger F32 dense fallback.
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("output.weight", q6_storage));
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.0.attn_qkv_gate.weight", q6_storage));
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.39.attn_qkv_gate.weight", q6_storage));
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.3.attn_v.weight", q6_storage));
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.0.ffn_down_shexp.weight", q6_storage));
+    // Unrelated tensor roles are untouched: still dequantized when Q6_K, and
+    // the new suffixes must not match on substring alone.
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.3.attn_q.weight", q6_storage));
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.3.attn_k.weight", q6_storage));
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.3.attn_output.weight", q6_storage));
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.0.ssm_out.weight", q6_storage));
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.0.not_attn_v.weight", q6_storage));
+    try std.testing.expect(cudaShouldDequantizeWeightOnUpload("blk.0.ffn_gate_inp.weight", q6_storage));
+
+    // Q4_K storage for the same names is unaffected by this predicate (it
+    // only gates Q6_K); the Q4_K dispatch path decides those independently.
+    const q4_storage = weight_source_mod.QuantizedStorage{
+        .tensor_type = .{ .known = .Q4_K },
+        .raw_bytes = &.{},
+        .shape = &.{ 2048, 512 },
+        .allocator = std.testing.allocator,
+    };
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("output.weight", q4_storage));
+    try std.testing.expect(!cudaShouldDequantizeWeightOnUpload("blk.0.attn_qkv_gate.weight", q4_storage));
 }
 
 pub fn f32ToBf16BitsRoundNearestEven(value: f32) u16 {
