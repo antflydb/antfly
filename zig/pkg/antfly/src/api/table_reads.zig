@@ -7063,7 +7063,7 @@ pub const HostedProvisionedTableReadSource = struct {
     read_safety_barrier: raft_mod.ReadSafetyBarrier,
     router: table_router.HostedGroupRouter,
     executor: http_common.RequestExecutor,
-    prefer_graph_projection: bool = false,
+    prefer_projection_owner: bool = false,
     retry_failed_endpoint: bool = false,
     io_impl: ?FanoutIo = null,
     internal_service_secret: ?[]const u8 = null,
@@ -8462,6 +8462,10 @@ pub const HostedProvisionedTableReadSource = struct {
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
         routed_source.retry_failed_endpoint = req.native_query_cut == null;
+        // Hierarchy children depend on the enrichment projection. A quorum
+        // reader may have the source row while only the worker can finish it.
+        routed_source.prefer_projection_owner = req.hierarchy_children != null and
+            req.native_query_cut == null and !searchRequestHasUnserializableResolvedDocFilter(req);
         const self = &routed_source;
         var route_snapshot = try requestRoutedSpanSnapshot(alloc, self.catalog, table_name, "", "", .{ .search = req }, queryRoutingDeadline(self.catalog, req));
         defer route_snapshot.deinit(alloc);
@@ -8496,6 +8500,9 @@ pub const HostedProvisionedTableReadSource = struct {
         if (delivery == null and group_ids.len == 1 and !distributed_graph.supportsCrossRange(req) and !ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(req)) {
             var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_ids[0], routePolicyForConsistency(consistency))) orelse return null;
             defer route.deinit(alloc);
+
+            if (self.prefer_projection_owner)
+                try preferProjectionOwner(self.router.withBudget(.fromRequest(req)), alloc, group_ids[0], consistency, &route);
 
             // Requests needing finalization, including retained pages, take
             // the raw path below and move the single-carrier result.
@@ -8539,7 +8546,7 @@ pub const HostedProvisionedTableReadSource = struct {
             // Graph-only queries still need a generation stamp before
             // traversal. Obtain it where ordered enrichment can progress.
             var graph_source = self.*;
-            graph_source.prefer_graph_projection = !graphRequestHasRetrievalLane(req) and !searchRequestHasUnserializableResolvedDocFilter(req);
+            graph_source.prefer_projection_owner = !graphRequestHasRetrievalLane(req) and !searchRequestHasUnserializableResolvedDocFilter(req);
             const base_req = graphCoordinatorBaseRequest(req);
             // Several ranked lists fuse once, globally, before graph operations
             // read the result.
@@ -9194,7 +9201,7 @@ pub const HostedProvisionedTableReadSource = struct {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return null;
         defer route.deinit(alloc);
-        if (req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null) try preferGraphProjection(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
+        if (req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null) try preferProjectionOwner(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
 
         return switch (route) {
             .local => (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = req.execution_deadline_ns }, req.cancellation)).graphExpandGroupLocal(alloc, group_id, table_name, req, consistency),
@@ -9590,7 +9597,7 @@ fn collectProvisionedSearchRequestTextStatsParallel(
 
 // The endpoint is only a hint. The selected replica still validates the
 // catalog fence and proves quorum and projection visibility on every read.
-fn preferGraphProjection(router: table_router.HostedGroupRouter, alloc: std.mem.Allocator, group: u64, consistency: raft_mod.ReadConsistency, route: *table_router.GroupRoute) !void {
+fn preferProjectionOwner(router: table_router.HostedGroupRouter, alloc: std.mem.Allocator, group: u64, consistency: raft_mod.ReadConsistency, route: *table_router.GroupRoute) !void {
     if (consistency == .stale or route.* != .local) return;
     if (try router.projectionWorkRoute(alloc, group)) |owner| route.* = owner;
 }
@@ -9604,8 +9611,8 @@ fn resolveHostedShardRoutes(
 ) ![]table_router.GroupRoute {
     const routes = (try table_router.resolveGroupRoutes(alloc, self.catalog, self.router.withBudget(budget), group_ids, routePolicyForConsistency(consistency))) orelse return error.TableNotFound;
     errdefer deinitHostedShardRoutes(alloc, routes);
-    if (self.prefer_graph_projection) {
-        for (group_ids, routes) |group, *route| try preferGraphProjection(self.router.withBudget(budget), alloc, group, consistency, route);
+    if (self.prefer_projection_owner) {
+        for (group_ids, routes) |group, *route| try preferProjectionOwner(self.router.withBudget(budget), alloc, group, consistency, route);
     }
     return routes;
 }
@@ -13252,7 +13259,7 @@ fn executeHostedGraphHydrate(
     const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
     var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return error.UnknownGroup;
     defer route.deinit(alloc);
-    if (req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null) try preferGraphProjection(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
+    if (req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null) try preferProjectionOwner(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
 
     return switch (route) {
         .local => (try self.groupLocalSource().graphHydrateGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound,
@@ -13383,7 +13390,7 @@ fn executeHostedGraphGetEdges(
     const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
     var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(req)), group_id, routePolicyForConsistency(consistency))) orelse return error.UnknownGroup;
     defer route.deinit(alloc);
-    try preferGraphProjection(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
+    try preferProjectionOwner(self.router.withBudget(.fromRequest(req)), alloc, group_id, consistency, &route);
 
     return switch (route) {
         .local => (try self.groupLocalSource().graphEdgesGroupLocal(alloc, group_id, table_name, req, consistency)) orelse return error.TableNotFound,
@@ -19997,12 +20004,12 @@ fn consumerTests() type {
             const router = catalog.routerWithProjectionWork(Fixture.route);
             var route: table_router.GroupRoute = .local;
             defer route.deinit(alloc);
-            try preferGraphProjection(router, alloc, 8, .stale, &route);
+            try preferProjectionOwner(router, alloc, 8, .stale, &route);
             try std.testing.expect(route == .local);
-            try preferGraphProjection(catalog.router(), alloc, 8, .read_index, &route);
+            try preferProjectionOwner(catalog.router(), alloc, 8, .read_index, &route);
             try std.testing.expect(route == .local);
-            try preferGraphProjection(router, alloc, 7, .read_index, &route);
-            try preferGraphProjection(router, alloc, 8, .read_index, &route);
+            try preferProjectionOwner(router, alloc, 7, .read_index, &route);
+            try preferProjectionOwner(router, alloc, 8, .read_index, &route);
             try std.testing.expectEqual(@as(u64, 2), route.remote.node_id);
         }
 
