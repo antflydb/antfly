@@ -174,7 +174,24 @@ test "posting row selection preserves scoring origin and is allocation safe" {
 /// lookup and copy from the flat-directory search path. The source generation
 /// remains authoritative: adapters decline this view as soon as any leaf
 /// membership, posting state, or quantized payload is shadowed by a delta.
+/// One scoring scope owns the lease. Helpers borrow the scan view.
+pub const NativeLeafLease = struct {
+    refill: @import("mapped_checksum_read.zig").Hint = .{},
+    ctx: ?*anyopaque = null,
+    release_fn: *const fn (*anyopaque) void = undefined,
+
+    pub fn release(self: @This()) void {
+        if (self.ctx) |ctx| self.release_fn(ctx);
+        var hint = self.refill;
+        hint.release();
+    }
+};
+
 pub const NativeLeafScanView = struct {
+    /// Borrowed a ready directory image before entering storage admission.
+    /// Excludes the scan that constructed it and independent row images.
+    directory_reused: bool = false,
+    lease: NativeLeafLease = .{},
     member_ids: []const u64,
     quantized: QuantizedSet,
     /// Native base/delta rows under the same complete generation lease. When

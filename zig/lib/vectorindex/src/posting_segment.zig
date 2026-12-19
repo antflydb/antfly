@@ -410,18 +410,39 @@ pub const StreamingWriter = struct {
         });
     }
 
+    const directory_batch_entries = 128;
+
     pub fn finish(self: *StreamingWriter, sink: anytype) !Finish {
+        return self.finishChecked(sink, struct {
+            pub fn check(_: @This()) error{}!void {}
+        }{});
+    }
+
+    /// On failure the caller must abort the unpublished atomic sink. Check
+    /// before sorting, between index writes and immediately before the caller
+    /// may seal the file. No cancellation enters the durable publication step.
+    pub fn finishChecked(self: *StreamingWriter, sink: anytype, control: anytype) !Finish {
         if (self.finished) return error.PostingSegmentWriterFinished;
         self.finished = true;
+        try control.check();
         std.mem.sort(IndexEntry, self.entries.items, {}, indexEntryLessThan);
         try rejectDuplicateIndexEntries(self.entries.items);
 
         const index_offset = sink.len();
         var admission_crc = Crc32.init();
-        for (self.entries.items) |entry| {
-            const encoded = encodeIndexEntry(entry);
-            try sink.appendSlice(&encoded);
-            admission_crc.update(&encoded);
+        // Native sinks can issue a positional write per append. Keep the
+        // scratch size independent of the number of records in the WAL.
+        var batch: [directory_batch_entries][index_entry_size]u8 = undefined;
+        var remaining: []const IndexEntry = self.entries.items;
+        while (remaining.len != 0) {
+            try control.check();
+            const count = @min(remaining.len, batch.len);
+            for (batch[0..count], remaining[0..count]) |*encoded, entry|
+                encoded.* = encodeIndexEntry(entry);
+            const bytes = std.mem.sliceAsBytes(batch[0..count]);
+            try sink.appendSlice(bytes);
+            admission_crc.update(bytes);
+            remaining = remaining[count..];
         }
 
         var footer: [footer_size]u8 = undefined;
@@ -432,7 +453,9 @@ pub const StreamingWriter = struct {
         std.mem.writeInt(u16, footer[22..24], 0, .big);
         std.mem.writeInt(u32, footer[24..28], Crc32.hash(footer[0..24]), .big);
         @memcpy(footer[28..32], &magic);
+        try control.check();
         try sink.appendSlice(&footer);
+        try control.check();
 
         // Admission fingerprints the authenticated index and footer. It is
         // deliberately independent of payload size, so restart can admit a
@@ -553,7 +576,7 @@ pub const Reader = struct {
         return .{
             .reader = self,
             .posting_id = posting_id,
-            .index = self.lowerBound(posting_id, .delta, 0),
+            .index = self.keyBound(posting_id, .delta, .first),
         };
     }
 
@@ -564,30 +587,56 @@ pub const Reader = struct {
     }
 
     fn latestIndex(self: Reader, posting_id: PostingId, kind: EntryKind) !?usize {
-        var index = self.lowerBound(posting_id, kind, 0);
-        var latest: ?usize = null;
-        while (index < self.entry_count) : (index += 1) {
-            const entry = try self.indexEntry(index);
-            if (entry.posting_id != posting_id or entry.kind != kind) break;
-            latest = index;
-        }
-        return latest;
+        const end = self.keyBound(posting_id, kind, .past);
+        if (end == 0) return null;
+        const key = self.keyPrefix(end - 1);
+        if (readU64(key[0..8]) != posting_id or key[8] != @backingInt(kind)) return null;
+        return end - 1;
     }
 
-    fn lowerBound(self: Reader, posting_id: PostingId, kind: EntryKind, sequence: u64) usize {
+    // Keys are ordered by (id, kind, sequence). Most IDs in a rerank
+    // batch miss a given overlay. A single seek past the leaf binding can
+    // rule out both a value and its tombstone, even for gapped vector IDs.
+    fn latestMetadataIndex(self: Reader, id: PostingId) !?usize {
+        // init validated the entire sorted directory. Read only the
+        // fixed-width key prefix on the search path, never payload offsets.
+        var i = self.keyBound(id, .vector_metadata, .first);
+        if (i == self.entry_count) return null;
+        const first = try self.indexEntry(i);
+        if (first.posting_id != id) return null;
+        // Other record families can share this numeric ID. Retain the
+        // bounded seek in that case rather than walking unrelated history.
+        if (first.kind != .vector_metadata and first.kind != .vector_metadata_tombstone) {
+            if (@backingInt(first.kind) > @backingInt(EntryKind.vector_metadata_tombstone)) return null;
+            return self.latestIndex(id, .vector_metadata_tombstone);
+        }
+        // Same precedence as the point API: newest value if present,
+        // otherwise newest tombstone. Verify only the selected payload.
+        while (i + 1 < self.entry_count) {
+            const next = try self.indexEntry(i + 1);
+            if (next.posting_id != id or next.kind != first.kind) break;
+            i += 1;
+        }
+        return i;
+    }
+
+    // Reader.init authenticates the entire index and checks key order.
+    // Locate a family without decoding sequence, offset, length or CRC at
+    // every binary-search step. The selected record still goes through
+    // indexEntry and payload verification before its contents are returned.
+    fn keyPrefix(self: Reader, index: usize) *const [9]u8 {
+        return self.data[self.index_offset + index * index_entry_size ..][0..9];
+    }
+
+    fn keyBound(self: Reader, id: PostingId, kind: EntryKind, comptime bound: enum { first, past }) usize {
         var lo: usize = 0;
-        var hi: usize = self.entry_count;
+        var hi = self.entry_count;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            const entry = self.indexEntry(mid) catch {
-                hi = mid;
-                continue;
-            };
-            if (compareEntryKey(entry.posting_id, entry.kind, entry.sequence, posting_id, kind, sequence) == .lt) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+            const key = self.keyPrefix(mid);
+            const candidate = readU64(key[0..8]);
+            const advance = if (bound == .first) key[8] < @backingInt(kind) else key[8] <= @backingInt(kind);
+            if (candidate < id or (candidate == id and advance)) lo = mid + 1 else hi = mid;
         }
         return lo;
     }
@@ -674,12 +723,18 @@ pub fn resolveMetadataDeltasFiltered(deltas: []VerifiedReader, ids: []const u64,
         for (ids, 0..) |id, i| {
             if (resolved[i]) continue;
             if (@TypeOf(filter) != @TypeOf(null) and !filter.mayContain(remaining, hashes[i])) continue;
-            if (try deltas[remaining].getValue(id, .vector_metadata)) |value| {
-                values[i] = value;
-            } else if (try deltas[remaining].getValue(id, .vector_metadata_tombstone)) |_| {
-                values[i] = null;
-            } else continue;
-            resolved[i] = true;
+            // Keep ordinary probes as the control until the optional
+            // generation filters have passed the full lifecycle gate.
+            if (@TypeOf(filter) == @TypeOf(null)) {
+                if (try deltas[remaining].getValue(id, .vector_metadata)) |value| {
+                    values[i] = value;
+                } else if (try deltas[remaining].getValue(id, .vector_metadata_tombstone)) |_| {
+                    values[i] = null;
+                } else continue;
+                resolved[i] = true;
+                continue;
+            }
+            resolved[i] = try deltas[remaining].resolveMetadata(id, &values[i]);
         }
     }
 }
@@ -733,9 +788,43 @@ pub const VerifiedReader = struct {
         return if (result) |found| found.value else null;
     }
 
+    /// A miss leaves the slot untouched so the caller can consult an older
+    /// generation. A verified tombstone resolves to null and stops the walk.
+    pub fn resolveMetadata(self: *VerifiedReader, id: PostingId, slot: *?[]const u8) !bool {
+        const index = (try self.reader.latestMetadataIndex(id)) orelse return false;
+        const entry = try self.reader.indexEntry(index);
+        const value = try self.verifiedValue(index, entry);
+        slot.* = if (entry.kind == .vector_metadata) value else null;
+        return true;
+    }
+
+    /// Index-only planning hint. Reading a payload still requires getValue.
+    pub fn containsEntry(self: *const VerifiedReader, id: PostingId, kind: EntryKind) !bool {
+        return try self.reader.latestIndex(id, kind) != null;
+    }
+
     pub fn getValue(self: *VerifiedReader, id: PostingId, kind: EntryKind) !?[]const u8 {
         const result = try self.getLatest(id, kind);
         return if (result) |found| found.value else null;
+    }
+
+    /// Offset planning on the authenticated directory only. Callers must
+    /// still verify the value through the normal reader before using it.
+    pub fn latestPayloadExtent(self: *const VerifiedReader, id: PostingId, kind: EntryKind) !?struct { offset: usize, len: usize } {
+        const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        const entry = try self.reader.indexEntry(index);
+        return .{ .offset = entry.offset, .len = entry.len };
+    }
+
+    /// Prime the pages of the selected version before checksum or patch
+    /// processing. The hint cannot supply replacement bytes or bypass normal
+    /// validation. The returned slice always belongs to this segment.
+    pub fn getValueWithReadHint(self: *VerifiedReader, id: PostingId, kind: EntryKind, hint: anytype) !?[]const u8 {
+        const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        const entry = try self.reader.indexEntry(index);
+        const bytes = try entry.rawValue(self.reader.data);
+        try hint.prime(bytes);
+        return try self.verifiedValue(index, entry);
     }
 
     pub fn entries(self: *VerifiedReader) VerifiedEntryIterator {
@@ -839,6 +928,7 @@ pub const VerifiedEntryIterator = struct {
 };
 
 pub const EntryKeyView = struct {
+    payload_offset: usize,
     index: usize,
     id: PostingId,
     kind: EntryKind,
@@ -873,7 +963,7 @@ pub const EntryKeyIterator = struct {
         const index = self.index;
         const entry = try reader.indexEntry(index);
         if (self.order != .reverse) self.index += 1;
-        return .{ .index = index, .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence, .payload_len = entry.len };
+        return .{ .index = index, .payload_offset = entry.offset, .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence, .payload_len = entry.len };
     }
 };
 
@@ -1131,6 +1221,7 @@ pub fn testVerifiedReaderMemoizesPayloadStatus() !void {
     defer corrupt_reader.deinit();
     var keys = corrupt_reader.keys();
     try std.testing.expectEqual(EntryKeyView{
+        .payload_offset = 0,
         .index = 0,
         .id = 1,
         .kind = .base,
@@ -1169,6 +1260,40 @@ test "posting segment verified reader memoizes payload status" {
     try testVerifiedReaderMemoizesPayloadStatus();
 }
 
+test "posting family bounds agree with decoded keys across versions and gaps" {
+    const alloc = std.testing.allocator;
+    var writer = Writer.init(alloc);
+    defer writer.deinit();
+    const last = std.math.maxInt(u64);
+    for ([_]u64{ last, 1, 0, 256 }) |id| {
+        for ([_]EntryKind{ .base, .posting_state, .quantized_checkpoint_patch }) |kind| {
+            try writer.appendValueAt(id, kind, last, "last");
+            try writer.appendValueAt(id, kind, 0, "first");
+        }
+    }
+    const bytes = try writer.build();
+    defer alloc.free(bytes);
+    var verified = try VerifiedReader.init(alloc, bytes);
+    defer verified.deinit();
+    const reader = verified.reader;
+    for ([_]u64{ 0, 1, 2, 255, 256, 257, last - 1, last }) |id| {
+        for (std.enums.values(EntryKind)) |kind| {
+            var first: usize = 0;
+            var past: usize = 0;
+            for (0..reader.entry_count) |i| {
+                const entry = try reader.indexEntry(i);
+                const order = compareEntryKey(entry.posting_id, entry.kind, 0, id, kind, 0);
+                first += @intFromBool(order == .lt);
+                past += @intFromBool(order != .gt);
+            }
+            try std.testing.expectEqual(first, reader.keyBound(id, kind, .first));
+            try std.testing.expectEqual(past, reader.keyBound(id, kind, .past));
+            const found = try verified.getValue(id, kind);
+            if (past == first) try std.testing.expect(found == null) else try std.testing.expectEqualStrings("last", found.?);
+        }
+    }
+}
+
 test "posting segment stores compact HBC derived families" {
     const alloc = std.testing.allocator;
     var writer = Writer.init(alloc);
@@ -1205,6 +1330,85 @@ test "posting segment nested container avoids eager payload verification" {
     try std.testing.expectEqual(@as(usize, 0), quantized_entry.offset % nested_container_alignment);
     try std.testing.expectEqualStrings("quantized payload", quantized);
     try std.testing.expectError(error.NotNestedPostingContainer, reader.getNestedContainer(0, .base));
+}
+
+test "posting segment streaming directory batches writes without changing bytes" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        out: std.ArrayListUnmanaged(u8) = .empty,
+        calls: usize = 0,
+
+        fn len(self: *const @This()) usize {
+            return self.out.items.len;
+        }
+
+        fn appendSlice(self: *@This(), bytes: []const u8) !void {
+            self.calls += 1;
+            try self.out.appendSlice(std.testing.allocator, bytes);
+        }
+    };
+    var sink: Sink = .{};
+    defer sink.out.deinit(alloc);
+    var control = Writer.init(alloc);
+    defer control.deinit();
+    var writer = StreamingWriter.init(alloc);
+    defer writer.deinit();
+    // Reverse the directory order and include a partial final batch.
+    // Sorting must preserve all payload offsets.
+    const count = 4097;
+    for (0..count) |i| {
+        const value: []const u8 = if (i % 2 == 0) "even" else "odd";
+        try control.appendValueAt(i, .base, 8, value);
+        try writer.appendValueAt(&sink, i, .base, 8, value);
+    }
+    std.mem.reverse(IndexEntry, writer.entries.items);
+    const expected = try control.build();
+    defer alloc.free(expected);
+    sink.calls = 0;
+    const result = try writer.finish(&sink);
+    try std.testing.expectEqualSlices(u8, expected, sink.out.items);
+    try std.testing.expectEqual(try admissionChecksum(expected), result.admission_checksum);
+    try std.testing.expectEqual(@as(usize, 34), sink.calls);
+}
+
+test "posting segment streaming cancellation prevents sealing the directory" {
+    const Probe = struct {
+        written: usize = 0,
+        stop_at: usize,
+        fail_write: bool = false,
+
+        fn len(self: *const @This()) usize {
+            return self.written;
+        }
+        fn appendSlice(self: *@This(), bytes: []const u8) !void {
+            if (self.fail_write and self.written >= self.stop_at) return error.NoSpaceLeft;
+            self.written += bytes.len;
+        }
+        pub fn check(self: *const @This()) !void {
+            if (self.written >= self.stop_at) return error.Canceled;
+        }
+    };
+    const count = 257;
+    // A device failure after one batch must not append a footer or allow
+    // the caller to resume the same partially written directory.
+    {
+        var probe: Probe = .{ .stop_at = StreamingWriter.directory_batch_entries * index_entry_size, .fail_write = true };
+        var writer = StreamingWriter.init(std.testing.allocator);
+        defer writer.deinit();
+        for (0..count) |i| try writer.appendValueAt(&probe, i, .tombstone, 1, "");
+        try std.testing.expectError(error.NoSpaceLeft, writer.finish(&probe));
+        try std.testing.expectEqual(probe.stop_at, probe.written);
+        try std.testing.expectError(error.PostingSegmentWriterFinished, writer.finish(&probe));
+    }
+    for ([_]usize{ 0, StreamingWriter.directory_batch_entries * index_entry_size, count * index_entry_size, count * index_entry_size + footer_size }) |stop_at| {
+        var probe: Probe = .{ .stop_at = stop_at };
+        var writer = StreamingWriter.init(std.testing.allocator);
+        defer writer.deinit();
+        for (0..count) |i| try writer.appendValueAt(&probe, i, .tombstone, 1, "");
+        try std.testing.expectError(error.Canceled, writer.finishChecked(&probe, &probe));
+        try std.testing.expectEqual(stop_at, probe.written);
+        try std.testing.expectError(error.PostingSegmentWriterFinished, writer.finish(&probe));
+    }
 }
 
 test "posting segment streaming writer is byte-compatible and admission-safe" {
@@ -1284,4 +1488,52 @@ test "immutable metadata overlays preserve deletion, resurrection and newer pinn
     for (values, filtered_values) |expected, actual| {
         if (expected) |value| try std.testing.expectEqualStrings(value, actual.?) else try std.testing.expect(actual == null);
     }
+}
+
+test "immutable metadata lookup matches two point probes through mixed records and corrupt deletions" {
+    const alloc = std.testing.allocator;
+    var writer = Writer.init(alloc);
+    defer writer.deinit();
+    for (0..256) |id| {
+        if (id % 2 == 0) try writer.appendValueBorrowedAt(id, .vector_leaf, 1, "leaf");
+        if (id % 3 == 0) try writer.appendValueBorrowedAt(id, .vector_leaf_tombstone, 2, "");
+        if (id % 5 == 0) try writer.appendValueBorrowedAt(id, .vector_metadata_tombstone, 2, "");
+        if (id % 7 == 0) {
+            try writer.appendValueBorrowedAt(id, .vector_metadata, 1, "older");
+            try writer.appendValueBorrowedAt(id, .vector_metadata, 3, "newer");
+        }
+        if (id % 11 == 0) try writer.appendValueBorrowedAt(id, .row_chunk, 1, "chunk");
+    }
+    try writer.appendValueBorrowedAt(258, .vector_metadata_tombstone, 1, "delete");
+    const bytes = try writer.build();
+    defer alloc.free(bytes);
+    var reader = try VerifiedReader.init(alloc, bytes);
+    defer reader.deinit();
+    for (0..260) |id| {
+        const expected = (try reader.reader.latestIndex(id, .vector_metadata)) orelse
+            try reader.reader.latestIndex(id, .vector_metadata_tombstone);
+        try std.testing.expectEqual(expected, try reader.reader.latestMetadataIndex(id));
+        if (id != 258) {
+            var slot: ?[]const u8 = "untouched";
+            try std.testing.expectEqual(expected != null, try reader.resolveMetadata(id, &slot));
+            if (id < 256 and id % 7 == 0) {
+                try std.testing.expectEqualStrings("newer", slot.?);
+            } else if (id < 256 and id % 5 == 0) {
+                try std.testing.expect(slot == null);
+            } else {
+                try std.testing.expectEqualStrings("untouched", slot.?);
+            }
+        }
+    }
+    const entry = try reader.reader.indexEntry((try reader.reader.latestMetadataIndex(258)).?);
+    bytes[entry.offset] ^= 1;
+    var values = [_]?[]const u8{null};
+    var resolved = [_]bool{false};
+    const All = struct {
+        pub fn mayContain(_: @This(), _: usize, _: u64) bool {
+            return true;
+        }
+    };
+    try std.testing.expectError(error.PostingSegmentChecksumMismatch, resolveMetadataDeltasFiltered(@as(*[1]VerifiedReader, @ptrCast(&reader)), &.{258}, &values, &resolved, &.{258}, All{}));
+    try std.testing.expect(!resolved[0]);
 }

@@ -85,6 +85,49 @@ fn configuredNativeFdAdmissionCapacity() usize {
 }
 
 pub const AtomicWriteSink = struct {
+    pub const stream_edge_budget = 32 * 1024 * 1024;
+    /// Per-file advisory bytes excluded from discard, not guaranteed resident.
+    pub fn retainedEdgeBytes(self: *const AtomicWriteSink) usize {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return 0;
+        const native: *const NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        return native.edges.advised;
+    }
+
+    /// Best effort only. Foreign and buffered sinks retain their own cache policy.
+    pub fn retainNextEdges(self: *AtomicWriteSink, size: usize, edge: usize) void {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        if (native.cache_intent.discardClean())
+            native.edges.note(native.allocator, native.bytes_written, size, edge, std.heap.pageSize());
+    }
+
+    /// Extra clean pages excluded from DONTNEED during staged reader
+    /// construction. The caller owns the corresponding resource credit.
+    pub fn extendStreamEdges(self: *AtomicWriteSink, bytes: usize) bool {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return false;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        if (!native.cache_intent.discardClean() or bytes == 0 or bytes % std.heap.pageSize() != 0 or
+            native.edges.advised + native.edges.remaining != stream_edge_budget or bytes > stream_edge_budget / 4) return false;
+        native.edges.remaining += bytes;
+        return true;
+    }
+
+    pub fn capEdgeBudgetForTest(self: *AtomicWriteSink, limit: usize) void {
+        if (!builtin.is_test) @compileError("test-only edge pressure");
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        std.debug.assert(native.edges.advised == 0);
+        native.edges.remaining = @min(native.edges.remaining, limit);
+    }
+
+    /// Leave room for a later contiguous sequence of aligned header/footer
+    /// pairs. This is a floor on unused advice, not extra cache allocation.
+    pub fn reserveStreamEdges(self: *AtomicWriteSink, records: u64) void {
+        if (builtin.os.tag != .linux or self.vtable != &native_atomic_write_sink_vtable) return;
+        const native: *NativeAtomicWriteSink = @ptrCast(@alignCast(self.ptr));
+        native.edges.reserve(records, std.heap.pageSize());
+    }
+
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -190,6 +233,16 @@ pub const AtomicWriteCacheIntent = enum {
     /// Bound dirty output during a sequential build. Keep clean file pages
     /// available to serving readers without populating backend-managed caches.
     cached_sequential,
+    /// Like cold_sequential, with less dirty data outstanding per sink.
+    cold_sequential_small,
+
+    fn discardClean(self: AtomicWriteCacheIntent) bool {
+        return self == .cold_sequential or self == .cold_sequential_small;
+    }
+
+    fn writebackWindow(self: AtomicWriteCacheIntent) usize {
+        return if (self == .cold_sequential_small) 16 * 1024 * 1024 else atomic_writeback_chunk;
+    }
 };
 
 /// Keep the public storage hint independent of Zig's OS-specific constant
@@ -198,7 +251,7 @@ pub const AtomicWriteCacheIntent = enum {
 fn linuxWriteCacheAdvice(intent: AtomicWriteCacheIntent) usize {
     return switch (intent) {
         .normal => std.os.linux.POSIX_FADV.NORMAL,
-        .cold_sequential, .cached_sequential => std.os.linux.POSIX_FADV.SEQUENTIAL,
+        .cold_sequential, .cached_sequential, .cold_sequential_small => std.os.linux.POSIX_FADV.SEQUENTIAL,
     };
 }
 
@@ -4279,7 +4332,131 @@ const NativeColdSequentialReader = struct {
     }
 };
 
+// Ordered, evictable hints only. Never pin pages or alter writeback barriers.
+// Every drain discards only its own window, including when an entry spans drains.
+const StreamEdges = struct {
+    const Range = struct { start: usize, end: usize };
+    keep: std.ArrayList(Range) = .empty,
+    remaining: usize = AtomicWriteSink.stream_edge_budget,
+    advised: usize = 0,
+    cursor: usize = 0,
+    drained: usize = 0,
+
+    reserved: usize = 0,
+
+    fn reserve(self: *StreamEdges, records: u64, page: usize) void {
+        // Two pages per record bounds a pair of aligned metadata fields.
+        // Adjacent fields often share a page. The caller releases the
+        // reservation before emitting those records.
+        self.reserved = @intCast(@min(self.remaining, records *| 2 *| page));
+    }
+
+    fn note(self: *StreamEdges, alloc: Allocator, offset: usize, size: usize, edge: usize, page: usize) void {
+        if (size == 0 or edge == 0 or self.remaining -| self.reserved < page) return;
+        const end = offset +| size;
+        if (end > std.math.maxInt(usize) - page) return;
+        const n = @min(edge, size);
+        for ([_]usize{ offset, end - n }) |pos| {
+            const start = std.mem.alignBackward(usize, pos, page);
+            const stop = std.mem.alignForward(usize, pos + n, page);
+            if (self.keep.items.len > self.cursor) {
+                const last = &self.keep.items[self.keep.items.len - 1];
+                if (start <= last.end) {
+                    const extra = stop -| last.end;
+                    if (extra > self.remaining -| self.reserved) return;
+                    last.end += extra;
+                    self.remaining -= extra;
+                    self.advised += extra;
+                    continue;
+                }
+            }
+            if (stop - start > self.remaining -| self.reserved) return;
+            self.keep.append(alloc, .{ .start = start, .end = stop }) catch {
+                self.remaining = 0;
+                return;
+            };
+            self.remaining -= stop - start;
+            self.advised += stop - start;
+        }
+    }
+
+    fn nextDiscard(self: *StreamEdges, limit: usize) ?Range {
+        while (self.drained < limit) {
+            const start = self.drained;
+            if (self.cursor < self.keep.items.len) {
+                const r = self.keep.items[self.cursor];
+                if (r.start <= start) {
+                    self.drained = @min(limit, @max(start, r.end));
+                    if (r.end <= limit) self.cursor += 1;
+                    continue;
+                }
+                self.drained = @min(limit, r.start);
+            } else self.drained = limit;
+            return .{ .start = start, .end = self.drained };
+        }
+        return null;
+    }
+};
+
+test "checkpoint patch window preserves singleton metadata after a large node stream" {
+    const alloc = std.testing.allocator;
+    const page = 4096;
+    const count = 7470;
+    for ([_]bool{ false, true }) |protect| {
+        var edges: StreamEdges = .{};
+        defer edges.keep.deinit(alloc);
+        const budget = edges.remaining;
+        if (protect) edges.reserve(count, page);
+        for (0..count) |i| edges.note(alloc, i * 8192, 8192, page, page);
+        const offset = count * 8192;
+        while (edges.nextDiscard(offset) != null) {}
+        if (!protect) try std.testing.expectEqual(budget, edges.advised);
+        edges.reserve(0, page);
+        // Model contiguous singleton directories with 64-byte alignment
+        // and a 52-byte index trailer. Never allocate the 1 GiB payload.
+        const stride = 32 * page + 64;
+        for (0..count) |i| edges.note(alloc, offset + i * stride, stride - 12, 64, page);
+        try std.testing.expect(edges.advised <= budget);
+        var covered: usize = 0;
+        var cursor: usize = edges.cursor;
+        for (0..count) |i| {
+            const first = offset + i * stride;
+            for ([_]usize{ first, first + stride - 13 }) |pos| {
+                while (cursor < edges.keep.items.len and edges.keep.items[cursor].end <= pos) cursor += 1;
+                if (cursor < edges.keep.items.len and edges.keep.items[cursor].start <= pos) covered += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, if (protect) 2 * count else 0), covered);
+    }
+    var small: StreamEdges = .{ .remaining = 4 * page };
+    defer small.keep.deinit(alloc);
+    small.reserve(1, page);
+    small.note(alloc, 0, page * 3, page * 3, page);
+    try std.testing.expectEqual(0, small.advised);
+    small.note(alloc, 0, 2 * page, page, page);
+    try std.testing.expectEqual(2 * page, small.advised);
+    small.reserve(std.math.maxInt(u64), page);
+    try std.testing.expectEqual(small.remaining, small.reserved);
+}
+
+test "checkpoint patch window retains bounded stream edges across drains" {
+    var edges: StreamEdges = .{ .remaining = 4 * 4096 };
+    defer edges.keep.deinit(std.testing.allocator);
+    // Header straddles page 1, footer straddles page 5.
+    edges.note(std.testing.allocator, 4096 - 16, 4 * 4096 + 32, 64, 4096);
+    try std.testing.expectEqual(0, edges.remaining);
+    try std.testing.expectEqual(4 * 4096, edges.advised);
+    edges.note(std.testing.allocator, 7 * 4096, 4096, 64, 4096);
+    try std.testing.expectEqual(null, edges.nextDiscard(4096));
+    try std.testing.expectEqual(StreamEdges.Range{ .start = 8192, .end = 4 * 4096 }, edges.nextDiscard(5 * 4096).?);
+    try std.testing.expectEqual(null, edges.nextDiscard(5 * 4096));
+    try std.testing.expectEqual(StreamEdges.Range{ .start = 6 * 4096, .end = 8 * 4096 }, edges.nextDiscard(8 * 4096).?);
+    try std.testing.expectEqual(null, edges.nextDiscard(8 * 4096));
+}
+
 const NativeAtomicWriteSink = struct {
+    edges: StreamEdges = .{},
+
     allocator: Allocator,
     state: *NativeStorageState,
     fd_permit: NativeFdPermit,
@@ -4290,6 +4467,16 @@ const NativeAtomicWriteSink = struct {
     cache_intent: AtomicWriteCacheIntent = .normal,
     last_writeback_bytes: usize = 0,
     file_sync: ?std.Io.Future(anyerror!void) = null,
+
+    fn discardCleanPages(self: *NativeAtomicWriteSink, final: bool) void {
+        if (self.edges.keep.items.len == 0) {
+            _ = std.os.linux.fadvise(self.fd, 0, if (final) 0 else @intCast(self.bytes_written), std.os.linux.POSIX_FADV.DONTNEED);
+            self.edges.drained = self.bytes_written;
+            return;
+        }
+        while (self.edges.nextDiscard(self.bytes_written)) |r|
+            _ = std.os.linux.fadvise(self.fd, @intCast(r.start), @intCast(r.end - r.start), std.os.linux.POSIX_FADV.DONTNEED);
+    }
 
     fn create(allocator: Allocator, path: []const u8, state: *NativeStorageState) !AtomicWriteSink {
         if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
@@ -4343,6 +4530,7 @@ const NativeAtomicWriteSink = struct {
     }
 
     fn deinit(self: *NativeAtomicWriteSink) void {
+        self.edges.keep.deinit(self.allocator);
         if (self.fd >= 0) closeFd(self.fd);
         self.fd_permit.release();
         self.state.release();
@@ -4370,16 +4558,16 @@ const NativeAtomicWriteSink = struct {
         var consumed: usize = 0;
         while (consumed < bytes.len) {
             const since_drain = self.bytes_written - self.last_writeback_bytes;
-            const until_drain = atomic_writeback_chunk - since_drain;
+            const until_drain = self.cache_intent.writebackWindow() - since_drain;
             const chunk_len = @min(bytes.len - consumed, until_drain);
             try writeAllAtOffset(self.fd, bytes[consumed..][0..chunk_len], @intCast(self.bytes_written));
             self.bytes_written += chunk_len;
             consumed += chunk_len;
-            if (self.bytes_written - self.last_writeback_bytes == atomic_writeback_chunk) {
+            if (self.bytes_written - self.last_writeback_bytes == self.cache_intent.writebackWindow()) {
                 try fs_paths.syncFileFdPortable(self.fd);
                 self.last_writeback_bytes = self.bytes_written;
-                if (builtin.os.tag == .linux and self.cache_intent == .cold_sequential) {
-                    _ = std.os.linux.fadvise(self.fd, 0, @intCast(self.last_writeback_bytes), std.os.linux.POSIX_FADV.DONTNEED);
+                if (builtin.os.tag == .linux and self.cache_intent.discardClean()) {
+                    self.discardCleanPages(false);
                 }
             }
         }
@@ -4417,7 +4605,7 @@ const NativeAtomicWriteSink = struct {
         self.last_writeback_bytes = self.bytes_written;
         switch (builtin.os.tag) {
             .macos, .ios, .tvos, .watchos, .visionos => {
-                const enabled: usize = if (intent == .cold_sequential) 1 else 0;
+                const enabled: usize = if (intent.discardClean()) 1 else 0;
                 // F_NOCACHE is advisory. Failure must not change durability or
                 // make a portable storage implementation unusable.
                 _ = std.posix.system.fcntl(self.fd, std.posix.F.NOCACHE, enabled);
@@ -4481,8 +4669,8 @@ const NativeAtomicWriteSink = struct {
             self.fd = -1;
         }
         try fs_paths.syncFileFdPortable(self.fd);
-        if (self.cache_intent == .cold_sequential and builtin.os.tag == .linux)
-            _ = std.os.linux.fadvise(self.fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+        if (self.cache_intent.discardClean() and builtin.os.tag == .linux)
+            self.discardCleanPages(true);
     }
 
     fn syncCheckpointFile(self: *NativeAtomicWriteSink) anyerror!void {
@@ -5257,6 +5445,43 @@ test "native atomic write sink bounds dirty cached sequential output" {
     const sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
     try std.testing.expectEqual(atomic_writeback_chunk, sink.last_writeback_bytes);
     try std.testing.expectEqual(data.len, writer.len());
+}
+
+test "native atomic write sink small window preserves patches across drains" {
+    if (!supports_posix_fd_cache) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("storage");
+    defer tmp.cleanup();
+    var native = try NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}-drain-{d}", .{ tmp.path(), atomic_write_nonce.fetchAdd(1, .monotonic) });
+    defer native.storage().deleteFileAbsolute(path) catch {};
+    var writer = try native.storage().beginAtomicWrite(alloc, path);
+    var active = true;
+    defer if (active) writer.abort();
+    writer.setCacheIntent(.cold_sequential_small);
+    const window = 16 * 1024 * 1024;
+    const data = try alloc.alloc(u8, 2 * window + 1);
+    defer alloc.free(data);
+    @memset(data, 0x5a);
+    try writer.appendSlice(data[0..13]);
+    try writer.appendSlice(data[13..]);
+    const sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
+    try std.testing.expectEqual(2 * window, sink.last_writeback_bytes);
+    try writer.writeAt(window - 1, "AB");
+    @memcpy(data[window - 1 ..][0..2], "AB");
+    active = false;
+    try writer.finish();
+    try std.testing.expectEqual(data.len, try native.storage().fileSize(path));
+    var buf: [64 * 1024]u8 = undefined;
+    var off: usize = 0;
+    while (off < data.len) {
+        const len = @min(buf.len, data.len - off);
+        try native.storage().readFileRangeInto(alloc, path, off, buf[0..len]);
+        try std.testing.expectEqualSlices(u8, data[off..][0..len], buf[0..len]);
+        off += len;
+    }
 }
 
 test "native atomic write sink supports patching and crc before finish" {

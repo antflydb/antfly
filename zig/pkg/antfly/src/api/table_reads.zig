@@ -24360,6 +24360,8 @@ fn consumerTests() type {
                 .route_reason = "exact_storage_work_lower",
                 .route_estimated_exact_storage_bytes = 123,
                 .route_estimated_hbc_storage_bytes = 456,
+                .hbc_native_leaf_scan_hits = 13,
+                .hbc_native_directory_reuses = 11,
                 .exact_candidate_count = 17,
                 .exact_batch_count = 2,
                 .exact_raw_batch_reads = 2,
@@ -24378,10 +24380,13 @@ fn consumerTests() type {
                 .hbc_rerank_admission_wait_ns = 91,
                 .hbc_admission_peak_reserved_bytes = 80,
                 .hbc_admission_reservations = 2,
+                .hbc_timed_scan_yields = 1,
                 .hbc_admission_fallback_leaves = 1,
                 .hbc_leaf_scan_bytes = 64,
             });
             try std.testing.expectEqualStrings("exact_native_filter", public.search_route);
+            try std.testing.expectEqual(13, public.hbc_native_leaf_scan_hits);
+            try std.testing.expectEqual(11, public.hbc_native_directory_reuses);
             try std.testing.expectEqual(@as(u64, 123), public.route_estimated_exact_storage_bytes);
             try std.testing.expectEqual(@as(u64, 456), public.route_estimated_hbc_storage_bytes);
             try std.testing.expectEqual(@as(u64, 17), public.exact_candidate_count);
@@ -24402,6 +24407,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 91), public.hbc_rerank_admission_wait_ns);
             try std.testing.expectEqual(@as(u64, 80), public.hbc_admission_peak_reserved_bytes);
             try std.testing.expectEqual(@as(u64, 2), public.hbc_admission_reservations);
+            try std.testing.expectEqual(@as(u64, 1), public.hbc_timed_scan_yields);
             try std.testing.expectEqual(@as(u64, 1), public.hbc_admission_fallback_leaves);
             try std.testing.expectEqual(@as(u64, 64), public.hbc_leaf_scan_bytes);
         }
