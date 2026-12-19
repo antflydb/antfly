@@ -27989,9 +27989,15 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
     const use_q8 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q8_0) and isKnownQuant(weight_b_tensor, .Q8_0);
     const use_q4_0 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_0) and isKnownQuant(weight_b_tensor, .Q4_0);
     // A prompt-sized pair is two matrix-tile (or plane GEMM) projections;
-    // the fused pair kernel is per-value.
+    // the fused pair kernel is per-value. The branch below already prefers
+    // the pair-specific q8_1 shortcut (two row GEMVs over one shared RMS
+    // mirror) ahead of the tile4 pair kernel whenever it applies, so this
+    // no longer needs to veto on kQuantQ8_1Available: that check broadened
+    // past the single-row force flag (ANTFLY_INFERENCE_CUDA_KQUANT_Q8_1_ROW_FALLBACK,
+    // default on) and vetoing on it here was dropping gate/up straight to
+    // two independent linearNoBias calls, bypassing both the pair-specific
+    // q8_1 shortcut and the tile4 pair kernel.
     const use_q4 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_K) and isKnownQuant(weight_b_tensor, .Q4_K) and
-        !kQuantQ8_1Available(self, rows, in_dim) and
         !(quantMmRowsSelected(rows) and in_dim % 256 == 0 and self.kernels.q4_k_quant_mm != null);
     const use_f16 = isF16Weight(weight_a_tensor) and isF16Weight(weight_b_tensor);
     const use_bf16 = use_hybrid_bf16 or (isBf16Weight(weight_a_tensor) and isBf16Weight(weight_b_tensor));
