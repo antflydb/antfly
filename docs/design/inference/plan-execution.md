@@ -1499,8 +1499,20 @@ and changes the ids. What remains is launch count, about 455 a token.
 comparison with the session. On a GB10 it gives the session's
 (`chat`) text over 32 tokens at 25.0 tok/s against the session's 28.0, one
 token per step without graph replay; on an M4 Max it gives the Metal
-session's text on both test prompts at 20.6 to 23.9 tok/s; uploading its 19 GB of weights from the
-mapped checkpoint takes about 25 minutes cold on that host.
+session's text on both test prompts at 20.6 to 23.9 tok/s. Its load reads
+the mapped checkpoint in file order with sequential readahead; the
+reader's random-access hint had left the GB10 upload at 14 MB/s, 1,263 s
+for 18 GB, and it now takes 109 s.
+
+`--plan` runs the same step through a plan (`decodeStepPlanned`), with the
+same ids as the eager step on both backends. The rolling conv history and
+the KV page-id tensor are new tensors each step, so the step adopts them by
+role (`plan.adoptAs`). Replay is still partial: on short prompts 3 of 52
+forwards are guided on CUDA and 29 of 58 on Metal, the first divergence
+moving a layer deeper each step, and CUDA graph capture declines until a
+forward replays (its temporaries come from the plan arena only then).
+`ANTFLY_INFERENCE_PLAN_STATS=1` logs the op and arguments at each
+forward's first divergence.
 
 - The residual is a stack of five BF16 blocks. The 48 visits of the
   checkpoint schedule run layers 0-5, three passes over the core layers

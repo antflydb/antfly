@@ -2968,9 +2968,13 @@ fn Wrapper(comptime op: Op) type {
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
-            // An effect node (`cacheWrite`'s `void`, `copyElements`' `bool`)
-            // has no tensor result to route: the host already saw its
-            // deferred answer in `effect()`.
+            // An effect node has no tensor result to route. A bool write was
+            // answered `true` when it deferred, so a backend decline here
+            // would be a lost write: the forward diverges instead.
+            if (comptime class == .effect and Payload(R) == bool) {
+                if (!result) return error.PlanDiverged;
+                return;
+            }
             if (comptime Payload(R) == void or class == .effect) return;
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 // Synchronous borrowed calls may decline on any invocation.
