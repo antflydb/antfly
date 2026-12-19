@@ -76,14 +76,14 @@ test "distributed txn activation failure publication atomically guards child and
             .{ .table_name = "parents", .integrity_commands = &.{.{ .address = address, .operation = .{ .attach = .{ .child_table = "children", .child_key = "c", .constraint_name = "fk", .constraint_generation = @splat(5) } } }} },
         } };
         defer prepared.deinit();
-        const result = recordFailure(alloc, reader, writer, "children", &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = expected, .next = expected }, "ForeignKeyParentMissing", .{});
+        const result = recordFailure(alloc, reader, writer, .{ .table_id = 1, .name = "children" }, &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = expected, .next = expected }, "ForeignKeyParentMissing", .{});
         if (race) try std.testing.expectError(error.ConstraintActivationChanged, result) else try result;
         if (fixture.partial) {
             var diagnosed = progress;
             diagnosed.failure = "ForeignKeyParentMissing";
             const unchanged = try diagnosed.encode(alloc);
             defer alloc.free(unchanged);
-            try recordFailure(alloc, reader, writer, "children", &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = unchanged, .next = unchanged }, "ForeignKeyParentMissing", .{});
+            try recordFailure(alloc, reader, writer, .{ .table_id = 1, .name = "children" }, &.{.{ .key = "c", .json = "{}", .version = 11, .expected_content_digest = @splat(4) }}, &prepared, .{ .routing_key = "", .expected = unchanged, .next = unchanged }, "ForeignKeyParentMissing", .{});
             try std.testing.expectEqual(@as(usize, 1), fixture.commits);
         }
     }

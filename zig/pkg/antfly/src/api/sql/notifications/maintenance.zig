@@ -13,12 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Leader-owned bounded reclamation. No SQL or connection replay is involved.
+//! Owner-driven bounded reclamation of the SQL notification journal.
 //! The catalog work index survives sender disconnect and process replacement.
 const std = @import("std");
 const Server = @import("../../http_server.zig").ApiHttpServer;
 const locks = @import("../../../system_catalog/lock_authority.zig");
 const journal = @import("../../../system_catalog/sql_notifications.zig");
+const operation = @import("antfly_local_sources").api_operation;
+const Call = @import("../../../system_catalog/server_call.zig").Call;
 const A = std.mem.Allocator;
 pub const Cursor = struct {
     after: ?[32]u8 = null,
@@ -41,23 +43,37 @@ pub fn owns(server: *Server) bool {
 }
 pub fn advance(server: *Server, cursor: *Cursor) !bool {
     if (!owns(server)) return false;
-    var arena = std.heap.ArenaAllocator.init(server.alloc);
+    const Source = struct {
+        server: *Server,
+
+        pub fn systemCatalog(self: @This(), a: A, context: operation.RequestContext, call: Call) ![]u8 {
+            if (call == .sql_lock_mutate and !owns(self.server)) return error.NotLeader;
+            return self.server.source.systemCatalog(a, context, call);
+        }
+    };
+    const context: operation.RequestContext = .{ .setting_admin = true, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 250 * std.time.ns_per_ms };
+    return advanceCatalog(server.alloc, server.embedding_provider_runtime.io, Source{ .server = server }, context, server.cfg.prepared_transaction_group_id, server.cfg.deployment_mode == .standalone, cursor) catch |err| switch (err) {
+        error.NotLeader => false,
+        else => return err,
+    };
+}
+
+pub fn advanceCatalog(alloc: A, io: std.Io, source: anytype, context: operation.RequestContext, group: u64, standalone: bool, cursor: *Cursor) !bool {
+    var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 250 * std.time.ns_per_ms };
     const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
-    const bytes = try server.source.systemCatalog(a, context, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .notification_work = .{ .after = cursor.after } } });
+    const bytes = try source.systemCatalog(a, context, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = standalone, .actor = actor, .database = 0, .notification_work = .{ .after = cursor.after } } });
     const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, bytes, .{});
-    if (cut.group != server.cfg.prepared_transaction_group_id) return error.CatalogGenerationChanged;
+    if (cut.group != group or cut.standalone != standalone) return error.CatalogGenerationChanged;
     if (!cut.notification_capable) return false;
     const work = cut.notification_work orelse return error.InvalidSqlBackendResponse;
     const scope = work.scope orelse return cursor.accept(work);
     if (scope.group != cut.group or !std.mem.eql(u8, &scope.incarnation, &cut.incarnation)) return error.InvalidSqlBackendResponse;
-    if (!owns(server)) return false;
     var nonce: [16]u8 = undefined;
-    try server.embedding_provider_runtime.io.randomSecure(&nonce);
+    try io.randomSecure(&nonce);
     const request: locks.Request = .{ .admission = .{ .head = cut.head, .nonce = nonce }, .incarnation = cut.incarnation, .standalone = cut.standalone, .actor = actor, .database = scope.database, .backend = .{ .incarnation = cut.incarnation, .id = @splat(1), .fence = 1 }, .operation = .{ .notification_gc = .{ .scope = scope, .steps = 4 } } };
-    const encoded = try server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
+    const encoded = try source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
     const outcome = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, encoded, .{});
     _ = try outcome.result();
     return cursor.accept(work);

@@ -404,6 +404,8 @@ test "private index control client authenticates scope bounds budgets and never 
     fixture.body = "PrivateIndexOwnerJobChanged";
     try std.testing.expectError(error.PrivateIndexOwnerJobChanged, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     fixture.status = 503;
+    fixture.body = "IndexOwnerReceiptChanged";
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     fixture.body = "InvalidPrivateIndexNativeReceipt";
     try std.testing.expectError(error.InvalidPrivateIndexNativeReceipt, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     fixture.status = 200;
@@ -415,7 +417,7 @@ test "private index control client authenticates scope bounds budgets and never 
     try std.testing.expectError(error.UnsupportedNativeIndexOwner, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{}));
     try std.testing.expectError(error.GenerationPublicationChanged, client.fetchRelationalIndexControl("http://owner", 8, "docs", request, .{}));
     try std.testing.expectError(error.DeadlineExceeded, client.fetchRelationalIndexControl("http://owner", 7, "docs", request, .{ .deadline_ns = 0 }));
-    try std.testing.expectEqual(@as(usize, 7), fixture.calls);
+    try std.testing.expectEqual(@as(usize, 8), fixture.calls);
 }
 
 /// Borrowed immutable routing for one delivery attempt. Metadata/owner receivers
@@ -860,7 +862,7 @@ pub const ApiHttpClient = struct {
         if ((options.row_policy_principal_proof.len == 0) != (options.row_policy_database.len == 0) or
             options.row_policy_principal_proof.len > authority.maximum_token_bytes or
             options.row_policy_database.len > authority.maximum_name_bytes or
-            (options.row_policy_principal_proof.len != 0 and options.credential_filter_json.len == 0 and !db_mod.types.supportsIntegrityReadProof(include_primary_digest, relational_integrity_jobs_json))) return error.InvalidArgument;
+            (options.row_policy_principal_proof.len != 0 and !http_route_helpers.supportsRoutedRowPolicyProof(options, options.artifact_view_seed))) return error.InvalidArgument;
         for (options.row_policy_principal_proof) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != ':' and byte != '.' and byte != '-' and byte != '_') return error.InvalidArgument;
         const policy_database = if (options.row_policy_principal_proof.len != 0) try percentEncodePathComponent(self.alloc, options.row_policy_database) else null;
         defer if (policy_database) |value| self.alloc.free(value);
@@ -1534,8 +1536,10 @@ pub const ApiHttpClient = struct {
             .cancellation = &cancellation,
         }) catch |err| {
             const delivery = delivery_tracker.load();
-            if (delivery != .not_sent and !(delivery == .unknown and err == error.ConnectionRefused))
+            if (delivery != .not_sent and !(delivery == .unknown and err == error.ConnectionRefused)) {
+                std.log.warn("backup shard outcome unknown group_id={d} delivery={s} err={s}", .{ group_id, @tagName(delivery), @errorName(err) });
                 return error.BackupOutcomeAmbiguous;
+            }
             return err;
         };
         defer resp.deinit(self.alloc);
@@ -1543,13 +1547,19 @@ pub const ApiHttpClient = struct {
             200 => .{ .body = try self.alloc.dupe(u8, resp.body) },
             404 => error.NotFound,
             409 => error.CatalogChanged,
-            408, 504 => if (resp.header(backup_contract.backup_outcome_header)) |outcome|
-                if (std.mem.eql(u8, outcome, backup_contract.backup_outcome_stopped_v1))
-                    error.Timeout
-                else
-                    error.BackupOutcomeAmbiguous
-            else
-                error.BackupOutcomeAmbiguous,
+            // The shard reports ambiguous publication as 500. A gateway
+            // failure can also hide a completed write. Neither response
+            // permits the coordinator to roll back another live publisher.
+            408, 500, 502, 504 => blk: {
+                if (resp.status == 408 or resp.status == 504) {
+                    if (resp.header(backup_contract.backup_outcome_header)) |outcome| {
+                        if (std.mem.eql(u8, outcome, backup_contract.backup_outcome_stopped_v1))
+                            break :blk error.Timeout;
+                    }
+                }
+                std.log.warn("backup shard outcome unknown group_id={d} status={d}", .{ group_id, resp.status });
+                break :blk error.BackupOutcomeAmbiguous;
+            },
             else => error.UnexpectedHttpStatus,
         };
     }
@@ -4265,6 +4275,68 @@ pub const ApiHttpClient = struct {
         return result;
     }
 
+    pub fn claimGraphRequest(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        fence: route_metadata_api.CatalogRouteFence,
+        table: []const u8,
+        batch: @import("antfly_local_sources").storage_db_types.BatchRequest,
+        id: u128,
+        context: @import("antfly_local_sources").api_operation.RequestContext,
+    ) !@import("graph_request_claim.zig").Claim {
+        if (self.internal_service == null) return error.Unauthorized;
+        try fence.validate();
+        try context.ensureActive();
+        if (id == 0 or table.len == 0 or table.len > 1024 or fence.route.execution != .replicated or fence.protocol == route_metadata_api.CatalogRouteFence.decision_protocol) return error.InvalidCatalogRouteFence;
+        if (batch.sync_level != .write or !batch.hasOnlyOrdinaryDocumentEffects()) return error.InvalidBatchRequest;
+        const encoded_table = try percentEncodePathComponent(self.alloc, table);
+        defer self.alloc.free(encoded_table);
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{ routes.Routes.internal_groups_prefix, fence.route.group_id, routes.Routes.tables_prefix, encoded_table, routes.Routes.graph_request_claim_suffix });
+        defer self.alloc.free(path);
+        const uri = try self.joinRoute(base_uri, path);
+        defer self.alloc.free(uri);
+        const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(self.alloc, batch);
+        defer self.alloc.free(body);
+        if (body.len > @import("antfly_public_limits").max_request_body_bytes) return error.InvalidBatchRequest;
+        const route_json = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
+        defer self.alloc.free(route_json);
+        if (route_json.len > 16384) return error.InvalidCatalogRouteFence;
+        const timeout_ms = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, route_metadata_api.catalog_route_max_deadline_ms);
+        var id_buffer: [32]u8 = undefined;
+        var timeout_buffer: [10]u8 = undefined;
+        const cancellation: http_common.RequestCancellation = .{ .borrowed_token = context.cancellation };
+        var response = self.executeRequest(.{
+            .method = .POST,
+            .uri = uri,
+            .content_type = "application/json",
+            .body = body,
+            .headers = &.{
+                .{ .name = internal_batch_forwarding.request_id_header, .value = try std.fmt.bufPrint(&id_buffer, "{x:0>32}", .{id}) },
+                .{ .name = route_metadata_api.catalog_route_fence_header, .value = route_json },
+                .{ .name = route_metadata_api.catalog_route_deadline_ms_header, .value = try std.fmt.bufPrint(&timeout_buffer, "{d}", .{timeout_ms}) },
+            },
+            .timeout_ms = timeout_ms,
+            .cancellation = &cancellation,
+            .max_response_bytes = 256,
+        }) catch return error.RaftBatchWriteOutcomeUnknown;
+        defer response.deinit(self.alloc);
+        if (response.status == 401 or response.status == 403) return error.Unauthorized;
+        const ack = response.header(route_metadata_api.catalog_route_fence_ack_header) orelse return error.RaftBatchWriteOutcomeUnknown;
+        if (!std.mem.eql(u8, ack, route_metadata_api.catalog_route_fence_ack_value) or
+            response.header(internal_batch_forwarding.outcome_header) != null) return error.RaftBatchWriteOutcomeUnknown;
+        if (response.status == 200) {
+            context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
+            return std.meta.stringToEnum(@import("graph_request_claim.zig").Claim, response.body) orelse error.RaftBatchWriteOutcomeUnknown;
+        }
+        if (response.status == 501 and std.mem.eql(u8, response.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
+        if (response.status == 409) {
+            inline for (.{ error.RequestConflict, error.GraphConstraintNotReady, error.TopologyChanged }) |err| {
+                if (std.mem.eql(u8, response.body, @errorName(err))) return err;
+            }
+        }
+        return error.RaftBatchWriteOutcomeUnknown;
+    }
+
     pub fn fetchGroupBatchWithForwarding(
         self: *ApiHttpClient,
         base_uri: []const u8,
@@ -4279,6 +4351,57 @@ pub const ApiHttpClient = struct {
         return self.fetchGroupBatchForwarded(base_uri, group_id, table_name, body, timeout_ms, forwarding, cancellation, encoded_route_fence, null);
     }
 
+    pub fn fetchGroupWindowedBatchKey(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group: u64,
+        table_name: []const u8,
+        timeout_ms: u32,
+        cancellation: *const http_common.RequestCancellation,
+    ) !@import("antfly_local_sources").api_operation.ShardWriteIdentity {
+        const Identity = @import("antfly_local_sources").api_operation.ShardWriteIdentity;
+        if (self.internal_service == null) return error.Unauthorized;
+        if (timeout_ms == 0) return error.DeadlineExceeded;
+        const table = try percentEncodePathComponent(self.alloc, table_name);
+        defer self.alloc.free(table);
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{
+            routes.Routes.internal_groups_prefix, group, routes.Routes.tables_prefix, table, routes.Routes.windowed_batch_key_suffix,
+        });
+        defer self.alloc.free(path);
+        const uri = try self.joinRoute(base_uri, path);
+        defer self.alloc.free(uri);
+        var remaining_buf: [10]u8 = undefined;
+        const remaining = try std.fmt.bufPrint(&remaining_buf, "{d}", .{timeout_ms});
+        var response = self.executeRequest(.{
+            .method = .POST,
+            .uri = uri,
+            .headers = &.{.{ .name = internal_batch_forwarding.remaining_ms_header, .value = remaining }},
+            .timeout_ms = timeout_ms,
+            .cancellation = cancellation,
+            .max_response_bytes = 1024,
+        }) catch |err| return switch (err) {
+            error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded => err,
+            else => error.ReadUnavailable,
+        };
+        defer response.deinit(self.alloc);
+        switch (response.status) {
+            200 => {},
+            401 => return error.Unauthorized,
+            403 => return error.Forbidden,
+            // Issuance only samples a quorum prefix and creates a nonce.
+            // An unavailable voter may be skipped without replaying a write.
+            404, 408, 429, 500, 502, 503, 504 => return error.ReadUnavailable,
+            409 => return error.TopologyChanged,
+            else => return error.InvalidRemoteResponse,
+        }
+        const parsed = try std.json.parseFromSlice(Identity, self.alloc, response.body, .{ .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        const identity = parsed.value;
+        if (identity.group != group or identity.id == 0 or identity.windowed_incarnation == null)
+            return error.InvalidRemoteResponse;
+        return identity;
+    }
+
     pub fn fetchGroupBatchForwarded(
         self: *ApiHttpClient,
         base_uri: []const u8,
@@ -4291,12 +4414,44 @@ pub const ApiHttpClient = struct {
         encoded_route_fence: ?[]const u8,
         request_id: ?u128,
     ) !BatchResponse {
-        if (request_id != null and (request_id.? == 0 or forwarding == null or encoded_route_fence == null))
+        return self.fetchGroupBatchWithIdentity(base_uri, group_id, table_name, body, timeout_ms, forwarding, cancellation, encoded_route_fence, if (request_id) |id| .{ .id = id } else null);
+    }
+
+    pub fn fetchGroupBatchWithIdentity(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        forwarding: ?internal_batch_forwarding.Context,
+        cancellation: ?*const http_common.RequestCancellation,
+        encoded_route_fence: ?[]const u8,
+        identity: ?internal_batch_forwarding.RequestIdentity,
+    ) !BatchResponse {
+        if (identity != null and (identity.?.id == 0 or forwarding == null or encoded_route_fence == null))
             return error.InvalidBatchRequest;
+        // Route discovery and encoding can consume part of the original
+        // hop budget. Neither receiver deadline may restore that time.
+        const remaining_ms = if (forwarding) |hop|
+            @min(hop.remaining_ms, timeout_ms orelse hop.remaining_ms)
+        else
+            timeout_ms orelse route_metadata_api.catalog_route_default_deadline_ms;
+        if (forwarding != null and remaining_ms == 0) return error.DeadlineExceeded;
+        const windowed = if (identity) |key| key.windowed_scope else null;
+        if (windowed) |scope| if (scope.group != group_id) return error.WrongRequestScope;
+        const suffix_route = if (windowed != null)
+            routes.Routes.windowed_batch_suffix
+        else if (identity != null)
+            routes.Routes.identified_batch_suffix
+        else if (forwarding != null)
+            routes.Routes.routed_batch_suffix
+        else
+            routes.Routes.batch_suffix;
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
-            if (request_id != null) routes.Routes.identified_batch_suffix else if (forwarding != null) routes.Routes.routed_batch_suffix else routes.Routes.batch_suffix,
+            suffix_route,
         });
         defer self.alloc.free(suffix);
         const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
@@ -4308,12 +4463,13 @@ pub const ApiHttpClient = struct {
         var forwards_buf: [3]u8 = undefined;
         var route_deadline_buf: [10]u8 = undefined;
         var id_buf: [32]u8 = undefined;
-        var request_headers: [6]http_common.RequestHeader = undefined;
+        var scope_buf: [internal_batch_forwarding.WindowedScope.encoded_size]u8 = undefined;
+        var request_headers: [7]http_common.RequestHeader = undefined;
         var header_count: usize = 0;
         if (forwarding) |context| {
             request_headers[header_count] = .{
                 .name = internal_batch_forwarding.remaining_ms_header,
-                .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{context.remaining_ms}),
+                .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{remaining_ms}),
             };
             header_count += 1;
             request_headers[header_count] = .{
@@ -4334,7 +4490,7 @@ pub const ApiHttpClient = struct {
             };
             header_count += 1;
             const route_budget_ms = @min(
-                if (forwarding) |context| context.remaining_ms else timeout_ms orelse route_metadata_api.catalog_route_default_deadline_ms,
+                remaining_ms,
                 route_metadata_api.catalog_route_max_deadline_ms,
             );
             request_headers[header_count] = .{
@@ -4343,10 +4499,18 @@ pub const ApiHttpClient = struct {
             };
             header_count += 1;
         }
-        if (request_id) |id| {
+        if (identity) |key| {
             request_headers[header_count] = .{
                 .name = internal_batch_forwarding.request_id_header,
-                .value = try std.fmt.bufPrint(&id_buf, "{x:0>32}", .{id}),
+                .value = try std.fmt.bufPrint(&id_buf, "{x:0>32}", .{key.id}),
+            };
+            header_count += 1;
+        }
+        if (windowed) |scope| {
+            scope_buf = scope.encode();
+            request_headers[header_count] = .{
+                .name = internal_batch_forwarding.request_scope_header,
+                .value = &scope_buf,
             };
             header_count += 1;
         }
@@ -4411,9 +4575,27 @@ pub const ApiHttpClient = struct {
             {
                 return error.RaftBatchWriteOutcomeUnknown;
             }
-            if (request_id != null and outcome == null) {
+            if (resp.status == 409 and std.mem.eql(u8, resp.body, "IdentifiedGraphRequired")) {
+                if (identity != null and outcome != null and
+                    std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1)) return error.IdentifiedGraphRequired;
+                return error.RaftBatchWriteOutcomeUnknown;
+            }
+            if (identity != null and outcome == null) {
                 if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
                 if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
+            }
+            if (windowed != null and outcome == null) {
+                if (resp.status == 410 and std.mem.eql(u8, resp.body, "RequestExpired")) return error.RequestExpired;
+                if (resp.status == 409) {
+                    inline for (.{ error.RequestFromFuture, error.WrongRequestScope }) |err| {
+                        if (std.mem.eql(u8, resp.body, @errorName(err))) return err;
+                    }
+                }
+            }
+            if (resp.status == 400 and std.mem.eql(u8, resp.body, internal_batch_forwarding.invalid_batch_body)) {
+                if (outcome == null or std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1))
+                    return error.InvalidBatchRequest;
+                return error.RaftBatchWriteOutcomeUnknown;
             }
             // Only a matching typed rejection proves a terminal validation
             // result. An unknown-outcome header above always takes precedence;
@@ -4472,7 +4654,7 @@ pub const ApiHttpClient = struct {
             std.log.warn("internal group batch returned unexpected status={} uri={s} body={s}", .{ resp.status, uri, preview });
             return error.UnexpectedHttpStatus;
         }
-        if (request_id != null and resp.header(internal_batch_forwarding.outcome_header) != null)
+        if (identity != null and resp.header(internal_batch_forwarding.outcome_header) != null)
             return error.RaftBatchWriteOutcomeUnknown;
         const response = BatchResponse{
             .owner_allocator = resp.owner_allocator orelse self.alloc,
@@ -4663,7 +4845,7 @@ pub const ApiHttpClient = struct {
             200, 202 => return .{ .body = try self.alloc.dupe(u8, resp.body) },
             404 => return error.NotFound,
             409 => return remoteGroupConflictError(resp.body),
-            else => return error.UnexpectedHttpStatus,
+            else => return remoteArtifactReprocessError(resp.status, resp.body),
         }
     }
 
@@ -5287,7 +5469,7 @@ pub const ApiHttpClient = struct {
             400, 413 => error.InvalidOnlineMergeCommand,
             401, 403 => error.Forbidden,
             408 => error.Canceled,
-            409 => error.OnlineMergeReceiptMismatch,
+            409 => if (request.rewrite != null) error.RestoreStagingScopeChanged else error.OnlineMergeReceiptMismatch,
             504 => error.Timeout,
             503 => error.GroupLeaderUnavailable,
             else => error.UnexpectedHttpStatus,
@@ -6339,6 +6521,8 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
 fn remoteStorageReadUnavailableError(body: []const u8) anyerror {
     if (std.mem.eql(u8, body, "CapacityUnavailable")) return error.CapacityUnavailable;
     if (std.mem.eql(u8, body, "IndexRebuilding")) return error.IndexRebuilding;
+    if (std.mem.eql(u8, body, "MetricNotReady")) return error.MetricNotReady;
+    if (std.mem.eql(u8, body, "MetricStale")) return error.MetricStale;
     if (std.mem.eql(u8, body, "IncompletePublishedSnapshot")) return error.IncompletePublishedSnapshot;
     if (std.mem.eql(u8, body, "group leader unavailable")) return error.GroupLeaderUnavailable;
     if (std.mem.eql(u8, body, "ReadIndexTimeout")) return error.ReadIndexTimeout;
@@ -6392,6 +6576,35 @@ fn isRetryableMetadataLeaderResponse(resp: http_common.HttpResponse) bool {
     return false;
 }
 
+test "routed batch caps forwarding and catalog headers by the remaining transport budget" {
+    const Executor = struct {
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("37", req.header(internal_batch_forwarding.remaining_ms_header).?);
+            try std.testing.expectEqualStrings("37", req.header(route_metadata_api.catalog_route_deadline_ms_header).?);
+            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 201, "{}", &.{
+                .{ .name = route_metadata_api.catalog_route_fence_ack_header, .value = route_metadata_api.catalog_route_fence_ack_value },
+            });
+        }
+    };
+    const alloc = std.testing.allocator;
+    var executor: Executor = .{};
+    var client = ApiHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    var hop: internal_batch_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 1, .campaign_allowed = false };
+    const uri = "http://node:8080";
+    try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 0, hop, null, "{}"));
+    var bounded = try client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 37, hop, null, "{}");
+    defer bounded.deinit(alloc);
+    hop.remaining_ms = 37;
+    var shorter = try client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, hop, null, "{}");
+    defer shorter.deinit(alloc);
+    hop.remaining_ms = 0;
+    try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, hop, null, "{}"));
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+}
+
 test "retained quota client preserves certified rejection and committed pending" {
     const alloc = std.testing.allocator;
     const Executor = struct {
@@ -6441,6 +6654,30 @@ test "online merge catalog rejection requires a not-proposed receipt before canc
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
     executor.certified = true;
     try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
+}
+
+test "identified DAG routing requires a matching not-proposed receipt" {
+    const alloc = std.testing.allocator;
+    const Executor = struct {
+        outcome: ?[]const u8 = null,
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 409, "IdentifiedGraphRequired", if (self.outcome) |outcome| &.{.{
+                .name = internal_batch_forwarding.outcome_header,
+                .value = outcome,
+            }} else &.{});
+        }
+    };
+    var executor: Executor = .{};
+    var client = ApiHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const forwarding: internal_batch_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 1, .campaign_allowed = false };
+    const uri = "http://node:8080";
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
+    executor.outcome = internal_batch_forwarding.outcome_unknown_v1;
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
+    executor.outcome = internal_batch_forwarding.outcome_not_proposed_v1;
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, forwarding, null, "{}"));
+    try std.testing.expectError(error.IdentifiedGraphRequired, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
 }
 
 fn isRetainedPreDecisionPressure(resp: http_common.HttpResponse) bool {
@@ -6842,7 +7079,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupGraphHydrate(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupGraphEdges(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, client.fetchGroupVectorWorker(base_uri, 7, "docs", "{}"));
-            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot, error.MetricNotReady, error.MetricStale }) |failure| {
                 executor.body = @errorName(failure);
                 try std.testing.expectError(failure, client.fetchGroupQuery(base_uri, 7, "docs", "{}"));
                 try std.testing.expectError(failure, client.fetchGroupQueryPreflight(base_uri, 7, "docs", "{}", 0));
@@ -7294,6 +7531,24 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 14), executor.calls);
         }
 
+        test "api http client retries windowed key issuance only for unavailable voters" {
+            const Voter = struct {
+                status: u16,
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{ .status = self.status, .body = try alloc.dupe(u8, "{}") };
+                }
+            };
+            var voter = Voter{ .status = 500 };
+            var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &voter, .vtable = &.{ .execute = Voter.execute } });
+            _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "test");
+            const cancellation: http_common.RequestCancellation = .{};
+            inline for (.{ .{ 404, error.ReadUnavailable }, .{ 429, error.ReadUnavailable }, .{ 500, error.ReadUnavailable }, .{ 502, error.ReadUnavailable }, .{ 503, error.ReadUnavailable }, .{ 504, error.ReadUnavailable }, .{ 401, error.Unauthorized }, .{ 403, error.Forbidden }, .{ 409, error.TopologyChanged }, .{ 400, error.InvalidRemoteResponse } }) |case| {
+                voter.status = case[0];
+                try std.testing.expectError(case[1], client.fetchGroupWindowedBatchKey("http://127.0.0.1:1", 7, "docs", 500, &cancellation));
+            }
+        }
+
         test "api http client preserves exact-group join unavailability and absence" {
             const StatusExecutor = struct {
                 status: u16,
@@ -7614,6 +7869,7 @@ fn consumerTests() type {
         test "api http client preserves committed visibility outcomes for forwarded raft batches" {
             const OutcomeExecutor = struct {
                 body: []const u8,
+                status: u16 = 202,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
@@ -7622,7 +7878,7 @@ fn consumerTests() type {
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.routed_batch_suffix));
-                    return .{ .status = 202, .body = try alloc.dupe(u8, self.body) };
+                    return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
                 }
             };
 
@@ -7645,6 +7901,18 @@ fn consumerTests() type {
             ));
             executor.body = "committed_repair_required";
             try std.testing.expectError(error.EnrichmentWorkerFailed, client.fetchGroupBatchWithForwarding(
+                "http://127.0.0.1:1",
+                7,
+                "docs",
+                "{}",
+                500,
+                forwarding,
+                null,
+                null,
+            ));
+            executor.status = 400;
+            executor.body = internal_batch_forwarding.invalid_batch_body;
+            try std.testing.expectError(error.InvalidBatchRequest, client.fetchGroupBatchWithForwarding(
                 "http://127.0.0.1:1",
                 7,
                 "docs",
@@ -7865,6 +8133,35 @@ fn consumerTests() type {
                     .writer_not_after_unix_ns = 123,
                 },
             ));
+
+            const Unconfirmed = struct {
+                status: u16,
+
+                fn execute(ptr: *anyopaque, _: std.mem.Allocator, _: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{ .status = self.status };
+                }
+            };
+            for ([_]u16{ 408, 500, 502, 504 }) |status| {
+                var unconfirmed: Unconfirmed = .{ .status = status };
+                var shard_client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &unconfirmed, .vtable = &.{ .execute = Unconfirmed.execute } });
+                try std.testing.expectError(error.BackupOutcomeAmbiguous, shard_client.fetchBackupShardFenced(
+                    "http://127.0.0.1:7777",
+                    7001,
+                    "docs",
+                    "{}",
+                    .{
+                        .metadata_group_id = 3,
+                        .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
+                        .table_id = 7,
+                        .definition_digest = @splat(0x11),
+                        .topology_range_count = 1,
+                        .topology_digest = @splat(0x22),
+                        .writer_not_after_unix_ns = 123,
+                    },
+                    .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s },
+                ));
+            }
 
             const ControlledExecutor = struct {
                 fn iface() http_common.RequestExecutor {
@@ -9207,11 +9504,14 @@ fn documentKeyNeedsBody(key: []const u8) bool {
 }
 
 fn remoteArtifactReprocessError(status: u16, body: []const u8) anyerror {
+    if (status == 503 and std.mem.eql(u8, body, "artifact replay not submitted")) return error.ArtifactReplayNotSubmitted;
     if (status == 503 and std.mem.eql(u8, body, "artifact publication pending")) return error.ArtifactPublicationPending;
     return error.UnexpectedHttpStatus;
 }
 
 test "privacy reprocess transport preserves pending catalog retries without accepting unrelated failures" {
+    try std.testing.expectEqual(error.ArtifactReplayNotSubmitted, remoteArtifactReprocessError(503, "artifact replay not submitted"));
+    try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteArtifactReprocessError(500, "artifact replay not submitted"));
     try std.testing.expectEqual(error.ArtifactPublicationPending, remoteArtifactReprocessError(503, "artifact publication pending"));
     try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteArtifactReprocessError(500, "artifact publication pending"));
     try std.testing.expectEqual(error.UnexpectedHttpStatus, remoteArtifactReprocessError(503, "internal server error"));

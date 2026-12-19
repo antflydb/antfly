@@ -55,6 +55,26 @@ pub fn Session(comptime Source: type) type {
             self.parsed.deinit();
         }
 
+        fn writeCheckpoint(source: Source, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: operation.RequestContext) !void {
+            // The same job and expected revision can advance at most once.
+            // Retrying this CAS leaves owner effects and seal capture alone.
+            const attempts = 3;
+            var possibly_applied = false;
+            for (0..attempts) |attempt| {
+                try request.ensureActive();
+                source.compareAndSetBackupCohort(alloc, write, request) catch |err| {
+                    if (err == error.MetadataMutationOutcomeUnknown) possibly_applied = true;
+                    const retryable = err == error.MetadataMutationOutcomeUnknown or err == error.MetadataMutationNotApplied or
+                        @import("../metadata/authority.zig").isMutationNotAdmittedError(err);
+                    if (!retryable) return err;
+                    if (attempt + 1 < attempts) continue;
+                    return if (possibly_applied) error.MetadataMutationOutcomeUnknown else err;
+                };
+                return;
+            }
+            unreachable;
+        }
+
         pub fn admit(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, router: router_api.HostedGroupRouter, catalog: catalog_api.CatalogSource, snapshot: *const metadata_api.AdminSnapshot, marker: anytype, location: []const u8, connection: []const u8) !Self {
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
@@ -105,8 +125,17 @@ pub fn Session(comptime Source: type) type {
             }, .location = location, .connection = connection, .tables = proofs.items, .state = .{ .phase = if (owners.items.len == 0) .exporting else .freezing, .metadata_digest = digest, .owners = owners.items } };
             try job.validate();
             const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
-            try source.compareAndSetBackupCohort(alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request);
-            return (try load(alloc, source, read, write, request, id)) orelse return error.BackupCohortChanged;
+            const admission = writeCheckpoint(source, alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request);
+            admission catch |err| {
+                if (err != error.MetadataMutationOutcomeUnknown and err != error.BackupCohortChanged) return err;
+            };
+            var current = (try load(alloc, source, read, write, request, id)) orelse {
+                try admission;
+                return error.BackupCohortChanged;
+            };
+            errdefer current.deinit();
+            if (!std.mem.eql(u8, &current.plan_digest, &try job.planDigest(a))) return error.BackupCohortChanged;
+            return current;
         }
 
         pub fn load(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, id: u64) !?Self {
@@ -136,8 +165,16 @@ pub fn Session(comptime Source: type) type {
                 return zig017_err;
             });
             defer self.alloc.free(json);
-            (self.source.compareAndSetBackupCohort(self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |zig017_err| {
+            (writeCheckpoint(self.source, self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |zig017_err| {
                 zig017_return_error = zig017_err;
+                switch (zig017_err) {
+                    error.BackupCohortChanged => {
+                        if (try self.adoptCancellationProgress(replacement)) return;
+                        if (try self.adoptExactCheckpoint(replacement, receipt)) return;
+                    },
+                    error.MetadataMutationOutcomeUnknown => if (try self.adoptExactCheckpoint(replacement, receipt)) return,
+                    else => {},
+                }
                 return zig017_err;
             });
             (replacement.applyTo(&self.parsed.value) catch |zig017_err| {
@@ -152,6 +189,45 @@ pub fn Session(comptime Source: type) type {
                 self.seal_capacity[self.parsed.value.seals.len] = value;
                 self.parsed.value.seals = self.seal_capacity[0 .. self.parsed.value.seals.len + 1];
             }
+        }
+
+        fn isCancellation(phase: cohort.Phase) bool {
+            return switch (phase) {
+                .cancelling, .cancel_reclaiming, .cancelled => true,
+                else => false,
+            };
+        }
+
+        fn adoptExactCheckpoint(self: *Self, expected: cohort.Progress, receipt: ?cohort.SealReceipt) !bool {
+            var current = (try load(self.alloc, self.source, self.read, self.write, self.request, self.parsed.value.id)) orelse return false;
+            var adopted = false;
+            defer if (!adopted) current.deinit();
+            const job = current.parsed.value;
+            if (!std.mem.eql(u8, &current.plan_digest, &expected.plan_digest) or
+                job.revision != expected.revision or job.state.phase != expected.phase or
+                job.state.cursor != expected.cursor or !std.meta.eql(job.manifest_sha256, expected.manifest_sha256)) return false;
+            const previous = self.parsed.value.seals.len;
+            if (job.seals.len != previous + @intFromBool(receipt != null)) return false;
+            if (receipt) |sealed| if (!std.meta.eql(job.seals[previous], sealed)) return false;
+            self.deinit();
+            self.* = current;
+            adopted = true;
+            return true;
+        }
+
+        fn adoptCancellationProgress(self: *Self, expected: cohort.Progress) !bool {
+            if (!isCancellation(expected.phase)) return false;
+            // Request cleanup and recovery can both resume a fenced attempt.
+            // Follow their shared durable cursor once it includes our step.
+            var current = (try load(self.alloc, self.source, self.read, self.write, self.request, self.parsed.value.id)) orelse return false;
+            var adopted = false;
+            defer if (!adopted) current.deinit();
+            if (!std.mem.eql(u8, &current.plan_digest, &self.plan_digest) or
+                !isCancellation(current.parsed.value.state.phase) or current.parsed.value.revision < expected.revision) return false;
+            self.deinit();
+            self.* = current;
+            adopted = true;
+            return true;
         }
 
         fn next(self: *Self, phase: cohort.Phase, receipt: ?cohort.SealReceipt) !void {
@@ -194,7 +270,7 @@ pub fn Session(comptime Source: type) type {
             };
         }
 
-        pub const Preparation = enum { advanced, waiting, waiting_for_producers, ready };
+        pub const Preparation = enum { advanced, waiting, retry_freeze, ready };
 
         // Recovery may retry failed actions frequently. Keep diagnostics
         // process-bounded, and never log row data or repository credentials.
@@ -219,16 +295,22 @@ pub fn Session(comptime Source: type) type {
             switch (state.phase) {
                 .freezing => {
                     self.control(owner, .begin) catch |err| switch (err) {
-                        // Producer-bearing owners drain pending publication
-                        // before installing the freeze. Keep this durable
-                        // phase and its exact idempotent fence while they do.
-                        error.IntegrityTopologyBusy => return .waiting_for_producers,
+                        // A newly placed shard can serve a committed document
+                        // before its topology reader is ready. Retry admission
+                        // with the same fence and cursor under the request
+                        // deadline. Never replay an unknown commit outcome.
+                        error.IntegrityTopologyBusy,
+                        error.CatalogRoutingSnapshotTimeout,
+                        error.StorageReadTemporarilyUnavailable,
+                        error.PreDispatchDecisionAdmissionUnavailable,
+                        => return .retry_freeze,
                         else => return err,
                     };
                     try self.next(.draining, null);
                 },
                 .draining => {
                     var response = (self.read.topologyStatus(self.alloc, owner.table_name, owner.range_start, "{\"mode\":\"status\"}") catch |err| {
+                        if (err == error.StorageReadTemporarilyUnavailable) return .waiting;
                         self.logFailure("drain_status", err);
                         return err;
                     }) orelse return error.TableNotFound;
@@ -320,6 +402,10 @@ test "backup cohort admission waits for producer drain without advancing or repl
         failure: ?anyerror = error.IntegrityTopologyBusy,
         actions: usize = 0,
         checkpoints: usize = 0,
+        recovered: ?cohort.Job = null,
+        checkpoint_failure: ?anyerror = null,
+        checkpoint_failures: []const anyerror = &.{},
+        expected_revision: u64 = 1,
         fn batch(ptr: *anyopaque, _: A, _: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.actions += 1;
@@ -328,9 +414,25 @@ test "backup cohort admission waits for producer drain without advancing or repl
             if (self.failure) |err| return err;
             return {};
         }
+        fn lookup(_: *anyopaque, _: A, _: []const u8, _: []const u8, opts: @import("antfly_local_sources").storage_db_types.LookupOptions, consistency: @import("../raft/read_gate.zig").ReadConsistency) !?reads.LookupResponse {
+            try std.testing.expectEqual(.read_index, consistency);
+            try std.testing.expect(opts.relational_topology_json.len != 0);
+            return error.StorageReadTemporarilyUnavailable;
+        }
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
-            try std.testing.expectEqual(@as(u64, 1), req.expected_revision);
             self.checkpoints += 1;
+            try std.testing.expectEqual(self.expected_revision, req.expected_revision);
+            if (self.checkpoint_failures.len != 0) {
+                const err = self.checkpoint_failures[0];
+                self.checkpoint_failures = self.checkpoint_failures[1..];
+                return err;
+            }
+            if (self.checkpoint_failure) |err| return err;
+        }
+        fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
+            const current = self.recovered orelse return null;
+            try std.testing.expectEqual(current.id, id);
+            return try std.json.Stringify.valueAlloc(alloc, current, .{});
         }
     };
     const job: cohort.Job = .{ .id = 1, .revision = 1, .backup_id = "backup", .location = "file:///fixture", .connection = "default", .tables = &.{.{ .table_id = 1, .name = "docs", .definition = @splat(1) }}, .state = .{ .metadata_digest = @splat(2), .owners = &.{.{ .table_name = "docs", .range_start = "", .range_end = "", .artifact_id = "pin", .fence = .{ .transition_id = 1, .attempt = 1, .admission_epoch = 1, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) } }} } };
@@ -340,23 +442,91 @@ test "backup cohort admission waits for producer drain without advancing or repl
     var fake: Fake = .{};
     var write_vtable: writes.TableWriteSource.VTable = undefined;
     write_vtable.batch = Fake.batch;
-    var session: Session(*Fake) = .{ .alloc = a, .source = &fake, .read = undefined, .write = .{ .ptr = &fake, .vtable = &write_vtable }, .request = .{}, .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}), .seal_capacity = &.{}, .plan_digest = @splat(4) };
+    var read_vtable: reads.TableReadSource.VTable = undefined;
+    read_vtable.lookup = Fake.lookup;
+    read_vtable.privacy_policy_version = null;
+    var session: Session(*Fake) = .{ .alloc = a, .source = &fake, .read = .{ .ptr = &fake, .vtable = &read_vtable }, .write = .{ .ptr = &fake, .vtable = &write_vtable }, .request = .{}, .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}), .seal_capacity = &.{}, .plan_digest = try job.planDigest(a) };
     defer session.deinit();
-    try std.testing.expectEqual(.waiting_for_producers, try session.prepareSlice());
+    try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
     try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
     try std.testing.expectEqual(.freezing, session.parsed.value.state.phase);
     try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
+    const failures = [_]anyerror{
+        error.CatalogRoutingSnapshotTimeout,
+        error.StorageReadTemporarilyUnavailable,
+        error.PreDispatchDecisionAdmissionUnavailable,
+    };
+    for (failures) |failure| {
+        fake.failure = failure;
+        try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
+        try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
+        try std.testing.expectEqual(.freezing, session.parsed.value.state.phase);
+        try std.testing.expectEqual(@as(usize, 0), session.parsed.value.state.cursor);
+        try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
+    }
     fake.failure = error.CommitDecisionUnknown;
     try std.testing.expectError(error.CommitDecisionUnknown, session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 2), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 2), fake.actions);
     try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
     fake.failure = null;
     try std.testing.expectEqual(.advanced, try session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 3), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
     try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
     try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
+    try std.testing.expectEqual(.waiting, try session.prepareSlice());
+    try std.testing.expectEqual(.draining, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(u64, 2), session.parsed.value.revision);
+    try std.testing.expectEqual(@as(usize, 1), fake.checkpoints);
     var canceled: std.atomic.Value(bool) = .init(true);
     session.request.cancellation = .fromAtomic(&canceled);
     try std.testing.expectError(error.Canceled, session.prepareSlice());
-    try std.testing.expectEqual(@as(usize, 3), fake.actions);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
+
+    session.request = .{};
+    var mismatched = job;
+    mismatched.revision = 3;
+    mismatched.state.phase = .capturing;
+    fake.expected_revision = 2;
+    fake.checkpoint_failure = error.MetadataMutationOutcomeUnknown;
+    fake.recovered = mismatched;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, session.checkpoint(.freezing, 0, null, null));
+    try std.testing.expectEqual(@as(u64, 2), session.parsed.value.revision);
+    try session.checkpoint(.capturing, 0, null, null);
+    try std.testing.expectEqual(@as(u64, 3), session.parsed.value.revision);
+    try std.testing.expectEqual(.capturing, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
+
+    // A leadership change before the catalog accepts the CAS is retryable.
+    session.parsed.value.state.phase = .freezing;
+    fake.expected_revision = 3;
+    fake.recovered = null;
+    fake.checkpoint_failure = null;
+    fake.checkpoint_failures = &.{ error.NotLeader, error.MetadataMutationNotApplied };
+    const prior_checkpoints = fake.checkpoints;
+    try session.checkpoint(.draining, 0, null, null);
+    try std.testing.expectEqual(prior_checkpoints + 3, fake.checkpoints);
+    try std.testing.expectEqual(@as(u64, 4), session.parsed.value.revision);
+
+    // Later rejections cannot disprove admission of an earlier attempt.
+    var recovered = job;
+    recovered.revision = 5;
+    recovered.state.phase = .capturing;
+    fake.expected_revision = 4;
+    fake.recovered = recovered;
+    fake.checkpoint_failures = &.{ error.MetadataMutationOutcomeUnknown, error.NotLeader, error.ProposalDropped };
+    try session.checkpoint(.capturing, 0, null, null);
+    try std.testing.expectEqual(@as(u64, 5), session.parsed.value.revision);
+    try std.testing.expectEqual(@as(usize, failures.len + 3), fake.actions);
+
+    session.parsed.value.revision = 6;
+    session.parsed.value.state.phase = .cancelling;
+    var completed = job;
+    completed.revision = 8;
+    completed.state.phase = .cancelled;
+    fake.expected_revision = 6;
+    fake.checkpoint_failure = error.BackupCohortChanged;
+    fake.recovered = completed;
+    try session.checkpoint(.cancel_reclaiming, 0, null, null);
+    try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
+    try std.testing.expectEqual(.cancelled, session.parsed.value.state.phase);
 }

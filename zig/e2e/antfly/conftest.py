@@ -1830,7 +1830,16 @@ class InferenceGeneratorServer:
                 if messages:
                     prompt = str(messages[-1].get("content", ""))
 
-                if "tree_result(" in prompt and "doc:child" in prompt:
+                if payload.get("model") == "research-clarification":
+                    content = json.dumps(
+                        {
+                            "clarification": {
+                                "question": "Which deployment?",
+                                "options": ["cloud", "self-hosted"],
+                            }
+                        }
+                    )
+                elif "tree_result(" in prompt and "doc:child" in prompt:
                     if (
                         "Selected tree branches:" in prompt
                         and "doc:root" in prompt
@@ -3309,6 +3318,16 @@ def _reusable_stateful_runtime():
     server.stop(test_failed=runtime.test_failed)
 
 
+@pytest.fixture
+def replicated_api(three_by_three_backup_cluster, monkeypatch, request):
+    """Use the standard API client against the first hosted data gateway."""
+    monkeypatch.setenv(
+        "ANTFLY_STATEFUL_URL", three_by_three_backup_cluster.data_urls[0]
+    )
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    return request.getfixturevalue("stateful_api")
+
+
 @pytest.fixture(scope="function")
 def stateful_api(request: pytest.FixtureRequest):
     base_url = os.environ.get("ANTFLY_STATEFUL_URL")
@@ -3894,12 +3913,11 @@ def stateful_api(request: pytest.FixtureRequest):
             sync_level: str | None = None,
         ) -> tuple[int, dict]:
             payload: dict[str, object] = {}
-            if read_set:
-                payload["read_set"] = read_set
-            if tables:
-                payload["tables"] = tables
-            if sync_level is not None:
-                payload["sync_level"] = sync_level
+            if read_set is not None or tables is not None or sync_level is not None:
+                payload["read_set"] = read_set or []
+                payload["tables"] = tables or {}
+                if sync_level is not None:
+                    payload["sync_level"] = sync_level
             response = self._request(
                 "POST", f"/transactions/{transaction_id}/commit", payload or None
             )

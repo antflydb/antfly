@@ -204,7 +204,7 @@ test "privacy availability errors are retryable without reclassifying validation
         error.HttpExecutorUnavailable, error.ReadIndexUnavailable,          error.DistributedQueryUnavailable,       error.ConcurrencyUnavailable,
         error.StorageBusy,             error.IndexRebuilding,               error.StorageReadTemporarilyUnavailable, error.NotLeader,
         error.ProposalDropped,         error.LeaderTransferInProgress,      error.GroupLeaderUnavailable,            error.LeaderUnavailable,
-        error.ReadIndexTimeout,        error.CatalogRoutingSnapshotTimeout,
+        error.ReadIndexTimeout,        error.CatalogRoutingSnapshotTimeout, error.ReadUnavailable,
     }) |err| {
         var response = try failureResponse(a, err);
         defer response.deinit(a);
@@ -511,7 +511,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         try request.ensureActive();
         var replacement = before;
         replacement.indexes_json = raw;
-        server.source.replaceTableDefinition(before, replacement) catch |err| {
+        server.source.replacePrivacyDefinition(term, before, replacement) catch |err| {
             if (err == error.TableGenerationChanged) return error.PrivacyCatalogRetry;
             return err;
         };
@@ -550,7 +550,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         var replacement = before;
         replacement.indexes_json = raw;
         try request.ensureActive();
-        server.source.replaceTableDefinition(before, replacement) catch |err| {
+        server.source.replacePrivacyDefinition(term, before, replacement) catch |err| {
             if (err == error.TableGenerationChanged) return error.PrivacyCatalogRetry;
             return err;
         };
@@ -1364,7 +1364,7 @@ fn persistScan(server: anytype, a: A, table: metadata.TableRecord, resource: cat
     defer a.free(raw);
     var replacement = table;
     replacement.indexes_json = raw;
-    server.source.replaceTableDefinition(table, replacement) catch |err| {
+    server.source.replacePrivacyDefinition(term, table, replacement) catch |err| {
         std.log.warn("privacy progress persistence failed bytes={} err={s}", .{ raw.len, @errorName(err) });
         return err;
     };
@@ -1525,7 +1525,7 @@ test "privacy progress rejects publication authority revoked during a page" {
         fn privacyAuthorityTerm(_: @This()) !?u64 {
             return 0;
         }
-        fn replaceTableDefinition(_: @This(), _: metadata.TableRecord, _: metadata.TableRecord) !void {
+        fn replacePrivacyDefinition(_: @This(), _: u64, _: metadata.TableRecord, _: metadata.TableRecord) !void {
             unreachable;
         }
     };
@@ -1596,7 +1596,7 @@ test "privacy readiness transport failures persist backoff and release the globa
         fn privacyAuthorityTerm(_: *@This()) !?u64 {
             return 7;
         }
-        fn replaceTableDefinition(self: *@This(), expected: metadata.TableRecord, replacement: metadata.TableRecord) !void {
+        fn replacePrivacyDefinition(self: *@This(), _: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !void {
             try std.testing.expectEqualStrings(self.table.indexes_json, expected.indexes_json);
             self.table = try metadata.cloneTable(self.a, replacement);
         }

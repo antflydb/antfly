@@ -1539,7 +1539,7 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     snapshot: OwnedRoutingSnapshot,
     table_id: u64,
     has_dag: bool = false,
-    execution: RouteExecution = .raft,
+    execution: RouteExecution = .replicated,
     ranges: []const *const metadata_table_manager.RangeRecord,
     topology_epoch: u64,
 
@@ -3347,7 +3347,7 @@ fn metadataServerGraphPreparationRead(ptr: *anyopaque, alloc: std.mem.Allocator,
     return readGraphPreparation(@import("http_server.zig").StatusSource.fromMetadataHttpService(server.svc), alloc, request, deadline_ns);
 }
 
-fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
+pub fn readSqlRelationBoot(source: @import("http_server.zig").StatusSource, alloc: std.mem.Allocator, query: @import("../metadata/sql/relation_lifecycle/boots.zig").Query, deadline_ns: ?u64) !@import("../metadata/sql/relation_lifecycle/boots.zig").Observation {
     const bytes = try source.systemCatalog(alloc, .{ .setting_admin = true, .deadline_ns = deadline_ns }, .{ .sql_relation_boot_read = query });
     defer alloc.free(bytes);
     var parsed = try std.json.parseFromSlice(@import("../metadata/sql/relation_lifecycle/boots.zig").Observation, alloc, bytes, .{});
@@ -4290,7 +4290,7 @@ fn consumerTests() type {
             var owner = writes.ProvisionedTableWriteSource.init("unused", source);
             defer owner.deinit();
             var probe: Probe = .{ .source = &owner, .catalog = &snapshot };
-            _ = owner.withRaftBatcher(.{ .ptr = &probe, .vtable = &.{ .batch_group = Probe.unbound, .batch_group_local = Probe.unbound, .batch_group_routed_with_cancellation = Probe.routed } });
+            _ = owner.withReplicatedBatcher(.{ .ptr = &probe, .vtable = &.{ .batch_group = Probe.unbound, .batch_group_local = Probe.unbound, .batch_group_routed_with_cancellation = Probe.routed } });
             try std.testing.expect((try owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none)) != null);
             probe.replace = true;
             try std.testing.expectError(error.DecisionNotProposed, owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none));

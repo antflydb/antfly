@@ -161,18 +161,46 @@ ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest \
 ```
 
 The same three-by-three fixture can launch dedicated server executables and
-use the focused CLI to enroll store roots. For example, from the Zig directory:
+use the focused CLI to enroll store roots. From the Zig directory:
 
 ```bash
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=cli
+
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
   ANTFLY_E2E_DATA_BIN=zig-out/bin/antfly-data \
   ANTFLY_CLI_BIN=zig-out/bin/antfly-cli \
   uv run --project e2e/antfly pytest \
-    e2e/antfly/test_backup_restore.py -k automatically_splits_oversized_shard
+    e2e/antfly/test_backup_restore.py \
+    e2e/antfly/test_online_merge_recovery.py \
+    e2e/antfly/test_relational_integrity_recovery.py \
+    -k 'mixed_relational_restore_survives or cold_donor_after_cutover or row_policy_publishes_to_every_shard'
 ```
 
+The mixed restore tests cover portable and native snapshots after coordinator
+and data-owner crashes. They check partial-index results and row versions, then
+use SQL through each data gateway to verify the full restored row set. The
+online merge test restarts every data process after cutover and drops the first
+successful donor-release reply. The same checks run against both backends.
+The row-policy test uses authenticated document reads and writes across three
+shards. It checks enforcement before and after a cold data restart, then
+disables the policy and verifies that the original rows become visible again.
+
 Roles without overrides use the executable selected by `ANTFLY_BIN`.
+
+`test_replication_recovery.py` runs the same public document workload as
+`test_standby_streams_public_writes_restarts_and_rejects_writes`. The workload
+inserts two rows, confirms both are readable, then updates one row, deletes
+the other, and inserts a third. Raft and QuePaxa verify the changes and the
+original catalog identity on both surviving voters after cold metadata and
+data quorum restarts. The distributed cases also verify the recovered rows
+through SQL and require SQL to reject reads while the data quorum is down.
+Hot standby waits for remote apply and verifies the document state after a
+fenced promotion. A separate force-promotion case verifies that the applied
+prefix survives while a locally committed write awaiting remote
+acknowledgement stays absent.
 
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory
@@ -199,6 +227,125 @@ reply loss. Do not remove a real-process case until its replacement exercises
 the same invariant and fault boundary. Poll observations, not deterministic
 requests after an explicit visibility barrier; replay mutations only after a
 known pre-commit rejection, never after an unknown transaction outcome.
+
+### Signed storage proofs
+
+Use `@_replication_backends(enroll_store_roots=True)` for a shared scenario
+that requires signed storage proofs, such as schema validation. Registration
+alone tells metadata which voters are running. Enrollment binds each
+physical root and its signing key to the catalog incarnation. The fixture
+enrolls the initial cohort before the test runs. When adding a new voter,
+enroll its root before requesting a proof from it.
+
+## Rolling restart and upgrade recovery
+
+The rolling test starts three metadata and three data voters. It kills one
+at a time, commits indexed rows and a catalog change with that voter down,
+then reopens the same disk. It finishes with a cold data and metadata
+majority and rechecks the rows and catalog receipts.
+
+By default every restart uses the initial binary. To test two builds, keep
+two distinct stripped executables named `antfly` and set the target explicitly.
+Run from `zig/e2e/antfly` with role-specific binary overrides unset.
+
+```bash
+ANTFLY_BIN="$PWD/../../.zig-cache/initial-release/antfly" \
+ANTFLY_E2E_ROLLING_TARGET_BIN="$PWD/../../.zig-cache/release-candidate/antfly" \
+ANTFLY_E2E_QUEPAXA=1 uv run pytest -n0 test_replication_recovery.py -k rolling_restarts
+```
+
+QuePaxa starts with a build from its first release series. Each cluster
+keeps its original replication mode. The route inventory excludes tests
+that switch binaries during the workload.
+
+## Matched public route observations
+
+To check all public database routes on a single candidate, build the combined
+server and run the [paired matrix](replication_matrix.txt) from the repository
+root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
+each scenario. Keep the selected executable unchanged throughout the run.
+
+```bash
+(cd zig && zig build antfly -Doptimize=ReleaseFast -Dstrip=true)
+cd zig/e2e/antfly
+uv run --with PyYAML python replication_matrix.py \
+  --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
+```
+
+The runner overrides per-role binary settings and checks the candidate's
+SHA-256 digest against all three roles. It fails on skipped scenarios, missing
+pairs, or any route without a paired success, except for the eight explicit
+data gateway rejections in [the checker](replication_matrix.py). These require
+a paired assertion of the expected error and must have no successful response.
+Every scenario must contribute a common operation on the same role.
+The report records the verdict under `matrix` alongside the raw observations.
+Add new scenarios using pytest node IDs with `{engine}` in place of the
+fixture's `raft` or `quepaxa` parameter. A passing inventory still needs the
+separate fault, SQL semantics and durability suites.
+
+For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
+library and add `--include-recovery` to the same command. This also runs
+[22 paired workflows](replication_recovery_matrix.txt) covering PDF region
+recovery after a cold restart, grouped sources, foreign keys, row policies,
+schema publication with a lost reply or coordinator crash, SQL extension
+loading, catalog lifecycle, enrichment worker handoff and rolling restarts.
+The same binary and paired-operation checks
+apply to every added case. Check
+`matrix.include_recovery` in the report to distinguish the two runs.
+
+The optional `replication_coverage` pytest plugin lists the database operations
+in the root `openapi.yaml`. It records successful HTTP requests through the
+three-by-three fixture's data gateways and metadata endpoints during passing
+tests. Only public contract paths qualify on either endpoint. From
+`zig/e2e/antfly`, use the dedicated executable variables above with absolute
+paths, or set `ANTFLY_BIN` to a combined server executable.
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 uv run --with PyYAML python -m pytest -n0 \
+  -p replication_coverage --replication-report=replication-report.json \
+  test_context_sources.py test_transactions.py \
+  -k 'hosted_enrichment_rejects or replicated_occ_cross_table_commit'
+```
+
+Each row lists the test IDs observed per metadata/data backend pair. A match
+requires the same server role, scenario, other parameter IDs and executable
+hashes on Raft/Raft and QuePaxa/QuePaxa. Each row separates the qualifying
+cases by serving role in `matched_by_role`. Mixed deployments appear separately. The
+`builds` section maps SHA-256 digests of the metadata, data and CLI binaries
+to passing cases. When an executable differs between the start and end of a
+test call, the report lists that case under `excluded_binary_changes` and
+omits its observations. Keep the executables unchanged from fixture setup
+through teardown for comparisons. The report retains contract templates
+and test IDs, omitting binary paths, actual URLs, headers and payloads.
+Only the selected run contributes observations. An empty row can indicate
+an unselected workload, another client or an untested route.
+
+For a deliberately unavailable operation, use
+`assert_distributed_rejection(response, status, expected)` to check both
+the 4xx status and the complete text or JSON object. The report pairs
+these checks by status under `matched_rejections` with the same scenario,
+role and build requirements as successful requests. `rejected_only` counts
+routes with a paired rejection and no paired success in this run. An
+incidental 4xx during a retry contributes to neither count. For example,
+the distributed inference and vector migration scenarios check disabled
+personal connections and single-owner storage operations this way.
+
+Use this inventory to find missing workloads. A 2xx response establishes
+route reachability. The scenario assertions establish the promised result,
+durability and failure behavior. SQL statements share a route and need
+individual scenario checks. The plugin observes Python `requests` calls
+during test execution and excludes setup, teardown, CLI, pgwire, direct
+internal requests and clients outside the fixture. Additional data frontends
+started by the fixture count toward their cluster’s observations.
+
+Eight public operations have explicit negative checks in the distributed
+fixture. The [named inference scenario](test_shared_inference_credentials.py)
+disables personal ChatGPT connections and checks all five routes for HTTP 403
+and `ChatGPTDisabled`. The [vector storage scenario](test_vector_migration.py)
+checks that starting, observing and advancing a local storage migration on a
+replicated table return HTTP 400 and `VectorStoreRequiresLocalSingleShardTable`.
+Quorum reads verify writes on both sides of the rejected commands. The
+coverage report excludes these responses from its successful route count.
 
 ## Objectstore Integration
 

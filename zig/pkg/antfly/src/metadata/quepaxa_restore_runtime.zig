@@ -45,6 +45,7 @@ pub fn Runtime(comptime Group: type) type {
         active_generation: std.atomic.Value(u64) = .init(0),
         ready_generation: std.atomic.Value(u64) = .init(0),
         prepared_generation: u64 = 0,
+        subscription_generation: std.atomic.Value(u64) = .init(0),
         attached: bool = false,
 
         pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig) !*Self {
@@ -69,7 +70,7 @@ pub fn Runtime(comptime Group: type) type {
             errdefer self.executor.deinit();
 
             const runtime = self.backend_runtime.runtime;
-            const router = self.router.router();
+            const router = self.router.routerWithProjectionWork(projectionWorkRoute);
             const executor = self.executor.executor();
             self.reads = ReadSource.init(root, catalog, @import("../raft/read_gate.zig").alreadyReadSafeBarrier(), router, executor);
             self.writes = WriteSource.init(root, catalog, router, executor);
@@ -85,11 +86,14 @@ pub fn Runtime(comptime Group: type) type {
 
             var cfg = base;
             cfg.deployment_mode = .distributed;
+            cfg.privacy_scan_coordinator = true;
             cfg.session_maintenance_local_only = true;
+            cfg.prepared_transaction_group_id = group.peer.log.config.group;
             cfg.session_store_path_only = true;
             cfg.session_router = router;
             cfg.session_executor = executor;
             cfg.backend_runtime = runtime;
+            cfg.subscription_work = .{ .ptr = self, .capture = captureSubscriptionWork };
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
             cfg.restore_validation = .{
                 .status = status,
@@ -100,17 +104,52 @@ pub fn Runtime(comptime Group: type) type {
             self.handler = try kernel.createHandler(&self.api);
             errdefer kernel.deinitHandler(&self.handler);
             try self.handler.initRuntime(alloc);
+            group.query_population_jobs = .{ .ptr = self, .execute = executeQueryPopulationJob };
             return self;
         }
 
         pub fn close(self: *Self) void {
+            self.subscription_generation.store(0, .release);
             self.ready_generation.store(0, .release);
             self.active_generation.store(0, .release);
             kernel.deinitHandler(&self.handler);
             self.api.deinit();
+            self.group.query_population_jobs = null;
             self.executor.deinit();
             self.backend_runtime.deinit();
             self.alloc.destroy(self);
+        }
+
+        // A catalog voter has no local shard mount. Resolve the committed
+        // projection worker just as a gateway outside the shard roster does.
+        fn projectionWorkRoute(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, budget: router_mod.RouteBudget) !?router_mod.GroupRoute {
+            const router: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
+            const self: *Self = @alignCast(@fieldParentPtr("router", router));
+            try budget.check();
+            var clock = budget.clock;
+            if (budget.cancellation) |token| clock.cancellation = token;
+            var snapshot = try router.catalog.adminSnapshotWithBudget(clock);
+            defer router.catalog.freeAdminSnapshot(&snapshot);
+            const table_id = for (snapshot.ranges) |range| {
+                if (range.group_id == group_id) break range.table_id;
+            } else return null;
+            var client = @import("../api/http_client.zig").ApiHttpClient.init(alloc, self.executor.executor());
+            _ = client.withInternalServiceAuth(self.writes.internal_service_secret, self.writes.internal_service_issuer);
+            const owner = (try @import("quepaxa_shard_work.zig").resolvePublicOwner(alloc, &snapshot, table_id, group_id, &client, .{
+                .deadline_ns = clock.deadline_ns,
+                .deadline_io = clock.io,
+                .cancellation = clock.cancellation,
+            })) orelse return null;
+            return .{ .remote = .{ .node_id = owner.work.placement.node, .base_uri = @constCast(owner.uri) } };
+        }
+
+        pub fn lakeResolver(self: *Self) @import("quepaxa_replication_source_worker.zig").LakeResolver {
+            return .{ .ptr = self, .resolve = resolveLake };
+        }
+
+        fn resolveLake(raw: *anyopaque, a: std.mem.Allocator, request: @import("replication_backfill.zig").ExternalStreamDestination.Request) !@import("../api/lake_source_owner.zig").Options {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            return self.api.lakeStreamOwnerOptions(.{ .allocator = a, .table = request.table, .request = .{ .deadline_ns = request.deadline_ns } });
         }
 
         pub fn port(self: *Self) catalog_runtime.RestorePort {
@@ -124,6 +163,11 @@ pub fn Runtime(comptime Group: type) type {
 
         fn update(ptr: *anyopaque, token: ?WorkToken) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
+            self.subscription_generation.store(if (token) |owner| owner.generation else 0, .release);
+            self.api.scheduleSessionMaintenance() catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return err,
+                else => std.log.debug("QuePaxa subscription scheduling deferred err={s}", .{@errorName(err)}),
+            };
             const owner = token orelse {
                 self.ready_generation.store(0, .release);
                 self.active_generation.store(0, .release);
@@ -148,11 +192,29 @@ pub fn Runtime(comptime Group: type) type {
             try self.api.pollRestoreJobsOnce();
         }
 
+        fn executeQueryPopulationJob(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, request: @import("query_population_job.zig").Request) ![]u8 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (!available(ptr)) return error.NotLeader;
+            return self.api.executeQueryPopulationJob(alloc, context, request);
+        }
+
         fn isCurrent(ptr: *anyopaque, generation: u64) bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
             // Catalog snapshots can poll cancellation under the replica
             // mutex. Consult the scheduler's generation without reentering it.
             return generation != 0 and self.active_generation.load(.acquire) == generation;
+        }
+
+        fn captureSubscriptionWork(ptr: *anyopaque) !?WorkToken {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const generation = self.subscription_generation.load(.acquire);
+            if (generation == 0) return null;
+            const owner = self.group.acquireWork() catch |err| switch (err) {
+                error.NotLeader => return null,
+                else => return err,
+            };
+            if (owner.generation != generation or self.subscription_generation.load(.acquire) != generation) return null;
+            return owner;
         }
 
         fn capture(ptr: *anyopaque, generation: u64) !WorkToken {

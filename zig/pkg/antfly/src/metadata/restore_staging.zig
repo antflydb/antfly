@@ -2043,6 +2043,223 @@ pub const Progress = struct {
     }
 };
 
+/// Authorization for one effect on an existing schema-rewrite donor.
+pub const RewriteDonorAuthority = struct {
+    const Fence = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence;
+
+    scope: ?@import("antfly_local_sources").storage_db_online_source_contract.Scope = null,
+    replacement_fence: ?Fence = null,
+    /// Digest of the exact control reconstructed from the durable plan.
+    replacement_command: ?Digest = null,
+    worker: @import("antfly_local_sources").api_operation.GroupWorkToken,
+    placement_version: u64,
+    action: Action,
+    handoff_plan_digest: ?Digest = null,
+    handoff_seal: ?@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.GenerationHandoffSeal = null,
+
+    pub const Action = enum {
+        admit,
+        publish_certificate,
+        acknowledge,
+        reclaim,
+        begin_fence,
+        begin_generation,
+        stage_parent,
+        seal_graph,
+        final_fence,
+        cancel_fence,
+        seal_handoff,
+        release,
+
+        pub fn allows(self: Action, state: State) bool {
+            return switch (self) {
+                .admit, .publish_certificate => state == .preparing_sources,
+                .acknowledge, .reclaim, .final_fence => state == .importing,
+                .begin_fence => state == .importing or state == .cutover,
+                .cancel_fence => state == .canceling,
+                .begin_generation => state == .validating or state == .cutover,
+                .stage_parent, .seal_graph, .seal_handoff => state == .cutover,
+                .release => state == .cutover or state == .canceling,
+            };
+        }
+    };
+
+    pub fn requireImportCheckpoint(self: RewriteDonorAuthority, alloc: std.mem.Allocator, bytes: []const u8, plan_id: Id) !void {
+        const jobs = @import("../api/restore_jobs.zig");
+        const Checkpoint = struct {
+            job_id: u64,
+            staging_attempt_id: u64,
+            source_kind: jobs.SourceKind,
+            phase: jobs.Phase,
+            cancel_requested: bool = false,
+            rewrite_progress: jobs.RewriteProgress = .{},
+        };
+        var parsed = try std.json.parseFromSlice(Checkpoint, alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const worker = parsed.value;
+        const phase = worker.rewrite_progress.phase;
+        const allowed = switch (self.action) {
+            .acknowledge, .reclaim => phase == .catchup or phase == .tail,
+            .begin_fence => phase == .fencing,
+            .final_fence => phase == .tail,
+            else => false,
+        };
+        if (!allowed or worker.job_id != std.mem.readInt(u64, plan_id[0..8], .little) or
+            worker.staging_attempt_id != std.mem.readInt(u64, plan_id[8..16], .little) or
+            worker.source_kind != .schema_rewrite or worker.phase != .running or worker.cancel_requested)
+            return error.RestoreStagingScopeChanged;
+    }
+
+    pub fn fence(self: RewriteDonorAuthority) !Fence {
+        if (self.scope) |scope| {
+            if (self.replacement_fence != null) return error.InvalidArgument;
+            return scope.fence;
+        }
+        return self.replacement_fence orelse error.InvalidArgument;
+    }
+
+    fn validate(self: RewriteDonorAuthority, plan_id: Id) !void {
+        if (self.scope) |scope| {
+            try scope.validate();
+            if (scope.authority != .raft or self.replacement_command != null or
+                self.action == .begin_generation or self.action == .stage_parent or self.action == .seal_graph) return error.InvalidArgument;
+        } else if (self.replacement_command != null) {
+            if (self.handoff_plan_digest != null or self.handoff_seal != null) return error.InvalidArgument;
+            switch (self.action) {
+                .begin_generation, .begin_fence, .cancel_fence, .stage_parent, .seal_graph, .seal_handoff => {},
+                else => return error.InvalidArgument,
+            }
+        } else if ((self.action != .begin_fence and self.action != .cancel_fence) or self.handoff_plan_digest != null) return error.InvalidArgument;
+        if ((self.handoff_plan_digest != null and self.action != .begin_fence) or
+            (self.handoff_seal != null) != (self.action == .seal_handoff and self.scope != null)) return error.InvalidArgument;
+        const expected = try self.fence();
+        _ = try expected.encode();
+        if ((expected.role != .rewrite_source and !(expected.role == .truncate_parent and self.replacement_command != null)) or
+            expected.transition_id != std.mem.readInt(u64, plan_id[0..8], .little) or
+            expected.attempt != std.mem.readInt(u64, plan_id[8..16], .little) or
+            self.worker.engine != .quepaxa or self.worker.group == 0 or
+            self.worker.node == 0 or self.worker.generation == 0 or self.placement_version == 0)
+            return error.InvalidArgument;
+    }
+
+    const topology = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract;
+
+    pub fn controlDigest(a: std.mem.Allocator, command: topology.Command) !Digest {
+        const bytes = try std.json.Stringify.valueAlloc(a, command, .{});
+        defer a.free(bytes);
+        var digest: Digest = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        return digest;
+    }
+
+    fn requireReplacement(self: RewriteDonorAuthority, a: std.mem.Allocator, job: Job, expected: Fence, digest: Digest) !void {
+        const mismatch = error.RestoreStagingScopeChanged;
+        var command: topology.Command = .{ .fence = expected, .action = .begin };
+        var entries: [128]topology.ParentRetirementEntry = undefined;
+        if (expected.role == .truncate_parent) {
+            const parent = for (job.plan.external_fk_parents) |parent| {
+                for (parent.fences) |admitted| {
+                    if (admitted.eql(expected)) break;
+                } else continue;
+                if (parent.table.table_id == expected.namespace.table_id) break parent;
+            } else return mismatch;
+            switch (self.action) {
+                .begin_fence => if (job.state != .cutover) return mismatch,
+                .cancel_fence => command.action = .cancel,
+                .stage_parent => {
+                    if (parent.foreign_keys.len == 0 or parent.foreign_keys.len > entries.len) return mismatch;
+                    for (parent.foreign_keys, 0..) |fk, i| entries[i] = .{
+                        .child_table_id = fk.child_table_id,
+                        .child_table_name = fk.child_table_name,
+                        .constraint_name = fk.constraint_name,
+                        .generation = fk.generation,
+                        .next_generation = fk.next_generation,
+                    };
+                    command.action = .stage_parent_retirement;
+                    command.parent_retirement = .{ .plan_digest = job.plan_digest, .entries = entries[0..parent.foreign_keys.len] };
+                },
+                else => return mismatch,
+            }
+        } else {
+            const target = for (job.plan.targets) |target| {
+                if (!target.empty_generation or target.native_reset != null) continue;
+                const old = target.replace orelse continue;
+                if (old.table.table_id != expected.namespace.table_id) continue;
+                for (old.fences) |admitted| {
+                    if (admitted.eql(expected)) break;
+                } else continue;
+                break target;
+            } else return mismatch;
+            const range = for (target.replace.?.ranges) |range| {
+                if (range.group_id == expected.owner_group_id) break range;
+            } else return mismatch;
+            const handoff = try generationHandoffForOldRange(target, range);
+            switch (self.action) {
+                .cancel_fence => command.action = .cancel,
+                .begin_generation => {
+                    if (handoff == null and job.state != .cutover) return mismatch;
+                    if (handoff != null) command.generation_handoff = .{ .plan_id = job.plan.id, .plan_digest = job.plan_digest };
+                    command.graph_retirement = try graphSealScopeForOldRange(a, job.plan, job.plan_digest, target, range);
+                },
+                .seal_graph => {
+                    command.action = .seal_graph_retirement;
+                    command.graph_retirement = try graphSealScopeForOldRange(a, job.plan, job.plan_digest, target, range) orelse return mismatch;
+                },
+                .seal_handoff => {
+                    const cut = handoff orelse return mismatch;
+                    command.action = .seal_generation_handoff;
+                    command.generation_handoff_seal = .{ .plan_digest = job.plan_digest, .admissions_digest = cut.admissions_digest, .retired_digest = cut.retired_digest, .retired_count = cut.retired_count };
+                },
+                else => return mismatch,
+            }
+        }
+        if (!std.mem.eql(u8, &digest, &try controlDigest(a, command))) return mismatch;
+    }
+
+    pub fn requireJob(self: RewriteDonorAuthority, a: std.mem.Allocator, job: Job, plan_id: Id) !void {
+        if (!self.action.allows(job.state) or job.revision == 0 or !std.mem.eql(u8, &job.plan.id, &plan_id))
+            return error.RestoreStagingScopeChanged;
+        if (self.replacement_fence) |expected| {
+            if (self.replacement_command) |digest| return self.requireReplacement(a, job, expected, digest);
+            if ((self.action == .begin_fence and job.state != .cutover) or
+                (self.action == .cancel_fence and job.state != .canceling))
+                return error.RestoreStagingScopeChanged;
+            for (job.plan.targets) |target| {
+                const materialized = target.materialized_view orelse continue;
+                const refresh = materialized.refresh_identity orelse continue;
+                const old = target.replace orelse continue;
+                if (target.population == null or old.table.sql_materialized_view_id != refresh.id) continue;
+                for (old.fences) |admitted| if (admitted.eql(expected)) return;
+            }
+            return error.RestoreStagingScopeChanged;
+        }
+        const expected_scope = self.scope orelse return error.RestoreStagingScopeChanged;
+        for (job.plan.targets) |target| {
+            if (target.rewrite == null or target.source_table_id != expected_scope.fence.namespace.table_id) continue;
+            for (target.rewrite_sources) |scope| {
+                if (!std.meta.eql(scope, expected_scope)) continue;
+                if (self.action == .begin_fence) {
+                    const expected: ?Digest = if (target.generation_handoffs.len != 0) job.plan_digest else null;
+                    if (!std.meta.eql(expected, self.handoff_plan_digest)) return error.RestoreStagingScopeChanged;
+                }
+                if (self.handoff_seal) |seal| {
+                    const handoff = for (target.generation_handoffs) |entry| {
+                        if (entry.source_namespace.eql(scope.fence.namespace)) break entry;
+                    } else return error.RestoreStagingScopeChanged;
+                    if (!std.meta.eql(seal, @TypeOf(seal){
+                        .plan_digest = job.plan_digest,
+                        .admissions_digest = handoff.admissions_digest,
+                        .retired_digest = handoff.retired_digest,
+                        .retired_count = handoff.retired_count,
+                    })) return error.RestoreStagingScopeChanged;
+                }
+                return;
+            }
+        }
+        return error.RestoreStagingScopeChanged;
+    }
+};
+
 /// Private node-scoped authority reads are separate from the active-only
 /// provisioning projection: terminal publication/cancellation still needs an
 /// authoritative answer after its hidden placement has disappeared.
@@ -2054,6 +2271,7 @@ pub const AuthorityRequest = struct {
     /// target it has no hidden-placement authority row.
     owner_group: ?u64 = null,
     receipt: ?struct { state: State, owner_group: u64 } = null,
+    rewrite_donor: ?RewriteDonorAuthority = null,
 
     pub fn jsonStringify(self: AuthorityRequest, stream: anytype) @TypeOf(stream.*).Error!void {
         try writeAuthority(self, stream);
@@ -2062,6 +2280,11 @@ pub const AuthorityRequest = struct {
     pub fn validate(self: AuthorityRequest) !void {
         if (self.node_id == 0 or std.mem.allEqual(u8, &self.plan_id, 0)) return error.InvalidArgument;
         if (self.owner_group) |group| if (group == 0 or (self.receipt != null and self.receipt.?.owner_group != group)) return error.InvalidArgument;
+        if (self.rewrite_donor) |donor| {
+            if (self.include_plan or self.receipt != null or self.owner_group != (try donor.fence()).owner_group_id)
+                return error.InvalidArgument;
+            try donor.validate(self.plan_id);
+        }
         if (self.receipt) |receipt| {
             if (receipt.owner_group == 0) return error.InvalidArgument;
             switch (receipt.state) {
@@ -2094,6 +2317,12 @@ pub const AuthorityResponse = struct {
     pub fn validate(self: AuthorityResponse, request: AuthorityRequest) !void {
         try request.validate();
         if (self.node_id != request.node_id or !std.mem.eql(u8, &self.plan_id, &request.plan_id) or self.metadata_group_id == 0 or !@import("antfly_local_sources").metadata_incarnation.isValid(self.metadata_incarnation)) return error.InvalidRestoreStaging;
+        if (request.rewrite_donor) |donor| {
+            if (self.progress == null or !donor.action.allows(self.progress.?.state) or
+                self.metadata_group_id != donor.worker.group or
+                !std.mem.eql(u8, &self.metadata_incarnation, &donor.worker.incarnation))
+                return error.RestoreStagingScopeChanged;
+        }
         if (self.progress) |progress| {
             if (progress.revision == 0) return error.InvalidRestoreStaging;
         } else if (self.job_json != null or self.receipt != null) return error.InvalidRestoreStaging;
@@ -2176,10 +2405,13 @@ pub const ParentActivationDecision = struct {
 fn writeAuthority(value: anytype, stream: anytype) @TypeOf(stream.*).Error!void {
     try stream.beginObject();
     inline for (comptime std.meta.fieldNames(@TypeOf(value))) |reflected_name| {
-        try stream.objectField(reflected_name);
-        if (comptime std.mem.eql(u8, reflected_name, "plan_id") or std.mem.eql(u8, reflected_name, "receipt")) {
-            try @import("antfly_local_sources").storage_db_relational_integrity_json.write(@field(value, reflected_name), stream);
-        } else try stream.write(@field(value, reflected_name));
+        const omitted = if (comptime std.mem.eql(u8, reflected_name, "rewrite_donor")) @field(value, reflected_name) == null else false;
+        if (!omitted) {
+            try stream.objectField(reflected_name);
+            if (comptime std.mem.eql(u8, reflected_name, "plan_id") or std.mem.eql(u8, reflected_name, "receipt")) {
+                try @import("antfly_local_sources").storage_db_relational_integrity_json.write(@field(value, reflected_name), stream);
+            } else try stream.write(@field(value, reflected_name));
+        }
     }
     try stream.endObject();
 }
@@ -2557,6 +2789,10 @@ pub fn sourceArtifactKey(buf: []u8, metadata_group_id: u64, id: Id, target_group
 /// One point-read index per plan/node; the value is a group whose existing
 /// permanent placement-version fence proves this node really owned the plan.
 /// This shares the plan's snapshot/tombstone lifetime, not a separate ledger.
+pub fn raftPlacementKey(buf: []u8, metadata_group_id: u64, target_group: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:raft_placement:{d}", .{ metadata_group_id, target_group });
+}
+
 pub fn authorityNodeKey(buf: []u8, metadata_group_id: u64, id: Id, node_id: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:authority:{s}:{d}", .{ metadata_group_id, std.fmt.bytesToHex(id, .lower), node_id });
 }
@@ -2663,6 +2899,39 @@ test "relational integrity restore staging pins an untouched FK parent and exact
     split_plan.external_fk_parents = &.{split_parent};
     try split_plan.validate(alloc);
     const digest = try plan.digest(alloc);
+    // A coordinator may only stage the exact generations committed by this
+    // job. A matching fence alone does not authorize another plan or phase.
+    const donor_type = RewriteDonorAuthority;
+    var job: Job = .{ .plan = plan, .plan_digest = digest, .state = .validating, .revision = 3 };
+    var donor: donor_type = .{
+        .worker = .{ .group = 1, .node = 7, .engine = .quepaxa, .incarnation = @splat(1), .generation = 2 },
+        .placement_version = 2,
+        .action = .begin_generation,
+        .replacement_fence = old_fence,
+        .replacement_command = try donor_type.controlDigest(alloc, .{ .action = .begin, .fence = old_fence, .generation_handoff = .{ .plan_id = id, .plan_digest = digest } }),
+    };
+    try donor.validate(id);
+    try donor.requireJob(alloc, job, id);
+    donor.replacement_command = try donor_type.controlDigest(alloc, .{ .action = .begin, .fence = old_fence });
+    try std.testing.expectError(error.RestoreStagingScopeChanged, donor.requireJob(alloc, job, id));
+    donor.action = .stage_parent;
+    donor.replacement_fence = parent_fence;
+    var entries = [_]donor_type.topology.ParentRetirementEntry{.{ .child_table_id = 9, .child_table_name = "children", .constraint_name = "fk", .generation = @splat(5), .next_generation = next_generation }};
+    const command: donor_type.topology.Command = .{ .action = .stage_parent_retirement, .fence = parent_fence, .parent_retirement = .{ .plan_digest = digest, .entries = &entries } };
+    donor.replacement_command = try donor_type.controlDigest(alloc, command);
+    try donor.validate(id);
+    try std.testing.expectError(error.RestoreStagingScopeChanged, donor.requireJob(alloc, job, id));
+    job.state = .cutover;
+    try donor.requireJob(alloc, job, id);
+    entries[0].next_generation[0] ^= 1;
+    donor.replacement_command = try donor_type.controlDigest(alloc, command);
+    try std.testing.expectError(error.RestoreStagingScopeChanged, donor.requireJob(alloc, job, id));
+    job.state = .canceling;
+    donor.action = .cancel_fence;
+    donor.replacement_command = try donor_type.controlDigest(alloc, .{ .action = .cancel, .fence = parent_fence });
+    try donor.requireJob(alloc, job, id);
+    job.state = .activating;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, donor.requireJob(alloc, job, id));
     const pending_bytes = try @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.encodePending(alloc, parent_fence, digest, &.{.{ .child_table_id = 9, .child_table_name = "children", .constraint_name = "fk", .generation = @splat(5), .next_generation = next_generation }});
     defer alloc.free(pending_bytes);
     const pending = try @import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.Pending.decode(pending_bytes);

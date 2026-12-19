@@ -19,7 +19,7 @@ const std = @import("std");
 const local = @import("antfly_local_sources");
 const staging = local.storage_lite_restore_staging;
 const backend_mod = local.storage_lite_backend;
-const metadata = @import("../metadata/storage/raft_apply_store.zig");
+const metadata = @import("../metadata/storage/apply_store.zig");
 
 pub fn inspectInputJsonAlloc(alloc: std.mem.Allocator, input: []const u8, destination: ?[]const u8, options: staging.preflight.Options) ![]u8 {
     return staging.inspectInputJsonAllocWithLiteInspector(alloc, input, destination, options, inspectLite);

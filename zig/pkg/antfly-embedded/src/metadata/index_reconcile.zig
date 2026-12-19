@@ -436,6 +436,19 @@ pub fn ensureIndexDefinition(
     return ensureIndexDefinitionScoped(alloc, db, current, summary, name, kind, config_value, storage_config, false);
 }
 
+fn reconcileMetricControls(alloc: std.mem.Allocator, db: *db_mod.DB, desired: db_mod.types.IndexConfig, value: std.json.Value) !void {
+    if (desired.kind != .graph or value != .object) return;
+    const controls = value.object.get(coverage_policy.metric_controls_field) orelse return;
+    if (controls != .object) return error.InvalidIndexConfig;
+    var it = controls.object.iterator();
+    while (it.next()) |item| {
+        const control = try std.json.parseFromValueLeaky(db_mod.types.GraphMetricControl, alloc, item.value_ptr.*, .{});
+        if (control.incarnation != desired.coverage_generation) continue;
+        var status = try db.applyGraphMetricControl(alloc, desired.name, item.key_ptr.*, control);
+        status.deinit(alloc);
+    }
+}
+
 fn ensureIndexDefinitionScoped(
     alloc: std.mem.Allocator,
     db: *db_mod.DB,
@@ -447,7 +460,7 @@ fn ensureIndexDefinitionScoped(
     storage_config: bool,
     replica_local_only: bool,
 ) !void {
-    if (replica_local_only and kind != .full_text) return;
+    if (replica_local_only and kind != .full_text and kind != .algebraic) return;
     const config_json = if (storage_config)
         try extractStoredIndexConfigJson(alloc, config_value)
     else
@@ -485,6 +498,8 @@ fn ensureIndexDefinitionScoped(
                     return;
                 }
             }
+            if (existing_cfg.coverage_generation == desired.coverage_generation)
+                try reconcileMetricControls(alloc, db, desired, config_value);
             if (existing_cfg.coverage_generation == desired.coverage_generation and
                 !std.mem.eql(u8, existing_cfg.config_json, desired.config_json) and
                 try @import("../api/index_metadata.zig").isDagPromotion(alloc, existing_cfg.config_json, desired.config_json))
@@ -543,6 +558,7 @@ fn ensureIndexDefinitionScoped(
         else => return err,
     };
     if (repair_id != null) summary.pending += 1;
+    try reconcileMetricControls(alloc, db, desired, config_value);
     summary.added += 1;
 }
 

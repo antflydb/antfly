@@ -41,6 +41,21 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(@backingInt(Code.conflict), conflict.code);
     try std.testing.expectEqual(@as(c_int, 1236), conflict.detail);
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
+    const graph_required = statusFromError(error.IdentifiedGraphRequired);
+    try std.testing.expectEqual(@backingInt(Code.conflict), graph_required.code);
+    try std.testing.expectEqual(@as(c_int, 1239), graph_required.detail);
+    try std.testing.expectEqual(error.IdentifiedGraphRequired, errorFromStatus(graph_required));
+}
+
+test "windowed batch rejections preserve terminal retry semantics across callbacks" {
+    const failures = [_]anyerror{ error.RequestExpired, error.RequestFromFuture, error.WrongRequestScope };
+    for (failures, 1242..) |failure, detail| {
+        const wire = statusFromError(failure);
+        try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), wire.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(wire));
+        try std.testing.expectEqual(failure, errorFromStableName(@errorName(failure)).?);
+    }
 }
 
 test "artifact seed rejections keep their identity across runtime callbacks" {
@@ -1340,6 +1355,13 @@ pub const Detail = enum(c_int) {
     sql_dependent_objects_exist = 1237,
     capacity_unavailable = 1238,
     resolver_merge_namespace_change = 1239,
+    foreign_key_generation_publication_required = 1240,
+    unsupported_sql_shape = 1241,
+    request_expired = 1242,
+    request_from_future = 1243,
+    wrong_request_scope = 1244,
+    upstream_response_truncated = 1245,
+    identified_graph_required = 1246,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1420,6 +1442,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.CatalogChanged => status(.conflict, .catalog_changed),
         error.SqlStatementReadUnavailable => status(.retryable, .sql_statement_read_unavailable),
         error.UnsupportedSqlExecution => status(.unsupported, .unsupported_sql_execution),
+        error.UnsupportedSqlShape => status(.unsupported, .unsupported_sql_shape),
         error.ConflictingPrivacyProducerOptions => status(.invalid_argument, .conflicting_privacy_producer_options),
         error.ConflictingPrivacyProducerSchema => status(.invalid_argument, .conflicting_privacy_producer_schema),
         error.InvalidPrivacyCatalog => status(.corrupt, .invalid_privacy_catalog),
@@ -1572,6 +1595,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.UnsupportedConstrainedSchema => status(.unsupported, .unsupported_constrained_schema),
         error.UnsupportedGeneratedExtractionSchema => status(.unsupported, .unsupported_generated_extraction_schema),
         error.SchemaVersionChanged => status(.conflict, .schema_version_changed),
+        error.ForeignKeyGenerationPublicationRequired => status(.conflict, .foreign_key_generation_publication_required),
         error.CypherWriteRequestAlreadyUsed => status(.conflict, .cypher_write_request_already_used),
         error.InvalidCypherParameters => status(.invalid_argument, .invalid_cypher_parameters),
         error.MissingCypherParameter => status(.invalid_argument, .missing_cypher_parameter),
@@ -1869,6 +1893,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.VersionConflict => status(.conflict, .version_conflict),
         error.MergePageRequired => status(.conflict, .merge_page_required),
         error.InvalidResponse, error.UnexpectedEof => status(.internal, .invalid_response),
+        error.UpstreamResponseTruncated => status(.internal, .upstream_response_truncated),
         error.TransitionOperationsRetired => status(.retryable, .transition_operations_retired),
         error.TransitionOperationBusy => status(.retryable, .transition_operation_busy),
         error.UnknownSplitRuntime => status(.not_found, .unknown_split_runtime),
@@ -2416,7 +2441,11 @@ pub fn statusFromError(err: anyerror) Status {
         error.BodyCapacityExceeded => status(.retryable, .body_capacity_exceeded),
         error.BodyBufferAllocationFailed => status(.unavailable, .body_buffer_allocation_failed),
         error.IdentifiedBatchUnsupported => status(.unsupported, .identified_batch_unsupported),
+        error.IdentifiedGraphRequired => status(.conflict, .identified_graph_required),
         error.RequestConflict => status(.conflict, .request_conflict),
+        error.RequestExpired => status(.conflict, .request_expired),
+        error.RequestFromFuture => status(.conflict, .request_from_future),
+        error.WrongRequestScope => status(.conflict, .wrong_request_scope),
         error.BodyReadFailed => status(.unavailable, .body_read_failed),
         error.InferenceProviderFailure => status(.internal, .inference_provider_failure),
         error.InferenceWorkerExecutableNotConfigured => status(.invalid_argument, .inference_worker_executable_not_configured),
@@ -2888,6 +2917,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_connection_credentials => "InvalidConnectionCredentials",
 
         .schema_version_changed => "SchemaVersionChanged",
+        .foreign_key_generation_publication_required => "ForeignKeyGenerationPublicationRequired",
         .cypher_write_request_already_used => "CypherWriteRequestAlreadyUsed",
         .invalid_cypher_parameters => "InvalidCypherParameters",
         .missing_cypher_parameter => "MissingCypherParameter",
@@ -3181,6 +3211,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .version_conflict => "VersionConflict",
         .merge_page_required => "MergePageRequired",
         .invalid_response => "InvalidResponse",
+        .upstream_response_truncated => "UpstreamResponseTruncated",
         .transition_operations_retired => "TransitionOperationsRetired",
         .merge_transition_not_ready => "MergeTransitionNotReady",
         .merge_receiver_projection_not_ready => "MergeReceiverProjectionNotReady",
@@ -3774,7 +3805,11 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .ambiguous_semantic_index => "AmbiguousSemanticIndex",
         .ambiguous_text_index => "AmbiguousTextIndex",
         .identified_batch_unsupported => "IdentifiedBatchUnsupported",
+        .identified_graph_required => "IdentifiedGraphRequired",
         .request_conflict => "RequestConflict",
+        .request_expired => "RequestExpired",
+        .request_from_future => "RequestFromFuture",
+        .wrong_request_scope => "WrongRequestScope",
         .body_read_failed => "BodyReadFailed",
         .inference_provider_failure => "InferenceProviderFailure",
         .inference_worker_executable_not_configured => "InferenceWorkerExecutableNotConfigured",
@@ -3841,6 +3876,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_rebuilding => "IndexRebuilding",
         .sql_statement_read_unavailable => "SqlStatementReadUnavailable",
         .unsupported_sql_execution => "UnsupportedSqlExecution",
+        .unsupported_sql_shape => "UnsupportedSqlShape",
         .conflicting_privacy_producer_options => "ConflictingPrivacyProducerOptions",
         .conflicting_privacy_producer_schema => "ConflictingPrivacyProducerSchema",
         .invalid_privacy_catalog => "InvalidPrivacyCatalog",
@@ -3987,6 +4023,9 @@ test "stable status preserves deterministic raft rejection and malformed respons
     try std.testing.expectEqualDeep(malformed, statusFromError(error.UnexpectedEof));
     try std.testing.expectEqual(@backingInt(Code.internal), malformed.code);
     try std.testing.expectEqual(error.InvalidResponse, errorFromStatus(malformed));
+    const truncated = statusFromError(error.UpstreamResponseTruncated);
+    try std.testing.expectEqual(@backingInt(Code.internal), truncated.code);
+    try std.testing.expectEqual(error.UpstreamResponseTruncated, errorFromStatus(truncated));
 }
 
 test "stable status preserves public boundary semantics" {
@@ -4929,6 +4968,22 @@ test "native lock recovery receives the external decision conflict across archiv
     const value = statusFromError(error.ExternalTransactionDecisionChanged);
     try std.testing.expectEqual(@backingInt(Code.conflict), value.code);
     try std.testing.expectEqual(error.ExternalTransactionDecisionChanged, errorFromStatus(value));
+}
+
+test "schema mutation callback preserves the foreign key publication preflight rejection" {
+    const err = error.ForeignKeyGenerationPublicationRequired;
+    const wire = statusFromError(err);
+    try std.testing.expectEqual(@backingInt(Code.conflict), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1240), wire.detail);
+    try std.testing.expectEqual(err, errorFromStatus(wire));
+    try std.testing.expectEqual(err, errorFromStableName(@errorName(err)).?);
+}
+
+test "SQL shape rejection retains a definite unsupported error across runtime callbacks" {
+    const encoded = statusFromError(error.UnsupportedSqlShape);
+    try std.testing.expectEqual(@backingInt(Code.unsupported), encoded.code);
+    try std.testing.expectEqual(@as(c_int, 1241), encoded.detail);
+    try std.testing.expectEqual(error.UnsupportedSqlShape, errorFromStatus(encoded));
 }
 
 test "storage capacity and resolver namespace errors survive compiled callbacks" {

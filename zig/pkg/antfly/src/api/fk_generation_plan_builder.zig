@@ -129,6 +129,7 @@ fn ownerFencesCaptured(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocat
                 .relational_topology_json = "{\"mode\":\"identity\"}",
                 .execution_deadline_ns = (try context.platformDeadline()).deadline_ns,
                 .cancellation = context.cancellation,
+                .relation_owner_minter = try @import("sql/catalog/relation_lifetimes.zig").ownerMinterForRelation(server, context, table.sql_persistence),
             }, .read_index)) orelse return error.TableNotFound;
             defer response.deinit(alloc);
             break :blk try std.json.parseFromSliceLeaky(Native, alloc, response.json, .{ .ignore_unknown_fields = true });
@@ -151,8 +152,14 @@ fn ownerFencesCaptured(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocat
     return fences;
 }
 
-fn childCatalogB64(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, table: records.TableRecord) ![]const u8 {
-    var response = (try (server.table_reads orelse return error.UnsupportedOperation).integrityCatalog(alloc, table.name)) orelse return error.IntegrityCatalogUnavailable;
+fn childCatalogB64(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, table: records.TableRecord, context: operation.RequestContext) ![]const u8 {
+    const normalized = try context.platformDeadline();
+    var response = (try (server.table_reads orelse return error.UnsupportedOperation).lookup(alloc, table.name, "", .{
+        .relational_integrity_catalog = true,
+        .execution_deadline_ns = normalized.deadline_ns,
+        .cancellation = normalized.cancellation,
+        .relation_owner_minter = try @import("sql/catalog/relation_lifetimes.zig").ownerMinterForRelation(server, normalized, table.sql_persistence),
+    }, .read_index)) orelse return error.IntegrityCatalogUnavailable;
     defer response.deinit(alloc);
     const Envelope = struct { catalog: []const u8, schema_version: u32, table_id: []const u8 };
     const observed = try std.json.parseFromSliceLeaky(Envelope, alloc, response.json, .{ .ignore_unknown_fields = true });
@@ -404,7 +411,7 @@ fn buildFromCut(server: *server_mod.ApiHttpServer, alloc: std.mem.Allocator, con
     const catalog_b64 = if (capture != null and current.sql_persistence != null)
         try capture.?.catalog(current, try rangesForCut(alloc, snapshot, current.table_id))
     else
-        try childCatalogB64(server, alloc, current);
+        try childCatalogB64(server, alloc, current, context);
     const derived = try publication.deriveTransitions(alloc, current.table_id, current.name, current.schema_json, after.schema_json, catalog_b64);
     if (derived.len == 0 and sql_drop == null) return error.InvalidGenerationPublication;
     var id: publication.Id = undefined;

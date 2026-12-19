@@ -1548,12 +1548,7 @@ pub const HotStandbyReadGate = union(enum) {
             .shared => |state| try state.checkRead(request),
             .standby => |standby| {
                 const decision = try hot_standby_read_gate_mod.evaluateStandby(standby, request);
-                switch (decision.action) {
-                    .serve_standby => {},
-                    .wait_for_apply => return error.HAReadWaitForApply,
-                    .wait_for_metadata => return error.HAReadWaitForMetadata,
-                    .route_to_primary => return error.HAReadRequiresPrimary,
-                }
+                try decision.requireLocalRead();
             },
         }
     }
@@ -3278,7 +3273,6 @@ pub const BoundTableReadSource = struct {
             self.db,
             req,
             consistency,
-            false,
         );
     }
 
@@ -4555,27 +4549,43 @@ pub const ProvisionedTableReadSource = struct {
         return self.groupLocalSourceWithFence(fence).tryStatementReadFenceGroupLocal(alloc, group_id, table_name, opts, consistency);
     }
 
-    fn openCypherStatement(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
+    fn openCypherStatement(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        const time = @import("antfly_platform").time;
+        const now_ms = time.realtimeNs() / std.time.ns_per_ms;
+        if (request.expires_ms <= now_ms) return error.DeadlineExceeded;
+        const remaining_ns = (request.expires_ms - now_ms) *| std.time.ns_per_ms;
+        const lease_deadline = time.monotonicNs() +| remaining_ns;
+        const deadline = @min(request.deadline_ns orelse lease_deadline, lease_deadline);
+        var input = request;
+        // Route discovery, preflight and capture spend the same finite lease.
+        input.deadline_ns = deadline;
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            return openCypherStatementAttempt(ptr, alloc, input) catch |err| {
-                if ((err != error.NotLeader and err != error.ReadUnavailable and err != error.Backpressured and err != error.StorageOwnerAdmissionPending and err != error.TopologyChanged) or attempt == 3) return err;
+            return openCypherStatementAttempt(ptr, alloc, input, attempt == 0) catch |err| {
+                const normalized = @import("read_operational_errors.zig").normalizeDistributedReadTransportError(err);
+                const unavailable = switch (normalized) {
+                    error.WriterLocked, error.StorageBusy => error.StorageReadTemporarilyUnavailable,
+                    error.UnknownGroup => error.GroupLeaderUnavailable,
+                    error.NotLeader, error.GroupLeaderUnavailable, error.ReadUnavailable, error.Backpressured, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable, error.CypherSnapshotNotReady, error.TopologyChanged => normalized,
+                    else => return err,
+                };
+                if (attempt == 3) return unavailable;
                 // A rejected owner has exposed no rows. Release the entire
                 // failed cohort, refresh routes, and acquire fresh capabilities.
                 // Never reuse or replay a cursor or a graph mutation.
                 try input.cancellation.check();
-                if (input.deadline_ns) |deadline| if (@import("antfly_platform").time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+                if (time.monotonicNs() >= deadline) return error.DeadlineExceeded;
                 // Rejected topology needs a fresh pinned generation.
                 if (err == error.TopologyChanged) continue;
-                const io = self.io_impl orelse return err;
+                const io = self.io_impl orelse return unavailable;
                 try io.backend.sleep(.fromMilliseconds(250), .awake);
                 continue;
             };
         }
     }
 
-    fn openCypherStatementAttempt(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
+    fn openCypherStatementAttempt(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement, prefer_work_owner: bool) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try self.ensureHotStandbyReadAllowed(.read_index);
         if (input.tables.len == 0 or input.tables.len > 64) return error.CypherOwnerBudgetExceeded;
@@ -4610,7 +4620,9 @@ pub const ProvisionedTableReadSource = struct {
         defer for (prepared[0..retained]) |*value| value.deinit();
         for (input.tables, prepared) |table, *owned| {
             try input.cancellation.check();
-            owned.* = try self.prepareRoutedDomainReadInCatalog(alloc, table.name, "", "", .{ .scan = .{ .from_key = "", .to_key = "", .opts = opts } }, .read_index, .general, table.keys, routing_catalog);
+            // Resolve the range set before taking a data read barrier. The
+            // retained cohort admits each selected replica, including peers.
+            owned.* = try self.prepareRoutedDomainReadInCatalog(alloc, table.name, "", "", .{ .scan = .{ .from_key = "", .to_key = "", .opts = opts } }, .stale, .general, table.keys, routing_catalog);
             retained += 1;
             if (owned.table_id != table.table_id) return error.CatalogGenerationChanged;
             try certifyDelayedOwnerCut(owned.group_ids.len);
@@ -4628,12 +4640,15 @@ pub const ProvisionedTableReadSource = struct {
             if (routing.table_id != owned.table_id or routing.topology_epoch != owned.topology_epoch or !routing.covers_keyspace) return error.TopologyChanged;
             for (owned.group_ids, 0..) |group, i| {
                 if (plans.items.len >= 1024) return error.CypherOwnerBudgetExceeded;
-                var route: table_router.GroupRoute = if (self.distributed_router) |router|
-                    (try table_router.resolveGroupRoute(alloc, self.catalog, router.withBudget(.fromRequest(opts)), group, .prefer_leader)) orelse return error.GroupLeaderUnavailable
-                else
-                    table_router.GroupRoute.local;
-                errdefer route.deinit(alloc);
                 const fence = owned.fenceAt(i, input.deadline_ns, input.cancellation);
+                var route: table_router.GroupRoute = if (self.distributed_router) |router| routed: {
+                    const bounded = router.withBudget(.fromRequest(opts));
+                    if (prefer_work_owner and fence.route.execution == .replicated and (table.indexes == null or table.indexes.?.len != 0)) {
+                        if (try bounded.projectionWorkRoute(alloc, group)) |preferred| break :routed preferred;
+                    }
+                    break :routed (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, bounded, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+                } else .local;
+                errdefer route.deinit(alloc);
                 try plans.ensureUnusedCapacity(alloc, 1);
                 try routes.ensureUnusedCapacity(alloc, 1);
                 const range = try routing_session.rangeForGroup(owned.table_id, group, routing_budget);
@@ -4853,8 +4868,10 @@ pub const ProvisionedTableReadSource = struct {
         // so removing that cycle does not serialize distributed reads.
         if (consistency == .stale or group_ids.len == 0) return;
         const strict_relational = request == .scan and request.scan.opts.isRelational();
-        const allow_stale_fallback = !strict_relational and !(consistency == .read_index and request == .lookup and
-            (self.source().strict_read_index_absence or request.lookup.opts.relational_topology_json.len != 0));
+        const allow_stale_fallback = !strict_relational and (consistency != .read_index or
+            // Older point-read providers may return a non-authoritative lookup.
+            // Scan and search responses do not carry that distinction.
+            (request == .lookup and !self.source().strict_read_index_absence and request.lookup.opts.relational_topology_json.len == 0));
         const plan = planFanout(.query, self.io_impl, group_ids.len);
         if (!plan.parallel) {
             for (group_ids) |group_id| {
@@ -5815,6 +5832,10 @@ pub const ProvisionedTableReadSource = struct {
     /// Ordinary single-shard aggregation is finalized by the physical provider
     /// under one read lease, before its captured generation is released.
     fn queryRequiresCoordinatorFinalization(req: db_mod.types.SearchRequest) bool {
+        // The storage wire defers child payloads to the coordinator even
+        // for a single shard. Returning the local response directly would
+        // expose identity-only hits to a caller that requested fields.
+        if (req.hierarchy_children != null and req.include_stored and !req.defer_hierarchy_child_hydration) return true;
         return req.evaluation_limit > 0 or req.reranker != null or req.pruner != null or
             // Aggregations over a named relation run after post-processing.
             req.relation_aggregations_json.len != 0 or
@@ -7032,6 +7053,7 @@ pub const HostedProvisionedTableReadSource = struct {
     read_safety_barrier: raft_mod.ReadSafetyBarrier,
     router: table_router.HostedGroupRouter,
     executor: http_common.RequestExecutor,
+    retry_failed_endpoint: bool = false,
     io_impl: ?FanoutIo = null,
     internal_service_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
@@ -7208,6 +7230,13 @@ pub const HostedProvisionedTableReadSource = struct {
         return consistency == .read_index and @import("antfly_local_sources").api_table_read_source.PrivateLookup.isHandoff(key, opts);
     }
 
+    fn observeReadEndpointFailure(self: *const HostedProvisionedTableReadSource, uri: []const u8, err: anyerror) bool {
+        if (!read_operational_errors.isReadEndpointFailure(err)) return false;
+        const observe = self.router.vtable.observe_read_endpoint_failure orelse return false;
+        observe(self.router.ptr, uri);
+        return true;
+    }
+
     fn executeInternalRequestStream(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -7284,8 +7313,10 @@ pub const HostedProvisionedTableReadSource = struct {
             }
         };
         var fence_writer = FenceWriter{ .downstream = writer, .require_ack = encoded_fence != null };
-        return (client.executeRequestStream(routed_request, fence_writer.streamWriter()) catch |err|
-            return normalizeDistributedReadTransportError(err)) orelse false;
+        return (client.executeRequestStream(routed_request, fence_writer.streamWriter()) catch |err| {
+            _ = self.observeReadEndpointFailure(request.uri, err);
+            return normalizeDistributedReadTransportError(err);
+        }) orelse false;
     }
 
     fn executeInternalRequest(
@@ -7334,12 +7365,13 @@ pub const HostedProvisionedTableReadSource = struct {
                 routed_request.headers = headers;
             }
         }
-        var response = client.executeRequest(routed_request) catch |err|
-            // Preserve local admission through the authenticated routing
-            // wrapper as well as the outer lookup decoder. Primary prefetch
-            // can drain its siblings before retrying this unsent request;
-            // genuine transport failures remain ordinary unavailability.
+        var response = client.executeRequest(routed_request) catch |err| {
+            if (self.observeReadEndpointFailure(request.uri, err) and self.retry_failed_endpoint)
+                return error.ReadPeerEndpointUnavailable;
+            // Primary prefetch can drain its siblings before retrying an
+            // unsent request when the local transport lane is saturated.
             return if (err == error.ConcurrencyUnavailable) err else normalizeDistributedReadTransportError(err);
+        };
         errdefer response.deinit(alloc);
         if (encoded_fence != null) {
             const ack = response.header(metadata_api.catalog_route_fence_ack_header) orelse {
@@ -7527,7 +7559,9 @@ pub const HostedProvisionedTableReadSource = struct {
 
     fn lookupGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?LookupResponse {
         const self: *HostedProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        if (opts.restore_staging_scope != null) {
+        if (opts.restore_staging_scope != null and
+            (fence.route.execution != .native_local or fence.route.execution.native_local.owner_node_id == self.router.localNodeId()))
+        {
             const local = self.local_read_source orelse return error.UnknownGroup;
             var routed_local = local;
             routed_local.route_fence = fence;
@@ -7855,10 +7889,13 @@ pub const HostedProvisionedTableReadSource = struct {
         routed_source.catalog = pinned.source();
         const self = &routed_source;
         const group_id = fence.route.group_id;
+        var scoped_opts = opts;
+        if (try self.catalog.restoreScopeForGroup(table_name, group_id)) |scope| scoped_opts.restore_staging_scope = scope;
+        if (try self.catalog.restorePlanForGroup(table_name, group_id)) |plan| scoped_opts.restore_staging_plan_id = plan;
         if (fence.route.execution == .native_local) {
             var captured_source = self.source();
             captured_source.route_fence = fence;
-            return captured_source.lookupGroupLocal(alloc, group_id, table_name, key, opts, consistency);
+            return captured_source.lookupGroupLocal(alloc, group_id, table_name, key, scoped_opts, consistency);
         }
         try checkLookupOptionsActive(opts);
         var route = (try table_router.resolveGroupRoute(alloc, self.catalog, self.router.withBudget(.fromRequest(opts)), group_id, routePolicyForConsistency(consistency))) orelse {
@@ -7869,11 +7906,12 @@ pub const HostedProvisionedTableReadSource = struct {
         defer route.deinit(alloc);
         try checkLookupOptionsActive(opts);
 
-        var scoped_opts = opts;
-        if (try self.catalog.restoreScopeForGroup(table_name, group_id)) |scope| scoped_opts.restore_staging_scope = scope;
-        if (try self.catalog.restorePlanForGroup(table_name, group_id)) |plan| scoped_opts.restore_staging_plan_id = plan;
         const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| switch (err) {
             error.AuthoritativeLookupMissing => return null,
+            error.StorageReadTemporarilyUnavailable => {
+                if (consistency != .read_index) return err;
+                return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
+            },
             else => return err,
         };
         if (initial) |result| return result;
@@ -8058,6 +8096,7 @@ pub const HostedProvisionedTableReadSource = struct {
             } else |err| switch (err) {
                 error.AuthoritativeLookupMissing => return null,
                 error.UnexpectedHttpStatus => continue,
+                error.StorageReadTemporarilyUnavailable => if (consistency == .read_index) continue else return err,
                 else => return err,
             }
         }
@@ -8382,6 +8421,9 @@ pub const HostedProvisionedTableReadSource = struct {
             checkQueryDeadline(req) catch |err| return err;
             return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery) catch |err| switch (err) {
                 error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
+                // Start a fresh attempt so a fallback voter obtains its own
+                // read barrier and identity generation for every phase.
+                error.ReadPeerEndpointUnavailable => if (attempt + 1 < attempt_limit) continue else return error.DistributedQueryUnavailable,
                 else => return err,
             };
         }
@@ -8408,6 +8450,7 @@ pub const HostedProvisionedTableReadSource = struct {
         defer routing_session.deinit();
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
+        routed_source.retry_failed_endpoint = req.native_query_cut == null;
         const self = &routed_source;
         var route_snapshot = try requestRoutedSpanSnapshot(alloc, self.catalog, table_name, "", "", .{ .search = req }, queryRoutingDeadline(self.catalog, req));
         defer route_snapshot.deinit(alloc);
@@ -9254,7 +9297,7 @@ pub const HostedProvisionedTableReadSource = struct {
         try validateGraphHydrateResolvedDocFilterForDb(req, &db);
 
         const reads = raft_mod.FeatureDBReads.init(group_id, self.read_safety_barrier);
-        return try graphHydrateOnOpenDb(alloc, reads, &db, req, consistency, false);
+        return try graphHydrateOnOpenDb(alloc, reads, &db, req, consistency);
     }
 
     fn graphEdgesGroupLocal(
@@ -11041,26 +11084,10 @@ fn graphHydrateOnOpenDb(
     db: *db_mod.DB,
     req: distributed_graph.GraphHydrateRequest,
     consistency: raft_mod.ReadConsistency,
-    fallback_to_stale_on_not_leader: bool,
 ) !distributed_graph.GraphHydrateResponse {
     const search_req = graphHydrateSearchRequest(req);
-    try prepareGraphSearchConsistency(reads, search_req, consistency, fallback_to_stale_on_not_leader);
+    try reads.reads.prepareSearchWithConsistency(reads.group_id, search_req, consistency);
     return try graphHydrateOnPreparedDb(alloc, db, req, search_req);
-}
-
-fn prepareGraphSearchConsistency(
-    reads: raft_mod.FeatureDBReads,
-    req: db_mod.types.SearchRequest,
-    consistency: raft_mod.ReadConsistency,
-    fallback_to_stale_on_not_leader: bool,
-) !void {
-    reads.reads.prepareSearchWithConsistency(reads.group_id, req, consistency) catch |err| switch (err) {
-        error.NotLeader => {
-            if (!fallback_to_stale_on_not_leader or consistency == .stale) return err;
-            try reads.reads.prepareSearchWithConsistency(reads.group_id, req, .stale);
-        },
-        else => return err,
-    };
 }
 
 fn graphHydrateOnPreparedDb(
@@ -19287,7 +19314,9 @@ fn consumerTests() type {
             try std.testing.expectError(error.DocIdentityNamespaceMismatch, ProvisionedTableReadSource.openCypherStatement(&provider, a, input));
             try std.testing.expectEqual(@as(usize, 2), fixture.readiness_calls);
             try std.testing.expect(fixture.acquisitions >= 2);
-            try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, fixture.admitted.items);
+            // Neither a replaced generation nor an unhealthy cohort may
+            // reach physical read-index admission.
+            try std.testing.expectEqual(@as(usize, 0), fixture.admitted.items.len);
         }
 
         test "certified graph point cohorts borrow ranges without catalog-sized allocations" {
@@ -19467,13 +19496,20 @@ fn consumerTests() type {
                 fn freeAdmin(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
                 fn resolve(raw: *anyopaque, allocator: std.mem.Allocator, _: []const u8, query: table_catalog.RouteQuery, _: ?u64) !table_catalog.RouteResult {
                     const self: *@This() = @ptrCast(@alignCast(raw));
-                    try std.testing.expect(query == .key);
-                    self.resolutions += 1;
+                    // The pinned session selects keys. Only live topology validation
+                    // and the explicit compatibility path use this resolver.
+                    switch (query) {
+                        .all_ranges => {},
+                        .key => self.resolutions += 1,
+                        else => return error.UnexpectedRoute,
+                    }
                     const groups = try allocator.alloc(table_catalog.CatalogGroupRoute, 1);
                     groups[0] = .{ .group_id = 32, .range_id = 32, .identity_namespace = .{ .table_id = 7, .shard_id = 32, .range_id = 32 } };
-                    return .{ .found = .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 7, .table_id = 7, .topology_epoch = 1, .groups = groups } };
+                    return .{ .found = .{ .metadata_group_id = 1, .metadata_incarnation = null, .catalog_revision = 7, .table_id = 7, .topology_epoch = self.generation.indexed.topology_epochs.get(7).?, .groups = groups } };
                 }
-                fn wait(raw: *anyopaque, _: u64, _: []const u8) !void {
+                fn lookup(raw: *anyopaque, _: std.mem.Allocator, _: metadata_api.CatalogRouteFence, group: u64, _: []const u8, _: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?LookupResponse {
+                    try std.testing.expectEqual(@as(u64, 32), group);
+                    try std.testing.expect(opts.cypher_prepare and consistency == .read_index);
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     self.admissions += 1;
                     // Stop before physical capture: route selection must have
@@ -19491,12 +19527,26 @@ fn consumerTests() type {
             defer generation.release();
             var fixture: Fixture = .{ .generation = generation };
             const source: table_catalog.CatalogSource = .{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.admin, .free_admin_snapshot = Fixture.freeAdmin, .acquire_routing_generation = Fixture.acquire, .resolve_route = Fixture.resolve } };
-            var provider = ProvisionedTableReadSource.init("unused", source, .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = Fixture.wait } });
+            var provider = ProvisionedTableReadSource.init("unused", source, .{ .ptr = &fixture, .vtable = &.{ .wait_read_safe = struct {
+                fn unexpected(_: *anyopaque, _: u64, _: []const u8) !void {
+                    return error.PrematureAdmission;
+                }
+            }.unexpected } });
+            _ = provider.withLocalReadSource(.{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .lookup_group_local_routed = Fixture.lookup } });
             const keys = try a.alloc([]const u8, 4096);
             defer a.free(keys);
             @memset(keys, "a");
+            const graph: @import("antfly_local_sources").system_catalog_domain.Resource = .{
+                .kind = .graph,
+                .id = 3,
+                .name = "knowledge",
+                .source_json = "{\"labels\":[{\"name\":\"Document\",\"table\":{\"database\":\"default\",\"namespace\":\"public\",\"table\":\"docs\"}}]}",
+                .graph_tables = &.{.{ .label_index = 0, .table_id = 7, .storage_name = "docs" }},
+            };
+            const catalog_json = try std.json.Stringify.valueAlloc(a, graph, .{});
+            defer a.free(catalog_json);
             var input: @import("antfly_local_sources").storage_statement_read_fence.GraphStatement = .{
-                .catalog_json = "",
+                .catalog_json = catalog_json,
                 .tables = &.{.{ .name = "docs", .table_id = 7, .schema_version = 1, .keys = keys }},
                 .cut_id = @splat('a'),
                 .expires_ms = std.math.maxInt(u64),
@@ -19505,6 +19555,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.ReadUnavailable, ProvisionedTableReadSource.openCypherStatement(&provider, a, input));
             try std.testing.expectEqual(@as(usize, 1), fixture.acquisitions);
             try std.testing.expectEqual(@as(usize, 1), fixture.admissions);
+            try std.testing.expectEqual(@as(usize, 0), fixture.resolutions);
             const Cancel = struct {
                 calls: usize = 0,
                 fn canceled(raw: *const anyopaque) bool {
@@ -19904,7 +19955,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 6), fixture.snapshot_closes);
         }
 
-        test "relational row query coordinator never weakens failed read index to stale" {
+        test "provisioned searches and scans never weaken failed read index to stale" {
             const Barrier = struct {
                 fn wait(_: *anyopaque, _: u64, _: []const u8) !void {
                     return error.NotLeader;
@@ -19912,7 +19963,15 @@ fn consumerTests() type {
             };
             var catalog: MutableReadTopologyCatalog = .{};
             var routed = ProvisionedTableReadSource.init("unused", catalog.iface(), .{ .ptr = undefined, .vtable = &.{ .wait_read_safe = Barrier.wait } });
-            try std.testing.expectError(error.NotLeader, routed.prepareGroupsForReadAdmission(std.testing.allocator, &.{1}, .{ .scan = .{ .from_key = "", .to_key = "", .opts = .{ .relational_query = .{ .fields = &.{} } } } }, .read_index));
+            const requests = [_]ProvisionedConsistencyRequest{
+                .{ .search = .{} },
+                .{ .scan = .{ .from_key = "", .to_key = "", .opts = .{} } },
+                .{ .scan = .{ .from_key = "", .to_key = "", .opts = .{ .relational_query = .{ .fields = &.{} } } } },
+            };
+            for (requests) |request| {
+                try std.testing.expectError(error.NotLeader, routed.prepareGroupsForReadAdmission(std.testing.allocator, &.{1}, request, .read_index));
+                try routed.prepareGroupsForReadAdmission(std.testing.allocator, &.{1}, request, .stale);
+            }
         }
 
         test "relational row query retained owner holds admission and releases failed opens" {
@@ -21412,6 +21471,12 @@ fn consumerTests() type {
                 failure: anyerror,
                 calls: usize = 0,
                 routed: bool = false,
+                observations: usize = 0,
+
+                fn observe(ptr: *anyopaque, _: []const u8) void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.observations += 1;
+                }
 
                 fn execute(ptr: *anyopaque, _: std.mem.Allocator, request: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -21447,13 +21512,19 @@ fn consumerTests() type {
                     .replica_root_dir = "",
                     .catalog = .{ .ptr = undefined, .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined, .route_fence = Catalog.routeFence } },
                     .read_safety_barrier = undefined,
-                    .router = undefined,
+                    .router = .{ .ptr = &executor, .vtable = &.{
+                        .local_node_id = undefined,
+                        .local_status = undefined,
+                        .node_base_uri = undefined,
+                        .observe_read_endpoint_failure = Executor.observe,
+                    } },
                     .executor = source,
                     .internal_service_secret = "test-internal-service-secret",
                 };
                 executor.routed = true;
                 try std.testing.expectError(expected, lookupRemote(hosted.internalExecutor(), std.testing.allocator, "http://127.0.0.1:1", 7, "entities", "person/ada_lovelace", .{}, .read_index));
                 try std.testing.expectEqual(@as(usize, 2), executor.calls);
+                try std.testing.expectEqual(@as(usize, @intFromBool(read_operational_errors.isReadEndpointFailure(failure))), executor.observations);
             }
         }
 
@@ -25027,6 +25098,16 @@ fn consumerTests() type {
         }
 
         test "provisioned single-group queries retain coordinator-owned finalization" {
+            var children: db_mod.types.SearchRequest = .{
+                .hierarchy_children = .{ .parent_id = "doc" },
+                .include_stored = true,
+            };
+            try std.testing.expect(ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(children));
+            children.defer_hierarchy_child_hydration = true;
+            try std.testing.expect(!ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(children));
+            children.defer_hierarchy_child_hydration = false;
+            children.include_stored = false;
+            try std.testing.expect(!ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(children));
             try std.testing.expect(!ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(.{}));
             try std.testing.expect(ProvisionedTableReadSource.queryRequiresCoordinatorFinalization(.{
                 .field_projection_json = "{\"fields\":[{\"name\":\"body\",\"expression\":{\"field\":\"body\"}}]}",
@@ -32835,10 +32916,13 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("alpha", parsed_lookup.value.title);
             try std.testing.expectEqualStrings("hello world", parsed_lookup.value.body);
 
-            var response = (try source.source().query(alloc, "docs", .{
+            const query: db_mod.types.SearchRequest = .{
                 .query = .{ .match = .{ .field = "body", .text = "hello" } },
                 .limit = 5,
-            }, .read_index)).?;
+            };
+            try std.testing.expectError(error.NotLeader, source.source().query(alloc, "docs", query, .read_index));
+            try std.testing.expectEqual(@as(usize, 1), reads.begins);
+            var response = (try source.source().query(alloc, "docs", query, .stale)).?;
             defer response.deinit(alloc);
             var parsed = try parseJsonTestBody(metadata_openapi.QueryResponses, alloc, response.json);
             defer parsed.deinit();
@@ -38747,7 +38831,7 @@ test "SQL relation lifetime snapshot cohorts retain native routes Boot authority
     try std.testing.expectEqual(@as(usize, 0), fixture.barrier_calls);
     // Ordinary Raft admission must still honor failed read-index; native
     // authority is not an opt-out request flag available to Raft routes.
-    fixture.fence.route.execution = .raft;
+    fixture.fence.route.execution = .replicated;
     point.route_fence = fixture.fence;
     try std.testing.expectError(error.NotLeader, point.lookupGroupLocal(a, 11, "rows", "", point_opts, .read_index));
     try std.testing.expectEqual(@as(usize, 1), fixture.barrier_calls);

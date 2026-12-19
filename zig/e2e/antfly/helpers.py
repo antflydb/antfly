@@ -239,3 +239,137 @@ def run_readonly_psql_with_retry(command, *, input, timeout=45, **kwargs):
             return result
         time.sleep(delay)
         delay = min(delay * 2, 0.5)
+
+
+def wait_for_ddl_restore(cluster, session, statement, receipt):
+    """Wait on the accepted job identity without resubmitting the statement."""
+    job_id = receipt["restore_job_id"]
+
+    last_job = None
+
+    def published():
+        nonlocal last_job
+        for origin in cluster.metadata_public_urls:
+            try:
+                response = session.get(f"{origin}/restore/jobs/{job_id}", timeout=5)
+            except (requests.ConnectionError, requests.Timeout):
+                continue
+            if response.status_code in (404, 503, 504):
+                continue
+            response.raise_for_status()
+            job = response.json()
+            last_job = job
+            assert job["idempotency_key"] == receipt["idempotency_key"], job
+            assert job["phase"] not in ("failed", "cancelled"), (
+                f"{json.dumps({'receipt': receipt, 'job': job})}\n"
+                f"{cluster.debug_logs()}"
+            )
+            if job["phase"] == "succeeded":
+                return job
+        return None
+
+    assert wait_until(published, timeout_s=45), (
+        f"{statement}: {json.dumps({'receipt': receipt, 'job': last_job})}\n"
+        f"{cluster.debug_logs()}"
+    )
+
+
+def retryable_precommit_read(diagnostic):
+    """Match the hosted SQL precommit diagnostic, excluding transaction receipts."""
+    message = "A consistent SQL statement read is temporarily unavailable."
+    return (
+        diagnostic.get("code") == "53300"
+        and diagnostic.get("retryable") is True
+        and diagnostic.get("transaction_status") == "idle"
+        and diagnostic.get("transaction_id") is None
+        and diagnostic.get("message")
+        in (message, message + " Retry the complete statement after a bounded delay.")
+    )
+
+
+def execute_distributed_sql(
+    cluster,
+    session,
+    origin,
+    statement,
+    *,
+    restart_read_snapshot=False,
+    retry_precommit_read=False,
+    diagnostic_label=None,
+    allowed_error_code=None,
+    timeout_s=30,
+):
+    """Retry read restarts, refused DDL and opt-in precommit read failures."""
+    label = diagnostic_label or statement
+
+    def submit_once():
+        response = session.post(
+            origin + "/sql", json={"statement": statement}, timeout=20
+        )
+        if restart_read_snapshot and response.status_code == 409:
+            # These recovery reads are whole autocommit statements without
+            # effects. Follow the API's explicit snapshot restart result.
+            assert statement.startswith("SELECT ")
+            diagnostic = response.json()
+            if (
+                diagnostic.get("code") == "40001"
+                and diagnostic.get("retryable") is True
+                and diagnostic.get("transaction_status") == "idle"
+                and diagnostic.get("message", "").startswith(
+                    "The retained read snapshot is no longer available."
+                )
+            ):
+                return None
+        if response.status_code == 503:
+            diagnostic = response.json()
+            message = diagnostic.get("message", "")
+            if retry_precommit_read and retryable_precommit_read(diagnostic):
+                return None
+            unavailable_read = statement.startswith("SELECT ") and message.startswith(
+                "A consistent SQL statement read is temporarily unavailable."
+            )
+            unavailable_ddl = message.startswith(
+                "The relation catalog publication is not ready to authorize "
+                "this DDL. No schema change was admitted."
+            )
+            if (
+                diagnostic.get("code") == "53300"
+                and diagnostic.get("retryable") is True
+                and (unavailable_read or unavailable_ddl)
+            ):
+                return None
+        if allowed_error_code is not None and not response.ok:
+            diagnostic = response.json()
+            if diagnostic.get("code") == allowed_error_code:
+                return diagnostic
+        assert response.ok, (
+            f"{label}: {response.status_code} {response.text}\n{cluster.debug_logs()}"
+        )
+        return response.json()
+
+    result = wait_until(submit_once, timeout_s=timeout_s)
+    assert result, (label, cluster.debug_logs())
+    return result
+
+
+def read_committed_document(api, path, expected_status=200):
+    # A cold process can serve catalog requests before its shard has a
+    # quorum read proof. An expired read returned no observation. Never
+    # retry an incorrect value or a missing row.
+    def read():
+        response = api._request("GET", path + "?consistency=read_index")
+        if response.status_code == 503 or (
+            response.status_code == 504
+            and response.text.strip() == "request deadline exceeded"
+        ):
+            return None
+        assert response.status_code == expected_status, (
+            f"{path}: HTTP {response.status_code} {response.text}"
+        )
+        return response
+
+    response = wait_until(
+        read, timeout_s=40, ready_when=lambda result: result is not None
+    )
+    assert response is not None, f"quorum read unavailable for {path}"
+    return response.json() if expected_status == 200 else None

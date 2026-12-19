@@ -321,6 +321,10 @@ fn compileWithChildren(alloc: std.mem.Allocator, catalog: publication.Digest, te
     }
     std.mem.sort(Node, nodes[0..next], {}, struct {
         fn less(_: void, left: Node, right: Node) bool {
+            // Only a blocked unit requirement can dispatch missing unit jobs.
+            // Visiting a dependent vector or projection first can permanently
+            // pin the completion prefix before its producer is scheduled.
+            if ((left.kind == .unit_children) != (right.kind == .unit_children)) return left.kind == .unit_children;
             return std.mem.order(u8, &left.id, &right.id) == .lt;
         }
     }.less);
@@ -402,6 +406,9 @@ test "ordered artifact inventory completion plan retains extraction-owned childr
             try std.testing.expectEqual(@as(usize, 2), plan.providers.len);
             const child = try plan.unitChild("child");
             try std.testing.expectEqual(Kind.unit_children, child.kind);
+            // A one-requirement page must reach unit dispatch before any
+            // downstream provider can block the completion prefix.
+            try std.testing.expectEqualDeep(child.id, plan.nodes[0].id);
             try std.testing.expectEqual(Scope.upstream_units, child.scope);
             try std.testing.expectEqual(@as(?u32, 0), child.parent_template);
             try std.testing.expect(child.template == null);

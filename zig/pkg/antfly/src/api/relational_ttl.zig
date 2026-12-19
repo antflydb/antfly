@@ -87,7 +87,13 @@ pub fn expire(alloc: std.mem.Allocator, source: StatusSource, reader: reads.Tabl
     return result.expired;
 }
 
+pub const OwnedCommit = struct {
+    ptr: *anyopaque,
+    commit: *const fn (*anyopaque, std.mem.Allocator, []const contract.TableCommitRequest, []const u8, operation.RequestContext) anyerror!?contract.CommitOutcome,
+};
+
 pub const StepOptions = struct {
+    owned_commit: ?OwnedCommit = null,
     next_candidate: usize = 0,
     max_candidates: usize = 16,
     budget_ns: u64 = 5 * std.time.ns_per_s,
@@ -189,7 +195,11 @@ pub fn expireStep(alloc: std.mem.Allocator, source: StatusSource, reader: reads.
             return result;
         };
         try integrity.authorizePrimaryMutations(authorized, true, prepared.tables);
-        const outcome = (writer.commitBatchWithCancellation(alloc, prepared.tables, .write, commit_cancellation) catch |err| switch (err) {
+        const committed = if (options.owned_commit) |owned|
+            owned.commit(owned.ptr, alloc, prepared.tables, candidate.key, control)
+        else
+            writer.commitBatchWithCancellation(alloc, prepared.tables, .write, commit_cancellation);
+        const outcome = (committed catch |err| switch (err) {
             error.ForeignKeyReferenced, error.VersionConflict, error.PreparedReadSetChanged => continue,
             else => {
                 result.failedAttempt(err);

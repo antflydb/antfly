@@ -43,7 +43,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const history_apply_tests = @import("linked_tests.zig").add(b, .{ .name = "ordered-history-apply-tests", .root_module = data_runtime_test_mod, .filters = &.{ "data raft ordered history", "source scope", "source producer closure", "source legacy terminal", "source legacy inventory", "source producer control" }, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("history-control-apply-test", "Verify native retention completion precedes shared Raft applied publication").dependOn(&history_apply_tests.run(b).step);
     const lib_data_runtime_default_filters = [_][]const u8{
-        "OCR recovery catalog requires every replica to decode duf11",
+        "OCR recovery catalog",
         "SQL drop retirement control retains ordered timestamps and requires every applying decoder",
         "document retirement binds source definition and requires every data applying decoder",
         "raft DAG",
@@ -64,6 +64,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "pure topology control bypasses only ordinary dense repair writer preflight",
         "data ownership fallback requires a single store across all roles",
         "data relational maintenance yields to raft persistence and follows elections",
+        "raft transaction recovery rejects stale work after replica replacement",
         "data runtime background worker capacity is reserved and closes with its owner",
         "failed full index enrichment does not make resident reads unavailable",
         "enrichment runtime status reports worker lifecycle diagnostics",
@@ -101,6 +102,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime retries storage ownership invalidation before publishing fingerprint",
         "data store registration rejects same-process physical root replacement",
         "unconfirmed hidden initial placement cannot retire admitted ordinary replica",
+        "cold omitted initial child quarantines only its own root",
         "data descriptor factory separates bootstrap voters from transport peers",
         "data descriptor factory restores persisted voters before metadata peer discovery",
         "data runtime remote admin snapshot clone owns parser-backed slices",
@@ -301,10 +303,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime HA apply window does not report caught up with pending or deferred WAL",
         "data server keeps upstream replication availability failures nonfatal",
         "data runtime records HA standby apply failures without stopping run round",
+        "data runtime reports committed visibility when the storage owner is unavailable",
         "remote metadata deadline ",
         "native index claims data receiver",
         "boundary dispatcher preserves native index claim",
         "remote repair routing ",
+        "QuePaxa coalesces document writes",
+        "QuePaxa rechecks write coalescing",
     };
     const lib_data_runtime_tests = @import("linked_tests.zig").add(b, .{
         .name = "data-runtime-tests",
@@ -348,12 +353,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const lib_data_storage_default_filters = [_][]const u8{
         "db ordered source scope",
+        "data state machine defers unavailable durable projections",
         "privacy data raft apply batches WAL-durable commands without one SST per entry",
         "privacy data raft apply compaction families are contiguous and separate hot metadata from history",
         "membership reducer",
         "FK retirement worker",
         "data raft online topology arbitration persists exact rejection and scopes release across reopen",
         "data raft history control",
+        "data merge proof adoption",
         // Regressions previously selected only by unit-test-progress.
         "split status decodes an omitted nullable source phase",
         "derive merge transition phases",

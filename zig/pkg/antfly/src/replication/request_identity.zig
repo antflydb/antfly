@@ -26,6 +26,16 @@ pub fn digest(canonical: []const u8) Digest {
     return hash;
 }
 
+/// Reservations compete with document mutations for the same request ID.
+/// Domain separation lets the receipt archive distinguish their outcomes
+/// without reopening the command payload.
+pub fn graphReservation(fingerprint: Digest) Digest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly:graph-reservation:v1\x00");
+    hash.update(&fingerprint);
+    return hash.finalResult();
+}
+
 /// The reserved prefix is inside the exact bytes attested by consensus.
 pub fn fromAdmitted(batch: []const u8) !?Digest {
     if (!std.mem.startsWith(u8, batch, field)) return null;

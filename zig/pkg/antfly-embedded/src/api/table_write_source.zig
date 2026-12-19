@@ -34,7 +34,8 @@ pub const changefeed_projection = @import("../common/changefeed_projection.zig")
 const table_create_contract = @import("table_create_contract.zig");
 const backup_contract = @import("backup_contract.zig");
 const distributed_txn = @import("distributed_txn_contract.zig");
-const ShardWriteIdentity = @import("operation.zig").ShardWriteIdentity;
+const operation = @import("operation.zig");
+const ShardWriteIdentity = operation.ShardWriteIdentity;
 const table_drop_contract = @import("table_drop_contract.zig");
 const metadata_api = @import("../metadata/catalog_mutation_stamp.zig");
 const runtime_status = @import("runtime_status.zig");
@@ -188,6 +189,7 @@ pub const TableWriteSource = struct {
             index_name: []const u8,
             metric_name: []const u8,
             action: []const u8,
+            control: ?db_mod.types.GraphMetricControl,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!?db_mod.types.GraphMetricStatus = null,
         sql_maintenance_group: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, []const u8, db_mod.types.CancellationToken) anyerror!?[]u8 = null,
@@ -724,6 +726,20 @@ pub const TableWriteSource = struct {
             cancellation: db_mod.types.CancellationToken,
             identity: ShardWriteIdentity,
         ) anyerror!distributed_txn.CommitOutcome = null,
+        commit_batch_with_context: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            context: operation.RequestContext,
+        ) anyerror!?distributed_txn.CommitOutcome = null,
+        commit_transaction_with_context: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            context: operation.RequestContext,
+        ) anyerror!?distributed_txn.CommitOutcome = null,
     };
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
@@ -908,10 +924,16 @@ pub const TableWriteSource = struct {
         action: []const u8,
         cancellation: db_mod.types.CancellationToken,
     ) !?db_mod.types.GraphMetricStatus {
+        return self.graphMetricActionWithControl(alloc, table_name, index_name, metric_name, action, null, cancellation);
+    }
+
+    pub fn graphMetricActionWithControl(self: TableWriteSource, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8, control: ?db_mod.types.GraphMetricControl, cancellation: db_mod.types.CancellationToken) !?db_mod.types.GraphMetricStatus {
         if (cancellation.isCancelled()) return error.Canceled;
-        const fn_ptr = self.vtable.graph_metric_action_with_cancellation orelse
-            return try self.graphMetricAction(alloc, table_name, index_name, metric_name, action);
-        return try BoundaryAbi.call("graph_metric_action_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, index_name, metric_name, action, cancellation });
+        const fn_ptr = self.vtable.graph_metric_action_with_cancellation orelse {
+            if (control != null) return error.UnsupportedOperation;
+            return self.graphMetricAction(alloc, table_name, index_name, metric_name, action);
+        };
+        return try BoundaryAbi.call("graph_metric_action_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, index_name, metric_name, action, control, cancellation });
     }
 
     pub fn sqlMaintenanceGroup(self: TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {
@@ -1087,6 +1109,20 @@ pub const TableWriteSource = struct {
         return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation }));
     }
 
+    pub fn commitTransactionWithContext(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
+        context.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
+        const callback = self.vtable.commit_transaction_with_context orelse
+            return self.commitTransactionWithCancellation(alloc, tables, sync_level, context.deadlineCancellation());
+        const producer = try self.transactionProducer(tables);
+        return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_context", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, sync_level, context }));
+    }
+
     pub fn commitBatch(
         self: TableWriteSource,
         alloc: std.mem.Allocator,
@@ -1109,6 +1145,27 @@ pub const TableWriteSource = struct {
         const fn_ptr = self.vtable.commit_batch_with_cancellation orelse
             return try self.commitBatch(alloc, tables, sync_level);
         return producerOutcome(producer, try BoundaryAbi.call("commit_batch_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation }));
+    }
+
+    pub fn commitBatchWithContext(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        context: operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
+        if (self.vtable.commit_batch_with_context) |callback| {
+            const producer = try self.transactionProducer(tables);
+            if (context.batch_identity != null and producer != .ordinary and producer != .unlabelled)
+                return error.IdentifiedBatchUnsupported;
+            const outcome = try BoundaryAbi.call("commit_batch_with_context", self.boundary_dispatch, callback, .{ self.ptr, alloc, tables, sync_level, context });
+            if (context.batch_identity != null and outcome == null) return error.IdentifiedBatchUnsupported;
+            return producerOutcome(producer, outcome);
+        }
+        const cancellation = context.deadlineCancellation();
+        if (context.batch_identity) |identity|
+            return try self.commitIdentifiedBatch(alloc, tables, sync_level, cancellation, identity);
+        return self.commitBatchWithCancellation(alloc, tables, sync_level, cancellation);
     }
 
     pub fn commitIdentifiedBatch(

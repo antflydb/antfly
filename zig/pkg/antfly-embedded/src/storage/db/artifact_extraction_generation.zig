@@ -78,6 +78,14 @@ pub fn captureInput(alloc: std.mem.Allocator, txn: anytype, logical: []const u8)
     return input;
 }
 
+/// Unit payloads are borrowed from the caller's transaction. Once a
+/// generation is selected, absence there supersedes any older physical row.
+pub fn readUnit(alloc: std.mem.Allocator, txn: anytype, key: []const u8) !?[]const u8 {
+    var input = try captureInput(alloc, txn, key);
+    defer input.deinit();
+    return input.value;
+}
+
 /// A resumable position, not proof that a producer or consumer completed.
 pub const Position = struct {
     generation: Digest,
@@ -190,6 +198,47 @@ pub const Plan = struct {
         }
         return changed;
     }
+    /// Selection mirrors the root manifest at its public key. Authenticate
+    /// that exact value against the private generation before preparing replay.
+    /// The committing transaction must still fence state and directory progress.
+    pub fn requireStagedRoot(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, expected: []const u8) !void {
+        const root = try self.stagedRoot(alloc, txn);
+        if (!std.mem.eql(u8, root, expected)) return error.InvalidBatchRequest;
+    }
+
+    /// Borrow the authenticated root only while the staging snapshot is open.
+    pub fn stagedRoot(self: *const Plan, alloc: std.mem.Allocator, txn: anytype) ![]const u8 {
+        const state = self.core.load(txn) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+        if (state.retiring) return error.EnrichmentSourceChanged;
+        if (!std.meta.eql(state.progress, self.core.spec.output)) return error.ArtifactPublicationPending;
+        if (!std.meta.eql(try self.directoryProgress(txn), state.progress)) return error.ArtifactCatalogCorrupt;
+        const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
+        return (try view.get(alloc, "root")) orelse error.ArtifactCatalogCorrupt;
+    }
+
+    /// Verify both lookup directions without reading the unit payload. The
+    /// entry digest covers the canonical unit name and its complete value.
+    pub fn unitDescriptorAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Descriptor {
+        if (ordinal == 0 or ordinal >= self.core.spec.output.count) return error.InvalidBatchRequest;
+        const reverse = try self.ordinalKey(alloc, ordinal);
+        defer alloc.free(reverse);
+        const raw = txn.get(reverse) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
+        const descriptor = try Descriptor.decode(raw, self.core.spec.id());
+        if (descriptor.ordinal != ordinal or descriptor.name.len < 2 or descriptor.name[0] != 1) return error.ArtifactCatalogCorrupt;
+        const forward = try self.nameKey(alloc, descriptor.name);
+        defer alloc.free(forward);
+        const by_name = txn.get(forward) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
+        if (!std.mem.eql(u8, raw, by_name)) return error.ArtifactCatalogCorrupt;
+        return descriptor;
+    }
+
+    pub fn unitAt(self: *const Plan, alloc: std.mem.Allocator, txn: anytype, ordinal: u32) !Entry {
+        const descriptor = try self.unitDescriptorAt(alloc, txn, ordinal);
+        const view: View(@TypeOf(txn.*)) = .{ .txn = txn, .plan = self.* };
+        const value = try view.readEntry(alloc, descriptor);
+        return .{ .name = descriptor.name[1..], .value = value };
+    }
+
     pub fn publish(self: *const Plan, txn: anytype, expected_head: ?Digest, guard: anytype) !bool {
         if (!std.meta.eql(try self.directoryProgress(txn), self.core.spec.output)) return error.ArtifactPublicationPending;
         return self.core.publish(txn, expected_head, guard);
@@ -250,7 +299,9 @@ pub const PreparedAppend = struct {
         self.* = undefined;
     }
     pub fn stage(self: *const PreparedAppend, plan: *const Plan, txn: anytype) !bool {
-        const current = try plan.core.load(txn);
+        // An old continuation can arrive before its first page or after
+        // retirement. Match chunk staging's stale-generation rejection.
+        const current = plan.core.load(txn) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
         if (!std.meta.eql(try plan.directoryProgress(txn), current.progress)) return error.ArtifactCatalogCorrupt;
         const fresh = std.meta.eql(current, self.core.previous);
         for (self.entries) |entry| {
@@ -310,6 +361,10 @@ pub fn View(comptime Txn: type) type {
         }
         pub fn get(self: *const @This(), alloc: std.mem.Allocator, name: []const u8) !?[]const u8 {
             const found = (try self.findDescriptor(alloc, name)) orelse return null;
+            return try self.readEntry(alloc, found);
+        }
+        fn readEntry(self: *const @This(), alloc: std.mem.Allocator, found: Descriptor) ![]const u8 {
+            const name = found.name;
             const key = try numberedKey(alloc, self.plan.core.row_prefix, found.ordinal);
             defer alloc.free(key);
             const payload = self.txn.get(key) catch |err| if (err == error.NotFound) return error.ArtifactCatalogCorrupt else return err;
@@ -524,6 +579,7 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         var first = try PreparedAppend.init(alloc, &plan, try plan.core.load(&txn), entries[0..1]);
         defer first.deinit();
         _ = try first.stage(&plan, &txn);
+        try std.testing.expectError(error.ArtifactPublicationPending, plan.stagedRoot(alloc, &txn));
         try std.testing.expectError(error.ArtifactPublicationPending, plan.publish(&txn, null, Guard{}));
         try txn.commit();
     }
@@ -557,6 +613,8 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         errdefer txn.abort();
         _ = try rest.stage(&plan, &txn);
         try std.testing.expect(!try rest.stage(&plan, &txn));
+        try std.testing.expectEqualStrings("manifest", try plan.stagedRoot(alloc, &txn));
+        try std.testing.expectError(error.InvalidBatchRequest, plan.requireStagedRoot(alloc, &txn, "other"));
         _ = try plan.publish(&txn, null, Guard{});
         try txn.commit();
     }
@@ -574,6 +632,12 @@ test "ordered artifact inventory named extraction directory resumes lookup enume
         try std.testing.expectEqual(@as(usize, 1), selected_keys.len);
         try std.testing.expectEqualStrings(unit_key, selected_keys[0]);
     }
+    try std.testing.expectEqualStrings("first payload", (try readUnit(alloc, &pinned, unit_key)).?);
+    try std.testing.expect(try readUnit(alloc, &pinned, stale_key) == null);
+    var members = generations.MemberReader.init(alloc);
+    defer members.deinit();
+    try std.testing.expectEqualStrings("first payload", (try members.override(&pinned, unit_key, "obsolete physical row")).?);
+    try std.testing.expect(try members.override(&pinned, stale_key, "obsolete extra unit") == null);
     const InventoryAllocationCheck = struct {
         fn run(a: std.mem.Allocator, txn: *@import("../docstore.zig").DocStore.Txn) !void {
             const selected_keys = try unitKeysAlloc(a, txn, "doc", "extract");

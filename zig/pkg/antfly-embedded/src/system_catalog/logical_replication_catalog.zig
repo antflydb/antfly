@@ -180,9 +180,28 @@ pub const ExecutionActor = struct {
     session_user: @import("privileges.zig").Principal,
     current_role: ?@import("privileges.zig").Principal = null,
     credential: []const u8,
+    credential_issuer_node: ?u64 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "credential_issuer_node") and self.credential_issuer_node == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!self.nativeJsonSkipField(field)) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
     pub fn validate(self: @This()) !void {
         try self.session_user.validate();
         if (self.session_user.kind != .bootstrap and self.session_user.kind != .user) return error.InvalidLogicalReplicationRecord;
+        if (self.credential_issuer_node) |node| if (node == 0 or self.session_user.kind != .user)
+            return error.InvalidLogicalReplicationRecord;
         if (self.current_role) |role| {
             try role.validate();
             if (role.kind != .role) return error.InvalidLogicalReplicationRecord;

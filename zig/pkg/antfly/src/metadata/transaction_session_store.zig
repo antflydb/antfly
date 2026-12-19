@@ -13,25 +13,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Session storage adapter: immutable metadata reads and atomic Raft CAS writes.
-//! The host owns linearizable barriers, term fencing, and proposal durability.
+//! Session storage adapter for immutable reads and atomic metadata CAS writes.
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const erased = local.storage_backend_erased;
 const types = local.storage_backend_types;
 const record = @import("transaction_session_record.zig");
+const wire = @import("transaction_session_wire.zig");
 const A = std.mem.Allocator;
 const RoutingContext = local.api_operation.RequestContext;
 pub const Host = struct {
     ptr: *anyopaque,
-    read: *const fn (*anyopaque, A) anyerror!erased.ReadTxn,
+    read: ?*const fn (*anyopaque, A) anyerror!erased.ReadTxn = null,
     controlled_read: ?*const fn (*anyopaque, A, RoutingContext) anyerror!erased.ReadTxn = null,
-    term: *const fn (*anyopaque, RoutingContext) anyerror!?u64,
-    propose: *const fn (*anyopaque, []const u8, u64, *bool, RoutingContext) anyerror!bool,
+    term: ?*const fn (*anyopaque, RoutingContext) anyerror!?u64 = null,
+    propose: ?*const fn (*anyopaque, []const u8, u64, *bool, RoutingContext) anyerror!bool = null,
+    remote: ?Remote = null,
+
+    pub const Remote = struct {
+        open: *const fn (*anyopaque, A, RoutingContext) anyerror!Snapshot,
+        compare: *const fn (*anyopaque, []const u8, wire.Identity, *bool, RoutingContext) anyerror!bool,
+    };
+
+    pub const Snapshot = struct { txn: erased.ReadTxn, cut: wire.Cut };
 };
 pub const Store = struct {
     host: Host,
-    group: u64,
+    group: u64 = 0,
+    max_compare_bytes: usize = record.max_bytes,
     gate: std.atomic.Mutex = .unlocked,
     pub fn runtime(self: *Store, a: A) erased.Store {
         return .{ .allocator = a, .ptr = self, .write_gate = &self.gate, .vtable = &.{ .deinit = deinit, .capabilities = capabilities, .begin_read = beginRead, .begin_probe = beginProbe, .begin_write = beginWrite, .begin_batch = beginBatch } };
@@ -40,8 +49,8 @@ pub const Store = struct {
         return @ptrCast(@alignCast(ptr));
     }
     fn deinit(_: A, _: *anyopaque) void {}
-    fn capabilities(_: *anyopaque) types.Capabilities {
-        return .{ .reverse_ranges = true, .max_atomic_compare_write_bytes = record.max_bytes };
+    fn capabilities(ptr: *anyopaque) types.Capabilities {
+        return .{ .reverse_ranges = true, .max_atomic_compare_write_bytes = cast(ptr).max_compare_bytes };
     }
     fn beginRead(a: A, ptr: *anyopaque) !erased.ReadTxn {
         return readControlled(ptr, a, .{});
@@ -73,21 +82,14 @@ pub const Store = struct {
 
     fn beginWriteControlled(a: A, self: *Store, context: RoutingContext) !erased.WriteTxn {
         try context.ensureActive();
-        const term = (try self.host.term(self.host.ptr, context)) orelse return error.NotLeader;
+        const term: ?u64 = if (self.host.term) |get| (try get(self.host.ptr, context)) orelse return error.NotLeader else null;
         const write = try a.create(Write);
         errdefer a.destroy(write);
         const read = try Read.createControlled(a, self, context);
         errdefer read.destroy(a);
-        if ((try self.host.term(self.host.ptr, context)) != term) return error.NotLeader;
-        const raw = read.physical.get(try record.keyAlloc(read.arena.allocator(), self.group, record.epoch_key)) catch |err| switch (err) {
-            error.NotFound => null,
-            else => return err,
-        };
-        const epoch = if (raw) |value| blk: {
-            if (value.len != 8) return error.InvalidTransactionSessionRecord;
-            break :blk std.mem.readInt(u64, value[0..8], .little);
-        } else 0;
-        write.* = .{ .read = read, .term = term, .epoch = epoch, .context = context };
+        if (self.host.term) |get| if ((try get(self.host.ptr, context)) != term) return error.NotLeader;
+        const epoch = if (read.cut) |cut| cut.epoch else try record.readEpoch(&read.physical, read.arena.allocator(), read.group);
+        write.* = .{ .read = read, .term = term, .epoch = epoch, .context = context, .owned_limit = self.max_compare_bytes };
         return .{ .allocator = a, .ptr = write, .vtable = &.{ .abort = Write.abort, .commit = Write.commit, .get = Write.get, .put = Write.put, .delete = Write.delete, .open_cursor = Write.cursor, .count_prefix = Write.countPrefix } };
     }
     fn beginBatch(a: A, ptr: *anyopaque) !erased.Batch {
@@ -100,6 +102,8 @@ const Read = struct {
     physical: erased.ReadTxn,
     arena: std.heap.ArenaAllocator,
     prefix: []const u8,
+    group: u64,
+    cut: ?wire.Cut,
     refs: std.atomic.Value(usize) = .init(1),
     fn cast(ptr: *anyopaque) *Read {
         return @ptrCast(@alignCast(ptr));
@@ -114,8 +118,12 @@ const Read = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         var buf: [96]u8 = undefined;
-        const prefix = try arena.allocator().dupe(u8, try record.prefixForGroup(&buf, store.group));
-        self.* = .{ .store = store, .physical = if (store.host.controlled_read) |read_controlled| try read_controlled(store.host.ptr, a, context) else try store.host.read(store.host.ptr, a), .arena = arena, .prefix = prefix };
+        const remote = if (store.host.remote) |source| try source.open(store.host.ptr, a, context) else null;
+        var physical = if (remote) |view| view.txn else if (store.host.controlled_read) |controlled| try controlled(store.host.ptr, a, context) else try store.host.read.?(store.host.ptr, a);
+        errdefer physical.abort();
+        const group = if (remote) |view| view.cut.identity.group else store.group;
+        const prefix = try arena.allocator().dupe(u8, try record.prefixForGroup(&buf, group));
+        self.* = .{ .store = store, .physical = physical, .arena = arena, .prefix = prefix, .group = group, .cut = if (remote) |view| view.cut else null };
         return self;
     }
     fn destroy(self: *Read, _: A) void {
@@ -131,13 +139,13 @@ const Read = struct {
     fn get(ptr: *anyopaque, key: []const u8) ![]const u8 {
         const self = cast(ptr);
         if (record.internalKey(key)) return error.NotFound;
-        return self.physical.get(try record.keyAlloc(self.arena.allocator(), self.store.group, key));
+        return self.physical.get(try record.keyAlloc(self.arena.allocator(), self.group, key));
     }
     fn contains(ptr: *anyopaque, key: []const u8) !bool {
         if (record.internalKey(key)) return false;
         const self = cast(ptr);
         const a = self.arena.child_allocator;
-        const physical = try record.keyAlloc(a, self.store.group, key);
+        const physical = try record.keyAlloc(a, self.group, key);
         defer a.free(physical);
         var probe = try self.physical.openCursor();
         defer probe.close();
@@ -150,7 +158,7 @@ const Read = struct {
         const self = cast(ptr);
         var physical = try self.physical.openReadScope(a);
         errdefer physical.close();
-        return erased.readScopeFrom(a, Scope{ .alloc = a, .group = self.store.group, .physical = physical });
+        return erased.readScopeFrom(a, Scope{ .alloc = a, .group = self.group, .physical = physical });
     }
     const Scope = struct {
         alloc: A,
@@ -188,9 +196,9 @@ const Read = struct {
     fn prefixPage(ptr: *anyopaque, alloc: A, prefix: []const u8, after: ?[]const u8, length: usize) ![]erased.Entry {
         const self = cast(ptr);
         if (!std.mem.startsWith(u8, prefix, record.session_prefix)) return error.Unsupported;
-        const physical_prefix = try record.keyAlloc(alloc, self.store.group, prefix);
+        const physical_prefix = try record.keyAlloc(alloc, self.group, prefix);
         defer alloc.free(physical_prefix);
-        const physical_after = if (after) |key| try record.keyAlloc(alloc, self.store.group, key) else null;
+        const physical_after = if (after) |key| try record.keyAlloc(alloc, self.group, key) else null;
         defer if (physical_after) |key| alloc.free(key);
         const rows = try self.physical.readPrefixPage(alloc, physical_prefix, physical_after, length);
         for (rows) |*row| {
@@ -209,7 +217,7 @@ const Read = struct {
             return logical.countPrefix(prefix);
         }
         // A session-record prefix cannot include any hidden metadata indexes.
-        const physical = try record.keyAlloc(a, self.store.group, prefix);
+        const physical = try record.keyAlloc(a, self.group, prefix);
         defer a.free(physical);
         return self.physical.countPrefix(physical);
     }
@@ -219,7 +227,7 @@ const Read = struct {
 };
 const Write = struct {
     read: *Read,
-    term: u64,
+    term: ?u64,
     epoch: u64,
     context: RoutingContext,
     refs: std.atomic.Value(usize) = .init(1),
@@ -256,7 +264,7 @@ const Write = struct {
             // A legacy writer can change membership without touching the
             // counter. Fence the epoch and rebuild a stale count in this cut.
             self.scanned = true;
-            if (expected != null and !try record.countIsCurrent(&self.read.physical, a, self.read.store.group, self.epoch)) value = null;
+            if (expected != null and !try record.countIsCurrent(&self.read.physical, a, self.read.group, self.epoch)) value = null;
         }
         try self.changes.append(a, .{ .key = try self.own(key), .expected = expected, .value = value, .observation_only = true });
         return &self.changes.items[self.changes.items.len - 1];
@@ -350,15 +358,20 @@ const Write = struct {
         const self = cast(ptr);
         if (self.refs.load(.acquire) != 1) return error.TransactionCursorActive;
         const store = self.read.store;
-        if ((try store.host.term(store.host.ptr, self.context)) != self.term) return error.SessionWriteNotLeaderBeforeProposal;
+        if (store.host.term) |read_term| if ((try read_term(store.host.ptr, self.context)) != self.term) return error.SessionWriteNotLeaderBeforeProposal;
         if (self.changes.items.len != 0) {
             const bytes = self.encodeChanges() catch |err| return switch (err) {
                 error.OutOfMemory => error.SessionWriteOutOfMemoryBeforeProposal,
                 else => err,
             };
+            if (bytes.len > store.max_compare_bytes) return error.TransactionTooLarge;
             try self.context.ensureActive();
             var submitted = false;
-            const applied = store.host.propose(store.host.ptr, bytes, self.term, &submitted, self.context) catch |err| {
+            const proposed = if (store.host.remote) |remote|
+                remote.compare(store.host.ptr, bytes, self.read.cut.?.identity, &submitted, self.context)
+            else
+                store.host.propose.?(store.host.ptr, bytes, self.term.?, &submitted, self.context);
+            const applied = proposed catch |err| {
                 if (submitted) {
                     std.log.warn("transaction session proposal outcome unavailable err={s}", .{@errorName(err)});
                     return error.SessionWriteOutcomeUnknown;

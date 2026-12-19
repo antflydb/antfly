@@ -1708,7 +1708,10 @@ pub const DurableSessionStore = struct {
             {
                 if (try self.volatile_payloads.borrow(id, reference)) |retained| {
                     defer retained.deinit();
-                    var hydrated = try decodeSessionRecordForOwner(alloc, id, retained.bytes(), recovery_owner);
+                    // The capsule's generation digest includes staged and
+                    // savepoint bindings. The sealed recovery shortcut omits
+                    // those bindings, so validate against the complete record.
+                    var hydrated = try decodeSessionRecord(alloc, id, retained.bytes());
                     errdefer hydrated.deinit(alloc);
                     if (!std.mem.eql(u8, &try nativePayloadGenerations(hydrated, alloc), &reference.generations)) return error.SqlRelationOwnerChanged;
                     hydrated.volatile_payload = reference;
@@ -1907,15 +1910,31 @@ pub const DurableSessionStore = struct {
                 _ = try finishSessionWrite(&txn, result, options.creating and session.graph_receipt);
             },
             .runtime => |store| {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, options.context) else try store.beginWrite();
-                const result: anyerror!bool = if (putSessionAndExpiryTxn(self, &txn, key, value, session, options)) true else |err| err;
-                if (result) |_| {
-                    options.context.ensureActive() catch |err| {
-                        txn.abort();
+                // A remote read cut spans the whole session store. An unrelated
+                // update may invalidate it between loading the session and
+                // checking the lease. Only rebuild a guarded foreground edit.
+                // Keep its original version, tenure and encoded candidate fixed.
+                const guarded = options.expected != null and options.guard != null and
+                    options.guard.?.tenure != null and session.sql != null and
+                    !session.commit_execution_started and !session.graph_receipt and
+                    !options.external_progress and !options.creating;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    try options.context.ensureActive();
+                    var txn = if (self.routing_access) |access| try access.write(store.allocator, options.context) else try store.beginWrite();
+                    const result: anyerror!bool = if (putSessionAndExpiryTxn(self, &txn, key, value, session, options)) true else |err| err;
+                    if (result) |_| {
+                        options.context.ensureActive() catch |err| {
+                            txn.abort();
+                            return err;
+                        };
+                    } else |_| {}
+                    _ = finishSessionWrite(&txn, result, options.creating and session.graph_receipt) catch |err| {
+                        if (guarded and retrySessionCompare(err, attempt)) continue;
                         return err;
                     };
-                } else |_| {}
-                _ = try finishSessionWrite(&txn, result, options.creating and session.graph_receipt);
+                    break;
+                }
             },
         }
         self.publishVolatileSession(session);
@@ -2050,17 +2069,35 @@ pub const DurableSessionStore = struct {
                 break :blk changed;
             },
             .runtime => |store| blk: {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
-                const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, tenure);
-                context.ensureActive() catch |err| {
-                    txn.abort();
-                    return err;
-                };
-                const changed = try finishSessionWrite(&txn, result, session.graph_receipt and expected == null);
-                if (changed) self.publishVolatileSession(session);
-                break :blk changed;
+                const opening = session.connection_id != null and expected == null and require_expired and !session.graph_receipt;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    try context.ensureActive();
+                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    const result = saveSessionWithLeaseTxn(self, &txn, session, expected, now_ms, ttl_ms, require_expired, max_record_bytes, capacity, tenure);
+                    context.ensureActive() catch |err| {
+                        txn.abort();
+                        return err;
+                    };
+                    const changed = finishSessionWrite(&txn, result, session.graph_receipt and expected == null) catch |err| {
+                        // Only a staged write can have failed its commit compare.
+                        // Never retry an ownership error from building the change set.
+                        if (opening and (result catch false) and retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                    if (changed) self.publishVolatileSession(session);
+                    break :blk changed;
+                }
             },
         };
+    }
+
+    // At commit the replicated adapter uses SessionLeaseLost only for a
+    // definitive compare rejection. Concurrent session counts or command
+    // lease refreshes can invalidate a cut. Rebuild with the original
+    // identity and recheck every fence. A lost reply is never replayable.
+    pub fn retrySessionCompare(err: anyerror, attempt: usize) bool {
+        return err == error.SessionLeaseLost and attempt < 3;
     }
 
     // Capacity bootstrap is the only write a rejected BEGIN can publish.
@@ -16292,9 +16329,15 @@ test "SQL relation lifetime native session capsules keep rows and savepoints out
     try std.testing.expect(std.mem.indexOf(u8, hydrated.read_snapshots.values()[0].document_json.?, "private-native-row-sentinel") != null);
 
     try std.testing.expect(hydrated.staged.?.catalog_bindings.items[0].sql_persistence.?.eql(persistence));
+    var resumed = try durable.decodeDurableSessionForOwner(a, session.txn_id, envelope, session.owner_node_id);
+    defer resumed.deinit(a);
+    try std.testing.expect(resumed.volatile_payload_available);
+    try std.testing.expectEqualStrings(session.execution_plan.?, resumed.execution_plan.?);
+    try std.testing.expect(resumed.staged.?.catalog_bindings.items[0].sql_persistence.?.eql(persistence));
+
     var cold = DurableSessionStore.init(a, undefined);
     defer cold.deinitVolatilePayloads();
-    var absent = try cold.decodeDurableSession(a, session.txn_id, envelope);
+    var absent = try cold.decodeDurableSessionForOwner(a, session.txn_id, envelope, session.owner_node_id);
     defer absent.deinit(a);
     try std.testing.expect(!absent.volatile_payload_available);
     try std.testing.expect(absent.staged == null and absent.execution_plan == null and absent.savepoints.count() == 0);
@@ -17169,7 +17212,7 @@ test "SQL generation intents frozen births survive key reuse cold reopen and sav
         try std.testing.expectEqual(live_cursor.rows, partial.rows);
         try std.testing.expectError(error.InvalidRestoreStaging, tally.accept(receipt, 1, stream.manifest.source_rows));
         try std.testing.expectError(error.InvalidRestoreStaging, partial.accept(receipt, 2, stream.manifest.source_rows + 1));
-        const metadata = @import("../metadata/storage/raft_apply_store.zig");
+        const metadata = @import("../metadata/storage/apply_store.zig");
         const protocol = @import("../metadata/topology_protocol.zig");
         var metadata_dir = std.testing.tmpDir(.{});
         defer metadata_dir.cleanup();

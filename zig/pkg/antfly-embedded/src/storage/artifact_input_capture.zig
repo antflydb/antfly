@@ -37,6 +37,12 @@ fn stageReplayFrontier(txn: anytype, key: []const u8, sequence: ?u64) !void {
     } else if (previous != null) try txn.delete(key);
 }
 
+pub const DagMergeCopy = struct {
+    source: @import("db/merge_page_contract.zig").Source,
+    receiver: @import("db/doc_identity_namespace.zig").Namespace,
+    transition_id: u64,
+};
+
 pub const Capture = struct {
     /// Borrowed only for this physical writer attempt. Set by trusted ingress,
     /// never inferred from stored artifact flags or imported metadata.
@@ -59,10 +65,14 @@ pub const Capture = struct {
     dag_publication_fenced: ?bool = null,
     dag_publication: ?publication.Digest = null,
     dag_expected_source: ?dag_effects.PreparedSource.Image = null,
+    dag_merge_copy: ?DagMergeCopy = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
     dag_graph_key_bytes: usize = 0,
     dag_rows: dag_effects.FieldPreimages = .empty,
     dag_source_mutation: bool = false,
+    /// Borrowed for one reclamation page after checking the tombstone and
+    /// installed catalogs in this same writer.
+    retired_graph_index: ?[]const u8 = null,
     dag_fence_changed: bool = false,
     staging: bool = false,
     staged: bool = false,
@@ -203,7 +213,7 @@ pub const Capture = struct {
             }
             return;
         }
-        if (keys.isStoredDocumentRowKey(key)) {
+        if (self.dag_merge_copy == null and keys.isStoredDocumentRowKey(key)) {
             const bound = self.dag_field_bindings orelse try publication.LocalDagBinding.hasFieldBindings(txn);
             self.dag_field_bindings = bound;
             if (bound and !self.dag_rows.contains(key)) {
@@ -221,7 +231,11 @@ pub const Capture = struct {
                 self.dag_graph_key_bytes += key.len + size;
             }
         }
-        if (keys.isGraphEdgeArtifactKey(key)) {
+        const retired_graph_artifact = if (self.retired_graph_index) |name|
+            value == null and keys.matchesGraphArtifactIndexName(key, name)
+        else
+            false;
+        if (self.dag_merge_copy == null and !retired_graph_artifact and keys.isGraphEdgeArtifactKey(key)) {
             const bound = self.dag_bindings orelse try publication.LocalDagBinding.hasBindings(txn);
             self.dag_bindings = bound;
             if (bound and !self.dag_graph_preimages.contains(key)) {
@@ -268,7 +282,9 @@ pub const Capture = struct {
             defer if (owned) alloc.free(document);
             const owner = try self.artifact_owners.getOrPut(alloc, document);
             if (!owner.found_existing) owned = false;
-            if (self.selected == null) return;
+            // A withdrawn graph name has no live publication revision to
+            // advance. Keep the intent and DAG source fences for reclamation.
+            if (self.selected == null or retired_graph_artifact) return;
             // Chunk reconstruction pages fence an entire root/unit stream,
             // including insertions and deletions beyond their current cursor.
             // The manifest need not exist: its revision is a prefix witness,
@@ -386,7 +402,13 @@ pub const Capture = struct {
             if (self.dag_fence_changed) return error.GraphConstraintBusy;
             try DagSourceFence.requireWritable(txn);
         }
-        if (self.dag_expected_source) |expected| {
+        if (self.dag_merge_copy) |copy| {
+            // Only the ordered merge page planner can supply a copy
+            // witness. Its rows already contributed to the surviving
+            // authority. Recheck the binding within this physical commit.
+            if (self.dag_expected_source != null or copy.source.dag_enrollment == null) return error.InvalidMergePage;
+            try copy.source.requireDagReceiver(self.allocator orelse std.heap.page_allocator, txn, copy.transition_id, copy.receiver, .ordered);
+        } else if (self.dag_expected_source) |expected| {
             var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
             defer arena.deinit();
             var budget: @import("../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
@@ -578,7 +600,43 @@ pub const Capture = struct {
 
 test "ordered artifact inventory input capture requires same transaction authority and distinguishes native clocks" {
     const Fake = struct {
+        const Cursor = struct {
+            const Row = struct { key: []const u8, value: []const u8 };
+            store: *const Store,
+            key: ?[]const u8 = null,
+
+            pub fn seekAtOrAfter(self: *@This(), lower: []const u8) !?Row {
+                return self.seek(lower, true);
+            }
+
+            pub fn next(self: *@This()) !?Row {
+                return self.seek(self.key orelse return null, false);
+            }
+
+            fn seek(self: *@This(), lower: []const u8, inclusive: bool) ?Row {
+                var best: ?Row = null;
+                var entries = self.store.values.iterator();
+                while (entries.next()) |entry| {
+                    const key = entry.key_ptr.*;
+                    const order = std.mem.order(u8, key, lower);
+                    if (order == .lt or (order == .eq and !inclusive)) continue;
+                    if (best) |row| if (std.mem.order(u8, key, row.key) != .lt) continue;
+                    best = .{ .key = key, .value = entry.value_ptr.* };
+                }
+                self.key = if (best) |row| row.key else null;
+                return best;
+            }
+
+            pub fn close(_: *@This()) void {}
+        };
+
+        const Store = @This();
         values: std.StringHashMap([]u8),
+
+        pub fn openPhysicalCursorAdapter(self: *const Store) !Cursor {
+            return .{ .store = self };
+        }
+
         pub fn delete(self: *@This(), key: []const u8) !void {
             if (self.values.fetchRemove(key)) |entry| {
                 std.testing.allocator.free(entry.key);

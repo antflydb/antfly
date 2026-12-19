@@ -115,6 +115,21 @@ pub const Transport = struct {
     }
 
     fn prepareOnce(self: *@This(), a: std.mem.Allocator, index: usize, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) ![]u8 {
+        return self.prepareRouted(a, index, group, table, request, context) catch |err| switch (err) {
+            error.NotLeader, error.GenerationAdmissionPending => {
+                // A serving QuePaxa voter may answer reads while another
+                // voter owns the schema workload. Discover the committed
+                // assignment before asking that voter to sign its own root.
+                return (self.prepareOnAssignedOwner(a, group, table, request, context) catch |route_err| switch (route_err) {
+                    error.GroupLeaderUnavailable => return err,
+                    else => return route_err,
+                }) orelse return err;
+            },
+            else => return err,
+        };
+    }
+
+    fn prepareRouted(self: *@This(), a: std.mem.Allocator, index: usize, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) ![]u8 {
         if (self.routes) |routes| switch (routes[index]) {
             .local => {},
             .remote => |remote| {
@@ -126,5 +141,20 @@ pub const Transport = struct {
             },
         };
         return (self.server.cfg.schema_validation_preparation orelse return error.GenerationAdmissionPending).prepare(a, group, table, request, context);
+    }
+
+    fn prepareOnAssignedOwner(self: *@This(), a: std.mem.Allocator, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) !?[]u8 {
+        if (self.server.cfg.shard_work_routing == null) return null;
+        var snapshot = (try self.server.source.linearizableSnapshot(context)) orelse return null;
+        defer self.server.source.freeAdminSnapshot(&snapshot);
+        if (!std.meta.eql(snapshot.status.metadata_incarnation, @as(?[32]u8, request.metadata_incarnation))) return error.CatalogRoutingUnavailable;
+        var client = @import("../http_client.zig").ApiHttpClient.init(a, self.server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.server.cfg.internal_service_secret, self.server.cfg.internal_service_issuer);
+        const route = (try @import("../../metadata/quepaxa_shard_work.zig").resolvePublicOwner(a, &snapshot, request.namespace.table_id, group, &client, context)) orelse return null;
+        defer a.free(route.uri);
+        var response = try client.fetchSchemaValidationPreparation(route.uri, group, table, request, context);
+        defer response.deinit();
+        if (response.value.signed.proof.identity.node_id != route.work.placement.node) return error.SchemaValidationRuntimeRecoveryRequired;
+        return try a.dupe(u8, response.transport.body);
     }
 };

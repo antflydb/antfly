@@ -58,7 +58,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 52 adds aggregate pgwire memory limits and listener statistics.
 // Version 53 carries request body buffer allocation failures through HTTP callbacks.
 // Version 54 carries captured restore work authority in the API context and configuration.
-pub const abi_version: u32 = 54;
+// Version 55 carries the producer work fence into the generated DAG source seal.
+pub const abi_version: u32 = 55;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 
@@ -241,6 +242,7 @@ pub const GeneratedDagPublicationInput = struct {
     table: []const u8,
     transaction: [16]u8,
     upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
+    source_seal: @import("distributed_txn.zig").GeneratedDagSourceSeal,
     source: ?@import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence = null,
     authorities: ?[]const @import("distributed_txn.zig").ExternalPreparation.GeneratedAuthority = null,
     source_binding_digest: ?[32]u8 = null,

@@ -1,0 +1,146 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Private catalog transport for the durable transaction session projection.
+const std = @import("std");
+const record = @import("transaction_session_record.zig");
+const erased = @import("antfly_local_sources").storage_backend_erased;
+const A = std.mem.Allocator;
+const base64 = std.base64.standard_no_pad;
+
+// Account for base64 plus the tagged JSON envelope, including the catalog
+// identity. The metadata HTTP request limit is smaller than the peer frame.
+pub const max_compare_bytes = @min(record.max_bytes, (@import("antfly_local_sources").system_catalog_domain.max_command_bytes - 1024) / 4 * 3);
+pub const max_read_response_bytes = base64.Encoder.calcSize(record.max_bytes + record.max_receipt_growth) + 2048;
+
+pub const Identity = struct {
+    group: u64,
+    incarnation: [32]u8,
+};
+
+pub const Cut = struct {
+    identity: Identity,
+    epoch: u64,
+};
+
+pub const Read = struct {
+    cut: ?Cut = null,
+    selection: union(enum) {
+        epoch,
+        get: []const u8,
+        scan: Scan,
+        count: []const u8,
+    },
+};
+
+pub const Scan = struct {
+    start: ?[]const u8 = null,
+    upper: ?[]const u8 = null,
+    reverse: bool = false,
+    exclusive: bool = false,
+    keys_only: bool = false,
+};
+
+pub const ReadResult = struct {
+    cut: Cut,
+    entry: ?Entry = null,
+    count: ?u64 = null,
+
+    pub const Entry = struct {
+        key: []const u8,
+        value: []const u8,
+    };
+};
+
+pub const Compare = struct {
+    identity: Identity,
+    frame: []const u8,
+};
+
+pub fn encodeBytes(a: A, value: []const u8) ![]const u8 {
+    const encoded = try a.alloc(u8, base64.Encoder.calcSize(value.len));
+    return base64.Encoder.encode(encoded, value);
+}
+
+pub fn decodeBytes(a: A, encoded: []const u8, limit: usize) ![]u8 {
+    const size = base64.Decoder.calcSizeForSlice(encoded) catch return error.InvalidTransactionSessionRecord;
+    if (size > limit) return error.TransactionTooLarge;
+    const value = try a.alloc(u8, size);
+    errdefer a.free(value);
+    base64.Decoder.decode(value, encoded) catch return error.InvalidTransactionSessionRecord;
+    return value;
+}
+
+pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const cut: Cut = .{ .identity = identity, .epoch = try record.readEpoch(txn, scratch, identity.group) };
+    var result: ReadResult = .{ .cut = cut };
+    if (request.cut) |expected| {
+        if (!std.meta.eql(expected, cut)) return std.json.Stringify.valueAlloc(a, result, .{});
+    }
+    switch (request.selection) {
+        .epoch => {},
+        .get => |encoded| {
+            const key = try decodeBytes(scratch, encoded, 512);
+            const physical = try record.keyAlloc(scratch, identity.group, key);
+            if (txn.get(physical)) |value| {
+                result.entry = .{ .key = encoded, .value = try encodeBytes(scratch, value) };
+            } else |err| {
+                if (err != error.NotFound) return err;
+            }
+        },
+        .scan => |selection| result.entry = try scan(scratch, txn, identity.group, selection),
+        .count => |encoded| {
+            const key = try decodeBytes(scratch, encoded, 512);
+            result.count = try txn.countPrefix(try record.keyAlloc(scratch, identity.group, key));
+        },
+    }
+    return std.json.Stringify.valueAlloc(a, result, .{});
+}
+
+fn scan(a: A, txn: *erased.ReadTxn, group: u64, request: Scan) !?ReadResult.Entry {
+    var prefix_buffer: [96]u8 = undefined;
+    const prefix = try record.prefixForGroup(&prefix_buffer, group);
+    const group_end = try a.dupe(u8, prefix);
+    group_end[group_end.len - 1] += 1; // The prefix ends in a colon.
+    const start = if (request.start) |encoded|
+        try record.keyAlloc(a, group, try decodeBytes(a, encoded, 512))
+    else if (request.reverse)
+        group_end
+    else
+        prefix;
+    const upper = if (request.upper) |encoded|
+        try record.keyAlloc(a, group, try decodeBytes(a, encoded, 512))
+    else
+        group_end;
+    var cursor = try txn.openCursor();
+    defer cursor.close();
+    if (request.keys_only) cursor.setKeysOnly();
+    const seek = if (request.reverse and std.mem.order(u8, start, upper) == .gt) upper else start;
+    var entry = if (request.reverse) try cursor.seekAtOrBefore(seek) else try cursor.seekAtOrAfter(seek);
+    if (entry) |value| {
+        if ((request.exclusive and std.mem.eql(u8, value.key, start)) or
+            (request.reverse and std.mem.eql(u8, value.key, upper)))
+            entry = if (request.reverse) try cursor.prev() else try cursor.next();
+    }
+    const found = entry orelse return null;
+    if (!std.mem.startsWith(u8, found.key, prefix) or std.mem.order(u8, found.key, upper) != .lt) return null;
+    return .{
+        .key = try encodeBytes(a, found.key[prefix.len..]),
+        .value = if (request.keys_only) "" else try encodeBytes(a, found.value),
+    };
+}

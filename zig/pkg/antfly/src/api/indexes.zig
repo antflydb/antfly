@@ -170,6 +170,57 @@ pub fn addIndexToTableIndexesJsonWithIo(
     return try @import("antfly_local_sources").storage_db_resolver_curation.retainRetiredMetadata(alloc, current_indexes_json, out.items);
 }
 
+/// Compute a replacement catalog definition from a single snapshot. Callers
+/// must compare and swap the original definition before sending the control.
+pub fn prepareGraphMetricControl(
+    a: std.mem.Allocator,
+    indexes_json: []const u8,
+    index_name: []const u8,
+    metric_name: []const u8,
+    paused: bool,
+) !struct { indexes_json: []u8, decision: db_mod.types.GraphMetricControl } {
+    var root = try std.json.parseFromSliceLeaky(std.json.Value, a, indexes_json, .{});
+    if (root != .object) return error.InvalidTableIndexMetadata;
+    const index = root.object.getPtr(index_name) orelse return error.IndexNotFound;
+    if (index.* != .object) return error.IndexNotFound;
+    const kind = index.object.get("type") orelse return error.IndexNotFound;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "graph")) return error.IndexNotFound;
+    const metrics = index.object.get("metrics") orelse return error.MetricNotReady;
+    if (metrics != .object) return error.InvalidTableIndexMetadata;
+    const metric = metrics.object.get(metric_name) orelse return error.MetricNotReady;
+    if (metric != .object) return error.MetricNotReady;
+    if (metric.object.get("enabled")) |enabled| if (enabled != .bool or !enabled.bool) return error.MetricNotReady;
+    const generation = (try indexRuntimeIdentity(a, index_name, index.*) orelse return error.TableGenerationChanged).incarnation;
+    const field = coverage_policy_mod.metric_controls_field;
+    var controls = index.object.get(field) orelse std.json.Value{ .object = .empty };
+    if (controls != .object) return error.InvalidTableIndexMetadata;
+    var latest: u64 = 0;
+    for (controls.object.values()) |value| {
+        const previous = try std.json.parseFromValueLeaky(db_mod.types.GraphMetricControl, a, value, .{});
+        latest = @max(latest, previous.revision);
+    }
+    const decision: db_mod.types.GraphMetricControl = .{ .incarnation = generation, .revision = try std.math.add(u64, latest, 1), .paused = paused };
+    const encoded = try std.json.Stringify.valueAlloc(a, decision, .{});
+    try controls.object.put(a, metric_name, try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{}));
+    try index.object.put(a, field, controls);
+    return .{ .indexes_json = try std.json.Stringify.valueAlloc(a, root, .{}), .decision = decision };
+}
+
+// A same-generation DDL retry cannot reset maintenance state or reuse its
+// revision for a different decision. Replacements get a new incarnation.
+fn reuseIndexIncarnation(alloc: std.mem.Allocator, current: std.json.Value, requested: std.json.Value, generation: u64) ![]u8 {
+    const field = coverage_policy_mod.metric_controls_field;
+    const controls = current.object.get(field) orelse return coverage_policy_mod.withIncarnationAlloc(alloc, requested, generation);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Validate the caller's public fields before attaching trusted state.
+    const encoded = try coverage_policy_mod.withIncarnationAlloc(a, requested, generation);
+    var retained = try std.json.parseFromSliceLeaky(std.json.Value, a, encoded, .{});
+    try retained.object.put(a, field, controls);
+    return std.json.Stringify.valueAlloc(alloc, retained, .{});
+}
+
 fn storedIndexConfigForMutationAlloc(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -189,7 +240,7 @@ fn storedIndexConfigForMutationAlloc(
             defer alloc.free(next);
             if (try @import("antfly_local_sources").api_index_metadata.isDagPromotion(alloc, old, next)) {
                 const generation = coverage_policy_mod.incarnation(current) orelse internal_keys.derivedCoverageGeneration(old);
-                return coverage_policy_mod.withIncarnationAlloc(alloc, requested, generation);
+                return reuseIndexIncarnation(alloc, current, requested, generation);
             }
         }
         if (coverage_policy_mod.incarnation(current)) |current_incarnation| {
@@ -199,7 +250,7 @@ fn storedIndexConfigForMutationAlloc(
             else
                 equivalentDerivedOutputConfig(alloc, index_name, current, requested);
             if (output_match) {
-                return try coverage_policy_mod.withIncarnationAlloc(alloc, requested, current_incarnation);
+                return try reuseIndexIncarnation(alloc, current, requested, current_incarnation);
             }
         }
     }
@@ -1630,6 +1681,7 @@ fn appendPublicIndexConfig(
     var it = config.object.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "name") or
+            std.mem.eql(u8, entry.key_ptr.*, coverage_policy_mod.metric_controls_field) or
             std.mem.eql(u8, entry.key_ptr.*, coverage_policy_mod.incarnation_field) or
             std.mem.eql(u8, entry.key_ptr.*, coverage_policy_mod.legacy_coverage_incarnation_field)) continue;
         if (single_full_text_artifact != null and std.mem.eql(u8, entry.key_ptr.*, "artifact_name")) continue;
@@ -11743,6 +11795,30 @@ fn consumerTests() type {
             const shard_b_runtime = shard_status.get("8").?.object.get("graph_metric_runtime").?.object;
             try std.testing.expectEqualStrings("coordinator", shard_a_runtime.get("role").?.string);
             try std.testing.expectEqualStrings("worker_pool", shard_b_runtime.get("role").?.string);
+        }
+
+        test "graph metric catalog controls preserve revisions across index retries" {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const original =
+                \\{"g":{"type":"graph","_index_incarnation":17,"metrics":{"rank":{"kind":"pagerank"}}}}
+            ;
+            const paused = try prepareGraphMetricControl(a, original, "g", "rank", true);
+            try std.testing.expectEqual(@as(u64, 17), paused.decision.incarnation);
+            try std.testing.expectEqual(@as(u64, 1), paused.decision.revision);
+            const previous = try std.json.parseFromSliceLeaky(std.json.Value, a, paused.indexes_json, .{});
+            var requested = (try std.json.parseFromSliceLeaky(std.json.Value, a, original, .{})).object.get("g").?;
+            _ = requested.object.orderedRemove(coverage_policy_mod.incarnation_field);
+            const current = previous.object.get("g").?;
+            const retried = try reuseIndexIncarnation(a, current, requested, 17);
+            try requested.object.put(a, coverage_policy_mod.metric_controls_field, .{ .object = .empty });
+            try std.testing.expectError(error.InvalidIndexConfig, reuseIndexIncarnation(a, current, requested, 17));
+            const definition = try std.fmt.allocPrint(a, "{{\"g\":{s}}}", .{retried});
+            const resumed = try prepareGraphMetricControl(a, definition, "g", "rank", false);
+            try std.testing.expectEqual(@as(u64, 2), resumed.decision.revision);
+            try std.testing.expect(!resumed.decision.paused);
+            try std.testing.expectError(error.MetricNotReady, prepareGraphMetricControl(a, definition, "g", "absent", true));
         }
 
         test "graph metric status encoder exposes active build pages" {

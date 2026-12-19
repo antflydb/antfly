@@ -543,7 +543,8 @@ pub const WAL = struct {
         return self.appendSyncedEntries(&.{ first, second, third });
     }
 
-    fn appendSyncedEntries(self: *WAL, entries: []const []const u8) !u64 {
+    pub fn appendSyncedEntries(self: *WAL, entries: []const []const u8) !u64 {
+        if (entries.len == 0) return error.InvalidArgument;
         const result = try self.appendBatch(entries);
         if (!self.store_owner.commitProvidesDurability()) try self.sync(true);
         return result.first_lsn;

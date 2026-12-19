@@ -159,7 +159,10 @@ pub const Captured = struct {
                 covered_routes += 1;
             }
         }
-        if (covered_routes != self.roots.len) return error.ChangefeedResynchronizationRequired;
+        // A newer feed revision can already have pruned a released donor
+        // that is still present in this request's captured routing view.
+        if (covered_routes < self.roots.len) return error.TopologyChanged;
+        if (covered_routes > self.roots.len) return error.ChangefeedResynchronizationRequired;
     }
 
     /// Initial ownership only. A replacement root needs a verified handoff
@@ -426,12 +429,16 @@ pub const Source = struct {
     /// Authorization must precede capture. Returned locators borrow the owned
     /// generation, so they remain valid even after the publisher retires it.
     pub fn capture(self: Source, a: A, definition: control.Definition, context: Context) !Captured {
-        return self.captureRoutes(a, definition, context, .unique);
+        return captureRoutes(self.catalog, a, definition, context, .unique);
     }
 
     /// Physical topology discovery also includes ranges sharing a document namespace.
     pub fn capturePhysical(self: Source, a: A, definition: control.Definition, context: Context) !Captured {
-        return self.captureRoutes(a, definition, context, .physical);
+        return captureRoutes(self.catalog, a, definition, context, .physical);
+    }
+
+    pub fn capturePhysicalRoutes(catalog_source: catalog_api.CatalogSource, a: A, definition: control.Definition, context: Context) !Captured {
+        return captureRoutes(catalog_source, a, definition, context, .physical);
     }
 
     pub fn captureRetiringRoot(self: Source, a: A, definition: control.Definition, namespace: control.Namespace, context: Context) !Captured {
@@ -447,16 +454,16 @@ pub const Source = struct {
 
     /// Give a fresh feed one durable logical cursor per physical range.
     pub fn captureAdmission(self: Source, a: A, definition: control.Definition, context: Context) !Captured {
-        return self.captureRoutes(a, definition, context, .admission);
+        return captureRoutes(self.catalog, a, definition, context, .admission);
     }
 
-    fn captureRoutes(self: Source, a: A, definition: control.Definition, context: Context, mode: enum { unique, physical, admission }) !Captured {
+    fn captureRoutes(catalog_source: catalog_api.CatalogSource, a: A, definition: control.Definition, context: Context, mode: enum { unique, physical, admission }) !Captured {
         try context.ensureActive();
         try definition.validate();
-        var budget = self.catalog.budget(null);
+        var budget = catalog_source.budget(null);
         budget.deadline_ns = @min(budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse std.math.maxInt(u64), budget.nowNs() +| 5 * std.time.ns_per_s);
         budget.cancellation = context.cancellation;
-        var session = try catalog_api.RoutingSession.initWithBudget(a, self.catalog, budget);
+        var session = try catalog_api.RoutingSession.initWithBudget(a, catalog_source, budget);
         errdefer session.deinit();
         var root_count: usize = 0;
         for (definition.tables) |expected| {
@@ -662,6 +669,14 @@ pub const Source = struct {
     /// Validate an existing intent against the current base incarnation/root.
     /// A changed leader is transport discovery; a changed namespace is resync.
     pub fn validate(self: Source, a: A, state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table_name: []const u8, context: Context) !void {
+        const current = try self.resolveRootFence(a, state, namespace, frozen, table_name, context);
+        // A read must discard a proof that straddles a topology change.
+        if (current.topology_epoch != frozen.topology_epoch) return error.TopologyChanged;
+    }
+
+    /// A durable root control retains its original command and receipt. It
+    /// can renew the transport fence only for that same installed root.
+    pub fn resolveRootFence(self: Source, a: A, state: control.State, namespace: control.Namespace, frozen: metadata.CatalogRouteFence, table_name: []const u8, context: Context) !metadata.CatalogRouteFence {
         try state.validate();
         const item = state.roots[try state.rootIndex(namespace)];
         var current = if (state.phase == .closing or state.phase == .reset_required)
@@ -670,7 +685,11 @@ pub const Source = struct {
             try self.capturePhysical(a, state.definition.?, context);
         defer current.deinit();
         const root = try current.findInstalled(item);
-        if (!std.mem.eql(u8, root.table_name, table_name) or !std.meta.eql(root.fence.route, frozen.route) or root.fence.table_id != frozen.table_id or root.fence.metadata_group_id != frozen.metadata_group_id or !std.meta.eql(root.fence.metadata_incarnation, frozen.metadata_incarnation) or root.fence.topology_epoch != frozen.topology_epoch) return error.ChangefeedResynchronizationRequired;
+        if (!std.mem.eql(u8, root.table_name, table_name) or !std.meta.eql(root.fence.route, frozen.route) or
+            root.fence.table_id != frozen.table_id or root.fence.metadata_group_id != frozen.metadata_group_id or
+            !std.meta.eql(root.fence.metadata_incarnation, frozen.metadata_incarnation) or
+            !std.meta.eql(root.fence.native_participant, frozen.native_participant)) return error.ChangefeedResynchronizationRequired;
+        return root.fence;
     }
 };
 
@@ -1052,7 +1071,7 @@ pub const test_support = if (@import("builtin").is_test) struct {
             .{ .namespace = captured.roots[2].namespace, .ownership_epoch = 1, .grant_sequence = 2 },
         };
         const installed_state: control.State = .{ .definition = definition, .roots = &installed };
-        try std.testing.expectError(error.ChangefeedResynchronizationRequired, physical.validateInstalledRoutes(installed_state));
+        try std.testing.expectError(error.TopologyChanged, physical.validateInstalledRoutes(installed_state));
         installed[0].split_handoff = .{
             .predecessor = parent.physicalIdentity().?,
             .successor = child.physicalIdentity().?,
@@ -1103,11 +1122,26 @@ pub const test_support = if (@import("builtin").is_test) struct {
         try std.testing.expectEqual(selected[0].table_id, (try adapter.validateScope(state)).table_id);
         var relational = try Routed.initForRoot(allocation_fixture.source(), &captured, captured.roots[2].namespace);
         try std.testing.expectEqual(selected[1].table_id, (try relational.validateScope(state)).table_id);
+        // A pull can discover the revision after donor pruning after it
+        // has already captured routes that include the donor.
+        var pruned = state;
+        pruned.roots = state.roots[1..];
+        try std.testing.expectError(error.TopologyChanged, captured.validateInstalledRoutes(pruned));
+        var refreshed = captured;
+        refreshed.roots = captured.roots[1..];
+        try refreshed.validateInstalledRoutes(pruned);
+
         const root = captured.roots[0];
         try allocation_fixture.source().validate(a, state, root.namespace, root.fence, root.table_name, .{});
+        var stale_fence = root.fence;
+        stale_fence.topology_epoch += 1;
+        try std.testing.expectError(error.TopologyChanged, allocation_fixture.source().validate(a, state, root.namespace, stale_fence, root.table_name, .{}));
+        const renewed = try allocation_fixture.source().resolveRootFence(a, state, root.namespace, stale_fence, root.table_name, .{});
+        try std.testing.expectEqualDeep(root.fence, renewed);
         var wrong_fence = root.fence;
         wrong_fence.metadata_incarnation = @splat(9);
         try std.testing.expectError(error.ChangefeedResynchronizationRequired, allocation_fixture.source().validate(a, state, root.namespace, wrong_fence, root.table_name, .{}));
+        try std.testing.expectError(error.ChangefeedResynchronizationRequired, allocation_fixture.source().resolveRootFence(a, state, root.namespace, wrong_fence, root.table_name, .{}));
         try enrollmentCut(a, arena.allocator(), state, &captured, allocation_fixture.source());
         try std.testing.checkAllAllocationFailures(a, captureAllocations, .{ &allocation_fixture, definition });
     }

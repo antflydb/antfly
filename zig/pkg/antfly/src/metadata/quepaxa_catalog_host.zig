@@ -26,7 +26,13 @@ pub const Profile = struct {
     /// Enable on a catalog whose voters can all apply the initial placement
     /// command. Older catalog executables understand the original log only.
     initial_placement: bool = false,
+    /// Enable after the data voters run executables with five-voter shard hosting.
+    five_voter_shards: bool = false,
     reconcile_successors: bool = false,
+    /// Replace covered command payloads with an authenticated checkpoint
+    /// after this many new applied entries. Live compaction waits for every
+    /// voter to learn the cut. Restart can also install a donor checkpoint.
+    compact_after_entries: ?u64 = null,
     /// Discover and reserve replacements for committed drain/offline records.
     repair_placements: bool = false,
     /// Also repair after sustained loss of both registered endpoints.
@@ -40,12 +46,16 @@ pub const Profile = struct {
 
 const CatalogProfile = Profile;
 const Application = struct {
-    // Baseline batches need the chunk budget plus command and peer framing.
-    pub const max_frame_bytes = 2 * @import("store_report_baseline.zig").max_chunk_bytes;
+    // The largest collection must fit both a proposal and a certified
+    // catch-up record, including the transition and peer envelopes.
+    pub const max_frame_bytes = @max(
+        2 * @import("store_report_baseline.zig").max_chunk_bytes,
+        @import("secret_store.zig").max_command_bytes + 64 * 1024,
+    );
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = topology_protocol.quepaxa_online_merge_work_version;
+    pub const decoder_version = topology_protocol.current_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };

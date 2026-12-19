@@ -2818,7 +2818,7 @@ pub const DocStore = struct {
             const cost = entry.key.len +| (if (job.phase != .retirements and contract.isReplayInput(entry.key)) value.len else 0);
             if (page.inspected != 0 and (page.inspected >= 255 or page.bytes +| cost +| 21 +| job.owner.len +| entry.key.len > 256 * 1024)) break;
             if (job.phase == .retirements) {
-                if (try contract.retirementGeneration(value) < job.generation) {
+                if (internal_keys.isGraphRetirementKey(entry.key) and try contract.retirementGeneration(value) < job.generation) {
                     const key = try alloc.dupe(u8, entry.key);
                     deletes.append(alloc, key) catch |err| {
                         alloc.free(key);
@@ -3252,6 +3252,60 @@ pub const DocStore = struct {
         try self.putBatchWithReplay(null, writes, deletes, null);
     }
 
+    pub const GraphReclamationAuthority = ?struct {
+        publication: @import("db/artifact_publication.zig").Authority,
+        intent: ?@import("db/artifact_reconcile_intent.zig").Context,
+    };
+
+    fn graphReclamationAuthority(txn: anytype, alloc: Allocator, name: []const u8, tombstone: []const u8) !GraphReclamationAuthority {
+        const source = (try @import("source_authority.zig").load(txn)) orelse return null;
+        if (source.kind != .raft) return null;
+        const active = (try @import("db/artifact_publication.zig").authority(txn)) orelse return null;
+        if (!std.meta.eql(source.namespace, active.namespace)) return error.IndexArtifactCleanupPending;
+        const generation = try internal_keys.indexArtifactCleanupCoverageGeneration(tombstone);
+        return .{
+            .publication = active,
+            .intent = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
+        };
+    }
+
+    pub fn graphReclamationAuthorityBeforeScan(self: *DocStore, name: []const u8, tombstone: []const u8) !GraphReclamationAuthority {
+        var txn = try self.beginReadTxn();
+        defer txn.abort();
+        return graphReclamationAuthority(&txn, self.alloc, name, tombstone);
+    }
+
+    /// Reclaim one bounded page under the existing retired index reservation.
+    /// Compare its cursor and the catalog in the writer that commits the
+    /// deletions, so a delayed page cannot affect a replacement generation.
+    pub fn reclaimGraphIndexPage(
+        self: *DocStore,
+        tombstone: []const u8,
+        expected: []const u8,
+        authority_before_scan: GraphReclamationAuthority,
+        next: []const u8,
+        deletes: []const []const u8,
+    ) !void {
+        const name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, tombstone);
+        defer self.alloc.free(name);
+        var batch = try self.beginWriteBatchWithOptions(.{});
+        errdefer batch.abort();
+        const current = batch.get(tombstone) catch |err| switch (err) {
+            error.NotFound => return error.IndexArtifactCleanupPending,
+            else => return err,
+        };
+        if (!std.mem.eql(u8, current, expected)) return error.IndexArtifactCleanupPending;
+        const current_authority = try graphReclamationAuthority(&batch, self.alloc, name, tombstone);
+        if (!std.meta.eql(authority_before_scan, current_authority)) return error.IndexArtifactCleanupPending;
+        if (current_authority != null) batch.artifact_inputs.retired_graph_index = name;
+        for (deletes) |key| {
+            if (!internal_keys.matchesGraphArtifactIndexName(key, name)) return error.InvalidInternalUserKey;
+            batch.delete(key) catch |err| if (err != error.NotFound) return err;
+        }
+        try batch.put(tombstone, next);
+        try batch.commit();
+    }
+
     pub const ReplayAppend = struct {
         sequence: u64,
         payload: []const u8,
@@ -3518,6 +3572,7 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
+        dag_merge_copy: ?@import("artifact_input_capture.zig").DagMergeCopy,
     ) !Batch {
         const has_owner_job = blk: {
             for (writes) |write| if (internal_keys.isGraphOwnerReplayJobKey(write.key)) break :blk true;
@@ -3533,6 +3588,7 @@ pub const DocStore = struct {
         batch.history.history_commit_time_ns = history_commit_time_ns;
         @import("db/write_stall_trace.zig").sourcePhase("primary_batch_stage");
         if (participant) |observer| try batch.setCommitParticipant(observer);
+        batch.artifact_inputs.dag_merge_copy = dag_merge_copy;
         var txn = batch.asTxn();
         const graph_bulk = bulk_candidate and !try graphBulkIncomingNeedsDelete(self.alloc, txn, writes);
         const retirement_mask = if (graph_bulk) try graphBulkRetirementMask(self.alloc, txn, writes) else null;
@@ -3578,7 +3634,7 @@ pub const DocStore = struct {
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
     ) !void {
-        var batch = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns);
+        var batch = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, null);
         errdefer batch.abort();
         try batch.commit();
     }
@@ -3656,10 +3712,11 @@ pub const DocStore = struct {
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
         deferred_source: ?*?*artifact_payload.Session,
+        dag_merge_copy: ?@import("artifact_input_capture.zig").DagMergeCopy,
     ) !StagedDocBatch {
         const batch_box = try self.alloc.create(Batch);
         errdefer self.alloc.destroy(batch_box);
-        batch_box.* = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns);
+        batch_box.* = try self.prepareBatchWithReplayAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, dag_merge_copy);
         errdefer batch_box.abort();
         const staged = try batch_box.commitStagedWithSourceAdmission(deferred_source);
         return .{
@@ -3684,7 +3741,7 @@ pub const DocStore = struct {
         options: backend_types.BatchOptions,
         participant: ?@import("commit_participant.zig").Participant,
     ) !StagedDocBatch {
-        return self.putBatchWithHistoryTimeStaged(io, writes, deletes, replay, options, participant, 0, null);
+        return self.putBatchWithHistoryTimeStaged(io, writes, deletes, replay, options, participant, 0, null, null);
     }
 
     pub fn putBatchWithHistoryTimeStaged(
@@ -3697,10 +3754,11 @@ pub const DocStore = struct {
         participant: ?@import("commit_participant.zig").Participant,
         history_commit_time_ns: i64,
         deferred_source: ?*?*artifact_payload.Session,
+        dag_merge_copy: ?@import("artifact_input_capture.zig").DagMergeCopy,
     ) !StagedDocBatch {
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            return self.putBatchWithReplayStagedOnceAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, deferred_source) catch |err| switch (err) {
+            return self.putBatchWithReplayStagedOnceAndParticipant(writes, deletes, replay, options, participant, history_commit_time_ns, deferred_source, dag_merge_copy) catch |err| switch (err) {
                 error.WriterLocked => {
                     if (attempt >= writer_locked_retry_count) return err;
                     backoffWriterLockRetry(io);

@@ -299,7 +299,7 @@ pub const Client = struct {
 
 pub const test_support = if (@import("builtin").is_test) struct {
     const fixture = @import("../pg_spool_cleanup_test.zig");
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     const Table = @import("../metadata/domain.zig").TableRecord;
     const group = local.common_group_ids.main_metadata_group_id;
     pub fn contracts() !void {

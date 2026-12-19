@@ -347,6 +347,8 @@ pub const DecisionAdmission = struct {
 pub const OwnerReadinessRequest = struct {
     table_id: u64,
     owners: []const Owner,
+    /// A split additionally needs ordinal capacity in this exact attempt.
+    split_attempt_epoch: ?u64 = null,
     pub const Owner = struct { group_id: u64, shard_id: u64, range_id: u64 };
 };
 /// Selected roles only; catalog permission is not runtime reassignment state.

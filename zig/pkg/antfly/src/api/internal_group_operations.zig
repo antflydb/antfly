@@ -63,11 +63,14 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     IndexGenerationMismatch,
     CapacityUnavailable,
     IndexRebuilding,
+    MetricNotReady,
+    MetricStale,
     IncompletePublishedSnapshot,
     GenerationTransitionActive,
     HierarchyCursorStale,
     DocumentArtifactPublicationFailed,
     ArtifactPublicationPending,
+    ArtifactReplayNotSubmitted,
     DocIdentityNamespaceMismatch,
     StorageReadTemporarilyUnavailable,
     ReadIndexTimeout,
@@ -84,7 +87,11 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     TransactionPreDecisionOutcomeUnknown,
     RaftBatchWriteOutcomeUnknown,
     IdentifiedBatchUnsupported,
+    IdentifiedGraphRequired,
     RequestConflict,
+    RequestExpired,
+    RequestFromFuture,
+    WrongRequestScope,
     OnlineMergeArtifactCatalogUncoordinated,
     DecisionConflict,
     DecisionNotProposed,
@@ -162,7 +169,9 @@ fn validatePrivateMergeSourceRollback(group_id: u64, input: db_mod.types.BatchRe
     }
 }
 
-pub const RoutedRaftBatchWriter = struct {
+/// The same callback receives Raft and QuePaxa participant writes. Convert
+/// the sender's hop budget before dispatch so nested work cannot restart it.
+pub const RoutedBatchWriter = struct {
     ptr: *anyopaque,
     write_fn: @FieldType(VTable, "write"),
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
@@ -184,9 +193,21 @@ pub const RoutedRaftBatchWriter = struct {
     pub fn write(self: @This(), alloc: std.mem.Allocator, authority: RoutedBatchAuthority, group_id: u64, table_name: []const u8, input: db_mod.types.BatchRequest, forwarding: internal_batch_forwarding.Context, request: operation.RequestContext) !?void {
         // The data runtime supplies this callback to the separately compiled
         // API runtime. Native error integers are private to each archive.
-        return BoundaryAbi.call("write", self.boundary_dispatch, self.write_fn, .{ self.ptr, alloc, authority, group_id, table_name, input, forwarding, request });
+        const bounded = try boundedRequest(request, forwarding);
+        if (authority == .catalog and authority.catalog.route.group_id != group_id) return error.TopologyChanged;
+        return BoundaryAbi.call("write", self.boundary_dispatch, self.write_fn, .{ self.ptr, alloc, authority, group_id, table_name, input, forwarding, bounded });
+    }
+
+    pub fn boundedRequest(request: operation.RequestContext, forwarding: internal_batch_forwarding.Context) !operation.RequestContext {
+        if (forwarding.remaining_ms == 0) return error.DeadlineExceeded;
+        const limit = platform_time.monotonicNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms;
+        var bounded = try request.platformDeadline();
+        bounded.deadline_ns = @min(limit, bounded.deadline_ns orelse limit);
+        return bounded;
     }
 };
+
+pub const RoutedRaftBatchWriter = RoutedBatchWriter;
 
 pub const BatchValidator = struct {
     ptr: *anyopaque,
@@ -296,7 +317,7 @@ pub const Operations = struct {
     reject_unrouted_batch: bool = false,
     txn_validator: ?TxnValidator = null,
     repair_cancellation_lookup: ?RepairCancellationLookup = null,
-    routed_raft_batch_writer: ?RoutedRaftBatchWriter = null,
+    routed_raft_batch_writer: ?RoutedBatchWriter = null,
     sql_lock_validator: ?struct {
         ptr: *anyopaque,
         check: *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, u64, []const u8, @import("antfly_local_sources").storage_pessimistic_lock_control.Command) anyerror!@import("antfly_local_sources").storage_pessimistic_lock_control.Command,
@@ -341,6 +362,8 @@ pub const Operations = struct {
             error.IndexGenerationMismatch => error.IndexGenerationMismatch,
             error.CapacityUnavailable => error.CapacityUnavailable,
             error.IndexRebuilding => error.IndexRebuilding,
+            error.MetricNotReady => error.MetricNotReady,
+            error.MetricStale => error.MetricStale,
             error.IncompletePublishedSnapshot => error.IncompletePublishedSnapshot,
             error.GenerationTransitionActive => error.GenerationTransitionActive,
             error.DocIdentityNamespaceMismatch => error.DocIdentityNamespaceMismatch,
@@ -619,7 +642,7 @@ pub const Operations = struct {
             else => {
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
-                std.log.err("routed Raft batch validation failed group_id={} table={s} err={s}", .{
+                std.log.err("routed batch validation failed group_id={} table={s} err={s}", .{
                     group_id,
                     table_name,
                     @errorName(err),
@@ -642,8 +665,8 @@ pub const Operations = struct {
             if (parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol and
                 (input.transaction == null or input.transaction.? != .resolve)) return error.InvalidArgument;
             if (parsed_fence.?.value.route.group_id != group_id) return error.InvalidArgument;
-            if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .raft) return error.InvalidArgument;
-            if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .raft or
+            if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .replicated) return error.InvalidArgument;
+            if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .replicated or
                 parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol)) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
             parsed_fence.?.value.admission_deadline_io = request.deadline_io;
@@ -774,7 +797,11 @@ pub const Operations = struct {
             error.StorageReadTemporarilyUnavailable => return error.Unavailable,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.IdentifiedBatchUnsupported => return error.IdentifiedBatchUnsupported,
+            error.IdentifiedGraphRequired => return error.IdentifiedGraphRequired,
             error.RequestConflict => return error.RequestConflict,
+            error.RequestExpired => return error.RequestExpired,
+            error.RequestFromFuture => return error.RequestFromFuture,
+            error.WrongRequestScope => return error.WrongRequestScope,
             error.RaftBatchWriteOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
             error.EnrichmentWaitCanceled => return error.EnrichmentWaitCanceled,
             error.EnrichmentWaitTimeout => return error.EnrichmentWaitTimeout,
@@ -787,7 +814,7 @@ pub const Operations = struct {
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
                 if (@import("dag_errors.zig").classify(err)) |reason| return reason;
-                std.log.err("routed Raft batch failed group_id={} table={s} err={s}", .{
+                std.log.err("routed batch failed group_id={} table={s} err={s}", .{
                     group_id,
                     table_name,
                     @errorName(err),
@@ -967,6 +994,7 @@ pub const Operations = struct {
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
             else => {
                 if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+                std.log.debug("transaction resolution rejected group_id={} err={s}", .{ group_id, @errorName(err) });
                 return error.Internal;
             },
         }) orelse return error.NotFound;
@@ -1104,6 +1132,8 @@ pub const Operations = struct {
             artifact_name,
         ) catch |err| switch (err) {
             error.InvalidBatchRequest, error.InvalidArgument => return error.InvalidArgument,
+            error.ArtifactReplayNotSubmitted => return error.ArtifactReplayNotSubmitted,
+            error.ArtifactPublicationPending => return error.ArtifactPublicationPending,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TableNotFound, error.NotFound => return error.NotFound,
@@ -1567,6 +1597,7 @@ pub const Operations = struct {
             error.StaleIndexActivationTarget => return .{ .state = .stale },
             error.OutOfMemory,
             error.ResourceBudgetExceeded,
+            error.ConcurrencyUnavailable,
             error.BackgroundOwnerClosing,
             error.RuntimeStatusPublicationFenced,
             => return error.Unavailable,
@@ -1593,6 +1624,7 @@ fn mapLookupError(err: anyerror) Error {
         error.ReadUnavailable,
         => error.GroupLeaderUnavailable,
         error.ResourceBudgetExceeded,
+        error.GroupedSourceBaselinePending,
         error.WriterLocked,
         error.LsmRootWriterAlreadyOpen,
         error.ResidentDbRetryRequired,
@@ -2484,6 +2516,42 @@ fn consumerTests() type {
             ));
         }
 
+        test "typed internal group reads preserve retryable resident storage failures during index activation" {
+            const Source = struct {
+                fn median(_: *anyopaque, _: std.mem.Allocator, _: u64) anyerror!?[]u8 {
+                    return error.UnexpectedTestCall;
+                }
+                fn ready(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u64, _: u32, _: u32) anyerror!bool {
+                    return error.UnexpectedTestCall;
+                }
+                fn activate(_: *anyopaque, _: std.mem.Allocator, _: metadata_mod.IndexActivationTarget) anyerror!metadata_mod.IndexActivationProgress {
+                    return error.ConcurrencyUnavailable;
+                }
+            };
+            const operations: Operations = .{
+                .reads = null,
+                .writes = null,
+                .shard_db_adapter = .{ .ptr = undefined, .vtable = &.{
+                    .fetch_median_key = Source.median,
+                    .schema_index_ready = Source.ready,
+                    .activate_index = Source.activate,
+                } },
+            };
+            const target: metadata_mod.IndexActivationTarget = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = @splat(1),
+                .metadata_epoch = 1,
+                .table_id = 2,
+                .group_id = 7,
+                .identity_namespace = .{ .table_id = 2, .shard_id = 7, .range_id = 7 },
+                .table_name = "docs",
+                .index_name = "search",
+                .indexes_json = "{}",
+                .indexes_digest = @splat(0),
+            };
+            try std.testing.expectError(error.Unavailable, operations.acceptIndexTarget(std.testing.allocator, .{}, 7, target));
+        }
+
         test "typed internal group reads preserve retryable resident storage failures" {
             const alloc = std.testing.allocator;
             try std.testing.expectEqual(error.GenerationTransitionActive, Operations.mapCommonReadError(error.GenerationTransitionActive).?);
@@ -2599,7 +2667,7 @@ fn consumerTests() type {
                 mapLookupError(error.ResourceBudgetExceeded),
             );
             try std.testing.expectEqual(error.Internal, mapLookupError(error.CorruptInput));
-            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot, error.MetricNotReady, error.MetricStale }) |failure| {
                 fake.scan_error = failure;
                 try std.testing.expectError(failure, operations.query(alloc, .{}, 7, "docs", .{}));
                 try std.testing.expectError(failure, operations.queryPreflight(alloc, .{}, 7, "docs", .{}, 0));

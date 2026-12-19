@@ -252,27 +252,10 @@ fn UnitSessionImpl(comptime Txn: type, comptime capture_enabled: bool) type {
         authority: publication.Authority,
         source: if (capture_enabled) publication.Source else void,
 
-        const Directory = extraction.View(@typeInfo(Txn).pointer.child);
-        const Acceptance = struct {
-            view: Directory,
-            proof: @import("artifact_producer_provenance.zig").Owned,
-            position: ?publication.Position,
-        };
+        const Acceptance = @import("artifact_producer_provenance.zig").AcceptedDirectory(Txn);
 
         fn acceptedDirectory(self: @This(), alloc: std.mem.Allocator) !Acceptance {
-            const scope = try @import("artifact_generation_scope.zig").extractionKeyAlloc(alloc, self.request.doc_key, self.request.upstream_artifact_name);
-            defer alloc.free(scope);
-            var view = (try Directory.open(alloc, self.txn, scope)) orelse return error.ArtifactPublicationPending;
-            errdefer view.deinit();
-            if (!std.meta.eql(view.plan.core.spec.authority, self.authority)) return error.ArtifactCatalogDrift;
-            var proof = (try @import("artifact_producer_provenance.zig").readCurrentForArtifact(alloc, self.txn, view.plan.core.head_key, &view.plan.core.spec.encode())) orelse return error.ArtifactPublicationPending;
-            errdefer proof.deinit();
-            if (proof.proof.producer_kind != .enrichment or proof.proof.producer_scope_key.len != 0 or
-                proof.proof.producer_generation != self.authority.epoch or
-                !std.mem.eql(u8, proof.proof.producer_name, self.request.upstream_artifact_name) or
-                !std.mem.eql(u8, proof.proof.producer_artifact_name, self.request.upstream_artifact_name) or
-                !std.mem.eql(u8, &proof.proof.input_digest, &view.plan.core.spec.input_digest)) return error.ArtifactCatalogCorrupt;
-            return .{ .view = view, .proof = proof, .position = try publication.artifactRevision(self.txn, self.authority.namespace, view.plan.core.head_key) };
+            return Acceptance.open(alloc, self.txn, self.authority, self.request.doc_key, self.request.upstream_artifact_name);
         }
 
         /// A bounded worker page shares parent authorization and verification.
@@ -285,8 +268,7 @@ fn UnitSessionImpl(comptime Txn: type, comptime capture_enabled: bool) type {
             encoded_head: @TypeOf(@as(@import("artifact_chunk_generation.zig").Spec, undefined).encode()),
 
             pub fn deinit(self: *@This()) void {
-                self.accepted.proof.deinit();
-                self.accepted.view.deinit();
+                self.accepted.deinit();
                 self.* = undefined;
             }
 
@@ -324,8 +306,7 @@ fn UnitSessionImpl(comptime Txn: type, comptime capture_enabled: bool) type {
 
         pub fn jobResolver(self: Session, alloc: std.mem.Allocator) !JobResolver {
             var accepted = try self.acceptedDirectory(alloc);
-            errdefer accepted.view.deinit();
-            errdefer accepted.proof.deinit();
+            errdefer accepted.deinit();
             const encoded = accepted.view.plan.core.spec.encode();
             const evidence: ParentEvidence = .{ .proof = &accepted.proof.proof, .key = accepted.view.plan.core.head_key, .value = &encoded, .position = accepted.position };
             const verified = try evidence.verify(alloc, self.txn, self.request.doc_key, self.request.artifact_name);
@@ -621,6 +602,16 @@ pub const Fence = struct {
     next_count: u32,
     upstream_key: ?[]const u8 = null,
     generation_state_key: ?[]const u8 = null,
+    extraction_directory: ?struct {
+        progress: []const u8,
+        sequence: u64,
+        prior_sequence: u64 = 0,
+        generation: u64,
+        config: []const u8,
+        intent: []const u8,
+        receipt: []const u8,
+        repair: []const u8,
+    } = null,
     generation_spec: ?@import("artifact_chunk_generation.zig").Spec = null,
     upstream_certificate: ?@import("artifact_producer_provenance.zig").ArtifactCertificate = null,
 
@@ -643,6 +634,28 @@ pub const Fence = struct {
             const raw = txn.get(self.generation_state_key.?) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
             const state = @import("artifact_chunk_generation.zig").State.decode(raw) catch return error.ArtifactCatalogCorrupt;
             if (state.retiring or !std.meta.eql(state.spec, spec) or !std.meta.eql(state.progress, spec.output)) return error.ArtifactPublicationPending;
+            if (self.extraction_directory) |directory| {
+                const progress = txn.get(directory.progress) catch |err| if (err == error.NotFound) return error.ArtifactPublicationPending else return err;
+                if (!std.mem.eql(u8, progress, &spec.output.encode())) return error.ArtifactCatalogCorrupt;
+                // A fresh extraction may race explicit replay or page repair
+                // even when the primary revision and prior head are unchanged.
+                if (directory.sequence != 0) {
+                    const intent = @import("artifact_reprocess_intent.zig");
+                    const target = txn.get(directory.intent) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+                    const receipt = txn.get(directory.receipt) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+                    const requested = try intent.generationForConfig(target, directory.config);
+                    if (intent.orderedDigest(receipt) == null or intent.receiptSequence(receipt, target) != directory.sequence or
+                        requested == 0 or requested > directory.generation) return error.EnrichmentSourceChanged;
+                    // Later source edits inherit a completed replay sequence.
+                    // Only the guarded prior root can prove it already applied.
+                    if (requested < directory.generation and directory.prior_sequence != directory.sequence) return error.EnrichmentSourceChanged;
+                }
+                const absent = [_][]const u8{ directory.intent, directory.receipt, directory.repair };
+                for (absent[if (directory.sequence == 0) @as(usize, 0) else 2..]) |key| {
+                    _ = txn.get(key) catch |err| if (err == error.NotFound) continue else return err;
+                    return error.EnrichmentSourceChanged;
+                }
+            }
             return;
         }
         const raw = txn.get(self.key) catch |err| {
@@ -1473,6 +1486,21 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         try std.testing.expectEqual(null, try @import("artifact_completion_progress.zig").discoverUnitControl(alloc, &txn, db.root_incarnation, "doc", requirement, plan.plan(), .{}));
     }
     try std.testing.expectError(error.ArtifactPublicationPending, progress.prepareClosure(alloc, db.root_incarnation, generation_session));
+    const vector_consumer: @import("enrichment/enrichment_types.zig").GeneratedEnrichmentRequest = .{
+        .kind = .dense_embedding,
+        .input_kind = .materialized_chunks,
+        .index_name = "vectors",
+        .artifact_name = "chunks",
+        .doc_key = "doc",
+        .source_field = "body",
+    };
+    const vector_census = @import("artifact_stream_census.zig");
+    {
+        var plan = try db.core.index_manager.acquireWritePlanSnapshot();
+        defer plan.release();
+        var cut = try @import("artifact_stream_observation.zig").Observation.capture(&txn, "doc");
+        try std.testing.expectError(error.ArtifactPublicationPending, vector_census.observeUpstream(alloc, &txn, db.root_incarnation, vector_consumer, plan.plan(), &cut));
+    }
     var empty_generation = try extraction.Plan.init(alloc, scope, try generations.Spec.init(authority, scope, parent.inputDigest(), chunks.Builder.init().finish(), 2));
     defer empty_generation.deinit();
     _ = try empty_generation.begin(&txn);
@@ -1625,6 +1653,12 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         try std.testing.expectError(error.DurableRootIncarnationUnavailable, restarted.requireCurrent(&reopened, db.root_incarnation + 1));
         var plan = try db.core.index_manager.acquireWritePlanSnapshot();
         defer plan.release();
+        // Even an empty replacement can close only after the retired
+        // scopes have been verified on this physical root.
+        var vector_cut = try @import("artifact_stream_observation.zig").Observation.capture(&reopened, "doc");
+        try std.testing.expectError(error.ArtifactPublicationPending, vector_census.observeUpstream(alloc, &reopened, db.root_incarnation + 1, vector_consumer, plan.plan(), &vector_cut));
+        try vector_census.observeUpstream(alloc, &reopened, db.root_incarnation, vector_consumer, plan.plan(), &vector_cut);
+        try vector_cut.requireCurrent(&reopened, "doc");
         const child_requirement = try plan.plan().completion_plan.?.unitChild("chunks");
         var verifier: @import("artifact_completion_progress.zig").StreamVerifier = .{ .plan = plan.plan() };
         const primary_key = try keys.documentKeyAlloc(alloc, "doc");
@@ -1958,6 +1992,30 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         db.local_execution.artifact_publication_dispatcher = .{ .ptr = &dispatched, .enqueue = CaptureDispatch.enqueue };
         try db.reconfigureEnrichmentRuntimePaused(.{ .enable_without_producers = true });
         const runtime = db.enrichment_runtime orelse return error.TestUnexpectedResult;
+        // A primary update between child publication and receipt retirement
+        // prevents even obsolete-job resolution. Replay must request the
+        // parent without invoking a stale child or dropping the durable wake.
+        {
+            const revision_key = publication.inputRevisionKey(authority.namespace, "doc");
+            {
+                var advance_input = try db.core.store.beginWriteTxn();
+                errdefer advance_input.abort();
+                try advance_input.put(&revision_key, &try (publication.Position{ .raft = .{ .term = 1, .index = 16 } }).encode());
+                try advance_input.commit();
+            }
+            var refresh: ?[]u8 = null;
+            defer if (refresh) |name| runtime.alloc.free(name);
+            try @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, &refresh);
+            try std.testing.expectEqualStrings("units", refresh orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqual(@as(usize, 0), dispatched.calls);
+            var restore = try db.core.store.beginWriteTxn();
+            errdefer restore.abort();
+            _ = try restore.get(&wake_admission.jobs[0].key);
+            if (source[0].input_position) |prior_position| {
+                try restore.put(&revision_key, &try prior_position.encode());
+            } else try restore.delete(&revision_key);
+            try restore.commit();
+        }
         const before_worker = blk: {
             var reader = try db.core.store.beginReadTxn();
             defer reader.abort();
@@ -1967,13 +2025,13 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
             const original = runtime.artifact_publication_dispatcher;
             defer runtime.artifact_publication_dispatcher = original;
             runtime.artifact_publication_dispatcher = null;
-            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         }
         {
             const original = runtime.artifact_unit_turn_commit;
             defer runtime.artifact_unit_turn_commit = original;
             runtime.artifact_unit_turn_commit = null;
-            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         }
         {
             const original = runtime.artifact_unit_turn_commit;
@@ -1984,7 +2042,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
                 }
             };
             runtime.artifact_unit_turn_commit = .{ .ptr = &dispatched, .commit = Refuse.commit };
-            try std.testing.expectError(error.TestTurnCommitRefused, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.TestTurnCommitRefused, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
             var reader = try db.core.store.beginReadTxn();
             defer reader.abort();
             try std.testing.expectEqual(before_worker, (try unit_jobs.prepareDocumentTurn(&reader, db.root_incarnation, "doc")).?.expected_revision);
@@ -1993,7 +2051,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         // The replay wake carries only the document. Obsolete generation jobs
         // are skipped without provider I/O, while the fair turn is durable and
         // the replay stays pending until receipt retirement removes the queue.
-        try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+        try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         try std.testing.expectEqual(@as(usize, 0), dispatched.calls);
         {
             var reader = try db.core.store.beginReadTxn();
@@ -2103,7 +2161,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         };
         try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
         for (0..4) |_| {
-            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+            try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
             if (dispatched.calls != 0) break;
         }
         try std.testing.expect(dispatched.publish_calls != 0);
@@ -2120,7 +2178,7 @@ test "ordered artifact inventory unit chunk replacement binds its exact parent a
         try std.testing.expectEqualStrings(unit_key, accepted_child.command.producer_scope_key);
         try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .artifact_publication = accepted_child.command }, .{ .term = 1, .index = 17 });
         const before_accepted_retry = dispatched.calls;
-        for (0..3) |_| try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}));
+        for (0..3) |_| try std.testing.expectError(error.ArtifactPublicationPending, @import("enrichment/enrichment_runtime.zig").servicePendingArtifactUnitJobs(runtime, "doc", .{}, null));
         try std.testing.expectEqual(before_accepted_retry, dispatched.calls);
         {
             var reader = try db.core.store.beginReadTxn();

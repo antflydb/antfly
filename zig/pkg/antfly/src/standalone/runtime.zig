@@ -1675,7 +1675,7 @@ const LocalStandaloneMetadata = struct {
         defer self.mutex.unlock();
         return (self.lifecycle_store orelse return error.UnsupportedOperation).getRestoreJobRecord(alloc, group_ids.main_metadata_group_id, key);
     }
-    fn applyJobCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+    fn applyJobCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
         try store.applyStandaloneCommand(group_ids.main_metadata_group_id, command);
         self.refreshLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
@@ -1694,7 +1694,7 @@ const LocalStandaloneMetadata = struct {
     /// untouched. Bumping it here would force every reader to rebuild
     /// catalog-wide routing state on every status upsert, including idle
     /// streaming polls.
-    fn applyCdcStatusCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+    fn applyCdcStatusCommandLocked(self: *LocalStandaloneMetadata, command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
         const store = self.lifecycle_store orelse return error.UnsupportedOperation;
         try store.applyStandaloneCommand(group_ids.main_metadata_group_id, command);
         self.durable_revision = @max(1, try store.standaloneRevision());
@@ -1785,7 +1785,7 @@ const LocalStandaloneMetadata = struct {
         return value;
     }
 
-    fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: LifecycleRequest) !void {
+    fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: LifecycleRequest) !void {
         try request.ensureActive();
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         if (!self.coordinated_lifecycle_allowed) return error.CoordinatedStandaloneHAMetadataRequired;
@@ -2806,7 +2806,7 @@ const LocalStandaloneMetadata = struct {
         if (range.table_id != runtime.table_id or !std.mem.eql(u8, table.name, runtime.table_name) or
             !std.mem.eql(u8, &authority.namespace, &@import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(namespace))) return error.IndexOwnerReceiptChanged;
         const reports = @import("../metadata/store_report_update.zig");
-        const physical = @import("../metadata/storage/raft_apply_store.zig");
+        const physical = @import("../metadata/storage/apply_store.zig");
         const header = (try store.readStore(self.alloc, group_ids.main_metadata_group_id, registration.identity.store_id, false)) orelse return error.StoreRootEnrollmentChanged;
         defer antfly.metadata.table_manager.freeStore(self.alloc, header);
         const base = try store.reportCursor(group_ids.main_metadata_group_id, header.store_id);
@@ -3442,6 +3442,7 @@ const LocalStandaloneMetadata = struct {
         }
         switch (call) {
             // These private RPC envelopes are terminated by the hosted metadata service.
+            .transaction_session_read, .transaction_session_compare => return error.UnsupportedOperation,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => return error.UnsupportedOperation,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_read, .backup_cohort_first, .backup_cohort_write, .quepaxa_replica_admission, .native_raft_return_cutover => return error.UnsupportedOperation,
             .store_report_basis => |store_id| {
@@ -3815,7 +3816,7 @@ const LocalStandaloneMetadata = struct {
                 } else self.reloadLifecycleProjectionLocked() catch return error.MetadataMutationOutcomeUnknown;
                 // Apply may safely discard a stale enrollment proposal. Only
                 // its exact durable identity proves a successful outcome.
-                return store.storeRootControlJson(alloc, group_ids.main_metadata_group_id, .{ .enrollment_status = request.identity }) catch
+                return store.storeRootControlJson(alloc, group_ids.main_metadata_group_id, if (request.replaces_root != null) .{ .replacement_status = request } else .{ .enrollment_status = request.identity }) catch
                     return error.MetadataMutationOutcomeUnknown;
             },
             .resolver_authority_mutate => |input| {
@@ -3910,7 +3911,7 @@ const LocalStandaloneMetadata = struct {
                 const bytes = try std.json.Stringify.valueAlloc(alloc, command, .{});
                 defer alloc.free(bytes);
                 if (bytes.len > publication.max_bytes) return error.CatalogCommandTooLarge;
-                if (command.plan) |plan| if (plan.constraint_name_guard != null)
+                if (command.plan) |plan| if (plan.command_fence != null or plan.constraint_name_guard != null)
                     try store.preflightFkGenerationNameAdmission(group_ids.main_metadata_group_id, plan);
                 try context.ensureActive();
                 const prior_projection_revision = self.durable_revision;
@@ -4476,7 +4477,7 @@ const LocalStandaloneMetadata = struct {
                 const Adapter = struct {
                     store: *antfly.metadata.RaftApplyStore,
                     metadata_group_id: u64 = group_ids.main_metadata_group_id,
-                    pub fn proposeTransitionCommandWithReceipt(self_: *@This(), command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+                    pub fn proposeTransitionCommandWithReceipt(self_: *@This(), command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
                         try self_.store.applyStandaloneCommand(self_.metadata_group_id, command);
                     }
                     pub fn waitForTransitionAppliedWithContext(_: *@This(), _: void, ctx: antfly.public_api.operation.RequestContext) !void {
@@ -5857,7 +5858,7 @@ const LocalStandaloneMetadata = struct {
             lifecycle.freeReplicationSourceStatuses(alloc, records);
         }
 
-        fn apply(self: CdcService, command: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+        fn apply(self: CdcService, command: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
             var lock = try self.metadata.lockMutation();
             defer lock.deinit();
             try self.metadata.applyCdcStatusCommandLocked(command);
@@ -7431,16 +7432,51 @@ pub fn runFromIterator(
     try validateEffectiveStandaloneStorage(cli, storage_engine, lite_path, if (loaded_config) |*cfg| cfg else null);
     if (loaded_config) |*cfg| cfg.deployment_mode = .standalone;
 
-    const data_dir = try resolveLocalBaseDir(alloc, cli, if (loaded_config) |*cfg| cfg else null);
-    defer alloc.free(data_dir);
-    if (storage_engine == .local) try antfly.common.data_format.ensureCompatible(alloc, setup_io.io(), data_dir);
-    // Validate and freeze the HA role before any startup helper can mutate a
-    // primary-local sidecar that is not part of the continuous HA WAL.
+    const volume_root = try resolveLocalBaseDir(alloc, cli, if (loaded_config) |*cfg| cfg else null);
+    defer alloc.free(volume_root);
+    // Validate the role and the seed before opening the catalog and replicas.
+    // An activated checkpoint's replay position applies only to its live image.
     try validateHotStandbyRole(cli);
+    try validateHotStandbyPathsUnderRoot(cli, volume_root);
+    const hot_standby_startup_expectation = try hotStandbyStartupExpectationFromCli(cli);
+    const hot_standby_startup_checkpoint_lsn = if (hot_standby_startup_expectation) |expectation| blk: {
+        if (comptime control_only_storage_sources) {
+            const request_json = try std.json.Stringify.valueAlloc(alloc, expectation, .{});
+            defer alloc.free(request_json);
+            break :blk kernel_owner_client.hotStandbySeedValidateActivatedGeneration(request_json) catch |err| {
+                std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
+                return err;
+            };
+        }
+        break :blk antfly.hot_standby.seed_activation.validateActivatedGeneration(alloc, expectation) catch |err| {
+            std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
+            return err;
+        };
+    } else null;
+    const live_generation_root = if (hot_standby_startup_expectation) |expectation|
+        try std.fs.path.join(alloc, &.{
+            expectation.target_root,
+            @import("../storage/hot_standby/seed_activation_contract.zig").live_generations_dir_name,
+            expectation.expected.generation,
+        })
+    else
+        null;
+    defer if (live_generation_root) |root| alloc.free(root);
+    const data_dir = live_generation_root orelse volume_root;
+    if (storage_engine == .local) try antfly.common.data_format.ensureCompatible(alloc, setup_io.io(), data_dir);
     const hot_standby_role_requested = hotStandbyPrimaryRequested(cli) or hotStandbyStandbyRequested(cli);
     const hot_standby_mutation_guard_enabled = hotStandbyContinuousMutationGuardEnabled(cli);
 
-    const resolved = try resolvePaths(alloc, cli, if (loaded_config) |*cfg| cfg else null);
+    var storage_cli = cli;
+    if (live_generation_root) |root| {
+        storage_cli.data_dir = root;
+        storage_cli.replica_root_dir = null;
+        storage_cli.replica_catalog_path = null;
+        storage_cli.snapshot_root_dir = null;
+        storage_cli.extension_package_store_dir = try std.fs.path.join(alloc, &.{ root, "extensions" });
+    }
+    defer if (live_generation_root != null) alloc.free(storage_cli.extension_package_store_dir.?);
+    const resolved = try resolvePaths(alloc, storage_cli, if (loaded_config) |*cfg| cfg else null);
     defer resolved.deinit(alloc);
 
     try ensureDirPath(setup_io.io(), resolved.replica_root_dir);
@@ -8041,22 +8077,6 @@ pub fn runFromIterator(
         std.log.info("standalone synced extension package store path={s} packages={d}", .{ resolved.extension_package_store_dir, synced_extension_packages });
     }
 
-    try validateHotStandbyPathsUnderRoot(cli, data_dir);
-    const hot_standby_startup_expectation = try hotStandbyStartupExpectationFromCli(cli);
-    const hot_standby_startup_checkpoint_lsn = if (hot_standby_startup_expectation) |expectation| blk: {
-        if (comptime control_only_storage_sources) {
-            const request_json = try std.json.Stringify.valueAlloc(alloc, expectation, .{});
-            defer alloc.free(request_json);
-            break :blk kernel_owner_client.hotStandbySeedValidateActivatedGeneration(request_json) catch |err| {
-                std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
-                return err;
-            };
-        }
-        break :blk antfly.hot_standby.seed_activation.validateActivatedGeneration(alloc, expectation) catch |err| {
-            std.log.err("standalone startup failed step=validate_ha_active_generation err={}", .{err});
-            return err;
-        };
-    } else null;
     // A reseed may rotate a persisted Lease fence only after the complete,
     // immutable activation chain on this exact target volume has validated.
     // A generic checkpoint or caller-selected startup generation never reaches
@@ -17255,7 +17275,7 @@ fn testIndexCancellationCatalog(source: *antfly.metadata.RaftApplyStore, ack: @i
 }
 
 test "standalone native index owner catalog calls commit enrolled receipts and resolve lost replies" {
-    try @import("../metadata/storage/raft_apply_store.zig").OwnerAckTestFixture.run(struct {
+    try @import("../metadata/storage/apply_store.zig").OwnerAckTestFixture.run(struct {
         pub fn enroll(store: *antfly.metadata.RaftApplyStore, request: @import("../metadata/store_root_enrollment.zig").Request) !void {
             try withOwnerCatalogForTest(store, request, enrollThroughCatalog);
         }
@@ -17291,7 +17311,7 @@ test "standalone native index owner catalog calls commit enrolled receipts and r
             try std.testing.expectEqual(revision + 1, try metadata.lifecycle_store.?.standaloneRevision());
         }
 
-        pub fn apply(store: *antfly.metadata.RaftApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack, _: @import("../metadata/storage/raft_apply_store.zig").TransitionCommand) !void {
+        pub fn apply(store: *antfly.metadata.RaftApplyStore, ack: @import("../metadata/relational_index/publication.zig").Ack, _: @import("../metadata/storage/apply_store.zig").TransitionCommand) !void {
             try withOwnerCatalogForTest(store, ack, ackThroughCatalog);
             if (ack.signed.receipt.action == .fenced) try testIndexCancellationCatalog(store, ack);
         }

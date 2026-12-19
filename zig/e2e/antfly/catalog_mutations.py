@@ -91,12 +91,11 @@ def mutate_owned_resource(
         outcome = last.headers.get(_OUTCOME)
         if last.ok or (last.status_code in (409, 503) and outcome == "unknown-v1"):
             break
-        if (
-            last.status_code == 503
-            and last.headers.get(_NOT_ADMITTED, "").lower() == "true"
-            and outcome in (None, "not-proposed-v1")
-        ):
-            # Non-admission responses advertise Retry-After: 1. Avoid
+        not_admitted = last.headers.get(
+            _NOT_ADMITTED, ""
+        ).lower() == "true" and outcome in (None, "not-proposed-v1")
+        if last.status_code == 503 and (not_admitted or outcome == "not-applied-v1"):
+            # Proven rejections advertise Retry-After: 1. Avoid
             # hammering authority discovery during a persistence stall.
             pause(1.0)
             continue

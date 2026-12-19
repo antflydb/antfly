@@ -991,6 +991,13 @@ fn findLocalRuntimeStatus(
     return null;
 }
 
+pub fn runtimeReadyForSchemaMigration(alloc: std.mem.Allocator, table: table_manager.TableRecord, range: table_manager.RangeRecord, runtime: table_manager.RuntimeGroupStatusReport) !bool {
+    const version = try schemaVersion(alloc, table.schema_json);
+    const read_version = try schemaVersion(alloc, table.read_schema_json);
+    return runtime.schema_epoch == version and runtime.target_observation_complete and
+        runtimeHasReadySchemaVersionIndex(runtime, range, version, read_version, try hasVersionedFullTextIndex(alloc, table.indexes_json, version));
+}
+
 fn runtimeHasReadySchemaVersionIndex(
     runtime: table_manager.RuntimeGroupStatusReport,
     range: table_manager.RangeRecord,

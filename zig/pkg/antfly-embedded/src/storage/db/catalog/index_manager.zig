@@ -10788,6 +10788,70 @@ pub const IndexManager = struct {
         return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .seal = seal, .checkpoint = checkpoint };
     }
 
+    pub const DenseProjectionGuard = struct {
+        alloc: Allocator,
+        apply_guard: ManagedIndexApplyGuard,
+        snapshot: *apply_state.ProjectionSnapshot,
+        admission_key: []u8,
+        index_name: []const u8,
+        root: u128,
+        generation: u64,
+        checkpoint: apply_state.ProjectionCheckpoint,
+
+        pub fn deinit(self: *@This()) void {
+            self.alloc.free(self.admission_key);
+            self.apply_guard.unlock();
+            self.* = undefined;
+        }
+
+        pub fn requireCurrent(self: *const @This(), txn: anytype) !void {
+            try self.snapshot.requireCurrent(txn);
+            if (self.apply_guard.manager.artifact_projection_root != self.root) return error.EnrichmentSourceChanged;
+            _ = txn.get(self.admission_key) catch |err| if (err == error.NotFound) return else return err;
+            return error.EnrichmentSourceChanged;
+        }
+    };
+
+    /// The replay sidecar and the physical, query-visible generation must
+    /// agree. Never grant a certificate from a mutable vector count alone.
+    /// Hold both leases through the evidence commit, as for full text.
+    pub fn tryValidateDenseProjection(self: *IndexManager, alloc: Allocator, snapshot: *apply_state.ProjectionSnapshot, index_name: []const u8, expected_generation: u64) !?DenseProjectionGuard {
+        if (self.artifact_projection_root == 0 or !self.catalog_mutex.tryLockShared()) return null;
+        var catalog_owned = true;
+        defer if (catalog_owned) self.catalog_mutex.unlockShared();
+        const entry = self.denseIndex(index_name) orelse return null;
+        if (coverageGenerationForConfig(entry.config) != expected_generation or entry.index.leann != null) return null;
+        if (self.repair_unavailable_indexes.get(index_name)) |slot| if (slot.retained()) return null;
+        if (!self.managed_admission_mutex.tryLock()) return null;
+        const pending = self.managed_admission_indexes.contains(index_name);
+        self.managed_admission_mutex.unlock();
+        if (pending or !entry.apply_mutex.tryLock()) return null;
+        var apply_owned = true;
+        defer if (apply_owned) entry.apply_mutex.unlock();
+        var checkpoint = snapshot.get(index_name) orelse return null;
+        if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config)) return null;
+        const physical = denseProjectionCheckpointMetadataForEntry(entry) orelse return null;
+        if (physical.status != .clean or physical.config_hash != checkpoint.config_hash or
+            physical.generation != checkpoint.generation or physical.applied_sequence < checkpoint.applied_sequence) return null;
+        if (entry.index.experimentalPostingWalAuthoritative()) {
+            const serving = entry.index.nativeServingSnapshot() orelse return null;
+            // Native posting WAL commits advance independently of the count
+            // sidecar. Its count describes only its own sequence.
+            if (serving.source_sequence != physical.applied_sequence) return null;
+            if (physical.applied_sequence > checkpoint.applied_sequence) checkpoint = physical;
+            if (checkpoint.published_count) |published| if (serving.active_count != published) return null;
+        } else if (!entry.hasValidatedServingCertificate(checkpoint)) return null;
+        const path = try std.fmt.allocPrint(alloc, "{s}/indexes/{s}", .{ self.base_path, index_name });
+        defer alloc.free(path);
+        var rebuilding = try self.rebuildState(.dense_vector, path, entry.config).loadWithIo(alloc, self.checkpointIo());
+        defer rebuilding.deinit(alloc);
+        if (rebuilding != .absent) return null;
+        const admission_key = try internal_keys.managedIndexAdmissionKeyAlloc(alloc, index_name);
+        catalog_owned = false;
+        apply_owned = false;
+        return .{ .alloc = alloc, .apply_guard = .{ .manager = self, .mutex = entry.apply_mutex }, .snapshot = snapshot, .admission_key = admission_key, .index_name = entry.config.name, .root = self.artifact_projection_root, .generation = expected_generation, .checkpoint = checkpoint };
+    }
+
     pub fn publishFullTextReplaySeal(self: *IndexManager, update: apply_state.AppliedSequenceUpdate) !void {
         if (self.artifact_projection_root == 0) return;
         const store = self.primary_store orelse return;
@@ -13480,18 +13544,33 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, true, admission, old, prepared);
     }
 
-    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig) !void {
+    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig, opening_projection: bool) !bool {
         for (graph.edge_type_configs) |edge| {
             if (edge.topology == .dag) break;
-        } else return;
+        } else return false;
         var runtime_store = try initRuntimeStore(self.alloc, store);
         defer runtime_store.deinit();
         var read = try runtime_store.store.beginRead();
         defer read.abort();
         if (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) |namespace| {
-            if (@import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
-                return;
+            const binding = @import("../artifact_publication.zig").LocalDagBinding;
+            const encoded = @import("../online_source_contract.zig").namespaceBytes(namespace);
+            if (binding.requireDeclaredForProducer(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
+                return false;
             } else |err| if (err != error.GraphConstraintNotReady) return err;
+            if (opening_projection) {
+                const raw = read.get(index_catalog_key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+                const configs = try deserializeCatalog(self.alloc, raw);
+                defer {
+                    for (configs) |*entry| entry.deinit(self.alloc);
+                    self.alloc.free(configs);
+                }
+                for (configs) |entry| {
+                    if (entry.kind == .graph and coverageGenerationForConfig(entry) == coverageGenerationForConfig(cfg) and
+                        std.mem.eql(u8, entry.name, cfg.name) and std.mem.eql(u8, entry.config_json, cfg.config_json))
+                        return binding.requirePublishedProjection(self.alloc, &read, encoded, cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
+                }
+            }
         }
         // Hosted admission can wait for its metadata activation job. A native
         // owner without a certificate has no such job to retry.
@@ -13532,7 +13611,7 @@ pub const IndexManager = struct {
         errdefer self.truncateResolvers(resolver_checkpoint);
         var stored = try indexConfigWithCoverageGeneration(self.alloc, self.io, cfg);
         errdefer stored.deinit(self.alloc);
-        try self.requireGraphAdmission(store, stored, validated);
+        _ = try self.requireGraphAdmission(store, stored, validated, false);
         try self.stageGraphReplacementResolvers(old, stored, pending.value);
         const needs_producer_replay = validated.artifact_sources.len > 0 or for (self.resolvers.items[resolver_checkpoint..]) |resolver| {
             if (self.getEnrichmentByName(resolver.source_artifact) != null) break true;
@@ -15545,21 +15624,21 @@ pub const IndexManager = struct {
                 defer self.alloc.free(index_name);
                 const prefix = try denseIndexMetadataPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .derived_coverage, null);
             },
             .derived_coverage => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.derivedCoverageOutcomePrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .finalization, null);
             },
             .graph_global_contenders => {
                 const index_name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
                 defer self.alloc.free(index_name);
                 const prefix = try internal_keys.graphGlobalEdgeContenderIndexPrefixAlloc(self.alloc, index_name);
                 defer self.alloc.free(prefix);
-                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata);
+                return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, .dense_metadata, raw);
             },
             .algebraic_canonical_facts => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .facts, .algebraic_canonical_tuples),
             .algebraic_canonical_tuples => return try self.drainGeneratedArtifactCleanupAlgebraicPage(store, key, record, .canonical, .tuples, .algebraic_canonical_dictionary),
@@ -15586,6 +15665,7 @@ pub const IndexManager = struct {
         defer if (upper_owned) |upper| self.alloc.free(upper);
         const graph_index_name = if (cleanup_graph) try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key) else null;
         defer if (graph_index_name) |name| self.alloc.free(name);
+        const authority_before_scan = if (graph_index_name) |name| try store.graphReclamationAuthorityBeforeScan(name, key) else null;
 
         const ScanState = struct {
             manager: *IndexManager,
@@ -15613,11 +15693,7 @@ pub const IndexManager = struct {
                 }
                 if (!should_delete) should_delete = cleanupRecordMatchesEmbedding(state.record, candidate);
                 if (!should_delete) if (state.graph_index_name) |index_name| {
-                    should_delete = internal_keys.matchesGraphEdgeIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphRetirementIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphAssetStateIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphEdgeContenderIndexName(candidate, index_name) or
-                        internal_keys.matchesGraphGlobalEdgeContenderIndexName(candidate, index_name);
+                    should_delete = internal_keys.matchesGraphArtifactIndexName(candidate, index_name);
                 };
                 if (should_delete) try state.deletes.append(state.manager.alloc, try state.manager.alloc.dupe(u8, candidate));
 
@@ -15649,19 +15725,14 @@ pub const IndexManager = struct {
         try delete_keys.ensureTotalCapacity(self.alloc, state.deletes.items.len + 1);
         for (state.deletes.items) |delete_key| delete_keys.appendAssumeCapacity(delete_key);
 
-        if (state.stopped) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, state.last_key.?);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys.items);
-            return .{ .found = true, .completed = false };
-        }
-
-        const next_phase: GeneratedArtifactCleanupPhase = if (cleanup_graph) .graph_global_contenders else .dense_metadata;
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_phase: GeneratedArtifactCleanupPhase = if (state.stopped) record.phase else if (cleanup_graph) .graph_global_contenders else .dense_metadata;
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, state.last_key);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys.items);
+        if (cleanup_graph) {
+            try store.reclaimGraphIndexPage(key, raw, authority_before_scan, next_value, delete_keys.items);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys.items);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15672,7 +15743,13 @@ pub const IndexManager = struct {
         record: GeneratedArtifactCleanupRecord,
         prefix: []const u8,
         next_phase: GeneratedArtifactCleanupPhase,
+        graph_tombstone: ?[]const u8,
     ) !GeneratedArtifactCleanupDrainResult {
+        const authority_before_scan = if (graph_tombstone != null) authority: {
+            const name = try internal_keys.indexArtifactCleanupNameAlloc(self.alloc, key);
+            defer self.alloc.free(name);
+            break :authority try store.graphReclamationAuthorityBeforeScan(name, key);
+        } else null;
         const rows = try store.scanPrefixPage(
             self.alloc,
             prefix,
@@ -15685,22 +15762,18 @@ pub const IndexManager = struct {
         defer self.alloc.free(delete_keys);
         for (rows, 0..) |row, i| delete_keys[i] = row.key;
 
-        if (rows.len == generated_artifact_cleanup_scan_limit) {
-            const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(record.phase, record, rows[rows.len - 1].key);
-            defer self.alloc.free(next_value);
-            const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-            try store.putBatch(&writes, delete_keys);
-            return .{ .found = true, .completed = false };
-        }
-
-        if (next_phase == .finalization) {
+        const cursor = if (rows.len == generated_artifact_cleanup_scan_limit) rows[rows.len - 1].key else null;
+        if (cursor == null and next_phase == .finalization) {
             if (delete_keys.len != 0) try store.putBatch(&.{}, delete_keys);
             return .{ .found = true, .completed = true };
         }
-        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(next_phase, record, null);
+        const next_value = try self.encodeGeneratedArtifactCleanupRecordFromDecoded(if (cursor != null) record.phase else next_phase, record, cursor);
         defer self.alloc.free(next_value);
-        const writes = [_]docstore_mod.KVPair{.{ .key = key, .value = next_value }};
-        try store.putBatch(&writes, delete_keys);
+        if (graph_tombstone) |expected| {
+            try store.reclaimGraphIndexPage(key, expected, authority_before_scan, next_value, delete_keys);
+        } else {
+            try store.putBatch(&.{.{ .key = key, .value = next_value }}, delete_keys);
+        }
         return .{ .found = true, .completed = false };
     }
 
@@ -15752,7 +15825,7 @@ pub const IndexManager = struct {
         defer self.alloc.free(storage_namespace);
         const prefix = try self.algebraicCleanupPrefixAlloc(storage_namespace, family);
         defer self.alloc.free(prefix);
-        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase);
+        return try self.drainGeneratedArtifactCleanupMetadataPage(store, key, record, prefix, next_phase, null);
     }
 
     pub fn drainGeneratedArtifactCleanupOutboxPage(self: *IndexManager, store: anytype) !GeneratedArtifactCleanupDrainResult {
@@ -18788,7 +18861,18 @@ pub const IndexManager = struct {
         return true;
     }
 
-    /// Leader only: plans the next record of every replicated LEANN index.
+    pub fn needsReplicatedLeannPlan(self: *IndexManager) bool {
+        if (!self.leann_replication) return false;
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.dense_indexes.items) |*entry| {
+            const store = entry.index.leann orelse continue;
+            if (self.leann_range_pending.load(.acquire) or store.needsReplicatedPlan()) return true;
+        }
+        return false;
+    }
+
+    /// Owner only: plans the next record of every replicated LEANN index.
     /// Each index has at most one record in flight; it is re-planned if the
     /// proposal is lost or the log skips it.
     pub fn planLeannRecords(self: *IndexManager, alloc: Allocator) ![]LeannProposal {
@@ -26272,7 +26356,7 @@ pub const IndexManager = struct {
                 var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
                 var graph_cfg_moved = false;
                 errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
-                try self.requireGraphAdmission(store, cfg, graph_cfg);
+                const sealed_donor = try self.requireGraphAdmission(store, cfg, graph_cfg, true);
                 // Fence legacy writers before backfill or any prepared source
                 // can publish the new private expiry accelerator namespace.
                 if (!read_only and graph_cfg.ttl_duration_ns != 0)
@@ -26383,7 +26467,7 @@ pub const IndexManager = struct {
                 }
 
                 if (graphEntryHasContributors(&entry) and !try entry.index.contributionOrderingReady()) {
-                    if (read_only) return error.GraphContributorMigrationRequired;
+                    if (read_only or sealed_donor) return error.GraphContributorMigrationRequired;
                     const ordering_started_ns = nowNs();
                     if (ordered_graph_generation) {
                         try entry.index.publishContributionOrderingReady();
@@ -26454,8 +26538,9 @@ pub const IndexManager = struct {
 
     /// The caller holds catalog_mutex from before opening txn through commit
     /// and publication of the returned reader/envelope stamp.
-    pub fn alignRowDerivedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
-        if (self.count() != configs.len or self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
+    pub fn alignLoadedArtifactCatalogNoLock(self: *IndexManager, txn: anytype, expected: @import("../artifact_inventory.zig").Catalogs, configs: []const types.IndexConfig) !CatalogReaderStamp {
+        const supported_count = self.text_indexes.items.len + self.dense_indexes.items.len + self.sparse_indexes.items.len + self.graph_indexes.items.len;
+        if (self.count() != configs.len or supported_count != configs.len or self.resolvers.items.len != 0 or self.failed_index_loads.count() != 0) return error.ArtifactCatalogDrift;
         const desired_encoding: resolver_catalog.CatalogEncoding = if (expected.resolvers.len == 0)
             .{ .minimum_reader_version = 1, .projection_dictionary = false }
         else
@@ -26473,7 +26558,7 @@ pub const IndexManager = struct {
             error.NotFound => null,
             else => return err,
         };
-        // Row-only reconciliation does not own private graph reservations.
+        // Catalog alignment does not own private graph reservations.
         if (reservation != null) return error.ArtifactCatalogDrift;
         if (expected.resolvers.len == 0) {
             if (self.retired_resolvers.items.len != 0) return error.ArtifactCatalogDrift;
@@ -26506,7 +26591,7 @@ pub const IndexManager = struct {
         // Validate every generation before changing even the in-memory order.
         for (configs) |config| {
             var matched = false;
-            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items }) |entries| {
+            inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items, self.graph_indexes.items }) |entries| {
                 for (entries) |entry| {
                     if (config.kind == entry.config.kind and std.mem.eql(u8, config.name, entry.config.name) and coverageGenerationForConfig(config) == coverageGenerationForConfig(entry.config) and std.mem.eql(u8, config.config_json, entry.config.config_json)) matched = true;
                 }
@@ -26514,7 +26599,7 @@ pub const IndexManager = struct {
             if (!matched) return error.ArtifactCatalogDrift;
         }
         if (reader_version != current_reader) try txn.put(resolver_catalog.minimum_reader_key, try resolver_catalog.readerVersionBytes(reader_version));
-        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector }) |entries, kind| {
+        inline for (.{ &self.text_indexes, &self.dense_indexes, &self.sparse_indexes, &self.graph_indexes }, .{ types.IndexKind.full_text, types.IndexKind.dense_vector, types.IndexKind.sparse_vector, types.IndexKind.graph }) |entries, kind| {
             var i: usize = 0;
             for (configs) |config| {
                 if (config.kind != kind) continue;
@@ -27145,6 +27230,17 @@ pub const IndexManager = struct {
     }
 
     const CatalogReaderStamp = struct { reader: u32, format: u32, projection_dictionary: bool };
+
+    /// Read the envelope staged by an ordered writer before it commits.
+    pub fn readCatalogReaderStamp(self: *IndexManager, txn: anytype) !CatalogReaderStamp {
+        const reader = try resolver_catalog.readMinimumReaderVersion(txn, resolver_catalog.supported_reader_version);
+        const data = txn.get(resolver_catalog_key) catch |err| switch (err) {
+            error.NotFound => return .{ .reader = reader, .format = 1, .projection_dictionary = false },
+            else => return err,
+        };
+        const encoding = try resolver_catalog.catalogEncoding(self.alloc, data);
+        return .{ .reader = @max(reader, encoding.minimum_reader_version), .format = encoding.minimum_reader_version, .projection_dictionary = encoding.projection_dictionary };
+    }
 
     /// Publish only after durability, while retaining the catalog publication fence.
     pub fn publishCatalogReaderStamp(self: *IndexManager, stamp: CatalogReaderStamp) void {
@@ -39819,10 +39915,26 @@ pub const TextArtifactConsumer = struct {
 
 /// Configurations reconstructible from the local committed document store.
 pub fn isReplicaLocalIndex(alloc: Allocator, config: types.IndexConfig) !bool {
-    if (config.kind != .full_text) return false;
-    const text = try parseTextConfig(alloc, config.config_json);
-    defer text.deinit(alloc);
-    return text.source_artifact_name == null and text.source_artifact_names.len == 0;
+    return switch (config.kind) {
+        .full_text => blk: {
+            const text = try parseTextConfig(alloc, config.config_json);
+            defer text.deinit(alloc);
+            break :blk text.source_artifact_name == null and text.source_artifact_names.len == 0;
+        },
+        .algebraic => blk: {
+            var parsed = try std.json.parseFromSlice(algebraic_mod.index.Config, alloc, config.config_json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const algebraic = parsed.value;
+            // A schema-derived path index can be rebuilt from committed rows.
+            // Materializations and adaptive changes have separate ownership.
+            break :blk algebraic.version == 2 and
+                algebraic.table.len != 0 and algebraic.capability_fingerprint.len != 0 and
+                algebraic.joins.len == 0 and algebraic.materializations.len == 0 and
+                algebraic.hll_cardinalities.len == 0 and
+                !algebraic.adaptive.lazy_materialization and !algebraic.adaptive.dematerialization;
+        },
+        else => false,
+    };
 }
 
 fn parseTextConfig(alloc: Allocator, raw: []const u8) !TextConfig {
@@ -49691,7 +49803,7 @@ test "generated artifact cleanup upgrades v2 debt without losing its cursor or o
     }
 }
 
-test "graph retirement durably removes edge artifacts and source state before same-name recreation" {
+test "graph retirement waits for ordered withdrawal before reclaiming artifacts and allowing recreation" {
     const alloc = std.testing.allocator;
     var path_buf: [256]u8 = undefined;
     const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-artifact-remove-outbox");
@@ -49746,8 +49858,67 @@ test "graph retirement durably removes edge artifacts and source state before sa
         .{ .key = unrelated_global_contender_key, .value = "other-global-contender" },
     }, &.{});
 
+    const inventory = @import("../artifact_inventory.zig");
+    const ordered = struct {
+        fn install(a: std.mem.Allocator, s: *docstore_mod.DocStore, previous: ?inventory.Binding) !inventory.Binding {
+            const namespace: [24]u8 = @splat(1);
+            var txn = try s.beginWriteTxn();
+            errdefer txn.abort();
+            try @import("../../source_authority.zig").bind(&txn, .raft, namespace);
+            var catalogs = try inventory.copyCatalogs(a, &txn);
+            defer catalogs.deinit(a);
+            const command = try inventory.desiredCommand(a, &txn, namespace, catalogs, .{
+                .ordered = previous,
+                .applied_index = 0,
+                .local = try inventory.local(&txn),
+                .ready = false,
+            }, 16);
+            try inventory.stageOrdered(a, &txn, command, command.binding.epoch);
+            try txn.commit();
+            return command.binding;
+        }
+    };
+    const active = try ordered.install(alloc, &store, null);
     try std.testing.expect(try manager.remove(&store, cfg.name));
     try std.testing.expectError(error.IndexArtifactCleanupPending, manager.addManaged(&store, cfg, null));
+    try std.testing.expectError(error.IndexArtifactCleanupPending, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, store.delete(edge_key));
+    const withdrawn = try ordered.install(alloc, &store, active);
+    // A follower can receive the successor immediately after withdrawal,
+    // before its first retirement page. Reusing the name at that point
+    // would strand the tombstone under the new publication authority.
+    var successor = cfg;
+    successor.coverage_generation = removed_generation + 1;
+    const encoded = try catalogWithGraphDeclaration(alloc, "", successor);
+    defer alloc.free(encoded);
+    const next = next: {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        const command = try inventory.desiredCommand(alloc, &txn, @splat(1), .{ .indexes = encoded }, .{
+            .ordered = withdrawn,
+            .applied_index = withdrawn.epoch,
+            .local = try inventory.local(&txn),
+            .ready = false,
+        }, 16);
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, command)) != null);
+        break :next command;
+    };
+    const retained = @import("../../retained_effects.zig");
+    const pin: [32]u8 = @splat(2);
+    try store.put(&internal_keys.identity_namespace_key, &@as(retained.Namespace, @splat(1)));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try retained.admitWithArtifactCapabilities(&txn, @splat(1), 1, pin, retained.default_limit, true, true, true);
+        try txn.commit();
+    }
+    try std.testing.expectError(error.RetainedEffectsFenceMismatch, manager.drainGeneratedArtifactCleanupOutboxPage(&store));
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try retained.release(&txn, @splat(1), 1, pin);
+        try txn.commit();
+    }
     while (true) {
         var result = try manager.drainGeneratedArtifactCleanupOutboxPage(&store);
         defer result.deinit();
@@ -49772,6 +49943,11 @@ test "graph retirement durably removes edge artifacts and source state before sa
     const unrelated_global_contender = try store.get(alloc, unrelated_global_contender_key);
     defer alloc.free(unrelated_global_contender);
     try std.testing.expectEqualStrings("other-global-contender", unrelated_global_contender);
+    {
+        var txn = try store.beginWriteTxn();
+        defer txn.abort();
+        try std.testing.expect((try inventory.pendingGraphRetirement(alloc, &txn, next)) == null);
+    }
     try manager.addManaged(&store, cfg, null);
 }
 

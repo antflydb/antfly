@@ -24,9 +24,30 @@ const publisher = local.system_catalog_logical_replication_publisher;
 const attestation = @import("../metadata/store_root_attestation.zig");
 const signing = local.storage_db_root_signing_identity;
 const A = std.mem.Allocator;
-pub const ObservationProof = attestation.ProofFor("antfly/logical-capture-observation/signature/v1\x00", "antfly/logical-capture-observation/accepted/v1\x00");
-pub const GuardProof = attestation.ProofFor("antfly/logical-capture-owner/signature/v1\x00", "antfly/logical-capture-owner/accepted/v1\x00");
-pub const CapacityProof = attestation.ProofFor("antfly/logical-capture-capacity/signature/v1\x00", "antfly/logical-capture-capacity/accepted/v1\x00");
+const FrozenProof = local.storage_read_consistency.ReadSafetyBarrier.FrozenProof;
+const Position = local.storage_db_receipt_position.Position;
+
+fn requireCompleted(proof: anytype, completed: FrozenProof, position: ?Position) !void {
+    if (completed.native != null) return error.InvalidLogicalCaptureControl;
+    if (proof.quepaxa_prefix) |signed| {
+        const cut = completed.quepaxa orelse return error.InvalidLogicalCaptureControl;
+        if (completed.incarnation != 0 or completed.term != 0 or completed.applied_index != signed.index or
+            cut.configuration != signed.configuration or !std.mem.eql(u8, &cut.incarnation, &signed.incarnation) or
+            !std.mem.eql(u8, &cut.prefix, &signed.hash)) return error.InvalidLogicalCaptureControl;
+        if (position) |entry| if (!signed.covers(entry)) return error.InvalidLogicalCaptureControl;
+        return;
+    }
+    if (completed.quepaxa != null or completed.incarnation == 0 or completed.term == 0 or completed.applied_index == 0)
+        return error.InvalidLogicalCaptureControl;
+    if (position) |entry| {
+        if (entry != .raft or completed.term < entry.raft.term or completed.applied_index < entry.raft.index)
+            return error.InvalidLogicalCaptureControl;
+    }
+}
+
+pub const ObservationProof = attestation.OrderedProofFor("antfly/logical-capture-observation/signature/v1\x00", "antfly/logical-capture-observation/accepted/v1\x00");
+pub const GuardProof = attestation.OrderedProofFor("antfly/logical-capture-owner/signature/v1\x00", "antfly/logical-capture-owner/accepted/v1\x00");
+pub const CapacityProof = attestation.OrderedProofFor("antfly/logical-capture-capacity/signature/v1\x00", "antfly/logical-capture-capacity/accepted/v1\x00");
 pub const CapacityReceipt = struct {
     value: local.system_catalog_logical_replication_capacity.Observation,
     completed: local.storage_read_consistency.ReadSafetyBarrier.FrozenProof,
@@ -39,9 +60,8 @@ pub const CapacityReceipt = struct {
     pub fn validate(self: @This(), a: A) !void {
         try self.value.validate();
         try requireImage(self.proof, self.value.namespace, self.value.physical_root_incarnation, self.value.position, self.value.owner.metadata_incarnation);
-        if (self.proof.native_pin != null or self.value.position != .raft or self.completed.native != null or self.completed.incarnation == 0 or
-            self.completed.term < self.value.position.raft.term or self.completed.applied_index < self.value.position.raft.index)
-            return error.InvalidLogicalCaptureControl;
+        if (self.proof.native_pin != null) return error.InvalidLogicalCaptureControl;
+        try requireCompleted(self.proof, self.completed, self.value.position);
         try self.proof.verify(try self.logicalDigest(a));
     }
 
@@ -57,7 +77,7 @@ pub const CapacityReceipt = struct {
     }
 };
 
-pub const OutboxProof = attestation.ProofFor("antfly/logical-capture-outbox/signature/v1\x00", "antfly/logical-capture-outbox/accepted/v1\x00");
+pub const OutboxProof = attestation.OrderedProofFor("antfly/logical-capture-outbox/signature/v1\x00", "antfly/logical-capture-outbox/accepted/v1\x00");
 fn requireImage(proof: anytype, namespace: local.storage_db_doc_identity.Namespace, root: u128, position: local.storage_db_receipt_position.Position, incarnation: [32]u8) !void {
     try position.requireNamespace(namespace);
     if (!std.mem.eql(u8, &proof.identity.metadata_incarnation, &incarnation) or root == 0 or
@@ -71,6 +91,7 @@ fn requireImage(proof: anytype, namespace: local.storage_db_doc_identity.Namespa
         };
         try native.validate(incarnation);
     }
+    if (proof.quepaxa_prefix) |cut| if (!cut.covers(position)) return error.InvalidLogicalCaptureControl;
     if (proof.native_pin) |pin| {
         try pin.validate();
         if (pin.physical_root_incarnation != root or pin.table_id != namespace.table_id or pin.shard_id != namespace.shard_id or pin.range_id != namespace.range_id) return error.InvalidLogicalCaptureControl;
@@ -121,7 +142,7 @@ pub const OutboxReceipt = struct {
     }
 };
 
-pub const TerminalProof = attestation.ProofFor("antfly/logical-capture-terminal/signature/v1\x00", "antfly/logical-capture-terminal/accepted/v1\x00");
+pub const TerminalProof = attestation.OrderedProofFor("antfly/logical-capture-terminal/signature/v1\x00", "antfly/logical-capture-terminal/accepted/v1\x00");
 
 pub const TerminalReceipt = struct {
     value: publisher.OrderedTerminal,
@@ -137,9 +158,8 @@ pub const TerminalReceipt = struct {
         const reference = self.value.capture_ref;
         const cut = self.value.position;
         try requireImage(self.proof, reference.namespace, reference.physical_root_incarnation, .{ .raft = cut }, reference.owner.metadata_incarnation);
-        if (self.proof.native_pin != null or self.completed.native != null or self.completed.incarnation == 0 or
-            self.completed.term < cut.term or self.completed.applied_index < cut.index)
-            return error.InvalidLogicalCaptureControl;
+        if (self.proof.native_pin != null) return error.InvalidLogicalCaptureControl;
+        try requireCompleted(self.proof, self.completed, .{ .raft = cut });
         try self.proof.verify(try self.logicalDigest(a));
     }
 
@@ -155,7 +175,7 @@ pub const TerminalReceipt = struct {
     }
 };
 
-pub const AbortFenceProof = attestation.ProofFor("antfly/logical-capture-abort-fence/signature/v1\x00", "antfly/logical-capture-abort-fence/accepted/v1\x00");
+pub const AbortFenceProof = attestation.OrderedProofFor("antfly/logical-capture-abort-fence/signature/v1\x00", "antfly/logical-capture-abort-fence/accepted/v1\x00");
 
 pub const AbortFenceReceipt = struct {
     value: local.system_catalog_logical_replication_capacity.AbortAbsence,
@@ -170,9 +190,8 @@ pub const AbortFenceReceipt = struct {
         try self.value.validate();
         const cut = self.value.position;
         try requireImage(self.proof, self.value.namespace, self.value.physical_root_incarnation, .{ .raft = cut }, self.value.owner.metadata_incarnation);
-        if (self.proof.native_pin != null or self.completed.native != null or self.completed.incarnation == 0 or
-            self.completed.term < cut.term or self.completed.applied_index < cut.index)
-            return error.InvalidLogicalCaptureControl;
+        if (self.proof.native_pin != null) return error.InvalidLogicalCaptureControl;
+        try requireCompleted(self.proof, self.completed, .{ .raft = cut });
         try self.proof.verify(try self.logicalDigest(a));
     }
 
@@ -190,7 +209,7 @@ pub const AbortFenceReceipt = struct {
 
 pub const TerminalResult = union(enum) { captured: TerminalReceipt, absent: AbortFenceReceipt };
 
-pub const CollectionProof = attestation.ProofFor("antfly/logical-collection/signature/v1\x00", "antfly/logical-collection/accepted/v1\x00");
+pub const CollectionProof = attestation.OrderedProofFor("antfly/logical-collection/signature/v1\x00", "antfly/logical-collection/accepted/v1\x00");
 pub const CollectionReceipt = struct {
     permission: publisher.GcPermission,
     value: publisher.GcObservation,
@@ -205,9 +224,8 @@ pub const CollectionReceipt = struct {
         try self.value.require(self.permission, a);
         const reference = self.permission.debt.reference;
         try requireImage(self.proof, reference.namespace, self.value.physical_root_incarnation, self.value.position, self.permission.realm.incarnation);
-        if (self.proof.native_pin != null or self.completed.native != null or self.completed.incarnation == 0 or self.value.position != .raft or
-            self.completed.term < self.value.position.raft.term or self.completed.applied_index < self.value.position.raft.index)
-            return error.InvalidLogicalCaptureControl;
+        if (self.proof.native_pin != null) return error.InvalidLogicalCaptureControl;
+        try requireCompleted(self.proof, self.completed, self.value.position);
         try self.proof.verify(try self.logicalDigest(a));
     }
 
@@ -254,9 +272,8 @@ pub const ObservationReceipt = struct {
             try requireImage(self.proof, request.namespace, self.value.physical_root_incarnation, position, request.scope.realm.incarnation);
         } else if (self.completed == null) return error.InvalidLogicalCaptureControl;
         if (self.completed) |prefix| {
-            if (prefix.native != null or prefix.incarnation == 0 or prefix.term == 0 or prefix.applied_index == 0) return error.InvalidLogicalCaptureControl;
-            if (self.value.position) |position| if (position != .raft or prefix.term < position.raft.term or prefix.applied_index < position.raft.index) return error.InvalidLogicalCaptureControl;
-        }
+            try requireCompleted(self.proof, prefix, self.value.position);
+        } else if (self.proof.quepaxa_prefix != null) return error.InvalidLogicalCaptureControl;
         try self.proof.verify(try self.logicalDigest(a));
     }
     pub fn sign(self: @This(), root: signing.State, a: A) !@This() {
@@ -381,6 +398,21 @@ test "SQL logical replication capture receipts bind exact owner images and contr
         .proof = .{ .identity = owner, .reporter_incarnation = 1, .authority = .{ .raft = 18 }, .root_generation = 1, .signature = undefined },
     }).sign(root, a);
     try terminal.validate(a);
+    const cut: attestation.QuePaxaPrefix = .{ .incarnation = incarnation, .configuration = 4, .index = 12, .hash = @splat(73) };
+    var ordered_terminal = terminal;
+    ordered_terminal.proof.quepaxa_prefix = cut;
+    ordered_terminal.completed = cut.completed();
+    ordered_terminal = try ordered_terminal.sign(root, a);
+    try ordered_terminal.validate(a);
+    var substituted_prefix = ordered_terminal;
+    substituted_prefix.completed.quepaxa.?.prefix[0] ^= 1;
+    try std.testing.expectError(error.InvalidLogicalCaptureControl, substituted_prefix.validate(a));
+    substituted_prefix = ordered_terminal;
+    substituted_prefix.proof.quepaxa_prefix = null;
+    try std.testing.expectError(error.InvalidLogicalCaptureControl, substituted_prefix.validate(a));
+    substituted_prefix = ordered_terminal;
+    substituted_prefix.value.position.index += 1;
+    try std.testing.expectError(error.InvalidLogicalCaptureControl, substituted_prefix.validate(a));
     var changed_terminal = terminal;
     changed_terminal.value.status = .aborted;
     try std.testing.expectError(error.InvalidGenerationPublication, changed_terminal.validate(a));

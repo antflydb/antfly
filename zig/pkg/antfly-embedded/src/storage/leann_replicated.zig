@@ -545,10 +545,18 @@ pub const ReplicatedState = struct {
         return .{ .record = record };
     }
 
+    pub fn needsPlan(self: *const ReplicatedState) bool {
+        return self.dirty.count() != 0 or (self.opts.transient and self.covered.count() != 0) or self.needsRebuild();
+    }
+
+    fn needsRebuild(self: *const ReplicatedState) bool {
+        const index = self.replica.index orelse return false;
+        return index.deletedFraction() >= self.opts.rebuild_deleted_fraction or
+            self.replica.version >= self.opts.checkpoint_records;
+    }
+
     fn planRebuildIfNeeded(self: *ReplicatedState, alloc: Allocator) !?Planned {
-        const index = self.replica.index orelse return null;
-        if (index.deletedFraction() < self.opts.rebuild_deleted_fraction and
-            self.replica.version < self.opts.checkpoint_records) return null;
+        if (!self.needsRebuild()) return null;
         const planned = (if (self.opts.transient)
             self.replica.planRebuildFromCodes(alloc)
         else blk: {

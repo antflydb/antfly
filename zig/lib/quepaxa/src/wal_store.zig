@@ -39,6 +39,15 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
         images: std.AutoHashMapUnmanaged(SlotId, Image) = .{},
         last_lsn: u64 = 0,
         poisoned: bool = false,
+        // Only a failed write for lack of space can trigger automatic
+        // reopening. Read corruption and other I/O faults require diagnosis.
+        disk_full_bytes: ?usize = null,
+        disk_full_free_bytes: ?u64 = null,
+        capacity_observer: ?struct {
+            ptr: *anyopaque,
+            freeBytes: *const fn (*anyopaque) ?u64,
+        } = null,
+        batch_unsupported: bool = false,
 
         pub fn open(a: std.mem.Allocator, wal: *Wal, node: u64) !Self {
             var self: Self = .{ .a = a, .wal = wal, .node = node };
@@ -139,6 +148,41 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             return lsn;
         }
 
+        /// Keep both records in replay order and use one durable append when
+        /// the WAL supports a synced pair.
+        pub fn appendFramePair(self: *Self, first: []const u8, second: []const u8) !u64 {
+            return self.appendFrames(&.{ first, second });
+        }
+
+        /// A history page contains existing logical records. A storage
+        /// owner predating grouped appends can write the same records in pairs.
+        pub fn appendHistoryFrames(self: *Self, frames: []const []const u8) !void {
+            if (frames.len <= 3) {
+                _ = try self.appendFrames(frames);
+                return;
+            }
+            if (self.poisoned) return error.RecoveryRequired;
+            if (@hasDecl(Wal, "appendSyncedEntries") and !self.batch_unsupported) {
+                const expected = try std.math.add(u64, self.last_lsn, 1);
+                const last = try std.math.add(u64, self.last_lsn, frames.len);
+                errdefer self.poisoned = true;
+                if (self.wal.appendSyncedEntries(frames)) |assigned| {
+                    if (assigned != expected) return error.WrongLogSequence;
+                    self.last_lsn = last;
+                    return;
+                } else |err| switch (@as(anyerror, err)) {
+                    error.SyncedBatchUnsupported => self.batch_unsupported = true,
+                    else => {
+                        self.noteDiskFull(err, frames);
+                        return err;
+                    },
+                }
+            }
+            var rest = frames;
+            while (rest.len >= 2) : (rest = rest[2..]) _ = try self.appendFramePair(rest[0], rest[1]);
+            if (rest.len != 0) _ = try self.appendFrame(rest[0]);
+        }
+
         // Consecutive logical frames retain their original replay order.
         fn appendFrames(self: *Self, frames: []const []const u8) !u64 {
             if (frames.len == 1) return self.appendFrame(frames[0]);
@@ -146,13 +190,17 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             const expected = try std.math.add(u64, self.last_lsn, 1);
             const last = try std.math.add(u64, self.last_lsn, frames.len);
             errdefer self.poisoned = true;
-            const assigned = if (@hasDecl(Wal, "appendSyncedTriple") and frames.len == 3)
-                try self.wal.appendSyncedTriple(frames[0], frames[1], frames[2])
+            const persisted = if (@hasDecl(Wal, "appendSyncedTriple") and frames.len == 3)
+                self.wal.appendSyncedTriple(frames[0], frames[1], frames[2])
             else if (@hasDecl(Wal, "appendSyncedPair") and frames.len == 2)
-                try self.wal.appendSyncedPair(frames[0], frames[1])
+                self.wal.appendSyncedPair(frames[0], frames[1])
             else {
                 for (frames) |frame| _ = try self.appendFrame(frame);
                 return expected;
+            };
+            const assigned = persisted catch |err| {
+                self.noteDiskFull(err, frames);
+                return err;
             };
             if (assigned != expected) return error.WrongLogSequence;
             self.last_lsn = last;
@@ -168,17 +216,37 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             // appendSynced covers both the bytes and their replay position.
             // Older adapters require an explicit barrier before any reply.
             const synced_append = @hasDecl(Wal, "appendSynced");
-            const lsn = if (synced_append) try self.wal.appendSynced(frame) else try self.wal.append(frame);
+            const persisted = if (synced_append) self.wal.appendSynced(frame) else self.wal.append(frame);
+            const lsn = persisted catch |err| {
+                self.noteDiskFull(err, &.{frame});
+                return err;
+            };
             if (lsn != expected) return error.WrongLogSequence;
-            if (!synced_append) try self.wal.sync(true);
+            if (!synced_append) self.wal.sync(true) catch |err| {
+                self.noteDiskFull(err, &.{frame});
+                return err;
+            };
             self.last_lsn = expected;
             return expected;
+        }
+
+        fn noteDiskFull(self: *Self, err: anyerror, frames: []const []const u8) void {
+            if (err != error.NoSpaceLeft) return;
+            var bytes_needed: usize = 0;
+            for (frames) |frame| bytes_needed +|= frame.len;
+            self.disk_full_bytes = bytes_needed;
+            if (self.capacity_observer) |observer| self.disk_full_free_bytes = observer.freeBytes(observer.ptr);
         }
 
         pub fn replay(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
             const event = try self.decode(data);
             const image = self.images.get(event.slot) orelse Image{};
             try self.images.put(self.a, event.slot, try apply(image, event));
+            return .{ .slot = event.slot, .value = event.proposal.value };
+        }
+
+        pub fn recorderFrame(self: *Self, data: []const u8) !struct { slot: SlotId, value: Value } {
+            const event = try self.decode(data);
             return .{ .slot = event.slot, .value = event.proposal.value };
         }
 
@@ -203,4 +271,51 @@ pub fn WalStore(comptime Value: type, comptime voters: usize, comptime Wal: type
             };
         }
     };
+}
+
+test "history WAL fallback preserves order and fences ambiguous batch failures" {
+    const a = std.testing.allocator;
+    const LegacyWal = struct {
+        memory: protocol.testing.MemoryWal = .{ .allocator = a },
+        attempts: usize = 0,
+        failure: anyerror = error.SyncedBatchUnsupported,
+
+        pub fn appendSyncedEntries(self: *@This(), _: []const []const u8) !u64 {
+            self.attempts += 1;
+            return self.failure;
+        }
+
+        pub fn appendSynced(self: *@This(), frame: []const u8) !u64 {
+            return self.memory.append(frame);
+        }
+    };
+    const Store = WalStore(u256, 3, LegacyWal);
+    var legacy: LegacyWal = .{};
+    defer legacy.memory.deinit();
+    var store: Store = .{ .a = a, .wal = &legacy, .node = 1 };
+    defer store.deinit();
+    try store.appendHistoryFrames(&.{ "one", "two", "three", "four" });
+    try store.appendHistoryFrames(&.{ "five", "six", "seven", "eight" });
+    try std.testing.expectEqual(1, legacy.attempts);
+    try std.testing.expectEqual(8, store.last_lsn);
+    for ([_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight" }, legacy.memory.rows.items) |expected, frame|
+        try std.testing.expectEqualStrings(expected, frame);
+
+    var failing: LegacyWal = .{ .failure = error.SyncFailure };
+    defer failing.memory.deinit();
+    var poisoned: Store = .{ .a = a, .wal = &failing, .node = 1 };
+    defer poisoned.deinit();
+    const frames: []const []const u8 = &.{ "one", "two", "three", "four" };
+    try std.testing.expectError(error.SyncFailure, poisoned.appendHistoryFrames(frames));
+    try std.testing.expectError(error.RecoveryRequired, poisoned.appendHistoryFrames(frames));
+    try std.testing.expectEqual(1, failing.attempts);
+    try std.testing.expectEqual(0, failing.memory.rows.items.len);
+    try std.testing.expectEqual(null, poisoned.disk_full_bytes);
+
+    failing.failure = error.NoSpaceLeft;
+    var exhausted: Store = .{ .a = a, .wal = &failing, .node = 1 };
+    defer exhausted.deinit();
+    try std.testing.expectError(error.NoSpaceLeft, exhausted.appendHistoryFrames(frames));
+    try std.testing.expectError(error.RecoveryRequired, exhausted.appendFrame("later"));
+    try std.testing.expectEqual(@as(?usize, 15), exhausted.disk_full_bytes);
 }

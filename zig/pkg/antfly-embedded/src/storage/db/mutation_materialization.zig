@@ -6402,7 +6402,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 selected_artifacts: *std.StringHashMapUnmanaged(void),
 
                 fn visit(raw: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
-                    _ = value;
                     const ctx: *@This() = @ptrCast(@alignCast(raw orelse return error.InvalidArgument));
                     const is_artifact = std.mem.startsWith(u8, key, ctx.artifact_prefix);
                     // Fulfilled rerun targets remain document-owned metadata.
@@ -6410,8 +6409,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     // a fresh generation and tombstone completion can settle.
                     const is_reprocess_intent = key.len > ctx.document_prefix_len and
                         (key[ctx.document_prefix_len] == internal_keys.asset_reprocess_intent_kind or
+                            @import("artifact_reprocess_intent.zig").isDocumentReceipt(key, value) or
                             key[ctx.document_prefix_len] == internal_keys.embedding_reprocess_intent_kind);
-                    if (!is_artifact and !is_reprocess_intent and
+                    // Graph retirements share a historical kind byte with the
+                    // reverse index of an extraction. Only the generation
+                    // collector can delete that index alongside its state.
+                    if (!is_artifact and !is_reprocess_intent and !internal_keys.isGraphRetirementKey(key) and
                         !std.mem.startsWith(u8, key, ctx.asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_asset_state_prefix) and
                         !std.mem.startsWith(u8, key, ctx.graph_edge_contender_prefix) and
@@ -6444,9 +6447,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .selected_artifacts = selected_artifacts,
             };
             try store.scanWithContext(document_prefix, upper orelse "", .{}, &scan_context, ScanContext.visit);
-            const retired_prefix = try internal_keys.graphRetirementPrefixAlloc(alloc, doc_key);
-            defer alloc.free(retired_prefix);
-            try collectDeleteKeysForPrefix(alloc, store, retired_prefix, delete_keys, owned_delete_keys, null);
 
             // Standalone witnesses retain a per-document prefix, using a digest
             // for oversized IDs. Retire every policy generation beside the
@@ -13903,6 +13903,101 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             generation_error: []const u8,
         ) !void {
             return recordArtifactRepairIssueContextDetailedGuarded(ctx, artifact_kind, index_name, doc_key, parent_doc_key, unit_id, index_source_artifact_name, source_artifact_name, artifact_name, artifact_key, chunk_id, sequence, reason, generation_attempts, generation_error, null);
+        }
+
+        /// Called with the apply and repair locks held. The publication's arena
+        /// owns the staged bytes through the guarded commit. All consumers of
+        /// one root share one completion fence and one generation counter.
+        pub fn stageExtractionRepair(
+            a: Allocator,
+            ctx: *const AsyncContext,
+            consumers: []const []const u8,
+            root: []const u8,
+            document: []const u8,
+            producer: []const u8,
+            manifest: []const u8,
+            sequence: u64,
+            timestamp: u64,
+            writes: *std.ArrayListUnmanaged(docstore_mod.KVPair),
+            deletes: *std.ArrayListUnmanaged([]const u8),
+        ) !void {
+            const extraction = @import("enrichment/document_extraction_completion.zig");
+            const state = try extraction.publicationState(a, manifest);
+            if (state == .pending) return error.InvalidBatchRequest;
+            const failed = state == .failed;
+            const diagnosis = if (failed) blk: {
+                const header = try std.json.parseFromSliceLeaky(struct {
+                    last_error: ?std.json.Value = null,
+                }, a, manifest, .{ .ignore_unknown_fields = true });
+                if (header.last_error) |detail| if (detail == .object) {
+                    if (detail.object.get("code")) |code| if (code == .string and code.string.len != 0) break :blk code.string;
+                };
+                break :blk "DocumentExtractionFailed";
+            } else "";
+            const id = try bytesToHexAlloc(a, root);
+            const completion_key = try internal_keys.artifactRepairCompletionKeyAlloc(a, "asset", id);
+            var completion = (try loadArtifactRepairCompletionStateFromStore(a, ctx.store, completion_key)) orelse ArtifactRepairCompletionState{};
+            var owned_keys = std.ArrayListUnmanaged([]const u8).empty;
+            var counter: u64 = 0;
+            var changed = false;
+            for (consumers) |index| {
+                const key = try internal_keys.artifactRepairIssueKeyAlloc(a, index, "asset", id);
+                const loaded = try loadArtifactRepairIssueFromStoreByKey(a, ctx.store, key);
+                var issue = loaded orelse types.ArtifactRepairIssue{
+                    .artifact_kind = .asset,
+                    .index_name = index,
+                    .doc_key = document,
+                    .artifact_name = producer,
+                    .artifact_key = id,
+                    .first_seen_ns = timestamp,
+                };
+                const pending = issue.reason == .enrichment_failed;
+                if (issue.sequence > sequence or (!failed and !pending)) continue;
+                const kind_key = try artifactRepairIssueKindKeyForIssueAlloc(a, issue);
+                const failure_key = try internal_keys.artifactRepairEnrichmentFailureKeyAlloc(a, index, key);
+                changed = true;
+                if (!failed) {
+                    try deletes.appendSlice(a, &.{ key, kind_key, failure_key });
+                    try appendEnrichmentTerminalFailureMarkerDeletesForIssue(a, ctx.store, key, deletes, &owned_keys, true);
+                    completion.pending_issues -|= 1;
+                    completion.completed_sequence = @max(completion.completed_sequence, sequence);
+                    continue;
+                }
+                const marker = try EnrichmentTerminalFailureMarkerWrite.initForBatch(a, ctx.store, key, if (pending) issue.sequence else null, sequence, deletes, &owned_keys, &counter);
+                issue.sequence = sequence;
+                issue.last_seen_ns = nextArtifactRepairIssueTimestamp(issue.last_seen_ns, timestamp);
+                issue.reason = .enrichment_failed;
+                issue.generation_error = diagnosis;
+                issue.generation_attempts = 1;
+                issue.last_error = "";
+                try applyArtifactRepairability(a, &issue);
+                const encoded = try encodeArtifactRepairIssueValueAlloc(a, issue);
+                try writes.appendSlice(a, &.{
+                    .{ .key = key, .value = encoded },
+                    .{ .key = kind_key, .value = encoded },
+                    .{ .key = failure_key, .value = encoded },
+                    .{ .key = marker.generation_key, .value = try a.dupe(u8, &marker.generation_value) },
+                    .{ .key = marker.marker.sequence_key, .value = marker.marker_value },
+                    .{ .key = marker.marker.issue_key, .value = marker.marker.sequence_key },
+                });
+                if (!pending) completion.pending_issues +|= 1;
+                completion.completed_sequence = 0;
+            }
+            if (!changed) return;
+            if (failed) {
+                const value = try a.create([8]u8);
+                execution_resources.encodeEnrichmentTerminalFailureGeneration(value, counter);
+                try writes.append(a, .{ .key = &internal_keys.enrichment_terminal_failure_generation_counter_key, .value = value });
+                completion.epoch = @max(1, completion.epoch +% 1);
+            }
+            if (completion.pending_issues == 0) {
+                try deletes.append(a, completion_key);
+            } else {
+                const value = try a.create([artifact_repair_completion_state_len]u8);
+                encodeArtifactRepairCompletionState(value, completion);
+                try writes.append(a, .{ .key = completion_key, .value = value });
+            }
+            try appendArtifactRepairSummaryDirtyForStore(a, ctx.store, writes, deletes, &owned_keys);
         }
 
         pub fn recordArtifactRepairIssueContextDetailedGuarded(

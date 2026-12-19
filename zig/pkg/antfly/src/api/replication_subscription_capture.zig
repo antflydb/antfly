@@ -39,6 +39,17 @@ const UserManager = @import("../usermgr/mod.zig").UserManager;
 const Actor = local.system_catalog_logical_replication_catalog.ExecutionActor;
 
 pub const Credential = struct {
+    pub const route = "/internal/v1/subscriptions/credential-v1";
+    pub const max_request_bytes = 8 * 1024;
+    pub const Check = struct {
+        issuer_node: u64,
+        instance: [16]u8,
+        credential: []const u8,
+        resource: []const u8,
+        privileges: u16,
+    };
+
+    server: ?*@import("http_server.zig").ApiHttpServer = null,
     auth_enabled: bool,
     manager: ?*UserManager,
     actor: Actor,
@@ -47,12 +58,22 @@ pub const Credential = struct {
         return self.actor.session_user.kind != .bootstrap or self.actor.current_role != null;
     }
 
-    pub fn require(self: Credential, table: []const u8, privileges: u16) !void {
+    pub fn require(self: Credential, table: []const u8, privileges: u16, context: Context) !void {
         try self.actor.validate();
         if (!self.auth_enabled and self.actor.session_user.kind == .bootstrap) return;
+        if (self.actor.session_user.kind != .user) return error.Forbidden;
+        if (self.actor.credential_issuer_node) |issuer| {
+            const server = self.server orelse return error.Forbidden;
+            return server.verifySubscriptionCredential(.{
+                .issuer_node = issuer,
+                .instance = self.actor.session_user.instance,
+                .credential = self.actor.credential,
+                .resource = table,
+                .privileges = privileges,
+            }, context);
+        }
         const manager = self.manager orelse return error.Forbidden;
-        if (self.actor.session_user.kind != .user or
-            !try manager.sqlRetainedCredentialPermits(self.actor.session_user.instance, self.actor.credential, table, privileges))
+        if (!try manager.sqlRetainedCredentialPermits(self.actor.session_user.instance, self.actor.credential, table, privileges))
             return error.Forbidden;
     }
 };
@@ -66,6 +87,11 @@ pub const CaptureControl = struct {
     context: Context,
     auth_enabled: bool = false,
     user_manager: ?*UserManager = null,
+    server: ?*@import("http_server.zig").ApiHttpServer = null,
+
+    pub fn credential(self: @This(), actor: Actor) Credential {
+        return .{ .server = self.server, .auth_enabled = self.auth_enabled, .manager = self.user_manager, .actor = actor };
+    }
 
     pub fn claim(self: @This(), a: A, item: Work.Item, worker: [16]u8) !Lease {
         if (item.phase != .initialize) return error.ReplicationCutoverAuthorityLost;
@@ -238,7 +264,7 @@ pub const CaptureAuthority = struct {
         const self: *CaptureAuthority = @ptrCast(@alignCast(raw));
         var scratch: std.heap.ArenaAllocator = .init(self.allocator);
         defer scratch.deinit();
-        if (self.credential) |credential| try credential.require("", 0);
+        if (self.credential) |credential| try credential.require("", 0, self.control.context);
         self.lease = try self.control.start(scratch.allocator(), self.lease, identity);
     }
 
@@ -246,7 +272,7 @@ pub const CaptureAuthority = struct {
         const self: *CaptureAuthority = @ptrCast(@alignCast(raw));
         var scratch: std.heap.ArenaAllocator = .init(self.allocator);
         defer scratch.deinit();
-        if (self.credential) |credential| try credential.require("", 0);
+        if (self.credential) |credential| try credential.require("", 0, self.control.context);
         if (self.lease.provider_attempt != null) {
             try self.control.check(scratch.allocator(), self.lease);
         } else {
@@ -282,7 +308,7 @@ pub const CaptureAuthority = struct {
         if (!std.mem.eql(u8, &identity.provider_identity, &provider_identity)) return error.ForeignProviderIdentityMismatch;
         var scratch: std.heap.ArenaAllocator = .init(self.allocator);
         defer scratch.deinit();
-        if (self.credential) |credential| try credential.require("", 0);
+        if (self.credential) |credential| try credential.require("", 0, self.control.context);
         const a = scratch.allocator();
         const realm = self.control.realm;
         const digest = try @import("../metadata/replication_digest.zig").digest("antfly/source-origin/v3", .{ realm.group_id, realm.incarnation, identity }, foreign.SubscriptionOrigin.max_encoded_bytes);
@@ -327,12 +353,8 @@ pub const ProviderCapture = struct {
         const a = self.arena.allocator();
         const lease = try control.claim(a, item, worker);
         const definition = try control.definition(a, lease);
-        const credential: Credential = .{
-            .auth_enabled = control.auth_enabled,
-            .manager = control.user_manager,
-            .actor = definition.actor orelse return error.Forbidden,
-        };
-        try credential.require("", 0);
+        const credential = control.credential(definition.actor orelse return error.Forbidden);
+        try credential.require("", 0, control.context);
         if (!definition.options.connect or !definition.options.create_slot or definition.options.slot_name != .name)
             return error.UnsupportedExactCutover;
         const password_required = credential.requiresProviderPassword();

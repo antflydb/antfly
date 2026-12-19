@@ -1601,6 +1601,10 @@ test "cold serving session maintenance activation follows current range leadersh
         activation_reads: [2]usize = .{ 0, 0 },
         generation_gc_reads: [2]usize = .{ 0, 0 },
         gc_batches: usize = 0,
+        owner_generation: u8 = 1,
+        transfer_on_gc_read: bool = false,
+        owned_gc_batches: usize = 0,
+        stale_gc_batches: usize = 0,
         gc_clock: ?std.Io = null,
         fn owns(ptr: *anyopaque, group: u64) bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1647,12 +1651,31 @@ test "cold serving session maintenance activation follows current range leadersh
                     try std.testing.expect(options.execution_deadline_ns != null);
                 }
                 self.generation_gc_reads[range] += 1;
+                if (self.transfer_on_gc_read) {
+                    self.transfer_on_gc_read = false;
+                    self.owner_generation += 1;
+                }
                 // The lookup now routes to group 20 for both start keys.
                 return .{ .version = 0, .json = try alloc.dupe(u8,
                     \\{"owner_group_id":0,"namespace":{"table_id":1,"shard_id":20,"range_id":20},"expected":"","next":"","deletions":[],"inspected":0}
                 ) };
             } else return error.TestUnexpectedLookup;
             return null;
+        }
+        const ownership = @import("group_work_ownership.zig");
+        fn acquire(ptr: *anyopaque, group: u64, _: api_operation.RequestContext) !ownership.ReplicatedWork {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return if (self.leader == group) .{ .owned = @splat(self.owner_generation) } else .unavailable;
+        }
+        fn publish(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, command: ownership.GenerationGc, token: ownership.WorkToken, _: api_operation.RequestContext) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("rows", table);
+            try std.testing.expectEqual(@as(u64, 20), command.owner_group_id);
+            if (!std.mem.eql(u8, &token, &@as(ownership.WorkToken, @splat(self.owner_generation)))) {
+                self.stale_gc_batches += 1;
+                return error.ShardWorkChanged;
+            }
+            self.owned_gc_batches += 1;
         }
         fn batch(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8, req: db_mod.types.BatchRequest) !?void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1698,7 +1721,36 @@ test "cold serving session maintenance activation follows current range leadersh
     for (0..2) |_| try server.advanceRelationalActivationOnce();
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.activation_reads);
     try std.testing.expectEqual([2]usize{ 2, 2 }, fake.generation_gc_reads);
+
+    fake.document = false;
+    fake.leader = 20;
+    fake.transfer_on_gc_read = true;
+    server.cfg.relational_maintenance_leadership = .{ .ptr = &fake, .vtable = &.{
+        .is_local_leader = Fake.owns,
+        .replicated_work = Fake.acquire,
+        .publish_generation_gc = Fake.publish,
+    } };
+    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual(@as(usize, 1), fake.stale_gc_batches);
+    try std.testing.expectEqual(@as(usize, 0), fake.owned_gc_batches);
+    for (0..2) |_| try server.advanceRelationalActivationOnce();
+    try std.testing.expectEqual(@as(usize, 1), fake.owned_gc_batches);
+    try std.testing.expectEqual(@as(usize, 2), fake.gc_batches);
 }
+
+pub const WindowedBatchKeyIssuer = struct {
+    ptr: *anyopaque,
+    issue_fn: *const fn (*anyopaque, u64, []const u8, api_operation.RequestContext) anyerror!api_operation.ShardWriteIdentity,
+
+    pub fn issue(self: WindowedBatchKeyIssuer, group: u64, table: []const u8, request: api_operation.RequestContext) !api_operation.ShardWriteIdentity {
+        return self.issue_fn(self.ptr, group, table, request);
+    }
+};
+
+pub const SubscriptionWorkSource = struct {
+    ptr: *anyopaque,
+    capture: *const fn (*anyopaque) anyerror!?api_operation.GroupWorkToken,
+};
 
 pub const ApiHttpServerConfig = struct {
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
@@ -1767,9 +1819,9 @@ pub const ApiHttpServerConfig = struct {
     /// both values before opening a listener; they must never share the public
     /// trusted-principal signing domain.
     internal_service_secret: ?[]const u8 = null,
-    /// Optional overlap key used only while rotating the node-to-node signing
-    /// credential. Outbound requests are always signed by
-    /// internal_service_secret; inbound requests accept either key.
+    /// Optional overlap key while rotating the node-to-node signing
+    /// credential. Inbound service requests and windowed batch tokens accept
+    /// either key. New signatures use internal_service_secret.
     internal_service_verification_secret: ?[]const u8 = null,
     internal_service_issuer: ?[]const u8 = null,
     internal_service_auth_capability: ?[]const u8 = null,
@@ -1791,7 +1843,7 @@ pub const ApiHttpServerConfig = struct {
     foreign_registry: ?*const foreign_mod.Registry = null,
     shard_ops: ?raft_mod.ShardOperationAdapter = null,
     shard_db_adapter: ?metadata_mod.ShardDbAdapter = null,
-    routed_raft_batch_writer: ?internal_group_operations.RoutedRaftBatchWriter = null,
+    routed_raft_batch_writer: ?internal_group_operations.RoutedBatchWriter = null,
     native_return_source: ?@import("../replication/return_source_control.zig").Port = null,
     quepaxa_successor: ?@import("../replication/quepaxa_successor_control.zig").Port = null,
     native_source_plan_control: ?@import("source_plan_operations.zig").ControlPort = null,
@@ -1814,6 +1866,7 @@ pub const ApiHttpServerConfig = struct {
     native_history_decision: ?@import("history_decision_operations.zig").Port = null,
     native_history_owner: ?@import("history_owner_operations.zig").Port = null,
     routed_history_owner: ?@import("history_owner_operations.zig").Port = null,
+    routed_completion_recovery: ?@import("completion_recovery.zig").Recovery = null,
     native_split_cut: ?@import("topology_history_operations.zig").Split.Port = null,
     native_merge_cut: ?@import("topology_history_operations.zig").Merge.Port = null,
     native_artifact_history: ?@import("artifact_history_operations.zig").Port = null,
@@ -1840,6 +1893,9 @@ pub const ApiHttpServerConfig = struct {
     online_merge_io: ?@import("online_merge_io.zig").Port = null,
     owned_online_merge_io: ?@import("online_merge_io.zig").OwnedPort = null,
     online_merge_write: ?@import("../replication/online_merge_write.zig").Port = null,
+    graph_request_claim: ?@import("graph_request_claim.zig").Port = null,
+    windowed_batch_key_issuer: ?WindowedBatchKeyIssuer = null,
+    local_windowed_batch_key_issuer: ?WindowedBatchKeyIssuer = null,
     secret_store: ?*common_secrets.FileStore = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     inference_api_key: ?[]const u8 = null,
@@ -1870,6 +1926,7 @@ pub const ApiHttpServerConfig = struct {
     /// Global external decisions belong to the metadata leader, independently
     /// of which node leads a particular table's data group.
     prepared_transaction_leadership: ?@import("group_work_ownership.zig").Source = null,
+    subscription_work: ?SubscriptionWorkSource = null,
     /// QuePaxa data workers can drive SQL recovery concurrently. Metadata
     /// transitions and native participant receipts fence each recovery step.
     sql_transaction_maintenance_concurrent: bool = false,
@@ -2331,6 +2388,7 @@ pub const StatusSource = struct {
 
         privacy_mutation: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, ?[]const u8, bool, api_operation.RequestContext) anyerror!@import("privacy.zig").Response = null,
         privacy_authority_term: ?*const fn (*anyopaque) anyerror!?u64 = null,
+        replace_privacy_definition: ?*const fn (*anyopaque, u64, metadata_table_manager.TableRecord, metadata_table_manager.TableRecord) anyerror!void = null,
         privacy_work: ?*const fn (*anyopaque, std.mem.Allocator, i64) anyerror!?metadata_table_manager.PrivacyWork = null,
         table_record: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!?metadata_table_manager.TableRecord = null,
         acknowledge_catalog_replay: ?*const fn (*anyopaque, api_operation.RequestContext) anyerror!void = null,
@@ -2361,7 +2419,7 @@ pub const StatusSource = struct {
         mutate_lake_index_lifecycle: ?*const fn (ptr: *anyopaque, table_id: u64, revision: u64, mutation: @import("../metadata/lake_index_lifecycle.zig").Mutation, request: api_operation.RequestContext) anyerror!void = null,
         get_backup_cohort: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, job_id: u64, request: api_operation.RequestContext) anyerror!?[]u8 = null,
         list_backup_cohorts: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, after: ?[]const u8, limit: usize, request: api_operation.RequestContext) anyerror![]@import("antfly_local_sources").storage_docstore.OwnedKVPair = null,
-        compare_and_set_backup_cohort: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) anyerror!void = null,
+        compare_and_set_backup_cohort: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) anyerror!void = null,
         get_restore_staging: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: api_operation.RequestContext) anyerror!?[]u8 = null,
         get_restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("../metadata/restore_staging.zig").AuthorityRequest, request: api_operation.RequestContext) anyerror!@import("../metadata/restore_staging.zig").AuthorityResponse = null,
         get_restore_staging_progress: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, id: [16]u8, request: api_operation.RequestContext) anyerror!?@import("../metadata/restore_staging.zig").Progress = null,
@@ -2416,6 +2474,10 @@ pub const StatusSource = struct {
         return try BoundaryAbi.call("privacy_mutation", self.boundary_dispatch, call, .{ self.ptr, a, table, body, if_match, scan, request });
     }
 
+    pub fn replacePrivacyDefinition(self: StatusSource, generation: u64, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
+        const call = self.vtable.replace_privacy_definition orelse return self.replaceTableDefinition(expected, replacement);
+        return BoundaryAbi.call("replace_privacy_definition", self.boundary_dispatch, call, .{ self.ptr, generation, expected, replacement });
+    }
     pub fn privacyAuthorityTerm(self: StatusSource) !?u64 {
         const call = self.vtable.privacy_authority_term orelse return null;
         return BoundaryAbi.call("privacy_authority_term", self.boundary_dispatch, call, .{self.ptr});
@@ -2635,7 +2697,7 @@ pub const StatusSource = struct {
         return BoundaryAbi.call("list_backup_cohorts", self.boundary_dispatch, callback, .{ self.ptr, alloc, after, limit, request });
     }
 
-    pub fn compareAndSetBackupCohort(self: StatusSource, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
+    pub fn compareAndSetBackupCohort(self: StatusSource, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
         const callback = self.vtable.compare_and_set_backup_cohort orelse return error.UnsupportedOperation;
         return BoundaryAbi.call("compare_and_set_backup_cohort", self.boundary_dispatch, callback, .{ self.ptr, alloc, write, request });
     }
@@ -2979,7 +3041,7 @@ pub const StatusSource = struct {
                 return store.listBackupCohorts(alloc, svc.metadata_group_id, after, limit);
             }
 
-            fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
+            fn compareAndSetBackupCohort(ptr: *anyopaque, alloc: std.mem.Allocator, write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite, request: api_operation.RequestContext) !void {
                 return @import("../metadata/backup_cohort_control.zig").compareAndSet(cast(ptr), alloc, write, request);
             }
 
@@ -4404,6 +4466,7 @@ pub const ApiHttpServer = struct {
     relational_activation_range_cursor: std.atomic.Value(usize) = .init(0),
     row_policy_publication_cursor: std.atomic.Value(u64) = .init(0),
     fk_generation_publication_cursor: std.atomic.Value(u64) = .init(0),
+    fk_generation_install_round: std.atomic.Value(usize) = .init(0),
     table_retirement_cursor: std.atomic.Value(u64) = .init(0),
     scope_retirement_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_cursor: std.atomic.Value(u64) = .init(0),
@@ -4437,6 +4500,7 @@ pub const ApiHttpServer = struct {
     document_work_in_flight: std.atomic.Value(usize) = .init(0),
     document_cursor: usize = 0,
     document_schedule_mutex: std.atomic.Mutex = .unlocked,
+    dedicated_agent_group: ?@import("../metadata/job_state.zig").FencedAgentGroup = null,
     research_job_store: research_jobs.Store = .{ .alloc = undefined, .cfg = .{} },
     /// Durable retrieval agent jobs, run as MCP tasks.
     retrieval_job_store: research_jobs.Store = .{ .alloc = undefined, .cfg = .{ .namespace = .retrieval } },
@@ -4477,6 +4541,7 @@ pub const ApiHttpServer = struct {
     subscription_wal_after: ?u64 = null,
     subscription_capture: ?*@import("replication_subscription_capture.zig").ProviderCapture = null,
     subscription_capture_worker: [16]u8 = @splat(0),
+    subscription_catalog_work: ?api_operation.GroupWorkToken = null,
     publication_collection_after: ?PublicationCaptureWorker.CollectionCursor = null,
     publication_collection_turn: bool = false,
     document_job_owner_id: std.atomic.Value(u64) = .init(0),
@@ -5695,6 +5760,7 @@ pub const ApiHttpServer = struct {
             if (store.replicated != null or store.jobs.count() != 0) return error.Conflict;
             if (store.cfg.max_active_per_owner != @import("../metadata/job_state.zig").max_active_per_owner) return error.InvalidArgument;
         }
+        self.dedicated_agent_group = group;
         inline for (stores) |store| {
             store.replicated = group.persistence;
             store.work_authority = group.workAuthority();
@@ -6315,21 +6381,7 @@ pub const ApiHttpServer = struct {
         return self.routedPublicationOwnerControl(a, request.access.table_name, .outbox_page, request, input);
     }
 
-    const PublicationOwnerRead = enum {
-        capture,
-        collection,
-        outbox_page,
-
-        fn Result(comptime self: @This()) type {
-            return switch (self) {
-                .capture => PublicationCaptureWorker.Receipt,
-                .collection => PublicationCaptureWorker.Proofs.CollectionReceipt,
-                .outbox_page => []u8,
-            };
-        }
-    };
-
-    fn routedPublicationOwnerControl(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, comptime kind: PublicationOwnerRead, request: anytype, input: api_operation.RequestContext) !kind.Result() {
+    fn routedPublicationOwnerControl(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, comptime kind: PublicationCaptureWorker.OwnerOperation, request: anytype, input: api_operation.RequestContext) !kind.Result() {
         const context = try input.platformDeadline();
         try context.ensureActive();
         const group = switch (kind) {
@@ -6357,35 +6409,26 @@ pub const ApiHttpServer = struct {
                 return execute(driver.ptr, a, table, request, context);
             },
             .remote => |remote| {
-                var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-                _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                const Cancellation = struct {
-                    fn requested(raw: *const anyopaque) bool {
-                        const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
-                        return token.isCancelled();
-                    }
+                const owner: PublicationCaptureWorker.RemoteOwner = .{
+                    .executor = self.cfg.session_executor orelse return error.HttpExecutorUnavailable,
+                    .secret = self.cfg.internal_service_secret,
+                    .issuer = self.cfg.internal_service_issuer,
                 };
-                var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
-                const now = platform_time.monotonicNs();
-                const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
-                if (remaining == 0) return error.DeadlineExceeded;
-                const timeout: u32 = @intCast(@min(PublicationCaptureWorker.max_budget_ms, @max(@as(u64, 1), remaining / std.time.ns_per_ms)));
-                return switch (kind) {
-                    .capture => client.fetchGroupPublicationCapture(remote.base_uri, group, table, request, timeout, &cancellation),
-                    .collection => client.fetchGroupControlReceipt(kind.Result(), remote.base_uri, group, table, PublicationCaptureWorker.collection_suffix, PublicationCaptureWorker.max_collection_request_bytes, request, timeout, &cancellation),
-                    .outbox_page => client.fetchGroupControlReceipt(kind.Result(), remote.base_uri, group, table, PublicationCaptureWorker.outbox_page_suffix, PublicationCaptureWorker.max_collection_request_bytes, request, timeout, &cancellation),
-                };
+                return owner.call(a, remote.base_uri, group, table, kind, request, context);
             },
         }
     }
 
     pub fn routedPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, comptime kind: PublicationCaptureWorker.ReceiptKind, request: anytype, input: api_operation.RequestContext) !kind.Result() {
-        const wire = PublicationCaptureWorker;
         const capacity = kind == .capacity;
         const demand = if (capacity) request.demand else request;
         if (demand.owner_group_id != fence.route.group_id) return error.IdentityNamespaceMismatch;
         const context = try input.platformDeadline();
         try context.ensureActive();
+        if (try self.quepaxaShardWorkerUri(a, fence, context)) |uri| {
+            defer a.free(uri);
+            return self.fetchPreparedPublicationReceipt(a, uri, table, kind, request, context);
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveCapturedGroupRoute(a, self.catalogSource(), router, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -6400,23 +6443,40 @@ pub const ApiHttpServer = struct {
                 }) orelse return error.UnsupportedOperation;
                 return observe(driver.ptr, a, table, request, context);
             },
-            .remote => |remote| {
-                var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-                _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                const Cancellation = struct {
-                    fn requested(raw: *const anyopaque) bool {
-                        const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
-                        return token.isCancelled();
-                    }
-                };
-                var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
-                const now = platform_time.monotonicNs();
-                const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
-                if (remaining == 0) return error.DeadlineExceeded;
-                const timeout: u32 = @intCast(@min(wire.max_budget_ms, @max(@as(u64, 1), remaining / std.time.ns_per_ms)));
-                return client.fetchGroupControlReceipt(kind.Result(), remote.base_uri, demand.owner_group_id, table, kind.suffix(), if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes, request, timeout, &cancellation);
-            },
+            .remote => |remote| return self.fetchPreparedPublicationReceipt(a, remote.base_uri, table, kind, request, context),
         }
+    }
+
+    pub fn quepaxaShardWorkerUri(self: *ApiHttpServer, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, context: api_operation.RequestContext) !?[]const u8 {
+        const executor = self.cfg.session_executor orelse return null;
+        var snapshot = (try self.source.linearizableSnapshot(context)) orelse return null;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const owner: PublicationCaptureWorker.RemoteOwner = .{
+            .executor = executor,
+            .secret = self.cfg.internal_service_secret,
+            .issuer = self.cfg.internal_service_issuer,
+        };
+        return owner.shardOwner(a, &snapshot, fence.table_id, fence.route.group_id, context);
+    }
+
+    fn fetchPreparedPublicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, uri: []const u8, table: []const u8, comptime kind: PublicationCaptureWorker.ReceiptKind, request: anytype, context: api_operation.RequestContext) !kind.Result() {
+        const wire = PublicationCaptureWorker;
+        const capacity = kind == .capacity;
+        const group = if (capacity) request.demand.owner_group_id else request.owner_group_id;
+        var client = @import("http_client.zig").ApiHttpClient.init(a, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
+        const Cancellation = struct {
+            fn requested(raw: *const anyopaque) bool {
+                const token: *const api_operation.CancellationToken = @ptrCast(@alignCast(raw));
+                return token.isCancelled();
+            }
+        };
+        var cancellation = http_common.RequestCancellation{ .borrowed_context = &context.cancellation, .borrowed_is_cancelled = Cancellation.requested };
+        const now = platform_time.monotonicNs();
+        const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
+        if (remaining == 0) return error.DeadlineExceeded;
+        const timeout: u32 = @intCast(@min(wire.max_budget_ms, @max(@as(u64, 1), remaining / std.time.ns_per_ms)));
+        return client.fetchGroupControlReceipt(kind.Result(), uri, group, table, kind.suffix(), if (capacity) wire.max_capacity_request_bytes else wire.max_outbox_request_bytes, request, timeout, &cancellation);
     }
 
     const ReplicationReceipts = @import("replication_source_apply_attestation.zig");
@@ -6426,12 +6486,18 @@ pub const ApiHttpServer = struct {
         try request.validate();
         const permit = request.permit();
         const namespace = fence.route.identity_namespace;
-        if (fence.route.execution != .raft or permit.owner_group_id != fence.route.group_id or
+        if (fence.route.execution != .replicated or permit.owner_group_id != fence.route.group_id or
             permit.semantic.metadata_group != fence.metadata_group_id or permit.topology_epoch != fence.topology_epoch or
             fence.metadata_incarnation == null or !std.mem.eql(u8, &permit.semantic.metadata_incarnation, &fence.metadata_incarnation.?) or
             !permit.namespace.eql(.{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .range_id = namespace.range_id }))
             return error.IdentityNamespaceMismatch;
         const context = try input.platformDeadline();
+        if (try self.quepaxaShardWorkerUri(a, fence, context)) |uri| {
+            defer a.free(uri);
+            const observed = try self.fetchRemoteReplicationReceipt(a, uri, table, request, context);
+            if (observed) |receipt| try receipt.requireRequest(request);
+            return observed;
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveCapturedGroupRoute(a, self.catalogSource(), router, fence, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
@@ -6469,7 +6535,7 @@ pub const ApiHttpServer = struct {
     pub fn subscriptionSnapshotSigner(self: *ApiHttpServer) ?@import("replication_subscription_admission.zig").SnapshotSigningDriver {
         if (self.cfg.replication_snapshot_signer) |signer| return signer;
         if (self.cfg.session_executor == null or self.cfg.internal_service_secret == null or
-            self.cfg.internal_service_issuer == null or !self.permitPublicationCoordinator()) return null;
+            self.cfg.internal_service_issuer == null or (self.cfg.subscription_work == null and !self.permitPublicationCoordinator())) return null;
         return .{ .ptr = self, .sign = signRemoteSubscriptionSnapshot };
     }
 
@@ -6477,7 +6543,9 @@ pub const ApiHttpServer = struct {
 
     fn signRemoteSubscriptionSnapshot(raw: *anyopaque, a: std.mem.Allocator, expected: SnapshotAttestation.Expected, input: api_operation.RequestContext) !SnapshotAttestation.Proof {
         const self: *ApiHttpServer = @ptrCast(@alignCast(raw));
-        if (!input.setting_admin or !self.permitPublicationCoordinator()) return error.Forbidden;
+        if (!input.setting_admin or
+            (if (self.cfg.subscription_work != null) input.metadata_work == null else !self.permitPublicationCoordinator()))
+            return error.Forbidden;
         try expected.validate();
         if (expected.metadata_group_id != self.cfg.prepared_transaction_group_id) return error.CatalogGenerationChanged;
         const context = try input.platformDeadline();
@@ -6511,6 +6579,37 @@ pub const ApiHttpServer = struct {
             return proof;
         }
         return error.GroupLeaderUnavailable;
+    }
+
+    const SubscriptionCredential = @import("replication_subscription_capture.zig").Credential;
+
+    pub fn checkLocalSubscriptionCredential(self: *ApiHttpServer, request: SubscriptionCredential.Check, context: api_operation.RequestContext) !bool {
+        try context.ensureActive();
+        if (request.issuer_node == 0 or request.issuer_node != self.localSessionNodeId()) return error.Forbidden;
+        const manager = self.cfg.user_manager orelse return error.Forbidden;
+        return manager.sqlRetainedCredentialPermits(request.instance, request.credential, request.resource, request.privileges);
+    }
+
+    pub fn verifySubscriptionCredential(self: *ApiHttpServer, request: SubscriptionCredential.Check, input: api_operation.RequestContext) !void {
+        if (!input.setting_admin) return error.Forbidden;
+        const context = try input.platformDeadline();
+        if (request.issuer_node == self.localSessionNodeId()) {
+            if (!try self.checkLocalSubscriptionCredential(request, context)) return error.Forbidden;
+            return;
+        }
+
+        const endpoint = (try self.resolveSqlPeerEndpoint(request.issuer_node, context)) orelse return error.GroupLeaderUnavailable;
+        defer self.alloc.free(endpoint);
+
+        var client = @import("http_client.zig").ApiHttpClient.init(self.alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
+        const bound = PublicationCaptureWorker.max_budget_ms;
+        const timeout = @min(bound, (try context.remainingTimeoutMs()) orelse bound);
+        if (timeout == 0) return error.DeadlineExceeded;
+        var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+        const allowed = try client.fetchInternalControlReceipt(bool, endpoint, SubscriptionCredential.route, SubscriptionCredential.max_request_bytes, request, timeout, &cancellation);
+        try context.ensureActive();
+        if (!allowed) return error.Forbidden;
     }
 
     fn permitPublicationCoordinator(self: *const ApiHttpServer) bool {
@@ -6550,9 +6649,8 @@ pub const ApiHttpServer = struct {
         try PublicationCaptureWorker.step(self.alloc, self.source, driver, &self.publication_capture_after, context);
     }
 
-    fn runSubscriptionRecoverySlice(self: *ApiHttpServer) !void {
+    fn runSubscriptionRecoverySlice(self: *ApiHttpServer, context: api_operation.RequestContext) !void {
         const worker = @import("replication_subscription_apply.zig");
-        const context = self.publicationCoordinatorContext();
         // Bound the burst so active decisions advance promptly without
         // starving the snapshot, WAL and unrelated maintenance workers.
         const slice_end = platform_time.monotonicNs() +| 50 * std.time.ns_per_ms;
@@ -6562,17 +6660,38 @@ pub const ApiHttpServer = struct {
         }
     }
 
+    fn subscriptionContext(self: *ApiHttpServer, work: ?api_operation.GroupWorkToken) api_operation.RequestContext {
+        const token = work orelse return self.publicationCoordinatorContext();
+        return .{
+            .setting_admin = true,
+            .metadata_work = token,
+            .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+        };
+    }
+
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
         const protocol = @import("../metadata/topology_protocol.zig");
-        if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and self.permitPublicationCoordinator()) {
+        if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and (self.cfg.subscription_work != null or self.permitPublicationCoordinator())) {
             const io = self.embedding_provider_runtime.io;
             if (self.publication_capture_mutex.tryLock()) {
                 defer self.publication_capture_mutex.unlock(io);
-                @import("replication_subscription_apply.zig").stepInitialSnapshot(self, self.alloc, &self.subscription_initial_after, self.publicationCoordinatorContext()) catch |err| switch (err) {
+                const work: ?api_operation.GroupWorkToken = if (self.cfg.subscription_work) |source| try source.capture(source.ptr) else null;
+                if (self.cfg.subscription_work != null) {
+                    if (!std.meta.eql(self.subscription_catalog_work, work)) {
+                        if (self.subscription_capture) |capture| capture.deinit();
+                        self.subscription_capture = null;
+                        self.subscription_initial_after = null;
+                        self.subscription_apply_after = null;
+                        self.subscription_wal_after = null;
+                        self.subscription_catalog_work = work;
+                    }
+                    if (work == null) return;
+                }
+                @import("replication_subscription_apply.zig").stepInitialSnapshot(self, self.alloc, &self.subscription_initial_after, self.subscriptionContext(work)) catch |err| switch (err) {
                     error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.CatalogGenerationChanged, error.ExternalTransactionDecisionChanged, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
                     else => std.log.warn("subscription initial snapshot deferred err={s}", .{@errorName(err)}),
                 };
-                self.runSubscriptionRecoverySlice() catch |err| switch (err) {
+                self.runSubscriptionRecoverySlice(self.subscriptionContext(work)) catch |err| switch (err) {
                     error.Canceled,
                     error.DeadlineExceeded,
                     error.GroupLeaderUnavailable,
@@ -6583,7 +6702,7 @@ pub const ApiHttpServer = struct {
                     => {},
                     else => std.log.warn("subscription apply maintenance deferred err={s}", .{@errorName(err)}),
                 };
-                @import("replication_subscription_apply.zig").stepWal(self, self.alloc, &self.subscription_wal_after, self.publicationCoordinatorContext()) catch |err| switch (err) {
+                @import("replication_subscription_apply.zig").stepWal(self, self.alloc, &self.subscription_wal_after, self.subscriptionContext(work)) catch |err| switch (err) {
                     error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.CatalogGenerationChanged, error.ExternalTransactionDecisionChanged, error.MetadataMutationOutcomeUnknown, error.ReplicationCutoverAuthorityLost, error.TableTopologyProtocolUpgradeRequired => {},
                     else => std.log.warn("subscription WAL maintenance deferred err={s}", .{@errorName(err)}),
                 };
@@ -6593,10 +6712,22 @@ pub const ApiHttpServer = struct {
             if (self.subscription_capture) |capture| capture.deinit();
             self.subscription_capture = null;
         }
+        if (self.cfg.subscription_work != null) return;
         self.runPublicationCaptureOnce() catch |err| switch (err) {
             error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.LogicalCaptureControlChanged, error.LogicalCaptureReceiptPending, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
             else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
         };
+        // The metadata leader serves cluster backups even when its session
+        // supervisor is local-only. Resume unfinished pin cleanup there after
+        // failover, using the same durable cohort cursor as other coordinators.
+        if (self.mutationBackgroundExecutionPermitted() and
+            (!self.cfg.session_maintenance_local_only or self.permitPublicationCoordinator()))
+        {
+            self.recoverBackupCohortSlice() catch |err| switch (err) {
+                error.UnsupportedOperation, error.Canceled, error.DeadlineExceeded => {},
+                else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
+            };
+        }
         if (self.cfg.session_maintenance_local_only) {
             // The metadata issuer owns prepared decisions and native source
             // cleanup even when session maintenance is local-only.
@@ -6629,12 +6760,8 @@ pub const ApiHttpServer = struct {
             try self.scheduleDocumentsOnce();
             return;
         }
-        self.recoverBackupCohortSlice() catch |err| switch (err) {
-            error.UnsupportedOperation, error.Canceled, error.DeadlineExceeded => {},
-            else => std.log.warn("backup cohort recovery deferred err={s}", .{@errorName(err)}),
-        };
         self.scheduleMemoryOnce() catch |err| switch (err) {
-            error.UnsupportedOperation, error.MemoryRevisionConflict, error.MemoryCommitPending, error.MemoryRetryNotReady, error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported, error.GroupLeaderUnavailable, error.TableNotFound => {},
+            error.UnsupportedOperation, error.MemoryRevisionConflict, error.MemoryCommitPending, error.MemoryRetryNotReady, error.StoredDestinationAuthorizationRevoked, error.StoredDestinationCredentialUnsupported, error.GroupLeaderUnavailable, error.NotLeader, error.ShardWorkChanged, error.TableNotFound => {},
             else => std.log.warn("native memory maintenance deferred err={s}", .{@errorName(err)}),
         };
         self.advanceRelationalActivationOnce() catch |err| switch (err) {
@@ -6915,26 +7042,64 @@ pub const ApiHttpServer = struct {
         defer self.source.freeAdminSnapshot(&snapshot);
         if (snapshot.ranges.len == 0) return;
         const owner_range = snapshot.ranges[self.memory_range_cursor.fetchAdd(1, .monotonic) % snapshot.ranges.len];
-        if (self.cfg.relational_maintenance_leadership) |leadership| {
-            if (!leadership.isLocalLeader(owner_range.group_id)) return;
-        } else if (self.cfg.deployment_mode != .standalone) return;
+        // The control row serializes all memory mutations. A split must
+        // leave scheduling with the shard that actually owns that key.
+        if (std.mem.lessThan(u8, "control", owner_range.start_key) or
+            (owner_range.end_key != null and !std.mem.lessThan(u8, "control", owner_range.end_key.?))) return;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
         const table = for (snapshot.tables) |entry| {
-            if (entry.table_id == owner_range.table_id) break entry.name;
+            if (entry.table_id == owner_range.table_id) break entry;
         } else return;
-        const control = (try reader.lookup(a, table, "control", .{}, .read_index)) orelse return;
+        var deadline: MemoryWorkDeadline = .{
+            .server = self,
+            .group_id = owner_range.group_id,
+            .end = platform_time.monotonicNs() +| MemoryWorkDeadline.finalization_ns,
+        };
+        // A local hint avoids quorum admission and work claims for ordinary
+        // tables. Only the authoritative read below can supply a work revision.
+        var hint = (try reader.lookupGroupLocal(a, owner_range.group_id, table.name, "control", .{ .execution_deadline_ns = deadline.end }, .stale)) orelse return;
+        defer hint.deinit(a);
+        const hint_json = module.engine.decodeRow(a, hint.json) catch return;
+        const observed = std.json.parseFromSliceLeaky(module.memory.types.State, a, hint_json, .{}) catch return;
+        if (observed.space.len == 0) return;
+        const work_context: api_operation.RequestContext = .{ .deadline_ns = deadline.end, .native_service = .memory };
+        if (self.source.vtable.system_catalog != null) {
+            const target: system_catalog.Target = .{
+                .database = observed.database,
+                .namespace = observed.namespace,
+                .table = try std.fmt.allocPrint(a, "memory_{s}", .{observed.space}),
+            };
+            target.validate() catch return;
+            const binding_bytes = try self.source.systemCatalog(a, work_context, .{ .resolve = target });
+            const binding = (try std.json.parseFromSliceLeaky(?system_catalog.ResolvedTable, a, binding_bytes, .{ .ignore_unknown_fields = true })) orelse return;
+            if (binding.native_service != .memory or binding.table_id != table.table_id or !std.mem.eql(u8, binding.name, table.name)) return;
+        } else if (self.cfg.deployment_mode != .standalone) return;
+        if (self.cfg.relational_maintenance_leadership) |leadership| {
+            if (leadership.vtable.replicated_work) |capture| {
+                switch (try capture(leadership.ptr, owner_range.group_id, work_context)) {
+                    .unavailable => return,
+                    .owned => |token| deadline.authority = .{ .table_id = table.table_id, .group_id = owner_range.group_id, .token = token },
+                    .fallback => {},
+                }
+            }
+        }
+        deadline.checkAt(platform_time.monotonicNs()) catch |err| switch (err) {
+            error.NotLeader => return,
+            else => return err,
+        };
+        var control = (try reader.lookup(a, table.name, "control", .{ .execution_deadline_ns = deadline.end }, .read_index)) orelse return;
+        defer control.deinit(a);
         const control_json = module.engine.decodeRow(a, control.json) catch return;
         const state = std.json.parseFromSliceLeaky(module.memory.types.State, a, control_json, .{}) catch return;
-        if (state.space.len == 0) return;
-        var deadline: MemoryWorkDeadline = .{ .server = self, .group_id = owner_range.group_id, .end = platform_time.monotonicNs() +| MemoryWorkDeadline.finalization_ns };
+        if (state.space.len == 0 or (state.table_id != 0 and state.table_id != table.table_id)) return;
         const context: module.memory.Context = .{ .check_ptr = &deadline, .check_fn = MemoryWorkDeadline.check, .principal = state.owner, .admin = false, .now_ms = @intCast(platform_time.realtimeNs() / std.time.ns_per_ms) };
-        var adapter: module.engine.Routed = .{ .table = table, .reads = reader, .writes = writer, .index_catalog = self.memoryIndexCatalog(), .context = context };
+        var adapter: module.engine.Routed = .{ .table = table.name, .reads = reader, .writes = writer, .index_catalog = self.memoryIndexCatalog(), .context = context, .transaction_committer = deadline.committer() };
         adapter.request = .{ .deadline_ns = deadline.end };
         const entry = try self.memory_work_cursors.getOrPut(self.alloc, owner_range.table_id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
-        var work: MemoryWorkExecution = .{ .server = self, .alloc = a, .table = table, .state = state, .context = context, .deadline = &deadline };
+        var work: MemoryWorkExecution = .{ .server = self, .alloc = a, .table = table.name, .state = state, .context = context, .deadline = &deadline };
         try @import("antfly_local_sources").memory_scheduling.advance(adapter.backend(), a, context.now_ms, state, entry.value_ptr, .{ .ptr = &work, .execute = MemoryWorkExecution.execute });
     }
     fn memoryClockMs() i64 {
@@ -6948,6 +7113,17 @@ pub const ApiHttpServer = struct {
         server: *ApiHttpServer,
         group_id: u64,
         end: u64,
+        authority: ?@import("group_work_ownership.zig").OwnedTransaction = null,
+        fn committer(self: *@This()) ?@import("memory.zig").engine.TransactionCommitter {
+            return if (self.authority != null) .{ .ptr = self, .commit = commit } else null;
+        }
+        fn commit(ptr: *anyopaque, a: std.mem.Allocator, tables: []const @import("distributed_txn.zig").TableCommitRequest, sync_level: db_mod.types.SyncLevel, context: api_operation.RequestContext) !?@import("distributed_txn.zig").CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.checkAt(platform_time.monotonicNs());
+            const source = self.server.cfg.relational_maintenance_leadership orelse return error.NotLeader;
+            const publish = source.vtable.commit_control_update orelse return error.NotLeader;
+            return publish(source.ptr, a, self.authority orelse return error.NotLeader, tables, sync_level, context);
+        }
         fn beginProcessing(self: *@This(), now: u64) u64 {
             const inference_end = now +| inference_ns;
             self.end = inference_end +| finalization_ns;
@@ -6967,9 +7143,11 @@ pub const ApiHttpServer = struct {
             try self.checkAt(platform_time.monotonicNs());
         }
         fn checkAt(self: *@This(), now: u64) !void {
-            if (self.server.cfg.relational_maintenance_leadership) |leadership| {
-                if (!leadership.isLocalLeader(self.group_id)) return error.NotLeader;
-            } else if (self.server.cfg.deployment_mode != .standalone) return error.NotLeader;
+            if (self.authority == null) {
+                if (self.server.cfg.relational_maintenance_leadership) |leadership| {
+                    if (!leadership.isLocalLeader(self.group_id)) return error.NotLeader;
+                } else if (self.server.cfg.deployment_mode != .standalone) return error.NotLeader;
+            }
             if (now >= self.end) return error.DeadlineExceeded;
         }
     };
@@ -6992,7 +7170,7 @@ pub const ApiHttpServer = struct {
             context.now_ms = @intCast(platform_time.realtimeNs() / std.time.ns_per_ms);
             context.clock_ms_fn = memoryClockMs;
             try context.check();
-            var adapter: module.engine.Routed = .{ .table = table, .reads = server.table_reads.?, .writes = server.table_writes.?, .index_catalog = server.memoryIndexCatalog(), .context = context };
+            var adapter: module.engine.Routed = .{ .table = table, .reads = server.table_reads.?, .writes = server.table_writes.?, .index_catalog = server.memoryIndexCatalog(), .context = context, .transaction_committer = work.deadline.committer() };
             adapter.request = .{ .deadline_ns = work.deadline.end };
             const inference_deadline = try work.deadline.beginExecution(adapter.backend(), a, platform_time.monotonicNs(), context.now_ms, state, pending);
             const executor = if (pending) |item| item.execution_principal else state.execution_principal;
@@ -7113,14 +7291,18 @@ pub const ApiHttpServer = struct {
         // captured with this exact range and the current registered Boot.
         // This grants scheduling only; page/retirement effects retain their
         // own metadata authority and native read/write receiver checks.
-        if (!try @import("group_work_ownership.zig").mayCoordinate(
-            self.cfg.relational_maintenance_leadership,
+        const ownership = @import("group_work_ownership.zig");
+        const scheduler = self.cfg.relational_maintenance_leadership;
+        var authority: ?ownership.WorkToken = null;
+        if (!try ownership.schedule(
+            scheduler,
             self.alloc,
             table.table_id,
             owner.group_id,
             table.sql_persistence,
             if (table.relational_retirement_json.len != 0) .retirement else .serving,
             .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s },
+            &authority,
         )) return;
         if (table.sql_persistence) |descriptor| if (descriptor.kind == .temporary) {
             // Initial empty native schemas are atomically enforced. Later
@@ -7219,8 +7401,18 @@ pub const ApiHttpServer = struct {
             })) return;
             var routed = command;
             routed.owner_group_id = owner.group_id;
-            _ = writer.batch(self.alloc, table.name, .{ .relational_generation_gc = routed }) catch |err| switch (err) {
-                error.GenerationRetirementChanged, error.IntegrityTopologyBusy, error.PreparedGenerationChanged => return,
+            const publish = if (authority) |token| owned: {
+                const source = scheduler orelse return error.ShardWorkChanged;
+                const publish_owned = source.vtable.publish_generation_gc orelse return error.ShardWorkChanged;
+                break :owned publish_owned(source.ptr, self.alloc, table.name, routed, token, .{
+                    .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s,
+                });
+            } else fallback: {
+                _ = writer.batch(self.alloc, table.name, .{ .relational_generation_gc = routed }) catch |err| break :fallback @as(anyerror!void, err);
+                break :fallback @as(anyerror!void, {});
+            };
+            publish catch |err| switch (err) {
+                error.GenerationRetirementChanged, error.IntegrityTopologyBusy, error.PreparedGenerationChanged, error.ShardWorkChanged, error.TopologyChanged => return,
                 else => return err,
             };
         }
@@ -7315,6 +7507,7 @@ pub const ApiHttpServer = struct {
 
         pub fn forgetVolatileCursor(server: *ApiHttpServer) void {
             server.fk_generation_publication_cursor.store(0, .monotonic);
+            server.fk_generation_install_round.store(0, .monotonic);
         }
     } else struct {};
 
@@ -7326,8 +7519,10 @@ pub const ApiHttpServer = struct {
             .deadline_ns = platform_time.monotonicNs() +| 20 * std.time.ns_per_s,
             .setting_admin = true,
             .fk_generation_publication_authority = true,
+            .schema_validation_authority = true,
         };
-        const bytes = try self.source.systemCatalog(self.alloc, context, .{ .fk_generation_publication_work = self.fk_generation_publication_cursor.load(.monotonic) });
+        const cursor = self.fk_generation_publication_cursor.load(.monotonic);
+        const bytes = try self.source.systemCatalog(self.alloc, context, .{ .fk_generation_publication_work = cursor });
         defer self.alloc.free(bytes);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
@@ -7335,8 +7530,12 @@ pub const ApiHttpServer = struct {
         const work = try std.json.parseFromSliceLeaky(?publication.Publication, alloc, bytes, .{ .allocate = .alloc_always });
         const value = work orelse return;
         self.fk_generation_publication_cursor.store(value.plan.child_before.table_id, .monotonic);
+        // A child can have installed durably while its coverage scan still
+        // needs another child shard. Rotate on each full catalog sweep so
+        // the next shard can install before the first returns its receipt.
+        if (value.plan.child_before.table_id <= cursor) _ = self.fk_generation_install_round.fetchAdd(1, .monotonic);
         try value.validateState(alloc);
-        const target = (try coordinator.next(value)) orelse return;
+        const target = (try coordinator.nextWithInstallOffset(value, self.fk_generation_install_round.load(.monotonic))) orelse return;
         var command: publication.Command = .{
             .plan_id = value.plan.id,
             .child_table_id = value.plan.child_before.table_id,
@@ -7350,10 +7549,10 @@ pub const ApiHttpServer = struct {
                     .plan_id = value.plan.id,
                     .child_table_id = value.plan.child_before.table_id,
                     .child_table_name = value.plan.child_before.name,
-                    .child_group_id = child.group_id,
+                    .child_group_id = child.owner.range.group_id,
                     .action = child.action,
                 };
-                const receipt = try self.executeFkGenerationSource(alloc, child.table_name, child.group_id, request, context);
+                const receipt = try self.executeCapturedFkGenerationSource(alloc, child.owner, request, context);
                 try receipt.validate(request);
                 command.action = switch (child.action) {
                     .fence => .child_fenced,
@@ -7365,13 +7564,13 @@ pub const ApiHttpServer = struct {
             .parent => |parent| {
                 const request: control.Request = .{
                     .plan_id = value.plan.id,
-                    .parent_table_id = parent.table_id,
-                    .parent_group_id = parent.group_id,
+                    .parent_table_id = parent.owner.table.table_id,
+                    .parent_group_id = parent.owner.range.group_id,
                     .child_table_id = value.plan.child_before.table_id,
                     .child_table_name = value.plan.child_before.name,
                     .action = parent.action,
                 };
-                const receipt = try self.executeFkGenerationParent(alloc, parent.table_name, parent.group_id, request, context);
+                const receipt = try self.executeCapturedFkGenerationParent(alloc, parent.owner, request, context);
                 try receipt.validate(request);
                 command.action = switch (parent.action) {
                     .stage => .parent_staged,
@@ -7448,6 +7647,7 @@ pub const ApiHttpServer = struct {
             .action = undefined,
         };
         switch (value.target) {
+            .cancel_native_lost => command.action = .cancel_native_lost,
             .seal_support => {
                 command.action = .seal_support;
                 command.plan = try @import("fk_initial_create_plan_builder.zig").sealSupport(self, alloc, context, value.child_table_id);
@@ -7558,7 +7758,9 @@ pub const ApiHttpServer = struct {
         var trusted = context;
         trusted.setting_admin = true;
         trusted.fk_generation_publication_authority = true;
-        const response = self.source.systemCatalog(a, trusted, .{ .fk_generation_publication_begin = plan }) catch |err| switch (err) {
+        const input: @import("../system_catalog/server_call.zig").Call = .{ .fk_generation_publication_begin = plan };
+        const bound = try input.withCommandFence(context.sql_command_fence);
+        const response = self.source.systemCatalog(a, trusted, bound) catch |err| switch (err) {
             error.MetadataMutationOutcomeUnknown, error.OutOfMemory => {
                 var unknown = result;
                 unknown.state = .admission_unknown;
@@ -11310,6 +11512,47 @@ pub const ApiHttpServer = struct {
         return true;
     }
 
+    pub const agent_worker_hop_header = "X-Antfly-Agent-Worker-Hop";
+
+    pub fn forwardAgentWorkerRequest(self: *ApiHttpServer, request: http_common.HttpRequest, context: api_operation.RequestContext) !?contextual_operations.OwnedResponse {
+        const group = self.dedicated_agent_group orelse return null;
+        if (group.worker_node == null) return null;
+        try context.ensureActive();
+        const router = self.cfg.session_router orelse return error.RestoreJobPersistenceUnavailable;
+        const node = (try group.assignedWorker()) orelse return error.NotLeader;
+        try context.ensureActive();
+        if (node == router.localNodeId()) return null;
+        if (request.header(agent_worker_hop_header) != null) return error.TopologyChanged;
+        const transport = self.cfg.session_executor orelse return error.RestoreJobPersistenceUnavailable;
+        const base = (try router.nodeBaseUri(self.alloc, node)) orelse return error.RestoreJobPersistenceUnavailable;
+        defer self.alloc.free(base);
+        const uri = try @import("../common/http/url_path.zig").join(self.alloc, base, request.uri);
+        defer self.alloc.free(uri);
+        const forwarded_headers = [_][]const u8{ trusted_principal_header, mcp.protocol_version_header, mcp.method_header, mcp.name_header };
+        var headers: [forwarded_headers.len + 2]http_common.RequestHeader = undefined;
+        headers[0] = .{ .name = agent_worker_hop_header, .value = "1" };
+        var count: usize = 1;
+        for (forwarded_headers) |name| {
+            const value = request.header(name) orelse continue;
+            headers[count] = .{ .name = name, .value = value };
+            count += 1;
+        }
+        const timeout = @min(try context.remainingTimeoutMs() orelse 30_000, @as(u32, public_limits.Execution.max_timeout_ms));
+        var timeout_buffer: [10]u8 = undefined;
+        headers[count] = .{ .name = public_limits.Execution.timeout_header, .value = try std.fmt.bufPrint(&timeout_buffer, "{d}", .{timeout}) };
+        count += 1;
+        var outgoing = request;
+        outgoing.uri = uri;
+        outgoing.headers = headers[0..count];
+        outgoing.timeout_ms = timeout;
+        var response = transport.execute(self.alloc, outgoing) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => return error.RestoreJobPersistenceUnavailable,
+        };
+        defer response.deinit(self.alloc);
+        return try self.takeForwardedResponse(&response);
+    }
+
     pub const AgentJobKick = enum { scheduled, ran_inline, not_needed, busy };
 
     /// Start the next pass of a job in the background lane, unless the job
@@ -12302,6 +12545,22 @@ pub const ApiHttpServer = struct {
         return self.validateTableWritesAgainstSchemaWithContext(.{}, table_name, writes);
     }
 
+    fn validatePrimaryWriteSchema(alloc: std.mem.Allocator, owner_prepares: bool, schema_json: []const u8, writes: anytype) !void {
+        if (schema_json.len == 0) return;
+        if (owner_prepares and std.mem.eql(u8, schema_json, tables_api.default_schema_json)) return;
+        var schema = try tables_api.parseValidatedTableSchema(alloc, schema_json);
+        defer schema.deinit(alloc);
+        // A mounted shard's preparation schema can lag a completed remote DDL.
+        // Validate plain documents and row-local CHECKs against the current
+        // catalog before a hosted proposal can acknowledge the write.
+        // Native preparation alone evaluates defaults and generated values so
+        // a volatile expression never runs on a discarded preflight copy.
+        const check_rows = schema.storage_mode == .relational and schema.checks != null and schema.checks.?.value.len != 0;
+        if (owner_prepares and ((schema.storage_mode != .document and !check_rows) or schema.column_defaults != null or
+            schema.generated_columns != null or schema.external_base_source != null)) return;
+        try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
+    }
+
     pub fn validateTableWritesAgainstSchemaWithContext(self: *ApiHttpServer, context: api_operation.RequestContext, table_name: []const u8, writes: anytype) !void {
         try context.ensureActive();
         if (writes.len == 0) return;
@@ -12312,15 +12571,7 @@ pub const ApiHttpServer = struct {
             var parsed = try std.json.parseFromSlice(@import("../system_catalog/projection.zig").WriteValidation, self.alloc, bytes, .{});
             defer parsed.deinit();
             try context.ensureActive();
-            // Native preparation owns the actual values that will commit,
-            // including volatile defaults. Keep extension-shape admission here;
-            // evaluating the primary defaults in a discarded preflight copy
-            // would require unrelated I/O and could validate different values.
-            if (!owner_prepares and parsed.value.schema_json.len != 0) {
-                var schema = try tables_api.parseValidatedTableSchema(self.alloc, parsed.value.schema_json);
-                defer schema.deinit(self.alloc);
-                try tables_api.validateWritesAgainstTableSchema(self.alloc, schema, writes);
-            }
+            try validatePrimaryWriteSchema(self.alloc, owner_prepares, parsed.value.schema_json, writes);
             for (parsed.value.data_shapes) |shape| {
                 try context.ensureActive();
                 try validateExtensionDataShapeSchema(self.alloc, shape);
@@ -12339,11 +12590,7 @@ pub const ApiHttpServer = struct {
         var snapshot = snapshot_opt orelse return;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
-        if (!owner_prepares and table.schema_json.len != 0) {
-            var parsed_schema = try tables_api.parseValidatedTableSchema(self.alloc, table.schema_json);
-            defer parsed_schema.deinit(self.alloc);
-            try tables_api.validateWritesAgainstTableSchema(self.alloc, parsed_schema, writes);
-        }
+        try validatePrimaryWriteSchema(self.alloc, owner_prepares, table.schema_json, writes);
         try validateWritesAgainstExtensionDataShapes(self.alloc, &snapshot, table_name, writes);
         try context.ensureActive();
     }
@@ -13739,16 +13986,33 @@ pub const ApiHttpServer = struct {
         self.source.freeAdminSnapshot(snapshot);
     }
 
+    // This adapter accepts platform deadlines from API callers. Translate at
+    // the provider boundary, where routing may use a distinct awake clock.
+    fn catalogProviderDeadline(routing: table_catalog.CatalogRoutingSource, platform_deadline_ns: ?u64) ?u64 {
+        const budget: table_catalog.RoutingBudget = .{ .io = routing.io };
+        return budget.deadlineFrom(.{ .deadline_ns = platform_deadline_ns });
+    }
+
     fn apiHttpServerCatalogRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.projection.snapshot(routing.projection.ptr, deadline_ns);
+        const provider_deadline = catalogProviderDeadline(routing, deadline_ns);
+        // Use the stable callback ABI when the capability exposes the same
+        // provider through StatusSource. Keep its matching snapshot release.
+        if (routing.projection.ptr == self.source.ptr and
+            routing.projection.snapshot == self.source.vtable.routing_snapshot)
+            return self.source.routingSnapshot(provider_deadline);
+        return routing.projection.snapshot(routing.projection.ptr, provider_deadline);
     }
 
     fn apiHttpServerCatalogLinearizableRoutingSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !metadata_api.CatalogRoutingSnapshot {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.authority.linearizable_snapshot(routing.authority.ptr, deadline_ns);
+        const provider_deadline = catalogProviderDeadline(routing, deadline_ns);
+        if (routing.authority.ptr == self.source.ptr and
+            routing.authority.linearizable_snapshot == self.source.vtable.linearizable_routing_snapshot)
+            return self.source.linearizableRoutingSnapshot(provider_deadline);
+        return routing.authority.linearizable_snapshot(routing.authority.ptr, provider_deadline);
     }
 
     fn apiHttpServerCatalogFreeRoutingSnapshot(ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void {
@@ -13760,7 +14024,7 @@ pub const ApiHttpServer = struct {
     fn apiHttpServerCatalogWaitForRoutingChange(ptr: *anyopaque, observed_token: metadata_api.CatalogRoutingChangeToken, deadline_ns: u64, probe_interval_ns: u64) !table_catalog.CatalogChangeWaitResult {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         const routing = self.source.routingSource() orelse return error.CatalogRoutingUnavailable;
-        return try routing.waitForChange(observed_token, deadline_ns, probe_interval_ns);
+        return try routing.waitForChange(observed_token, catalogProviderDeadline(routing, deadline_ns).?, probe_interval_ns);
     }
 
     fn apiHttpServerCatalogAwaitRoute(
@@ -13778,7 +14042,7 @@ pub const ApiHttpServer = struct {
             routing,
             table_name,
             query,
-            deadline_ns,
+            catalogProviderDeadline(routing, deadline_ns).?,
             probe_interval_ns,
         );
     }
@@ -16456,20 +16720,20 @@ pub const ApiHttpServer = struct {
                 state.needs_adoption = true;
                 return error.SqlPeerUnavailable;
             }
-            _ = try self.tryAdoptSession(txn_id);
-            return null;
+            if (try self.tryAdoptSession(txn_id)) return null;
+            return error.SessionOwnerUnavailableBeforeDispatch;
         };
         const uri = try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ base_uri, req.uri });
         defer self.alloc.free(uri);
         var outgoing = req;
         outgoing.uri = uri;
         var delivery: http_common.RequestDeliveryTracker = .{};
+        outgoing.delivery_tracker = &delivery;
         var budget_headers: [4]http_common.RequestHeader = undefined;
         var budget_buffer: [20]u8 = undefined;
         if (sql) |state| {
             outgoing.timeout_ms = try state.control.timeoutMs();
             outgoing.cancellation = state.control.cancellation;
-            outgoing.delivery_tracker = &delivery;
             if (state.propagate_execution_deadline) {
                 @memcpy(budget_headers[0..req.headers.len], req.headers);
                 budget_headers[req.headers.len] = .{
@@ -16486,8 +16750,17 @@ pub const ApiHttpServer = struct {
             if (sql) |state| {
                 state.needs_adoption = true;
                 return sqlForwardFailure(err, delivery.load());
-            } else if (try self.tryAdoptSession(txn_id)) return null;
-            return err;
+            }
+            // Adoption transfers the durable session, including any work
+            // accepted before a lost reply. Never execute that mutation twice.
+            if (req.method != .GET and delivery.load() != .not_sent)
+                return error.SessionWriteOutcomeUnknown;
+            switch (err) {
+                error.Canceled, error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => return err,
+                else => {},
+            }
+            if (try self.tryAdoptSession(txn_id)) return null;
+            return error.SessionOwnerUnavailableBeforeDispatch;
         };
     }
 
@@ -17158,7 +17431,13 @@ pub const ApiHttpServer = struct {
         };
         errdefer self.source.freeAdminSnapshot(&snapshot);
         var coordinated = integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables) catch |err| blk: {
-            if (err != error.PreparedGenerationChanged) return err;
+            switch (err) {
+                // A newly published table can already have passed the
+                // authoritative write-validation read while the cached
+                // administrative snapshot still omits its definition.
+                error.PreparedGenerationChanged, error.TableNotFound => {},
+                else => return err,
+            }
             const authoritative = try self.authoritativeIntegritySnapshot(request);
             self.source.freeAdminSnapshot(&snapshot);
             snapshot = authoritative;
@@ -17198,11 +17477,30 @@ pub const ApiHttpServer = struct {
         sync_level: db_mod.types.SyncLevel,
         request: api_operation.RequestContext,
     ) !?distributed_txn.CommitOutcome {
-        if (request.batch_identity) |identity|
-            return try source.commitIdentifiedBatch(alloc, tables, sync_level, request.cancellation, identity);
-        const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
-        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
-        return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
+        const graph = @import("sql/session/prepared_coordinator.zig");
+        const credential: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
+        const user = if (credential) |value| value.* else null;
+        request.ensureDeadlineActive() catch |err| return if (err == error.DeadlineExceeded) error.PreDecisionDeadlineExceeded else err;
+        if (request.batch_identity) |identity| {
+            // A windowed key authorizes one shard history. The graph
+            // coordinator's opaque reservation cannot replace that proof.
+            if (identity.windowed_incarnation != null)
+                return try source.commitBatchWithContext(alloc, tables, sync_level, request);
+            if (source.commitBatchWithContext(alloc, tables, sync_level, request)) |outcome| {
+                return outcome;
+            } else |err| switch (err) {
+                error.IdentifiedGraphRequired => {},
+                error.TopologyChanged, error.IdentifiedBatchUnsupported => {
+                    if (err == error.IdentifiedBatchUnsupported and self.cfg.graph_request_claim == null) return err;
+                    if (try graph.recoverIdentifiedGraphAfterRouteChange(self, alloc, user, request, tables, sync_level, identity)) |outcome| return outcome;
+                    return err;
+                },
+                else => return err,
+            }
+        }
+        if (try graph.commitGraphMutation(self, alloc, user, request, tables, sync_level)) |outcome| return outcome;
+        if (request.batch_identity != null) return error.GraphConstraintNotReady;
+        return source.commitBatchWithContext(alloc, tables, sync_level, request);
     }
 
     /// Only use at read-only preparation boundaries, never around commit.
@@ -17245,11 +17543,12 @@ pub const ApiHttpServer = struct {
         if (self.sharedApiIo()) |io| preparation_request.fanout_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&io);
         const raw_api = @import("sql/triggers/raw.zig");
         const protocol = @import("../metadata/topology_protocol.zig");
-        var raw = raw_api.Owner.create(self, alloc, preparation_request, tables, protocol.current_version >= protocol.sql_table_triggers_version) catch |err| return raw_api.captureFailure(.method_create, err);
+        var raw = raw_api.Owner.create(self, alloc, preparation_request, tables, protocol.current_version >= protocol.sql_table_triggers_version) catch |err| return precommitIntegrityPreparationError(raw_api.captureFailure(.method_create, err));
         defer if (raw) |owner| owner.deinit();
         const incoming = if (raw) |owner| owner.tables else tables;
         if (raw) |owner| preparation_request = owner.context;
-        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err| return raw_api.captureFailure(.select_integrity, err)) orelse {
+        const selected = (self.selectIntegritySnapshot(alloc, incoming, request) catch |err|
+            return precommitIntegrityPreparationError(raw_api.captureFailure(.select_integrity, err))) orelse {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
                 raw_api.finishPreparation(&raw, &retained_preparation.*.?) catch |err| return raw_api.captureFailure(.finish, err);
@@ -17344,7 +17643,8 @@ pub const ApiHttpServer = struct {
                 // Preparation only reads and owns speculative commands; no
                 // transaction has begun. Rebind the entire plan once against
                 // a read-indexed catalog, under the original deadline.
-                const authoritative = try self.authoritativeIntegritySnapshot(preparation_request);
+                const authoritative = self.authoritativeIntegritySnapshot(preparation_request) catch |read_err|
+                    return precommitIntegrityPreparationError(read_err);
                 self.source.freeAdminSnapshot(&snapshot);
                 snapshot = authoritative;
                 if (!try integrity.metadataRequiresCoordination(alloc, snapshot.tables, tables)) {
@@ -17446,6 +17746,7 @@ pub const ApiHttpServer = struct {
         if (profile_id) |id| std.log.info("antfly_bench_public_batch id={d} phase=commit", .{id});
         const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
+            error.IdentifiedGraphIndexRemoved => return error.IdentifiedGraphIndexRemoved,
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
             error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return error.GraphConstraintNotReady,
             error.ChangefeedCapabilityUnsupported => return error.Unavailable,
@@ -17462,7 +17763,10 @@ pub const ApiHttpServer = struct {
             error.ForeignKeyMatchFullViolation => return error.ForeignKeyMatchFullViolation,
             error.Forbidden => return error.Forbidden,
             error.RequestConflict => return error.RequestConflict,
-            error.IdentifiedBatchUnsupported, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
+            error.RequestExpired => return error.RequestExpired,
+            error.WrongRequestScope => return error.WrongRequestScope,
+            error.RequestFromFuture => return error.RequestFromFuture,
+            error.IdentifiedBatchUnsupported, error.IdentifiedGraphRequired, error.UnsupportedTableCommand, error.UnsupportedWriteGuarantee => {
                 if (request.batch_identity != null) return error.IdentifiedBatchUnsupported;
                 public_table_http.setLastBatchFailureName(err);
                 return error.InternalFailure;
@@ -17516,6 +17820,7 @@ pub const ApiHttpServer = struct {
             error.PreparedSchemaChanged,
             error.SchemaVersionChanged,
             error.CatalogGenerationChanged,
+            error.PreDispatchCatalogGenerationChanged,
             error.PreparedReadSetChanged,
             error.RowPolicyCatalogChanged,
             error.InvalidRowPolicyReceipt,
@@ -17614,6 +17919,9 @@ pub const ApiHttpServer = struct {
             error.HASyncCommitWaitStandbyNotInPolicy,
             => return error.HAWriteDurabilityPending,
             error.RaftBatchWriteOutcomeUnknown,
+            error.DeadlineExceeded,
+            error.Canceled,
+            error.Cancelled,
             // Transport shutdown is an expected lifecycle outcome, but by
             // itself does not prove that this batch's commit never began.
             // Preserve the conservative do-not-retry signal, not an internal
@@ -20154,6 +20462,7 @@ pub const ApiHttpServer = struct {
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
         table_name: []const u8,
+        logical_name: []const u8,
         request: api_operation.RequestContext,
     ) public_table_http.TableApi.ExecuteListArtifactEnrichmentsError![]u8 {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
@@ -20161,7 +20470,7 @@ pub const ApiHttpServer = struct {
         var snapshot = (self.statusAdminSnapshot() catch return error.InternalFailure) orelse return error.NotFound;
         defer self.source.freeAdminSnapshot(&snapshot);
         const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.NotFound;
-        return indexes_api.encodeArtifactEnrichmentList(alloc, table_name, table.indexes_json) catch return error.InternalFailure;
+        return indexes_api.encodeArtifactEnrichmentList(alloc, logical_name, table.indexes_json) catch return error.InternalFailure;
     }
 
     const PendingIndexInstallation = struct {
@@ -22057,11 +22366,17 @@ pub const ApiHttpServer = struct {
         const sources = try context_host.sourceTablesAlloc(a, tables, .{ .collect_fn = collectContextEnrichments }, table, artifact);
         const dependent_identity = try context_host.identityAlloc(a, owner.table_id);
         const deadline = platform_time.monotonicNs() +| @as(u64, @min(wait_timeout_ms, 30_000)) * std.time.ns_per_ms;
+        // A freshness wait can poll hundreds of times. Keep the catalog
+        // binding above, and reuse scratch space for each dependency report.
+        var poll = std.heap.ArenaAllocator.init(alloc);
+        defer poll.deinit();
         while (true) {
-            const outcome = try self.artifactPendingAlloc(a, table, sources, dependent_identity, key, artifact);
+            _ = poll.reset(.retain_capacity);
+            const scratch = poll.allocator();
+            const outcome = try self.artifactPendingAlloc(scratch, table, sources, dependent_identity, key, artifact);
             if (outcome.pending.len == 0) {
                 var report = outcome.read.report;
-                if (report == .object) try report.object.put(a, "current", .{ .bool = true });
+                if (report == .object) try report.object.put(scratch, "current", .{ .bool = true });
                 return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, report, .{}), .json = true };
             }
             if (platform_time.monotonicNs() >= deadline) {
@@ -22580,6 +22895,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const handled = source.reprocessDocumentArtifact(alloc, table_name, doc_key, artifact_name) catch |err| switch (err) {
             error.ReadTransientFailure => return error.InferenceUnavailable,
+            error.ArtifactReplayNotSubmitted, error.ArtifactPublicationPending => return error.ArtifactPublicationPending,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.InvalidArgument, error.NotFound => return error.NotFound,
             else => {
@@ -22604,6 +22920,7 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.NotFound;
         return (source.reprocessDocumentArtifactRange(alloc, table_name, artifact_name, req) catch |err| switch (err) {
+            error.ArtifactPublicationPending => return error.ArtifactPublicationPending,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityUnavailable,
             error.InvalidArgument => return error.InvalidRequest,
             error.NotFound => return error.NotFound,
@@ -22636,6 +22953,27 @@ pub const ApiHttpServer = struct {
         };
     }
 
+    // Pause and resume describe the desired state of the metric on every
+    // replica. Commit that state before dispatching to the current shard
+    // owners. Replacement voters reconcile it from the same index definition.
+    fn publishGraphMetricControl(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8, request: api_operation.RequestContext) !?db_mod.types.GraphMetricControl {
+        if (self.cfg.deployment_mode != .distributed) return null;
+        const paused = std.mem.eql(u8, action, "pause");
+        if (!paused and !std.mem.eql(u8, action, "resume")) return null;
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var snapshot = (try self.source.linearizableSnapshot(request)) orelse return error.MetadataSnapshotUnavailable;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        const table = tables_api.findTableByName(&snapshot, table_name) orelse return error.TableNotFound;
+        const update = try indexes_api.prepareGraphMetricControl(a, table.indexes_json, index_name, metric_name, paused);
+        var replacement = table.*;
+        replacement.indexes_json = update.indexes_json;
+        try request.ensureActive();
+        try self.source.replaceTableDefinition(table.*, replacement);
+        return update.decision;
+    }
+
     fn executePublicTableGraphMetricAction(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -22649,7 +22987,18 @@ pub const ApiHttpServer = struct {
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.MethodNotAllowed;
         const control = @import("index_maintenance_control.zig").Control{ .request = request };
-        var status = (source.graphMetricActionWithCancellation(alloc, table_name, index_name, metric_name, action, control.cancellation()) catch |err| switch (err) {
+        const decision = self.publishGraphMetricControl(alloc, table_name, index_name, metric_name, action, request) catch |err| switch (err) {
+            error.Canceled, error.Cancelled => return error.Canceled,
+            error.DeadlineExceeded, error.Timeout => return error.DeadlineExceeded,
+            error.TableNotFound, error.IndexNotFound, error.MetricNotReady => return error.NotFound,
+            error.CatalogGenerationChanged, error.TableGenerationChanged, error.TableTransitionActive => return error.Conflict,
+            error.NotLeader, error.GroupLeaderUnavailable, error.MetadataSnapshotUnavailable => return error.NotLeader,
+            else => {
+                std.log.err("graph metric catalog update failed err={s}", .{@errorName(err)});
+                return error.InternalFailure;
+            },
+        };
+        var status = (source.graphMetricActionWithControl(alloc, table_name, index_name, metric_name, action, decision, control.cancellation()) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.HAReadOnlyStandby,
             error.HAPromotedStandbyRequiresPrimaryOpen,
@@ -22657,6 +23006,7 @@ pub const ApiHttpServer = struct {
             => return error.NotLeader,
             error.TableTransitionActive,
             error.TableGenerationChanged,
+            error.IndexGenerationMismatch,
             error.GraphMetricDisabled,
             error.GraphMetricStatusConflict,
             error.GraphMetricActionPartialOutcome,
@@ -22671,6 +23021,7 @@ pub const ApiHttpServer = struct {
             },
         }) orelse return error.NotFound;
         defer status.deinit(alloc);
+        if (decision) |expected| if (expected.paused != status.maintenance_paused) return error.Conflict;
         return indexes_api.encodeGraphMetricStatusResponse(alloc, status) catch return error.InternalFailure;
     }
 
@@ -23099,6 +23450,11 @@ pub const ApiHttpServer = struct {
                     &attempt_marker,
                 ) catch |cleanup_err| {
                     std.log.err("cluster backup cleanup failed phase=rollback class={s}", .{@errorName(cleanup_err)});
+                    // Rollback may have removed the marker before timing out
+                    // on the cohort. Resume by attempt ID even in that case.
+                    self.scheduleClusterBackupAttemptCleanup(req.location, connection, attempt_id) catch |schedule_err| {
+                        std.log.warn("cluster backup rollback retry deferred class={s}", .{@errorName(schedule_err)});
+                    };
                 };
             } else if (!cluster_cleanup_safe) {
                 std.log.err("cluster backup publication outcome ambiguous phase=commit; retaining fenced attempt", .{});
@@ -23228,8 +23584,8 @@ pub const ApiHttpServer = struct {
                 switch (preparation) {
                     .ready => break,
                     .advanced => freeze_retry_ms = 25,
-                    .waiting, .waiting_for_producers => {
-                        const delay_ms: u32 = if (preparation == .waiting_for_producers) freeze_retry_ms else 10;
+                    .waiting, .retry_freeze => {
+                        const delay_ms: u32 = if (preparation == .retry_freeze) freeze_retry_ms else 10;
                         const remaining_ms = operation_request.remainingTimeoutMs() catch |err| return trace.preparationError(err) catch |zig017_err| {
                             zig017_return_error = zig017_err;
                             return zig017_err;
@@ -23239,7 +23595,7 @@ pub const ApiHttpServer = struct {
                             zig017_return_error = zig017_err;
                             return zig017_err;
                         };
-                        if (preparation == .waiting_for_producers) freeze_retry_ms = @min(250, freeze_retry_ms * 2);
+                        if (preparation == .retry_freeze) freeze_retry_ms = @min(250, freeze_retry_ms * 2);
                     },
                 }
             }
@@ -23692,11 +24048,71 @@ pub const ApiHttpServer = struct {
         job.* = parsed;
     }
 
-    pub fn submitRewriteSource(self: *ApiHttpServer, table: []const u8, request: @import("antfly_local_sources").storage_db_types.BatchRequest, context: api_operation.RequestContext) !void {
+    const RewriteScope = @import("antfly_local_sources").storage_db_online_source_contract.Scope;
+    const RestoreDonorFence = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Fence;
+    const ShardWork = @import("../metadata/quepaxa_shard_work.zig");
+
+    fn internalDataClient(self: *ApiHttpServer, alloc: std.mem.Allocator) !@import("http_client.zig").ApiHttpClient {
+        var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
+        _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
+        return client;
+    }
+
+    fn resolveRewriteShardWork(self: *ApiHttpServer, alloc: std.mem.Allocator, fence: RestoreDonorFence, context: api_operation.RequestContext) !?ShardWork.Route {
+        if (self.cfg.deployment_mode == .standalone) return null;
+        var snapshot = (try self.source.linearizableSnapshot(context)) orelse return null;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id == fence.owner_group_id and intent.record.bootstrap_mode == .quepaxa_genesis) {
+                var client = try self.internalDataClient(alloc);
+                return ShardWork.resolvePublicOwner(alloc, &snapshot, fence.namespace.table_id, fence.owner_group_id, &client, context);
+            }
+        }
+        return null;
+    }
+
+    pub fn submitRewriteSource(self: *ApiHttpServer, table: []const u8, scope: RewriteScope, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
+        return self.submitRestoreDonor(table, scope.fence, scope, false, request, input_context);
+    }
+
+    fn submitRestoreDonor(self: *ApiHttpServer, table: []const u8, fence: RestoreDonorFence, scope: ?RewriteScope, generation: bool, request: @import("antfly_local_sources").storage_db_types.BatchRequest, input_context: api_operation.RequestContext) !void {
+        const context = try input_context.platformDeadline();
         try context.ensureActive();
+        if (try self.resolveRewriteShardWork(self.alloc, fence, context)) |route| {
+            defer self.alloc.free(route.uri);
+            const worker = context.restore_work orelse return error.RestoreJobFenced;
+            const body = try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(self.alloc, request);
+            defer self.alloc.free(body);
+            var client = try self.internalDataClient(self.alloc);
+            return client.submitOnlineMergeWrite(route.uri, fence.owner_group_id, table, .{
+                .owner = route.work,
+                .rewrite = .{ .scope = scope, .replacement_fence = if (scope == null) fence else null, .generation = generation, .worker = worker },
+                .batch_json = body,
+            }, context);
+        }
         _ = (try (self.table_writes orelse return error.UnsupportedOperation).batch(self.alloc, table, request)) orelse return error.RestoreValidationPending;
         try context.ensureActive();
     }
+
+    const RewriteTopologyWrites = struct {
+        server: *ApiHttpServer,
+        scope: ?RewriteScope,
+        replacement_fence: ?RestoreDonorFence = null,
+        generation: bool = false,
+        context: api_operation.RequestContext,
+
+        fn source(self: *RewriteTopologyWrites) !table_writes.TableWriteSource {
+            if (self.scope == null and self.replacement_fence == null) return self.server.table_writes orelse error.UnsupportedOperation;
+            return .{ .ptr = self, .vtable = &.{ .batch = batch } };
+        }
+
+        fn batch(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, req: @import("antfly_local_sources").storage_db_types.BatchRequest) !?void {
+            const self: *RewriteTopologyWrites = @ptrCast(@alignCast(ptr));
+            const fence = if (self.scope) |scope| scope.fence else self.replacement_fence.?;
+            try self.server.submitRestoreDonor(table, fence, self.scope, self.generation, req, self.context);
+            return {};
+        }
+    };
 
     /// Same private authenticated donor transport as online topology. Rewrite
     /// requests have their own source role and reject all merge receiver arms.
@@ -23706,6 +24122,17 @@ pub const ApiHttpServer = struct {
         try request.validate();
         const group = request.ownerGroup();
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.online_merge_io orelse return error.RestoreValidationPending).execute(alloc, group, table, request, context);
+        if (try self.resolveRewriteShardWork(alloc, request.scope.fence, context)) |route| {
+            defer alloc.free(route.uri);
+            var client = try self.internalDataClient(alloc);
+            var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+            const remaining_ms = (try context.remainingTimeoutMs()) orelse 30_000;
+            const response = client.fetchGroupOnlineMergeIoWithWork(route.uri, group, table, request, @min(remaining_ms, 30_000), &cancellation, route.work) catch |err| switch (err) {
+                error.OnlineMergeReceiptMismatch => return error.OnlineSourceScopeChanged,
+                else => return err,
+            };
+            return response.body;
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group, .prefer_leader)) orelse return error.RestoreValidationPending;
@@ -24109,6 +24536,9 @@ pub const ApiHttpServer = struct {
                         .fence = entry.fence,
                         .handoff = target.generation_handoffs[entry.range],
                         .graph_scope = entry.graph_scope,
+                        .rewrite_source = for (target.rewrite_sources) |scope| {
+                            if (scope.fence.owner_group_id == old.ranges[entry.range].group_id) break scope;
+                        } else null,
                     };
                 } else null;
                 if (pending_handoff) |selected| {
@@ -24127,12 +24557,13 @@ pub const ApiHttpServer = struct {
                         zig017_return_error = zig017_err;
                         return zig017_err;
                     });
+                    var topology = RewriteTopologyWrites{ .server = self, .scope = selected.rewrite_source, .replacement_fence = if (selected.rewrite_source == null) selected.fence else null, .generation = selected.rewrite_source == null, .context = context };
                     (waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return zig017_failure: {
                         zig017_return_error = error.UnsupportedOperation;
                         break :zig017_failure error.UnsupportedOperation;
-                    }, self.table_writes orelse return zig017_failure: {
-                        zig017_return_error = error.UnsupportedOperation;
-                        break :zig017_failure error.UnsupportedOperation;
+                    }, topology.source() catch |err| {
+                        zig017_return_error = err;
+                        return err;
                     }, selected.table_name, selected.range.start_key, selected.fence, selected.graph_scope, .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest }) catch |zig017_err| {
                         zig017_return_error = zig017_err;
                         return zig017_err;
@@ -24205,9 +24636,10 @@ pub const ApiHttpServer = struct {
                             owner_cursor += 1;
                             continue;
                         }
-                        const writes = self.table_writes orelse return zig017_failure: {
-                            zig017_return_error = error.UnsupportedOperation;
-                            break :zig017_failure error.UnsupportedOperation;
+                        var topology = RewriteTopologyWrites{ .server = self, .scope = null, .replacement_fence = selected.fence, .generation = true, .context = context };
+                        const writes = topology.source() catch |err| {
+                            zig017_return_error = err;
+                            return err;
                         };
                         if (phase == .cutover) {
                             (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
@@ -24495,7 +24927,7 @@ pub const ApiHttpServer = struct {
                     }
                     var old_index = range_index - validation_owners.parents.items.len;
                     if (phase == .activating) old_index = std.math.maxInt(usize);
-                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?@import("antfly_local_sources").storage_db_online_source_contract.Scope, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
+                    const selected: ?struct { table: metadata_table_manager.TableRecord, range: metadata_table_manager.RangeRecord, fence: @import("antfly_local_sources").storage_db_relational_integrity_topology.Fence, rewrite_source: ?RewriteScope, generation: bool, replacement_fence: ?RestoreDonorFence, graph_scope: ?@import("antfly_local_sources").storage_db_graph_retirement_seal.Scope, handoff: ?stages.GenerationHandoffRange } = for (job.value.plan.targets) |target| {
                         if (target.native_reset != null) continue;
                         if (target.replace) |old| {
                             if (old.fences.len != old.ranges.len) return zig017_failure: {
@@ -24513,7 +24945,7 @@ pub const ApiHttpServer = struct {
                                 const rewrite_source = for (target.rewrite_sources) |source_scope| {
                                     if (source_scope.fence.owner_group_id == range.group_id) break source_scope;
                                 } else null;
-                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
+                                break .{ .table = old.table, .range = range, .fence = fence, .rewrite_source = rewrite_source, .generation = target.empty_generation, .replacement_fence = if (target.empty_generation or (target.materialized_view != null and target.materialized_view.?.refresh_identity != null)) fence else null, .graph_scope = if (phase == .cutover) (restore_staging.graphSealScopeForOldRange(self.alloc, job.value.plan, job.value.plan_digest, target, range) catch |zig017_err| {
                                     zig017_return_error = zig017_err;
                                     return zig017_err;
                                 }) else null, .handoff = (stages.generationHandoffForOldRange(target, range) catch |zig017_err| {
@@ -24533,6 +24965,11 @@ pub const ApiHttpServer = struct {
                             owner_cursor += 1;
                             continue;
                         }
+                        var topology = RewriteTopologyWrites{ .server = self, .scope = old.rewrite_source, .replacement_fence = old.replacement_fence, .generation = old.generation, .context = context };
+                        const topology_writes = topology.source() catch |err| {
+                            zig017_return_error = err;
+                            return err;
+                        };
                         if (phase == .cutover) {
                             if (old.handoff != null) (requireGenerationHandoffReceiptAuthority(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
@@ -24544,18 +24981,12 @@ pub const ApiHttpServer = struct {
                             (waitForRestoreCutoverFence(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
                                 break :zig017_failure error.UnsupportedOperation;
-                            }, self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, old.table.name, old.range.start_key, old.fence, old.graph_scope, if (phase == .cutover and old.handoff != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null) catch |zig017_err| {
+                            }, topology_writes, old.table.name, old.range.start_key, old.fence, old.graph_scope, if (phase == .cutover and old.handoff != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             });
                         } else {
-                            _ = (((self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }).batch(self.alloc, old.table.name, .{ .relational_topology = .{ .fence = old.fence, .action = .cancel } }) catch |zig017_err| {
+                            _ = (((topology_writes).batch(self.alloc, old.table.name, .{ .relational_topology = .{ .fence = old.fence, .action = .cancel } }) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             })) orelse return zig017_failure: {
@@ -24579,7 +25010,7 @@ pub const ApiHttpServer = struct {
                                 return zig017_err;
                             });
                             defer source_status.deinit();
-                            if (source_status.value.progress != null) (self.submitRewriteSource(old.table.name, .{ .online_source = .{ .release = source_scope } }, context) catch |zig017_err| {
+                            if (source_status.value.progress != null) (self.submitRewriteSource(old.table.name, source_scope, .{ .online_source = .{ .release = source_scope } }, context) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             });
@@ -24588,10 +25019,7 @@ pub const ApiHttpServer = struct {
                             (waitForGenerationHandoffSeal(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
                                 break :zig017_failure error.UnsupportedOperation;
-                            }, self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, old.table.name, old.range.start_key, old.fence, job.value.plan.id, job.value.plan_digest, old.handoff.?) catch |zig017_err| {
+                            }, topology_writes, old.table.name, old.range.start_key, old.fence, job.value.plan.id, job.value.plan_digest, old.handoff.?) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             })
@@ -24601,10 +25029,7 @@ pub const ApiHttpServer = struct {
                             (waitForGraphRetirementSeal(self.alloc, self.table_reads orelse return zig017_failure: {
                                 zig017_return_error = error.UnsupportedOperation;
                                 break :zig017_failure error.UnsupportedOperation;
-                            }, self.table_writes orelse return zig017_failure: {
-                                zig017_return_error = error.UnsupportedOperation;
-                                break :zig017_failure error.UnsupportedOperation;
-                            }, old.table.name, old.range.start_key, old.graph_scope.?) catch |zig017_err| {
+                            }, topology_writes, old.table.name, old.range.start_key, old.graph_scope.?) catch |zig017_err| {
                                 zig017_return_error = zig017_err;
                                 return zig017_err;
                             })
@@ -24953,9 +25378,42 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn executeResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, input_context: api_operation.RequestContext) ![]u8 {
+        return self.dispatchResolverOperation(alloc, table_name, group_id, body, input_context, true);
+    }
+
+    // The receiving server rechecks ownership and cannot forward again.
+    pub fn receiveResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, input_context: api_operation.RequestContext) ![]u8 {
+        return self.dispatchResolverOperation(alloc, table_name, group_id, body, input_context, false);
+    }
+
+    fn dispatchResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, input_context: api_operation.RequestContext, allow_forward: bool) ![]u8 {
         const context = try input_context.platformDeadline();
         try context.ensureActive();
         if (self.cfg.deployment_mode == .standalone) return (try (self.table_writes orelse return error.UnsupportedOperation).resolverOperationGroupLocal(alloc, group_id, table_name, body)) orelse return error.UnknownGroup;
+        // Resolver replay and review queues belong to one worker. A local
+        // quorum-capable voter may have no replay worker for this group.
+        if (self.cfg.shard_work_routing != null) {
+            if (try self.resolveResolverWorker(alloc, table_name, group_id, context)) |owner| {
+                defer alloc.free(owner.uri);
+                if (!allow_forward and owner.work.placement.node != self.localSessionNodeId()) return error.GroupLeaderUnavailable;
+                // A review decision has its own replicated compare predicate.
+                // Only observations can be discarded after a handoff.
+                const curation = @import("antfly_local_sources").storage_db_resolver_curation;
+                const parsed = try std.json.parseFromSlice(curation.ReviewRequest, alloc, body, .{});
+                defer parsed.deinit();
+                const result = if (owner.work.placement.node == self.localSessionNodeId())
+                    try self.executeResolverOperationLocal(alloc, table_name, group_id, body, context)
+                else
+                    try self.fetchResolverOperation(alloc, owner.uri, table_name, group_id, body, context);
+                errdefer alloc.free(result);
+                if (parsed.value.operation != .review) {
+                    var client = try self.internalDataClient(alloc);
+                    const current = try client.fetchShardWorkOwner(owner.uri, group_id, owner.work.placement, context);
+                    if (!std.mem.eql(u8, &current.encode(), &owner.work.token)) return error.GroupLeaderUnavailable;
+                }
+                return result;
+            }
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = (self.cfg.session_router orelse fallback.router()).withBudget(.{ .clock = .{ .deadline_ns = context.deadline_ns }, .cancellation = context.cancellation });
         var route = (table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader) catch |err| {
@@ -24969,21 +25427,36 @@ pub const ApiHttpServer = struct {
         try context.ensureActive();
         switch (route) {
             .local => return self.executeResolverOperationLocal(alloc, table_name, group_id, body, context),
-            .remote => |remote| {
-                var client = @import("http_client.zig").ApiHttpClient.init(alloc, self.cfg.session_executor orelse return error.HttpExecutorUnavailable);
-                _ = client.withInternalServiceAuth(self.cfg.internal_service_secret, self.cfg.internal_service_issuer);
-                var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
-                var reply = client.fetchGroupResolverOperationWithControl(remote.base_uri, group_id, table_name, body, try context.remainingTimeoutMs(), &cancellation) catch |err| {
-                    // Classify an exhausted request budget separately from an
-                    // unrelated transport timeout, including after acceptance.
-                    try context.ensureActive();
-                    return err;
-                };
-                defer reply.deinit(alloc);
-                try context.ensureActive();
-                return alloc.dupe(u8, reply.body);
-            },
+            .remote => |remote| return if (allow_forward) self.fetchResolverOperation(alloc, remote.base_uri, table_name, group_id, body, context) else error.GroupLeaderUnavailable,
         }
+    }
+
+    fn resolveResolverWorker(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, context: api_operation.RequestContext) !?ShardWork.Route {
+        var snapshot = (try self.source.linearizableSnapshot(context)) orelse return error.MetadataSnapshotUnavailable;
+        defer self.source.freeAdminSnapshot(&snapshot);
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id == group_id and intent.record.bootstrap_mode == .quepaxa_genesis) break;
+        } else return null;
+        const table_id = for (snapshot.tables) |table| {
+            if (std.mem.eql(u8, table.name, table_name)) break table.table_id;
+        } else return error.TableNotFound;
+        for (snapshot.ranges) |range| {
+            if (range.group_id == group_id and range.table_id == table_id) break;
+        } else return error.UnknownGroup;
+        var client = try self.internalDataClient(alloc);
+        return ShardWork.resolvePublicOwner(alloc, &snapshot, table_id, group_id, &client, context);
+    }
+
+    fn fetchResolverOperation(self: *ApiHttpServer, alloc: std.mem.Allocator, uri: []const u8, table_name: []const u8, group_id: u64, body: []const u8, context: api_operation.RequestContext) ![]u8 {
+        var client = try self.internalDataClient(alloc);
+        var cancellation = http_common.RequestCancellation.fromToken(context.cancellation);
+        var reply = client.fetchGroupResolverOperationWithControl(uri, group_id, table_name, body, try context.remainingTimeoutMs(), &cancellation) catch |err| {
+            try context.ensureActive();
+            return err;
+        };
+        defer reply.deinit(alloc);
+        try context.ensureActive();
+        return alloc.dupe(u8, reply.body);
     }
 
     fn executeResolverOperationLocal(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, body: []const u8, context: api_operation.RequestContext) ![]u8 {
@@ -25090,6 +25563,13 @@ pub const ApiHttpServer = struct {
         // native receipt authority in the configured receiver. They have no
         // replicated placement router to resolve before that validation.
         if (self.cfg.deployment_mode == .standalone) return (self.cfg.restore_parent_activation orelse return error.RestoreValidationPending).execute(alloc, table_name, group_id, request, context);
+        if (try self.resolveRewriteShardWork(alloc, request.fence, context)) |route| {
+            defer alloc.free(route.uri);
+            var client = try self.internalDataClient(alloc);
+            var routed = request;
+            routed.owner = route.work;
+            return client.fetchRestoreParentActivation(route.uri, group_id, table_name, routed, context);
+        }
         var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
         const router = self.cfg.session_router orelse fallback.router();
         var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.RestoreValidationPending;
@@ -25219,9 +25699,29 @@ pub const ApiHttpServer = struct {
         // exact hidden descriptor before applying a control entry.
         if (self.cfg.deployment_mode == .standalone)
             return (self.cfg.fk_initial_child orelse return error.GenerationAdmissionPending).execute(alloc, table_name, group_id, request, context);
-        var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
-        const router = self.cfg.session_router orelse fallback.router();
-        var route = (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
+        const publication = @import("../metadata/fk_generation_publication.zig");
+        const decision_bytes = try self.source.systemCatalog(alloc, context, .{ .fk_initial_child_decision = .{
+            .plan_id = request.plan_id,
+            .child_table_id = request.child_table_id,
+            .child_group_id = group_id,
+            .action = request.action,
+        } });
+        defer alloc.free(decision_bytes);
+        const parsed = try std.json.parseFromSlice(publication.InitialChildDecision, alloc, decision_bytes, .{});
+        defer parsed.deinit();
+        const decision = parsed.value;
+        try decision.validate();
+        if (decision.child.table_id != request.child_table_id or decision.range.group_id != group_id or
+            !std.mem.eql(u8, &decision.plan_id, &request.plan_id) or
+            !std.mem.eql(u8, decision.child.name, table_name) or
+            !std.mem.eql(u8, decision.child.name, request.child_table_name)) return error.GenerationPublicationChanged;
+        var route = if (decision.child.sql_persistence != null)
+            try self.capturedNativeFkDelivery(alloc, .{ .table = decision.child, .range = decision.range }, self.cfg.fk_initial_child != null, context)
+        else route: {
+            var fallback = table_router.CatalogBackedGroupRouter.init(self.catalogSource(), self.localSessionNodeId());
+            const router = self.cfg.session_router orelse fallback.router();
+            break :route (try table_router.resolveGroupRoute(alloc, self.catalogSource(), router, group_id, .prefer_leader)) orelse return error.GenerationAdmissionPending;
+        };
         defer route.deinit(alloc);
         switch (route) {
             .local => return (self.cfg.fk_initial_child orelse return error.GenerationAdmissionPending).execute(alloc, table_name, group_id, request, context),
@@ -25234,8 +25734,7 @@ pub const ApiHttpServer = struct {
     }
 
     /// The coordinator names only the immutable metadata publication. The
-    /// current owner leader independently fetches it and commits its receipt
-    /// through Raft; a stale route cannot install policy on a replacement.
+    /// serving shard independently fetches it and commits its receipt.
     pub fn executeRowPolicyInstall(self: *ApiHttpServer, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("row_policy_install.zig").Request, context: api_operation.RequestContext) !@import("row_policy_install.zig").Response {
         try context.ensureActive();
         try @import("row_policy_install.zig").validate(request, group_id);
@@ -27283,11 +27782,24 @@ pub const ApiHttpServer = struct {
         context.native_service = .memory;
         const body = try tables_api.encodeStoredCreateTableRequestAlloc(alloc, create);
         defer alloc.free(body);
-        const result = try self.source.systemCatalog(alloc, context, .{ .native_memory_create = .{
+        const result = self.source.systemCatalog(alloc, context, .{ .native_memory_create = .{
             .mutation = .{ .action = .create, .kind = .table, .database = target.database, .namespace = target.namespace, .name = target.table },
             .physical_name = physical,
             .create_table_json = body,
-        } });
+        } }) catch |err| switch (err) {
+            error.MetadataMutationOutcomeUnknown => {
+                // Provision the control row only after a fresh catalog read
+                // identifies the service-owned binding for this attempt.
+                const observed = self.source.systemCatalog(alloc, context, .{ .resolve = target }) catch return err;
+                defer alloc.free(observed);
+                var resolved = try std.json.parseFromSlice(?system_catalog.ResolvedTable, alloc, observed, .{ .ignore_unknown_fields = true });
+                defer resolved.deinit();
+                const bound = resolved.value orelse return err;
+                if (bound.native_service != .memory or !std.mem.eql(u8, bound.name, physical)) return err;
+                return;
+            },
+            else => return err,
+        };
         alloc.free(result);
     }
 
@@ -27538,6 +28050,7 @@ pub const ApiHttpServer = struct {
             error.TableTopologyProtocolUpgradeRequired => try contextualRetryableTextResponse(self.alloc, 503, "metadata cluster upgrade in progress; retry later"),
             error.RaftMutationDeadlineExceeded => try contextualRetryableTextResponse(self.alloc, 503, "metadata mutation deadline exceeded before admission; retry later"),
             error.NotLeader => try contextualRetryableTextResponse(self.alloc, 503, "metadata leader unavailable; retry later"),
+            error.ConstraintRetirementRequired => try contextual_operations.textAlloc(self.alloc, 409, "table has active relational constraints or incoming foreign keys; coordinated constraint retirement is required before deletion"),
             error.ExtensionOwnedObject => try contextual_operations.textAlloc(self.alloc, 409, "table is owned by an extension"),
             error.MetadataMutationNotApplied => try contextualMutationNotAppliedResponse(self.alloc),
             error.MetadataMutationOutcomeUnknown => try contextualMutationOutcomeUnknownTextResponse(self.alloc, "table mutation outcome is unknown; observe table state before retrying"),
@@ -29337,12 +29850,15 @@ pub const ApiHttpServer = struct {
         defer self.alloc.free(shard_resumes);
         for (running_state.shard_cursors, shard_resumes) |cursor, *out_resume| {
             out_resume.* = .{
+                .initial_bound = cursor.initial_bound,
                 .group_id = cursor.group_id,
                 .next_key = cursor.next_key,
                 .limit = cursor.limit,
             };
         }
         const req = db_mod.types.DocumentArtifactTableReprocessRequest{
+            .defer_unassigned = true,
+            .resume_from_key = shard_resumes.len == 0 and running_state.next_key != null,
             .from_key = if (shard_resumes.len > 0) "" else (running_state.next_key orelse running_state.from_key),
             .to_key = running_state.to_key,
             .selection = running_state.selection,
@@ -29388,6 +29904,7 @@ pub const ApiHttpServer = struct {
     pub fn handlePublicReauthorizeTableDestinations(
         self: *ApiHttpServer,
         table_name: []const u8,
+        display_name: []const u8,
         authenticated_identity: ?AuthenticatedIdentity,
     ) !contextual_operations.OwnedResponse {
         const current = (self.loadOwnedTableRecord(self.alloc, table_name) catch |err| {
@@ -29475,7 +29992,7 @@ pub const ApiHttpServer = struct {
         }
 
         const body = try std.json.Stringify.valueAlloc(self.alloc, .{
-            .table = table_name,
+            .table = display_name,
             .status = "authorized",
         }, .{});
         return contextual_operations.json(body, false);
@@ -29816,8 +30333,12 @@ pub const ApiHttpServer = struct {
     /// not O(retained history). It retries transient dispatch failures without
     /// requiring another client request.
     pub fn pollRestoreJobsOnce(self: *ApiHttpServer) !void {
-        // The metadata supervisor invokes this only on its current leader.
+        // The metadata supervisor invokes this only on its current worker.
         // Data coordinators have privacy_scan_coordinator disabled.
+        self.scheduleAgentJobsOnce() catch |err| switch (err) {
+            error.NotLeader => {},
+            else => std.log.warn("agent job scheduling failed err={s}", .{@errorName(err)}),
+        };
         try self.schedulePrivacyScans();
         if (self.cfg.restore_owner_progress_generation) |generation| {
             const current = generation.load(.acquire);
@@ -40314,6 +40835,38 @@ test "api http server serves extension catalog reads" {
     try std.testing.expectEqual(@as(u16, 405), write_resp.status);
 }
 
+test "catalog document validation precedes native batch and transaction preparation" {
+    const alloc = std.testing.allocator;
+    const schema =
+        \\{"default_type":"doc","enforce_types":true,"document_schemas":{"doc":{"schema":{"type":"object","properties":{"value":{"type":"string"}},"additionalProperties":false}}}}
+    ;
+    inline for (.{ db_mod.types.BatchWrite, db_mod.types.TransactionWrite }) |Write| {
+        const writes = [_]Write{
+            .{ .key = "current", .value = "{\"value\":\"current\"}" },
+            .{ .key = "stale", .value = "{\"value\":2}" },
+        };
+        for ([_]bool{ false, true }) |native| {
+            try ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, writes[0..1]);
+            try std.testing.expectError(error.InvalidBatchRequest, ApiHttpServer.validatePrimaryWriteSchema(alloc, native, schema, &writes));
+        }
+    }
+}
+
+test "catalog CHECK validation precedes native batch and transaction preparation" {
+    const alloc = std.testing.allocator;
+    const schema =
+        \\{"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":false}}},"checks":[{"name":"positive","column":"id","op":"gt","value":0}]}
+    ;
+    inline for (.{ db_mod.types.BatchWrite, db_mod.types.TransactionWrite }) |Write| {
+        const writes = [_]Write{
+            .{ .key = "valid", .value = "{\"id\":1}" },
+            .{ .key = "invalid", .value = "{\"id\":-1}" },
+        };
+        try ApiHttpServer.validatePrimaryWriteSchema(alloc, true, schema, writes[0..1]);
+        try std.testing.expectError(error.RelationalCheckViolation, ApiHttpServer.validatePrimaryWriteSchema(alloc, true, schema, &writes));
+    }
+}
+
 test "system catalog validates writes against table-specific extension data shapes" {
     const alloc = std.testing.allocator;
     const shape_schema = "{\"default_type\":\"doc\",\"enforce_types\":true,\"document_schemas\":{\"doc\":{\"schema\":{\"type\":\"object\",\"properties\":{\"body\":{\"type\":\"text\"},\"kind\":{\"type\":\"keyword\"}}}}}}";
@@ -48037,6 +48590,7 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     const Fake = struct {
         db: *db_mod.DB,
         committed: bool = false,
+        snapshot_failure: ?anyerror = null,
         read_failure: ?anyerror = null,
         commit_failure: ?anyerror = null,
         commit_calls: usize = 0,
@@ -48050,6 +48604,7 @@ test "api http server coordinated batch outcomes retain prepared names and confl
         }
         fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.snapshot_failure) |err| return err;
             return .{ .status = try status(ptr), .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
         }
         fn releaseSnapshot(ptr: *anyopaque, _: *metadata_api.AdminSnapshot) void {
@@ -48122,10 +48677,19 @@ test "api http server coordinated batch outcomes retain prepared names and confl
     const calls = fake.commit_calls;
     var retained: ?integrity.Prepared = null;
     defer if (retained) |*prepared| prepared.deinit();
-    fake.read_failure = error.StorageReadTemporarilyUnavailable;
-    try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
-    try std.testing.expect(retained == null);
-    try std.testing.expectEqual(calls, fake.commit_calls);
+    for ([_]anyerror{ error.MetadataSnapshotHeadMismatch, error.CatalogProjectionRefreshRequired }) |snapshot_failure| {
+        fake.snapshot_failure = snapshot_failure;
+        try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
+        try std.testing.expect(retained == null);
+        try std.testing.expectEqual(calls, fake.commit_calls);
+    }
+    fake.snapshot_failure = null;
+    for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.RestoreStagingInProgress }) |read_failure| {
+        fake.read_failure = read_failure;
+        try std.testing.expectError(error.PreDecisionReadUnavailable, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
+        try std.testing.expect(retained == null);
+        try std.testing.expectEqual(calls, fake.commit_calls);
+    }
     fake.read_failure = null;
     fake.commit_failure = error.CommitDecisionUnknown;
     try std.testing.expectError(error.CommitDecisionUnknown, server.commitPublicTableBatchWithIntegrity(alloc, writer, &requests, .write, .{}, &retained));
@@ -48277,6 +48841,7 @@ test "api http server routes table batches through the batch commit hook" {
         batch_calls: usize = 0,
         transaction_calls: usize = 0,
         batch_commit_calls: usize = 0,
+        expire_during_commit: ?anyerror = null,
         commit_error: ?anyerror = null,
         repair_outcome: bool = false,
         legacy_visibility_pending_outcome: bool = false,
@@ -48290,6 +48855,7 @@ test "api http server routes table batches through the batch commit hook" {
                     .batch = batch,
                     .commit_transaction = commitTransaction,
                     .commit_batch = commitBatch,
+                    .commit_batch_with_cancellation = commitBatchWithCancellation,
                 },
             };
         }
@@ -48314,6 +48880,24 @@ test "api http server routes table batches through the batch commit hook" {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.transaction_calls += 1;
             return error.TestUnexpectedResult;
+        }
+
+        fn commitBatchWithCancellation(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            cancellation: CancellationToken,
+        ) anyerror!?distributed_txn.CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.expire_during_commit) |outcome| {
+                try cancellation.check();
+                try std.testing.io.sleep(.fromMilliseconds(120), .awake);
+                try std.testing.expect(cancellation.isCancelled());
+                try std.testing.expectError(error.DeadlineExceeded, cancellation.check());
+                return outcome;
+            }
+            return commitBatch(ptr, alloc, tables, sync_level);
         }
 
         fn commitBatch(
@@ -48387,6 +48971,20 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(std.mem.indexOf(u8, unknown_resp.body, "write outcome unknown") != null);
         try std.testing.expectEqual(calls_before + 1, writes.batch_commit_calls);
     }
+
+    for ([_]anyerror{ error.DeadlineExceeded, error.EnrichmentWaitTimeout }, [_]u16{ 409, 202 }) |failure, expected_status| {
+        writes.expire_during_commit = failure;
+        var expired = try executeHttpxTestRequest(&server, .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .headers = &.{.{ .name = @import("antfly_public_limits").Execution.timeout_header, .value = "100" }},
+            .body = batch_body,
+        });
+        defer expired.deinit(std.testing.allocator);
+        try std.testing.expectEqual(expected_status, expired.status);
+    }
+    writes.expire_during_commit = null;
 
     const abort_causes = [_]anyerror{ error.TransactionPrepareAbortedUnavailable, error.TransactionPrepareAbortedRowPolicyDenied };
     for (abort_causes, [_]u16{ 503, 403 }) |failure, expected_status| {
@@ -50672,7 +51270,7 @@ test "api http server enforces session adoption timeout when configured" {
     var server = try ApiHttpServer.initWithConfig(
         alloc,
         .{
-            .session_store_path = session_path,
+            .session_store = &durable,
             .session_router = router.iface(),
             .session_executor = FailingExecutor.executor(),
             .session_owner_lease_ttl_ns = std.time.ns_per_s,
@@ -66665,6 +67263,58 @@ test "resolver curation HTTP source reads reverse bind logical names in fenced b
     try std.testing.expectError(error.Forbidden, server.authorizeTableReads(arena.allocator(), .{}, &names));
 }
 
+test "resolver curation HTTP discards a replay observation after a worker handoff" {
+    const wire = @import("../replication/shard_work_routing.zig");
+    const Fixture = struct {
+        tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 3, .name = "source" }},
+        ranges: [1]metadata_table_manager.RangeRecord = .{.{ .table_id = 3, .group_id = 7, .start_key = "" }},
+        stores: [1]metadata_table_manager.StoreRecord = .{.{ .store_id = 2, .node_id = 2, .api_url = "http://worker" }},
+        placements: [1]raft_reconciler.PlacementIntent = .{.{ .store_id = 2, .record = .{ .group_id = 7, .replica_id = 2, .local_node_id = 2, .bootstrap_mode = .quepaxa_genesis, .metadata_version = 1 } }},
+        generation: u64 = 1,
+        handoff: bool = false,
+        probes: usize = 0,
+        reads: usize = 0,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metadata_incarnation = @splat(1), .metrics = .{} };
+        }
+        fn snapshot(ptr: *anyopaque, _: api_operation.RequestContext) !?metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .status = try status(ptr), .tables = &self.tables, .ranges = &self.ranges, .stores = &self.stores, .placement_intents = &self.placements, .split_transitions = &.{}, .merge_transitions = &.{} };
+        }
+        fn local(_: *anyopaque, _: u64, _: wire.Request, _: api_operation.RequestContext) !wire.Token.Encoded {
+            return error.GroupLeaderUnavailable;
+        }
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(std.mem.startsWith(u8, request.uri, "http://worker/"));
+            if (std.mem.endsWith(u8, request.uri, wire.suffix)) {
+                self.probes += 1;
+                const token: wire.Token = .{ .group = 7, .application = 3, .incarnation = @splat(1), .configuration = 1, .node = 2, .generation = self.generation, .decision = 1 };
+                return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(a, token.encode(), .{}) };
+            }
+            self.reads += 1;
+            if (self.handoff) self.generation += 1;
+            return .{ .status = 200, .body = try a.dupe(u8, "{\"resolvers\":[]}") };
+        }
+    };
+    var fixture: Fixture = .{};
+    const a = std.testing.allocator;
+    var server = ApiHttpServer.init(a, .{
+        .shard_work_routing = .{ .ptr = &fixture, .resolve = Fixture.local },
+        .session_executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } },
+    }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .linearizable_snapshot = Fixture.snapshot } }, null, null);
+    defer server.deinit();
+    const body = "{\"operation\":\"progress\"}";
+    const response = try server.executeResolverOperation(a, "source", 7, body, .{});
+    defer a.free(response);
+    try std.testing.expectEqualStrings("{\"resolvers\":[]}", response);
+    fixture.handoff = true;
+    try std.testing.expectError(error.GroupLeaderUnavailable, server.executeResolverOperation(a, "source", 7, body, .{}));
+    try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+    try std.testing.expectEqual(@as(usize, 4), fixture.probes);
+}
+
 test "resolver curation HTTP remote owner calls retain deadlines and cancellation" {
     const Fixture = struct {
         calls: usize = 0,
@@ -66708,6 +67358,8 @@ test "resolver curation HTTP remote owner calls retain deadlines and cancellatio
     const body = "{\"operation\":\"progress\"}";
     const response = try server.executeResolverOperation(std.testing.allocator, "source", 7, body, .{ .deadline_ns = clock.monotonicNs() + std.time.ns_per_s });
     std.testing.allocator.free(response);
+    try std.testing.expectError(error.GroupLeaderUnavailable, server.receiveResolverOperation(std.testing.allocator, "source", 7, body, .{}));
+    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
     fixture.timeout = true;
     try std.testing.expectError(error.DeadlineExceeded, server.executeResolverOperation(std.testing.allocator, "source", 7, body, .{ .deadline_ns = clock.monotonicNs() + 5 * std.time.ns_per_ms }));
     try std.testing.expectError(error.DeadlineExceeded, server.executeResolverOperation(std.testing.allocator, "source", 7, body, .{ .deadline_ns = 0 }));
@@ -68113,7 +68765,7 @@ test "SQL pgwire native recovery rejection requires an authoritative abort befor
 
 test "SQL pgwire native prepared metadata survives retention and refused admission leaves no orphan" {
     const a = std.testing.allocator;
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const Fixture = struct {
         metadata: *Store,
@@ -68301,7 +68953,7 @@ test "SQL policy publication submission distinguishes preflight refusal from unk
 
 test "SQL pgwire native schema rewrite pre-submission failure retires its prepared proof" {
     const a = std.testing.allocator;
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const Fixture = struct {
         metadata: *Store,
@@ -68504,7 +69156,7 @@ test "SQL pgwire native catalog forwarding preserves native read authority" {
 
 test "SQL pgwire native CREATE preflight failure retires prepared owner" {
     const a = std.testing.allocator;
-    const Store = @import("../metadata/storage/raft_apply_store.zig").RaftApplyStore;
+    const Store = @import("../metadata/storage/apply_store.zig").ApplyStore;
     const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const Fixture = struct {
         metadata: *Store,

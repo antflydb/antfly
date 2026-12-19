@@ -455,7 +455,15 @@ pub fn configureRestoreOwnerDb(alloc: std.mem.Allocator, db: *db_mod.DB, bootstr
         }
         if (progress.value.phase == .published) {
             if (allow_canceled) return error.RestoreStagingScopeChanged;
-            try db.installRestoreStagingBootstrap(alloc, bootstrap);
+            // A published owner can split, merge or evolve its schema. Its
+            // immutable bootstrap authenticates the original reservation.
+            // Never reinstall those historical bounds over the live owner.
+            const staging_contract = @import("db/restore_staging_contract.zig");
+            const stored = (try db.core.getStoreValue(alloc, staging_contract.bootstrap_key)) orelse return error.RestoreStagingScopeChanged;
+            defer alloc.free(stored);
+            const expected = try bootstrap.encode(alloc);
+            defer alloc.free(expected);
+            if (!std.mem.eql(u8, stored, expected)) return error.RestoreStagingScopeChanged;
             return;
         }
     } else {
@@ -2186,7 +2194,11 @@ pub fn reconcileStorageKernelOwnerDbControlled(
         .indexes_pending = provisioned.indexes_pending,
     };
     if (provisioned.indexes_pending != 0) {
-        _ = try db.advanceGeneratedArtifactCleanupPage(target_index_name);
+        _ = db.advanceGeneratedArtifactCleanupPage(target_index_name) catch |err| switch (err) {
+            // The owner stays open so ordered catalog withdrawal can apply.
+            error.IndexArtifactCleanupPending => .busy,
+            else => return err,
+        };
     }
 
     // A published restore generation carries a durable phase marker whose
@@ -2486,7 +2498,10 @@ pub fn runGraphMetricMaintenanceOrActionJsonAlloc(
     if (parsed.value.index_name.len == 0 or parsed.value.metric_name.len == 0 or parsed.value.action.len == 0) {
         return error.InvalidGraphMetricAction;
     }
-    var status = try applyGraphMetricActionToDb(
+    var status = if (parsed.value.control) |control| blk: {
+        if (!std.mem.eql(u8, parsed.value.action, "apply_catalog_control")) return error.InvalidGraphMetricAction;
+        break :blk try db.applyGraphMetricControl(alloc, parsed.value.index_name, parsed.value.metric_name, control);
+    } else try applyGraphMetricActionToDb(
         alloc,
         db,
         parsed.value.index_name,

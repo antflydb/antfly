@@ -294,11 +294,16 @@ pub const SystemCatalogCommand = struct {
     sql_catalog_admission: ?@import("../../system_catalog/catalog_mutations.zig").Admission = null,
     sql_subscription_ddl: ?struct {
         subscription_apply: ?bool = null,
+        subscription_credential_issuer: ?bool = null,
 
         pub fn jsonStringify(self: @This(), writer: anytype) !void {
-            if (self.subscription_apply) |connected|
-                return writer.write(.{ .subscription_apply = connected });
             try writer.beginObject();
+            inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+                if (@field(self, field)) |value| {
+                    try writer.objectField(field);
+                    try writer.write(value);
+                }
+            }
             try writer.endObject();
         }
     } = null,
@@ -541,10 +546,13 @@ pub const CatalogProjectionRequest = union(enum) {
     table_retirement_receipt: @import("../retirement/table/receipt.zig").Request,
     scope_retirement_work: u64,
     store_report_basis: u64,
+    native_schema_migration_ready: u64,
     quepaxa_replica_admission: @import("../initial_placement.zig").AdmissionRequest,
     native_return_cutover_digest: u64,
     quepaxa_replacement_candidate: u64,
     quepaxa_pending_successor: ?[]const u8,
+    quepaxa_placement_reserved: u64,
+    quepaxa_table_has_pending_successor: u64,
     quepaxa_repair_candidate_page: @import("../quepaxa_successor_plan.zig").RepairQuery,
     quepaxa_store_probe_page: ?[]const u8,
     quepaxa_successor_plan: struct { group: u64, predecessor_epoch: u64 },
@@ -586,6 +594,7 @@ pub const CatalogProjectionRequest = union(enum) {
     standalone_native_owner_binding: void,
     relational_index_status: @import("../relational_index/publication.zig").StatusRequest,
     relational_index_prepare: @import("../relational_index/publication.zig").PrepareRequest,
+    relational_index_placement_decoder: u64,
     relational_index_admission_status: @import("../relational_index/publication.zig").AdmissionRequest,
     relational_index_begin_preflight: @import("../relational_index/publication.zig").BeginRequest,
     relational_index_publish_preflight: @import("../relational_index/publication.zig").DecidePublish,

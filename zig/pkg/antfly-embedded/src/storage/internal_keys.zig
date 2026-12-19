@@ -1120,18 +1120,23 @@ pub fn matchesGraphGlobalEdgeContenderIndexName(key: []const u8, index_name: []c
     return componentEquals(key, doc_term + 2 + 1, index_name);
 }
 
+/// The key's generation identifies the owner even for a tombstone.
+pub fn requireGraphGlobalEdgeContenderGeneration(key: []const u8, generation: u64) !usize {
+    if (!isGraphGlobalEdgeContenderKey(key) or generation == 0) return error.InvalidGraphEdgeContender;
+    const doc_end = (findComponentTerminator(key, 1) orelse unreachable) + 2;
+    const offset = (findComponentTerminator(key, doc_end + 1) orelse unreachable) + 2;
+    if (std.mem.readInt(u64, key[offset..][0..8], .big) != generation) return error.GraphGenerationMismatch;
+    return offset;
+}
+
 /// Move an authenticated contender into a receiver's physical incarnation.
 /// Logical edge/state hashes remain unchanged; only the fenced generation is
 /// owner-local. Tombstones use this same operation as live records.
 pub fn rebindGraphGlobalEdgeContenderKeyAlloc(alloc: Allocator, key: []const u8, source_generation: u64, receiver_generation: u64) ![]u8 {
-    if (!isGraphGlobalEdgeContenderKey(key) or source_generation == 0 or receiver_generation == 0)
-        return error.InvalidGraphEdgeContender;
-    const doc_end = (findComponentTerminator(key, 1) orelse unreachable) + 2;
-    const generation_offset = (findComponentTerminator(key, doc_end + 1) orelse unreachable) + 2;
-    if (std.mem.readInt(u64, key[generation_offset..][0..8], .big) != source_generation)
-        return error.GraphGenerationMismatch;
+    if (receiver_generation == 0) return error.InvalidGraphEdgeContender;
+    const offset = try requireGraphGlobalEdgeContenderGeneration(key, source_generation);
     const rebound = try alloc.dupe(u8, key);
-    std.mem.writeInt(u64, rebound[generation_offset..][0..8], receiver_generation, .big);
+    std.mem.writeInt(u64, rebound[offset..][0..8], receiver_generation, .big);
     return rebound;
 }
 
@@ -2349,6 +2354,14 @@ pub fn matchesGraphEdgeIndexName(key: []const u8, index_name: []const u8) bool {
     return matchesGraphRelationshipIndexName(key, index_name, false);
 }
 
+pub fn matchesGraphArtifactIndexName(key: []const u8, index_name: []const u8) bool {
+    return matchesGraphEdgeIndexName(key, index_name) or
+        matchesGraphRetirementIndexName(key, index_name) or
+        matchesGraphAssetStateIndexName(key, index_name) or
+        matchesGraphEdgeContenderIndexName(key, index_name) or
+        matchesGraphGlobalEdgeContenderIndexName(key, index_name);
+}
+
 pub fn matchesGraphRetirementIndexName(key: []const u8, index_name: []const u8) bool {
     return matchesGraphRelationshipIndexName(key, index_name, true);
 }
@@ -2963,7 +2976,11 @@ pub fn graphRetirementPrefixAlloc(alloc: Allocator, owner: []const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try appendDocumentPrefix(&out, alloc, owner);
+    // The historical kind byte also prefixes extraction ordinals.
+    // A producer can itself be called "graph", so readers still check
+    // isGraphRetirementKey before interpreting or deleting a record.
     try out.append(alloc, graph_retirement_kind);
+    try appendEncodedComponent(&out, alloc, "graph");
     return out.toOwnedSlice(alloc);
 }
 

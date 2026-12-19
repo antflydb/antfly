@@ -125,6 +125,7 @@ pub fn stepInitialSnapshot(server: *Server, allocator: A, after: *?u64, context:
             .context = bounded,
             .auth_enabled = server.cfg.auth_enabled,
             .user_manager = server.cfg.user_manager,
+            .server = server,
         }, work.item, server.subscription_capture_worker);
         return;
     };
@@ -175,8 +176,7 @@ const CleanupAuthority = struct {
         defer scratch.deinit();
         const current = try self.control.cleanupDefinition(scratch.allocator(), self.item, self.disabling);
         if (current.checkpoint != self.checkpoint) return error.ReplicationCutoverAuthorityLost;
-        const Credential = @import("replication_subscription_capture.zig").Credential;
-        try (Credential{ .auth_enabled = self.control.auth_enabled, .manager = self.control.user_manager, .actor = current.actor }).require("", 0);
+        try self.control.credential(current.actor).require("", 0, self.control.context);
     }
 
     fn observe(_: *anyopaque, _: foreign.SubscriptionOrigin.Observation) !void {
@@ -197,6 +197,7 @@ fn cleanupSubscription(server: *Server, a: A, group: u64, incarnation: [32]u8, i
         .context = context,
         .auth_enabled = server.cfg.auth_enabled,
         .user_manager = server.cfg.user_manager,
+        .server = server,
     };
     const definition = try control.cleanupDefinition(a, item, disabling);
     const provider_cut: struct { identity: [32]u8, snapshot_checkpoint: u64 } = switch (definition.source) {
@@ -227,11 +228,7 @@ fn cleanupSubscription(server: *Server, a: A, group: u64, incarnation: [32]u8, i
             .authority = .{ .ptr = &authority, .check_fn = CleanupAuthority.check, .observe_fn = CleanupAuthority.observe, .acknowledged_fn = CleanupAuthority.acknowledged },
         },
         .execution_deadline_ns = context.deadline_ns,
-        .password_required = (@import("replication_subscription_capture.zig").Credential{
-            .auth_enabled = control.auth_enabled,
-            .manager = control.user_manager,
-            .actor = definition.actor,
-        }).requiresProviderPassword(),
+        .password_required = control.credential(definition.actor).requiresProviderPassword(),
     });
     if (disabling) return control.finishDisable(a, item, definition.checkpoint);
     try control.finishDrop(a, item, definition.checkpoint);
@@ -270,14 +267,15 @@ fn readRecovery(server: *Server, a: A, context: Context, query: Query) !?registr
     return std.json.parseFromSliceLeaky(?registry.ReplicationRecovery, a, bytes, .{});
 }
 
-fn requireDestinationCredential(server: *Server, binding: registry.ReplicationRecovery, rights: u16) !void {
+fn requireDestinationCredential(server: *Server, binding: registry.ReplicationRecovery, rights: u16, context: Context) !void {
     const selected = binding.destination_credential orelse return error.Forbidden;
     const credential: @import("replication_subscription_capture.zig").Credential = .{
         .auth_enabled = server.cfg.auth_enabled,
         .manager = server.cfg.user_manager,
         .actor = selected.actor,
+        .server = server,
     };
-    try credential.require(selected.resource, rights);
+    try credential.require(selected.resource, rights, context);
 }
 
 fn replayStillCurrent(progress: registry.ReplicationProgress, attempt: admission.Attempt) bool {
@@ -333,7 +331,7 @@ fn coordinateRelationalEffects(server: *Server, a: A, members: []const wal_rows.
     const result = try a.alloc(wal_rows.WalMember, routed.manifest.len);
     for (result, routed.manifest, 0..) |*out, part, index| {
         const original = (grouped.getPtr(part.route.table_id) orelse return error.UnsupportedSqlExecution).member;
-        if (part.route.route.execution != .raft or !sameRoutingCut(cut, part.route) or
+        if (part.route.route.execution != .replicated or !sameRoutingCut(cut, part.route) or
             part.schema_version != original.group.participant.schema_version or
             !std.mem.eql(u8, part.table_name, original.group.participant.table_name)) return error.CatalogGenerationChanged;
         out.* = .{ .group = .{ .participant = part, .intent = routed.intentAt(index) }, .schema_digest = original.schema_digest, .policy_epoch = original.policy_epoch };
@@ -367,7 +365,7 @@ fn makePageCommand(server: *Server, a: A, input: admission.Attempt, signer: admi
     const resolved = (try readRecovery(server, a, context, query)) orelse return null;
     if (!replayStillCurrent(resolved.progress, input)) return null;
     const destination = resolved.destination orelse return error.InvalidSqlBackendResponse;
-    try requireDestinationCredential(server, resolved, insert);
+    try requireDestinationCredential(server, resolved, insert, context);
     const routing_catalog = @import("table_catalog.zig");
     const routing_source = server.catalogSource();
     const deadline = routing_source.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
@@ -403,7 +401,7 @@ fn makePageCommand(server: *Server, a: A, input: admission.Attempt, signer: admi
     query.targets = namespaces;
     const current = (try readRecovery(server, a, context, query)) orelse return null;
     if (!replayStillCurrent(current.progress, input)) return null;
-    try requireDestinationCredential(server, current, insert);
+    try requireDestinationCredential(server, current, insert, context);
     const checked = current.destination orelse return error.InvalidSqlBackendResponse;
     if (checked.table_id != destination.table_id or checked.schema_version != destination.schema_version or
         !std.meta.eql(checked.policy_epoch, destination.policy_epoch) or
@@ -610,19 +608,23 @@ const Work = struct {
         if (self.server.cfg.routed_raft_batch_writer) |writer| {
             _ = (try writer.write(self.a, .transaction, group, part.table_name, batch, route_budget, self.context)) orelse return error.GroupLeaderUnavailable;
         } else {
-            const router = @import("table_router.zig");
-            const catalog = self.server.catalogSource();
-            var fallback = router.CatalogBackedGroupRouter.init(catalog, self.server.localSessionNodeId());
-            var route = (try router.resolveCapturedGroupRoute(self.a, catalog, self.server.cfg.session_router orelse fallback.router(), part.route, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
-            defer route.deinit(self.a);
-            if (route != .remote) return error.GroupLeaderUnavailable;
+            const destination = try self.server.quepaxaShardWorkerUri(self.a, part.route, self.context) orelse route: {
+                const router = @import("table_router.zig");
+                const catalog = self.server.catalogSource();
+                var fallback = router.CatalogBackedGroupRouter.init(catalog, self.server.localSessionNodeId());
+                const selected = (try router.resolveCapturedGroupRoute(self.a, catalog, self.server.cfg.session_router orelse fallback.router(), part.route, .prefer_leader)) orelse return error.GroupLeaderUnavailable;
+                if (selected != .remote) return error.GroupLeaderUnavailable;
+                break :route selected.remote.base_uri;
+            };
+            defer self.a.free(destination);
             const transport = @import("http_client.zig");
             var client = transport.ApiHttpClient.init(self.a, self.server.cfg.session_executor orelse return error.HttpExecutorUnavailable);
             _ = client.withInternalServiceAuth(self.server.cfg.internal_service_secret, self.server.cfg.internal_service_issuer);
             const table = try transport.percentEncodePathComponent(self.a, part.table_name);
-            const body = try local.api_internal_batch.encodeBatchRequest(self.a, batch);
+            const body = try local.api_internal_batch.encodeRoutedBatchRequest(self.a, batch);
+            const fence = try std.json.Stringify.valueAlloc(self.a, part.route, .{});
             var cancellation = @import("../raft/transport/http_common.zig").RequestCancellation.fromToken(self.context.cancellation);
-            var response = client.fetchGroupBatchWithForwarding(route.remote.base_uri, group, table, body, budget, route_budget, &cancellation, null) catch |err| {
+            var response = client.fetchGroupBatchWithForwarding(destination, group, table, body, budget, route_budget, &cancellation, fence) catch |err| {
                 if (err == error.UnexpectedHttpStatus) {
                     const phase = batch.transaction orelse return err;
                     std.log.warn("subscription participant delivery refused group={d} phase={s} activation={}", .{
@@ -944,7 +946,7 @@ pub const WalAuthority = struct {
         const self: *WalAuthority = @ptrCast(@alignCast(raw));
         if (!self.context.setting_admin) return error.Forbidden;
         try self.context.ensureActive();
-        if (self.credential) |credential| try credential.require("", 0);
+        if (self.credential) |credential| try credential.require("", 0, self.context);
         const bytes = try self.source.systemCatalog(self.allocator, self.context, .{ .sql_prepared_read = .{
             .replication_checkpoint = .{ .reference = self.reference, .checkpoint = self.checkpoint },
         } });
@@ -1005,6 +1007,7 @@ pub fn pollWalProvider(server: *Server, a: A, realm: @FieldType(Query, "realm"),
             .auth_enabled = server.cfg.auth_enabled,
             .manager = server.cfg.user_manager,
             .actor = definition.actor orelse return error.Forbidden,
+            .server = server,
         },
     };
     const request: foreign.SubscriptionRequest = .{
@@ -1212,7 +1215,7 @@ fn planWalCommand(server: *Server, a: A, query: Query, progress: registry.Replic
         count += 1;
     }
     for (bindings[0..count], seen.values()) |binding, mask|
-        try requireDestinationCredential(server, binding, mask);
+        try requireDestinationCredential(server, binding, mask, context);
     const planned = try coordinateRelationalEffects(server, a, try wal_rows.planWal(a, query.origin, transaction, tables[0..count]), context);
     try context.ensureActive();
     const wal_access = try a.alloc(registry.ReplicationWalAccess, count);
@@ -1242,7 +1245,7 @@ fn planWalCommand(server: *Server, a: A, query: Query, progress: registry.Replic
     const current = (try readRecovery(server, a, context, targets)) orelse return error.ReplicationCutoverAuthorityLost;
     if (!sameWalCursor(current.progress, progress)) return error.ReplicationCutoverAuthorityLost;
     for (bindings[0..count], seen.values()) |binding, mask|
-        try requireDestinationCredential(server, binding, mask);
+        try requireDestinationCredential(server, binding, mask, context);
     var id: [16]u8 = undefined;
     try server.embedding_provider_runtime.io.randomSecure(&id);
     const now = time.realtimeNs();

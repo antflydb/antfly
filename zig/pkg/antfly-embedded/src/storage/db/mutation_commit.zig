@@ -1330,6 +1330,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 } else try @import("../source_producer_policy.zig").Store.requirePhysical(preparation_alloc, &producer_read, @import("online_source_contract.zig").namespaceBytes(S.ownerField(self, "core").*.identity_namespace), S.ownerField(self, "core").*.root_generation, producer);
             }
 
+            var dag_merge_copy: ?@import("../artifact_input_capture.zig").DagMergeCopy = null;
             var merge_page_value: ?[]u8 = null;
             defer if (merge_page_value) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_source_catalog_value: ?[]u8 = null;
@@ -1391,6 +1392,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 return;
                             },
                             .apply => |next| {
+                                if (req.merge_page.?.tail) |tail| if (tail == .finish and tail.finish.adoption_end != null) {
+                                    var read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                                    defer read.abort();
+                                    try @import("merge_proof_adoption.zig").validateCompletion(&read, progress.value, tail.finish);
+                                };
                                 if (req.merge_page.?.chunk != null) {
                                     const expected = opts.merge_chunk_expected_progress orelse return error.InvalidMergePage;
                                     if (!std.mem.eql(u8, &expected, &@import("merge_page_chunks.zig").checksum(page_raw.?))) return error.MergePageSequenceGap;
@@ -1407,6 +1413,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     const expected = try @import("online_integrity_shadow.zig").cleanup(cleanup_arena.allocator(), &cleanup_scan, donor, req.merge_page.?.after);
                                     if (expected.effects.len != req.merge_page.?.integrity.len or expected.exhausted != req.merge_page.?.exhausted) return error.InvalidMergePage;
                                     for (expected.effects, req.merge_page.?.integrity) |left, right| if (!std.mem.eql(u8, left.key, right.key) or right.value != null) return error.InvalidMergePage;
+                                }
+                                if (next.source.dag_enrollment) |enrollment| {
+                                    if (!enrollment.authority().eql(next.receiver_namespace)) {
+                                        if (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)
+                                            return error.InvalidMergePage;
+                                        dag_merge_copy = .{
+                                            .source = next.source,
+                                            .receiver = next.receiver_namespace,
+                                            .transition_id = next.transition_id,
+                                        };
+                                    }
                                 }
                                 merge_page_value = try pages.encode(S.ownerField(self, "alloc").*, next);
                             },
@@ -3630,6 +3647,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 var page_progress = if (page_raw) |value| try pages.decode(S.ownerField(self, "alloc").*, value) else null;
                 defer if (page_progress) |*value| value.deinit();
                 const page_plan = try pages.checkpointPlan(merge_existing_state, plan.state, checkpoint, if (page_progress) |value| value.value else null);
+                const has_dag_source = if (checkpoint.page_source) |source| source.dag_enrollment != null else false;
+                const has_dag_progress = if (page_progress) |value| value.value.source.dag_enrollment != null else false;
+                if (has_dag_source or has_dag_progress) {
+                    // Checking for pending DAG activation needs a cursor.
+                    // The apply lock keeps this read at the checkpoint cut.
+                    var dag_read = try S.ownerField(self, "core").*.store.beginReadTxn();
+                    defer dag_read.abort();
+                    try pages.requireDagCheckpoint(S.ownerField(self, "alloc").*, &dag_read, checkpoint, if (page_progress) |value| value.value else null, S.ownerField(self, "core").*.identity_namespace, .materialized);
+                }
                 switch (page_plan) {
                     .unchanged => {},
                     .clear => {
@@ -4873,6 +4899,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     else
                         opts.ordered_history_commit_time_ns,
                     if (opts.checked_native_atomic == null and opts.prepared_commit_disposition != null) &opts.prepared_commit_disposition.?.deferred_source else null,
+                    dag_merge_copy,
                 ) catch |err| {
                     if (opts.prepared_commit_disposition) |d| {
                         if (d.deferred_source != null) {

@@ -36,6 +36,8 @@ pub const ActivateRequest = struct {
     limits: seed_artifact.Limits = .{},
 };
 
+pub const live_generations_dir_name = "live-generations";
+
 pub const StartupExpectation = struct {
     target_root: []const u8,
     expected: seed_artifact.ExpectedArtifact,

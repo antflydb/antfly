@@ -1035,6 +1035,7 @@ const mappings = [_]Mapping{
     .{ .status = .unknown_sql_column, .err = error.UnknownSqlColumn },
     .{ .status = .duplicate_sql_column, .err = error.DuplicateSqlColumn },
     .{ .status = .unsupported_sql_execution, .err = error.UnsupportedSqlExecution },
+    .{ .status = .unsupported_sql_shape, .err = error.UnsupportedSqlShape },
     .{ .status = .invalid_relation_population, .err = error.InvalidRelationPopulation },
     .{ .status = .relation_population_page_too_large, .err = error.RelationPopulationPageTooLarge },
     .{ .status = .relation_population_changed, .err = error.RelationPopulationChanged },
@@ -1446,7 +1447,7 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
-    for ([_]anyerror{ error.InvalidDocumentCheckpoint, error.TooManyActiveJobs, error.SqlDatabaseInUse, error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.SequenceAdmissionConflict, error.InvalidTableRetirementManifest, error.ExtensionOwnedObject }) |err| {
+    for ([_]anyerror{ error.InvalidDocumentCheckpoint, error.TooManyActiveJobs, error.SqlDatabaseInUse, error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.SequenceAdmissionConflict, error.InvalidTableRetirementManifest, error.ExtensionOwnedObject, error.UnsupportedSqlShape }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 23);
         try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
         try std.testing.expectError(err, statusToError(failure.status));
@@ -1736,4 +1737,10 @@ test "invalid manifest survives the storage owner boundary" {
     const failure = failureFromError(error.InvalidManifest, .storage_owner, abi.abi_version, 0);
     try std.testing.expectEqual(@as(u32, 1157), @backingInt(failure.status));
     try std.testing.expectError(error.InvalidManifest, statusToError(failure.status));
+}
+
+test "unsupported SQL shape remains distinct from invalid manifest" {
+    const failure = failureFromError(error.UnsupportedSqlShape, .storage_owner, abi.abi_version, 0);
+    try std.testing.expectEqual(@as(u32, 1158), @backingInt(failure.status));
+    try std.testing.expectError(error.UnsupportedSqlShape, statusToError(failure.status));
 }

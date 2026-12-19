@@ -295,6 +295,62 @@ fn stageControlTxn(a: A, txn: anytype, plan: ControlPlan, connection: [32]u8, sc
     }
 }
 
+pub const FailedRootProof = struct {
+    registration: authority.scopes.Registration,
+    transaction: Id,
+    command: authority.scopes.Command,
+    nonce: Id,
+
+    pub fn validate(self: FailedRootProof) !void {
+        try self.registration.validate(.{
+            .home = .metadata,
+            .group = self.registration.group,
+            .incarnation = self.registration.lease.backend.incarnation,
+        });
+        try self.command.validate();
+        if (std.mem.allEqual(u8, &self.transaction, 0) or std.mem.allEqual(u8, &self.nonce, 0)) return error.InvalidLockEffect;
+    }
+
+    pub fn read(self: FailedRootProof, store: *transactions.DurableSessionStore, a: A) !bool {
+        return switch (store.backend) {
+            .docstore => |backend| blk: {
+                var txn = try backend.beginReadTxn();
+                defer txn.abort();
+                break :blk try self.verifyTxn(a, &txn);
+            },
+            .runtime => |backend| blk: {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                break :blk try self.verifyTxn(a, &txn);
+            },
+        };
+    }
+
+    /// The failed shell and exact control intent are published in one writer
+    /// transaction. Read them from the same snapshot.
+    pub fn verifyTxn(self: FailedRootProof, a: A, txn: anytype) !bool {
+        const key_bytes = try transactions.makeSessionKey(a, self.transaction);
+        defer a.free(key_bytes);
+        const raw = txn.get(key_bytes) catch |err| switch (err) {
+            error.NotFound => return false,
+            else => return err,
+        };
+        var session = try transactions.decodeSessionRecord(a, self.transaction, raw);
+        defer session.deinit(a);
+        const sql = session.sql orelse return false;
+        if (!sql.failed or session.current_subtransaction != 0 or session.external_preparation != null or session.commit_execution_started or
+            session.connection_id == null or !std.mem.eql(u8, &session.connection_id.?, &self.registration.connection)) return false;
+        var intent = (try readTxn(a, txn, self.registration.connection)) orelse return false;
+        defer intent.deinit();
+        if (!sameRegistration(self.registration, intent.value.registration)) return false;
+        const effect = intent.value.control_effect orelse return false;
+        return std.meta.eql(intent.value.failure_control, @as(?Id, self.transaction)) and
+            intent.value.ticket != null and std.meta.eql(intent.value.ticket.?.command, self.command) and
+            std.mem.eql(u8, &effect.nonce, &self.nonce) and effect.action == .control and
+            effect.action.control == .rollback and effect.action.control.rollback.first_aborted == 0;
+    }
+};
+
 pub fn readTxn(a: A, txn: anytype, id: [32]u8) !?std.json.Parsed(Record) {
     const raw = txn.get(&key(prefix, id)) catch |err| switch (err) {
         error.NotFound => return null,
@@ -643,7 +699,10 @@ pub fn beginObserved(store: *transactions.DurableSessionStore, a: A, principal: 
     try ticket.validate();
     var observed = try port.snapshot(a, prior);
     defer observed.deinit();
-    const scope = observed.value.scope orelse return error.SqlConnectionBusy;
+    // The replicated lock scope can retire before the API owner has drained
+    // its local connection record. Report the authoritative closed state.
+    const scope = observed.value.scope orelse return error.SqlConnectionNotFound;
+    if (scope.state == .retired) return error.SqlConnectionNotFound;
     const owner = observed.value.owner orelse return error.InvalidSqlBackendResponse;
     if (scope.state != .active or scope.command != null or scope.releasing or scope.next_command != prior.next_command or
         owner.state != .active or owner.waiting != null or owner.job != null) return error.SqlConnectionBusy;
@@ -1487,7 +1546,7 @@ fn advanceConnectionWithContext(server: *@import("../../http_server.zig").ApiHtt
 }
 
 test "SQL command producer native outbox aborts every staged write before WAL publication" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const DocStore = @import("antfly_local_sources").storage_docstore.DocStore;
     const Fault = struct {
         txn: *DocStore.Txn,
@@ -1518,7 +1577,7 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
         .ticket = .{ .instance = @splat(1), .command = .{ .sequence = 1, .nonce = @splat(5), .executor = @splat(6) }, .body = @splat(7) },
     };
     {
-        var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+        var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
         defer metadata.deinit();
         var txn = try metadata.store.beginWriteTxn();
         errdefer txn.abort();
@@ -1528,7 +1587,7 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
     const Target = enum { executing, retired, erased };
     for ([_]Target{ .executing, .retired, .erased }) |target| for (0..2) |cut| {
         {
-            var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+            var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
             defer metadata.deinit();
             var txn = try metadata.store.beginWriteTxn();
             var fault: Fault = .{ .txn = &txn, .remaining = cut };
@@ -1545,7 +1604,7 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
         }
         // Abort means no permit or retirement can escape into the WAL, even
         // when the record write succeeded before the work-index write failed.
-        var reopened = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+        var reopened = try native.ApplyStore.init(a, .{ .root_dir = path });
         defer reopened.deinit();
         var txn = try reopened.store.beginReadTxn();
         defer txn.abort();
@@ -1557,13 +1616,13 @@ test "SQL command producer native outbox aborts every staged write before WAL pu
 }
 
 test "SQL command producer native begin observation cannot erase TEMP namespace cleanup ownership" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source-owned-begin", .{tmp.sub_path});
     defer a.free(path);
-    var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+    var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
     defer metadata.deinit();
     const connection: connections.Record = .{ .id = @splat('a'), .wire_epoch = @splat(1), .principal = "alice", .owner_node_id = 0, .expires_at_ms = 1000, .database = "main", .namespace = "public" };
     var store = transactions.DurableSessionStore.init(a, &metadata.store);
@@ -1596,13 +1655,13 @@ test "SQL command producer native begin observation cannot erase TEMP namespace 
 }
 
 test "SQL command producer native restarted process adopts a durable connection with its open transaction" {
-    const native = @import("../../../metadata/storage/raft_apply_store.zig");
+    const native = @import("../../../metadata/storage/apply_store.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/source-open-transaction-handoff", .{tmp.sub_path});
     defer a.free(path);
-    var metadata = try native.RaftApplyStore.init(a, .{ .root_dir = path });
+    var metadata = try native.ApplyStore.init(a, .{ .root_dir = path });
     defer metadata.deinit();
     const open_txn: Id = @splat(9);
     const missing_txn: Id = @splat(12);
@@ -1678,7 +1737,7 @@ test "SQL command producer native restarted process adopts a durable connection 
 }
 
 test "SQL relation lifetime background pending controls rejoin only the current live TEMP owner" {
-    const storage = @import("../../../metadata/storage/raft_apply_store.zig");
+    const storage = @import("../../../metadata/storage/apply_store.zig");
     const lifetimes = @import("../catalog/relation_lifetimes.zig");
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

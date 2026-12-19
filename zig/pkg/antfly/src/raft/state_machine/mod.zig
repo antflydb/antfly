@@ -27,7 +27,7 @@ const application = @import("../../replication/application.zig");
 pub const ApplyBatch = application.ApplyBatch;
 pub const DecodedCommittedEntry = application.DecodedCommittedEntry;
 pub const SnapshotBuilder = application.SnapshotBuilder;
-pub const encodeCommittedEntries = application.encodeCommittedEntries;
+pub const encodeCommittedEntries = @import("entries.zig").encodeCommittedEntries;
 pub const decodeCommittedEntries = application.decodeCommittedEntries;
 
 pub const QuePaxaCheckpointedApply = @import("../../quepaxa/mod.zig").CheckpointedApply;

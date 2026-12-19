@@ -720,7 +720,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 barrier.fail = false;
                 defer barrier.fail = true;
                 const payloads = @import("../raft/storage/snapshot_payload_store.zig");
-                const retention = @import("../raft/storage/snapshot_retention_source.zig");
+                const retention = @import("../replication/snapshot_retention.zig");
                 const wire = local.storage_db_native_raft_snapshot_contract;
                 const storage = @import("../raft/storage/mod.zig");
                 const parent_root = try std.fs.path.join(alloc, &.{ schema_root, "retained-parent" });
@@ -749,7 +749,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                 defer alloc.free(spool);
                 const fixture_bytes: [128]u8 = @splat('a');
                 try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = spool, .data = &fixture_bytes });
-                const artifact = try @import("../raft/storage/file_snapshot_artifact.zig").FileSnapshotArtifact.createWithApplicationManifest(alloc, std.testing.io, spool, fixture_bytes.len, manifest);
+                const artifact = try @import("../replication/file_snapshot_artifact.zig").FileSnapshotArtifact.createWithApplicationManifest(alloc, std.testing.io, spool, fixture_bytes.len, manifest);
                 defer artifact.deinit();
                 try persisted.groupStorage().compactSnapshotArtifact(alloc, 7501, .{ .index = 1, .term = 1 }, artifact, 1);
                 const Retainer = struct {
@@ -758,10 +758,12 @@ test "native index owner adapter inspects cold native ownership and rejects fore
                     legacy: bool = false,
                     calls: usize = 0,
                     reopens: usize = 0,
-                    fn reopen(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, _: local.api_operation.RequestContext) !retention.RetainedReader {
+                    fn reopen(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, expected: ?retention.CapturedPayload, context: local.api_operation.RequestContext) !retention.RetainedSnapshot {
                         const self: *@This() = @ptrCast(@alignCast(ptr));
                         self.reopens += 1;
-                        return payloads.openRetained(a, std.testing.io, self.state.layout.snapshot_dir, request.reference, .{ .index = request.index, .term = request.term });
+                        var reader = try payloads.openRetained(a, std.testing.io, self.state.layout.snapshot_dir, request.reference, .{ .index = request.index, .term = request.term });
+                        defer reader.deinit();
+                        return if (expected) |capture| reader.readCaptured(a, capture, context) else reader.readWithContext(a, context);
                     }
                     fn retain(ptr: *anyopaque, a: std.mem.Allocator, request: retention.Request, _: local.api_operation.RequestContext) !retention.RetainedSnapshot {
                         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -909,7 +911,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             try std.testing.expectError(error.ReadSafetyBarrierUnavailable, control.attest(scope, root_key));
         }
         control.releaseForApply();
-        try std.testing.expectEqual(@as(usize, 1), source.retireTable("items"));
+        try std.testing.expect((try source.writeSource().retireTableGroupLocal(7501, "items")) != null);
         const retained_path = try std.fs.path.join(alloc, &.{ schema_root, "retained-original" });
         defer alloc.free(retained_path);
         const replacement_path = try std.fs.path.join(alloc, &.{ schema_root, "retained-replacement" });
@@ -931,9 +933,7 @@ test "native index owner adapter inspects cold native ownership and rejects fore
             var committed = try applyCommittedSnapshotFixtureEntry(&provisioned, "items", row, 1, 1);
             committed.deinit();
         }
-        // Directory renames bypass the normal snapshot publication callback.
-        // Apply its cache invalidation before opening the replaced physical root.
-        try source.context.invalidateCaches();
+        // The retirement callback must have cleared blocks from the old disk.
         checkpoint = "observe committed replacement disk";
         const replacement = try source.raftSchemaOwnerObservationAtRoot(7501, "items", actual_binding, .{});
         try std.testing.expectEqual(applied.root_generation, replacement.root_generation);
@@ -2838,6 +2838,19 @@ test "restore publication recovers a cold compiled owner between preparation and
     const published = try owners.restoreOwnerControl(alloc, 7196, "hidden", descriptor, .{ .scope = scope, .action = .publish }, .{ .ptr = &publication, .propose = Publication.propose }, .{}, .{});
     try std.testing.expectEqual(staging.Phase.published, published.phase);
     try std.testing.expectEqual(@as(usize, 1), authority.reads);
+
+    // A later split can change the serving range, but cannot authorize a
+    // replacement bootstrap with a different original range and the same scope.
+    owners.deinit();
+    owners = Source.init(alloc, root, table_catalog.emptyCatalogSource(), barrier);
+    var changed = bootstrap;
+    changed.byte_range.end = "k";
+    const changed_json = try std.json.Stringify.valueAlloc(alloc, changed, .{});
+    defer alloc.free(changed_json);
+    var forged = descriptor;
+    forged.restore_bootstrap_json = changed_json;
+    try std.testing.expectError(error.RestoreStagingScopeChanged, owners.primeRestoreOwner(7196, "hidden", forged));
+    try owners.primeRestoreOwner(7196, "hidden", descriptor);
 }
 
 test "transition lease reads unpublished owner metadata without admitting document reads" {

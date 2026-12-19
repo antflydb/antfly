@@ -140,7 +140,7 @@ const MetadataSessions = struct {
     }
 };
 
-const CdcPayloadFiles = @import("../serverless/artifacts/fs_store.zig").FsStore;
+const CdcPayloadStore = @import("cdc_payload_store.zig").Binding;
 
 pub const MetadataServer = struct {
     alloc: std.mem.Allocator,
@@ -156,7 +156,7 @@ pub const MetadataServer = struct {
     owned_kernel_owner_source: ?*MetadataKernelOwnerSource = null,
     owned_public_http_server: ?*public_api_kernel.ApiHttpServer = null,
     owned_sessions: ?*MetadataSessions = null,
-    owned_cdc_payload_files: ?*CdcPayloadFiles = null,
+    cdc_payload_store: CdcPayloadStore = .{},
     owned_admin_mux: ?*MetadataAdminMux = null,
     http_observer_lease: ?@import("antfly_local_sources").storage_background_runtime.BackendRuntime.WorkerLease = null,
     owned_http_runtime: ?*httpx.HttpRuntime = null,
@@ -195,34 +195,9 @@ pub const MetadataServer = struct {
         const svc = try alloc.create(service.MetadataHttpService);
         errdefer alloc.destroy(svc);
         var service_cfg = cfg.service;
-        var owned_cdc_payload_files: ?*CdcPayloadFiles = null;
-        errdefer if (owned_cdc_payload_files) |files| {
-            files.deinit();
-            alloc.destroy(files);
-        };
-        if (service_cfg.cdc_payload_store == null) {
-            const retention = @import("../api/source_payload_retention.zig");
-            for ([_]?retention.Store{ cfg.api_server_cfg.pgwire_spool_store, cfg.api_server_cfg.document_artifact_store }) |candidate| {
-                if (candidate) |store| {
-                    if (retention.supportsRetention(store)) {
-                        service_cfg.cdc_payload_store = store;
-                        break;
-                    }
-                }
-            }
-            if (service_cfg.cdc_payload_store == null) {
-                const wire = if (cfg.api_server_cfg.node_config) |node| node.pgwire else null;
-                if (wire) |pgwire| if (pgwire.replication_spool) |spool| {
-                    const files = try alloc.create(CdcPayloadFiles);
-                    files.* = CdcPayloadFiles.initExisting(alloc, spool.directory) catch |err| {
-                        alloc.destroy(files);
-                        return err;
-                    };
-                    owned_cdc_payload_files = files;
-                    service_cfg.cdc_payload_store = try files.sharedSpoolArtifactStore(spool.namespace, .{});
-                };
-            }
-        }
+        var cdc_payload_store = try CdcPayloadStore.open(alloc, cfg.api_server_cfg, service_cfg.cdc_payload_store);
+        errdefer cdc_payload_store.deinit(alloc);
+        service_cfg.cdc_payload_store = cdc_payload_store.store;
         service_cfg.internal_service_secret = cfg.api_server_cfg.internal_service_secret;
         service_cfg.internal_service_issuer = cfg.api_server_cfg.internal_service_issuer;
         const setting_authority = cfg.api_server_cfg.effectiveSettingAuthority();
@@ -552,7 +527,7 @@ pub const MetadataServer = struct {
             .owned_kernel_owner_source = owned_kernel_owner_source,
             .owned_public_http_server = owned_public_http_server,
             .owned_sessions = owned_sessions,
-            .owned_cdc_payload_files = owned_cdc_payload_files,
+            .cdc_payload_store = cdc_payload_store,
             .owned_admin_mux = owned_admin_mux,
             .http_observer_lease = http_observer_lease,
             .owned_http_runtime = owned_http_runtime,
@@ -621,10 +596,7 @@ pub const MetadataServer = struct {
         self.control_loop.deinit();
         self.svc.deinit();
         self.alloc.destroy(self.svc);
-        if (self.owned_cdc_payload_files) |files| {
-            files.deinit();
-            self.alloc.destroy(files);
-        }
+        self.cdc_payload_store.deinit(self.alloc);
         if (self.owned_hosted_shard_db) |hosted_db| self.alloc.destroy(hosted_db);
         if (self.owned_hosted_shard_ops) |hosted_ops| self.alloc.destroy(hosted_ops);
         self.* = undefined;
@@ -1088,7 +1060,7 @@ const MetadataAdminHttpRuntime = struct {
         // kernel archive, so install its service-principal policy explicitly on
         // the host server before either route set becomes reachable.
         try public_api_kernel.installHostInternalServiceAuth(&runtime.handler, &runtime.server);
-        try runtime.handler.registerGeneratedRoutesWithProbes(&runtime.server);
+        try runtime.handler.registerGeneratedRoutesWithProbes(&runtime.server, runtime.mux.svc.agent_job_mount != null);
         try runtime.mux.admin.registerRoutes(&runtime.server);
         return runtime;
     }
@@ -1139,7 +1111,11 @@ const MetadataAdminHttpRuntime = struct {
         // A present follower row can be arbitrarily stale after leadership
         // handoff. Job detail polls need the same authority as list/mutations.
         if (!local_leader) return self.metadataNotLeader(ctx);
-        return next.call(ctx);
+        return next.call(ctx) catch |err| {
+            if (!metadata_authority.retryRestoreRead(ctx.request.method == .GET, err)) return err;
+            try ctx.setHeader("Retry-After", "1");
+            return ctx.status(503).json(.{ .@"error" = "metadata authority unavailable" });
+        };
     }
 
     fn metadataNotLeader(_: *MetadataAdminHttpRuntime, ctx: *httpx.Context) !httpx.Response {
@@ -1544,6 +1520,7 @@ fn metadataDataBearingStoreRouterGroupRoutes(ptr: *anyopaque, alloc: std.mem.All
             };
             const state = entry.value_ptr;
             state.candidate.local_leader = state.candidate.local_leader or status.local_leader;
+            if (status.local_leader) state.candidate.leader_term = @max(state.candidate.leader_term, status.raft_term);
             state.has_data = state.has_data or !status.empty or status.doc_count > 0 or status.disk_bytes > 1024;
             state.candidate.doc_count = @max(state.candidate.doc_count, status.doc_count);
             state.candidate.disk_bytes = @max(state.candidate.disk_bytes, status.disk_bytes);
@@ -1680,6 +1657,7 @@ const DataBearingStoreCandidate = struct {
     node_id: u64,
     store_id: u64,
     local_leader: bool = false,
+    leader_term: u64 = 0,
     doc_count: u64 = 0,
     disk_bytes: u64 = 0,
     updated_at_millis: u64 = 0,
@@ -1716,6 +1694,7 @@ fn dataBearingStoreCandidate(
     for (store.group_statuses) |status| {
         if (status.group_id != group_id) continue;
         candidate.local_leader = candidate.local_leader or status.local_leader;
+        if (status.local_leader) candidate.leader_term = @max(candidate.leader_term, status.raft_term);
         if (!status.empty or status.doc_count > 0 or status.disk_bytes > 1024) has_data = true;
         if (status.doc_count > candidate.doc_count) candidate.doc_count = status.doc_count;
         if (status.disk_bytes > candidate.disk_bytes) candidate.disk_bytes = status.disk_bytes;
@@ -1734,10 +1713,20 @@ fn dataBearingStoreCandidate(
 
 fn dataBearingStoreCandidateLessThan(a: DataBearingStoreCandidate, b: DataBearingStoreCandidate) bool {
     if (a.local_leader != b.local_leader) return a.local_leader;
+    // After a cold election both the old and new store can still report
+    // leadership. A larger on-disk image cannot outrank the newer term.
+    if (a.leader_term != b.leader_term) return a.leader_term > b.leader_term;
     if (a.doc_count != b.doc_count) return a.doc_count > b.doc_count;
     if (a.disk_bytes != b.disk_bytes) return a.disk_bytes > b.disk_bytes;
     if (a.updated_at_millis != b.updated_at_millis) return a.updated_at_millis > b.updated_at_millis;
     return a.store_id < b.store_id;
+}
+
+test "metadata routes to the latest reported leader after a cold election" {
+    const old: DataBearingStoreCandidate = .{ .node_id = 4, .store_id = 4, .local_leader = true, .leader_term = 7, .doc_count = 100, .disk_bytes = 8000 };
+    const current: DataBearingStoreCandidate = .{ .node_id = 5, .store_id = 5, .local_leader = true, .leader_term = 8, .doc_count = 99, .disk_bytes = 7000 };
+    try std.testing.expect(dataBearingStoreCandidateLessThan(current, old));
+    try std.testing.expect(!dataBearingStoreCandidateLessThan(old, current));
 }
 
 fn nodeHasGroupPlacement(placements: []const raft_reconciler.PlacementIntent, group_id: u64, node_id: u64) bool {
@@ -2499,6 +2488,7 @@ const ConfirmedAgentGroup = struct {
         return .{
             .persistence = jobs.Persistence.fromLocal(svc, .{ .get = get, .scan = scan, .cas = cas }),
             .work_methods = jobs.GroupWorkAuthority.adapt(.{ .acquire = acquire, .publish = publish }),
+            .worker_node = jobs.FencedAgentGroup.workerLookup(assignedWorker),
         };
     }
 
@@ -2506,6 +2496,18 @@ const ConfirmedAgentGroup = struct {
         const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
         return svc.confirmedAgentGroup();
     }
+    fn assignedWorker(raw: *anyopaque) !?u64 {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
+        const node = (try (try resolve(raw)).assignedWorker()) orelse return null;
+        if (node == metadataSessionLocalNodeId(raw)) return node;
+        // Only the operator-configured API cohort can receive a forwarded
+        // public credential. A data-store registration cannot supply this URL.
+        for (svc.reallocation_protocol_peers) |peer| {
+            if (peer.node_id == node and peer.orchestration_url != null and peer.orchestration_url.?.len != 0) return node;
+        }
+        return error.RestoreJobPersistenceUnavailable;
+    }
+
     fn get(raw: *anyopaque, a: std.mem.Allocator, key: []const u8) !?[]u8 {
         return (try resolve(raw)).persistence.get(a, key);
     }

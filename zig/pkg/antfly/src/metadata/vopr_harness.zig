@@ -6962,6 +6962,8 @@ pub const MetadataAdminVoprSource = struct {
             // publication/coordination protocols. Keep these explicit so a
             // newly added Call remains visible to exhaustive compilation.
             .resolver_authority_mutate,
+            .transaction_session_read,
+            .transaction_session_compare,
             .restore_coordinator_read,
             .restore_coordinator_progress,
             .restore_coordinator_receipt,

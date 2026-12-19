@@ -198,7 +198,7 @@ pub const Call = union(enum) {
     restore_worker_apply: RestoreWorkerMutation,
     backup_cohort_read: u64,
     backup_cohort_first: struct { after: ?[]const u8 = null },
-    backup_cohort_write: @import("../metadata/storage/raft_apply_store.zig").BackupCohortWrite,
+    backup_cohort_write: @import("../metadata/storage/apply_store.zig").BackupCohortWrite,
     /// Private linearizable report publication cut.
     store_report_basis: u64,
     sql_relation_boot_read: @import("../metadata/sql/relation_lifecycle/boots.zig").Query,
@@ -273,6 +273,8 @@ pub const Call = union(enum) {
     resolve_many: ResolveMany,
     sql_view_mutate: @import("views.zig").Request,
     sql_prepared_read: @import("prepared_transactions.zig").Read,
+    transaction_session_read: @import("../metadata/transaction_session_wire.zig").Read,
+    transaction_session_compare: @import("../metadata/transaction_session_wire.zig").Compare,
     sql_lock_read: @import("lock_authority.zig").Query,
     sql_lock_mutate: @import("lock_authority.zig").Request,
     sql_lock_outcome: @import("lock_authority.zig").Request,
@@ -400,6 +402,13 @@ pub const Call = union(enum) {
                 if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
                 return result;
             },
+            .fk_generation_publication_begin => |*plan| {
+                if (plan.command_fence) |old| {
+                    if (!std.meta.eql(old, value)) return error.InvalidCatalogMutation;
+                } else if (!bind) return error.InvalidCatalogMutation;
+                plan.command_fence = value;
+                return result;
+            },
             .fk_initial_create_begin => |*plan| {
                 const prepared = plan.command_fence orelse return error.InvalidCatalogMutation;
                 if (!std.meta.eql(prepared, value)) return error.InvalidCatalogMutation;
@@ -445,6 +454,7 @@ pub const Call = union(enum) {
 
     pub fn requiresAdministrativeGrant(self: @This()) bool {
         return switch (self) {
+            .transaction_session_read, .transaction_session_compare => true,
             .reserve_quepaxa_successor, .quepaxa_replacement_candidate, .quepaxa_successor_plan, .record_quepaxa_successor_readiness, .quepaxa_successor_ready_cut, .activate_quepaxa_successor => true,
             .restore_coordinator_read, .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply => true,
             .backup_cohort_read, .backup_cohort_first, .backup_cohort_write => true,
@@ -532,13 +542,17 @@ pub const Call = union(enum) {
             .restore_coordinator_apply, .restore_coordinator_ack, .restore_worker_apply, .backup_cohort_write, .sql_graph_preparation_admit => true,
             .query_population_job => true,
             .policy_definition_mutate, .policy_publication_begin, .policy_publication_mutate => true,
-            .mutate, .sql_catalog_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,
+            .lake_index_lifecycle_mutate, .native_memory_drop, .setting_mutate, .sql_restore_progress, .sql_restore_reserve => true,
+            .mutate, .native_memory_create, .resolver_authority_mutate, .sql_catalog_mutate, .sql_type_mutate, .relation_replace, .relation_schema_mutate, .relation_description_mutate, .fk_initial_create_begin, .fk_generation_publication_begin, .schema_validation_submit, .table_retirement_submit, .scope_retirement_submit => true,
             else => false,
         };
     }
 
     pub fn isMutation(self: @This()) bool {
+        if (self == .transaction_session_read) return false;
+        if (self == .transaction_session_compare) return true;
         if (self == .native_memory_drop) return !self.native_memory_drop.prepare;
+        if (self == .resolver_authority_mutate) return true;
         if (self == .quepaxa_replica_admission or self == .quepaxa_replacement_candidate or self == .quepaxa_successor_plan or self == .quepaxa_successor_ready_cut) return false;
         if (self == .backup_cohort_read or self == .backup_cohort_first) return false;
         if (self == .backup_cohort_write or self == .restore_coordinator_apply or self == .restore_coordinator_ack or self == .restore_worker_apply) return true;
@@ -996,6 +1010,14 @@ test "SQL pgwire native completion mutations require administrative grant and mu
 test "SQL command fence catalog preparation cannot silently rebind a prepared native command" {
     const C = @import("catalog_mutations.zig");
     const fence: @import("command_fence.zig").Fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .database = 1, .principal = @splat(5), .standalone = false };
+    var generation: @import("../metadata/fk_generation_publication.zig").Plan = undefined;
+    generation.command_fence = null;
+    const generation_call: Call = .{ .fk_generation_publication_begin = generation };
+    try std.testing.expectError(error.InvalidCatalogMutation, generation_call.requireCommandFence(&fence));
+    const bound_generation = try generation_call.withCommandFence(&fence);
+    try std.testing.expectEqual(fence, bound_generation.fk_generation_publication_begin.command_fence.?);
+    _ = try bound_generation.requireCommandFence(&fence);
+
     var initial: @import("../metadata/fk_generation_publication.zig").InitialCreatePlan = undefined;
     initial.command_fence = null;
     try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .fk_initial_create_begin = initial }).requireCommandFence(&fence));
@@ -1004,6 +1026,7 @@ test "SQL command fence catalog preparation cannot silently rebind a prepared na
     var other = fence;
     other.command.sequence += 1;
     try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .fk_initial_create_begin = initial }).requireCommandFence(&other));
+    try std.testing.expectError(error.InvalidCatalogMutation, bound_generation.requireCommandFence(&other));
     var command: @import("../metadata/storage/raft_apply_contract.zig").SystemCatalogCommand = .{ .expected_revision = 1, .mutation = .{ .kind = .namespace, .action = .create, .name = "scoped" }, .sql_catalog_admission = .{ .request = .{ .nonce = @splat(6), .head = 0 }, .incarnation = @splat(1) } };
     try std.testing.expectError(error.InvalidCatalogMutation, (Call{ .sql_catalog_mutate = command }).withCommandFence(&fence));
     command.sql_catalog_admission.?.request.command_fence = fence;

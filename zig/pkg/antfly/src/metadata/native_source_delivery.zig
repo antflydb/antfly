@@ -25,6 +25,7 @@ const admission = local.source_admission;
 const A = std.mem.Allocator;
 const Digest = control.Digest;
 const Table = local.distributed_txn.TableCommitRequest;
+const metadata = @import("table_manager.zig");
 
 const Manifest = struct {
     version: u32 = 1,
@@ -68,6 +69,310 @@ pub fn binding(namespace: [24]u8) Digest {
     hash.update(&namespace);
     return hash.finalResult();
 }
+
+pub fn prepareActorWrite(
+    service: anytype,
+    a: A,
+    table: metadata.TableRecord,
+    status: metadata.ReplicationSourceStatusRecord,
+    handover_checkpoint: ?[]const u8,
+    hosted: *@import("../api/hosted_completion.zig").Hosted,
+    request: @import("antfly_local_sources").api_operation.RequestContext,
+) !?control.Write {
+    const definition = try control.definitionDigest(a, table.replication_sources_json, status.source_ordinal);
+    const id = control.nativeBootstrapSourceId(table.table_id, status.source_ordinal, definition);
+    const raw = try control.readOnService(service, a, table.table_id, id, request);
+    defer a.free(raw);
+    var state = try control.parse(a, raw);
+    defer state.deinit();
+    if (state.value.retired or state.value.closing or state.value.scope_fencing) return null;
+
+    const key = std.fmt.bytesToHex(id, .lower);
+    const catalog = @import("../api/table_catalog.zig");
+    const routed = try catalog.routedGroupSnapshotUntil(a, hosted.catalog, table.name, &key, request.deadline_ns);
+    const fence = routed.fence() orelse return error.TopologyChanged;
+    if (fence.table_id != table.table_id) return error.ReplicationSourceConfigChanged;
+    const observed = try hosted.coordinator().owners.read(a, fence, table.name, .{
+        .version = 1,
+        .expected_table_binding = @import("changefeed_control.zig").tableBinding(table),
+    }, request);
+    return try actorWrite(table, definition, status, observed.owner, state.value, handover_checkpoint);
+}
+
+/// Bind a managed provider and the exact destination root into the next
+/// durable source control. The caller rechecks the current worker and record
+/// before publishing this revision-conditioned mutation.
+fn actorWrite(
+    table: metadata.TableRecord,
+    definition: Digest,
+    status: metadata.ReplicationSourceStatusRecord,
+    owner: control.checkpoint_authority.Owner,
+    state: control.State,
+    handover_checkpoint: ?[]const u8,
+) !control.Write {
+    const scope: control.Scope = .{
+        .table_id = table.table_id,
+        .source_id = control.nativeBootstrapSourceId(table.table_id, status.source_ordinal, definition),
+        .source_ordinal = status.source_ordinal,
+        .generation = 1,
+        .definition = definition,
+        .provider = try control.nativeSourceProviderBinding(status),
+        .destination = .native,
+        .destination_binding = binding(owner.namespace),
+    };
+    if (state.scope) |configured| {
+        if (!std.meta.eql(configured, scope)) return error.SourceBindingConflict;
+    }
+    const authority: control.checkpoint_authority.Spec = .{
+        .binding = scope.identity(),
+        .table_name = table.name,
+        .owner = owner,
+    };
+    const mutation: control.Mutation = if (handover_checkpoint) |checkpoint|
+        .{ .begin_legacy_handover = .{ .scope = scope, .authority = authority, .checkpoint = checkpoint } }
+    else if (state.scope == null)
+        .{ .configure = scope }
+    else if (state.checkpoint_authority == null)
+        .{ .bind_checkpoint = authority }
+    else fence: {
+        if (!state.checkpoint_authority.?.sameAuthority(authority)) return error.SourceBindingConflict;
+        break :fence .{ .enable_scope_fencing = {} };
+    };
+    return .{
+        .table_id = table.table_id,
+        .source_id = scope.source_id,
+        .expected_revision = state.revision,
+        .expected_binding = scope.identity(),
+        .expected_catalog_digest = control.digest(table.replication_sources_json),
+        .mutation = mutation,
+    };
+}
+
+/// Check the provider's persisted claim before an external slot operation.
+pub fn requireProviderAuthority(a: A, store: anytype, group: u64, source_config: []const u8, expected: metadata.ReplicationSourceStatusRecord) !void {
+    const table = (try store.getTable(a, group, expected.table_id)) orelse return error.ReplicationSourceConfigChanged;
+    defer metadata.freeTable(a, table);
+    if (!std.mem.eql(u8, table.replication_sources_json, source_config)) return error.ReplicationSourceConfigChanged;
+    const status = (try store.getReplicationSourceStatus(a, group, expected.table_id, expected.source_ordinal)) orelse return error.ReplicationCutoverAuthorityLost;
+    defer metadata.freeReplicationSourceStatus(a, status);
+    if (!control.cutoverAuthorityMatches(status, expected) or
+        (control.isNativeBootstrapPhase(expected.phase) and !std.mem.eql(u8, status.phase, expected.phase)))
+        return error.ReplicationCutoverAuthorityLost;
+}
+
+/// Verify the prepared snapshot and its source configuration in the
+/// caller's qualified catalog projection.
+pub fn requireBootstrapStatus(a: A, store: anytype, group: u64, table: metadata.TableRecord, expected: metadata.ReplicationSourceStatusRecord) !void {
+    const current_table = (try store.getTable(a, group, table.table_id)) orelse return error.ReplicationSourceConfigChanged;
+    defer metadata.freeTable(a, current_table);
+    const digest = control.nativeBootstrapCatalogDigest(current_table);
+    if (!std.meta.eql(digest, control.nativeBootstrapCatalogDigest(table))) return error.ReplicationSourceConfigChanged;
+
+    const current = (try store.getReplicationSourceStatus(a, group, expected.table_id, expected.source_ordinal)) orelse return error.ReplicationCutoverAuthorityLost;
+    defer metadata.freeReplicationSourceStatus(a, current);
+    if (!control.cutoverAuthorityMatches(current, expected) or
+        !std.meta.eql(current.native_bootstrap_catalog_digest, digest) or
+        !std.mem.eql(u8, current.phase, expected.phase) or current.snapshot_offset != expected.snapshot_offset or
+        !std.mem.eql(u8, current.checkpoint, expected.checkpoint) or
+        !std.mem.eql(u8, current.prepared_checkpoint, expected.prepared_checkpoint) or
+        current.updated_at_ms != expected.updated_at_ms or current.snapshot_page_attempt != expected.snapshot_page_attempt or
+        !metadata.ReplicationSourceStatusRecord.SnapshotPage.eql(current.pending_snapshot_page, expected.pending_snapshot_page) or
+        !std.mem.eql(u8, current.snapshot_cleanup_job, expected.snapshot_cleanup_job))
+        return error.ReplicationCutoverAuthorityLost;
+}
+
+pub fn bootstrapCertification(
+    table: metadata.TableRecord,
+    status: metadata.ReplicationSourceStatusRecord,
+    state: control.State,
+) !?control.Write {
+    if (!state.scope_fencing or state.closing or state.retired or state.native_bootstrap_checkpoint != null or
+        !std.mem.eql(u8, status.phase, control.native_bootstrap_prepared_phase)) return null;
+    const scope = state.scope orelse return error.SourceBindingConflict;
+    if (!std.meta.eql(scope.provider, try control.nativeSourceProviderBinding(status))) return error.ReplicationCutoverAuthorityLost;
+    return .{
+        .table_id = scope.table_id,
+        .source_id = scope.source_id,
+        .expected_revision = state.revision,
+        .expected_binding = scope.identity(),
+        .expected_catalog_digest = control.digest(table.replication_sources_json),
+        .mutation = .{ .certify_native_bootstrap = status.prepared_checkpoint },
+    };
+}
+
+/// Capture first and qualify the stored page before the provider advances.
+pub fn captureSnapshotPage(
+    service: anytype,
+    a: A,
+    table: metadata.TableRecord,
+    record: metadata.ReplicationSourceStatusRecord,
+    rows: []const u8,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+) !void {
+    try service.commitNativeBootstrapTransition(.{ .publish_native_replication_bootstrap = .{
+        .catalog_digest = control.nativeBootstrapCatalogDigest(table),
+        .record = record,
+        .captured_rows = rows,
+        .capture_only = true,
+    } }, context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const captured = (try store.observeNativeSnapshotCapture(a, service.metadata_group_id, record, record.snapshot_offset, false)) orelse
+        return error.SourceAdmissionBackpressure;
+    defer captured.deinit(a);
+    if (!metadata.ReplicationSourceStatusRecord.SnapshotPage.eql(captured.page, record.pending_snapshot_page) or
+        !std.mem.eql(u8, captured.rows, rows)) return error.SourcePayloadConflict;
+}
+
+/// Return the observed publication, including any durable cleanup obligation.
+pub fn publishBootstrap(
+    service: anytype,
+    a: A,
+    table: metadata.TableRecord,
+    record: metadata.ReplicationSourceStatusRecord,
+    completed_page: ?Digest,
+    captured_rows: []const u8,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+) !metadata.ReplicationSourceStatusRecord {
+    try service.commitNativeBootstrapTransition(.{ .publish_native_replication_bootstrap = .{
+        .catalog_digest = control.nativeBootstrapCatalogDigest(table),
+        .record = record,
+        .completed_page = completed_page,
+        .captured_rows = captured_rows,
+    } }, context);
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const observed = (try store.getReplicationSourceStatus(a, service.metadata_group_id, record.table_id, record.source_ordinal)) orelse
+        return error.ReplicationCutoverAuthorityLost;
+    errdefer metadata.freeReplicationSourceStatus(a, observed);
+    if (!control.cutoverAuthorityMatches(observed, record) or
+        !std.mem.eql(u8, observed.phase, record.phase) or observed.snapshot_offset != record.snapshot_offset or observed.snapshot_page_attempt != record.snapshot_page_attempt or
+        !std.mem.eql(u8, observed.prepared_checkpoint, record.prepared_checkpoint) or
+        (std.mem.eql(u8, record.phase, control.native_bootstrap_applying_phase) and observed.updated_at_ms != record.updated_at_ms) or
+        !metadata.ReplicationSourceStatusRecord.SnapshotPage.eql(observed.pending_snapshot_page, record.pending_snapshot_page) or
+        !std.mem.eql(u8, observed.checkpoint, record.checkpoint) or
+        observed.retired_cutover_authority_id != record.retired_cutover_authority_id or
+        !std.mem.eql(u8, observed.retired_slot_name, record.retired_slot_name) or
+        !std.mem.eql(u8, observed.retired_publication_name, record.retired_publication_name))
+        return error.ReplicationCutoverAuthorityLost;
+    return observed;
+}
+
+/// Resume a sealed provider page. The caller qualifies the source record under
+/// its work authority. Progress is published only after durable delivery.
+pub fn replayCapturedSnapshotPage(
+    service: anytype,
+    a: A,
+    table: metadata.TableRecord,
+    record: metadata.ReplicationSourceStatusRecord,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+    comptime allow_legacy_replay: bool,
+) !bool {
+    const deadline_ns = context.deadline_ns;
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const captured = (try store.observeNativeSnapshotCapture(a, service.metadata_group_id, record, record.snapshot_offset, true)) orelse return false;
+    defer captured.deinit(a);
+    if (!captured.sealed or !captured.page.managed_dispatch or captured.page.recovery_job.len != 0) return error.SourceControlCorrupt;
+    const definition = try control.definitionDigest(a, table.replication_sources_json, record.source_ordinal);
+    const id = control.nativeBootstrapSourceId(table.table_id, record.source_ordinal, definition);
+    const raw = try control.readOnService(service, a, table.table_id, id, context);
+    defer a.free(raw);
+    var actor = try control.parse(a, raw);
+    defer actor.deinit();
+    const scoped = actor.value.native_bootstrap_first_page != null;
+    if (!scoped and record.snapshot_offset == 0 and record.pending_snapshot_page == null) {
+        _ = try service.ensureTableTopologyProtocolReadyWithContext(context, control.scoped_snapshot_protocol_version);
+        if (!actor.value.scope_fencing) {
+            try service.advanceNativeReplicationSnapshotActor(a, table, record, context);
+        } else {
+            const scope = actor.value.scope orelse return error.SourceBindingConflict;
+            try control.mutateOnService(service, a, .{
+                .table_id = scope.table_id,
+                .source_id = scope.source_id,
+                .expected_revision = actor.value.revision,
+                .expected_binding = scope.identity(),
+                .expected_catalog_digest = control.digest(table.replication_sources_json),
+                .mutation = .{ .certify_native_snapshot_pages = .{
+                    .provider_checkpoint = record.prepared_checkpoint,
+                    .first_page = captured.page.payload_digest,
+                } },
+            }, context);
+        }
+        return true;
+    }
+    if (comptime !allow_legacy_replay) if (!scoped) return error.SourceBindingConflict;
+    var applying = record;
+    applying.phase = control.native_bootstrap_applying_phase;
+    if (record.pending_snapshot_page) |pending| {
+        if (!metadata.ReplicationSourceStatusRecord.SnapshotPage.eql(pending, captured.page))
+            return error.SourcePayloadConflict;
+    } else {
+        applying.updated_at_ms = @max(record.updated_at_ms, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
+        applying.pending_snapshot_page = captured.page;
+        try service.publishNativeReplicationBootstrapDurable(table, applying, null, captured.rows, deadline_ns);
+    }
+    if (scoped) {
+        if (!try service.deliverNativeScopedSnapshotPage(a, table, applying, captured.rows, actor.value, context)) return true;
+    } else if (comptime allow_legacy_replay) {
+        try @import("replication_backfill.zig").replayNativeSnapshotRows(service, a, table, applying, captured.rows, service.destination_authorizer, deadline_ns);
+    } else return error.SourceBindingConflict;
+    var progressed = applying;
+    if (captured.page.final) progressed.phase = control.native_bootstrap_prepared_phase;
+    progressed.snapshot_offset = captured.page.end_offset;
+    progressed.checkpoint = captured.page.checkpoint;
+    progressed.pending_snapshot_page = null;
+    progressed.snapshot_page_attempt = 0;
+    try service.publishNativeReplicationBootstrapDurable(table, progressed, captured.page.payload_digest, "", deadline_ns);
+    return true;
+}
+
+pub fn deliverScopedSnapshotPage(
+    service: anytype,
+    a: A,
+    table: metadata.TableRecord,
+    record: metadata.ReplicationSourceStatusRecord,
+    encoded_rows: []const u8,
+    state: control.State,
+    admission_port: @import("../api/source_destination_admission.zig").Admission,
+    authorizer: ?@import("antfly_local_sources").api_stored_destination_authorization.Authorizer,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+) !bool {
+    const scope = state.scope orelse return error.SourceBindingConflict;
+    const authority = state.checkpoint_authority orelse return error.SourceBindingConflict;
+    const page = record.pending_snapshot_page orelse return error.SourcePendingWork;
+    if (state.closing or state.retired or !std.meta.eql(scope.provider, try control.nativeSourceProviderBinding(record)))
+        return error.SourceBindingConflict;
+    const checkpoint = control.nativeSnapshotScopedCheckpoint(page.payload_digest);
+    if (std.mem.eql(u8, state.committed.checkpoint, &checkpoint)) return true;
+    const catalog_digest = control.digest(table.replication_sources_json);
+    const completion = @import("../api/source_destination_completion.zig");
+    if (state.payload_prewrite != null) {
+        try completion.recoverPayloadPrewrite(service, admission_port.retained_payload_store, a, state, catalog_digest, context);
+        return false;
+    }
+    if (state.artifact_control.?.current) |artifact| {
+        try completion.recover(service, admission_port, a, state, catalog_digest, context);
+        if (artifact.phase != .reserved) return false;
+    }
+    var snapshot = try @import("source_scope_capture.zig").readOnService(service, a, .{
+        .metadata_group_id = authority.owner.metadata_group_id,
+        .metadata_incarnation = authority.owner.metadata_incarnation,
+        .actor_table_id = scope.table_id,
+        .source_id = scope.source_id,
+        .minimum_applied_index = 1,
+    }, context);
+    defer snapshot.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const requests = try @import("replication_backfill.zig").compileNativeSnapshotRequests(&arena, table, record, encoded_rows, authorizer);
+    try completion.stage(service, admission_port, a, scope, catalog_digest, .{
+        .batch_id = &checkpoint,
+        .checkpoint = &checkpoint,
+        .expected_checkpoint = if (state.accepted.sequence == 0) null else state.accepted.checkpoint,
+        .payload_digest = page.payload_digest,
+        .accepted_at_ns = @import("antfly_platform").time.realtimeNs(),
+    }, requests, snapshot, context);
+    return false;
+}
+
 fn planDigest(scope: control.Scope, bytes: []const u8) Digest {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("antfly:native-source-plan:v1:");

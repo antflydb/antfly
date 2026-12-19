@@ -114,6 +114,19 @@ def test_proven_non_admission_permits_replay(monkeypatch):
     assert events == ["GET", "POST", "POST", "GET"]
 
 
+def test_superseded_delete_can_retry_with_explicit_nonapplication(monkeypatch):
+    session, events = harness(
+        monkeypatch,
+        [response(200, {"name": "owned", "database_id": 7}), response(404)],
+        [
+            response(503, headers={"X-Antfly-Raft-Mutation-Outcome": "not-applied-v1"}),
+            response(201),
+        ],
+    )
+    run(session, "DELETE")
+    assert events == ["GET", "DELETE", "DELETE", "GET"]
+
+
 def test_unknown_outcome_overrides_non_admission_header(monkeypatch):
     session, events = harness(
         monkeypatch,

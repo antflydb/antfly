@@ -14,10 +14,16 @@ import urllib.request
 from pathlib import Path
 
 
+def server_command(binary, role):
+    return [binary, role] if Path(binary).name == "antfly" else [binary]
+
+
 class MetadataCluster:
-    def __init__(self, binary, root):
+    def __init__(self, binary, root, *, voters=3, log_dir=None):
         self.binary = binary
         self.root = root
+        self.voters = voters
+        self.log_dir = log_dir
         self.processes = {}
         self.logs = {}
         self.cluster = {}
@@ -30,11 +36,11 @@ class MetadataCluster:
 
     def __enter__(self):
         try:
-            for _ in range(6):
+            for _ in range(2 * self.voters):
                 sock = socket.socket()
                 self.sockets.append(sock)
                 sock.bind(("127.0.0.1", 0))
-            for idx in range(3):
+            for idx in range(self.voters):
                 peer, admin = self.sockets[2 * idx : 2 * idx + 2]
                 self.cluster[str(idx + 1)] = {
                     "raft_url": f"http://127.0.0.1:{peer.getsockname()[1]}",
@@ -63,17 +69,26 @@ class MetadataCluster:
         incarnation="2" * 32,
         binary=None,
         catalog=False,
+        catalog_compact_after_entries=None,
         initial_placement=False,
         placement_backend="raft",
+        five_voter_shards=False,
         reconcile_successors=False,
         repair_placements=False,
         repair_failed_stores=False,
         automatic_split_bytes=None,
+        write_agent_backup=None,
+        recover_agent_backup=None,
+        fresh_agent_root=None,
     ):
-        home = self.root / str(node)
+        home = (
+            self.root / str(node)
+            if fresh_agent_root is None
+            else fresh_agent_root / "runtime"
+        )
         home.mkdir(exist_ok=True)
         command = [
-            binary or self.binary,
+            *server_command(binary or self.binary, "metadata"),
             "--id",
             str(node),
             "--data-dir",
@@ -108,9 +123,14 @@ class MetadataCluster:
         if mode is not None:
             group = (1 << 63) | 1 if catalog else 901
             profile = {"group": group, "incarnation": incarnation, "mode": mode}
+            if catalog_compact_after_entries is not None:
+                assert catalog
+                profile["compact_after_entries"] = catalog_compact_after_entries
             if initial_placement:
                 profile["initial_placement"] = True
                 profile["initial_placement_backend"] = placement_backend
+            if five_voter_shards:
+                profile["five_voter_shards"] = True
             if reconcile_successors:
                 profile["reconcile_successors"] = True
             if repair_placements:
@@ -119,14 +139,35 @@ class MetadataCluster:
                 profile["repair_failed_stores"] = True
             if claim is not None:
                 profile["claim_from_generation"] = claim
+            if recover_agent_backup is not None:
+                profile["recover_paired_projections_from_backup"] = str(
+                    recover_agent_backup
+                )
             path = home / "profile.json"
             path.write_text(json.dumps(profile))
             flag = "--quepaxa-catalog" if catalog else "--quepaxa-agents"
             command.extend([flag, str(path)])
+        if write_agent_backup is not None:
+            command.extend(["--write-agent-backup", str(write_agent_backup)])
+        if fresh_agent_root is not None:
+            command.extend(
+                (
+                    "--replica-root-dir",
+                    str(fresh_agent_root / "catalog"),
+                    "--replica-catalog-path",
+                    str(fresh_agent_root / "catalog.txt"),
+                    "--snapshot-root-dir",
+                    str(fresh_agent_root / "snapshots"),
+                )
+            )
         for sock in self.sockets[2 * node - 2 : 2 * node]:
             sock.close()
-        self.logs[node] = home / "process.log"
-        with self.logs[node].open("wb") as log:
+        self.logs[node] = (
+            self.log_dir / f"metadata-{node}-process.log"
+            if self.log_dir is not None
+            else home / "process.log"
+        )
+        with self.logs[node].open("ab" if self.log_dir is not None else "wb") as log:
             self.processes[node] = subprocess.Popen(
                 command,
                 stdout=log,
@@ -190,6 +231,41 @@ class MetadataCluster:
                 raise AssertionError(f"cancel returned HTTP {response.status}")
             return json.load(response)
 
+    def mcp_task(self, node, method, params):
+        version = "2026-07-28"
+        headers = {
+            "Content-Type": "application/json",
+            "Mcp-Protocol-Version": version,
+            "Mcp-Method": method,
+        }
+        if method == "tools/call":
+            headers["Mcp-Name"] = params["name"]
+        params = {
+            **params,
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "extensions": {"io.modelcontextprotocol/tasks": {}}
+                },
+            },
+        }
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        url = self.cluster[str(node)]["orchestration_url"] + "/mcp/v1"
+        request = urllib.request.Request(
+            url, data=json.dumps(body).encode(), headers=headers
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                reply = json.load(response)
+        except urllib.error.HTTPError as err:
+            with err:
+                raise AssertionError(
+                    f"{method} on node {node} returned HTTP {err.code} {err.read(4096)!r}"
+                ) from err
+        if "error" in reply or reply.get("id") != body["id"]:
+            raise AssertionError(f"unexpected MCP reply {reply!r}")
+        return reply["result"]
+
     def check_worker_unavailable(self, node, path):
         for operation, args in (
             (self.create_job, (node,)),
@@ -224,6 +300,17 @@ class MetadataCluster:
             raise AssertionError(f"node {node}: expected HTTP {expected}, got {status}")
         return row
 
+    def wait_for_catalog_commit(self, node, index):
+        url = self.cluster[str(node)]["orchestration_url"] + "/metadata/v1/status"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                status = json.load(response)
+            if status["metadata_raft_commit_index"] >= index:
+                return
+            time.sleep(0.05)
+        raise AssertionError(f"voter {node} did not learn catalog commit {index}")
+
 
 def exercise(binary, root):
     job_path = "/db/v1/agents/research/jobs/rsj_0123456789abcdef0123456789abcdef"
@@ -237,9 +324,9 @@ def exercise(binary, root):
             host.wait_for(node, "agent placement verified")
             host.check_read(node, job_path, 404)
         host.wait_for(2, "agent worker assigned group=901 node=2 generation=2")
-        # Submit through the designated worker using the public HTTP API.
-        # No inference endpoint is needed to accept a queued request.
-        accepted, job_path = host.create_job(2)
+        # Submit through a follower. The receipt and Location must survive
+        # forwarding to the assigned worker.
+        accepted, job_path = host.create_job(1)
         for node in host.processes:
             host.check_read(node, job_path, 200, accepted)
         host.stop(1)
@@ -264,19 +351,250 @@ def exercise(binary, root):
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
         host.check_read(2, job_path, 200, accepted)
-        host.check_worker_unavailable(2, job_path)
         for node in (1, 2, 3):
             if host.check_read(node, job_path, 200, accepted)["cancel_requested"]:
-                raise AssertionError("an isolated or retired worker cancelled the job")
-        cancellation = host.cancel_job(3, job_path)
+                raise AssertionError("the isolated worker cancelled the job")
+        # The former worker has rejoined. An ordinary request sent there must
+        # now reach the successor under the successor's committed assignment.
+        cancellation = host.cancel_job(2, job_path)
         if cancellation["state"] != "cancelled" or not cancellation["cancel_requested"]:
             raise AssertionError("successor failed to cancel the queued job")
         for node in (1, 2, 3):
             if host.check_read(node, job_path, 200, accepted) != cancellation:
                 raise AssertionError(f"node {node} lost the successor's cancellation")
-        accepted, job_path = host.create_job(3)
+        accepted, job_path = host.create_job(2)
         for node in (1, 2, 3):
             host.check_read(node, job_path, 200, accepted)
+        cancelled_task = host.mcp_task(
+            2,
+            "tasks/cancel",
+            {
+                "taskId": f"research:{accepted['job_id']}",
+            },
+        )
+        if cancelled_task["resultType"] != "complete":
+            raise AssertionError(f"unexpected MCP cancellation {cancelled_task!r}")
+        for node in (1, 2, 3):
+            row = host.check_read(node, job_path, 200, accepted)
+            if not row["cancel_requested"] or row["state"] != "cancelled":
+                raise AssertionError(
+                    f"node {node} missed the forwarded MCP cancellation"
+                )
+
+        created_task = host.mcp_task(
+            1,
+            "tools/call",
+            {
+                "name": "research",
+                "arguments": {
+                    "query": "forwarded MCP research",
+                    "tableName": "docs",
+                    "generator": {
+                        "provider": "ollama",
+                        "model": "qualification",
+                        "url": "http://127.0.0.1:1",
+                    },
+                },
+            },
+        )
+        if created_task["resultType"] != "task" or not created_task[
+            "taskId"
+        ].startswith("research:"):
+            raise AssertionError(f"unexpected MCP task receipt {created_task!r}")
+        job_id = created_task["taskId"].split(":", 1)[1]
+        task_path = f"/db/v1/agents/research/jobs/{job_id}"
+        accepted_task = host.check_read(3, task_path, 200)
+        if accepted_task["query"] != "forwarded MCP research":
+            raise AssertionError("the assigned worker lost the forwarded MCP request")
+        for node in (1, 2):
+            host.check_read(node, task_path, 200, accepted_task)
+        retrieval_task = host.mcp_task(
+            1,
+            "tools/call",
+            {
+                "name": "retrieval",
+                "arguments": {"query": "forwarded MCP retrieval", "tableName": "docs"},
+            },
+        )
+        if retrieval_task["resultType"] != "task" or not retrieval_task[
+            "taskId"
+        ].startswith("retrieval:"):
+            raise AssertionError(
+                f"unexpected retrieval task receipt {retrieval_task!r}"
+            )
+        for node in (3, 1, 2):
+            host.stop(node)
+        for node in (1, 2):
+            host.start(node, "recover")
+        for node in (1, 2):
+            host.wait_for(node, "agent placement verified")
+            host.check_read(node, task_path, 200, accepted_task)
+            host.mcp_task(node, "tasks/get", {"taskId": retrieval_task["taskId"]})
+
+
+def exercise_paired_backup(binary, root, *, fresh_openssl=None):
+    backup = root / "agent-backup.bin"
+    with MetadataCluster(binary, root) as host:
+        for node in (1, 2, 3):
+            host.start(node, "provision", 0 if node == 2 else None)
+        for node in (1, 2, 3):
+            host.wait_for(node, "agent placement verified")
+        origin, job_path = host.create_job(2, "captured before cancellation")
+        host.check_read(3, job_path, 200, origin)
+
+        host.stop(3)
+        host.start(3, "recover", write_agent_backup=backup)
+        host.wait_for(3, f"paired agent backup written path={backup}")
+        with backup.open("rb") as artifact:
+            header = artifact.read(96)
+            if len(header) != 96 or header[:8] != b"AFAGBKP3":
+                raise AssertionError("unexpected paired backup format")
+            catalog_cut = int.from_bytes(header[88:96], "big")
+        if backup.stat().st_mode & 0o077:
+            raise AssertionError("paired backup is accessible to other users")
+
+        terminal = host.cancel_job(1, job_path)
+        if terminal["state"] != "cancelled":
+            raise AssertionError("cancellation after backup did not commit")
+        for node in (2, 3):
+            if host.check_read(node, job_path, 200, origin) != terminal:
+                raise AssertionError(f"node {node} missed cancellation before shutdown")
+            host.wait_for_catalog_commit(node, catalog_cut)
+        for node in (1, 2, 3):
+            host.stop(node)
+        for node in (2, 3):
+            metadata = root / str(node) / "metadata"
+            for projection in (
+                metadata / "replicas" / "metadata-apply-store",
+                metadata / "replicas.quepaxa-agents" / "metadata",
+            ):
+                projection.rename(projection.with_name(projection.name + ".parked"))
+            host.start(node, "recover", recover_agent_backup=backup)
+        for node in (2, 3):
+            host.wait_for(node, "agent placement verified")
+            if host.check_read(node, job_path, 200, origin) != terminal:
+                raise AssertionError(
+                    f"cold voter {node} lost the post-backup cancellation"
+                )
+        new, new_path = host.create_job(3, "committed by the recovered majority")
+        for node in (2, 3):
+            host.check_read(node, new_path, 200, new)
+
+        if fresh_openssl is not None:
+            for node in (2, 3):
+                host.stop(node)
+            admit_replacements(host, backup, header, fresh_openssl)
+            for node in (2, 3):
+                host.wait_for(node, "agent placement verified")
+                recovered = host.check_read(node, job_path, 200, origin)
+                if recovered["state"] == "cancelled":
+                    raise AssertionError(
+                        "fresh recovery replayed a post-backup cancellation"
+                    )
+                host.check_read(node, new_path, 404)
+            fresh, fresh_path = host.create_job(3, "committed by fresh voters")
+            for node in (2, 3):
+                host.check_read(node, fresh_path, 200, fresh)
+
+
+def admit_replacements(host, backup, header, openssl):
+    # This fixture controls every original voter and stops them before signing.
+    if host.processes:
+        raise AssertionError("an original voter can still serve")
+    signer = host.root / "fencer.pem"
+    subprocess.run(
+        [openssl, "genpkey", "-algorithm", "ED25519", "-out", signer], check=True
+    )
+    public = subprocess.check_output(
+        [openssl, "pkey", "-in", signer, "-pubout", "-outform", "DER"]
+    )
+    spki = bytes.fromhex("302a300506032b6570032100")
+    if len(public) != len(spki) + 32 or not public.startswith(spki):
+        raise AssertionError("expected an Ed25519 public key")
+    env = {
+        **os.environ,
+        **host.credentials,
+        "ANTFLY_AGENT_RECOVERY_AUTHORITY_KEY": public[len(spki) :].hex(),
+    }
+    grant = {
+        "metadata_group": int.from_bytes(header[8:16], "big"),
+        "metadata_incarnation": header[16:48].decode("ascii"),
+        "agent_group": int.from_bytes(header[48:56], "big"),
+        "agent_incarnation": header[56:88].decode("ascii"),
+    }
+    admitted_signature = None
+    for node in (2, 3):
+        fresh = host.root / f"replacement-{node}"
+        plan = host.root / f"recovery-{node}.json"
+        plan.write_text(
+            json.dumps(
+                {
+                    "backup": str(backup),
+                    "root": str(fresh),
+                    "node": node,
+                    "grant": grant,
+                }
+            )
+        )
+        challenge = bytes.fromhex(
+            subprocess.check_output(
+                [host.binary, "--stage-agent-recovery", plan],
+                env=env,
+                text=True,
+                timeout=90,
+            )
+        )
+        challenge_file = fresh / "catalog" / "antfly-agent-backup-stage.v1"
+        if len(challenge) != 80 or challenge_file.read_bytes() != challenge:
+            raise AssertionError("operator challenge differs from staged bytes")
+        if admitted_signature is None:
+            host.start(node, "recover", fresh_agent_root=fresh)
+            status = host.processes[node].wait(timeout=15)
+            log = host.logs[node].read_text(errors="replace")
+            host.stop(node)
+            blocked = (
+                "AgentBackupAwaitingAdmission" in log
+                or "MissingReplicaEnrollment" in log
+            )
+            if status == 0 or not blocked:
+                raise AssertionError(
+                    f"the staged voter started without a receipt: {log}"
+                )
+        signature = subprocess.check_output(
+            [
+                openssl,
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                signer,
+                "-in",
+                challenge_file,
+            ]
+        )
+        receipt = host.root / f"recovery-{node}.sig"
+        command = [
+            host.binary,
+            "--admit-agent-recovery",
+            plan,
+            "--agent-recovery-signature",
+            receipt,
+        ]
+        if admitted_signature is not None:
+            receipt.write_text(admitted_signature.hex() + "\n")
+            rejected = subprocess.run(command, env=env, capture_output=True, timeout=90)
+            if (
+                rejected.returncode == 0
+                or b"InvalidAgentBackupAdmission" not in rejected.stderr
+            ):
+                raise AssertionError(
+                    f"a receipt for another voter was not rejected: {rejected.stderr!r}"
+                )
+        receipt.write_text(signature.hex() + "\n")
+        subprocess.run(command, env=env, check=True, timeout=90)
+        admitted_signature = signature
+    for node in (2, 3):
+        host.start(node, "recover", fresh_agent_root=host.root / f"replacement-{node}")
 
 
 def exercise_rolling(candidate, previous, root):
@@ -336,14 +654,34 @@ def exercise_rolling(candidate, previous, root):
             check_receipts(node)
         host.start(2, "recover", 0)
         host.wait_for(2, "retained the newer committed worker assignment")
-        host.check_worker_unavailable(2, receipts[-1][1])
         check_receipts(2)
+        _, path = receipts[-1]
+        cancelled = host.cancel_job(2, path)
+        if not cancelled["cancel_requested"] or cancelled["state"] != "cancelled":
+            raise AssertionError(
+                "the candidate failed to forward to the rolled-back worker"
+            )
+        if any(
+            host.check_read(node, path, 200, cancelled) != cancelled
+            for node in (1, 2, 3)
+        ):
+            raise AssertionError("the mixed cohort lost the forwarded cancellation")
         return len(receipts)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--paired-backup",
+        action="store_true",
+        help="also export a paired backup and recover a cold majority from its retained WALs",
+    )
+    parser.add_argument(
+        "--fresh-backup-openssl",
+        type=Path,
+        help="also recover onto new disks with offline admissions signed by this OpenSSL 3 executable",
+    )
     parser.add_argument(
         "--previous-binary",
         type=Path,
@@ -355,6 +693,20 @@ if __name__ == "__main__":
     print(
         "Production metadata agent provisioning, quorum loss and cold worker handoff passed."
     )
+    if args.paired_backup or args.fresh_backup_openssl:
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise_paired_backup(
+                args.binary.resolve(),
+                Path(tmp),
+                fresh_openssl=args.fresh_backup_openssl,
+            )
+        print(
+            "A cold majority recovered both projections and replayed post-backup writes."
+        )
+    if args.fresh_backup_openssl:
+        print(
+            "Two fresh metadata processes admitted by signed receipts recovered at the backup cut."
+        )
     if args.previous_binary:
         with tempfile.TemporaryDirectory() as tmp:
             count = exercise_rolling(
