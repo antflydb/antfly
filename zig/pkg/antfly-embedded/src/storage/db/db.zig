@@ -30276,7 +30276,7 @@ pub const DB = struct {
             try opened_primary.store.delete(@import("relational/integrity/topology.zig").fence_key);
         if (purpose == .historical_table) {
             try portable_backup.unbindHistoricalNativeContextAudiences(alloc, &opened_primary.store, cancellation);
-            try portable_backup.fenceMissingRestoredContextAudiences(alloc, &opened_primary.store, &.{}, cancellation);
+            try portable_backup.fenceHistoricalContextAudiences(alloc, &opened_primary.store, cancellation, .{});
         }
         if (!streaming_store) {
             if (logical_input) |input| {
@@ -52737,6 +52737,9 @@ pub const DB = struct {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         var bytes: usize = 0;
+        var producers: context_dependency_store.RestoredProducers = .{};
+        defer producers.deinit(alloc);
+        var rescan_producers = false;
         var record_count: u64 = 0;
         var revisions: @import("../document_mutation_revision.zig").ArchiveRevisions = .{};
         while (try reader.next()) |raw| {
@@ -52745,6 +52748,11 @@ pub const DB = struct {
             if (!std.mem.startsWith(u8, raw.key, relational_index_jobs.progress_prefix)) {
                 var entry = raw;
                 try revisions.upgrade(scratch.allocator(), &entry);
+                if (!rescan_producers and !try producers.observe(alloc, entry.key)) {
+                    producers.deinit(alloc);
+                    producers = .{};
+                    rescan_producers = true;
+                }
                 if (std.mem.startsWith(u8, entry.key, &context_dependency_store.publication_audience_prefix)) {
                     // Embedded namespace IDs carry constraint ownership, but
                     // the archive has no server metadata admission proof.
@@ -52779,7 +52787,10 @@ pub const DB = struct {
         // before the restored runtime can create its first document.
         const namespace = try doc_identity.loadOrInitNamespace(store, target_identity, true);
         if (!namespace.eql(target_identity)) return error.IdentityNamespaceMismatch;
-        try portable_backup.fenceMissingRestoredContextAudiences(alloc, store, &.{}, .none);
+        if (rescan_producers)
+            try portable_backup.fenceHistoricalContextAudiences(alloc, store, .none, .{})
+        else
+            try portable_backup.fenceMissingRestoredContextAudiences(alloc, store, producers.names.keys(), .none);
         // Embedded images omit the replay journal. A versioned text rebuild
         // uses sequence 1 even at an empty cut, so the first real mutation
         // must start strictly above it. Reserve enough sequences for every
@@ -162932,6 +162943,12 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
         defer alloc.free(catalog);
         try db.core.store.put(@import("artifact_inventory.zig").enrichment_key, catalog);
         const audience = @import("enrichment/context_dependency_store.zig");
+        // No catalog entry remains for this former producer.
+        const removed = try audience.stateKeyAlloc(alloc, "doc:snap", "retired_native");
+        defer alloc.free(removed);
+        const state = try audience.encodeStateAlloc(alloc, .{ .published_generation = 1, .published_version = 1 });
+        defer alloc.free(state);
+        try db.core.store.put(removed, state);
         const prefix = audience.publication_audience_prefix ++ "recorded_native\x00\x00";
         for (1..12) |table| {
             var raw: [audience.max_server_table_identity_len]u8 = undefined;
@@ -162972,6 +162989,17 @@ test "db restore snapshot recreates logical store for durable lsm primary backen
     const fence = try restored.core.store.get(alloc, key);
     defer alloc.free(fence);
     try std.testing.expectEqualStrings("", fence);
+    const retired = audience.publication_audience_prefix ++ "retired_native\x00\x00" ++ audience.missing_restored_audience;
+    const retired_fence = try restored.core.store.get(alloc, retired);
+    defer alloc.free(retired_fence);
+    try std.testing.expectEqualStrings("", retired_fence);
+    try restored.core.store.put(audience.publication_audience_prefix ++ "retired_native\x00\x00srv:7", "");
+    {
+        var read = try restored.core.store.beginReadTxn();
+        defer read.abort();
+        var reader: audience.TxnReader(@TypeOf(read)) = .{ .txn = &read };
+        try std.testing.expectError(error.Forbidden, audience.requirePublicationAudience(alloc, reader.reader(), &.{"retired_native"}, &.{"srv:7"}));
+    }
     const recorded = audience.publication_audience_prefix ++ "recorded_native\x00\x00";
     for (1..12) |table| {
         var raw: [audience.max_server_table_identity_len]u8 = undefined;
@@ -182402,12 +182430,24 @@ test "db embedded restore unbinds server audiences across encrypted Lite write b
     const prefix = audience.publication_audience_prefix ++ "archived-private-summary\x00\x00";
     const count = 1025;
     const Reader = struct {
-        next_id: u64 = 1,
+        history_key: []const u8,
+        history_value: []const u8,
+        with_audience: []const u8,
+        next_id: u64 = 0,
         used: usize = 0,
         released: usize = 0,
         buffers: [1024][prefix.len + audience.max_server_table_identity_len]u8 = undefined,
 
         pub fn next(self: *@This()) !?docstore_mod.KVPair {
+            if (self.next_id == 0) {
+                self.next_id = 1;
+                return .{ .key = self.history_key, .value = self.history_value };
+            }
+            if (self.next_id == 1 and self.with_audience.len != 0) {
+                const key = self.with_audience;
+                self.with_audience = "";
+                return .{ .key = key, .value = self.history_value };
+            }
             if (self.next_id > count) return null;
             const buffer = &self.buffers[self.used];
             self.used += 1;
@@ -182440,9 +182480,31 @@ test "db embedded restore unbinds server audiences across encrypted Lite write b
         try handle.configureDbOpenOptionsForNamespace(&opts, "embedded/tables/3");
         var store = try docstore_mod.DocStore.openRuntime(a, opts.primary_runtime_store.?);
         defer store.close();
-        var reader: Reader = .{};
+        const history = try audience.historyKeyAlloc(a, "doc\x00a", "removed\x00producer", 7);
+        defer a.free(history);
+        const recorded = try audience.historyKeyAlloc(a, "doc\x00a", "archived-private-summary", 7);
+        defer a.free(recorded);
+        const manifest = try audience.encodeManifestAlloc(a, .{
+            .version = 7,
+            .generation = 1,
+            .input_fingerprint = @splat(0),
+            .config_digest = @splat(0),
+            .frontier = "{}",
+            .inputs = &.{},
+            .absent = &.{},
+        });
+        defer a.free(manifest);
+        var reader: Reader = .{ .history_key = history, .history_value = manifest, .with_audience = recorded };
         try DB.stageFreshEmbeddedStore(a, &store, &reader, .{ .table_id = 3, .shard_id = 3, .range_id = 3 });
         try std.testing.expectEqual(2, reader.released);
+        // Force a page boundary between the two history keys. The second
+        // name must still be checked and existing memberships preserved.
+        const extra = try audience.stateKeyAlloc(a, "zzz", "second-removed");
+        defer a.free(extra);
+        const state = try audience.encodeStateAlloc(a, .{ .published_generation = 1, .published_version = 1 });
+        defer a.free(state);
+        try store.put(extra, state);
+        try portable_backup.fenceHistoricalContextAudiences(a, &store, .none, .{ .page_bytes = 1 });
     }
     const raw = try tmp.dir.readFileAlloc(io, "unpublished.aflite", a, .limited(32 * 1024 * 1024));
     defer a.free(raw);
@@ -182454,6 +182516,16 @@ test "db embedded restore unbinds server audiences across encrypted Lite write b
     try handle.configureDbOpenOptionsForNamespace(&opts, "embedded/tables/3");
     var store = try docstore_mod.DocStore.openRuntime(a, opts.primary_runtime_store.?);
     defer store.close();
+    const extra_fence = try store.get(a, audience.publication_audience_prefix ++ "second-removed\x00\x00" ++ audience.missing_restored_audience);
+    defer a.free(extra_fence);
+    try std.testing.expectEqualStrings("", extra_fence);
+    const retired_prefix = try audience.publicationAudiencePrefixAlloc(a, "removed\x00producer");
+    defer a.free(retired_prefix);
+    const missing_key = try std.mem.concat(a, u8, &.{ retired_prefix, audience.missing_restored_audience });
+    defer a.free(missing_key);
+    const missing = try store.get(a, missing_key);
+    defer a.free(missing);
+    try std.testing.expectEqualStrings("", missing);
     const unbound_prefix = prefix ++ "restore:unbound:";
     var read = try store.beginReadTxn();
     defer read.abort();

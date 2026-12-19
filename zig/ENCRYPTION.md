@@ -6413,8 +6413,18 @@ the stored producer catalog before replaying generated values. Repository
 and encrypted portable manifests provide any additional producer names
 omitted by older payloads. The unresolved entry is written into the
 unpublished generation and retained under the destination file or volume
-key. A historical native restore checks the stored catalog before
-repair. Historical native and embedded database restores retain recorded
+key. Historical native and embedded images can also identify
+removed producers through document dependency state and history keys.
+When those keys survive but audience records are missing, restore marks
+the producer unresolved before repair. A later grant cannot clear that
+marker. This check cannot reconstruct missing names or partial histories.
+
+Historical native restore scans verified user keys in pages with a
+1 MiB estimated producer-name budget. Embedded import collects distinct
+names during replay and only needs the extra scan if the budget fills.
+Each page admits at least one valid name to ensure progress.
+
+Historical native and embedded database restores retain recorded
 server table IDs as unresolved when there is no verified mapping to the
 destination. Embedded import does this as it writes each batch. An
 identity-preserving replica seed retains its existing access records.

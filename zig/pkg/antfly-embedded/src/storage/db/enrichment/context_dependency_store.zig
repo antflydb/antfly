@@ -2798,6 +2798,52 @@ pub fn docScopedKind(key: []const u8) ?u8 {
     return null;
 }
 
+/// Restored dependency keys can outlive the producer declaration. Keep only
+/// distinct names, never document keys, versions or archived payloads. A
+/// missing audience must be checked after the entire image has arrived.
+pub const RestoredProducers = struct {
+    names: std.StringArrayHashMapUnmanaged(void) = .empty,
+    name_bytes: usize = 0,
+    page_bytes: usize = 1024 * 1024,
+
+    pub fn deinit(self: *RestoredProducers, alloc: Allocator) void {
+        for (self.names.keys()) |name| alloc.free(name);
+        self.names.deinit(alloc);
+    }
+
+    /// False leaves the key unconsumed so an unpublished store can resume
+    /// from it with a fresh page. Always admit one legal name.
+    pub fn observe(self: *RestoredProducers, alloc: Allocator, key: []const u8) !bool {
+        const keys = @import("../../internal_keys.zig");
+        if (key.len < 4 or key[0] != user_namespace) return true;
+        const pos = (keys.findComponentTerminator(key, 1) orelse return true) + 2;
+        if (pos >= key.len) return true;
+        const suffix: usize = switch (key[pos]) {
+            state_kind => 0,
+            history_kind => 8,
+            else => return true,
+        };
+        const start = pos + 1;
+        const end = keys.findComponentTerminator(key, start) orelse return error.InvalidDependencyState;
+        if (start == end or key.len - (end + 2) != suffix) return error.InvalidDependencyState;
+        const body = key[start..end];
+        if (body.len + 2 + publication_audience_prefix.len + missing_restored_audience.len > 1024 * 1024)
+            return error.TransactionTooLarge;
+        // Common names contain no escapes. Borrow them for the lookup so
+        // every repeated history version is allocation-free.
+        const escaped = std.mem.indexOfScalar(u8, body, 0) != null;
+        const name = if (escaped) (try decodeComponentAlloc(alloc, key, start) orelse return error.InvalidDependencyState).bytes else body;
+        defer if (escaped) alloc.free(name);
+        if (self.names.contains(name)) return true;
+        if (self.names.count() != 0 and self.name_bytes + name.len + 64 > self.page_bytes) return false;
+        const owned = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned);
+        try self.names.putNoClobber(alloc, owned, {});
+        self.name_bytes += owned.len + 64;
+        return true;
+    }
+};
+
 test "document-scoped kinds follow the escaped document key" {
     const alloc = testing.allocator;
     const state = try stateKeyAlloc(alloc, "doc\x00a", "brief");

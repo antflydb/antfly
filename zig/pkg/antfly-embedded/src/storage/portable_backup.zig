@@ -4129,6 +4129,46 @@ pub fn storedContextProducerNamesAlloc(alloc: Allocator, read: anytype) ![][]con
     return names.toOwnedSlice(alloc);
 }
 
+/// Historical native images can contain state or lineage for producers no
+/// longer in the catalog. Only examine keys, and release the read snapshot
+/// before installing each page of fences in the separate replay namespace.
+pub fn fenceHistoricalContextAudiences(
+    alloc: Allocator,
+    store: *DocStore,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+    options: struct { page_bytes: usize = 1024 * 1024 },
+) !void {
+    var continuation: std.ArrayList(u8) = .empty;
+    defer continuation.deinit(alloc);
+    try continuation.append(alloc, internal_keys.user_namespace);
+    while (true) {
+        var producers: context_dependency.RestoredProducers = .{ .page_bytes = options.page_bytes };
+        defer producers.deinit(alloc);
+        const more = page: {
+            var read = try store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer read.abort();
+            var cursor = try read.openCursor();
+            defer cursor.close();
+            cursor.setVerifiedKeys();
+            const upper = [_]u8{internal_keys.user_namespace + 1};
+            cursor.setUpperBound(&upper);
+            var entry = try cursor.seekAtOrAfter(continuation.items);
+            while (entry) |row| : (entry = try cursor.next()) {
+                if (row.key.len == 0 or row.key[0] != internal_keys.user_namespace) break;
+                try cancellation.check();
+                if (!try producers.observe(alloc, row.key)) {
+                    continuation.clearRetainingCapacity();
+                    try continuation.appendSlice(alloc, row.key);
+                    break :page true;
+                }
+            }
+            break :page false;
+        };
+        try fenceMissingRestoredContextAudiences(alloc, store, producers.names.keys(), cancellation);
+        if (!more) return;
+    }
+}
+
 /// Protect cached outputs in a disposable restored generation before any
 /// regenerated publication can add new memberships. The durable archive
 /// catalog and authenticated repository declarations are both evidence of
