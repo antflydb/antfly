@@ -495,8 +495,8 @@ leave the original v1 rollback path available.
 
 For a legacy photo candidate, preview an exact-key `needs_review` request
 with `reasons: ["uncovered_text_regions"]` and `dry_run: true`. Check the
-selected page count before submitting. On an eligible saved figure of at
-most 8192 bytes, Antfly separates the description without another inference
+selected page count before submitting. On an eligible saved photo crop of at
+most 8192 bytes, Antfly separates the crop text without another inference
 call if the remaining stamp matches the native PDF. The receipt and review
 status remain. Other selected pages can still trigger billed OCR. Inspect
 the resulting generation and rerun qualification before promotion.
