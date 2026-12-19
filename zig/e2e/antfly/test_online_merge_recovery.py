@@ -53,6 +53,11 @@ def wait_for_constraint_activation(
         remaining = deadline - time.monotonic()
         assert remaining > 0, (
             f"constraint activation deadline exceeded for {table}: {last}",
+            [
+                snapshot.get("schema_progresses")
+                for snapshot in cluster.metadata_snapshots()
+                if snapshot is not None
+            ],
             cluster.debug_logs(),
         )
         try:
@@ -93,6 +98,9 @@ def test_constraint_activation_wait_bounds_transport_retries(monkeypatch, ready)
 
         def assert_processes_alive(self):
             pass
+
+        def metadata_snapshots(self):
+            return [None, {"schema_progresses": []}]
 
         def debug_logs(self):
             return "owner logs"

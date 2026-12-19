@@ -38495,17 +38495,19 @@ pub const DataServer = struct {
             .node_id = local_node_id,
             .runtime_statuses = runtime_statuses,
         }};
-        const local_progress = try antfly.metadata.table_provisioner.collectLocalSchemaProgressFromRuntime(
+        const progress = try antfly.metadata.table_provisioner.runtimeSchemaProgressDelta(
             self.alloc,
             local_node_id,
             local_group_ids,
             tables,
             ranges,
             stores[0..],
+            acknowledged,
         );
-        defer self.alloc.free(local_progress);
-
-        const changed = try antfly.metadata.table_provisioner.schemaProgressDelta(self.alloc, local_progress, acknowledged);
+        // Heartbeats reuse cached statuses. Ask the rate-limited runtime
+        // collector for fresh evidence even on a quiescent replica.
+        if (progress.needs_refresh) self.runtime_status_dirty.store(true, .release);
+        const changed = progress.records;
         defer self.alloc.free(changed);
         // A large migration must yield the reporter to liveness work. Durable
         // acknowledgements in the next snapshot resume the unsent suffix.
