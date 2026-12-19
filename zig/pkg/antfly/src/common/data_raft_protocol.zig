@@ -93,6 +93,16 @@ pub const statement_v1_batch_floor: u16 = batch_split_destination_protocol_versi
 // Drain and install bytes are durable and must survive a process upgrade.
 // The negotiated profile additionally covers ordered freeze, release,
 // retained seal snapshots and decoding the split predecessor term.
+/// Only classify here. Strict decoding and authorization belong to the
+/// data owner. A route change cannot be projected ahead of prior rows.
+pub fn isStatementInstall(bytes: []const u8) bool {
+    return @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"install\",");
+}
+
+pub fn changesStatementRoute(bytes: []const u8) bool {
+    return isStatementInstall(bytes) or @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"successor\",");
+}
+
 pub const statement_install_format: u16 = 5;
 pub const statement_v1_profile: u16 = 6;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or

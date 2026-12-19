@@ -59710,6 +59710,39 @@ fn consumerTests() type {
             mutex.unlock();
         }
 
+        test "statement route protocol preflight orders the entire follower batch before a change" {
+            const Probe = struct {
+                calls: usize = 0,
+                fn ordinary(_: *anyopaque, _: u64, _: ?raft_engine.core.types.Snapshot, _: []const raft_engine.core.Entry, _: []const raft_engine.core.ReadState) anyerror!void {
+                    return error.UnorderedProjection;
+                }
+                fn ordered(ptr: *anyopaque, _: u64, _: ?raft_engine.core.types.Snapshot, entries: []const raft_engine.core.Entry, _: []const raft_engine.core.ReadState) anyerror!void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(@as(usize, 3), entries.len);
+                    try std.testing.expectEqualStrings("prior", entries[0].data);
+                    try std.testing.expectEqualStrings("next", entries[2].data);
+                    self.calls += 1;
+                }
+            };
+            var probe = Probe{};
+            var machine = @import("../raft/state_machine/data.zig").DataStateMachine{
+                .alloc = std.testing.allocator,
+                .applied_sink = @import("../replication/applied_sink.zig").noopAppliedIndexSink(),
+                .delegate = .{ .ptr = &probe, .vtable = &.{ .apply_ready = Probe.ordinary, .apply_ready_with_projection = Probe.ordered } },
+            };
+            var entries = [_]raft_engine.core.Entry{
+                .{ .term = 7, .index = 10, .data = @constCast("prior") },
+                .{ .term = 7, .index = 11, .data = @constCast("{\"statement_v1\":\"install\",\"table\":\"docs\"}") },
+                .{ .term = 7, .index = 12, .data = @constCast("next") },
+            };
+            try machine.stateMachine().applyReady(91, null, &entries, &.{});
+            entries[1].data = @constCast("{\"statement_v1\":\"successor\",\"table\":\"docs\"}");
+            try machine.stateMachine().applyReady(91, null, &entries, &.{});
+            try std.testing.expectEqual(@as(usize, 2), probe.calls);
+            entries[1].data = @constCast("ordinary");
+            try std.testing.expectError(error.UnorderedProjection, machine.stateMachine().applyReady(91, null, &entries, &.{}));
+        }
+
         test "statement decision protocol preflight reuses votes only across same-owner progress" {
             const T = @import("antfly_local_sources").storage_statement_read_fence.timeline.Time;
             var original: DataServer.StatementWrite = .{

@@ -92,8 +92,12 @@ validation as separate gates.
   tests. The synthetic two-step case also checked a skipped intermediate
   cover, truncated lineage and altered physical routes. These are metadata
   tests. They do not simulate two live splits.
-- [ ] Deliver successor installs through data Raft. Project each entry in
-  order when a follower receives both freeze and install in one batch.
+- [x] Dispatch the entire follower batch to ordered execution on a route
+  change. Seven protocol tests passed with
+  `zig build antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dstrip=true -j1`.
+  This covers dispatch for install and successor envelopes only.
+- [ ] Deliver successor installs through data Raft. Replay freeze and install
+  together on a follower with a native owner and interrupt at each boundary.
   Validate the old route, seal and copy before replacing the drain, route
   and head together. Recheck the native receipt before acknowledging.
 - [ ] Drive freeze, decision, installation and atomic publication through

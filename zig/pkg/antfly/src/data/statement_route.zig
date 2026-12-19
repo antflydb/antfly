@@ -208,7 +208,7 @@ pub fn decodeDrain(a: std.mem.Allocator, group: u64, bytes: []const u8) !Drain {
 }
 
 pub fn isInstall(bytes: []const u8) bool {
-    return std.mem.startsWith(u8, bytes, "{\"statement_v1\":\"install\",");
+    return @import("../common/data_raft_protocol.zig").isStatementInstall(bytes);
 }
 
 pub fn encodeInstall(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, target: Target, predecessor: u64) ![]u8 {
