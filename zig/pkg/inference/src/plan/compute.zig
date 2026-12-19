@@ -3180,3 +3180,50 @@ test "device-only MoE routing records as plan nodes" {
     try std.testing.expectEqual(Class.lazy, comptime classify(.moeSelectRoutesTensor));
     try std.testing.expectEqual(Class.lazy, comptime classify(.moeRoutedExperts));
 }
+
+test "a write op that still answers bool defers like a void write" {
+    // copyElements (Inkling 2's residual-stack bookkeeping, called dozens of
+    // times per decode step) answers `anyerror!bool`, not `anyerror!void`
+    // like cacheWrite. Before widening the write-effect check to accept a
+    // bool payload, its signature fell outside `.effect`'s eligibility and
+    // it classified as `.eager`, ending the plan's segment on every call.
+    try std.testing.expectEqual(Class.effect, comptime classify(.copyElements));
+}
+
+test "hashOperand recurses into a nested plain struct so an embedded dynamic scalar still slots" {
+    // Inkling 2's paged-attention request nests a per-token scalar (the
+    // decode step's position) inside a plain struct operand
+    // (PagedRelativeAttentionRequest.attention: PagedRelativeQuery). Before
+    // hashOperand's `.plain` case recursed into struct fields, a nested
+    // struct hashed as one opaque blob (hashPlain) instead of reaching
+    // hashScalar's dynamic-slot substitution, so the embedded position's
+    // concrete value leaked into the signature and changed every step.
+    const Query = struct { start: u32, width: u32 = 7 };
+    const Request = struct { attention: Query };
+
+    const native = @import("../ops/native_compute.zig");
+    const compute_factory = @import("../backends/compute_factory.zig");
+    const a = std.testing.allocator;
+    const store = try a.create(native.WeightStore);
+    defer a.destroy(store);
+    store.* = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    defer store.deinitOwned();
+    const cb = try compute_factory.createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false });
+    defer cb.deinit();
+
+    const plan = try PlanCompute.create(a, cb, .{});
+    defer plan.destroy();
+
+    var hashes: [2]u64 = undefined;
+    for ([_]u32{ 5, 9 }, &hashes) |position, *out| {
+        // Mirrors `signature()`'s per-call reset, then registers `position`
+        // as this call's one dynamic scalar the way `beginStep` does.
+        plan.beginDynamic(0, &.{position});
+        plan.sig_scalars = 0;
+        plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
+        var hasher = std.hash.Wyhash.init(0);
+        try hashOperand(plan, &hasher, Request, .{ .attention = .{ .start = position } });
+        out.* = hasher.final();
+    }
+    try std.testing.expectEqual(hashes[0], hashes[1]);
+}
