@@ -773,7 +773,11 @@ test "a cold backup retries a lost randomized vote after the recorder restarts" 
     try replaySlowRecovery(.retry_draw);
 }
 
-fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_draw }) !void {
+test "two cold backups independently retry outstanding draws across recorder restarts" {
+    try replaySlowRecovery(.concurrent_draws);
+}
+
+fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_draw, concurrent_draws }) !void {
     const Core = qp.Slot(u64, 3);
     const Replica = qp.WalStore(u64, 3, TestWal);
     const Schedule = struct {
@@ -781,7 +785,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
 
         fn send(p: *Core.Proposer, backup: usize, voter: usize, store: *Replica, random: std.Random) !Core.Action {
             if (p.step % 4 == 0) {
-                p.priorities[voter] = if (trace == .draws or trace == .retry_draw)
+                p.priorities[voter] = if (trace == .draws or trace == .retry_draw or trace == .concurrent_draws)
                     if ((p.step == 8 and voter == 2) or (p.step == 12 and voter == 0)) 2 else 1
                 else
                     priorities[backup][voter];
@@ -834,13 +838,38 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
         var second = try Core.Proposer.init(id, 2, 43, &replicas[2]);
         try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
         try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
-        if (trace == .draws or trace == .retry_draw) {
+        if (trace == .draws or trace == .retry_draw or trace == .concurrent_draws) {
+            var outstanding: Core.Request = undefined;
+            var late: Core.Reply = undefined;
             // DrawSpec reachability witness. The first backup holds a
             // step-four reply while the second catches up and draws two
             // equal low priorities at step eight.
             try std.testing.expectEqual(.broadcast, try Schedule.send(&second, 1, 2, &replicas[2], random));
             for (6..9) |step| {
                 try std.testing.expectEqual(step, second.step);
+                if (trace == .concurrent_draws and step == 8) {
+                    // The second backup loses its reply from voter 1. That
+                    // durable draw lets the first backup catch up to step 8
+                    // and lose a different draw before either one retries.
+                    second.priorities[1] = 1;
+                    const sent = try second.request(1, random);
+                    const lost = try Core.Recorder.record(id, sent, &replicas[1]);
+                    try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 1, &replicas[1], random));
+                    try std.testing.expectEqual(8, first.step);
+                    first.priorities[2] = 2;
+                    outstanding = try first.request(2, random);
+                    late = try Core.Recorder.record(id, outstanding, &replicas[2]);
+                    try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
+                    var reopened = try Replica.open(a, &wals[1], 2);
+                    defer reopened.deinit();
+                    const retry = try second.request(1, random);
+                    try std.testing.expectEqualDeep(sent, retry);
+                    const reply = try Core.Recorder.record(id, retry, &reopened);
+                    try std.testing.expectEqualDeep(lost, reply);
+                    try std.testing.expectEqual(.broadcast, try second.receive(1, reply));
+                    try std.testing.expectEqual(.wait, try second.receive(1, lost));
+                    continue;
+                }
                 if (trace == .retry_draw and step == 8) {
                     // Lose the reply after persisting the low draw. Count a
                     // different voter before retrying the original request.
@@ -861,12 +890,23 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
                 try std.testing.expectEqual(.broadcast, try Schedule.pair(&second, 1, 0, 1, &replicas, random));
             }
             try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
-            try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 1, &replicas[1], random));
+            if (trace != .concurrent_draws) try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 1, &replicas[1], random));
             try std.testing.expectEqual(8, first.step);
             try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 1, &replicas[1], random));
             try std.testing.expectEqual(.broadcast, try Schedule.send(&second, 1, 1, &replicas[1], random));
             try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
-            try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
+            if (trace == .concurrent_draws) {
+                // One backup already advanced twice. The other must retain
+                // its original draw, including across a recorder restart.
+                var reopened = try Replica.open(a, &wals[2], 3);
+                defer reopened.deinit();
+                const retry = try first.request(2, random);
+                try std.testing.expectEqualDeep(outstanding, retry);
+                const reply = try Core.Recorder.record(id, retry, &reopened);
+                try std.testing.expectEqualDeep(late, reply);
+                try std.testing.expectEqual(.broadcast, try first.receive(2, reply));
+                try std.testing.expectEqual(.wait, try first.receive(2, late));
+            } else try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
             try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 1, &replicas[1], random));
             // The higher priority at recorder two prevents the step-ten
             // decision. The second backup redraws on its next round.

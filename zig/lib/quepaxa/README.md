@@ -94,6 +94,18 @@ checks the retransmission and reply byte fields, ignores a late duplicate
 and recovers the original decision. Run `make tla-check-quepaxa-retry-draw`
 from `zig/`.
 
+The [concurrent retry configuration](../../specs/tla/QuePaxaRetryDrawConcurrent.cfg)
+allows each backup to lose one state-changing phase-zero reply at a time.
+A backup retains its own draw until it counts that recorder or advances.
+Through step fourteen, TLC explored 3,545,548 distinct states to depth 36
+without finding conflicting decisions. Disabling the phase-three carry
+produced both decisions. The corresponding WAL test loses two replies at
+step eight, reopens each affected recorder, and advances one proposer while
+the other's reply is outstanding. Both retries must match the original
+requests and replies. The proposer that decides at step fourteen must return
+the original winner. Run `make tla-check-quepaxa-retry-draw-concurrent`
+from `zig/`.
+
 ## Ordered log
 
 The log supports windowed command IDs composed of an issuing prefix index and
