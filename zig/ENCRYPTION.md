@@ -2640,6 +2640,15 @@ enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
+Stripped Debug CLI `56f5d3de6c19` passed the [15-case local transport
+suite](e2e/antfly/README.md#combined-local-transport-qualification) in
+343.49 seconds on macOS arm64 with HAProxy 3.5.0 and OpenSSL 3.5.9.
+The run included local MinIO restore and both HTTPS and strict hybrid
+lake KMS unwrap. Six additional cache rotation cases passed across
+encrypted cache, Raft and QuePaxa in 144.91 seconds. The same CLI
+passed the packaged KMS archive cold restore with a fresh test CA.
+These runs used local identities and did not contact hosted endpoints.
+
 Stripped Debug CLI `e442ffc4a7cb` passed all 14 local transport cases
 on macOS arm64 in 360 seconds with HAProxy 3.5.0 and OpenSSL 3.5.9.
 They cover HTTP and pgwire ingress and relay, metadata and data Raft,

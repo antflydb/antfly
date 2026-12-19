@@ -298,6 +298,35 @@ the plaintext and classical endpoints to leave the destination
 unpublished before the strict endpoint recovers the table. The proxies
 log the TLS group for each request that reaches HTTP.
 
+### Combined local transport qualification
+
+From `zig/`, use the stripped CLI and the Go proxy built above. Install
+HAProxy with ML-KEM support, OpenSSL 3.5+, PostgreSQL 17+ psql, MinIO
+and the AWS CLI on PATH. Set `ANTFLY_HAPROXY`, `ANTFLY_PQ_OPENSSL` or
+`ANTFLY_PSQL` to select specific binaries. Leave the KMS certificate
+overrides unset so the fixture generates its own CA and both leaf types.
+Check free space before starting. On large filesystems standalone
+fixtures require at least 16 GiB plus 256 MiB of free space.
+
+```sh
+export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+export ANTFLY_E2E_QUEPAXA=1
+export ANTFLY_S3_TEST_TLS_PROXY="$PWD/zig-out/s3-tls-proxy"
+export ANTFLY_KMS_TEST_TLS_PROXY="$ANTFLY_S3_TEST_TLS_PROXY"
+uv run --project e2e/antfly pytest -q -rs \
+  e2e/antfly/test_post_quantum_ingress.py \
+  e2e/antfly/test_standby.py::test_standby_requires_hybrid_tls_with_private_ca \
+  e2e/antfly/test_local_s3_transport.py \
+  e2e/antfly/test_lake_sql.py::test_lake_kms_mount_reuses_authenticated_unwrap
+```
+
+Require 15 passes and zero skips. The suite exercises ingress and relay,
+Raft, cold and rolling QuePaxa starts, standby replication, local object
+storage and lake key unwrap. Run the KMS rotation and archive checks
+below for recovery coverage. Keep the embedded Python tests in their
+own pytest invocation so they load the correct fixtures. These loopback
+tests do not establish which groups or certificates hosted hops use.
+
 ### Strict post-quantum KMS recovery
 
 Use the same Go 1.27 proxy with the signed loopback KMS fixture. From

@@ -15,6 +15,7 @@
 
 """Disposable encrypted filesystems for the opt-in recovery drills."""
 
+import errno
 import os
 import plistlib
 import secrets
@@ -23,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -69,6 +71,20 @@ def encrypted_disk(name, *, size_gib=4):
 def encrypted_image(name, *, size_gib=4):
     with encrypted_disk(name, size_gib=size_gib) as (mount, _):
         yield mount
+
+
+def _detach_apfs(disk, mount):
+    # A recently stopped fixture may briefly hold the volume busy. Never
+    # force an eject or remove the backing image while it is still mounted.
+    for delay in (0.25, 0.5, 1.0, 2.0):
+        try:
+            disk("detach", mount)
+            return
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != errno.EBUSY or not mount.is_mount():
+                raise
+            time.sleep(delay)
+    disk("detach", mount)
 
 
 @contextmanager
@@ -126,7 +142,7 @@ def _apfs_disk(name, size_gib=4):
 
         @contextmanager
         def offline():
-            disk("detach", mount)
+            _detach_apfs(disk, mount)
             try:
                 assert not mount.is_mount()
                 assert not any(mount.iterdir())
@@ -142,7 +158,7 @@ def _apfs_disk(name, size_gib=4):
             yield mount, offline
         finally:
             if mount.is_mount():
-                disk("detach", mount)
+                _detach_apfs(disk, mount)
     finally:
         if not mount.is_mount():
             mount.rmdir()

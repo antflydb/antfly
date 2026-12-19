@@ -15,6 +15,7 @@
 
 """Exercise disposable-volume lifecycle and failure cleanup."""
 
+import errno
 import os
 import stat
 from pathlib import Path
@@ -23,6 +24,38 @@ from types import SimpleNamespace
 
 import encrypted_volumes as volumes
 import pytest
+
+
+@pytest.mark.parametrize(
+    "code, mounted, failures, expected_calls",
+    [
+        (errno.EBUSY, True, 2, 3),
+        (errno.EBUSY, True, 5, 5),
+        (errno.EBUSY, False, 1, 1),
+        (errno.EPERM, True, 1, 1),
+    ],
+)
+def test_apfs_detach_retries_only_transient_busy_mounts(
+    monkeypatch, code, mounted, failures, expected_calls
+):
+    mount = SimpleNamespace(is_mount=lambda: mounted)
+    calls = []
+    waits = []
+    monkeypatch.setattr(volumes.time, "sleep", waits.append)
+
+    def disk(*args):
+        calls.append(args)
+        if len(calls) <= failures:
+            raise CalledProcessError(code, args)
+
+    if failures < expected_calls:
+        volumes._detach_apfs(disk, mount)
+    else:
+        with pytest.raises(CalledProcessError) as error:
+            volumes._detach_apfs(disk, mount)
+        assert error.value.returncode == code
+    assert calls == [("detach", mount)] * expected_calls
+    assert len(waits) == expected_calls - 1
 
 
 class SimulatedDisk:
