@@ -1720,7 +1720,70 @@ pub const UnitSink = struct {
     on_end: *const fn (ptr: *anyopaque) anyerror!void,
 };
 
+pub const CaptionRegion = struct { page: u32, bbox: [4]u16 };
+
+const CaptionSelection = struct {
+    regions: []const CaptionRegion = &.{},
+    policy: enum { auto, all, explicit } = .auto,
+    pages: []const usize = &.{},
+
+    fn parse(a: Allocator, ocr: std.json.ObjectMap) !CaptionSelection {
+        const invalid = error.InvalidDocumentExtractionConfig;
+        var selection = CaptionSelection{};
+        if (ocr.get("caption_selection")) |v| {
+            if (v != .string) return invalid;
+            selection.policy = std.meta.stringToEnum(@TypeOf(selection.policy), v.string) orelse return invalid;
+        }
+        if (selection.policy != .explicit) {
+            if (ocr.contains("caption_pages") or ocr.contains("caption_regions")) return invalid;
+            return selection;
+        }
+        if (ocr.get("caption_regions")) |raw| {
+            if (ocr.contains("caption_pages") or raw != .array or raw.array.items.len == 0 or raw.array.items.len > 256) return invalid;
+            const regions = try a.alloc(CaptionRegion, raw.array.items.len);
+            errdefer a.free(regions);
+            for (raw.array.items, regions) |v, *r| {
+                if (v != .object or v.object.count() != 2) return invalid;
+                const page = v.object.get("page") orelse return invalid;
+                const bbox = v.object.get("bbox") orelse return invalid;
+                if (page != .integer or page.integer <= 0 or page.integer > std.math.maxInt(u32) or bbox != .array or bbox.array.items.len != 4) return invalid;
+                r.page = @intCast(page.integer);
+                for (bbox.array.items, &r.bbox) |n, *dst| {
+                    if (n != .integer or n.integer < 0 or n.integer > 1000) return invalid;
+                    dst.* = @intCast(n.integer);
+                }
+                if (r.bbox[0] >= r.bbox[2] or r.bbox[1] >= r.bbox[3]) return invalid;
+            }
+            selection.regions = regions;
+            return selection;
+        }
+        const pages = ocr.get("caption_pages") orelse return invalid;
+        if (pages != .array or pages.array.items.len == 0 or pages.array.items.len > 4096) return invalid;
+        const numbers = try a.alloc(usize, pages.array.items.len);
+        errdefer a.free(numbers);
+        var prev: usize = 0;
+        for (pages.array.items, numbers) |page, *dst| {
+            if (page != .integer or page.integer <= prev or page.integer > std.math.maxInt(u32)) return invalid;
+            dst.* = @intCast(page.integer);
+            prev = dst.*;
+        }
+        selection.pages = numbers;
+        return selection;
+    }
+
+    fn includes(self: CaptionSelection, number: usize) bool {
+        for (self.regions) |r| if (r.page == number) return true;
+        const i = std.sort.lowerBound(usize, self.pages, number, struct {
+            fn compare(key: usize, item: usize) std.math.Order {
+                return std.math.order(key, item);
+            }
+        }.compare);
+        return i < self.pages.len and self.pages[i] == number;
+    }
+};
+
 pub const NativeTextConfig = struct {
+    captions: CaptionSelection = .{},
     policy: NativeTextPolicy = .page,
     quality: TextQualityConfig = .{},
 };
@@ -1794,6 +1857,8 @@ pub const Config = struct {
         if (self.checksum_field.len > 0) alloc.free(@constCast(self.checksum_field));
         if (self.version_field.len > 0) alloc.free(@constCast(self.version_field));
         if (self.last_modified_field.len > 0) alloc.free(@constCast(self.last_modified_field));
+        alloc.free(self.native_text.captions.pages);
+        alloc.free(self.native_text.captions.regions);
         if (self.ocr_config_json.len > 0) alloc.free(@constCast(self.ocr_config_json));
         if (self.ocr_prompt.len > 0) alloc.free(@constCast(self.ocr_prompt));
         if (self.ocr_recovery_model.len > 0) alloc.free(self.ocr_recovery_model);
@@ -1934,6 +1999,8 @@ fn normalizedPromptTextEqual(a_raw: []const u8, b_raw: []const u8) bool {
 }
 
 pub const TextQualityConfig = struct {
+    /// Borrowed output acceptance criteria for the generated-text batch.
+    caption_regions: []const CaptionRegion = &.{},
     min_chars: usize = 50,
     garbled_min_words: usize = 20,
     garbled_sample_words: usize = 50,
@@ -2630,7 +2697,7 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
     config.last_modified_field = try dupeSourceStringField(alloc, object, "last_modified_field");
     config.html_strip_tags = (try boolField(object, "html_strip_tags")) orelse true;
     // Removed fields fail loudly rather than being silently ignored.
-    inline for (.{ "ocr_fallback", "transcribe_audio" }) |removed| {
+    inline for (.{ "ocr_fallback", "transcribe_audio", "captioning" }) |removed| {
         if (object.get(removed) != null) return error.InvalidDocumentExtractionConfig;
     }
     try parseNativeTextOptions(object, &config);
@@ -2668,9 +2735,12 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
         if (config.ocr_executor == .generator) {
             for ([_][]const u8{ "generator", "output_schema", "instructions", "output", "batch", "tools", "tool_choice", "tool_name", "tool_output", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
         }
+        config.native_text.captions = try CaptionSelection.parse(alloc, ocr);
         const format = ocr.get("caption_format") orelse std.json.Value{ .string = if (config.ocr_executor == .reader) "grounding" else "regions" };
         if (format != .string) return error.InvalidDocumentExtractionConfig;
         const instruction: []const u8 = if (std.mem.eql(u8, format.string, "page")) visual.page_prompt else if (std.mem.eql(u8, format.string, "regions")) visual.prompt else if (config.ocr_executor == .reader and std.mem.eql(u8, format.string, "grounding")) "grounding" else return error.InvalidDocumentExtractionConfig;
+        if (config.native_text.captions.regions.len > 0 and std.mem.eql(u8, format.string, "page")) return error.InvalidDocumentExtractionConfig;
+        config.ocr_quality.caption_regions = config.native_text.captions.regions;
         config.ocr_prompt = try alloc.dupe(u8, instruction);
     }
     try parseTranscriptionOptions(alloc, object, &config);
@@ -2759,7 +2829,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model" });
+    try rejectUnknownFields(ocr, &.{ "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model" });
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
     if (reader != null and generator != null) return error.InvalidDocumentExtractionConfig;
@@ -2791,7 +2861,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         else
             return error.InvalidDocumentExtractionConfig;
     }
-    if (config.ocr_mode != .visual_descriptions and (ocr.contains("caption_format") or ocr.contains("caption_revision"))) return error.InvalidDocumentExtractionConfig;
+    if (config.ocr_mode != .visual_descriptions and (ocr.contains("caption_selection") or ocr.contains("caption_pages") or ocr.contains("caption_regions") or ocr.contains("caption_format") or ocr.contains("caption_revision"))) return error.InvalidDocumentExtractionConfig;
     if (ocr.get("prompt")) |prompt| {
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
@@ -3370,6 +3440,14 @@ pub fn hashRenderPolicy(hasher: *std.crypto.hash.sha2.Sha256, config: Config) vo
 }
 
 fn hashNativeTextConfig(hasher: *std.crypto.hash.sha2.Sha256, native_text: NativeTextConfig) void {
+    if (native_text.captions.policy != .auto) {
+        hashField(hasher, "caption_selection", @tagName(native_text.captions.policy));
+        for (native_text.captions.regions) |r| {
+            hashU64Field(hasher, "caption_region_page", r.page);
+            for (r.bbox) |v| hashU64Field(hasher, "caption_coordinate", v);
+        }
+        for (native_text.captions.pages) |number| hashU64Field(hasher, "caption_page", number);
+    }
     hashField(hasher, "native_text_extraction_identity", native_text_extraction_identity);
     hashField(hasher, "native_text_policy", @tagName(native_text.policy));
     hashU64Field(hasher, "native_text_min_chars", @intCast(native_text.quality.min_chars));
@@ -3818,8 +3896,12 @@ fn nativeEmptyGridTables(alloc: Allocator, parsed: *pdf.reader.Reader, page_num:
 
 // Caption producers never inherit native text, tables or OCR fallbacks.
 // Keep page slots stable for resumable jobs and source citations.
-fn visualPage(a: Allocator, parsed: *pdf.reader.Reader, number: usize) !Unit {
-    const selected = try parsed.pageMayHaveVisuals(number);
+fn visualPage(a: Allocator, parsed: *pdf.reader.Reader, number: usize, selection: CaptionSelection) !Unit {
+    const selected = switch (selection.policy) {
+        .auto => try parsed.pageMayHaveVisuals(number),
+        .all => true,
+        .explicit => selection.includes(number),
+    };
     const box = try parsed.extractPageBox(number);
     const rotation = try parsed.extractPageRotation(number);
     const id = try std.fmt.allocPrint(a, "page:{d:0>6}", .{number});
@@ -3849,7 +3931,7 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
     var cursor: usize = 0;
     while (page_num <= page_count) : (page_num += 1) {
         if (ocr_mode == .visual_descriptions) {
-            units[initialized] = try visualPage(alloc, &parsed, page_num);
+            units[initialized] = try visualPage(alloc, &parsed, page_num, native_text.captions);
             initialized += 1;
             continue;
         }
@@ -4059,7 +4141,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
             budget.probe().check() catch |err| return budget.classifyError(err);
         }
         if (ocr_mode == .visual_descriptions) {
-            var visual = try visualPage(alloc, parsed, page_num);
+            var visual = try visualPage(alloc, parsed, page_num, native_text.captions);
             defer visual.deinit(alloc);
             const started = if (inspection_budget) |budget| try budget.beginDownstream() else 0;
             try sink.on_unit(sink.ptr, &visual);
@@ -7930,4 +8012,27 @@ test "visual descriptions cannot override the pinned generator or use constraine
     inline for (.{ ",\"generator\":{\"provider\":\"openai\",\"model\":\"other\"}", ",\"output_schema\":{\"type\":\"string\"}", ",\"tool_output\":\"arguments\"" }) |field| {
         try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ field ++ "}}}"));
     }
+}
+
+test "captioning explicit selection is bounded and never broadens malformed criteria" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","reader":{"provider":"antfly","model":"acme/photos@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"caption_selection":"explicit","caption_pages":
+    ;
+    var config = try parseConfig(a, prefix ++ "[1,3,99]}}");
+    defer config.deinit(a);
+    for ([_]usize{ 1, 3, 99 }) |n| try std.testing.expect(config.native_text.captions.includes(n));
+    for ([_]usize{ 2, 4, 100 }) |n| try std.testing.expect(!config.native_text.captions.includes(n));
+    inline for (.{ "[]", "[0]", "[1,1]", "[3,2]", "[1.5]", "null" }) |bad| try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ bad ++ "}}"));
+}
+
+test "captioning explicit regions select only their pages and require grounded output" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","reader":{"provider":"antfly","model":"acme/photos@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"caption_selection":"explicit","caption_regions":[{"page":3,"bbox":[0,0,400,400]}],
+    ;
+    var cfg = try parseConfig(a, raw ++ "\"caption_format\":\"grounding\"}}");
+    defer cfg.deinit(a);
+    try std.testing.expect(cfg.native_text.captions.includes(3) and !cfg.native_text.captions.includes(1));
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, raw ++ "\"caption_format\":\"page\"}}"));
 }

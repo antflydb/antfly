@@ -249,6 +249,7 @@ pub const DocumentArtifactReprocessWorker = types.DocumentArtifactReprocessWorke
 pub const DocumentArtifactRetryBacklog = types.DocumentArtifactRetryBacklog;
 pub const DocumentArtifactTableReprocessRequest = types.DocumentArtifactTableReprocessRequest;
 pub const DocumentArtifactTableReprocessResponse = types.DocumentArtifactTableReprocessResponse;
+pub const DocumentExtractionCaptioningConfig = types.DocumentExtractionCaptioningConfig;
 pub const DocumentExtractionConfig = types.DocumentExtractionConfig;
 pub const DocumentExtractionNativeTextConfig = types.DocumentExtractionNativeTextConfig;
 pub const DocumentExtractionOcrConfig = types.DocumentExtractionOcrConfig;

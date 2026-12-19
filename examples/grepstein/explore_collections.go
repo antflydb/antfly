@@ -160,7 +160,16 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 				http.Error(w, "Enter a query of at most 2048 bytes", 400)
 				return
 			}
-			selected, err := selectCollections(r.URL.Query().Get("collection"))
+			id := r.URL.Query().Get("collection")
+			selected, err := selectCollections(id)
+			combined := strings.HasPrefix(id, "combined:")
+			if combined {
+				if mode != "" && mode != "text" {
+					http.Error(w, "Combined evidence supports text search only", 400)
+					return
+				}
+				selected, err = combinedCollections(cs, id)
+			}
 			if err != nil {
 				http.Error(w, "Unknown collection", 400)
 				return
@@ -176,7 +185,7 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 			}
 			payloads := make([]map[string]any, len(selected))
 			for i, c := range selected {
-				payloads[i], err = c.query(q, mode)
+				payloads[i], err = c.queryWithEvidence(q, mode, combined)
 				if err != nil {
 					http.Error(w, err.Error(), 400)
 					return
@@ -239,7 +248,16 @@ func explorerCollectionsHandler(cs []explorerCollection, client *http.Client, bu
 					return
 				}
 			}
-			json.NewEncoder(w).Encode(map[string]any{"responses": results, "has_more": more && page < 49})
+			result := map[string]any{"responses": results, "has_more": more && page < 49}
+			if combined {
+				pages, err := combinePages(selected, results)
+				if err != nil {
+					http.Error(w, "Invalid page evidence", 502)
+					return
+				}
+				result["pages"] = pages
+			}
+			json.NewEncoder(w).Encode(result)
 			return
 		}
 		if r.URL.Path == "/api/page-regions" || r.URL.Path == "/pdf" || r.URL.Path == "/original" || r.URL.Path == "/api/status" || r.URL.Path == "/api/reviews" {
@@ -394,3 +412,108 @@ func trimCollectionPage(groups []map[string]json.RawMessage) (bool, error) {
 	}
 	return more, nil
 }
+
+// A virtual collection pairs one approved caption index with its own PDF.
+// The separator is deliberately outside the configured collection alphabet.
+func combinedCollections(cs []explorerCollection, id string) ([]explorerCollection, error) {
+	visual, ok := strings.CutPrefix(id, "combined:")
+	if ok {
+		for _, c := range cs {
+			if c.ID == visual && c.Profile == "captions" {
+				for _, p := range cs {
+					if p.Profile == "pdf" && p.Table == c.Table {
+						return []explorerCollection{p, c}, nil
+					}
+				}
+			}
+		}
+	}
+	return nil, fmt.Errorf("unknown combined collection")
+}
+
+type pageEvidenceRef struct {
+	Collection string `json:"collection"`
+	Hit        int    `json:"hit"`
+	Match      int    `json:"match"`
+	Generated  bool   `json:"generated"`
+}
+type combinedPage struct {
+	ID       string            `json:"id"`
+	Version  string            `json:"version"`
+	Page     int               `json:"page"`
+	Evidence []pageEvidenceRef `json:"evidence"`
+}
+
+// References point into the already bounded response. Keep the original
+// highlight offsets, citation identity and rankings in each stream.
+func combinePages(cs []explorerCollection, groups []map[string]json.RawMessage) ([]combinedPage, error) {
+	type identity struct {
+		id, version, digest string
+		page                int
+	}
+	seen := map[identity]int{}
+	pages := []combinedPage{}
+	for i, g := range groups {
+		var hits struct {
+			Hits []struct {
+				ID     string `json:"_id"`
+				Source struct {
+					Version  string
+					Metadata struct {
+						First int `json:"page_start"`
+					}
+				} `json:"_source"`
+				Hierarchy struct {
+					Matches []struct {
+						Hierarchy struct {
+							Ancestors struct {
+								Unit struct {
+									Provenance json.RawMessage
+									Document   struct{ Provenance json.RawMessage }
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if json.Unmarshal(g["hits"], &hits) != nil || hits.Hits == nil {
+			return nil, fmt.Errorf("invalid groups")
+		}
+		for j, h := range hits.Hits {
+			for k, m := range h.Hierarchy.Matches {
+				u := m.Hierarchy.Ancestors.Unit
+				var p struct {
+					Page   int    `json:"page_number"`
+					Digest string `json:"source_sha256"`
+					Method string
+				}
+				for _, raw := range []json.RawMessage{u.Document.Provenance, u.Provenance} {
+					if len(raw) > 0 && json.Unmarshal(raw, &p) != nil {
+						return nil, fmt.Errorf("invalid provenance")
+					}
+				}
+				generated := cs[i].Profile == "captions"
+				if p.Page < 1 || p.Page > 100 || h.Source.Metadata.First < 0 || h.Source.Metadata.First > 100000000 || h.ID == "" || captionMethod(p.Method) != generated {
+					return nil, fmt.Errorf("invalid page evidence")
+				}
+				page := max(1, h.Source.Metadata.First) - 1 + p.Page
+				key := identity{h.ID, h.Source.Version, p.Digest, page}
+				n, ok := seen[key]
+				if !ok {
+					n = len(pages)
+					// No digest is common on older publications. Retain the hit
+					// as separate evidence rather than guessing its source.
+					if (reviewVersion.MatchString(key.version) || pdfDigest.MatchString(key.version)) && pdfDigest.MatchString(key.digest) {
+						seen[key] = n
+					}
+					pages = append(pages, combinedPage{ID: h.ID, Version: key.version, Page: page})
+				}
+				pages[n].Evidence = append(pages[n].Evidence, pageEvidenceRef{cs[i].ID, j, k, generated})
+			}
+		}
+	}
+	return pages, nil
+}
+
+var pdfDigest = regexp.MustCompile("^[0-9a-f]{64}$")

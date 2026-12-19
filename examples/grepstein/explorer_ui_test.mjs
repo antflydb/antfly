@@ -229,3 +229,19 @@ test("paging keeps the submitted search and renders server UTF-8 spans", async (
   assert.equal(new URL(f.calls[1].url, "https://example.test").searchParams.get("page"),"2");
   assert.ok(!results.children.some(b=>b.textContent==="Next"));
 });
+
+test("combined results group both citations without changing generated labels", async () => {
+  const literal = hit("PDF", [{page_number:2,method:"native"}], {page_start:11});
+  const visual = hit("PDF", [{page_number:2,method:"visual_description"}], {page_start:11});
+  const f = fixture(async () => reply({responses:[
+    {collection:{id:"pdf",profile:"pdf",label:"Text"},hits:{hits:[literal]}},
+    {collection:{id:"visual",profile:"captions",label:"Photos"},hits:{hits:[visual]}}
+  ],pages:[{page:12,evidence:[{collection:"pdf",hit:0,match:0},{collection:"visual",hit:0,match:0}]}]}));
+  await flush();
+  await f.submit();
+  const section = f.ids.get("#results").children.find(x => x.tagName === "section");
+  assert.equal(section.children[0].textContent, "Page 12");
+  const cards = section.children.filter(x => x.tagName === "article");
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards.map(c => descendants(c).some(x => x.textContent.includes("AI-generated"))), [false,true]);
+});
