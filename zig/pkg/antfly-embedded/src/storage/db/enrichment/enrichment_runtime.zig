@@ -22211,6 +22211,7 @@ fn processDocumentExtractionAsset(
         .remaining_review = if (reprocess.review_only) published.quality.selected(reprocess.review_mask) else 0,
         .review_mask = reprocess.review_mask,
         .review_only = reprocess.review_only,
+        .fresh_pdf_sha256 = if (source_is_pdf) pdf_sha256 else null,
         .expected_resumed = if (protect_ocr) published.retained_ocr.? else 0,
         .expected_failed_pages = if (resume_pdf) published.failed_ocr else 0,
         .resume_units = if (previous_state.recovered_from_store_scan) &.{} else previous_state.unit_descriptors,
@@ -29444,6 +29445,7 @@ test "OCR resume retains successful blank and embedded pages but rejects inconsi
 }
 
 const RuntimeDocumentExtractionCollectContext = struct {
+    fresh_pdf_sha256: ?[64]u8 = null,
     quality_counts: document_extraction_mod.QualityCounts = .{},
     recovery_ready: ?bool = null,
     remaining_review: u64 = 0,
@@ -29825,6 +29827,9 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 resolved.ocr_recovery = null;
             }
         }
+        // The borrowed copy is serialized or cloned before this context ends.
+        // Bind both literal and visual pages to the bytes verified on fetch.
+        if (self.fresh_pdf_sha256) |*digest| resolved.source_sha256 = digest;
         self.quality_counts.record(unit.*);
         try self.recordOcrSummary(resolved);
         if (generated and self.unit_spool == null) try self.generated_units.putClone(self.alloc, resolved);

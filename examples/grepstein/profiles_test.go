@@ -397,11 +397,12 @@ func TestCandidateEvidence(t *testing.T) {
 }
 
 func TestCaptionQualification(t *testing.T) {
-	const source = "gs://originals/test.pdf?generation=1"
-	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "attempt", "missing", "count", "null"} {
+	digest := strings.Repeat("b", 64)
+	source := "gs://originals/" + digest + ".pdf?generation=1"
+	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "attempt", "missing", "count", "null", "digest", "no-digest"} {
 		t.Run(problem, func(t *testing.T) {
 			page := func(n int, method, state, text string) map[string]any {
-				return map[string]any{"_id": method, "_source": map[string]any{"text": text, "provenance": map[string]any{"source_url": source, "page_number": n, "method": method, "ocr_attempted": method != "visual_skipped", "extraction_status": state}}}
+				return map[string]any{"_id": method, "_source": map[string]any{"text": text, "provenance": map[string]any{"source_sha256": digest, "source_url": source, "page_number": n, "method": method, "ocr_attempted": method != "visual_skipped", "extraction_status": state}}}
 			}
 			good := page(1, "visual_description", "completed", "Car")
 			prov := good["_source"].(map[string]any)["provenance"].(map[string]any)
@@ -421,6 +422,10 @@ func TestCaptionQualification(t *testing.T) {
 				attempts++
 			case "null":
 				region["span"] = []any{nil, 3}
+			case "digest":
+				prov["source_sha256"] = strings.Repeat("c", 64)
+			case "no-digest":
+				delete(prov, "source_sha256")
 			case "verified":
 				prov["quality"] = map[string]bool{"human_verified": true}
 			case "offset":
@@ -435,7 +440,7 @@ func TestCaptionQualification(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
 			}))
 			defer server.Close()
-			count, err := walkQualifiedUnits(context.Background(), server.Client(), server.URL, "test", source, 3, captionProfile(), "document_units_captions_v1", attempts)
+			count, err := walkQualifiedUnits(context.Background(), server.Client(), server.URL, "test", source, 3, captionProfile(), "document_units_captions_v1", attempts, true)
 			if (err == nil) != (problem == "") || err == nil && count != 1 {
 				t.Fatalf("count=%d err=%v", count, err)
 			}
