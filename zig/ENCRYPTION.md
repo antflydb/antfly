@@ -13375,8 +13375,12 @@ payloads and envelopes. A missing, reused or overlapping restore scope
 blocks clearance for all keys. On a single host with quiescent mounts,
 pin `snapshot_recovery.verify_mounted_files` to true to compare physical
 file identities, account for hard links and recheck filesystem generations.
-The scan rehashes restored directory keys, individually pinned payloads
-and native repository members. It also recomputes primary and index
+The scan rehashes directory envelopes for live voters, retained stores
+and restored copies on every invocation. Local tests resumed a three-voter
+rollout against mounted fixtures for Compute Engine and AWS. Changing a
+restarted voter key, a pending voter key or a restored key blocked the next
+restart. The scan also rehashes individually pinned payloads and native
+repository members in the restored copies. It also recomputes primary and index
 checkpoint digests in authenticated manifest order using the `run_ids`
 from [native checkpoint verification](pkg/antfly-embedded/src/storage/db/managed_primary_transfer.zig).
 The [mounted scan](../scripts/recovery/snapshots.py) hashes each ciphertext

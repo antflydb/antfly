@@ -515,7 +515,7 @@ def verify_mounted_files(
                 raise ValueError("duplicate mounted inventory tree")
             trees[root] = aggregate
     aggregate_only = object()
-    checked = checked_payloads = 0
+    checked = checked_local = checked_payloads = 0
     while pending:
         path, scope, aggregate = pending.pop()
         if len(observed) >= max_entries:
@@ -572,21 +572,27 @@ def verify_mounted_files(
             finally:
                 os.close(fd)
             continue
-        if scope not in restored:
+        # Live and retained local envelopes also anchor enrollment markers.
+        # Other live files participate only in physical isolation checks.
+        envelope = path.name == "directory.key" or path in envelopes
+        if scope not in restored and not envelope:
             continue
         # Raft may hard-link snapshots within one restore. All names of
         # each restored inode must be accounted for by that same restore.
-        if info.st_nlink > 1:
+        if scope in restored and info.st_nlink > 1:
             links.setdefault(identity, info.st_nlink)
             links[identity] -= 1
         # Native Raft commitments exclude only these specific operational locks.
         if isinstance(aggregate, MountedRaft) and path in aggregate.locks:
             aggregate = None
-        if path.name == "directory.key":
+        if envelope:
             if path not in envelopes:
                 raise ValueError("unlisted mounted directory key")
             expected = envelopes[path]
-            checked += 1
+            if scope in restored:
+                checked += 1
+            else:
+                checked_local += 1
         elif (
             path.name == "lake-range.key"
             and path.parent.name == "encrypted-v1"
@@ -622,7 +628,10 @@ def verify_mounted_files(
         raise ValueError("incomplete mounted payload coverage")
     if any(links.values()):
         raise ValueError("unaccounted hard link in mounted snapshot")
-    if checked != len(envelopes) or not owners.keys() <= observed.keys():
+    if (
+        checked + checked_local != len(envelopes)
+        or not owners.keys() <= observed.keys()
+    ):
         raise ValueError("incomplete mounted snapshot coverage")
     # Standalone callers finish here. Fleet callers perform the same
     # metadata pass after assembling all receipts and key indices.
@@ -631,6 +640,7 @@ def verify_mounted_files(
     return {
         "checked_entries": len(observed),
         "verified_envelopes": checked,
+        **({"verified_local_envelopes": checked_local} if checked_local else {}),
         "verified_payloads": checked_payloads,
         **Counter(aggregate.counter for aggregate in aggregates),
         **({"verified_checkpoints": len(checkpoints.cuts)} if checkpoints.cuts else {}),

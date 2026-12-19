@@ -5248,11 +5248,12 @@ def rolling_plan(voter_plan, tmp_path):
     return plan, reports, document, reconcile
 
 
-def make_rolling_plan(voter_plan, cloud):
+def make_rolling_plan(voter_plan, cloud=None):
     plan, reports, voters, _, publish, now = voter_plan
-    plan["scopes"] = [
-        scope for scope in plan["scopes"] if scope["id"] in ("local", cloud)
-    ]
+    if cloud is not None:
+        plan["scopes"] = [
+            scope for scope in plan["scopes"] if scope["id"] in ("local", cloud)
+        ]
     plan["fleet_retiring_keys"] = sorted(
         {key for scope in plan["scopes"] for key in scope["retiring_keys"]}
     )
@@ -7193,18 +7194,36 @@ def test_compute_restored_artifact_requires_its_own_mount(
 
 
 @pytest.fixture
-def mounted_plan(mixed_snapshots, tmp_path):
+def mounted_plan(mixed_snapshots, voter_plan, backup_plan, tmp_path):
     plan, reports, receipts, reconcile = mixed_snapshots
     plan["snapshot_recovery"]["verify_mounted_files"] = True
     entries = {s["id"]: s for s in plan["scopes"]}
     # The same verifier process sees live and restored paths, even for
     # copies whose original audits were performed by different workers.
-    for item in json.loads((tmp_path / entries["local"]["inventory"]).read_bytes())[
-        "copies"
-    ]:
+    inventory = tmp_path / entries["local"]["inventory"]
+    doc = json.loads(inventory.read_bytes())
+    local = reports["local"]
+    copies = {copy["ref"]: copy for copy in local["copies"]}
+    voters = voter_plan[2]
+    for item in doc["copies"]:
+        ref = item["ref"]
+        if ref == "live-1":
+            item["path"] = "replica/data-apply-groups/1/directory.key"
         path = tmp_path / item["path"]
         path.parent.mkdir(exist_ok=True, parents=True)
-        path.write_bytes(b"live")
+        path.write_bytes(ref.encode())
+        if item["format"] == "directory_key":
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            item["sha256"] = copies[ref]["expected_sha256"] = digest
+            for voter in voters:
+                if ref in voter["stores"]:
+                    voter["stores"][ref]["envelope_sha256"] = digest
+    inventory.write_text(json.dumps(doc))
+    pin = hashlib.sha256(inventory.read_bytes()).hexdigest()
+    entries["local"]["inventory_sha256"] = local["inventory_sha256"] = pin
+    for row in voters + backup_plan[3]["copies"]:
+        if row["scope_id"] == "local":
+            row["inventory_sha256"] = pin
     for row in receipts:
         scope = row["local_scope_id"]
         root = tmp_path / scope
@@ -7286,7 +7305,81 @@ def test_verify_physical_snapshot_mounts(mounted_plan, tmp_path, fault):
     else:
         assert result["status"] == evidence.CLEAR, outcome
         assert outcome["mounted_files"]["verified_envelopes"] == 4
-        assert outcome["mounted_files"]["checked_entries"] == 20
+        assert outcome["mounted_files"]["checked_entries"] == 21
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "changed", "retained", "extra", "marker_only", "directory"]
+)
+def test_mounted_live_envelopes_match_local_inventory(mounted_plan, tmp_path, fault):
+    _, reconcile = mounted_plan
+    group = tmp_path / "replica/data-apply-groups/1"
+    key = group / "directory.key"
+    if fault is None:
+        (group / "wal.protection").touch()
+    elif fault == "changed":
+        key.write_bytes(b"wrong!")
+    elif fault == "retained":
+        (tmp_path / "directory.key").write_bytes(b"replacement")
+    elif fault == "extra":
+        (group.parent / "2").mkdir()
+        (group.parent / "2/directory.key").write_bytes(key.read_bytes())
+    elif fault == "marker_only":
+        (group.parent / "2").mkdir()
+        (group.parent / "2/wal.protection").touch()
+    elif fault == "directory":
+        key.unlink()
+        key.mkdir()
+    result = reconcile()
+    outcome = result["fleet"]["snapshot_recovery"]
+    if fault:
+        assert result["status"] == outcome["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+    else:
+        assert result["status"] == evidence.CLEAR, outcome
+        assert outcome["mounted_files"]["verified_local_envelopes"] == 4
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "replica/data-apply-groups/1",
+        "replica/2",
+        "replica/3",
+        "restored-compute-4",
+        "restored-ebs",
+    ],
+)
+def test_mounted_rolling_resume_rechecks_every_envelope(
+    mounted_plan, voter_plan, backup_plan, snapshot_plan, tmp_path, relative
+):
+    plan, _ = mounted_plan
+    plan["scopes"] = [
+        scope for scope in plan["scopes"] if scope["id"] not in {"s3", "gcs"}
+    ]
+    local_rolling_summary(backup_plan[3], 2)
+    snapshot_plan[3]()
+    _, _, document, reconcile = make_rolling_plan(voter_plan)
+    voters = document["voters"]
+    document["voters"] = voters[:1]
+    document["final"].clear()
+    first = reconcile(rotation_progress=True)
+    assert first["status"] == evidence.PROGRESS, first
+    checkpoint = tmp_path / "progress.json"
+    checkpoint.write_text(json.dumps(first))
+    document["voters"] = voters[:2]
+    options = {"rotation_progress": True, "resume_from": checkpoint}
+    resumed = reconcile(**options)
+    assert resumed["status"] == evidence.PROGRESS, resumed
+    assert resumed["clusters"]["cluster-1"]["voter"] == "3"
+    key = tmp_path / relative / "directory.key"
+    key.write_bytes(bytes(key.stat().st_size))
+    rejected = reconcile(**options)
+    assert rejected["status"] == evidence.UNVERIFIED, rejected
+    assert "clusters" not in rejected
+    assert [failure["check"] for failure in rejected["failures"]] == [
+        "snapshot_recovery"
+    ]
 
 
 @pytest.mark.parametrize("provider", ["compute", "ebs", "vaults"])
@@ -7369,7 +7462,7 @@ def test_snapshot_mount_plan_requires_strict_opt_in(mounted_plan, value):
 
 
 @pytest.mark.parametrize(
-    "scope", ["restored-compute-4", "restored-ebs", "restored-vaults"]
+    "scope", ["restored-compute-4", "restored-ebs", "restored-vaults", "replica/2"]
 )
 @pytest.mark.parametrize("change", ["replace", "add", "remove"])
 def test_fleet_rechecks_mounts_after_manifest_indexing(
@@ -7397,16 +7490,20 @@ def test_fleet_rechecks_mounts_after_manifest_indexing(
         reconcile()
 
 
+@pytest.mark.parametrize(
+    "relative", ["restored-compute-4", "replica/data-apply-groups/1"]
+)
 def test_mounted_snapshot_rechecks_generation_after_key_read(
-    mounted_plan, tmp_path, monkeypatch
+    mounted_plan, tmp_path, monkeypatch, relative
 ):
     _, reconcile = mounted_plan
-    key = tmp_path / "restored-compute-4" / "directory.key"
+    key = tmp_path / relative / "directory.key"
+    expected = hashlib.sha256(key.read_bytes()).digest()
     read = hashlib.file_digest
 
     def replace_after_read(stream, algorithm):
         digest = read(stream, algorithm)
-        if digest.digest() == hashlib.sha256(key.parent.name.encode()).digest():
+        if digest.digest() == expected:
             key.write_bytes(b"changed after hash")
         return digest
 

@@ -2290,9 +2290,6 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
             raise ValueError("incomplete retained snapshot envelope coverage")
         if recovery.get("verify_mounted_files"):
             mounted_inventory.include(scan.snapshot_paths)
-            for ref, store in stores.items():
-                path = local_entry["inventory"].parent / scan.directory_paths[ref]
-                mounted_keys[path] = store["expected_sha256"]
         for provider_id in snapshot_identities(audit, row["source"]):
             restored_copies.setdefault(provider_id, []).append(local_audit["copies"])
         if scan.resources is not None:
@@ -2324,6 +2321,20 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
         "envelope_count": envelope_count,
     }
     if recovery.get("verify_mounted_files"):
+        # Enrollment markers in any mounted scope require the envelope at
+        # that exact path. Non-restored scopes may share a path only when
+        # their audited contents agree.
+        for local_entry, audit, scan in reports.values():
+            if local_entry["audit"] != LOCAL:
+                continue
+            for copy in audit["copies"]:
+                relative = scan.directory_paths.get(copy["ref"])
+                if relative is None:
+                    continue
+                path = local_entry["inventory"].parent / relative
+                digest = copy["expected_sha256"]
+                if mounted_keys.setdefault(path, digest) != digest:
+                    raise ValueError("conflicting mounted directory envelope audits")
         result["mounted_files"] = verify_mounted_files(
             owners,
             used,

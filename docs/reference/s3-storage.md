@@ -1266,9 +1266,14 @@ compares device and inode numbers across scopes. It rejects symbolic links,
 special files, repeated directory identities, shared restore files and
 unaccounted hard links. Raft may retain multiple names for the same file
 inside one restore if the scan accounts for every link. The walk checks up
-to 2,097,152 files and directories in total. It rehashes each restored
-`directory.key`, requires an exact match to the audited envelope set and
-rehashes individually pinned payload files, including WAL and index files.
+to 2,097,152 files and directories in total. It rehashes directory
+envelopes across restored, live and retained local stores. Each enrollment
+marker requires the audited keys at its own physical paths. A changed or
+unlisted `directory.key` blocks the next restart and final clearance.
+The `mounted_files` result counts restored envelopes in `verified_envelopes`
+and reports any additional local envelopes in `verified_local_envelopes`.
+For restored stores it also rehashes individually pinned payloads, including
+WAL and index files.
 For a native repository it checks the manifest and each referenced blob,
 rejecting unexpected members. Each hashed file must retain its identity
 through the read. After building the dependency index or verifying a
