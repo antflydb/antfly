@@ -2604,7 +2604,8 @@ records the log index of each catalog-changing command, so an unrelated
 trailing command cannot advance the revision. The reader still rejects
 regression within one incarnation. The checkpoint case also passed an
 independent rerun in 31 seconds. This change does not rewrite existing
-snapshots or qualify mixed-version metadata voters.
+snapshots. The [released upgrade drills](#managed-directory-primaries)
+exercise binary replacement separately from this strict TLS checkpoint.
 
 The stripped macOS arm64 server with SHA-256 prefix `bc184f3f6b8d`
 passed eight loopback TLS tests in 96.48 seconds with HAProxy 3.2.28,
@@ -9971,6 +9972,18 @@ stable metadata leadership, the original table and shard identities and
 the full healthy voter count. Check the pre-upgrade row locally on every
 restarted data voter. Stop the rollout if a check fails. A binary roll
 alone leaves the source storage plaintext.
+
+After the catalog revision fix, stripped Debug CLI `e442ffc4a7cb`
+passed all 16 [rolling upgrade cases](e2e/antfly/test_backup_restore.py)
+from v0.3.10 (`158465942293`) on encrypted APFS. They cover metadata
+first, data first, data node order and data leader first for both document
+and indexed relational tables with one or three shards. Writes went to
+the reported leader. The three-shard tests checked rejected batches for
+absence and issued separate per-shard writes during incompatible phases.
+Each case verified the recovered rows after a full cluster restart. This
+qualifies replacement of binaries over plaintext stores on encrypted
+volumes. It does not demonstrate continuous cross-shard transactions,
+engine key enrollment or mixed-version TLS checkpoint transfer.
 
 The v0.3.10 metadata-first roll with stripped Debug CLI `ac6659a51c14`
 passed on encrypted APFS for document and indexed relational tables.
