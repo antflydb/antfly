@@ -781,7 +781,12 @@ test "two cold backups retry step twelve draws before deciding at step eighteen"
     try replaySlowRecovery(.later_retries);
 }
 
-fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_draw, concurrent_draws, later_retries }) !void {
+test "two backups retry draws across two rounds before deciding at step twenty two" {
+    try replaySlowRecovery(.repeated_retries);
+}
+
+fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_draw, concurrent_draws, later_retries, repeated_retries }) !void {
+    const later_retries = trace == .later_retries or trace == .repeated_retries;
     const Core = qp.Slot(u64, 3);
     const Replica = qp.WalStore(u64, 3, TestWal);
     const Schedule = struct {
@@ -817,7 +822,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
             if (p.step % 4 == 0) {
                 p.priorities[voter] = if (trace == .draws or trace == .retry_draw or trace == .concurrent_draws)
                     if ((p.step == 8 and voter == 2) or (p.step == 12 and voter == 0)) 2 else 1
-                else if (trace == .later_retries)
+                else if (later_retries)
                     if (priorities[backup][voter] == 3) 2 else 1
                 else
                     priorities[backup][voter];
@@ -865,7 +870,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
 
         // Replay the later-round reachability trace from
         // QuePaxaSlowRecovery with real proposer and WAL transitions.
-        if (trace != .paired and trace != .later_retries) _ = try Core.Recorder.record(id, delayed, &replicas[2]);
+        if (trace != .paired and !later_retries) _ = try Core.Recorder.record(id, delayed, &replicas[2]);
         var first = try Core.Proposer.init(id, 1, 43, &replicas[1]);
         var second = try Core.Proposer.init(id, 2, 43, &replicas[2]);
         try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
@@ -924,7 +929,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
             continue;
         }
         try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
-        if (trace == .paired or trace == .later_retries) {
+        if (trace == .paired or later_retries) {
             // PairedSpec witness. The first backup stalls midway through
             // step nine. Its second reply catches it up to step twelve.
             try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
@@ -942,7 +947,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
             }
             try std.testing.expectEqual(12, second.step);
             var pending: Schedule.Lost = undefined;
-            if (trace == .later_retries) {
+            if (later_retries) {
                 // Persist voter zero's draw but withhold its reply. The
                 // first proposer can still learn step twelve from voter one.
                 pending = try Schedule.Lost.record(&second, 0, 1, &replicas, random);
@@ -951,7 +956,7 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
             try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 1, &replicas[1], random));
             try std.testing.expectEqual(12, first.step);
             var other: Schedule.Lost = undefined;
-            if (trace == .later_retries) {
+            if (later_retries) {
                 other = try Schedule.Lost.record(&first, 2, 1, &replicas, random);
                 try pending.retry(&replicas, &wals, random);
             }
@@ -959,14 +964,33 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
             // its phase-zero draw on a different majority.
             try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 0, &replicas[0], random));
             try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
-            if (trace == .later_retries) {
+            if (later_retries) {
                 try other.retry(&replicas, &wals, random);
             } else try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
-            for (13..18) |step| {
+            const decision_step = if (trace == .repeated_retries) 22 else 18;
+            for (13..decision_step) |step| {
+                if (trace == .repeated_retries and step == 16) {
+                    // The second backup still holds its first step-thirteen
+                    // reply. It learns step sixteen from voter two while the
+                    // first backup's low draw at voter zero is in flight.
+                    try std.testing.expectEqual(16, first.step);
+                    const low = try Schedule.Lost.record(&first, 0, 1, &replicas, random);
+                    try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 2, &replicas[2], random));
+                    try std.testing.expectEqual(.broadcast, try Schedule.send(&second, 1, 2, &replicas[2], random));
+                    try std.testing.expectEqual(16, second.step);
+                    const high_draw = try Schedule.Lost.record(&second, 1, 2, &replicas, random);
+                    try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 2, &replicas[2], random));
+                    try high_draw.retry(&replicas, &wals, random);
+                    try low.retry(&replicas, &wals, random);
+                    // The high draw reaches the next quorum ahead of the
+                    // low one, preventing an early decision at step eighteen.
+                    try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
+                    continue;
+                }
                 try std.testing.expectEqual(step, first.step);
                 try std.testing.expectEqual(.broadcast, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
             }
-            try std.testing.expectEqual(18, first.step);
+            try std.testing.expectEqual(decision_step, first.step);
             try std.testing.expectEqualDeep(Core.Action{ .decide = winner.value }, try Schedule.pair(&first, 0, 0, 1, &replicas, random));
             continue;
         }
