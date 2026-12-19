@@ -1,0 +1,135 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const extraction = @import("document_extraction.zig");
+
+/// A unique standalone stamped line in the native layer can disambiguate a
+/// split prefix or dropped padding. Never derive digits from a file name.
+fn nativeStamp(text: []const u8) ?[]const u8 {
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    var found: ?[]const u8 = null;
+    while (lines.next()) |line| {
+        const id = std.mem.trim(u8, line, &std.ascii.whitespace);
+        if (!extraction.footerIdentifier(id)) continue;
+        if (found != null) return null;
+        found = id;
+    }
+    return found;
+}
+
+fn stampStart(text: []const u8, id: []const u8) ?usize {
+    var digits: usize = 0;
+    while (std.ascii.isUpper(id[digits])) digits += 1;
+    var zeros = digits;
+    while (zeros < id.len and id[zeros] == '0') zeros += 1;
+    var pos = text.len;
+    var i = id.len;
+    while (i > 0 and std.ascii.isDigit(id[i - 1])) {
+        i -= 1;
+        if (pos > 0 and text[pos - 1] == id[i]) {
+            pos -= 1;
+        } else if (i >= zeros or (pos > 0 and std.ascii.isDigit(text[pos - 1]))) return null;
+    }
+    if (text.len - pos < 6 or text.len - pos + 1 < id.len - digits) return null;
+    while (i > 0) {
+        while (pos > 0 and (text[pos - 1] == ' ' or text[pos - 1] == '\t')) pos -= 1;
+        i -= 1;
+        if (pos == 0 or text[pos - 1] != id[i]) return null;
+        pos -= 1;
+    }
+    if (pos != 0 and !std.ascii.isWhitespace(text[pos - 1])) return null;
+    return pos;
+}
+
+pub const Projection = struct {
+    literal: []u8,
+    figure: bool,
+    repaired: bool,
+    conflict: bool,
+    unchanged_prefix: usize,
+
+    pub fn quality(self: Projection, a: Allocator, base: []const u8, original: []const u8) ![]u8 {
+        // Keep the original reader response out of literal text and chunks.
+        // Bound repeated provenance for very large or malformed responses.
+        const detail = try std.json.Stringify.valueAlloc(a, .{
+            .generated_figure = self.figure,
+            .native_stamp_restored = self.repaired,
+            .native_stamp_conflict = self.conflict,
+            .reader_output = if (self.figure and original.len <= 8192) original else null,
+            .reader_bytes = original.len,
+        }, .{});
+        defer a.free(detail);
+        return std.mem.concat(a, u8, &.{ base[0 .. base.len - 1], ",\"pdf_evidence\":", detail, "}" });
+    }
+};
+
+pub fn hasFigure(text: []const u8) bool {
+    return std.ascii.findIgnoreCase(text, "<figure") != null or std.ascii.findIgnoreCase(text, "</figure") != null;
+}
+
+/// Only structured PDF OCR is projected. Native PDF text and explicit image
+/// grounding remain verbatim. Never concatenate tokens across removed blocks.
+pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
+    const figure = hasFigure(raw);
+    const stamp = nativeStamp(native);
+    if (!figure and stamp == null) return null;
+    var result: std.ArrayList(u8) = .empty;
+    defer result.deinit(a);
+    var prefix = raw.len;
+    if (figure) {
+        var rest = raw;
+        while (rest.len > 0) {
+            const start = std.ascii.findIgnoreCase(rest, "<figure") orelse rest.len;
+            const end = std.ascii.findIgnoreCase(rest, "</figure") orelse rest.len;
+            if (end < start) {
+                result.clearRetainingCapacity();
+                prefix = 0;
+                break;
+            }
+            if (start == rest.len) {
+                try result.appendSlice(a, rest);
+                break;
+            }
+            prefix = @min(prefix, start);
+            try result.appendSlice(a, rest[0..start]);
+            if (end == rest.len or !std.mem.startsWith(u8, rest[end + 8 ..], ">")) break;
+            const close = end - start;
+            if (std.ascii.findIgnoreCase(rest[start + 7 .. start + close], "<figure") != null) break;
+            rest = rest[start + close + 9 ..];
+            if (result.items.len != 0 and rest.len != 0) try result.append(a, '\n');
+        }
+    }
+    const text = if (figure) result.items else raw;
+    const trimmed = std.mem.trimEnd(u8, text, &std.ascii.whitespace);
+    var conflict = false;
+    if (stamp) |id| {
+        if (stampStart(trimmed, id)) |start| {
+            if (!std.mem.eql(u8, trimmed[start..], id)) {
+                return .{ .literal = try std.mem.concat(a, u8, &.{ text[0..start], id, text[trimmed.len..] }), .repaired = true, .figure = figure, .conflict = false, .unchanged_prefix = @min(prefix, start) };
+            }
+        } else {
+            var tokens = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace);
+            conflict = true;
+            while (tokens.next()) |token| if (std.mem.eql(u8, token, id)) {
+                conflict = false;
+                break;
+            };
+        }
+    }
+    if (!figure and !conflict) return null;
+    return .{ .literal = try a.dupe(u8, text), .repaired = false, .figure = figure, .conflict = conflict, .unchanged_prefix = prefix };
+}

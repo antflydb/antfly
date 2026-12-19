@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -66,10 +68,13 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
-		if profile.Evidence == pdfPageEvidence && export == nil {
+		if profile.Evidence == pdfPageEvidence && export == nil && unitsArtifact == corpusUnits {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
+		}
+		if profile.Evidence == pdfPageEvidence && unitsArtifact != corpusUnits && export == nil {
+			body["fields"] = []string{"text", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -186,6 +191,11 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 				if state := unit.Provenance.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
 				}
+				if unitsArtifact != corpusUnits {
+					if err := candidateEvidence(id, units+1, text); err != nil {
+						return 0, err
+					}
+				}
 				if unit.Provenance.Page != units+1 {
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
@@ -237,4 +247,34 @@ func walkProducerUnits(ctx context.Context, client *http.Client, tableURL, id, s
 		return 0, fmt.Errorf("%s: native unit inventory differs from manifest", id)
 	}
 	return evidence, nil
+}
+
+// Verify the already-published transcript. The sealed window ID supplies a
+// consistency check only and is never used to manufacture searchable text.
+var stampedWindow = regexp.MustCompile(`^doj-[0-9]+:EFTA([0-9]{8})\.pdf:p([0-9]{7})$`)
+var pageStamp = regexp.MustCompile(`\bEFTA[0-9]{8}\b`)
+var figureMarkup = regexp.MustCompile(`(?i)</?figure\b`)
+
+func candidateEvidence(id string, page int, text string) error {
+	if figureMarkup.MatchString(text) {
+		return fmt.Errorf("%s: generated figure in literal PDF text on page %d", id, page)
+	}
+	parts := stampedWindow.FindStringSubmatch(id)
+	if parts == nil {
+		return nil
+	}
+	base, _ := strconv.Atoi(parts[1])
+	first, _ := strconv.Atoi(parts[2])
+	expected := fmt.Sprintf("EFTA%08d", base+first+page-2)
+	for {
+		loc := pageStamp.FindStringIndex(text)
+		if loc == nil {
+			break
+		}
+		if text[loc[0]:loc[1]] == expected {
+			return nil
+		}
+		text = text[loc[1]:]
+	}
+	return fmt.Errorf("%s: expected stamp %s missing on PDF page %d", id, expected, page)
 }

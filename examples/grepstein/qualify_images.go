@@ -25,7 +25,7 @@ import (
 // Grounding is the model's native textual representation, not pixel-space
 // OCR regions. Preserve it verbatim in the unit artifact: coordinates use
 // LightOn's normalized 0–1000 space and must never be relabeled as pixels.
-var groundingHeader = regexp.MustCompile(`^!\[([a-z_]+\+?)\]\(([0-9]+),\s*([0-9]+),\s*([0-9]+),\s*([0-9]+)\)$`)
+var groundingHeader = regexp.MustCompile(`^!\[([a-z_]+\+?)\]\(([0-9]+),\s*([0-9]+),\s*([0-9]+),\s*([0-9]+)\)(?:[ \t]+(.+))?$`)
 
 func validateGroundedImage(text string) (int, error) {
 	blocks := 0
@@ -40,7 +40,7 @@ func validateGroundedImage(text string) (int, error) {
 				return 0, fmt.Errorf("empty grounding block")
 			}
 			match := groundingHeader.FindStringSubmatch(line)
-			if len(match) != 6 {
+			if len(match) != 7 {
 				return 0, fmt.Errorf("invalid grounding header")
 			}
 			switch strings.TrimSuffix(match[1], "+") {
@@ -60,7 +60,11 @@ func validateGroundedImage(text string) (int, error) {
 				return 0, fmt.Errorf("empty grounding rectangle")
 			}
 			blocks++
-			content = false
+			// Hosted readers can place the block body on the header line.
+			content = strings.TrimSpace(match[6]) != ""
+			if strings.HasPrefix(strings.TrimSpace(match[6]), "![") {
+				return 0, fmt.Errorf("missing grounding block separator")
+			}
 		} else {
 			if blocks == 0 {
 				return 0, fmt.Errorf("text precedes grounding header")
