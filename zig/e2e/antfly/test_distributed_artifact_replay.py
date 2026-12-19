@@ -28,8 +28,9 @@ from test_artifacts import (
     _assert_artifact_full_text_three_shards,
     _assert_extraction_changed_units,
     _assert_manifest_and_reprocess_job,
-    _assert_repair_clears_debt,
+    _assert_pdf_region_recovery,
     _assert_pdf_review_preview_and_preserve,
+    _assert_repair_clears_debt,
     _assert_terminal_pdf,
     _document_artifact_path,
     _document_units_index_config,
@@ -41,6 +42,22 @@ from test_backup_restore import three_by_three_backup_cluster as _cluster_fixtur
 
 three_by_three_backup_cluster = _cluster_fixture
 pytestmark = pytest.mark.e2e_resource("antfly_process")
+
+
+@both_replication_backends
+def test_distributed_pdf_region_recovery(
+    three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+):
+    _assert_pdf_region_recovery(
+        replicated_api,
+        pdf_ocr_e2e_server,
+        1,
+        5,
+        "FOOTER",
+        [],
+        False,
+        cluster=three_by_three_backup_cluster,
+    )
 
 
 @both_replication_backends

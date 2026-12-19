@@ -22749,7 +22749,12 @@ fn processDocumentExtractionAsset(
     // Incomplete-only repair must never replace a partial publication with a
     // failure manifest, or implicitly turn a recipe change into a full rerun.
     if (reprocess.review_only and (!published.complete() or published.review_pages == 0 or published.pdf_sha256 == null or (published.retained_ocr orelse 0) < published.review_pages)) return error.OcrResumeRequiresFullReprocess;
-    if (reprocess.pending and reprocess.sequence != 0) {
+    // A first publication has no replay receipt. It can still be interrupted
+    // between the last append and head selection. Only resume that generation
+    // with no prior output or repair, under the same source and catalog.
+    const initial = existing_manifest == null and existing_state == null and header == null and
+        !reprocess.pending and request.reprocess_generation == 0;
+    if (initial or (reprocess.pending and reprocess.sequence != 0)) {
         if (ordered) |token| try resumeStagedExtraction(runtime, request, token, manifest_key, reprocess.sequence, to_generation);
     }
     const protect_ocr = reprocess.only_incomplete and (published.retained_ocr orelse 1) != 0;

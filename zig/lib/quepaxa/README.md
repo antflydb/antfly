@@ -745,7 +745,15 @@ the staged result without calling OCR again. It matches the catalog authority,
 source and receipt digest, target generation and replay sequence, then verifies
 the directory and root under one storage snapshot. Selection still checks the
 current worker token and the previous output guards. A crash before staging
-completes can require another provider call.
+completes can require another provider call. For the first extraction, the
+worker can resume a complete staged generation with sequence zero only when
+there is no previous manifest, state, repair or pending replay. A change to
+the catalog authority or source invalidates the staged work.
+
+QuePaxa carries the decoder version required by the artifact catalog from
+admission through the write queue. A coalesced batch activates the highest
+required version before encoding. This also applies to catalogs with OCR
+region recovery and no DAG activation.
 
 A later source edit can carry a completed replay sequence forward only when
 the guarded prior manifest records the same sequence. Selection updates the

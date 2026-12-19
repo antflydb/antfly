@@ -1,3 +1,4 @@
+test_distributed_artifact_replay.py::test_distributed_pdf_region_recovery[{engine}]
 test_grouped_sources.py::test_distributed_grouped_generation_survives_cold_data_quorum[{engine}]
 test_relational_integrity_recovery.py::test_coordinated_ttl_cascades_after_cold_quorum[{engine}]
 test_relational_integrity_recovery.py::test_initial_fk_is_enforced_through_a_new_partition[{engine}]

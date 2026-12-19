@@ -700,6 +700,26 @@ def test_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server):
     _assert_pdf_review_preview_and_preserve(stateful_api, pdf_ocr_e2e_server)
 
 
+def _settled_pdf_manifest(api, table, server, cluster):
+    # Catalog installation and consumer registration can supersede an initial
+    # publication. Measure replay only after the selected generation settles.
+    sample = None
+    since = time.monotonic()
+
+    def settled():
+        nonlocal sample, since
+        ready = _manifest_ready(api, table, "pdf")
+        current = (ready and ready.get("generation"), server.stats()["png_requests"])
+        if not ready or sample != current:
+            sample, since = current, time.monotonic()
+            return None
+        return ready if time.monotonic() - since >= 2 else None
+
+    result = wait_until(settled, timeout_s=45, interval_s=0.25)
+    assert result is not None, cluster.debug_logs()
+    return result
+
+
 def _assert_pdf_review_preview_and_preserve(
     stateful_api, pdf_ocr_e2e_server, cluster=None
 ):
@@ -757,24 +777,7 @@ def _assert_pdf_review_preview_and_preserve(
 
     assert wait_until(lambda: _manifest_ready(stateful_api, table, "pdf"), timeout_s=60)
     if cluster is not None:
-        # Initial indexing can publish more than once while the two
-        # consumers join. Sample a quiet generation before measuring preview.
-        sample = None
-        since = time.monotonic()
-
-        def settled():
-            nonlocal sample, since
-            ready = _manifest_ready(stateful_api, table, "pdf")
-            current = (
-                ready and ready.get("generation"),
-                server.stats()["png_requests"],
-            )
-            if not ready or sample != current:
-                sample, since = current, time.monotonic()
-                return False
-            return time.monotonic() - since >= 2
-
-        assert wait_until(settled, timeout_s=30, interval_s=0.25), cluster.debug_logs()
+        _settled_pdf_manifest(stateful_api, table, server, cluster)
     before = published()
     assert before["unit_count"] == 1
     initial_requests = server.stats()["png_requests"]
@@ -976,6 +979,22 @@ def test_managed_pdf_repair_only_reads_failed_page(stateful_api, pdf_ocr_e2e_ser
 def test_pdf_region_recovery_after_reader_truncation(
     stateful_api, pdf_ocr_e2e_server, pages, limit, crop_text, failed, inline_image
 ):
+    _assert_pdf_region_recovery(
+        stateful_api, pdf_ocr_e2e_server, pages, limit, crop_text, failed, inline_image
+    )
+
+
+def _assert_pdf_region_recovery(
+    stateful_api,
+    pdf_ocr_e2e_server,
+    pages,
+    limit,
+    crop_text,
+    failed,
+    inline_image,
+    *,
+    cluster=None,
+):
     server = pdf_ocr_e2e_server
     server.recovery_crop_text = crop_text
     if pages == 2 and crop_text == "FIRST PAGE" and limit == 2:
@@ -990,6 +1009,8 @@ def test_pdf_region_recovery_after_reader_truncation(
         source = "data:application/pdf;base64," + base64.b64encode(pdf).decode()
     table = f"pdf_region_recovery_{time.time_ns()}"
     stateful_api.create_table(table, num_shards=1)
+    if cluster is not None:
+        read_committed_document(stateful_api, f"/tables/{table}/documents/pdf", 404)
     artifact = _document_units_asset_enrichment()
     artifact["producer"]["config"]["ocr"] = {
         "mode": "always",
@@ -1016,7 +1037,7 @@ def test_pdf_region_recovery_after_reader_truncation(
                 "url": source,
             }
         },
-        sync_level="write",
+        sync_level="enrichments" if cluster else "write",
     )
     assert result["inserted"] == 1
     path = (
@@ -1032,6 +1053,25 @@ def test_pdf_region_recovery_after_reader_truncation(
 
     manifest = wait_until(published, timeout_s=90.0, interval_s=0.25)
     assert manifest is not None, server.stats()
+    if cluster is not None:
+        # The recovering voters must serve the original region spans without
+        # sending the page or either crop through the OCR reader again.
+        manifest = _settled_pdf_manifest(stateful_api, table, server, cluster)
+        before = server.stats()["png_requests"]
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False)
+        stateful_api = type(stateful_api)(
+            stateful_api.s, cluster.data_api_urls[1], None
+        )
+        source_row = read_committed_document(
+            stateful_api, f"/tables/{table}/documents/pdf"
+        )
+        assert source_row["url"] == source
+        restored = _settled_pdf_manifest(stateful_api, table, server, cluster)
+        assert restored["generation"] == manifest["generation"]
+        assert restored["manifest_json"] == manifest["manifest_json"]
+        assert server.stats()["png_requests"] == before
+        manifest = restored
     assert manifest["ocr_failed_page_numbers"] == failed
     if server.recovery_model:
         observations = server.stats()["requests"]
@@ -1110,11 +1150,22 @@ def test_pdf_region_recovery_after_reader_truncation(
                 in detail["error_message"]
             )
     images = [img for call in server.stats()["requests"] for img in call["images"]]
-    assert sum(bool(img.get("crop")) for img in images) == (
-        2
-        if pages == 25 or (pages == 1 and not failed)
-        else int(pages == 2 and limit is not None)
-    )
+    if cluster is not None:
+        # Each initial attempt reads one whole page and both bands. No
+        # additional attempt is allowed across the cold restart.
+        assert images and len(images) % 3 == 0
+        for offset in range(0, len(images), 3):
+            assert [bool(i.get("crop")) for i in images[offset : offset + 3]] == [
+                False,
+                True,
+                True,
+            ]
+    else:
+        assert sum(bool(img.get("crop")) for img in images) == (
+            2
+            if pages == 25 or (pages == 1 and not failed)
+            else int(pages == 2 and limit is not None)
+        )
     # The ordinary reader may isolate a truncated batch into singleton reads.
     assert len({img["sha256"] for img in images if not img.get("crop")}) == pages
 
