@@ -103,6 +103,12 @@ class Retirement(unittest.TestCase):
         self.assertEqual(r["changed"], 32)
         self.assertEqual(r["retained"], self.files)
 
+    def test_deadline_during_sleep_does_not_start_another_wave(self):
+        result = self.simulate(lambda: self.view, limit=5)
+        self.assertEqual(result["outcome"], "deadline")
+        self.assertEqual(len(result["windows"]), 1)
+        self.assertEqual(result["changed"], 0)
+
     def test_probe_to_recall_handoff(self):
         result = {"rankings": ["a", "b"], "changed": 0}
         check_validation(result, ["a", "c", "d"])
