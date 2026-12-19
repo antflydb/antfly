@@ -13,11 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N]`:
-//! greedy Inkling 2 decode through `architectures/inkling2_ops.zig`, one
-//! token per step (the prompt too). It prints the generated ids and text,
-//! so a run can be checked token for token against the resident session's
-//! `chat` with thinking off.
+//! `inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N]
+//! [--plan]`: greedy Inkling 2 decode through `architectures/inkling2_ops.zig`,
+//! one token per step (the prompt too). `--plan` runs each step through a
+//! recorded `PlanCompute` forward instead of dispatching every call directly,
+//! so a backend with command frames (Metal) or stream capture (CUDA) replays
+//! the step. It prints the generated ids and text, so a run can be checked
+//! token for token against the resident session's `chat` with thinking off,
+//! and against the same model's eager (non-`--plan`) run.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -28,6 +31,7 @@ const checkpoint = @import("architectures/inkling2_checkpoint.zig");
 const inkling2 = @import("architectures/inkling2_ops.zig");
 const chat = @import("architectures/inkling2_chat.zig");
 const generation = @import("pipelines/generation.zig");
+const plan_mod = @import("plan/root.zig");
 const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
 const MetalWeights = if (build_options.enable_metal) @import("ops/gpu_hosted_store.zig").WeightStore else void;
 
@@ -80,20 +84,28 @@ fn open(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !Opened {
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N]\n", .{});
+        std.debug.print("usage: inkling2-ops <model dir> <prompt> [--backend metal|cuda] [--max-tokens N] [--plan]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
     const prompt_text = args[1];
     var backend: Backend = if (build_options.enable_cuda) .cuda else .metal;
     var max_tokens: usize = 32;
+    var use_plan = false;
     var i: usize = 2;
-    while (i + 1 < args.len) : (i += 2) {
+    while (i < args.len) {
+        if (std.mem.eql(u8, args[i], "--plan")) {
+            use_plan = true;
+            i += 1;
+            continue;
+        }
+        if (i + 1 >= args.len) return error.InvalidArguments;
         if (std.mem.eql(u8, args[i], "--backend")) {
             backend = std.meta.stringToEnum(Backend, args[i + 1]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, args[i], "--max-tokens")) {
             max_tokens = try std.fmt.parseInt(usize, args[i + 1], 10);
         } else return error.InvalidArguments;
+        i += 2;
     }
     const tokenizer_path = try std.fs.path.join(allocator, &.{ dir, "tokenizer.json" });
     defer allocator.free(tokenizer_path);
@@ -121,27 +133,35 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var seq = try inkling2.Sequence.init(cb, allocator, &model, @intCast(prompt.suffix.len + max_tokens + 1));
     defer seq.deinit(cb);
 
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan: ?*plan_mod.PlanCompute = if (use_plan) try plan_mod.PlanCompute.create(allocator, cb.*, plan_options) else null;
+    defer if (plan) |p| p.destroy();
+
+    const S = struct {
+        fn stepOne(backend_cb: *const ops.ComputeBackend, maybe_plan: ?*plan_mod.PlanCompute, a: std.mem.Allocator, m: *const inkling2.Model, s: *inkling2.Sequence, token: u32) !u32 {
+            const logits = if (maybe_plan) |p| try inkling2.stepPlanned(backend_cb, p, a, m, s, token) else try inkling2.step(backend_cb, a, m, s, token);
+            defer backend_cb.free(logits);
+            return inkling2.greedy(backend_cb, a, m, logits);
+        }
+    };
+
     const now = @import("antfly_platform").time.monotonicNs;
     const started = now();
     var next: u32 = 0;
-    for (prompt.suffix) |id| {
-        const logits = try inkling2.step(cb, allocator, &model, &seq, @intCast(id));
-        defer cb.free(logits);
-        next = try inkling2.greedy(cb, allocator, &model, logits);
-    }
+    for (prompt.suffix) |id| next = try S.stepOne(cb, plan, allocator, &model, &seq, @intCast(id));
     const prefilled = now();
     var out: std.ArrayList(u32) = .empty;
     defer out.deinit(allocator);
     while (out.items.len < max_tokens) {
         try out.append(allocator, next);
         if (next == turn_end) break;
-        const logits = try inkling2.step(cb, allocator, &model, &seq, next);
-        defer cb.free(logits);
-        next = try inkling2.greedy(cb, allocator, &model, logits);
+        next = try S.stepOne(cb, plan, allocator, &model, &seq, next);
     }
     const decode_ns = now() - prefilled;
-    std.debug.print("inkling2-ops: backend={s} prompt_tokens={d} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
+    std.debug.print("inkling2-ops: backend={s} plan={} prompt_tokens={d} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
         @tagName(backend),
+        use_plan,
         prompt.suffix.len,
         @as(f64, @floatFromInt(prefilled - started)) / 1e9,
         @as(f64, @floatFromInt(out.items.len)) / (@as(f64, @floatFromInt(@max(decode_ns, 1))) / 1e9),
