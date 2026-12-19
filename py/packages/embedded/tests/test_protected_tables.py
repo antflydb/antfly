@@ -32,6 +32,16 @@ import antfly_embedded as af
 from antfly_embedded._sql import SQLStateError
 
 
+def _policy_hex(value: str | list[int]) -> str:
+    # Zig JSON emits byte arrays as strings when their bytes are valid UTF-8.
+    return (value.encode("utf-8") if isinstance(value, str) else bytes(value)).hex()
+
+
+def test_policy_hex_preserves_binary_and_utf8_identifiers():
+    assert _policy_hex([0, 255, 128]) == "00ff80"
+    assert _policy_hex("\x00é") == "00c3a9"
+
+
 def _proof(secret, policy, grants, access, *, relational, auth_revision=7, catalog_epoch=None):
     payload = {
         "principal": "test-user",
@@ -712,8 +722,8 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
         assert len(bytes(enrollment["enrollment_tag"])) == 32
         policy = enrollment["policy"]
         assert table.key_dependencies(operator_secret=secret) == {
-            "file_id": bytes(enrollment["enrolled_file_id"]).hex(),
-            "policy_id": bytes(policy["id"]).hex(),
+            "file_id": _policy_hex(enrollment["enrolled_file_id"]),
+            "policy_id": _policy_hex(policy["id"]),
             "file_wrapping_key_id": "key",
             "field_wrapping_key_id": "key",
             "file_cipher": "xchacha20-poly1305",
@@ -726,7 +736,7 @@ def test_named_protected_tables_with_signed_grants(require_native, tmp_path, rel
             table.key_dependencies(operator_secret=secrets.token_bytes(32))
         if sql_ddl:
             assert int(receipt["table_id"]) == policy["table_id"]
-            assert receipt["enrolled_file_id"] == bytes(enrollment["enrolled_file_id"]).hex()
+            assert receipt["enrolled_file_id"] == _policy_hex(enrollment["enrolled_file_id"])
             assert receipt["schema_version"] == (1 if relational else 0)
         assert policy["proof_binding"] == {
             "namespace": "public",
@@ -1102,7 +1112,7 @@ else:
         assert receipt["state"] == "ready"
         assert int(receipt["table_id"]) == 2
         enrolled = db.protected_table("reports").policy()
-        assert receipt["enrolled_file_id"] == bytes(enrolled["enrolled_file_id"]).hex()
+        assert receipt["enrolled_file_id"] == _policy_hex(enrolled["enrolled_file_id"])
         # A second genuine child has valid providers, but a different reservation.
         db.create_table("alternate", {"storage_mode": "protected_document", "managed_encryption": grants})
         alternate_id = db.protected_table("alternate").policy()["policy"]["table_id"]
@@ -1298,7 +1308,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         assert enrollment["file_rotation"]["wrapping_key_id"] == "new"
         (predecessor,) = enrollment["retired_generations"]["files"]
         assert predecessor["version"] is None
-        assert bytes(predecessor["keys"]["file_id"]).hex() == before["file_id"]
+        assert _policy_hex(predecessor["keys"]["file_id"]) == before["file_id"]
         assert predecessor["keys"]["file_wrapping_key_id"] == "old"
         assert predecessor["keys"]["field_wrapping_key_id"] == "new"
         prefix = str(policy["table_id"])
@@ -1343,8 +1353,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         table = db.protected_table("reports")
         assert table.policy()["retired_generations"]["files"] == [first, second]
         assert table.get(proof, "one", decrypt=True) == ({"v": 9, "notes": "secret"}, None)
-        active = bytes(table.policy()["file_rotation"]["version"]).hex()
-        previous = bytes(second["version"]).hex()
+        active = _policy_hex(table.policy()["file_rotation"]["version"])
+        previous = _policy_hex(second["version"])
         table.verify_retired_file(None, operator_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             table.verify_retired_file(previous, operator_secret=secret)
@@ -1654,9 +1664,9 @@ def test_field_rekey_resumes_across_reopen_and_restores_successor(
         }
         assert table.key_dependencies(operator_secret=secret) == successor
         abandoned, predecessor = table.policy()["retired_generations"]["files"]
-        assert bytes(abandoned["version"]).hex() == abandoned_version
+        assert _policy_hex(abandoned["version"]) == abandoned_version
         assert predecessor["version"] is None
-        assert bytes(predecessor["keys"]["file_id"]).hex() == original["file_id"]
+        assert _policy_hex(predecessor["keys"]["file_id"]) == original["file_id"]
         assert predecessor["keys"]["file_wrapping_key_id"] == "old"
         assert predecessor["keys"]["field_wrapping_key_id"] == "old"
         table.verify_retired_file(None, operator_secret=secret)

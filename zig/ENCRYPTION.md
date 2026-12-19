@@ -1440,6 +1440,47 @@ versus 32–58 seconds previously. Even primary staging varied from 43 to
 83 seconds on the same archive. Repeat on an isolated host before
 attributing the elapsed time difference to a particular implementation.
 
+### Mixed text and vector restore on encrypted APFS
+
+A staged restore opens its private generation with background index replay
+disabled. It rebuilds artifact-backed dense projections under writer
+admission, compares the full scan count with the physical projection and
+publishes the measured target, including zero. The first subsequent inline
+write initializes missing produced, skipped and terminal-failure counters
+in the same commit as its coverage marker. The [SDK regression](../py/packages/embedded/tests/test_file_encryption.py)
+checks partial and empty external dense and sparse indexes across a new
+write and reopen.
+
+The synchronous text merge scheduler counts only published results.
+A refusal can occur when the writer snapshot already includes a merge
+whose catalog edits await a durability barrier. The drain syncs the store
+before refreshing that index. When the change feed omits the owner's own
+edits, an empty delta now triggers a full catalog read. Before the barrier
+one trial reached 1,232 rejected merges and the five-minute idle deadline.
+Two other trials succeeded after 389 and four rejections respectively.
+
+On macOS arm64, three fresh processes using stripped ReleaseFast SDK
+`3d3bc701d8db` restored the same 28,482,799-byte archive
+(`c86a132b1e57` SHA-256 prefix) exported with SDK `5a2ff549763b`.
+Both builds used the baseline CPU target with Metal and CUDA disabled.
+The fixture used `--encrypted-source --rows 16384 --value-bytes 512
+--index-searches 128 --vector-dimensions 128`. Each profiled restore
+used `--cold-reopen --timeout-seconds 420`.
+
+| Trial | Restore through close | CPU time | Peak RSS through primary | Peak RSS through close | Separate reopen peak RSS |
+|---|---:|---:|---:|---:|---:|
+| 1 | 27.40 s | 6.53 s | 216 MiB | 572 MiB | 210 MiB |
+| 2 | 51.96 s | 9.14 s | 218 MiB | 528 MiB | 210 MiB |
+| 3 | 58.20 s | 9.27 s | 196 MiB | 525 MiB | 211 MiB |
+
+Each trial published 14 text merges, skipped one stale result and left
+zero pending segments. The restored files occupied 610–614 MiB. Each
+verification checked every document, index counts and repair status,
+and completed two passes of 128 queries per index, 768 searches total.
+The isolated copy repeated those checks. Concurrent jobs ran on the
+host. These measurements cover this workload and do not establish a
+memory ceiling for larger indexes.
+
 ### Document cursor memory during primary restore
 
 Two local comparisons used stripped macOS arm64 ReleaseFast libraries
@@ -6021,6 +6062,25 @@ resumed with a one-row batch, completed the rotation and reclaimed the
 retired file. Both predecessor and successor archives reopened with their
 respective keys. These are [SDK correctness checks](../py/packages/embedded/tests/test_protected_tables.py).
 
+On encrypted APFS, stripped ReleaseFast library `70ad1cb41f48` passed
+the independent-grant case with 16,385 documents and 4 KiB notes.
+It verified every value and version after recovering the two archives
+with their respective keys. Each recovery also refused a wrong field
+key without publishing the table. This fixture seeds batches of 128.
+The separate 16,385-row runs using one write per transaction hit
+`LiteRetirementBacklogExceeded` during setup in all five configurations
+on this build, before any rekey attempt.
+
+Stripped ReleaseFast library `3d3bc701d8db` reconciles the rotated redo
+log under the writer lease before checking retirement pressure. All five
+single-write configurations passed on encrypted APFS with
+`ANTFLY_FIELD_REKEY_ROWS=16385` across two runs. The first run passed
+the nested document and single-column relational cases. A test assertion
+then failed on a retired version whose bytes serialized as a UTF-8
+string. After comparing both JSON representations byte for byte, the
+multi-column relational and both AES cases passed through successor
+recovery. These checks cover local field rekeying and archive recovery.
+
 The C ABI uses the same binary frame as the Zig owner.
 A native storage test swapped ciphertext between columns and verified
 that the owner rejected it. The packaged SDK recovered both values from
@@ -6572,6 +6632,21 @@ it after revoking the unrelated records grant. It checked spill cleanup
 and scanned the cluster directory for raw and Base64 plaintext markers.
 This run used an existing binary and covers SQL behavior independently
 of the later changes to HTTP delivery and index configuration.
+
+With stripped Debug CLI `5c23e3fa7ef8`, 512 extra rows per side,
+dense joins and an eight-second reader pause, two fresh clusters
+reported SQLSTATE 40003 during setup. The test did not replay those
+writes. A separate run using current grant revisions for the election
+probes passed the post-election protected self-join and revocation
+checks through the mixed predicate sort. A prepared Boolean filter
+joining native scores to protected labels exhausted the 30-second
+retry window for consistent reads. This workload remains unqualified.
+The fixture retries a fresh reader connection only for the explicitly
+retryable consistency error before starting the query.
+With 256 extra rows per side, the same binary, dense joins and the
+same reader pause, the full encrypted APFS run passed. It streamed
+15 MiB, observed spill and checked cleanup, grant changes and prepared
+reads after the election.
 
 Stripped Debug CLI `cc4c2f26818b` passed the prepared six-process test
 on encrypted APFS, including 256 additional 60 KiB values on each side.
@@ -7567,6 +7642,13 @@ The test decrypted and compared every row, checked public redaction at
 both ends of each 256-row page including the final singleton, and verified
 the original file digest. The harness generates one batch at a time and
 hashes the input as a stream. This run qualifies correctness only.
+
+Stripped ReleaseFast library `70ad1cb41f48` passed the interrupted copy
+at 131,073 rows on encrypted APFS. The run resumed from a nonzero
+256-row boundary, verified every decrypted value and the original
+source digest, and checked public redaction at each page boundary.
+The companion cancellation test and the v0.3.10 plaintext export
+migration passed separately. The large input was generated locally.
 
 The 65,537-row interrupted copy also passed on encrypted APFS with
 stripped ReleaseFast library `319943ac6408`. The same library passed 81

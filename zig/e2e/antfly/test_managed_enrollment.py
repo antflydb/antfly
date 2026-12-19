@@ -7415,8 +7415,24 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     (None, load_key(i, other)) for i in range(load_rows)
                 )
 
-            # Setup can outlast the Pgwire idle timeout.
-            reads = refreshed.enter_context(connect(reader))
+            # Setup can outlast the Pgwire idle timeout. Startup can also
+            # race the last publication. libpq reports startup DETAIL in
+            # the connection error string before a session exists.
+            def open_reader():
+                try:
+                    return connect(reader)
+                except psycopg.OperationalError as exc:
+                    if (
+                        "A consistent SQL statement read is temporarily unavailable"
+                        not in str(exc)
+                        or '{"retryable":true}' not in str(exc)
+                    ):
+                        raise
+                    return None
+
+            fresh = wait_until(open_reader, timeout_s=30)
+            assert fresh is not None, cluster.debug_logs()
+            reads = refreshed.enter_context(fresh)
             load_query = "SELECT _id, visits, notes FROM range_records WHERE visits < 0"
             with reads.cursor(binary=True) as cursor:
                 seen = set()
@@ -7622,6 +7638,17 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert expired.status_code == 409, expired.text
             assert private_rows() == rows
 
+            # The cancellation and revocation drills advanced the publication
+            # revision. Sign the election probes against the current routes,
+            # keeping the reader and its prepared plans across the election.
+            previous_routes = routes
+            routes = [point_route(lookup) for lookup in lookups]
+            for previous, current in zip(previous_routes, routes, strict=True):
+                assert (
+                    current["publication"]["grant_revision"]
+                    > previous["publication"]["grant_revision"]
+                )
+
         leader = wait_until(
             lambda: cluster.managed_row_leader(routes[0], lookups[0]),
             ready_when=lambda value: value is not None,
@@ -7646,7 +7673,10 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         # those groups. Routes can change after the first successful read.
         # Only retry whole read-only statements explicitly marked retryable.
         def read_after_election(query):
+            last_error = None
+
             def attempt():
+                nonlocal last_error
                 try:
                     return query()
                 except psycopg.errors.TooManyConnections as exc:
@@ -7655,13 +7685,17 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                         is not True
                     ):
                         raise
+                    last_error = exc
                     return None
 
-            return wait_until(
+            result = wait_until(
                 attempt,
                 ready_when=lambda value: value is not None,
                 timeout_s=30,
             )
+            if result is None and last_error is not None:
+                raise last_error
+            return result
 
         assert read_after_election(mixed_rows) == expected_mixed
         assert read_after_election(joined_private) == expected_private
