@@ -41082,8 +41082,11 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         const char *scalar_norm_group = getenv("ANTFLY_INFERENCE_METAL_SCALAR_NORM_SIMDGROUP");
         runtime->resident_scalar_norm_simdgroup = scalar_norm_group ?
             antfly_metal_env_flag_enabled(scalar_norm_group) : runtime->apple_simdgroup_device;
+        // Off by default: on an A4B prompt of three or more 896-row chunks the
+        // fused write gives a different continuation from the separate head
+        // transforms and seed, which match llama.cpp. It measured no faster.
         runtime->prefill_split_heads_pending = precise_library_safe && runtime->apple_simdgroup_device &&
-            antfly_metal_env_bool_default("ANTFLY_METAL_PREFILL_SPLIT_HEADS_PAGES", true);
+            antfly_metal_env_bool_default("ANTFLY_METAL_PREFILL_SPLIT_HEADS_PAGES", false);
         runtime->q4_0_global_output_four_rows = runtime->apple_simdgroup_device &&
             antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_GLOBAL_OUTPUT_FOUR_ROWS"));
         runtime->q4_0_mmv_portfolio_disabled =
