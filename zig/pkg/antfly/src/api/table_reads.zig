@@ -240,6 +240,20 @@ const parseJsonValueAlloc = json_helpers.parseJsonValueAlloc;
 const parseJsonPathValueAlloc = json_helpers.parseJsonPathValueAlloc;
 const algebraic_ir = local_query_contract.algebraic_ir;
 
+// A timed-out request never reaches the completion timer. In a local
+// qualification build, pair monotonic phase boundaries without recording
+// query values, tenant identifiers or document keys.
+const qualify_statement = @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0;
+
+fn statementPhase(clock: anytype, start: u64, phase: []const u8, ordinal: usize) void {
+    if (comptime qualify_statement) {
+        if (std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") != null) {
+            const now = clock.monotonicNs();
+            std.debug.print("statement_phase id={d} phase={s} shard={d} elapsed_ms={d}\n", .{ start, phase, ordinal, (now -| start) / std.time.ns_per_ms });
+        }
+    }
+}
+
 fn benchQueryApiPhaseProfileEnabled() bool {
     return std.c.getenv("ANTFLY_BENCH_QUERY_API_PHASES\x00") != null or
         std.c.getenv("ANTFLY_BENCH_QUERY_PROFILE_EVERY\x00") != null;
@@ -6071,8 +6085,12 @@ pub const ProvisionedTableReadSource = struct {
             };
         }
         const coordinator = if (comptime hosted) &adapter else origin;
+        statementPhase(origin, start_ns, "acquire", 0);
+        defer statementPhase(origin, start_ns, "released", 0);
         var pins = try coordinator.acquireStatement(false, alloc, table, if (comptime hosted) &borrowed else span, shard, req.minimum_shard_revisions, consistency);
+        statementPhase(origin, start_ns, "pinned", 0);
         defer pins.deinit();
+        defer statementPhase(origin, start_ns, "release", 0);
         try requireRankedRanges(&pins, ranges);
         // Ordinary field lists are already projected. Scalar dependencies
         // still need the full winner until the public encoder runs.
@@ -6130,6 +6148,8 @@ pub const ProvisionedTableReadSource = struct {
         start_ns: u64,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
+        statementPhase(self, start_ns, "execute", 0);
+        defer statementPhase(self, start_ns, "executed", 0);
         const direct = @TypeOf(handle) == *LocalRankedCohort;
         const pins = if (direct) &handle.pins else handle;
         var meta: query_api.QueryResponseMeta = .{ .shard_count = @intCast(groups.len), .merged = true };
@@ -6225,11 +6245,15 @@ pub const ProvisionedTableReadSource = struct {
             if (comptime !control_only_storage_sources) {
                 if (routed.local_read_source == null and routed.distributed_router == null) {
                     if (try rankedShardRequest(alloc, statementProjectionInput(req))) |shard| capture: {
+                        statementPhase(self, start_ns, "acquire", 0);
+                        defer statementPhase(self, start_ns, "released", 0);
                         var ranked = routed.acquireStatement(true, alloc, table_name, &prepared, shard, req.minimum_shard_revisions, consistency) catch |err| switch (err) {
                             error.UnsupportedQueryRequest => break :capture,
                             else => return err,
                         };
+                        statementPhase(self, start_ns, "pinned", 0);
                         defer ranked.deinit();
+                        defer statementPhase(self, start_ns, "release", 0);
                         try requireRankedRanges(&ranked.pins, routing_session.tableRanges(prepared.table_id));
                         var output = req;
                         if (query_contract.fieldProjectionStorageEligible(req)) output.defer_stored_projection = true;
@@ -11733,7 +11757,11 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
                     else => return err,
                 }
             }
+            const scan_start = if (comptime qualify_statement) platform_time.monotonicNs() else 0;
+            statementPhase(platform_time, scan_start, "scan", i);
+            defer statementPhase(platform_time, scan_start, "scanned", i);
             var page = try pin.searchShard(alloc, &.{});
+            statementPhase(platform_time, scan_start, "rows", i);
             defer page.result.deinit();
             const rows = page.result;
             if (rows.read_revision != pin.revision() or rows.target_revision != entry.proof.target_revision)
@@ -11829,6 +11857,9 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
+    const trace_start = if (comptime qualify_statement) platform_time.monotonicNs() else 0;
+    statementPhase(platform_time, trace_start, "reduce", 0);
+    defer statementPhase(platform_time, trace_start, "reduced", 0);
     const temporal = try temporalReduction(alloc, req);
     var transfer = local_query_contract.TemporalTransferBudget{};
     if (temporal) {

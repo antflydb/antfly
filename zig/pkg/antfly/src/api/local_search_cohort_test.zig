@@ -98,6 +98,36 @@ fn namedRelationWindows() !void {
     }
 }
 
+test "retained read client search cohort exact reduction pins full and final partial hydration pages" {
+    const a = std.testing.allocator;
+    const routes = @import("table_reads.zig");
+    var path = try TestDirectory.init("statement-pages");
+    defer path.cleanup();
+    var db = try db_mod.DB.open(a, path.path(), .{ .identity_namespace = .{ .table_id = 7, .shard_id = 21, .range_id = 21 }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    var keys: [129][8]u8 = undefined;
+    var writes: [129]db_mod.types.BatchWrite = undefined;
+    for (&writes, &keys, 0..) |*write, *key, i| {
+        write.* = .{ .key = try std.fmt.bufPrint(key, "a{d:0>3}", .{i}), .value = if (i == 128) "{\"n\":3}" else "{\"n\":1}" };
+    }
+    try db.batch(.{ .writes = &writes, .sync_level = .full_index });
+    var request = db_mod.types.SearchRequest{ .limit = 0, .count_only = true };
+    request.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    const shard = try routes.rankedShardRequest(a, request) orelse return error.ExpectedPrimaryReduction;
+    var group = Group{ .db = &db, .request = &shard, .group_id = 21, .table_id = 7, .topology_epoch = 5 };
+    var pins = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &.{group.participant()}, &.{21}, .{ .table_id = 7, .topology_epoch = 5 });
+    defer pins.deinit();
+    try db.batch(.{ .deletes = &.{ "a000", "a064", "a128" }, .sync_level = .full_index });
+    var meta = query_api.QueryResponseMeta{};
+    defer meta.deinit(a);
+    var result = try routes.executeRankedCohort(a, &.{21}, request, &pins, &meta);
+    defer result.deinit();
+    try std.testing.expectEqual(129, result.total_hits);
+    try std.testing.expectEqualStrings("131", meta.aggregation_results[0].value_json.?);
+}
+
 test "retained read client search cohort successor preserves the parent clock on a new local receipt" {
     const native = @import("antfly_local_sources").storage_statement_read_fence;
     const visibility = native.test_receipts.visibility;

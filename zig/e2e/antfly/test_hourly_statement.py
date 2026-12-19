@@ -65,6 +65,48 @@ def enroll_local_owner(api):
     )
 
 
+def pending_primary_rows(api, name, docs, deadline):
+    # Large seed batches interleave twelve key prefixes. Verify every
+    # value through bounded primary scans, without consulting the index
+    # under test. Check gaps and stale values by key below. Small rotations
+    # keep their original point-read workload.
+    if len(docs) < 1000:
+        return docs
+    remaining = docs.copy()
+    prefixes = {}
+    for key in docs:
+        prefixes.setdefault(key[0], []).append(key)
+    for keys in prefixes.values():
+        lo, hi = min(keys), max(keys)
+        inclusive = True
+        while True:
+            assert time.monotonic() < deadline, ("primary scan", len(remaining))
+            rows = api.scan_keys(
+                name,
+                {
+                    "from": lo,
+                    "to": hi,
+                    "inclusive_from": inclusive,
+                    "limit": 512,
+                    "fields": ["at", "other"],
+                },
+            )
+            assert time.monotonic() < deadline, ("primary scan", len(remaining))
+            if not rows:
+                break
+            for row in rows:
+                key = row["_id"]
+                assert (key >= lo if inclusive else key > lo) and key <= hi, key
+                lo, inclusive = key, False
+                if key in remaining and all(
+                    row.get(field) == value for field, value in remaining[key].items()
+                ):
+                    del remaining[key]
+            if lo == hi:
+                break
+    return remaining
+
+
 def confirm_batch(api, name, docs, *, indexed):
     result = api.batch_write(name, inserts=docs, sync_level="full_index")
     assert result["status"] in ("committed", "committed_pending"), result
@@ -74,7 +116,7 @@ def confirm_batch(api, name, docs, *, indexed):
     # A durable 202 cannot be retried. Check every affected primary before
     # allowing a subsequent rotation to overwrite it. Readers keep running.
     deadline = time.monotonic() + 60
-    for key, expected in docs.items():
+    for key, expected in pending_primary_rows(api, name, docs, deadline).items():
         while True:
             try:
                 row = api.lookup_key(name, key)
@@ -98,6 +140,25 @@ def confirm_batch(api, name, docs, *, indexed):
             ):
                 break
             time.sleep(0.02)
+
+
+def test_pending_seed_checks_every_row_with_gaps_and_short_pages():
+    docs = {f"{i % 2}{i}": {"at": str(i), "other": "expected"} for i in range(1000)}
+
+    class Primary:
+        def scan_keys(self, name, payload):
+            lo = payload["from"]
+            return [
+                dict(_id=k, at=v["at"], other="old" if k == "00" else v["other"])
+                for k, v in sorted(docs.items())
+                if (k >= lo if payload["inclusive_from"] else k > lo)
+                and k <= payload["to"]
+                and k != "11"
+            ][:37]
+
+    remaining = pending_primary_rows(Primary(), "docs", docs, time.monotonic() + 60)
+    assert remaining == {k: docs[k] for k in ("00", "11")}
+    assert len(docs) == 1000
 
 
 def test_pending_rotation_observes_rows_and_replay_without_resubmitting():
@@ -349,7 +410,10 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         committed = shift
 
     for start in range(0, n, 5000):
-        write(range(start, min(n, start + 5000)), 0)
+        end = min(n, start + 5000)
+        write(range(start, end), 0)
+        if n >= 5000:
+            print(f"hourly seed rows={end}/{n}", flush=True)
 
     bounded = distributed_indexed or mode == "bounded_scan"
     if mode == "bounded_scan":
@@ -410,7 +474,33 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 "mode": "at_least",
                 "minimum_revision_token": minimum["token"],
             }
-        response = session.post(api.url + table + "/query", json=payload, timeout=180)
+        try:
+            response = session.post(
+                api.url + table + "/query", json=payload, timeout=180
+            )
+        except requests.Timeout:
+            logs = api.debug_logs()
+            phases = re.findall(
+                r"statement_phase id=(\d+) phase=(\w+) shard=(\d+) elapsed_ms=(\d+)",
+                logs,
+            )
+            pending = {}
+            for ident, phase, ordinal, ms in phases:
+                if phase in {"released", "reduced", "scanned"}:
+                    pending.pop(ident, None)
+                else:
+                    pending[ident] = (phase, ordinal, ms)
+            print(
+                "hourly timeout",
+                "batch",
+                committed,
+                "unfinished phases",
+                list(pending.values())[-12:],
+                "errors",
+                Counter(re.findall(r"\berr=(?:error\.)?(\w+)", logs)).most_common(6),
+                flush=True,
+            )
+            raise
         if response.status_code >= 400:
             # Keep the server diagnostic when concurrent reads fail. A
             # count alone loses the distinction between admission, owner
@@ -670,6 +760,10 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
 
     # The shared test client serializes requests. Give each reader a separate
     # connection with the same test principal and no implicit query retries.
+    # Repeat the unmodified control separately. Materializations may serve
+    # every concurrent read on a healthy host, hiding the slow scan path.
+    force_scan = mode == "distributed" and os.getenv("ANTFLY_HOURLY_FORCE_SCAN") == "1"
+    scan_progress = []
     ready = Barrier(5, timeout=60)
     stop = Event()
 
@@ -683,16 +777,26 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             ready.wait()
             while True:
                 started = time.monotonic_ns()
+                exact = force_scan and index == 3
+                before = committed
                 outcome = read(
-                    session, writing=True, compound=tagged and index % 2 == 1
+                    session,
+                    writing=True,
+                    compound=exact or (tagged and index % 2 == 1),
                 )
+                if exact:
+                    assert successful(outcome) and outcome[0].startswith("scan"), (
+                        outcome
+                    )
+                    scan_progress.append(committed - before)
                 counts[outcome] += 1
                 elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
                 latency[elapsed_ms] += 1
                 if elapsed_ms >= 1000:
                     print(
                         f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
-                        f"elapsed_ms={elapsed_ms} route={outcome[0]} batch={committed}"
+                        f"elapsed_ms={elapsed_ms} route={outcome[0]} batch={committed}",
+                        flush=True,
                     )
                 if stop.is_set():
                     return counts, latency
@@ -714,7 +818,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 if elapsed_ms >= 500:
                     print(
                         f"slow batch={i + 1} start_ms={(started - epoch) // 1_000_000} "
-                        f"elapsed_ms={elapsed_ms}"
+                        f"elapsed_ms={elapsed_ms}",
+                        flush=True,
                     )
         finally:
             stop.set()
@@ -730,6 +835,12 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         assert sum(counts.values()) > 0
         results.update(counts)
         latency.update(times)
+    if force_scan:
+        assert scan_progress and max(scan_progress) > 0, scan_progress
+        print(
+            f"hourly exact scans={len(scan_progress)} "
+            f"max_commits_during_scan={max(scan_progress)}"
+        )
     # End-to-end latency includes JSON validation and pending commit checks.
     print(
         f"hourly {mode} rows={n} shards={shards} readers=4 batches={rounds} "

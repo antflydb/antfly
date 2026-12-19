@@ -2,7 +2,9 @@
 
 ## Release acceptance checklist (both main and v0.3.x)
 
-Use one candidate per branch. Check a gate only after **both** branches
+Implement and diagnose on main first. Backport the working change once
+main passes the failing workload, then qualify the backport. Use one
+candidate per branch. Check a release gate only after **both** branches
 pass, with commands and revisions in the evidence below. Historical
 results apply only to the tested revision. **Activation is disabled.**
 
@@ -50,6 +52,31 @@ separately from the opaque revision token. Legacy shard counters alone
 cannot qualify this gate.
 
 ## Release evidence and remaining cases
+
+- December 18, after changing seed verification only. The v0.3.x
+  `73852518a5` 120k case passed 20 rotations with 47 reads, p99 3920 ms.
+  Main `0108ec1157` passed restart, tagged and fallback (110, 48 and
+  52 reads) but reproduced a 180 s reader timeout on the same 120k
+  workload. Three readers completed 38 searches and all 20 batches
+  completed in 16.7 s. The last observed slow response from reader 3
+  was a materialized histogram during batch 13. The outstanding route
+  is unknown. Keep this failure distinct from the pre-seed deadline.
+  Run `ANTFLY_STATEMENT_PHASES=1 ANTFLY_HOURLY_BATCHES=60` with the
+  activated fixture to report unfinished phases on timeout.
+
+- December 18, storage checkpoint `0108ec1157` / `73852518a5`.
+  `zig build antfly-statement-apply-test -Dstrip=true -j1` passed
+  8/8 on each tree, including divergent parent clocks, a stale local
+  receipt, unresolved debt and reopen. This tests storage independently
+  of metadata cutover. The v0.3.x activated build passed two rerank
+  regressions and the restart, tagged and fallback workloads with
+  153, 52 and 58 reads respectively (p99 222, 1783 and 3763 ms).
+  The first 120k attempt exceeded the pending seed verification deadline
+  at key 114539. The primary value matched. This happened before the
+  concurrent workload and cannot explain the earlier reader timeout.
+  For pending seeds use bounded primary scans and verify gaps or stale
+  values by key within the same 60 s bound. Keep small rotations and
+  every histogram, revision and publication check unchanged.
 
 - December 18, main working tree based on `2844775656`, after the
   nonblocking timeline probe correction and single-key write fix.

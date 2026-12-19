@@ -731,6 +731,19 @@ pub fn lookupLiveOrdinalTxn(alloc: Allocator, txn: anytype, doc_id: []const u8) 
 }
 
 pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const []const u8) ![]?DocOrdinal {
+    return lookupOrdinalDirectory(alloc, txn, doc_ids, false);
+}
+
+/// Preserve the same visibility and corruption checks as lookupLiveOrdinalTxn.
+/// Lite holds borrowed values to transaction end, so release the page fork
+/// as soon as its ordinals have been copied.
+pub fn lookupLiveOrdinalPage(alloc: Allocator, txn: anytype, doc_ids: []const []const u8) ![]?DocOrdinal {
+    var page = try txn.forkRead();
+    defer page.abort();
+    return lookupOrdinalDirectory(alloc, &page, doc_ids, true);
+}
+
+fn lookupOrdinalDirectory(alloc: Allocator, txn: anytype, doc_ids: []const []const u8, comptime live: bool) ![]?DocOrdinal {
     const mutable_txn = txn;
     var ordinals = try alloc.alloc(?DocOrdinal, doc_ids.len);
     errdefer alloc.free(ordinals);
@@ -756,7 +769,7 @@ pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const [
     for (doc_ids, 0..) |doc_id, i| {
         pending[i] = .{
             .source_index = i,
-            .key = try keys.identityKey(doc_id),
+            .key = try keys.ordinalKey(doc_id, live),
         };
     }
     std.sort.pdq(PendingOrdinalLookup, pending, {}, PendingOrdinalLookup.lessThan);
@@ -773,7 +786,9 @@ pub fn lookupOrdinalsTxnAlloc(alloc: Allocator, txn: anytype, doc_ids: []const [
     for (pending, 0..) |item, i| {
         const raw = read_values[i] orelse continue;
         if (raw.len != @sizeOf(u32)) return error.InvalidDocIdentity;
-        ordinals[item.source_index] = std.mem.readInt(u32, raw[0..4], .big);
+        const ordinal = std.mem.readInt(u32, raw[0..4], .big);
+        if (live and ordinal == 0) return error.InvalidDocIdentity;
+        ordinals[item.source_index] = ordinal;
     }
     return ordinals;
 }

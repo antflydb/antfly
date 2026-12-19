@@ -62407,28 +62407,62 @@ pub const DB = struct {
                 alloc: Allocator,
                 scratch: std.heap.ArenaAllocator,
 
+                // A hydration opens a native child read and captures the
+                // current privacy policy. Amortize that work across a small
+                // page while retaining the original transaction and schema.
+                pending: std.heap.ArenaAllocator,
+                keys: [64][]const u8 = undefined,
+                ordinals: [64]doc_identity.DocOrdinal = undefined,
+                used: usize = 0,
+                input_bytes: usize = 0,
+
+                fn flush(collector: *@This()) !void {
+                    if (collector.used == 0) return;
+                    try collector.pin.validateCurrent();
+                    const view = &collector.pin.reader;
+                    const page_alloc = collector.pending.allocator();
+                    const mapped = try doc_identity.lookupLiveOrdinalPage(page_alloc, &view.txn, collector.keys[0..collector.used]);
+                    var included: usize = 0;
+                    for (mapped, 0..) |entry, i| {
+                        const ordinal = entry orelse return error.IdentityReadGenerationChanged;
+                        if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) continue;
+                        collector.keys[included] = collector.keys[i];
+                        collector.ordinals[included] = ordinal;
+                        included += 1;
+                    }
+                    const keys = collector.keys[0..included];
+                    const docs: []const ?[]u8 = if (included == 0) &.{} else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, null, .{ .txn = &view.txn, .schema = view.schema });
+                    for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
+                        try collector.pin.validateCurrent();
+                        const temp = collector.scratch.allocator();
+                        defer _ = collector.scratch.reset(.retain_capacity);
+                        const doc = value orelse return error.CatalogGenerationChanged;
+                        if (collector.positive) |plan| if (!try plan.matchesStored(temp, id, doc)) continue;
+                        if (collector.negative) |plan| if (try plan.matchesStored(temp, id, doc)) continue;
+                        if (collector.hits.items.len >= collector.limit) return error.QueryCandidateBudgetExceeded;
+                        try collector.hits.ensureUnusedCapacity(collector.alloc, 1);
+                        const owned = try collector.alloc.dupe(u8, id);
+                        errdefer collector.alloc.free(owned);
+                        collector.hits.appendAssumeCapacity(.{ .id = owned, .doc_ordinal = ordinal, .score = 1, .stored_data = try collector.alloc.dupe(u8, doc) });
+                    }
+                    collector.used = 0;
+                    collector.input_bytes = 0;
+                    if (!collector.pending.reset(.{ .retain_with_limit = 256 * 1024 })) _ = collector.pending.reset(.free_all);
+                }
+
                 fn check(raw: ?*anyopaque, _: []const u8) !docstore_mod.DocStore.ScanAction {
                     const collector: *@This() = @ptrCast(@alignCast(raw.?));
                     try collector.pin.validateCurrent();
                     return .@"continue";
                 }
-                fn visit(raw: ?*anyopaque, key: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
+                fn visit(raw: ?*anyopaque, key: []const u8, physical: []const u8) !docstore_mod.DocStore.ScanAction {
                     const collector: *@This() = @ptrCast(@alignCast(raw.?));
-                    const view = &collector.pin.reader;
-                    const temp = collector.scratch.allocator();
-                    defer _ = collector.scratch.reset(.retain_capacity);
-                    const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(temp, key)) orelse return .@"continue";
-                    const ordinal = try doc_identity.lookupLiveOrdinalTxn(temp, &view.txn, id) orelse return error.IdentityReadGenerationChanged;
-                    if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) return .@"continue";
-                    const docs = try loadStoredSearchDocumentsManyAt(view.db, temp, &.{id}, null, .{ .txn = &view.txn, .schema = view.schema });
-                    const doc = docs[0] orelse return error.CatalogGenerationChanged;
-                    if (collector.positive) |plan| if (!try plan.matchesStored(temp, id, doc)) return .@"continue";
-                    if (collector.negative) |plan| if (try plan.matchesStored(temp, id, doc)) return .@"continue";
-                    if (collector.hits.items.len >= collector.limit) return error.QueryCandidateBudgetExceeded;
-                    try collector.hits.ensureUnusedCapacity(collector.alloc, 1);
-                    const owned = try collector.alloc.dupe(u8, id);
-                    errdefer collector.alloc.free(owned);
-                    collector.hits.appendAssumeCapacity(.{ .id = owned, .doc_ordinal = ordinal, .score = 1, .stored_data = try collector.alloc.dupe(u8, doc) });
+                    if (collector.input_bytes +| key.len +| physical.len > 256 * 1024) try collector.flush();
+                    const id = (try internal_keys.decodeStoredDocumentRowKeyAlloc(collector.pending.allocator(), key)) orelse return .@"continue";
+                    collector.keys[collector.used] = id;
+                    collector.used += 1;
+                    collector.input_bytes +|= id.len +| physical.len;
+                    if (collector.used == collector.keys.len or collector.input_bytes >= 256 * 1024) try collector.flush();
                     return .@"continue";
                 }
             };
@@ -62440,8 +62474,10 @@ pub const DB = struct {
                 .negative = if (exclude) |*plan| plan else null,
                 .alloc = a,
                 .scratch = .init(a),
+                .pending = .init(a),
             };
             defer collector.scratch.deinit();
+            defer collector.pending.deinit();
             errdefer {
                 for (collector.hits.items) |*hit| hit.deinit(a);
                 collector.hits.deinit(a);
@@ -62449,6 +62485,7 @@ pub const DB = struct {
             const lower = try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.start);
             const upper = if (statement.owner_range.end.len > 0) try internal_keys.documentRangeLowerAlloc(arena, statement.owner_range.end) else "";
             try reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(&reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit);
+            try collector.flush();
             try statement.validateCurrent();
             const count = collector.hits.items.len;
             return .{ .request = req, .result = .{ .alloc = a, .hits = try collector.hits.toOwnedSlice(a), .total_hits = @intCast(count), .read_revision = reader.revision, .target_revision = reader.target, .identity_read_generation = reader.generation } };
