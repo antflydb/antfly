@@ -96,6 +96,12 @@ validation as separate gates.
   change. Seven protocol tests passed with
   `zig build antfly-data-runtime-test -Dtest-filter="protocol preflight" -Dstrip=true -j1`.
   This covers dispatch for install and successor envelopes only.
+- [x] Verify retained source replacement against a frozen raw projection
+  and a separate native checkpoint. Reject a changed proof and duplicate
+  staging. Withhold acknowledgment until native apply reaches the matching
+  receipt. The restored-owner case passed in
+  `zig build antfly-data-storage-test -Dstrip=true -j1` (137 tests).
+  This calls the storage operations directly.
 - [ ] Deliver successor installs through data Raft. Replay freeze and install
   together on a follower with a native owner and interrupt at each boundary.
   Validate the old route, seal and copy before replacing the drain, route

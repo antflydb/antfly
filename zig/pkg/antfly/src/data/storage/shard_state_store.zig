@@ -1592,6 +1592,61 @@ pub fn stageOrderedStatementRoute(store: *docstore.DocStore, alloc: std.mem.Allo
 
 /// Validate before taking the generation lock. The returned slice borrows
 /// the snapshot bytes and is only compared under the old group's lease.
+/// The ordered delegate owns the group mutex and supplies a plan rebuilt
+/// from a committed metadata decision. Read all predecessor controls in
+/// one transaction and stage the replacement alongside the Raft watermark.
+/// An initial drain cannot authorize a successor, even on a fresh replica.
+pub fn stageRetainedSuccessor(txn: *docstore.DocStore.Txn, a: std.mem.Allocator, plan: *const @import("../../metadata/storage/statement_activation.zig").Split.Prepared, proof: @import("../../metadata/storage/statement_activation.zig").Split.Frozen, parent_key: [32]u8, sequence: u64, next: *const statement_route.Record, writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair)) !void {
+    const group = next.fence.route.group_id;
+    if (group == plan.destination) return error.InvalidTimelineOwner;
+    try next.verifySplitSide(a, plan, .next);
+    const selected = for (plan.next.ranges) |r| {
+        if (r.group == group) break r;
+    } else return error.InvalidTimelineOwner;
+    const change = try @import("../../metadata/storage/statement_activation.zig").Split.successor(plan, selected, proof, parent_key, sequence, next.installed);
+    const before = try statementRouteTxn(txn, a, group) orelse return error.MissingTimelineBaseline;
+    defer before.deinit();
+    try before.value.verifySplitSide(a, plan, .prior);
+    if (!std.mem.eql(u8, before.value.table, next.table) or
+        !std.meta.eql(plan.prior_cut, try statementDrainTxn(txn, group) orelse return error.MissingTimelineBaseline)) return error.InvalidTimelineOwner;
+    const head = try statementHeadTxn(txn, group);
+    if (!std.meta.eql(head.position, change.parent.position) or !std.meta.eql(head.seal, change.parent.seal)) return error.InvalidTimelinePosition;
+    if (group == plan.source) {
+        const seal = try prepareSplitSealTxn(txn, a, group, plan.*, head.position, .{
+            .transition_id = plan.transition,
+            .attempt_epoch = plan.attempt,
+            .destination_group_id = plan.destination,
+            .delta_sequence = sequence,
+        });
+        if (!std.meta.eql(seal, head.seal orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
+    }
+    var buf: [160]u8 = undefined;
+    inline for (.{ drain_key_format, route_key_format, effect_key_format }) |fmt| {
+        const key = try std.fmt.bufPrint(&buf, fmt, .{group});
+        for (writes.items) |w| if (std.mem.eql(u8, w.key, key)) return error.InvalidTimelinePosition;
+    }
+    const previous = writes.items.len;
+    errdefer {
+        for (writes.items[previous..]) |w| {
+            a.free(w.key);
+            a.free(w.value);
+        }
+        writes.shrinkRetainingCapacity(previous);
+    }
+    try writes.ensureUnusedCapacity(a, 3);
+    {
+        const drain = try std.fmt.allocPrint(a, drain_key_format, .{group});
+        errdefer a.free(drain);
+        writes.appendAssumeCapacity(.{ .key = drain, .value = try a.dupe(u8, &next.logical_digest) });
+    }
+    {
+        const key = try std.fmt.allocPrint(a, route_key_format, .{group});
+        errdefer a.free(key);
+        writes.appendAssumeCapacity(.{ .key = key, .value = try next.encode(a, group) });
+    }
+    try stageStatementEffect(a, group, next.installed, writes);
+}
+
 pub const StatementCut = struct {
     route: []const u8,
     lineage: [16]u8,
@@ -5526,10 +5581,13 @@ test "shard state snapshot recovers the installed statement route after owner re
                 _ = try receipts.stageSeal(&txn, .{ .owner = owner, .term = head.position.term, .index = head.position.index, .predecessor = 30 }, 1, .freeze, head.seal.?);
                 try txn.commit();
             }
+            try installNativeSnapshotStreamIntoEmptyStore(&projection, a, 91, incoming_split, &checkpoint, &.{});
             {
-                var read = try checkpoint.beginReadTxn();
-                defer read.abort();
-                const point = try receipts.visibility.Progress.load(&read, owner);
+                const point = blk: {
+                    var read = try checkpoint.beginReadTxn();
+                    defer read.abort();
+                    break :blk try receipts.visibility.Progress.load(&read, owner);
+                };
                 const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
                 const key: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{
                     .seed = @splat(9),
@@ -5553,6 +5611,59 @@ test "shard state snapshot recovers the installed statement route after owner re
                 const installed_left = try activation.Split.Installed.sign(&prepared, prepared.next.ranges[0], left, accepted, key);
                 try installed_left.verify(&prepared, 0, proof, key.public_key, 0, key.public_key);
                 try std.testing.expectError(error.InvalidTimelineOwner, installed_left.verify(&prepared, 1, proof, key.public_key, 0, key.public_key));
+                // Start from independently restored raw and native stores.
+                // An interrupted replacement can acknowledge only after the
+                // native installation is durable at the same position.
+                {
+                    var successor_route = recovered.value;
+                    successor_route.installed = accepted.progress.position;
+                    successor_route.bounds = left.bounds;
+                    successor_route.fence.topology_epoch = prepared.next_epoch;
+                    successor_route.logical_digest = prepared.next.logicalDigest();
+                    var changes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+                    defer freeOwnedWrites(a, &changes);
+                    {
+                        var prior_tx = try projection.beginReadTxn();
+                        defer prior_tx.abort();
+                        var forged = proof;
+                        forged.progress.position.index += 1;
+                        try std.testing.expectError(error.InvalidTimelineOwner, stageRetainedSuccessor(&prior_tx, a, &prepared, forged, key.public_key, 0, &successor_route, &changes));
+                        try std.testing.expectEqual(0, changes.items.len);
+                        try stageRetainedSuccessor(&prior_tx, a, &prepared, proof, key.public_key, 0, &successor_route, &changes);
+                        try std.testing.expectEqual(3, changes.items.len);
+                        try std.testing.expectError(error.InvalidTimelinePosition, stageRetainedSuccessor(&prior_tx, a, &prepared, proof, key.public_key, 0, &successor_route, &changes));
+                    }
+                    try putOwnedBatch(&projection, a, changes.items, &.{});
+                    var raw_read = try projection.beginReadTxn();
+                    defer raw_read.abort();
+                    const installed_route = (try statementRouteTxn(&raw_read, a, 91)).?;
+                    defer installed_route.deinit();
+                    const replaced = try statementHeadTxn(&raw_read, 91);
+                    try std.testing.expectEqualDeep(accepted.progress.position, replaced.position);
+                    try std.testing.expect(replaced.seal == null);
+                    try std.testing.expectEqualDeep(successor_route.logical_digest, (try statementDrainTxn(&raw_read, 91)).?);
+                    const Native = struct {
+                        store: *docstore.DocStore,
+                        binding: receipts.visibility.Binding,
+                        pub fn verifyOrderedTimelineSuccessor(self: @This(), entry: receipts.visibility.Entry, range_bounds: [32]u8, parents: []const receipts.visibility.Progress, receiver: receipts.visibility.Receiver) !receipts.visibility.InstalledBaseline {
+                            const marker = try receipts.visibility.successorRecord(entry, range_bounds, parents, receiver);
+                            var tx = try self.store.beginReadTxn();
+                            defer tx.abort();
+                            try receipts.visibility.verifyInstall(&tx, entry, try receipts.visibility.successorFloor(entry.owner, parents), &marker);
+                            return .{ .binding = self.binding, .progress = try receipts.visibility.Progress.load(&tx, entry.owner) };
+                        }
+                    };
+                    const native_check = Native{ .store = &checkpoint, .binding = mounted };
+                    try std.testing.expectError(error.InvalidTimelineBaseline, activation.Split.Installed.recover(a, &prepared, prepared.next.ranges[0], proof, key.public_key, 0, &installed_route.value, native_check, key));
+                    {
+                        var apply_tx = try checkpoint.beginWriteTxn();
+                        errdefer apply_tx.abort();
+                        _ = try receipts.stageSuccessor(&apply_tx, left.entry, left.bounds, &.{left.parent}, left.receiver);
+                        try apply_tx.commit();
+                    }
+                    const confirmed = try activation.Split.Installed.recover(a, &prepared, prepared.next.ranges[0], proof, key.public_key, 0, &installed_route.value, native_check, key);
+                    try std.testing.expectEqualDeep(installed_left, confirmed);
+                }
                 var altered_ack = installed_left;
                 altered_ack.ack.index += 1;
                 try std.testing.expectError(error.InvalidTimelineBaseline, altered_ack.verify(&prepared, 0, proof, key.public_key, 0, key.public_key));
@@ -5593,7 +5704,6 @@ test "shard state snapshot recovers the installed statement route after owner re
                 try std.testing.expectError(error.InvalidTimelineOwner, Frozen.verifyCover(&prepared, 0, &.{changed}, &.{key.public_key}));
                 try std.testing.expectError(error.InvalidTimelineOwner, Frozen.sign(&prepared, 0, intent.ranges[0].placement, changed.progress, head, 0, key));
             }
-            try installNativeSnapshotStreamIntoEmptyStore(&projection, a, 91, incoming_split, &checkpoint, &.{});
             const rows = try groupState(&projection, a, 91);
             defer freeGroupStateEntries(a, rows);
             try std.testing.expectEqual(1, rows.len);
