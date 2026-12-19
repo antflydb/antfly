@@ -64,6 +64,19 @@ validation as separate gates.
 
 ## Release evidence and remaining cases
 
+- December 18, main `9b210aa75b` (runtime `4531501e02`). Run the
+  activated fixture with `-k distributed-120000`,
+  `ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1 ANTFLY_HOURLY_BATCHES=400 ANTFLY_STATEMENT_PHASES=1`.
+  All 922 reads passed, including 54 forced exact scans and 868 reads
+  from the other three readers. Up to ten commits completed during
+  one scan. All 424 transactions retired with zero pending. Mixed
+  throughput 2.58 reads/s, read p99 7266 ms, batch p99 1823 ms,
+  max exact scan 13116 ms. The additional scan workload changes
+  the latency distribution. Do not compare this directly to an
+  accelerated-only run. The earlier primary verification HTTP 504
+  did not recur. The cause remains unconfirmed.
+
+
 - December 18, main after `2405faecf0`. The maintenance path was using
   query-style try-locks during preflight, owner capture, placement
   verification and installation. A single busy round could discard a
