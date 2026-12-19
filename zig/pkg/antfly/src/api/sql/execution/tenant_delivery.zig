@@ -18,7 +18,8 @@
 const std = @import("std");
 const http = @import("../../http_server.zig");
 const docs = @import("tenant_documents.zig");
-const Policies = @import("execution.zig").Adapter.TenantPolicies;
+const Adapter = @import("execution.zig").Adapter;
+const Policies = Adapter.TenantPolicies;
 const S = []const u8;
 const Json = std.json.Value;
 
@@ -88,7 +89,10 @@ pub fn read(x: docs.Access, cuts: *Policies, op: docs.Operation, body: S) !docs.
     if (op == .raw_changes) try authorizeReplication(x, cuts) else if (!x.entry.export_rows or !x.grant.export_rows) return error.Forbidden;
     const stamp = try scope(x, cuts);
     const s = try docs.Stream.open(x);
-    if (op == .export_page) return snapshot(x, s, stamp, body);
+    if (op == .export_page) {
+        const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
+        return snapshot(x, s, stamp, body, cut.whole_tenant and x.filter == null);
+    }
     const input = std.json.parseFromSliceLeaky(struct { after: ?u64 = null, scope: ?S = null }, x.a, body, .{}) catch return error.InvalidQueryRequest;
     const first = s.state.raw_from orelse return error.Forbidden;
     if ((input.after == null) != (input.scope == null)) return error.InvalidQueryRequest;
@@ -116,7 +120,7 @@ pub fn read(x: docs.Access, cuts: *Policies, op: docs.Operation, body: S) !docs.
     return .{ .body = try std.json.Stringify.valueAlloc(x.a, .{ .scope = stamp, .cursor = pos, .head = s.state.sequence, .available_from = first, .entry = entry }, .{}) };
 }
 
-fn snapshot(x: docs.Access, s: docs.Stream, stamp: S, body: S) !docs.Response {
+fn snapshot(x: docs.Access, s: docs.Stream, stamp: S, body: S, complete: bool) !docs.Response {
     const input = std.json.parseFromSliceLeaky(struct { limit: u16 = 64, after: S = "", scope: ?S = null, head: ?u64 = null }, x.a, body, .{}) catch return error.InvalidQueryRequest;
     if (input.limit == 0 or input.limit > 128) return error.InvalidQueryRequest;
     if (input.after.len != 0) {
@@ -146,5 +150,85 @@ fn snapshot(x: docs.Access, s: docs.Stream, stamp: S, body: S) !docs.Response {
     // terminates the export. Reject concurrent dispatcher mutations.
     const current = try docs.Stream.open(x);
     if (s.version != current.version or !std.meta.eql(s.digest, current.digest)) return error.CursorExpired;
-    return .{ .body = try std.json.Stringify.valueAlloc(x.a, .{ .scope = stamp, .head = s.state.sequence, .rows = rows, .next = if (rows.object.count() == 0) @as(S, "") else last }, .{}) };
+    return .{ .body = try std.json.Stringify.valueAlloc(x.a, .{ .scope = stamp, .tenant_id = x.tenant, .tenant_column = x.entry.tenant_column, .whole_tenant = complete, .head = s.state.sequence, .rows = rows, .next = if (rows.object.count() == 0) @as(S, "") else last }, .{}) };
+}
+
+// The caller runs native code on a separate worker. Antfly only returns
+// authorized images and accepts patches against the same observed cut.
+// The comparison token locates no resources and grants no permissions.
+pub fn nativeJob(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
+    if (!x.entry.native_jobs or !x.grant.native_jobs) return error.Forbidden;
+    const input = std.json.parseFromSliceLeaky(struct {
+        keys: []const S,
+        observation: ?S = null,
+        patches: ?[]const Json = null,
+    }, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    if (input.keys.len == 0 or input.keys.len > 16 or (input.observation == null) != (input.patches == null)) return error.InvalidQueryRequest;
+    const s = try docs.Stream.open(x);
+    const guards = try x.a.alloc(docs.Predicate, input.keys.len);
+    var batch = try docs.loadGuarded(x, req.table, input.keys, guards);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(try scope(x, cuts));
+    hash.update(try std.json.Stringify.valueAlloc(x.a, .{ .head = s.state.sequence, .guards = guards }, .{}));
+    const token = try std.fmt.allocPrint(x.a, "{x}", .{hash.finalResult()});
+    if (input.observation) |seen| {
+        if (!eq(token, seen)) return error.VersionConflict;
+        try @import("tenant_jobs.zig").applyPatches(x, &batch, input.patches.?);
+        const result = try docs.commitBatch(x, cuts, adapter, req, batch, guards, s, &.{});
+        return .{ .body = try std.json.Stringify.valueAlloc(x.a, .{ .rows_affected = result.affected, .pending = result.status == 202 }, .{}) };
+    }
+    const current = try docs.Stream.open(x);
+    if (s.version != current.version or !std.meta.eql(s.digest, current.digest)) return error.VersionConflict;
+    const response = try std.json.Stringify.valueAlloc(x.a, .{ .observation = token, .documents = batch.inserts.object.values() }, .{});
+    if (response.len > 1 << 20) return error.SqlProgramLimitExceeded;
+    return .{ .body = response };
+}
+
+// The progress record and each insert-only page commit atomically. Starting
+// from a pristine managed destination makes a lost acknowledgement resumable
+// without relying on an idempotent overwrite or trusting a client offset.
+const RestoreProgress = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log.RestoreProgress;
+
+pub fn restore(x: docs.Access, cuts: *Policies, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
+    const cut = cuts.cuts.get(x.table.id) orelse return error.Forbidden;
+    if (!cut.whole_tenant or !x.entry.restore_rows or !x.grant.restore_rows or x.entry.replica_source != null) return error.Forbidden;
+    const input = std.json.parseFromSliceLeaky(struct {
+        archive: S,
+        tenant_id: S,
+        tenant_column: S,
+        total: u64,
+        after: ?u64 = null,
+        scope: ?S = null,
+        inserts: ?Json = null,
+    }, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
+    if (!eq(input.tenant_id, x.tenant) or !eq(input.tenant_column, x.entry.tenant_column)) return error.Forbidden;
+    if (input.archive.len != 64) return error.InvalidQueryRequest;
+    for (input.archive) |b| if (!std.ascii.isHex(b)) return error.InvalidQueryRequest;
+    const s = try docs.Stream.open(x);
+    const id = try std.fmt.allocPrint(x.a, "{s}restore", .{s.prefix});
+    const prior = try docs.Stream.read(x, s.name, id);
+    const stamp = try scope(x, cuts);
+    var progress: RestoreProgress = .{ .archive = input.archive, .scope = stamp, .total = input.total };
+    if (prior) |row| {
+        progress = try std.json.parseFromSliceLeaky(RestoreProgress, x.a, row.json, .{});
+        try progress.validate(input.archive, stamp, input.total, s.state.sequence);
+    } else {
+        if (s.version != 0 or (try x.scan("{\"limit\":1}", false)).len != 0) return error.VersionConflict;
+    }
+    if (input.inserts) |images| {
+        if (images != .object) return error.InvalidQueryRequest;
+        progress = try progress.advance(input.scope orelse return error.InvalidQueryRequest, input.after, images.object.keys());
+        const guards = try x.a.alloc(docs.Predicate, images.object.count());
+        for (images.object.keys(), guards) |key, *guard| {
+            try x.key(key);
+            guard.* = .{ .key = key, .expected_version = 0, .unique_absence = true };
+        }
+        var tx = try docs.Control.init(x);
+        try @import("tenant_replica.zig").admit(x, s, &tx);
+        try tx.observe(x.a, id, prior);
+        try tx.put(x.a, id, progress);
+        const committed = try docs.commitCoordinated(x, cuts, adapter, req, .{ .inserts = images }, guards, s, &.{}, &tx);
+        if (committed.status == 202) return error.ReadUnavailable;
+    } else if (input.after != null or input.scope != null) return error.InvalidQueryRequest;
+    return .{ .body = try std.json.Stringify.valueAlloc(x.a, progress, .{}) };
 }

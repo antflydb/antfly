@@ -1723,7 +1723,10 @@ const HandoffRace = struct {
 };
 
 test "DB index request races VOPR exact replays tenant completion cancellation and write handoff" {
-    const S = HandoffRace;
+    try replayFiveWithRecovery(HandoffRace, "tenant-handoff-v2");
+}
+
+fn replayFiveWithRecovery(comptime S: type, comptime revision: []const u8) !void {
     const a = std.testing.allocator;
     var count: usize = 0;
     // Decode each permutation of the five competing operations, always
@@ -1737,7 +1740,7 @@ test "DB index request races VOPR exact replays tenant completion cancellation a
             n /= width;
         }
         var script = vopr.choice.Scripted{ .selections = &order };
-        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 6, .source_revision = "tenant-handoff-v2", .target = "native", .optimize = @tagName(builtin.mode) });
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 6, .source_revision = revision, .target = "native", .optimize = @tagName(builtin.mode) });
         defer artifact.deinit();
         try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
         var replay = try vopr.replay.exact(S, a, &artifact);
@@ -1745,4 +1748,95 @@ test "DB index request races VOPR exact replays tenant completion cancellation a
         count += 1;
     }
     try std.testing.expectEqual(@as(usize, 120), count);
+}
+
+const RestoreRace = struct {
+    const log = @import("antfly_local_sources").sql_runtime.tenant_retrieval.document_search.change_log;
+    pub const name: []const u8 = "db-index-tenant-restore";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".page", name ++ ".retry", name ++ ".grant", name ++ ".writer", name ++ ".other_archive", name ++ ".resume" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    pub const World = struct {
+        seen: [labels.len]bool = @splat(false),
+        steps: u8 = 0,
+        progress: log.RestoreProgress = .{ .archive = "backup", .scope = "grant", .total = 4, .rows = 1, .last = "a", .head = 1 },
+        live_head: u64 = 1,
+        restored: u64 = 1,
+        expect_page: bool = false,
+        wrong_archive: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 5 or w.steps == 5)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        if (i < 2 and !w.seen[2] and !w.seen[3]) w.expect_page = true;
+        switch (i) {
+            0, 1, 4, 5 => attempt: {
+                // First page already exists. Two workers hold the same
+                // second page. One may commit and lose its acknowledgement.
+                // The final recovery reads durable progress under a new grant.
+                const archive = if (i == 4) "other" else "backup";
+                const current = if (w.seen[2]) "replacement" else "grant";
+                w.progress.validate(archive, current, 4, w.live_head) catch |err| switch (err) {
+                    error.VersionConflict => break :attempt,
+                };
+                const next = w.progress.advance(current, 1, &.{ "b", "c" }) catch |err| switch (err) {
+                    error.VersionConflict => break :attempt,
+                    else => return err,
+                };
+                w.progress = next;
+                w.restored += 2;
+                w.live_head += 1;
+                if (i == 4) w.wrong_archive = true;
+            },
+            2 => {}, // replace the grant with the same public revision
+            3 => w.live_head += 1,
+            else => unreachable,
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        const expected: u64 = if (w.expect_page) 3 else 1;
+        try sink.check(a, safe, !w.wrong_archive and w.restored == expected and w.progress.rows == expected and
+            w.progress.head == 1 + @as(u64, @intFromBool(w.expect_page)) and
+            w.live_head == w.progress.head + @as(u64, @intFromBool(w.seen[3])) and
+            std.mem.eql(u8, w.progress.last, if (w.expect_page) "c" else "a"));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".restored", @intCast(w.restored));
+        try b.addNamed(a, name ++ ".progress", @intCast(w.progress.rows));
+        try b.addNamed(a, name ++ ".head", @intCast(w.live_head));
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.restored == w.progress.rows, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR exact replays tenant restore after a lost acknowledgement" {
+    try replayFiveWithRecovery(RestoreRace, "tenant-restore-v1");
 }

@@ -377,8 +377,23 @@ Keep the transport protected. Omit replication publication and spool
 options. Authenticate as a tenant user or via the trusted gateway. Use
 the `default` database, `public` schema and autocommit SELECT statements.
 A prepared SELECT checks the current grant again at execution and before
-resuming a buffered result. COPY, replication, explicit transactions,
-declared cursors and writes are outside this listener's scope.
+resuming a buffered result.
+
+To permit read-only transactions and buffered SELECT cursors, also set
+`"pgwire_sessions":true`. Use `BEGIN` or `BEGIN READ ONLY` with the
+default READ COMMITTED isolation. Finish with COMMIT or ROLLBACK.
+
+```sql
+BEGIN READ ONLY;
+DECLARE docs CURSOR FOR SELECT label FROM documents ORDER BY label;
+FETCH 10 FROM docs;
+COMMIT;
+```
+
+A changed grant invalidates the block even when the audience and public
+revision stay the same. Roll back before starting another transaction.
+Revocation also blocks delivery of buffered rows. Keep COPY, physical
+replication, advisory locks, sequences and writes off this listener.
 
 ### SQL writes on existing tables
 
@@ -387,7 +402,7 @@ and add a table entry like this to `tenant_isolation.tables`. Use the
 actual table ID, owner column, policy generation and catalog epoch.
 
 ```json
-{"table_id":18,"tenant_column":"account","policy_generation":2,"catalog_epoch":9,"tenant_keys":false,"native_sql_writes":true}
+{"table_id":18,"tenant_column":"account","policy_generation":2,"catalog_epoch":9,"tenant_keys":true,"native_sql_writes":true}
 ```
 
 Use a local credential with an active private grant, no credential filter,
@@ -398,13 +413,22 @@ commit on the grant and affected row versions. The same statement and row
 limits as [document set operations](#tenant-document-access) apply.
 Additional source tables must support managed document writes.
 
-Keep `tenant_keys` enabled if the table already enforces tenant key
-prefixes. Otherwise existing physical keys and unique constraints stay
-global. Conflicts can reveal that a key is occupied. Use tenant-qualified
-keys and constraints when this matters. This mode has no document stream,
-jobs or replica tracking. Do not combine it with `document_api`,
-`shared_reference` or `audience_scoped`. Tables with triggers, incoming
-foreign keys or sequence defaults are ineligible.
+Use [tenant-prefixed keys](#key-layout-and-source-knowledge) for every
+row. Each relational unique constraint or unique index must include the
+owner as a plain key column, for example `UNIQUE (account, label)`.
+An included payload, expression or collated key alone cannot establish
+this boundary. An unsafe constraint blocks writes for the entire table.
+
+**Upgrade existing configurations before restarting.** For legacy tables
+with global keys, migrate to tenant prefixes and owner-qualified constraints
+or explicitly configure `"tenant_keys":false,"allow_global_conflicts":true`.
+In this compatibility mode a conflict can reveal occupancy to another
+tenant. Use it only where this disclosure is acceptable.
+
+Native SQL writes have no document stream, jobs or replica tracking.
+Do not combine them with `document_api`, `shared_reference` or
+`audience_scoped`. Triggers, foreign keys and sequence defaults are
+ineligible.
 
 ### Tenant document access
 
@@ -587,7 +611,8 @@ Enable `export_rows` on a managed table with `document_writes` and set
 ```
 
 Decode the first cell as JSON. It contains `rows` keyed by physical key,
-`scope`, `head` and `next`. Pass the same `scope` and `head` with
+`tenant_id`, `tenant_column`, `whole_tenant`, `scope`, `head` and `next`.
+Pass the same `scope` and `head` with
 `"after":"<next>"` and a limit from 1 to 128. Stop on an empty page.
 Each page rechecks access. A signed gateway reader can change ingress
 servers when each recognizes the same identity and grant. A local Basic
@@ -635,6 +660,62 @@ Save the callback's checkpoint together with the changes before returning
 success. Resume from the last saved checkpoint after an interruption.
 Retain access to the original local credential and user instance across
 restarts. If you replace the account, start with a new snapshot.
+
+### Backing up and restoring one tenant
+
+Use the Go SDK to back up a complete managed document table for the
+current tenant. Use a full-visibility export account. For incremental
+updates, use the same account with [log access](#following-a-tenants-logical-log).
+
+```go
+archive, err := client.BackupTenantDocuments(ctx, "documents", 64)
+if err != nil { return err }
+// Optional. Keep the previous archive until this call succeeds.
+updated, err := client.AdvanceTenantBackup(ctx, archive)
+if err != nil { return err }
+_, err = client.RestoreTenantDocuments(ctx, "recovery", updated)
+return err
+```
+
+Store each successful archive privately with authenticated provenance.
+Its SHA-256 checksum detects corruption. An archive holds document data
+and a logical position. Recreate schema, permissions, policies and grants
+separately. Size the worker for the whole archive in memory. Use
+`ExportTenantDocuments` for a streaming export.
+
+For restore, set `restore_rows` on the destination table and in its
+writer's private grant. Enable `document_api`, `document_writes`,
+`tenant_keys` and `durable_changes`. Use a fresh destination for this
+tenant, with a compatible schema and the same owner column. Keep it
+private and quiescent until verification. The writer must be local and
+unfiltered with read and write permissions and whole-tenant visibility.
+A replica target cannot accept restores.
+
+The SDK checks progress with `RESTORE TENANT DOCUMENTS $1 ON $2`,
+then inserts sorted pages of at most 128 documents and 1 MiB of image
+and key data each. Pages commit individually. Run the same restore again
+after losing a response. A different archive, changed grant or policy,
+or intervening write prevents resumption. In that case start on another
+clean destination. Verify the resulting data before redirecting readers.
+
+### Running a native transform in a worker
+
+Set `native_jobs` on both a managed document table with `document_writes`
+and the local writer's private grant. Use an unfiltered read/write account.
+Call `TransformTenantDocuments(ctx, table, keys, run)` with 1 to 16 tenant
+keys. The Go callback receives authorized documents in order and returns
+one nonempty object of scalar replacements per document. The server
+prevents owner and reserved-field changes. Read back the target after
+a pending result or an ambiguous submission before repeating a transform.
+
+For a trusted operator-installed program, obtain the callback from
+`sdk.TenantExecutable("/opt/worker/normalize", 5*time.Second)`. Choose
+the absolute path independently of tenant input. The helper sets an
+empty environment, passes `{"documents":[...]}` on stdin and accepts
+`{"patches":[...]}` on stdout with a 1 MiB output cap. Isolate the
+worker at the OS level. The program runs with the worker's file and
+network access. Use [Wasm](#writing-a-webassembly-transform) for
+tenant-supplied code.
 
 ### Running a tenant SQL job
 
@@ -1228,11 +1309,11 @@ Shared index statistics and timing isolation remain unqualified.
 | Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
 | Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, scoped document postings, per-request retrieval or verified collection indexes with bounded traversal. The opt-in document query uses authorized primary images. General persistent search and graph routes stay closed. |
 | Remote and forwarded requests | Participating owners need the signed proof and current generation. Forwarded document reads also require internal service authentication and a policy acknowledgement before consuming a successful response. The quota test transfers leadership and stops a data leader among three local voters. Rolling upgrades, remote fallbacks, restore and physical host failure remain unqualified. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
-| pgwire | Opt-in one-shot SELECT with grant and policy rechecks. Use a protected listener. |
+| pgwire | Opt-in SELECT, read-only transactions and buffered cursors with grant and policy rechecks. Use a protected listener. |
 | MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
-| Cursor and change delivery | Document pages, change polls and the private logical log recheck permission per request. General CDC and retained server cursors remain closed. |
-| Exports, backup and jobs | Opt in to tenant snapshots and SQL, index, Wasm or replica jobs. Keep cluster backups, physical replication and host programs operator-only. |
+| Cursor and change delivery | Document pages, change polls and the private logical log recheck permission per request. General CDC and unrestricted retained cursors remain closed. |
+| Exports, backup and jobs | Opt in to tenant snapshots, incremental backups, staged restores, worker transforms and SQL, index, Wasm or replica jobs. Keep cluster backups, physical replication and executable selection operator-only. |
 
 ### Key layout and source knowledge
 
@@ -1381,7 +1462,10 @@ or run `SHOW TENANT MIGRATION FENCE $1 ON $2` with the decimal table ID
 as a string and the table name. States include `unprotected`, `staged`,
 `protected`, `changes_blocked`, `installing`, `fenced` and `filtered_fenced`.
 Only the final two establish a complete write fence. Deletes can still
-succeed at `changes_blocked`. Retry an interrupted pass with the same plan.
+succeed at `changes_blocked`. The SDK checks the next publication state
+after each policy change, including after a lost response. Resolve any
+catalog recovery receipt before retrying an interrupted pass with the
+same plan.
 Published policies remain in force even when the final pass fails.
 Keep restores, TTL expiry, background mutations and concurrent DDL off
 this source. The SDK verifies the fence before and after each page. The
@@ -1450,7 +1534,9 @@ target replays all six orderings of a read and a revoke/restore sequence
 and all six orderings of a worker acknowledgment, retry and grant replacement.
 The write handoff model replays all 120 orderings of two competing job
 attempts, cancellation, replacement of a joined input and cutover,
-followed by recovery.
+followed by recovery. The restore model uses the server's checkpoint
+rules across 120 orderings of an insert page, duplicate delivery, grant
+replacement, a competing write and a different archive.
 
 To test failover locally, build `antfly` and run the following from `zig/`.
 
@@ -1467,7 +1553,9 @@ Python client's checkpoint after an API restart and apply two complete
 129-row transactions. The gateway case resumes on a live peer while the
 original process is offline. The suite
 also exercises existing SQL key layouts, snapshot restarts, logical log
-delivery and private grant replacement.
+delivery and private grant replacement. The Go restore probe checks a
+native transform, incremental backup, multiple insert pages, lost client
+progress, duplicate resumption and a complete readback.
 
 The fixture starts three metadata and three data processes with separate
 storage. It kills the grants shard leader, checks the surviving quorum,
@@ -1482,7 +1570,10 @@ and grants shard leaders together. It withdraws a grant while both leaders
 are down and checks reads and change polls before and after they rejoin.
 Another tenant retains its authorized results.
 
-The pgwire case reuses a prepared SELECT before and after revocation. The
+The outage case stops the metadata and document leaders simultaneously
+and checks the surviving ingress endpoints with the deployment observer.
+The pgwire case checks read-only transactions, prepared SELECTs and
+buffered cursor delivery across grant replacement and revocation. The
 write case uses one API server for SQL mutations, another for job delivery
 and a third for acknowledgment. It checks image freshness, delete redaction
 and remote indexed queries over both new and backfilled documents.
@@ -1555,6 +1646,19 @@ placement is marked `unverified`.
   }
 }
 ```
+
+For a monitored outage, supply at least three endpoints, the placement
+file and `--observe-outage https://node1.example.com/db/v1`. Set
+`--min-offline-seconds` (default 5), `--max-peer-gap-seconds` (30)
+and `--outage-timeout-seconds` (300) as needed. After `tenant_outage_ready`
+an operator can take the selected benchmark host offline. Bring it back
+after `tenant_outage_confirmed`. Use an independent recovery deadline
+in case the driver exits early. The driver has no host controls. It
+requires observed transport loss on that ingress, two successful pairs
+of authorized reads and ungranted denials at each surviving ingress
+during the outage, and complete recovery before measuring capacity.
+HTTP 503 alone cannot demonstrate host loss. Verify the actual fault
+and replica placement separately.
 
 Every endpoint first has to return the expected row and reject an
 ungranted tenant with HTTP 403. Each round queries every tenant in

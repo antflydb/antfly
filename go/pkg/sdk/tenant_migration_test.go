@@ -23,6 +23,21 @@ import (
 	"testing"
 )
 
+func TestTenantFenceTransitions(t *testing.T) {
+	for _, step := range [][2]string{
+		{"unprotected", "staged"}, {"staged", "fenced"},
+		{"protected", "changes_blocked"}, {"changes_blocked", "filtered_fenced"},
+	} {
+		from, to := step[0], step[1]
+		if !fenceAdvanced(from, to) || fenceAdvanced(to, from) || fenceAdvanced(from, from) || fenceAdvanced(from, "installing") {
+			t.Fatal("invalid publication sequence", step)
+		}
+	}
+	if fenceAdvanced("protected", "fenced") || fenceAdvanced("unprotected", "filtered_fenced") {
+		t.Fatal("skipped a publication step")
+	}
+}
+
 func TestTenantMigrationBindings(t *testing.T) {
 	if !sameMigrationImage([]byte(`{"z":9007199254740993,"a":null}`), map[string]any{"z": json.Number("9007199254740993"), "a": nil}) ||
 		sameMigrationImage([]byte(`{"z":9007199254740992}`), map[string]any{"z": json.Number("9007199254740993")}) {
@@ -221,8 +236,8 @@ func testNativeTenantMigration(t *testing.T, ctx context.Context, c *AntflyClien
 	spec.SourceID = id(spec.Source)
 	filtered := newPlan()
 	check(filtered.Begin(ctx))
-	if _, err := filtered.FenceAndSeal(ctx); err == nil {
-		t.Fatal("accepted missing filtered image")
+	if _, err := filtered.FenceAndSeal(ctx); err == nil || err.Error() != "filtered source cannot prove a missing migration image" {
+		t.Fatal("expected a filtered image rejection after publication", err)
 	}
 	if progress := check(filtered.Progress(ctx)); progress.Sealed || progress.Next != 0 {
 		t.Fatal(progress)

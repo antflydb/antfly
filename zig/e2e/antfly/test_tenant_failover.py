@@ -35,7 +35,14 @@ from conftest import (
 from e2e_scheduler import e2e_resource
 from helpers import wait_until
 from tenant_capacity import encode as _encode
-from tenant_capacity import measure, placement_report, qualify, signed_headers
+from tenant_capacity import (
+    measure,
+    observe_outage,
+    placement_report,
+    probe_outage_endpoint,
+    qualify,
+    signed_headers,
+)
 from test_backup_restore import (
     PgwireBackupCluster,
     ThreeByThreeBackupCluster,
@@ -69,6 +76,12 @@ def tenant_cluster(request, monkeypatch):
         yield cluster
     finally:
         report = getattr(request.node, "rep_call", None)
+        if report and report.failed:
+            for line in cluster.debug_logs().splitlines():
+                if "SQL execution internal failure err=" in line:
+                    print("SQL execution failure", line.split("err=")[-1].split()[0])
+                if "pgwire statement failed internally err=" in line:
+                    print("pgwire statement failure", line.split("err=")[-1].split()[0])
         cluster.stop(test_failed=bool(report and report.failed))
 
 
@@ -282,6 +295,7 @@ def _install_document_cluster(
     indexed_writes=False,
     delegated=False,
     delivery=False,
+    recovery=False,
     native=False,
 ):
     column = "account" if documents else "tenant_id"
@@ -353,13 +367,32 @@ def _install_document_cluster(
                 sql_writes=True,
                 sql_set_writes=True,
             )
+        if recovery:
+            pin["native_jobs"] = True
+            _create_cluster_table_when_admitted(
+                c, admin, "tenant_restore", {"num_shards": 1, "schema": schema}
+            )
+            restored = _install_tenant_policy(
+                c, admin, c.table_ids["tenant_restore"], column, "tenant_restore"
+            )
+            tables.append({**pin, **restored, "restore_rows": True})
         if native:
             for name, mode in (
                 ("native_docs", "document"),
                 ("native_rows", "relational"),
+                ("legacy_rows", "relational"),
+                ("global_unique", "relational"),
             ):
+                scoped = name != "legacy_rows"
                 shape = json.loads(json.dumps(schema))
                 shape["storage_mode"] = mode
+                if name in ("native_rows", "global_unique"):
+                    fields = (
+                        ["account", "label"] if name == "native_rows" else ["label"]
+                    )
+                    shape["unique_constraints"] = [
+                        {"name": f"{name}_label", "columns": fields}
+                    ]
                 shape["document_schemas"]["row"]["schema"].update(
                     required=["account", "label", "embedding"],
                     additionalProperties=False,
@@ -372,12 +405,12 @@ def _install_document_cluster(
                     admin,
                     name,
                     {
-                        "foreign-key": {
+                        (_native_key("t1", "same") if scoped else "foreign-key"): {
                             "account": "t1",
                             "label": "hidden",
                             "embedding": "[1,0]",
                         },
-                        "old-key": {
+                        (_native_key("t0", "old") if scoped else "old-key"): {
                             "account": "t0",
                             "label": "visible",
                             "embedding": "[1,0]",
@@ -391,7 +424,8 @@ def _install_document_cluster(
                     {
                         **target,
                         "tenant_column": column,
-                        "tenant_keys": False,
+                        "tenant_keys": scoped,
+                        "allow_global_conflicts": not scoped,
                         "native_sql_writes": True,
                     }
                 )
@@ -409,6 +443,7 @@ def _install_document_cluster(
         "grants_table_id": c.table_ids["tenant_grants"],
         "max_concurrent_requests": 1 if indexed_writes else 8,
         "pgwire_reads": isinstance(c, PgwireBackupCluster),
+        "pgwire_sessions": isinstance(c, PgwireBackupCluster),
     }
     c.config_path.write_text(json.dumps(config))
     if isinstance(c, PgwireBackupCluster):
@@ -443,6 +478,19 @@ def test_tenant_pgwire_delivery(tenant_cluster):
         with pytest.raises(psycopg.Error):
             conn.execute("DELETE FROM tenant_docs")
         assert conn.execute(query, prepare=True).fetchall() == [("t0", "t0")]
+        with pytest.raises(psycopg.Error):
+            conn.execute("BEGIN READ WRITE")
+        conn.execute("BEGIN READ ONLY")
+        assert conn.execute(query, prepare=True).fetchall() == [("t0", "t0")]
+        conn.execute("DECLARE scoped CURSOR FOR " + query)
+        assert conn.execute("FETCH 1 FROM scoped").fetchall() == [("t0", "t0")]
+        conn.execute("COMMIT")
+        conn.execute("BEGIN")
+        with pytest.raises(psycopg.Error):
+            conn.execute("DELETE FROM tenant_docs")
+        conn.execute("ROLLBACK")
+        # Replacing even a still-enabled grant invalidates a live block.
+        conn.execute("BEGIN READ ONLY")
         with requests.Session() as admin:
             admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
             grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
@@ -450,8 +498,25 @@ def test_tenant_pgwire_delivery(tenant_cluster):
                 c,
                 admin,
                 "tenant_grants",
+                {grant: {"enabled": True, "revision": 1, "audience_id": "red"}},
+            )
+        with pytest.raises(psycopg.Error):
+            conn.execute(query, prepare=True).fetchall()
+        conn.execute("ROLLBACK")
+        assert conn.execute(query, prepare=True).fetchall() == [("t0", "t0")]
+        conn.execute("BEGIN READ ONLY")
+        conn.execute("DECLARE pending CURSOR FOR " + query)
+        with requests.Session() as admin:
+            admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            _seed_cluster_docs_when_writable(
+                c,
+                admin,
+                "tenant_grants",
                 {grant: {"enabled": False, "revision": 1, "audience_id": "red"}},
             )
+        with pytest.raises(psycopg.Error):
+            conn.execute("FETCH 1 FROM pending").fetchall()
+        conn.execute("ROLLBACK")
         with pytest.raises(psycopg.Error):
             conn.execute(query, prepare=True).fetchall()
     c.assert_processes_alive()
@@ -882,26 +947,49 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
         )
         return response.json()
 
-    def command(name, data, expected=200):
-        result = sql(name + " $1 ON $2", [data, "tenant_docs"], expected)
+    def command(name, data, expected=200, *, table="tenant_docs"):
+        result = sql(name + " $1 ON $2", [data, table], expected)
         if expected == 200:
             return json.loads(result["rows"][0][0])
 
     return grant, sql, command
 
 
+def _native_key(tenant, key):
+    return f"t/{_encode(tenant.encode())}/{_encode(key.encode())}"
+
+
 def test_tenant_native_sql_writes(tenant_cluster):
     c = tenant_cluster
     base = _install_document_cluster(c, 2, documents=True, native=True)[0]
-    tables = ("native_docs", "native_rows")
-    grant, sql, _ = _tenant_worker(c, base, tables)
+    tables = ("native_docs", "native_rows", "legacy_rows")
+    grant, sql, _ = _tenant_worker(c, base, (*tables, "global_unique"))
     grant()
+    for label in ("hidden", "unused"):
+        sql(
+            "INSERT INTO global_unique (_id,account,label,embedding) VALUES ($1,'t0',$2,'[1,0]')",
+            [_native_key("t0", "new"), label],
+            403,
+        )
     for table in tables:
+        scoped = table != "legacy_rows"
+        old = _native_key("t0", "old") if scoped else "old-key"
+        own = _native_key("t0", "same") if scoped else "own-key"
         query = f"SELECT label FROM {table} ORDER BY label"
         assert sql(query)["rows"] == [["visible"]]
         insert = f"INSERT INTO {table} (_id,account,label,embedding) VALUES ($1,$2,'new','[1,0]')"
-        sql(insert, ["denied", "t1"], 403)
-        assert sql(insert, ["own-key", "t0"])["rows_affected"] == 1
+        sql(insert, [own, "t1"], 403)
+        if scoped:
+            for other in ("same", "absent"):
+                sql(insert, [_native_key("t1", other), "t0"], 403)
+            sql(insert, ["own-key", "t0"], 403)
+        assert sql(insert, [own, "t0"])["rows_affected"] == 1
+        if table == "native_rows":
+            sql(insert, [_native_key("t0", "duplicate"), "t0"], 409)
+        if scoped:
+            # An identical logical identifier and label already belong to t1.
+            sql(f"UPDATE {table} SET label='hidden' WHERE _id=$1", [own])
+            sql(f"UPDATE {table} SET label='new' WHERE _id=$1", [own])
         assert (
             sql(f"UPDATE {table} SET label=upper(label) RETURNING label")[
                 "rows_affected"
@@ -909,12 +997,98 @@ def test_tenant_native_sql_writes(tenant_cluster):
             == 2
         )
         assert sql(query)["rows"] == [["NEW"], ["VISIBLE"]]
-        sql(f"UPDATE {table} SET account='t1' WHERE _id='old-key'", [], 403)
-        assert sql(f"DELETE FROM {table} WHERE _id='foreign-key'")["rows_affected"] == 0
+        sql(f"UPDATE {table} SET account='t1' WHERE _id=$1", [old], 403)
+        if scoped:
+            sql(f"DELETE FROM {table} WHERE _id=$1", [_native_key("t1", "same")], 403)
+        else:
+            assert (
+                sql(f"DELETE FROM {table} WHERE _id='foreign-key'")["rows_affected"]
+                == 0
+            )
         assert sql(f"DELETE FROM {table}")["rows_affected"] == 2
         assert sql(query)["rows"] == []
     grant(replicate=True)
     sql("DELETE FROM tenant_grants", [], 403)
+    c.assert_processes_alive()
+
+
+def test_tenant_restore_and_transform(tenant_cluster):
+    c = tenant_cluster
+    base = _install_document_cluster(
+        c, 3, documents=True, delivery=True, recovery=True
+    )[0]
+    password = secrets.token_urlsafe(24)
+    grant, sql, command = _tenant_worker(
+        c, base, ["tenant_docs", "tenant_restore"], replication=True, password=password
+    )
+    transform = "TRANSFORM TENANT DOCUMENTS"
+    restore = "RESTORE TENANT DOCUMENTS"
+    keys = {"keys": [_native_key("t0", "a")]}
+    grant()
+    command(transform, keys, 403)
+    command(restore, {}, 403, table="tenant_restore")
+    caps = {
+        "native_jobs": True,
+        "restore_rows": True,
+        "export_rows": True,
+        "raw_changes": True,
+    }
+    grant(**caps)
+    command(transform, {"keys": [_native_key("t1", "a")]}, 403)
+    page = command(transform, keys)
+    assert page["documents"][0]["account"] == "t0"
+
+    def patch(image, value):
+        return {**keys, "observation": image["observation"], "patches": [value]}
+
+    command(transform, patch(page, {"account": "t1"}), 403)
+    sql("UPDATE tenant_docs SET label='concurrent'")
+    command(transform, patch(page, {"label": "old"}), 409)
+    latest = command(transform, keys)
+    grant(**caps)
+    command(transform, patch(latest, {"label": "old"}), 409)
+    assert sql("SELECT label FROM tenant_docs")["rows"] == [["concurrent"]]
+    observed = command(transform, keys)
+    assert (
+        command(transform, patch(observed, {"label": "source"}))["rows_affected"] == 1
+    )
+    options = {
+        "archive": "b" * 64,
+        "total": 1,
+        "tenant_id": "t0",
+        "tenant_column": "account",
+    }
+    command(restore, options, 403)
+    command(restore, {**options, "tenant_id": "t1"}, 403, table="tenant_restore")
+    target = command(restore, options, table="tenant_restore")
+    assert target["rows"] == 0
+    page = {
+        **options,
+        "after": 0,
+        "scope": target["scope"],
+        "inserts": {_native_key("t0", "a"): {"account": "t1", "label": "forbidden"}},
+    }
+    command(restore, page, 403, table="tenant_restore")
+    assert sql("SELECT label FROM tenant_restore")["rows"] == []
+    probe = os.getenv("ANTFLY_TENANT_SDK_PROBE")
+    if probe:
+        values = ",".join(
+            f"('{_native_key('t0', f'bulk{i}')}', 't0', 'bulk', '[1,0]')"
+            for i in range(129)
+        )
+        sql("INSERT INTO tenant_docs (_id,account,label,embedding) VALUES " + values)
+        subprocess.run(
+            [probe, "-test.run=^TestTenantNativeBackup$", "--", "tenant-backup", base],
+            input=password,
+            text=True,
+            check=True,
+            timeout=105,
+        )
+        assert sql("SELECT count(*) FROM tenant_restore")["rows"] == [["130"]]
+    else:
+        page["inserts"] = {_native_key("t0", "a"): observed["documents"][0]}
+        assert command(restore, page, table="tenant_restore")["rows"] == 1
+        command(restore, page, 409, table="tenant_restore")
     c.assert_processes_alive()
 
 
@@ -1273,6 +1447,80 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
         )
         assert page["responses"][0]["hits"]["hits"][0]["_source"] == {"label": "t1"}
     c.assert_processes_alive()
+
+
+def test_tenant_outage_observation(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 3)
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    group = next(
+        int(row["group_id"])
+        for row in c.metadata_snapshot(leader - 1)["ranges"]
+        if int(row["table_id"]) == c.table_ids["tenant_docs"]
+    )
+    owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
+
+    def lose():
+        _stop(c, True, leader - 1)
+        _stop(c, False, owner)
+
+    def rejoin():
+        c.restart_crashed_node(metadata=False, index=owner)
+        c.restart_crashed_node(metadata=True, index=leader - 1)
+
+    report = observe_outage(
+        endpoints,
+        leader - 1,
+        lambda tenant: _headers(tenant, "tenant_docs"),
+        minimum=5,
+        timeout=100,
+        max_interruption=45,
+        on_ready=lose,
+        on_confirmed=rejoin,
+    )
+    assert report["observed_offline_s"] >= 5
+    assert all(
+        count >= 2 for i, count in enumerate(report["during_checks"]) if i != leader - 1
+    )
+    assert c.metadata_stable_leader_id(timeout_s=30)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    c.assert_processes_alive()
+
+
+def test_outage_requires_transport_loss_and_exact_authorization(monkeypatch):
+    def check(*responses):
+        sequence = iter(responses)
+
+        def send(*args, **kwargs):
+            value = next(sequence)
+            if isinstance(value, Exception):
+                raise value
+            response = requests.Response()
+            response.status_code, data = value
+            response._content = json.dumps(data).encode()
+            return response
+
+        monkeypatch.setattr(requests.Session, "post", send)
+        return probe_outage_endpoint("https://test.invalid/db/v1", 0, lambda _: {})
+
+    allowed = (200, {"rows": [["t0", "t0"]]})
+    assert check(allowed, (403, {})) == "ok"
+    assert check(requests.ConnectionError()) == "offline"
+    assert check(allowed, requests.Timeout()) == "unavailable"
+    assert check((503, {})) == "unavailable"
+    assert check((409, {"code": "40001", "retryable": True})) == "unavailable"
+    with pytest.raises(requests.exceptions.SSLError):
+        check(requests.exceptions.SSLError())
+    for invalid in (
+        ((200, {"rows": [["t1", "t1"]]}),),
+        (allowed, allowed),
+        (allowed, (403, {"rows": []})),
+        ((503, {"rows": []}),),
+        ((500, {"code": "XX000"}),),
+    ):
+        with pytest.raises(RuntimeError):
+            check(*invalid)
 
 
 def test_capacity_physical_inventory():

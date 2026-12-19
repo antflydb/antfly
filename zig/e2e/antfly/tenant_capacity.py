@@ -236,6 +236,154 @@ def placement_report(endpoints, inventory):
     }
 
 
+def probe_outage_endpoint(endpoint, i, headers):
+    """An HTTP response proves that this ingress was reachable for this sample."""
+    statement = "SELECT tenant_id, label FROM tenant_docs ORDER BY label LIMIT 2"
+    reached = False
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            for tenant in ("t0", "ungranted"):
+                response = session.post(
+                    endpoint + "/sql",
+                    headers=headers(tenant),
+                    json={"statement": statement},
+                    allow_redirects=False,
+                    timeout=2,
+                )
+                reached = True
+                if response.status_code in (429, 503):
+                    if b'"rows"' in response.content:
+                        raise RuntimeError(
+                            f"endpoint {i} returned rows on a retryable error"
+                        )
+                    return "unavailable"
+                if response.status_code == 409:
+                    # Restart a read-only statement after a retryable
+                    # catalog or snapshot change during election.
+                    problem = response.json()
+                    if (
+                        problem.get("code") == "40001"
+                        and problem.get("retryable") is True
+                        and "rows" not in problem
+                    ):
+                        return "unavailable"
+                if tenant == "ungranted":
+                    if response.status_code != 403 or "rows" in response.json():
+                        raise RuntimeError(
+                            f"endpoint {i} failed negative authorization during failover, status {response.status_code}"
+                        )
+                elif response.status_code != 200 or response.json().get("rows") != [
+                    ["t0", "t0"]
+                ]:
+                    raise RuntimeError(
+                        f"endpoint {i} failed authorized read during failover, status {response.status_code}, code {response.json().get('code')}"
+                    )
+        return "ok"
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.ConnectionError, requests.Timeout):
+        return "unavailable" if reached else "offline"
+
+
+def observe_outage(
+    endpoints,
+    index,
+    headers,
+    *,
+    minimum=5,
+    timeout=300,
+    max_interruption=30,
+    on_ready=None,
+    on_confirmed=None,
+):
+    """Observe one externally induced outage. The CLI has no fault privileges.
+
+    Count only transport loss at the selected ingress. Require positive and
+    negative authorization decisions from every peer before, during and after
+    the outage. Only the disposable cluster fixture supplies lifecycle hooks.
+    """
+    if (
+        len(endpoints) < 3
+        or not 0 <= index < len(endpoints)
+        or any(
+            not math.isfinite(x) or x <= 0 for x in (minimum, timeout, max_interruption)
+        )
+        or timeout <= minimum
+    ):
+        raise ValueError("invalid outage shape or time budget")
+    started = time.monotonic()
+    deadline = started + timeout
+    last_ok = [started] * len(endpoints)
+    worst = [0.0] * len(endpoints)
+    during = [0] * len(endpoints)
+
+    def probe(i):
+        return probe_outage_endpoint(endpoints[i], i, headers)
+
+    ready = False
+    offline = None
+    confirmed = None
+    with ThreadPoolExecutor(max_workers=min(32, len(endpoints))) as pool:
+        while time.monotonic() < deadline:
+            status = list(pool.map(probe, range(len(endpoints))))
+            now = time.monotonic()
+            if now > deadline:
+                break
+            if not ready:
+                if all(r == "ok" for r in status):
+                    ready = True
+                    last_ok = [now] * len(status)
+                    print("tenant_outage_ready", index, flush=True)
+                    if on_ready:
+                        on_ready()
+                else:
+                    time.sleep(0.25)
+                continue
+            for i, result in enumerate(status):
+                if i != index:
+                    gap = now - last_ok[i]
+                    worst[i] = max(worst[i], gap)
+                    if gap > max_interruption:
+                        raise RuntimeError(
+                            f"endpoint {i} exceeded failover budget after {gap:.2f}s "
+                            f"with peer states {status} and completed checks {during}"
+                        )
+                if result == "ok":
+                    last_ok[i] = now
+            if status[index] == "offline" and confirmed is None:
+                if offline is None:
+                    offline = now
+                for i, result in enumerate(status):
+                    if result == "ok":
+                        during[i] += 1
+                if now - offline >= minimum and all(
+                    n >= 2 for i, n in enumerate(during) if i != index
+                ):
+                    confirmed = now
+                    print("tenant_outage_confirmed", index, flush=True)
+                    if on_confirmed:
+                        on_confirmed()
+            elif confirmed is None:
+                # A responding ingress, including HTTP 503, ends the sample.
+                offline = None
+                during = [0] * len(status)
+            elif all(r == "ok" for r in status):
+                report = {
+                    "endpoint": index,
+                    "observed_offline_s": confirmed - offline,
+                    "during_checks": during,
+                    "peer_max_probe_gap_s": worst,
+                    "all_healthy_after_confirmation_s": now - confirmed,
+                }
+                print("tenant_outage", json.dumps(report), flush=True)
+                return report
+            time.sleep(0.25)
+    raise RuntimeError(
+        "missing healthy baseline, sustained ingress loss or complete recovery"
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -250,6 +398,14 @@ def main():
         type=Path,
         help="JSON inventory of ingress and data replica host IDs",
     )
+    parser.add_argument(
+        "--observe-outage",
+        metavar="ENDPOINT",
+        help="observe transport loss and recovery on one of the supplied endpoints before load",
+    )
+    parser.add_argument("--min-offline-seconds", type=float, default=5)
+    parser.add_argument("--outage-timeout-seconds", type=float, default=300)
+    parser.add_argument("--max-peer-gap-seconds", type=float, default=30)
     parser.add_argument("--clients", type=int, default=6)
     parser.add_argument("--tenants", type=int, default=10000)
     parser.add_argument("--rounds", type=int, default=1)
@@ -306,6 +462,24 @@ def main():
         parser.error(
             "configure a dedicated benchmark issuer and ANTFLY_TENANT_CAPACITY_SECRET"
         )
+    if args.observe_outage:
+        if args.observe_outage not in args.endpoints or not args.placement:
+            parser.error(
+                "outage observation requires a listed endpoint and placement inventory"
+            )
+        try:
+            observe_outage(
+                args.endpoints,
+                args.endpoints.index(args.observe_outage),
+                lambda tenant: signed_headers(
+                    tenant, "tenant_docs", args.issuer, secret
+                ),
+                minimum=args.min_offline_seconds,
+                timeout=args.outage_timeout_seconds,
+                max_interruption=args.max_peer_gap_seconds,
+            )
+        except ValueError as error:
+            parser.error(str(error))
     report = measure(
         args.endpoints,
         args.tenants,

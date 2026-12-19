@@ -197,8 +197,12 @@ pub fn transform(x: docs.Access, attempt: Attempt, data: *docs.Batch) !void {
     const raw = instance.invoke(x.a, payload) catch return error.InvalidQueryRequest;
     try x.context.ensureActive();
     const result = std.json.parseFromSliceLeaky(struct { patches: []const std.json.Value }, x.a, raw, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;
-    if (result.patches.len != input.keys.len) return error.InvalidQueryRequest;
-    for (result.patches, data.inserts.object.values()) |patch, *doc| {
+    try applyPatches(x, data, result.patches);
+}
+
+pub fn applyPatches(x: docs.Access, data: *docs.Batch, patches: []const std.json.Value) !void {
+    if (patches.len != data.inserts.object.count()) return error.InvalidQueryRequest;
+    for (patches, data.inserts.object.values()) |patch, *doc| {
         if (patch != .object or patch.object.count() == 0) return error.InvalidQueryRequest;
         for (patch.object.keys(), patch.object.values()) |field, value| {
             if (field.len == 0 or field[0] == '_' or std.mem.eql(u8, field, x.entry.tenant_column)) return error.Forbidden;

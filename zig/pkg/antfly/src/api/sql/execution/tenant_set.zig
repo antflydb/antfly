@@ -153,14 +153,32 @@ const State = struct {
         const control = try grants.controlTable(a, x.server, x.context, x.server.tenantProfile().?.grants_table_id orelse return error.Forbidden);
         var tx = try docs.Control.init(x);
         for (self.sources.values()) |source| try tx.pin(a, source);
-        const proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, .sql_write) orelse return error.Forbidden;
+        const Request = local.api_distributed_txn_contract.TableCommitRequest;
+        var target: Request = .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates };
+        // Resolve relational UNIQUE owner claims through normal integrity
+        // preparation. The private grant is a predicate-only participant,
+        // never a primary mutation or a table available to the SQL binder.
+        var prepared: ?local.api_relational_integrity_commit.Prepared = null;
+        defer if (prepared) |*plan| plan.deinit();
+        if (table.storage_mode == .relational) {
+            prepared = try x.server.preparePublicCommitWithIntegrity(a, (&target)[0..1], x.context);
+            const parts = prepared.?.tables;
+            if (parts.len != 1 or !std.mem.eql(u8, parts[0].table_name, table.physical_name) or
+                parts[0].writes.len != writes.items.len or parts[0].deletes.len != data.deletes.len or
+                parts[0].row_policy_principal_proof.len == 0) return error.Forbidden;
+            target = parts[0];
+        } else {
+            target.row_policy_principal_proof = try x.server.rowPolicyWriteProofForPurpose(a, x.context, table.id, table.physical_name, "default", table.schema_version, .sql_write) orelse return error.Forbidden;
+            target.row_policy_database = "default";
+            target.row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s));
+        }
         try authorizeNative(self.adapter, x, self.route.op);
         try self.cuts.validate(self.adapter);
         try x.grant.recheck(try grants.capture(a, x.server, x.caller, x.context));
         try x.context.ensureActive();
         const writer = x.server.table_writes orelse return error.ReadUnavailable;
         const receipt = try writer.commitTransactionWithCancellation(a, &.{
-            .{ .table_name = table.physical_name, .schema_version = table.schema_version, .writes = writes.items, .deletes = data.deletes, .predicates = predicates, .row_policy_principal_proof = proof, .row_policy_database = "default", .row_policy_admitted_at_seconds = @intCast(@divFloor(x.server.internalAuthRealtimeNs(), std.time.ns_per_s)) },
+            target,
             .{ .table_name = control, .predicates = tx.guards.items },
         }, .write, x.context.cancellation) orelse return error.SqlMutationOutcomeUnknown;
         const commit = switch (receipt) {
@@ -189,12 +207,44 @@ fn authorizeNative(adapter: *Adapter, x: docs.Access, op: docs.Operation) !void 
     try @import("authorization_runtime.zig").authorize(adapter, x.a, table);
 }
 
+// Read the same pinned schema used to normalize new rows. Index-owned
+// declarations can enforce uniqueness too. Only a direct binary owner
+// component separates tenants. INCLUDE columns and expressions do not.
+fn checkNativeKeys(x: docs.Access) !void {
+    if (!x.entry.tenant_keys and !x.entry.allow_global_conflicts) return error.Forbidden;
+    if (x.table.storage_mode == .document) return;
+    var validator = try x.server.sql_schema_cache.pinValidator(x.server.sqlPlanCacheIo(), x.a, x.table.schema_json);
+    defer validator.deinit();
+    const schema = validator.validator().schema;
+    if (schema.version != x.table.schema_version) return error.CatalogGenerationChanged;
+    if (schema.foreign_keys) |refs| if (refs.value.len != 0) return error.Forbidden;
+    if (x.entry.allow_global_conflicts) return;
+    if (schema.unique_constraints) |defs| for (defs.value) |def| {
+        const owner = x.entry.tenant_column;
+        if (def.without_overlaps_column) |period| if (std.mem.eql(u8, period, owner)) return error.Forbidden;
+        var scoped = false;
+        if (def.keys) |keys| {
+            for (keys) |key| {
+                if (key.expression != null or key.collation != null) continue;
+                if (std.mem.eql(u8, key.column orelse "", owner)) scoped = true;
+            }
+        } else if (def.columns) |columns| {
+            for (columns) |column| if (std.mem.eql(u8, column, owner)) {
+                scoped = true;
+                break;
+            };
+        }
+        if (!scoped) return error.Forbidden;
+    };
+}
+
 pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, req: docs.Route) !docs.Response {
     if (x.table.has_triggers or x.table.has_incoming_foreign_keys or x.table.read_authority != null) return error.Forbidden;
     if (x.entry.native_sql_writes) {
         if (req.attempt != null) return error.Forbidden;
         if (x.table.sql_persistence) |persistence| if (persistence.kind != .permanent) return error.Forbidden;
         try authorizeNative(adapter, x, req.op);
+        try checkNativeKeys(x);
         for (x.table.columns) |column| if (column.sequence_default != null) return error.Forbidden;
     }
     var slot = try x.server.acquireSqlExecution(true);

@@ -40,10 +40,13 @@ type TenantExportCursor struct {
 // TenantExportPage maps tenant-prefixed keys to document images.
 // Only an empty page with Next == "" ends a scan.
 type TenantExportPage struct {
-	Scope string                     `json:"scope"`
-	Head  uint64                     `json:"head"`
-	Rows  map[string]json.RawMessage `json:"rows"`
-	Next  string                     `json:"next"`
+	TenantID     string                     `json:"tenant_id"`
+	TenantColumn string                     `json:"tenant_column"`
+	WholeTenant  bool                       `json:"whole_tenant"`
+	Scope        string                     `json:"scope"`
+	Head         uint64                     `json:"head"`
+	Rows         map[string]json.RawMessage `json:"rows"`
+	Next         string                     `json:"next"`
 }
 
 var errTenantDelivery = errors.New("inconsistent tenant delivery result")
@@ -181,6 +184,10 @@ func (c *AntflyClient) ReadTenantLog(ctx context.Context, table string, after *T
 	return &page, nil
 }
 
+func sameTenantCommit(first, next *TenantLogEntry) bool {
+	return first.First == next.First && first.Last == next.Last && first.Generation == next.Generation && first.Epoch == next.Epoch && first.Schema == next.Schema
+}
+
 // FollowTenantLog groups fragments into one callback per commit. Persist
 // the supplied checkpoint atomically with the received changes before returning
 // nil. Resume with the last persisted checkpoint after a delivery error.
@@ -209,7 +216,7 @@ func (c *AntflyClient) FollowTenantLog(ctx context.Context, table string, cursor
 			}
 			continue
 		}
-		if len(pending) == 0 && entry.First != entry.Sequence || len(pending) != 0 && (pending[0].First != entry.First || pending[0].Last != entry.Last) {
+		if len(pending) == 0 && entry.First != entry.Sequence || len(pending) != 0 && !sameTenantCommit(&pending[0], entry) {
 			return errTenantDelivery
 		}
 		pending = append(pending, *entry)

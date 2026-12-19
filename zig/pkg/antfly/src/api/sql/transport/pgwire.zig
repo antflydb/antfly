@@ -1589,8 +1589,9 @@ pub const Adapter = struct {
         return self.native_replication orelse self.server.cfg.pgwire_replication;
     }
 
-    // Expose only one-shot plans. In particular no replication, COPY,
-    // native stream or session callbacks may bypass Job's tenant admission.
+    // All data goes through Job's tenant admission, including SELECTs in
+    // read-only transactions and the materialization of buffered cursors.
+    // Replication, COPY and native streaming callbacks remain unavailable.
     const tenant_backend: wire.Backend.VTable = .{
         .native_parameters = true,
         .authenticate = authenticate,
@@ -1598,7 +1599,14 @@ pub const Adapter = struct {
         .describe = describe,
         .same_binding_targets = sameBindingTargets,
         .execute = execute,
+        .fail_transaction = failTransaction,
         .disconnect = disconnect,
+        // Renewable identities must reserve and settle a receipt for
+        // transaction completion, even when the transaction read no rows.
+        .completion_safe = completionSafe,
+        .pin_completion = pinCompletion,
+        .reserve_completion = reserveCompletion,
+        .completion_ready = completionReady,
     };
 
     const sql_backend: wire.Backend.VTable = .{
@@ -3378,6 +3386,12 @@ const Credential = struct {
     trusted_expires: i64 = 0,
     trusted_revision: u64 = 1,
     tenant_session: ?usermgr.row_policy_authority.tenant_scope.Session = null,
+    // Socket-owned values only. Never retain statement-arena grant slices.
+    tenant_transaction: ?struct {
+        version: u64,
+        digest: [32]u8,
+        revision: ReadRevision,
+    } = null,
     session_cleanup_complete: bool = true,
     imported_snapshot: ?ImportedSnapshot = null,
     transaction_guard: ?@import("../../transactions.zig").Mutation = null,
@@ -3898,7 +3912,7 @@ const Job = struct {
         const profile = self.adapter.server.tenantProfile();
         if (profile) |config| {
             if (!config.pgwire_reads or (self.kind != .execute and self.kind != .describe) or
-                self.request.session_id != null or self.request.copy_input or
+                (!config.pgwire_sessions and self.request.session_id != null) or self.request.copy_input or
                 !std.mem.eql(u8, self.request.database orelse "default", "default") or
                 !std.mem.eql(u8, self.request.namespace orelse "public", "public")) return error.Forbidden;
         }
@@ -3977,7 +3991,25 @@ const Job = struct {
             effective.uses_advisory = effective.uses_advisory or source.uses_advisory;
         };
         const compiled = &effective;
-        if (profile != null and (compiled.statement != .select or compiled.requiresWriteAdmission())) return error.Forbidden;
+        if (profile) |config| {
+            if (self.request.session_id) |encoded| {
+                const id = try @import("../../distributed_txn.zig").parseTxnIdHex(encoded);
+                _ = try self.credential.transactionGuard(id);
+                if (self.credential.tenant_transaction == null) return error.Forbidden;
+            }
+            switch (effective.statement) {
+                .select => if (compiled.requiresWriteAdmission() or compiled.uses_sequences or compiled.uses_advisory) return error.Forbidden,
+                .begin => |*options| {
+                    if (!config.pgwire_sessions or self.request.session_id != null or
+                        options.isolation != .read_committed or (options.mode_specified and options.mode != .read_only) or
+                        (options.deferrable orelse false)) return error.Forbidden;
+                    // A plain BEGIN inherits this listener's read-only default.
+                    options.mode = .read_only;
+                },
+                .commit, .rollback => if (!config.pgwire_sessions or self.request.session_id == null) return error.Forbidden,
+                else => return error.Forbidden,
+            }
+        }
         if (self.request.capture_cursor_authority == .require_select and compiled.statement != .select) return error.UnsupportedSqlExecution;
         const write = self.kind == .execute and compiled.requiresWriteAdmission();
         const server = self.adapter.server;
@@ -4000,9 +4032,17 @@ const Job = struct {
         defer if (cluster_slot) |slot| slot.release() catch {};
         const grant: ?tenant_grants.Cut = if (profile) |config| blk: {
             if (!server.tenantTraffic(identity) or identity.?.tenant_session.len == 0) return error.Forbidden;
+            // A bound rollback only releases resources. It must remain
+            // possible after withdrawal or exhaustion of a tenant quota.
+            if (compiled.statement == .rollback) break :blk null;
             const tenant = try usermgr.row_policy_authority.tenant_scope.selected(self.alloc, identity.?.metadata_json) orelse return error.Forbidden;
             local_slot = try server.tenant_admission.acquire(server.owner_alloc, tenant, config.max_concurrent_requests);
             const before = try tenant_grants.capture(self.alloc, server, identity.?, context);
+            if (self.request.session_id != null) {
+                const pin = self.credential.tenant_transaction orelse return error.Forbidden;
+                if (pin.version != before.version or !std.meta.eql(pin.digest, before.grant_digest orelse return error.Forbidden) or
+                    !std.meta.eql(pin.revision, self.credential.readRevision())) return error.Forbidden;
+            }
             cluster_slot = try tenant_quota.Lease.acquire(self.alloc, server, identity.?, context);
             if (cluster_slot) |slot| context.deadline_ns = @min(context.deadline_ns orelse slot.deadline, slot.deadline);
             break :blk before;
@@ -4172,7 +4212,7 @@ const Job = struct {
             self.description = .{
                 .is_select = compiled.statement == .select,
                 .stamp = if (probe.sampled and probe.catalog == null) null else .{ .catalog = probe.catalog, .authority = authority_revision, .reusable = !compiled.uses_current_setting and !describe_freeze },
-                .cursor_readable = compiled.statement == .select and profile == null,
+                .cursor_readable = compiled.statement == .select and (profile == null or profile.?.pgwire_sessions),
                 .copy_out = if (compiled.statement == .copy_to and compiled.statement.copy_to.target == null) try compiled.statement.copy_to.options.clone(self.alloc) else null,
                 .copy_in = if (copy_columns != null and compiled.statement.copy_from.target == null) .{ .freeze_admitted = describe_freeze and self.request.copy_freeze_admission, .source_statement = if (compiled.statement.copy_from.predicate != null or describe_freeze) try self.alloc.dupe(u8, self.request.statement) else null, .table = try cloneName(self.alloc, compiled.statement.copy_from.table), .columns = copy_columns.?, .options = try compiled.statement.copy_from.options.clone(self.alloc) } else null,
                 .columns = if (@import("../copy/server.zig").target(compiled.statement) != null) &.{} else columns,
@@ -4210,7 +4250,18 @@ const Job = struct {
         defer if (!transferred) result.deinit();
         if (native_adapter.result_session_id != null) {
             self.credential.transaction_guard = native_adapter.admitted_mutation orelse return error.SessionLeaseLost;
-        } else self.credential.transaction_guard = null;
+            if (profile != null and compiled.statement == .begin) {
+                const before = grant orelse return error.Forbidden;
+                self.credential.tenant_transaction = .{
+                    .version = before.version,
+                    .digest = before.grant_digest orelse return error.Forbidden,
+                    .revision = self.credential.readRevision(),
+                };
+            }
+        } else {
+            self.credential.transaction_guard = null;
+            self.credential.tenant_transaction = null;
+        }
         if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = @fromBackingInt(@backingInt(native_adapter.transaction_status));
         errdefer if (native_adapter.result_session_id) |id| {
             _ = command_scope.failed(identity, null) catch true;

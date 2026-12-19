@@ -35,8 +35,8 @@ const Context = local.api_operation.RequestContext;
 const Table = local.sql_catalog.Table;
 
 pub const sql_mutation_limit = (local.sql_runtime.Limits{}).mutation_rows;
-const event_keys = 128;
-pub const Operation = enum { lookup, scan, query, batch, search, changes, export_page, raw_changes, insert, update, delete, reindex, transform, submit_job, job_status, cancel_job, sync_replica, cutover };
+const event_keys = log.event_keys;
+pub const Operation = enum { lookup, scan, query, batch, search, changes, export_page, restore, native_job, raw_changes, insert, update, delete, reindex, transform, submit_job, job_status, cancel_job, sync_replica, cutover };
 pub const Route = struct {
     op: Operation,
     table: S,
@@ -49,7 +49,7 @@ pub const Route = struct {
     source_streams: []const Stream = &.{},
     pub fn maintenance(self: Route) bool {
         return switch (self.op) {
-            .export_page, .raw_changes, .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => true,
+            .restore, .native_job, .export_page, .raw_changes, .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => true,
             else => false,
         };
     }
@@ -189,7 +189,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
                 try access.scan(try input.scanBody(a), true);
             break :blk .{ .body = try engine.run(a, rows, input, tenant, bounds.from, entry.tenant_column, name, active) };
         },
-        .batch, .insert, .update, .delete, .reindex, .transform => try mutate(access, &cuts, &adapter, req, body),
+        .batch, .insert, .update, .delete, .reindex, .transform, .restore, .native_job => try mutate(access, &cuts, &adapter, req, body),
         .changes => try changes(access, body),
         .export_page, .raw_changes => try delivery.read(access, &cuts, req.op, body),
         .submit_job, .job_status, .cancel_job, .sync_replica, .cutover => try mutate(access, &cuts, &adapter, req, body),
@@ -254,7 +254,7 @@ pub const Stream = struct {
     }
 };
 
-const Predicate = local.storage_db_types.TransactionVersionPredicate;
+pub const Predicate = local.storage_db_types.TransactionVersionPredicate;
 pub const Batch = struct { inserts: Json = .{ .object = .empty }, deletes: []const S = &.{}, sync_level: enum { write } = .write };
 
 fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch {
@@ -286,6 +286,16 @@ fn pointMutation(x: Access, req: Route, body: S, guard: *Predicate) !?Batch {
     return data;
 }
 
+pub fn loadGuarded(x: Access, table: S, keys: []const S, observed: []Predicate) !Batch {
+    var items: Batch = .{};
+    for (keys, observed) |key, *guard| {
+        if (items.inserts.object.contains(key)) return error.InvalidQueryRequest;
+        const item = (try pointMutation(x, .{ .op = .reindex, .table = table, .key = key }, "{}", guard)) orelse return error.Forbidden;
+        try items.inserts.object.put(x.a, key, item.inserts.object.get(key).?);
+    }
+    return items;
+}
+
 fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, req: Route, body: S) !Response {
     const name = (x.table.scope orelse return error.Forbidden).name;
     if (x.entry.native_sql_writes and req.sqlWrite()) {
@@ -297,6 +307,8 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
     if (!x.entry.document_writes or x.filter != null or x.caller.gateway_policy != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
     if (req.attempt) |attempt| try attempt.check(x);
     switch (req.op) {
+        .restore => return delivery.restore(x, cuts, adapter, req, body),
+        .native_job => return delivery.nativeJob(x, cuts, adapter, req, body),
         .submit_job, .job_status, .cancel_job => return jobs.command(x, adapter, req, body),
         .sync_replica, .cutover => return @import("tenant_replica.zig").advance(x, cuts, adapter, req, body),
         else => {},
@@ -322,12 +334,7 @@ fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, r
         if (keys.len == 0 or keys.len > 128) return error.InvalidQueryRequest;
         const observed = try x.a.alloc(Predicate, keys.len);
         guards = observed;
-        var items: Batch = .{};
-        for (keys, observed) |key, *guard| {
-            if (items.inserts.object.contains(key)) return error.InvalidQueryRequest;
-            const item = (try pointMutation(x, .{ .op = .reindex, .table = req.table, .key = key }, "{}", guard)) orelse return error.Forbidden;
-            try items.inserts.object.put(x.a, key, item.inserts.object.get(key).?);
-        }
+        var items = try loadGuarded(x, req.table, keys, observed);
         if (req.op == .transform) try jobs.transform(x, req.attempt.?, &items);
         break :blk items;
     } else std.json.parseFromSliceLeaky(Batch, x.a, body, .{ .parse_numbers = false }) catch return error.InvalidQueryRequest;

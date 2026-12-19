@@ -53,10 +53,19 @@ and policy tables private, including on other listeners and older nodes.
 A listener requires `pgwire_reads` and an explicit grants table. Its backend
 exposes authenticated Describe and Execute for one-shot SELECT statements in
 `default.public`. Both acquire tenant capacity, read the grant, record policy
-generations while binding and validate both before returning. The listener
-has no replication, native streaming, COPY, SQL cursor or transaction
-callbacks. The configuration rejects replication publication and spool
-settings. Ordinary deployment defaults are unchanged.
+generations while binding and validate both before returning. The configuration
+rejects replication publication and spool settings. The listener exposes no
+replication, native streaming or COPY callbacks.
+
+`pgwire_sessions` additionally permits read-only READ COMMITTED blocks
+and buffered SELECT cursors. A bare BEGIN selects read-only mode. Reject
+explicit read-write requests, other isolation levels, deferrable transactions,
+advisory locks and sequences. The connection retains the native transaction
+guard, grant version and digest and local authorization revision. Each command
+checks the session ID, principal and grant incarnation. A bound rollback can
+release resources after a withdrawal. Commit uses the ordinary completion
+receipt path for renewable credentials. Each SELECT still takes its own
+snapshot and rechecks policies at release.
 
 Prepared plans cache syntax. Executing a bound statement reauthenticates its
 authority at execution time. A buffered portal retains its original grant
@@ -106,7 +115,7 @@ a current private grant. Only local, unfiltered credentials qualify.
 Resolve and verify the physical target and all input relations before
 scanning. The target must have an active mandatory tenant predicate.
 Reject views, external sources, temporary and unlogged relations, triggers,
-sequence defaults and incoming foreign key actions. Preserve normalized
+sequence defaults and foreign keys in either direction. Preserve normalized
 SQL values, null handling and version predicates. Check the new owner
 column. Commit the row mutations, signed owner requirements, predicates on
 any managed join streams and the grant condition in one transaction.
@@ -114,11 +123,21 @@ Before releasing RETURNING results, validate the active policy generation
 and current grant again. Native tables have no document dispatcher stream.
 Other applications writing directly cannot participate in stream fencing.
 
-The key space and unique constraints of a native table remain shared.
-Use tenant-qualified identifiers and constraints where conflicts must be
-tenant-local. With existing global keys a uniqueness conflict can reveal
-that a candidate value is occupied. Keep this mode off when the application
-requires tenant-private uniqueness and the schema cannot provide it.
+Require `tenant_keys` for isolated writes. Bound scans on both storage
+modes and reject foreign point keys independently of occupancy. Validate
+each unique constraint and index in the pinned relational schema before
+a write. It needs a direct, uncollated owner component. INCLUDE columns,
+periods and expressions cannot supply that component. Prepare uniqueness
+claims through the normal relational integrity coordinator. Reject any
+expansion beyond the intended target. Add the private grant and source
+stream predicates to the prepared transaction without granting the SQL
+binder access to the control table.
+
+Operators retaining global keys must explicitly select
+`tenant_keys: false` and `allow_global_conflicts: true`. An occupied key
+can be observable through a conflict in that mode. Migrate keys and
+constraints before enabling strict isolation. A configuration with neither
+choice fails startup.
 
 ### Document mutations and invalidations
 
@@ -240,6 +259,38 @@ the output. On scope change or a missing fragment bootstrap afresh.
 The log excludes other tenants, internal records, operator changes and
 physical WAL. Physical replication remains a trusted cluster operation.
 
+### Tenant backup and recovery
+
+The Go SDK builds a versioned in-memory archive only from a whole-tenant
+snapshot. It stores the tenant, owner column, source table, physical keys,
+document images and logical cursor. The checksum covers the serialized
+snapshot, including the cursor. Validate the archive and the owner on
+every image before use. Store archives under independent access and
+integrity controls. A checksum alone cannot authenticate an archive.
+
+Incremental backup uses the first log response's head as a fixed upper
+bound. Consume every fragment in order, requiring a consistent commit
+range, policy generation, catalog epoch and schema within a transaction.
+Return the new archive only after applying complete commits, including
+tombstones. A gap or scope change requires a fresh snapshot.
+
+`RESTORE TENANT DOCUMENTS` requires `restore_rows` on the managed target
+and private grant, a local unfiltered writer, whole-tenant visibility and
+a durable stream. The initial probe requires an empty tenant and no
+stream head. The first successful page pins the archive ID, row count
+and destination scope in `c1/<table-id>/t/<tenant>/restore`. Each page
+checks the previous checkpoint, last sorted key, stream head, target
+absence and current grant. At most 128 inserts fit in a single event.
+Commit the rows, index changes, stream and checkpoint together. After a
+lost response the SDK reads progress and continues from the first missing
+key. A new grant, policy, archive or intervening write stops the operation.
+
+Pages become visible individually. Keep the destination inaccessible
+to consumers until verified. This protocol provides no atomic table
+swap. Provision schema and access controls separately. Physical files,
+cluster state and recovery of the private control table remain under
+operator control.
+
 ### Server-managed SQL, index and replica jobs
 
 With `server_jobs` and `durable_changes` a local unfiltered writer can
@@ -302,6 +353,22 @@ quotas bound different resources. The Wasmtime compiler uses native
 transient allocations. Guest memory limits do not bound process RSS.
 Use trusted, maintained runtime libraries and leave this capability off
 where the deployment requires a separate process for each tenant's code.
+
+### Native worker transforms
+
+With `native_jobs` enabled on the table and grant, an unfiltered local
+writer can request up to 16 authorized inputs. `TRANSFORM TENANT DOCUMENTS`
+returns the images and an observation derived from the grant and policy
+scope, stream position and ordered primary versions and digests. On
+submission reload the inputs and recompute the observation. A mismatch
+rejects the work. Apply the same scalar patch validation as Wasm, then
+commit under row, grant and stream predicates. The observation conveys
+no permissions. External effects are outside this transaction.
+
+The Go worker can invoke an operator-installed executable with bounded
+output, a timeout and an empty environment. Only images cross stdin and
+patches return on stdout. The worker must provide process isolation.
+The server accepts no tenant-supplied executable or file path.
 
 ### Retrieval and indexes
 
@@ -422,6 +489,10 @@ existing policies. Install a PUBLIC restrictive ALL policy with
 `USING (true) WITH CHECK (false)` to block inserts and updates, then a
 restrictive DELETE policy with `USING (false)`. Wait for each publication.
 The first policy leaves reads unchanged and the second applies only to deletes.
+After each DDL submission the SDK waits through `installing` and verifies
+the expected successor state on the same table. Reconcile a lost reply by
+inspecting that state. Return an unresolved catalog receipt or permission
+failure to the caller. Never infer a missing image from a publication error.
 A protected source can start with `Begin` followed by `FenceAndSeal`.
 The fenced pass refuses to overwrite existing destination keys beyond the
 copied prefix.
@@ -617,6 +688,37 @@ for the other 24,999 tenants increased by 7.3% in this pair of passes.
 The driver accepts up to 100,000 tenants. This run measured 25,000 with
 one row per tenant. Physical host loss, network partitions and sustained
 production capacity still require separate tests.
+
+### Sustained local baseline and outage checks
+
+At [`d870489404`](https://github.com/antflydb/antfly/commit/d870489404a77a6f740cee1f7e801a2d18234a5a),
+six clients queried 10,000 tenants across three metadata and three data
+processes on one Apple M4 Max with 36 GiB. Builds and tests shared the
+machine. A minimum duration of 900 seconds completed four paired rounds
+in 1,075.1 seconds of measured passes. All 120,000 results matched the
+requested tenant with zero retries. Each pair contains 10,000 uniform and
+20,000 skewed reads. The p99 columns exclude `t0` in both passes.
+
+| Round | Uniform reads/s | Skewed reads/s | Uniform p99 | Skewed p99 | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 115.6 | 112.0 | 104.0 ms | 128.8 ms | 1.24 |
+| 2 | 111.4 | 113.5 | 112.3 ms | 113.5 ms | 1.01 |
+| 3 | 107.3 | 110.0 | 129.9 ms | 119.0 ms | 0.92 |
+| 4 | 111.8 | 111.2 | 112.8 ms | 113.0 ms | 1.00 |
+
+The [outage observer](../reference/auth.md#replicated-tenant-capacity)
+checks a healthy baseline, loss of one ingress, continued positive and
+negative authorization decisions at each peer, and recovery. The loopback
+fixture stops the metadata leader and document leader together.
+A stopped store can appear healthy until its lease expires. When two
+stores report local leadership of the same group, both single and batched
+routing prefer the higher Raft term before considering document counts,
+disk size or timestamps. Every read still requires owner admission. Losing
+a peer during an HTTP tenant SELECT can return a retryable 503 while
+Antfly still holds the full response for validation. Mutation outcomes
+retain their original classification. The observer treats availability
+errors as gaps, never as successful checks or proof of a physical outage.
+The deployment operator controls the fault and verifies placement.
 
 ## Design references
 

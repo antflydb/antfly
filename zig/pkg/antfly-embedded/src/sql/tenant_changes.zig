@@ -18,6 +18,40 @@
 const std = @import("std");
 const S = []const u8;
 pub const slots = 256;
+pub const event_keys = 128;
+
+/// Each insert-only restore page fits in one change event. The caller
+/// conditions publication on the same control record, grant and stream.
+pub const RestoreProgress = struct {
+    archive: S,
+    scope: S,
+    total: u64,
+    rows: u64 = 0,
+    head: u64 = 0,
+    last: S = "",
+
+    pub fn validate(self: RestoreProgress, archive: S, stamp: S, total: u64, head: u64) !void {
+        if (!std.mem.eql(u8, self.archive, archive) or !std.mem.eql(u8, self.scope, stamp) or
+            self.total != total or self.rows > total or self.head != head or
+            self.head > self.rows or (self.rows == 0) != (self.last.len == 0) or
+            self.head < self.rows / event_keys + @as(u64, @intFromBool(self.rows % event_keys != 0)))
+            return error.VersionConflict;
+    }
+
+    pub fn advance(self: RestoreProgress, stamp: S, after: ?u64, keys: []const S) !RestoreProgress {
+        if (after != self.rows or !std.mem.eql(u8, self.scope, stamp)) return error.VersionConflict;
+        if (keys.len == 0 or keys.len > event_keys or self.rows > self.total or keys.len > self.total - self.rows)
+            return error.InvalidQueryRequest;
+        var next = self;
+        for (keys) |key| {
+            if (!std.mem.lessThan(u8, next.last, key)) return error.InvalidQueryRequest;
+            next.last = key;
+        }
+        next.head = std.math.add(u64, self.head, 1) catch return error.SqlProgramLimitExceeded;
+        next.rows += keys.len;
+        return next;
+    }
+};
 
 pub const Head = struct {
     sequence: u64 = 0,
@@ -68,6 +102,24 @@ pub const Ack = struct {
         if (!std.mem.eql(u8, self.scope, stamp) or pos != self.from or self.through <= pos or self.through > last or self.through - pos > 32) return error.VersionConflict;
     }
 };
+
+test "restore requires consecutive sorted insert pages and the original destination scope" {
+    const start = RestoreProgress{ .archive = "archive", .scope = "scope", .total = 130 };
+    const page = try start.advance("scope", 0, &.{ "a", "b" });
+    try page.validate("archive", "scope", 130, 1);
+    try std.testing.expectEqual(@as(u64, 2), page.rows);
+    try std.testing.expectError(error.VersionConflict, page.validate("other", "scope", 130, 1));
+    try std.testing.expectError(error.VersionConflict, page.validate("archive", "scope", 131, 1));
+    try std.testing.expectError(error.VersionConflict, page.validate("archive", "scope", 130, 2));
+    try std.testing.expectError(error.VersionConflict, page.advance("new-scope", 2, &.{"c"}));
+    try std.testing.expectError(error.VersionConflict, page.advance("scope", 0, &.{"c"}));
+    try std.testing.expectError(error.InvalidQueryRequest, page.advance("scope", 2, &.{}));
+    try std.testing.expectError(error.InvalidQueryRequest, page.advance("scope", 2, &.{"b"}));
+    try std.testing.expectError(error.InvalidQueryRequest, page.advance("scope", 2, &.{ "d", "c" }));
+    try std.testing.expectError(error.InvalidQueryRequest, page.advance("scope", 2, &.{ "d", "d" }));
+    const impossible = RestoreProgress{ .archive = "archive", .scope = "scope", .total = 130, .rows = 129, .head = 1, .last = "z" };
+    try std.testing.expectError(error.VersionConflict, impossible.validate("archive", "scope", 130, 1));
+}
 
 test "upgrade freezes ring horizon while the durable stream wraps repeatedly" {
     var region = std.heap.ArenaAllocator.init(std.testing.allocator);

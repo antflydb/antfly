@@ -430,6 +430,24 @@ func (m *TenantMigration) SourceFence(ctx context.Context) (string, error) {
 	}
 }
 
+// A submitted policy change must be observed on the original physical
+// table before the next step. A transport error can follow a successful
+// publication. Never submit the same DDL twice to resolve uncertainty.
+func fenceAdvanced(from, to string) bool {
+	switch from {
+	case "unprotected":
+		return to == "staged"
+	case "staged":
+		return to == "fenced" || to == "filtered_fenced"
+	case "protected":
+		return to == "changes_blocked"
+	case "changes_blocked":
+		return to == "fenced" || to == "filtered_fenced"
+	default:
+		return false
+	}
+}
+
 // FenceAndSeal makes the *entire* source read-only, including keys outside
 // the manifest. Existing active policies stay in place. On a protected
 // source, Begin can be followed immediately by FenceAndSeal.
@@ -442,10 +460,21 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 		return s, err
 	}
 	source := `"` + m.spec.Source + `"`
+	var issuedFrom string
+	var submitErr error
 	for {
 		status, err := m.SourceFence(ctx)
 		if err != nil {
-			return s, err
+			return s, errors.Join(submitErr, err)
+		}
+		if issuedFrom != "" && status != "installing" {
+			if !fenceAdvanced(issuedFrom, status) {
+				if submitErr != nil {
+					return s, submitErr
+				}
+				return s, fmt.Errorf("unexpected source fence transition from %s to %s", issuedFrom, status)
+			}
+			issuedFrom, submitErr = "", nil
 		}
 		if s.Sealed {
 			if status != "fenced" && status != "filtered_fenced" {
@@ -466,7 +495,7 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 		case "installing":
 			select {
 			case <-ctx.Done():
-				return s, ctx.Err()
+				return s, errors.Join(submitErr, ctx.Err())
 			case <-time.After(100 * time.Millisecond):
 			}
 			continue
@@ -491,8 +520,11 @@ func (m *TenantMigration) FenceAndSeal(ctx context.Context) (TenantMigrationProg
 		default:
 			return s, errors.New("unrecognized source fence")
 		}
-		if _, err = m.client.ExecuteSQL(ctx, SQLRequest{Statement: ddl}); err != nil {
-			return s, err
+		issuedFrom = status
+		_, submitErr = m.client.ExecuteSQL(ctx, SQLRequest{Statement: ddl})
+		var failure *SQLExecutionError
+		if errors.As(submitErr, &failure) && (failure.CatalogReceipt != nil || failure.Diagnostic.Code == "42501") {
+			return s, submitErr
 		}
 	}
 }

@@ -39,6 +39,10 @@ type TenantGrant struct {
 	ExportRows bool `json:"export_rows,omitempty"`
 	RawChanges bool `json:"raw_changes,omitempty"`
 	WasmJobs   bool `json:"wasm_jobs,omitempty"`
+	// RestoreRows permits insert-only restoration on a new destination.
+	RestoreRows bool `json:"restore_rows,omitempty"`
+	// NativeJobs permits a caller-hosted transform with guarded publication.
+	NativeJobs bool `json:"native_jobs,omitempty"`
 	// Both fields are required for a contribution-scoped publication.
 	AccessDigest  string             `json:"access_digest,omitempty"`
 	AccessExpires int64              `json:"access_expires,omitempty"`

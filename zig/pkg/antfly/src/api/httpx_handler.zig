@@ -1667,6 +1667,8 @@ pub const AntflyApiHandler = struct {
                     .search => "retrieval",
                     .changes => "changes",
                     .export_page => "export",
+                    .native_job => "transform",
+                    .restore => "restore",
                     .raw_changes => "tenant_log",
                     .sync_replica, .cutover => "replica",
                     else => "job",
@@ -10231,6 +10233,8 @@ pub const AntflyApiHandler = struct {
         const reindex = std.mem.eql(u8, request.statement orelse "", "INDEX TENANT DOCUMENTS $1 ON $2");
         const work = std.StaticStringMap(tenant_docs.Operation).initComptime(.{
             .{ "EXPORT TENANT DOCUMENTS $1 ON $2", .export_page },
+            .{ "TRANSFORM TENANT DOCUMENTS $1 ON $2", .native_job },
+            .{ "RESTORE TENANT DOCUMENTS $1 ON $2", .restore },
             .{ "READ TENANT LOG $1 ON $2", .raw_changes },
             .{ "SUBMIT TENANT JOB $1 ON $2", .submit_job },
             .{ "TENANT JOB STATUS $1 ON $2", .job_status },
@@ -10239,7 +10243,8 @@ pub const AntflyApiHandler = struct {
             .{ "CUTOVER TENANT REPLICA $1 ON $2", .cutover },
         }).get(request.statement orelse "");
         if (work != null or reindex or std.mem.eql(u8, request.statement orelse "", docs.search_statement) or std.mem.eql(u8, request.statement orelse "", docs.changes_statement)) {
-            if (tenant_lease == null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > 65536) return jsonErrorResponse(ctx, 403, "tenant statement requires the default scope");
+            const cap: usize = if (work == .restore or work == .native_job) 2 << 20 else 65536;
+            if (tenant_lease == null or request.database != null or request.namespace != null or request.limit != null or request.read_requirements != null or body.len > cap) return jsonErrorResponse(ctx, 403, "tenant statement requires the default scope");
             const params = request.parameters orelse return jsonErrorResponse(ctx, 400, "missing tenant parameters");
             if (params.len != 2) return jsonErrorResponse(ctx, 400, "invalid tenant parameters");
             const table = tenant_policy.identifier(params[1]) catch return jsonErrorResponse(ctx, 400, "invalid tenant table");
@@ -10440,7 +10445,14 @@ pub const AntflyApiHandler = struct {
         defer if (job.prepared_response) |encoded| job.prepared_response_budget.allocator().free(encoded);
         defer if (job.encoded_read) |encoded| job.prepared_response_budget.allocator().free(encoded);
         completion.unknown = job.observation_unavailable;
-        if (job.failure) |err| {
+        if (job.failure) |failure| {
+            // A tenant SELECT is fully buffered until the final grant and
+            // policy reads succeed. Losing a leader anywhere in that window
+            // can safely restart the entire read. Never reclassify a write.
+            const err = if (tenant_lease != null and job.execution_entered and !job.is_write)
+                sql_execution.statementReadAdmissionError(job.adapter.context, failure)
+            else
+                failure;
             if (err == error.TenantOverloaded or err == error.TenantQuotaUnavailable) {
                 try ctx.setHeader("Retry-After", "1");
                 return ctx.status(if (err == error.TenantOverloaded) 429 else 503).json(sql_wire.SQLDiagnostic{ .code = "53300", .message = "tenant capacity unavailable", .retryable = true });

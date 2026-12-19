@@ -30,6 +30,8 @@ pub const Profile = struct {
     /// pinned independently of classifications and cannot be tenant-readable.
     grants_table_id: ?u64 = null,
     pgwire_reads: bool = false,
+    /// Permit credential-bound read-only blocks and buffered SELECT cursors.
+    pgwire_sessions: bool = false,
     tables: []const Table,
 
     pub const ExternalACL = struct {
@@ -112,9 +114,14 @@ pub const Profile = struct {
         server_jobs: bool = false,
         /// SQL-only RLS tables with native keys and no document dispatcher.
         native_sql_writes: bool = false,
+        /// Explicit compatibility mode for old tables where an occupied
+        /// key can be observable through a uniqueness conflict.
+        allow_global_conflicts: bool = false,
         export_rows: bool = false,
         raw_changes: bool = false,
         wasm_jobs: bool = false,
+        restore_rows: bool = false,
+        native_jobs: bool = false,
         replica_source: ?u64 = null,
         /// A local credential selected by the operator for this source/destination pair.
         replica_principal: ?[]const u8 = null,
@@ -136,6 +143,7 @@ pub const Profile = struct {
     };
 
     pub fn validate(self: Profile) !void {
+        if (self.pgwire_sessions and !self.pgwire_reads) return error.InvalidConfig;
         if (self.pgwire_reads and self.grants_table_id == null) return error.InvalidConfig;
         if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
         if (self.external_acl) |acl| {
@@ -154,8 +162,12 @@ pub const Profile = struct {
             if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
             if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
             if (entry.native_sql_writes and (self.grants_table_id == null or entry.document_api or entry.shared_reference or entry.audience_scoped)) return error.InvalidConfig;
+            if (entry.allow_global_conflicts and (!entry.native_sql_writes or entry.tenant_keys)) return error.InvalidConfig;
+            if (entry.native_sql_writes and !entry.tenant_keys and !entry.allow_global_conflicts) return error.InvalidConfig;
             if (entry.export_rows and !entry.document_writes) return error.InvalidConfig;
             if (entry.raw_changes and !entry.durable_changes) return error.InvalidConfig;
+            if (entry.restore_rows and (!entry.durable_changes or entry.replica_source != null)) return error.InvalidConfig;
+            if (entry.native_jobs and !entry.document_writes) return error.InvalidConfig;
             if (entry.wasm_jobs and !entry.server_jobs) return error.InvalidConfig;
             if (entry.server_jobs and !entry.durable_changes) return error.InvalidConfig;
             if (entry.replica_principal) |principal| {
@@ -432,18 +444,33 @@ test "native SQL, snapshot, log and executable job capabilities are independent 
     entry.native_sql_writes = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     profile.grants_table_id = 11;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.allow_global_conflicts = true;
     try profile.validate();
     entry.tenant_keys = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.allow_global_conflicts = false;
+    try profile.validate();
+    profile.pgwire_sessions = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.pgwire_reads = true;
+    try profile.validate();
     entry.document_api = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     entry.native_sql_writes = false;
     entry.export_rows = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.native_jobs = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
     entry.document_writes = true;
     try profile.validate();
+    entry.restore_rows = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    entry.restore_rows = false;
     entry.raw_changes = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     entry.durable_changes = true;
+    entry.restore_rows = true;
     try profile.validate();
     entry.wasm_jobs = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());

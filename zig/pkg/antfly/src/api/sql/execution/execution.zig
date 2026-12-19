@@ -64,7 +64,7 @@ test {
 /// Normalize only snapshot admission failures, before the adapter publishes
 /// rows or admits writes. Pure row normalization is also pre-admission; never
 /// apply this classifier to an unknown mutation outcome or an advanced page.
-fn statementReadAdmissionError(context: operation.RequestContext, err: anyerror) anyerror {
+pub fn statementReadAdmissionError(context: operation.RequestContext, err: anyerror) anyerror {
     const normalized = switch (read_errors.normalizeDistributedQueryOperationalError(err)) {
         error.ReadUnavailable, error.DistributedQueryUnavailable => error.SqlStatementReadUnavailable,
         else => |unchanged| unchanged,
@@ -2133,7 +2133,7 @@ pub const Adapter = struct {
             if (self.tenant_index_table) |id| if (table.table_id != id) return error.Forbidden;
             if (classification.audience_scoped != self.tenant_retrieval) return error.Forbidden;
             if (action != .read or self.copy_input or binding.is_partition_parent or binding.external_base_source != null or
-                (classification.tenant_keys and binding.storage_mode != .document)) return error.Forbidden;
+                (classification.tenant_keys and binding.storage_mode != .document and !classification.native_sql_writes)) return error.Forbidden;
             try self.requireTenantBoundary(alloc, target.database, binding);
         }
         if (binding.is_partition_parent and (action == .admin or self.copy_input)) return error.SqlPartitionRoutingRequired;
@@ -2526,7 +2526,7 @@ pub const Adapter = struct {
         if (self.server.tenantTraffic(self.identity.*) and (try self.server.tenantProfile().?.lookup(table.id)).tenant_keys) {
             // A range only prunes work. The owner must still verify every
             // image against the original signed proof on every page.
-            if (table.storage_mode != .document or scan_request.opts.row_policy_principal_proof.len == 0)
+            if (scan_request.opts.row_policy_principal_proof.len == 0)
                 return error.Forbidden;
             const module = @import("../../../usermgr/mod.zig").row_policy_authority.tenant_scope;
             const tenant = try module.selected(alloc, (self.identity.* orelse return error.Forbidden).metadata_json) orelse return error.Forbidden;
