@@ -35891,9 +35891,11 @@ pub const DataServer = struct {
     fn handleStoreStatusReportError(self: *DataServer, err: anyerror) !void {
         switch (err) {
             error.StoreReportBaselinePending, error.StoreReportRepairRequired => {},
-            // A report whose metadata deadline expired cannot establish
-            // inventory authority. Retry from a fresh observation after backoff.
-            error.DeadlineExceeded => {
+            // A deadline or interrupted TLS response during listener rotation
+            // cannot confirm inventory authority. Schedule another observation
+            // after backoff without replaying the HTTP request or changing TLS
+            // policy. Authentication and protocol errors still propagate.
+            error.DeadlineExceeded, error.TlsTransportReadFailed => {
                 self.markStoreStatusDirtyImmediate();
                 self.deferMetadataBootstrapRetry();
             },
@@ -75307,18 +75309,25 @@ fn implementationTests() type {
             try std.testing.expect(!server.store_status_dirty.load(.acquire));
             try std.testing.expectEqual(server.backgroundMonotonicMs(), server.last_store_status_report_at_ms.load(.acquire));
 
-            // The publisher reports its own deadline through this latch when
-            // it could not publish an inventory baseline.
-            server.store_report_failure.store(@intFromError(error.DeadlineExceeded), .release);
-            const requests_before_deadline = metadata_transport.requests;
-            const deadline_at_ms = server.backgroundMonotonicMs();
-            try RuntimeRound.run(&server, &vopr_io);
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
-            try std.testing.expect(server.nextMetadataBootstrapRetryAtMsForTest() >= deadline_at_ms + metadata_bootstrap_retry_base_ms);
-            try std.testing.expect(server.store_status_dirty.load(.acquire));
-            try RuntimeRound.run(&server, &vopr_io);
-            try std.testing.expectEqual(requests_before_deadline, metadata_transport.requests);
-            server.clearMetadataBootstrapRetry();
+            // A lost response from the report worker must leave the data
+            // process serving without treating the report as acknowledged.
+            for ([_]anyerror{ error.DeadlineExceeded, error.TlsTransportReadFailed }) |failure| {
+                server.store_report_failure.store(@intFromError(failure), .release);
+                const requests = metadata_transport.requests;
+                const started = server.backgroundMonotonicMs();
+                const acknowledged = server.last_store_status_report_at_ms.load(.acquire);
+                try RuntimeRound.run(&server, &vopr_io);
+                try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+                try std.testing.expect(server.nextMetadataBootstrapRetryAtMsForTest() >= started + metadata_bootstrap_retry_base_ms);
+                try std.testing.expect(server.store_status_dirty.load(.acquire));
+                try RuntimeRound.run(&server, &vopr_io);
+                try std.testing.expectEqual(requests, metadata_transport.requests);
+                try std.testing.expectEqual(acknowledged, server.last_store_status_report_at_ms.load(.acquire));
+                server.clearMetadataBootstrapRetry();
+            }
+            try std.testing.expect(!isRetryableControlPlaneTransportError(error.TlsTransportReadFailed));
+            try std.testing.expectError(error.TlsBadRecordMac, server.handleStoreStatusReportError(error.TlsBadRecordMac));
+            try std.testing.expectError(error.TlsAlert, server.handleStoreStatusReportError(error.TlsAlert));
 
             // Registration uses the same backoff before the status collector runs.
             server.store_registration_confirmed = false;
