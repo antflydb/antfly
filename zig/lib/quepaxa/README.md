@@ -755,6 +755,15 @@ admission through the write queue. A coalesced batch activates the highest
 required version before encoding. This also applies to catalogs with OCR
 region recovery and no DAG activation.
 
+The [hosted extraction tests](../../e2e/antfly/test_distributed_artifact_replay.py)
+interrupt a first publication after a page append and block its head proposal
+from reaching another voter. The two other data voters reopen from disk and
+select generation one without another OCR request. A separate test blocks
+only decoder probes involving one voter. The review retains the original
+serial number and legacy diagnostics. After probes resume, a second review
+records the rejected candidate in the recovery field. Each review makes one
+reader call. This exercises failed capability discovery with current binaries.
+
 A later source edit can carry a completed replay sequence forward only when
 the guarded prior manifest records the same sequence. Selection updates the
 directory and navigation summary and removes obsolete navigation blocks in

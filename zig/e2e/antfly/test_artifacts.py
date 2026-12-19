@@ -721,7 +721,7 @@ def _settled_pdf_manifest(api, table, server, cluster):
 
 
 def _assert_pdf_review_preview_and_preserve(
-    stateful_api, pdf_ocr_e2e_server, cluster=None
+    stateful_api, pdf_ocr_e2e_server, cluster=None, *, decoder_fault=None
 ):
     server = pdf_ocr_e2e_server
     server.whole_page_text = "AB12345678"
@@ -813,50 +813,65 @@ def _assert_pdf_review_preview_and_preserve(
         cluster.debug_logs() if cluster else "",
     )
     assert server.stats()["png_requests"] == initial_requests
+    if decoder_fault:
+        decoder_fault.block_decoder.set()
     server.whole_page_text = "Incorrect serial number AB99999999"
-    result = stateful_api.post(
-        endpoint, {"selection": "needs_review", "reasons": ["footer_only"]}
-    )
-    assert result["reprocessed"] == 1, result
 
-    def replayed():
-        ready = _manifest_ready(stateful_api, table, "pdf")
-        if (
-            ready
-            and ready["generation"] > before["generation"]
-            and json.loads(ready["manifest_json"]).get("reprocess_sequence", 0)
-        ):
-            return ready
-        return None
+    def review(before, initial_requests, reason="footer_only"):
+        result = stateful_api.post(
+            endpoint, {"selection": "needs_review", "reasons": [reason]}
+        )
+        assert result["reprocessed"] == 1, result
 
-    final = wait_until(replayed, timeout_s=60)
-    assert final, (
-        f"Repair did not publish after generation {before['generation']}, "
-        f"reader stats {server.stats()!r}\n"
-        + (cluster.debug_logs() if cluster else repr(published()))
-    )
-    assert published()["quality_counts"]["needs_review"] == 1
-    assert server.stats()["png_requests"] == initial_requests + 1, (
-        cluster.debug_logs() if cluster else server.stats()
-    )
-    response = stateful_api.post(
-        f"/tables/{table}/query",
-        {
-            "fields": ["text", "provenance"],
-            "order_by": [{"field": "_hierarchy.position"}],
-            "hierarchy": {
-                "children": {
-                    "parent": {"level": "source", "id": "pdf"},
-                    "level": "unit",
-                }
+        def replayed():
+            ready = _manifest_ready(stateful_api, table, "pdf")
+            if (
+                ready
+                and ready["generation"] > before["generation"]
+                and json.loads(ready["manifest_json"]).get("reprocess_sequence", 0)
+            ):
+                return ready
+            return None
+
+        final = wait_until(replayed, timeout_s=60)
+        assert final, (
+            f"Repair did not publish after generation {before['generation']}, "
+            f"reader stats {server.stats()!r}\n"
+            + (cluster.debug_logs() if cluster else repr(published()))
+        )
+        assert published()["quality_counts"]["needs_review"] == 1
+        assert server.stats()["png_requests"] == initial_requests + 1, (
+            cluster.debug_logs() if cluster else server.stats()
+        )
+        response = stateful_api.post(
+            f"/tables/{table}/query",
+            {
+                "fields": ["text", "provenance"],
+                "order_by": [{"field": "_hierarchy.position"}],
+                "hierarchy": {
+                    "children": {
+                        "parent": {"level": "source", "id": "pdf"},
+                        "level": "unit",
+                    }
+                },
+                "limit": 1,
             },
-            "limit": 1,
-        },
-    )
-    hit = response["responses"][0]["hits"]["hits"][0]
-    assert "_source" in hit, json.dumps(hit)
-    unit = hit["_source"]
-    assert unit["text"].strip() == "AB12345678"
+        )
+        hit = response["responses"][0]["hits"]["hits"][0]
+        assert "_source" in hit, json.dumps(hit)
+        unit = hit["_source"]
+        assert unit["text"].strip() == "AB12345678"
+        return final, unit
+
+    final, unit = review(before, initial_requests)
+    if decoder_fault:
+        assert decoder_fault.raft_seen.is_set(), cluster.debug_logs()
+        assert unit["provenance"]["ocr_recovery"] is None
+        assert unit["provenance"]["quality"]["status"] == "needs_review"
+        decoder_fault.block_decoder.clear()
+        before = _settled_pdf_manifest(stateful_api, table, server, cluster)
+        assert before["generation"] == final["generation"]
+        _, unit = review(before, initial_requests + 1, "identifier_disagreement")
     recovery = unit["provenance"]["ocr_recovery"]
     assert recovery["route"] == "quality_retry"
     assert recovery["outcome"] == "rejected"
@@ -988,7 +1003,7 @@ def test_pdf_region_recovery_after_reader_truncation(
     )
 
 
-def _assert_pdf_region_recovery(
+def _write_region_pdf(
     stateful_api,
     pdf_ocr_e2e_server,
     pages,
@@ -1044,6 +1059,31 @@ def _assert_pdf_region_recovery(
         sync_level="enrichments" if cluster else "write",
     )
     assert result["inserted"] == 1
+    return table, source
+
+
+def _assert_pdf_region_recovery(
+    stateful_api,
+    pdf_ocr_e2e_server,
+    pages,
+    limit,
+    crop_text,
+    failed,
+    inline_image,
+    *,
+    cluster=None,
+):
+    server = pdf_ocr_e2e_server
+    table, source = _write_region_pdf(
+        stateful_api,
+        server,
+        pages,
+        limit,
+        crop_text,
+        failed,
+        inline_image,
+        cluster=cluster,
+    )
     path = (
         f"{_document_artifact_path(table, 'pdf', DOCUMENT_UNITS_ARTIFACT)}?detail=raw"
     )

@@ -36,10 +36,14 @@ from test_artifacts import (
     _document_units_index_config,
     _manifest_ready,
     _request_artifact_replay,
+    _settled_pdf_manifest,
+    _write_region_pdf,
 )
-from test_backup_restore import both_replication_backends
+from test_backup_restore import _quepaxa_backend, both_replication_backends
 from test_backup_restore import three_by_three_backup_cluster as _cluster_fixture
+from test_online_merge_recovery import owner_link_fault as _owner_link_fault
 
+owner_link_fault = _owner_link_fault
 three_by_three_backup_cluster = _cluster_fixture
 pytestmark = pytest.mark.e2e_resource("antfly_process")
 
@@ -227,3 +231,70 @@ def test_distributed_pdf_review_preview_and_preserve(
     _assert_pdf_review_preview_and_preserve(
         replicated_api, pdf_ocr_e2e_server, three_by_three_backup_cluster
     )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+@pytest.mark.parametrize("owner_link_fault", ["ocr_decoder"], indirect=True)
+def test_review_with_unavailable_decoder(
+    owner_link_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+):
+    _assert_pdf_review_preview_and_preserve(
+        replicated_api,
+        pdf_ocr_e2e_server,
+        three_by_three_backup_cluster,
+        decoder_fault=owner_link_fault,
+    )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
+)
+@pytest.mark.parametrize("owner_link_fault", ["ocr_stage"], indirect=True)
+def test_first_extraction_after_staging_crash(
+    owner_link_fault, three_by_three_backup_cluster, replicated_api, pdf_ocr_e2e_server
+):
+    cluster = three_by_three_backup_cluster
+    server = pdf_ocr_e2e_server
+    fault = owner_link_fault
+
+    table, source = _write_region_pdf(
+        replicated_api, server, 1, 5, "FOOTER", [], False, cluster=cluster
+    )
+    _settled_pdf_manifest(replicated_api, table, server, cluster)
+    # The warmup document has already activated the OCR decoder. Interrupt
+    # the first generation of a different document on that same shard.
+    initial = server.stats()["png_requests"]
+    fault.hold_extraction.set()
+    replicated_api.batch_write(
+        table,
+        inserts={
+            "staged": {
+                "filename": "staged.pdf",
+                "mime_type": "application/pdf",
+                "url": source,
+            }
+        },
+        sync_level="write",
+    )
+    assert fault.raft_seen.wait(30), cluster.debug_logs()
+    assert server.stats()["png_requests"] == initial + 3
+    voters = [
+        i
+        for i, node in enumerate(cluster.data_node_ids)
+        if node != fault.extraction_publisher
+    ]
+    assert len(voters) == 2
+    cluster.restart_cold_majority(metadata=False, voters=voters)
+    resumed = type(replicated_api)(
+        replicated_api.s, cluster.data_api_urls[voters[0]], None
+    )
+    read_committed_document(resumed, f"/tables/{table}/documents/staged")
+    manifest = wait_until(
+        lambda: _manifest_ready(resumed, table, "staged"), timeout_s=45
+    )
+    assert manifest is not None, cluster.debug_logs()
+    assert manifest["generation"] == 1
+    assert manifest["unit_count"] == 1
+    assert server.stats()["png_requests"] == initial + 3, cluster.debug_logs()

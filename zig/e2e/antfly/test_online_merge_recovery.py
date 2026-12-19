@@ -255,7 +255,7 @@ class OwnerLinkFault:
         with self.lock:
             self.initial_fk_hold_retirement = False
 
-    def block_initial_fk_peer(self, path, body):
+    def block_peer(self, path, body):
         with self.lock:
             lagging = self.initial_fk_lagging_voter
         if lagging is None or path != "/quepaxa/v1/peer":
@@ -957,6 +957,62 @@ def test_fault_proxy_tick_override_handles_cli_defaults(explicit):
         assert command[command.index(option) + 1] == "50"
 
 
+class OcrPublicationFault(OwnerLinkFault):
+    def __init__(self, window):
+        super().__init__(window)
+        self.block_decoder = threading.Event()
+        self.hold_extraction = threading.Event()
+        self.extraction_append = None
+        self.extraction_publisher = None
+
+    @staticmethod
+    def extraction_mode(body):
+        # QPN1 record header, step and proposal precede the flags byte.
+        # Skip the optional predecessor and content identity, then decode
+        # only the application envelope. Never match nested document text.
+        if len(body) < 123 or body[:5] != b"QPN1\x01" or not body[122] & 1:
+            return None
+        offset = 123 + (32 if body[122] & 2 else 0) + 48
+        entry = parse_owner_control(body[offset:-32], "")
+        batch = entry.get("batch")
+        if not isinstance(batch, dict):
+            return None
+        publication = batch.get("_artifact_publication")
+        if (
+            not isinstance(publication, dict)
+            or publication.get("producer_kind") != "enrichment"
+            or publication.get("producer_name") != "document_units_v1"
+        ):
+            return None
+        return publication.get("mode")
+
+    def block_peer(self, path, body):
+        if path != "/quepaxa/v1/peer" or len(body) < 45:
+            return False
+        sender = int.from_bytes(body[5:13], "little")
+        receiver = int.from_bytes(body[13:21], "little")
+        if self.block_decoder.is_set():
+            # Only voter 6's capability checks fail. Ordinary replication
+            # and maintenance stay live.
+            return body[:5] == b"QPN1\x13" and 6 in (sender, receiver)
+        if not self.hold_extraction.is_set():
+            return False
+        mode = self.extraction_mode(body)
+        slot = int.from_bytes(body[37:45], "little")
+        with self.lock:
+            if mode == "append_chunks":
+                self.extraction_append = slot
+            if (
+                mode != "publish"
+                or self.extraction_append is None
+                or slot <= self.extraction_append
+            ):
+                return False
+            if self.extraction_publisher is None:
+                self.extraction_publisher = sender
+            return sender == self.extraction_publisher
+
+
 class CdcUploadFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
@@ -1429,6 +1485,8 @@ def owner_link_fault(request, monkeypatch):
         "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
+    elif request.param in ("ocr_decoder", "ocr_stage"):
+        fault_type = OcrPublicationFault
     elif request.param.startswith("cdc_"):
         fault_type = CdcUploadFault
     elif request.param == "dag_activation_source_fences":
@@ -1437,9 +1495,10 @@ def owner_link_fault(request, monkeypatch):
         fault_type = OwnerLinkFault
     fault = fault_type(request.param)
     params = request.node.callspec.params
-    proxy_raft = (
-        params.get("crash") == "raft_quorum"
-        or request.param == "initial_fk_child_provision"
+    proxy_raft = params.get("crash") == "raft_quorum" or request.param in (
+        "initial_fk_child_provision",
+        "ocr_decoder",
+        "ocr_stage",
     )
     proxy_catalog = request.param in (
         "initial_fk_parent_receipt",
@@ -1490,8 +1549,7 @@ def owner_link_fault(request, monkeypatch):
                             self.headers.get("X-Antfly-Catalog-Route-Fence"),
                         )
                 raft_blocked = not is_owner and (
-                    fault.raft_cut.is_set()
-                    or fault.block_initial_fk_peer(self.path, body)
+                    fault.raft_cut.is_set() or fault.block_peer(self.path, body)
                 )
                 if is_owner:
                     fault.observe_request(control)
