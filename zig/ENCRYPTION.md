@@ -11644,6 +11644,23 @@ or publish still checks live owner authority. A retained countersignature
 must verify if present. A snapshot carrying hybrid evidence requires
 decoder 350 or later, and a retained fenced plan requires 351.
 
+The [shared historical verifier](pkg/antfly/src/metadata/hybrid_proof.zig)
+resolves the original store ID and root incarnation for schema receipts,
+managed replica cohorts and managed file installation and rotation records.
+A retained classical receipt still needs its original enrollment. For
+hybrid evidence, the public ML-DSA-87 key must also match the enrolled
+fingerprint. Live admission separately checks the current reporter.
+
+The [managed file journal test](pkg/antfly/src/metadata/storage/apply_store.zig)
+installed a hybrid receipt, replaced both signing keys and the reporter
+on the same store, and transferred the metadata through a hot standby
+checkpoint. The imported journal verified the old receipt while rejecting
+its reuse for a fresh installation. Substituting the successor’s ML-DSA-87
+signature or removing the predecessor’s verifier failed checkpoint
+verification. Keep the original public enrollment in metadata for the
+lifetime of any dependent receipt. This drill covers a superseded root
+with retained public keys. It does not recover missing enrollment rows.
+
 [Checkpoint verification](pkg/antfly/src/metadata/schema_validation/retained.zig)
 checks each retained classical or hybrid preparation, observation, historical proof,
 parent and root epoch against the public enrollment of the original

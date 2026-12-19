@@ -364,6 +364,14 @@ pub fn retainedVerifier(reader: anytype, group: u64, identity: enrollment.Identi
     };
 }
 
+/// Resolve the historical physical owner for a committed proof. A classical
+/// receipt still requires its original enrollment, even after PQ promotion.
+/// The returned verifier is borrowed until the reader's next operation.
+pub fn retainedRootVerifier(a: std.mem.Allocator, reader: anytype, group: u64, claim: enrollment.Identity, hybrid: bool) !?*const keys.PqPublicKey {
+    const confirmed = try retainedEnrollment(a, reader, group, claim, 4096);
+    return retainedVerifier(reader, group, confirmed, hybrid);
+}
+
 /// Require the exact verifier of an already confirmed physical identity.
 /// Callers own their activation floor and map missing rows to format errors.
 /// The returned bytes are borrowed until the reader's next operation.

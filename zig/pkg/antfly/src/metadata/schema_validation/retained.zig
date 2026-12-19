@@ -80,15 +80,14 @@ fn verifyReceipt(a: std.mem.Allocator, reader: anytype, group: u64, receipt: any
     // Every schema proof was admitted under an administrative enrollment.
     // An old Ed25519 receipt can predate PQ promotion, but the embedded
     // public key alone is never evidence of that enrollment.
-    const enrolled = try hybrid.retainedEnrollment(a, reader, group, receipt.proof.identity, 4096);
-    if (receipt.schema_validation_mldsa87 == null) {
+    const public = try hybrid.retainedRootVerifier(a, reader, group, receipt.proof.identity, receipt.schema_validation_mldsa87 != null);
+    if (public == null) {
         if (@hasField(@TypeOf(receipt), "preparation")) {
             if (receipt.preparation.schema_validation_mldsa87 != null) return error.InvalidCatalogRecord;
             receipt.preparation.proof.verify(try receipt.preparation.evidenceDigest()) catch return error.InvalidCatalogRecord;
         }
         return false;
     }
-    const public = try hybrid.retainedVerifier(reader, group, enrolled, true);
     receipt.verifyCountersignature(a, public) catch return error.InvalidCatalogRecord;
     return true;
 }

@@ -27990,22 +27990,10 @@ pub const ApplyStore = struct {
 
     // Managed records distinguish a missing enrollment ID from a missing
     // verifier for an already enrolled root.
-    fn managedVerifier(reader: anytype, group: u64, confirmed: store_root_enrollment.Identity) !*const StoreRootSigning.PqPublicKey {
-        if (confirmed.pq_key_id == null) return error.InvalidCatalogRecord;
-        return @import("../hybrid_proof.zig").lookupVerifier(reader, group, confirmed) catch |err|
-            return if (err == error.NotFound) error.StoreRootEnrollmentChanged else err;
-    }
-
-    // A previously committed classical voter may have enrolled a verifier
-    // later. Hybrid evidence must always verify against the historical root.
     fn verifyRetainedCohortProofs(a: std.mem.Allocator, reader: anytype, group: u64, plan: managed_cohort.Cohort) !void {
-        var key: [256]u8 = undefined;
         for (plan.replicas) |*replica| {
-            const authority = replica.identity;
-            const enrolled = (try relationOptional(reader, try store_root_enrollment.key(&key, group, authority.store_id, authority.root_incarnation))) orelse return error.InvalidCatalogRecord;
-            const confirmed = try authority.confirmedIdentity(a, enrolled);
-            if (replica.mldsa87 == null) continue;
-            try replica.verifyPq(plan.scope, try managedVerifier(reader, group, confirmed));
+            const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, replica.identity, replica.mldsa87 != null);
+            if (verifier) |public| try replica.verifyPq(plan.scope, public);
         }
     }
 
@@ -30951,12 +30939,10 @@ pub const ApplyStore = struct {
         const raw_cluster = (try relationOptional(reader, try metadataIncarnationKeyForGroup(&key, group))) orelse return error.InvalidCatalogRecord;
         const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
-        const enrollment = (try relationOptional(reader, try store_root_enrollment.key(&key, group, identity.store_id, identity.root_incarnation))) orelse return error.InvalidCatalogRecord;
-        const confirmed = try identity.confirmedIdentity(a, enrollment);
-        if (entry.hasHybridInstallation() or entry.hasHybridRotationProofs()) {
-            const verifier = try managedVerifier(reader, group, confirmed);
-            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier, .retained);
-            try entry.verifyHybridRotationProofs(a, verifier);
+        const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, identity, entry.hasHybridInstallation() or entry.hasHybridRotationProofs());
+        if (verifier) |public| {
+            if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(public, .retained);
+            try entry.verifyHybridRotationProofs(a, public);
         }
         if (plan.cohort_digest != null) {
             const cohort = try requireManagedCohortFilePlan(a, reader, plan);
@@ -79838,6 +79824,48 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     try std.testing.expectError(error.Forbidden, restored.managedFileOfferAssignment(group, try read.sign(root, .offer_file)));
     try std.testing.expectError(error.Forbidden, restored.managedFileProvisionTicketJson(a, group, try read.sign(root, .provision)));
     try std.testing.expectError(error.Forbidden, restored.managedRaftBootstrapTicketJson(a, group, try read.sign(root, .bootstrap)));
+
+    // Replace the reporter and both signing keys on the same store. The
+    // predecessor's receipt remains recovery evidence, never a live grant.
+    const next_seed: [32]u8 = @splat(22);
+    const next_public = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(next_seed)).public_key.toBytes();
+    var successor = identity;
+    successor.root_incarnation += 1;
+    successor.public_key = next_public;
+    const next_root: StoreRootSigning.State = .{ .seed = next_seed, .root_incarnation = successor.root_incarnation, .public_key = next_public };
+    const next_pq: StoreRootSigning.PqIdentity = .{ .seed = wrong_seed, .root_incarnation = successor.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&wrong_public) };
+    try restored.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = successor.store_id, .node_id = successor.node_id, .reporter_incarnation = 14, .replica_root_incarnation = successor.root_incarnation, .replica_root_public_key = next_public, .role = "data", .live = true, .schema_reader = .current } });
+    const next_enrollment = try store_root_enrollment.Request.sign(successor, next_seed);
+    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, next_enrollment, .{}) });
+    const next_wire = try enrollment_http.encodePqEnrollmentAlloc(scratch, successor, next_root, next_pq);
+    const next_request = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, next_wire, .{});
+    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try next_request.toDomain(), .{}) });
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, restored.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
+
+    const retired_path = try std.fmt.allocPrint(scratch, "{s}-retired-checkpoint", .{path});
+    const retained = try restored.exportHotStandbyCheckpoint(std.testing.io, retired_path);
+    var recovered = try ApplyStore.init(a, .{ .root_dir = try std.fmt.allocPrint(scratch, "{s}-retired-import", .{path}) });
+    defer recovered.deinit();
+    try recovered.importHotStandbyCheckpoint(std.testing.io, retired_path, retained.size_bytes);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, recovered.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
+    {
+        var txn = try recovered.store.beginWriteTxn();
+        defer txn.abort();
+        const proofs = @import("../hybrid_proof.zig");
+        try std.testing.expectEqual(wrong_public, (try proofs.retainedRootVerifier(a, &txn, group, successor, true)).?.*);
+        try std.testing.expectEqual(public, (try proofs.retainedRootVerifier(a, &txn, group, identity, true)).?.*);
+        const original = try scratch.dupe(u8, try txn.get(addrs[3]));
+        _ = try ApplyStore.verifyManagedFileRecord(scratch, &txn, group, addrs[3], original);
+        // The successor's valid ML-DSA key cannot vouch for the old receipt.
+        try txn.put(addrs[3], wrong_bytes);
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+        try txn.put(addrs[3], original);
+        try verifyRelationCheckpointTxn(a, &txn);
+        var buf: [256]u8 = undefined;
+        try txn.delete(try store_root_enrollment.pqKey(&buf, group, identity.store_id, identity.root_incarnation));
+        try std.testing.expectError(error.InvalidCatalogRecord, ApplyStore.verifyManagedFileRecord(scratch, &txn, group, addrs[3], original));
+        try std.testing.expectError(error.InvalidMetadataHACheckpoint, verifyRelationCheckpointTxn(a, &txn));
+    }
 }
 
 test "schema validation publication fences new admission but preserves exact replay after SQL command expiry" {

@@ -649,6 +649,26 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
+    def test_retained_proofs_authenticate_the_original_enrollment(self):
+        root = ROOT / "antfly/src/metadata"
+        shared = function_flow(
+            (root / "hybrid_proof.zig").read_text(), "retainedRootVerifier"
+        )
+        self.assertLess(
+            shared.index("retainedEnrollment("), shared.index("retainedVerifier(")
+        )
+        store = (root / "storage/apply_store.zig").read_text()
+        schema = (root / "schema_validation/retained.zig").read_text()
+        for source, name in (
+            (store, "verifyRetainedCohortProofs"),
+            (store, "verifyManagedFileRecord"),
+            (schema, "verifyReceipt"),
+        ):
+            flow = function_flow(source, name)
+            self.assertIn(".retainedRootVerifier(", flow)
+            self.assertNotIn("loadStoreHeaderTxn(", flow)
+            self.assertNotIn("store_root_enrollment.key(", flow)
+
     def test_enrollment_and_catalog_admission_share_proof_versions(self):
         root = ROOT / "antfly/src"
         registry = "metadata/hybrid_proof.zig"
