@@ -1,0 +1,138 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Regression tests for the local packaged qualification inventory."""
+
+import hashlib
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from recovery import local_transport as local
+
+
+def results(path, names):
+    suite = ET.Element("testsuite")
+    for name in names:
+        module, test = name.split(".py::")
+        ET.SubElement(suite, "testcase", classname=module, name=test)
+    ET.ElementTree(suite).write(path)
+    return suite
+
+
+def test_exact_inventory(tmp_path):
+    path = tmp_path / "report.xml"
+    for matrix, size in ((local.SERVER, 29), (local.ARCHIVE, 1)):
+        names = sorted(local.expected_cases(matrix))
+        assert len(names) == size
+        results(path, reversed(names))
+        assert local.verify_results(path, matrix) == names
+    assert names[0].endswith("cold_recovery[strict_pq]")
+
+
+@pytest.mark.parametrize("outcome", ["failure", "error", "skipped"])
+def test_unsuccessful_case(tmp_path, outcome):
+    path = tmp_path / "report.xml"
+    suite = results(path, local.expected_cases(local.SERVER))
+    ET.SubElement(suite[0], outcome)
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="did not pass"):
+        local.verify_results(path, local.SERVER)
+
+
+@pytest.mark.parametrize("replacement", [None, "duplicate", "substitute"])
+def test_missing_required_case(tmp_path, replacement):
+    path = tmp_path / "report.xml"
+    names = sorted(local.expected_cases(local.SERVER))
+    names.pop()
+    if replacement:
+        names.append(names[0] if replacement == "duplicate" else "other.py::test_other")
+    results(path, names)
+    with pytest.raises(ValueError, match="missing|unexpected"):
+        local.verify_results(path, local.SERVER)
+
+
+@pytest.fixture
+def tools(tmp_path, monkeypatch):
+    for name in ("candidate", "released", "proxy", "utility"):
+        (tmp_path / name).write_bytes(name.encode())
+    monkeypatch.setattr(local.shutil, "which", lambda name: str(tmp_path / "utility"))
+    return (
+        tmp_path / "candidate",
+        tmp_path / "released",
+        tmp_path / "proxy",
+        hashlib.sha256(b"released").hexdigest(),
+    )
+
+
+def test_isolated_projects_and_local_identities(tools, monkeypatch):
+    for key in (
+        "AWS_PROFILE",
+        "ANTFLY_KMS_TEST_TLS_CERT",
+        "PYTEST_ADDOPTS",
+        "ANTFLY_TOKEN",
+    ):
+        monkeypatch.setenv(key, "ambient")
+    calls = []
+
+    def run(directory, matrix, env):
+        assert env["NO_PROXY"] == env["no_proxy"] == "localhost,127.0.0.1,::1"
+        assert not {
+            "AWS_PROFILE",
+            "ANTFLY_KMS_TEST_TLS_CERT",
+            "PYTEST_ADDOPTS",
+            "ANTFLY_TOKEN",
+        }.intersection(env)
+        assert env["ANTFLY_BIN"] == env["ANTFLY_BINARY"] == str(tools[0])
+        assert env["ANTFLY_RELEASED_LAKE_BIN"] == str(tools[1])
+        assert (
+            env["ANTFLY_KMS_TEST_TLS_PROXY"]
+            == env["ANTFLY_S3_TEST_TLS_PROXY"]
+            == str(tools[2])
+        )
+        assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        calls.append(directory)
+        return sorted(local.expected_cases(matrix))
+
+    monkeypatch.setattr(local, "run_suite", run)
+    report = local.qualify(*tools)
+    assert calls == [local.E2E, local.EMBEDDED]
+    assert report["scope"] == "local-loopback"
+    assert len(report["passed"]) == 30
+    assert report["sha256"]["released"] == tools[3]
+
+
+@pytest.mark.parametrize("change", ["copy", "same", "digest"])
+def test_reject_unqualified_writer_before_start(tools, monkeypatch, change):
+    binary, released, proxy, digest = tools
+    if change == "copy":
+        released.write_bytes(binary.read_bytes())
+    elif change == "same":
+        released = binary
+    else:
+        digest = "0" * 64
+    monkeypatch.setattr(local, "run_suite", lambda *args: pytest.fail("started"))
+    with pytest.raises(ValueError, match="released"):
+        local.qualify(binary, released, proxy, digest)
+
+
+def test_build_replaced_during_run(tools, monkeypatch):
+    def run(directory, matrix, env):
+        tools[0].write_bytes(b"another build")
+        return sorted(local.expected_cases(matrix))
+
+    monkeypatch.setattr(local, "run_suite", run)
+    with pytest.raises(ValueError, match="changed during"):
+        local.qualify(*tools)

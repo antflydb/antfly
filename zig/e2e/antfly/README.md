@@ -298,6 +298,30 @@ the plaintext and classical endpoints to leave the destination
 unpublished before the strict endpoint recovers the table. The proxies
 log the TLS group for each request that reaches HTTP.
 
+### Packaged transport and recovery qualification
+
+Run the combined check from the repository root with the Python environment
+for `zig/e2e/antfly`. Build the Go proxy as described above and install the
+tools listed below. Use the extracted released plaintext CLI for this platform
+and its independently verified executable SHA-256, not the package digest.
+The candidate defaults to `zig/zig-out/bin/antfly`. Use `--binary` or
+`--proxy` to select other builds.
+
+```sh
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
+  --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256" \
+  > zig/zig-out/local-recovery.json
+```
+
+The runner selects all 15 transport cases below, six cache key rotations,
+eight lake cold recovery cases including a released plaintext upgrade,
+and one packaged archive restore. It launches the embedded tests separately
+and uses fresh local identities. It rejects skipped, repeated, missing and
+unexpected cases. Accept the report only when the command exits successfully.
+The JSON lists the 30 passed cases, UTC timestamps and executable digests.
+This is unsigned local test evidence. It cannot satisfy a deployment inventory
+or authenticate the release digest supplied by the caller.
+
 ### Combined local transport qualification
 
 From `zig/`, use the stripped CLI and the Go proxy built above. Install

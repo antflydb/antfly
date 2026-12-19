@@ -2664,6 +2664,15 @@ enforcement, and operational signer rotation still require qualification.
 
 #### Deployment qualification
 
+The [packaged qualification runner](e2e/antfly/README.md#packaged-transport-and-recovery-qualification)
+checked all 30 required local cases in one run on macOS arm64. The
+candidate was stripped Debug CLI `56f5d3de6c19`. The plaintext lake
+writer was the released v0.3.10 executable `158465942293`. The runner
+verified its full pinned digest, ran 29 server cases and one isolated
+KMS archive restore, and checked executable generations before reporting.
+The eight lake recovery cases included both plaintext writers and cold
+restarts with Raft and QuePaxa. The report covers local fixtures only.
+
 Stripped Debug CLI `56f5d3de6c19` passed the [15-case local transport
 suite](e2e/antfly/README.md#combined-local-transport-qualification) in
 343.49 seconds on macOS arm64 with HAProxy 3.5.0 and OpenSSL 3.5.9.

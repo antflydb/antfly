@@ -1,0 +1,218 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Run the packaged loopback transport, key rotation and lake recovery matrix."""
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .evidence import file_generation
+
+ROOT = Path(__file__).resolve().parents[2]
+E2E = ROOT / "zig/e2e/antfly"
+EMBEDDED = ROOT / "py/packages/embedded/tests"
+OUT = ROOT / "zig/zig-out"
+
+# Select whole functions so changes to their parametrization are visible.
+SERVER = {
+    "test_post_quantum_ingress": {
+        "test_hybrid_tls_proxy_for_http_and_pgwire": (
+            "X25519MLKEM768-rsa:2048",
+            "SecP384r1MLKEM1024-rsa:2048",
+            "SecP384r1MLKEM1024-ML-DSA-87",
+        ),
+        "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
+        "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+        "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+        "test_strict_tls_relay_verifies_both_http_and_pgwire_hops": (None,),
+    },
+    "test_standby": {
+        "test_standby_requires_hybrid_tls_with_private_ca": (
+            "hybrid",
+            "hybrid-mldsa87",
+        ),
+    },
+    "test_local_s3_transport": {"test_local_strict_s3_transport": (None,)},
+    "test_lake_sql": {
+        "test_lake_kms_mount_reuses_authenticated_unwrap": ("https", "strict-pq"),
+        "test_lake_cache_kms_rotation": tuple(
+            f"{cache}-{transport}"
+            for cache in ("encrypted-cache", "raft-cache", "quepaxa-cache")
+            for transport in ("https", "strict-pq")
+        ),
+        "test_protected_lake_index_survives_rewrap_and_cold_restart": (
+            "protected",
+            "encrypted-cache",
+            "raft",
+            "raft-cache",
+            "quepaxa-cache",
+            "quepaxa",
+            "plaintext-upgrade",
+            "released-upgrade",
+        ),
+    },
+}
+ARCHIVE = {
+    "test_kms_encryption": {
+        "test_packaged_kms_strict_pq_archive_cold_recovery": ("strict_pq",),
+    }
+}
+
+
+def expected_cases(matrix):
+    return {
+        f"{module}.py::{test}" + (f"[{param}]" if param is not None else "")
+        for module, tests in matrix.items()
+        for test, params in tests.items()
+        for param in params
+    }
+
+
+def verify_results(path, matrix):
+    expected = expected_cases(matrix)
+    seen = set()
+    for case in ET.parse(path).iter("testcase"):
+        name = f"{case.get('classname')}.py::{case.get('name')}"
+        if name not in expected or name in seen:
+            raise ValueError(f"unexpected or repeated test: {name}")
+        if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+            raise ValueError(f"required test did not pass: {name}")
+        seen.add(name)
+    if missing := expected - seen:
+        raise ValueError(f"missing required tests: {sorted(missing)}")
+    return sorted(seen)
+
+
+def fingerprint(path):
+    before = file_generation(path.stat())
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if file_generation(path.stat()) != before:
+        raise ValueError(f"executable changed while hashing: {path}")
+    return before, digest
+
+
+def run_suite(directory, matrix, env):
+    selectors = [
+        f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        report = Path(tmp) / "results.xml"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-rs",
+                "--tb=short",
+                "--rootdir=.",
+                f"--junitxml={report}",
+                *selectors,
+            ],
+            cwd=directory,
+            env=env,
+            stdout=sys.stderr,
+            check=True,
+        )
+        return verify_results(report, matrix)
+
+
+def qualify(binary, released, proxy, released_sha256):
+    tools = {
+        "antfly": binary.resolve(),
+        "released": released.resolve(),
+        "proxy": proxy.resolve(),
+    }
+    if tools["antfly"].samefile(tools["released"]):
+        raise ValueError("released plaintext writer must differ from candidate")
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("ANTFLY_", "AWS_", "MINIO_", "OBJECTSTORE_", "PYTEST_"))
+    }
+    for name, setting in (
+        ("haproxy", "ANTFLY_HAPROXY"),
+        ("openssl", "ANTFLY_PQ_OPENSSL"),
+        ("psql", "ANTFLY_PSQL"),
+        ("minio", None),
+        ("aws", None),
+    ):
+        executable = shutil.which(os.environ.get(setting, name) if setting else name)
+        if not executable:
+            raise ValueError(f"missing executable: {name}")
+        tools[name] = Path(executable).resolve()
+        if setting:
+            env[setting] = str(tools[name])
+    env.update(
+        NO_PROXY="localhost,127.0.0.1,::1",
+        no_proxy="localhost,127.0.0.1,::1",
+        ANTFLY_BIN=str(tools["antfly"]),
+        ANTFLY_BINARY=str(tools["antfly"]),
+        ANTFLY_RELEASED_LAKE_BIN=str(tools["released"]),
+        ANTFLY_E2E_QUEPAXA="1",
+        ANTFLY_S3_TEST_TLS_PROXY=str(tools["proxy"]),
+        ANTFLY_KMS_TEST_TLS_PROXY=str(tools["proxy"]),
+    )
+    builds = {name: fingerprint(path) for name, path in tools.items()}
+    if builds["antfly"][1] == builds["released"][1]:
+        raise ValueError("released writer is a copy of the candidate")
+    if builds["released"][1] != released_sha256:
+        raise ValueError("released writer does not match the pinned SHA-256")
+    started = datetime.now(UTC)
+    # These projects have different conftest modules and must run separately.
+    cases = run_suite(E2E, SERVER, env) + run_suite(EMBEDDED, ARCHIVE, env)
+    for name, path in tools.items():
+        if file_generation(path.stat()) != builds[name][0]:
+            raise ValueError(f"executable changed during qualification: {name}")
+    return {
+        "version": 1,
+        "scope": "local-loopback",
+        "started_at": started.isoformat(),
+        "finished_at": datetime.now(UTC).isoformat(),
+        "sha256": {name: digest for name, (_, digest) in builds.items()},
+        "passed": cases,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, default=OUT / "bin/antfly")
+    parser.add_argument("--proxy", type=Path, default=OUT / "s3-tls-proxy")
+    parser.add_argument("--released", type=Path, required=True)
+    parser.add_argument(
+        "--released-sha256",
+        required=True,
+        help="Trusted digest of the extracted plaintext writer",
+    )
+    args = parser.parse_args()
+    try:
+        report = qualify(args.binary, args.released, args.proxy, args.released_sha256)
+    except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Local qualification failed: {exc}\n")
+    print(json.dumps(report, indent=2))
+
+
+if __name__ == "__main__":
+    main()
