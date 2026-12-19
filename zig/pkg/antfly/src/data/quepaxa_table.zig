@@ -108,7 +108,7 @@ const linked_storage = @import("storage_source_options").control_only;
 pub const row_protocol = protocol.batch_row_producer_protocol_version;
 pub const transaction_protocol = protocol.batch_nonhistory_producer_protocol_version;
 pub const retirement_protocol = protocol.batch_sql_drop_control_protocol_version;
-pub const five_voter_successor_decoder_version: u16 = 85;
+pub const five_voter_successor_decoder_version: u16 = protocol.quepaxa_five_voter_merge_decoder_version + 1;
 pub const decoder_version = protocol.batch_protocol_version;
 // The first hosted release includes schema controls, SQL DROP fencing,
 // distributed transactions, and SQL locks. A decoding quorum can activate them.
@@ -4199,7 +4199,7 @@ fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
 }
 
 test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation" {
-    const req: types.BatchRequest = .{ .artifact_catalog = .{
+    var req: types.BatchRequest = .{ .artifact_catalog = .{
         .namespace = @splat(1),
         .catalogs = .{},
         .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = local.storage_db_artifact_inventory.ocr_recovery_protocol },
@@ -4207,6 +4207,8 @@ test "OCR recovery catalog sets the QuePaxa decoder floor without DAG activation
     const a = std.testing.allocator;
     try std.testing.expect(!isDagActivationCommand(req));
     try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
+    req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
+    try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, try requiredBatchProtocol(a, req)));
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {

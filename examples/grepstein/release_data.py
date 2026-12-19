@@ -89,14 +89,24 @@ def write(path, obj):
     path.write_text(json.dumps(obj, sort_keys=True, indent=2, allow_nan=False) + "\n")
 
 
+CAPTION_SCHEMA = (
+    SCHEMAS["units"]
+    .append(pa.field("regions_json", pa.string()))
+    .append(pa.field("caption_method", pa.string()))
+)
+
+
 class Part:
-    def __init__(self, root, name, kind):
+    def __init__(self, root, name, kind, visual=False):
+        self.schema = SCHEMAS[kind]
+        if visual and kind == "units":
+            self.schema = CAPTION_SCHEMA
         self.root, self.prefix, self.kind = root, name + "-" + kind, kind
         self.rows = []
         self.size = self.number = 0
 
     def add(self, row):
-        row = {k: row[k] for k in SCHEMAS[self.kind].names}
+        row = {k: row[k] for k in self.schema.names}
         self.rows.append(row)
         self.size += sum(len(v.encode()) for v in row.values() if isinstance(v, str))
         if self.size >= 16 << 20 or len(self.rows) >= 16384:
@@ -106,7 +116,7 @@ class Part:
         if not self.rows:
             return
         base = self.root / f"{self.prefix}-{self.number:06d}"
-        table = pa.Table.from_pylist(self.rows, schema=SCHEMAS[self.kind])
+        table = pa.Table.from_pylist(self.rows, schema=self.schema)
         pq.write_table(table, base.with_suffix(".parquet"), compression="zstd")
         with gzip.GzipFile(filename=str(base) + ".jsonl.gz", mode="wb", mtime=0) as f:
             for row in self.rows:
@@ -139,9 +149,17 @@ def package_locked(root, item, originals, release, name, src):
         re.fullmatch("document_units_[a-z0-9_]{1,48}", meta["artifact"]),
         "invalid artifact",
     )
-    require(meta["profile"] in ("pdf", "images", "transcription"), "unknown media")
+    require(
+        meta["profile"] in ("pdf", "images", "transcription", "captions"),
+        "unknown media",
+    )
+    visual = meta["profile"] == "captions"
+    require(
+        visual == meta["artifact"].startswith("document_units_captions_"),
+        "caption binding mismatch",
+    )
     require(sha(src / "inventory.jsonl") == meta["inventory"], "inventory checksum")
-    docs, units, corrections = [Part(root, name, k) for k in SCHEMAS]
+    docs, units, corrections = [Part(root, name, k, visual) for k in SCHEMAS]
     counts = Counter(
         records=0, units=0, nonempty_units=0, corrections=0, needs_review=0, failed=0
     )
@@ -190,6 +208,7 @@ def package_locked(root, item, originals, release, name, src):
             )
             digest = hashlib.sha256()
             number = 0
+            outcomes = Counter()
             with (src / (key + ".jsonl")).open("rb") as source:
                 for number, raw in enumerate(source, 1):
                     digest.update(raw)
@@ -202,7 +221,29 @@ def package_locked(root, item, originals, release, name, src):
                     )
                     counts["units"] += 1
                     counts["nonempty_units"] += bool(row["text"].strip())
-                    units.add(dict(row, generated=meta["profile"] == "images"))
+                    if visual:
+                        require(
+                            row.get("generated") is True
+                            and row.get("caption_method")
+                            in (
+                                ("visual_description", "visual_page_description")
+                                if row["text"]
+                                else ("visual_skipped", "visual_abstained")
+                            )
+                            and not row["verified"]
+                            and not row["correction"],
+                            "invalid generated evidence",
+                        )
+                        method = row["caption_method"]
+                        outcome = {
+                            "visual_skipped": "skipped_pages",
+                            "visual_abstained": "abstained_pages",
+                        }.get(method, "captioned_pages")
+                        outcomes[outcome] += 1
+                        row["regions_json"] = json.dumps(row.get("regions", []))
+                    units.add(
+                        dict(row, generated=visual or meta["profile"] == "images")
+                    )
                     if row["correction"]:
                         counts["corrections"] += 1
                         corrections.add(
@@ -213,6 +254,13 @@ def package_locked(root, item, originals, release, name, src):
                                 "text": row["correction"],
                             }
                         )
+            if visual:
+                for field in ("captioned_pages", "abstained_pages", "skipped_pages"):
+                    require(
+                        outcomes[field] == q.get(field, 0),
+                        "inconsistent caption coverage",
+                    )
+                    counts[field] += outcomes[field]
             require(
                 number == q["units"] and digest.hexdigest() == rec["digest"],
                 "incomplete unit file",
@@ -259,11 +307,14 @@ def build(config, out):
             ]
         coverage = {"at": datetime.now(UTC).isoformat(), "collections": totals}
         write(root / "coverage.json", coverage)
+        schemas = dict(SCHEMAS)
+        if any(item["profile"] == "captions" for item in totals):
+            schemas["caption_units"] = CAPTION_SCHEMA
         write(
             root / "schema.json",
             {
                 k: {field.name: str(field.type) for field in v}
-                for k, v in SCHEMAS.items()
+                for k, v in schemas.items()
             },
         )
         files = [describe(p) for p in sorted(root.iterdir())]

@@ -624,13 +624,18 @@ pub const ConsumerTests = struct {
         const union_req = unionRequest(req);
         try std.testing.expect(union_req.fusion_union);
         try std.testing.expectEqual(@as(u32, 0), union_req.offset);
-        // The leading graph stage uses three times the requested page end.
+        // Graph reranking needs offset + four pages, even when the
+        // subsequent evaluator only needs 40 candidates.
         try std.testing.expectEqual(@as(u32, 45), union_req.limit);
         try std.testing.expect(!union_req.hasHitEvaluation());
         try std.testing.expect(union_req.graph_metric_rerank == null);
         const fusion_req = graphRetrieverFusionRequest(req);
         try std.testing.expectEqual(@as(u32, 0), fusion_req.offset);
         try std.testing.expectEqual(@as(u32, 45), fusion_req.limit);
+        var wider = req;
+        wider.evaluation_limit = 60;
+        try std.testing.expectEqual(@as(u32, 60), unionRequest(wider).limit);
+        try std.testing.expectEqual(@as(u32, 60), graphRetrieverFusionRequest(wider).limit);
         // The coordinator runs the leading blend after fusion.
         try std.testing.expect(req.rerank_order.graphMetricInRetrieval(req));
         const post = postFusionRequest(req);

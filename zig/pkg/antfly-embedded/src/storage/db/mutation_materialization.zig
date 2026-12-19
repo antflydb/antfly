@@ -3262,7 +3262,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // perform corpus-scale HBC catch-up. Explicit `.full_text`/`.full_index`
             // visibility is still enforced by waitForSyncLevel below.
             if (shouldDeferBacklogPressureForExternalDenseBulk(ctx, sync_level)) return;
-            ctx.executor.forceSequence(@min(sequence, throttle_target));
+            ctx.executor.prioritizeBacklog(@min(sequence, throttle_target));
         }
 
         pub fn applyDerivedBatchContextProfiled(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, profile: ?*BatchProfile) !void {
@@ -8822,6 +8822,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const view: *const DocumentExtractionCatalogView = &seeded_view;
             var config = try document_extraction_mod.parseConfig(alloc, config_json);
             defer config.deinit(alloc);
+            if (config.ocr_mode == .visual_descriptions and extraction_seed != null) return error.ArtifactSeedNotAccepted;
             enrichment_runtime_mod.applyDocumentExtractionRuntimePolicy(&config);
             try document_extraction_mod.applyExecutionPolicy(alloc, &config, request.execution_json);
             try document_extraction_mod.applySourceMetadataFromJson(alloc, &config, doc_value);

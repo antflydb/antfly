@@ -186,6 +186,9 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
                     return error.PdfExtractionUnavailable;
                 }
 
+                pub fn pageMayHaveVisuals(_: *Reader, _: usize) anyerror!bool {
+                    return error.UnsupportedFormat;
+                }
                 pub fn extractPageRotation(_: *const Reader, _: usize) anyerror!?i32 {
                     return error.PdfExtractionUnavailable;
                 }
@@ -1932,6 +1935,7 @@ test "document extraction parses independent native text policy and quality" {
 }
 
 pub const OcrMode = enum {
+    visual_descriptions,
     auto,
     always,
 };
@@ -2686,11 +2690,47 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
     try parseOcrOptions(alloc, object, &config);
     if (config.ocr_enabled) switch (config.ocr_executor) {
         .reader => try validateReaderConfigJson(alloc, config.ocr_config_json, effectiveOcrPrompt(config)),
-        .generator => try validateGeneratorConfigJson(alloc, config.ocr_config_json),
+        .generator => try validateGeneratorConfigJson(alloc, config.ocr_config_json, config.ocr_mode == .visual_descriptions),
     };
+    if (config.ocr_mode == .visual_descriptions) {
+        const ocr = object.get("ocr").?.object;
+        const model = config.ocr_model;
+        if (model.len > 512 or config.ocr_max_rendered_pixels > 40_000_000) return error.InvalidDocumentExtractionConfig;
+        const visual = @import("visual_descriptions.zig");
+        const producer = (ocr.get("reader") orelse ocr.get("generator").?).object;
+        const provider = producer.get("provider").?.string;
+        if (ocr.contains("prompt") or producer.contains("prompt") or ocr.contains("quality") or config.ocr_recovery_model.len != 0 or
+            object.contains("transcription") or std.mem.eql(u8, provider, "apple")) return error.InvalidDocumentExtractionConfig;
+        if (std.mem.eql(u8, provider, "antfly")) {
+            if (ocr.contains("caption_revision") or !@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidDocumentExtractionConfig;
+        } else {
+            // Keep provider-native names on the wire. The declared pin is
+            // operator metadata, never a claim of installation verification.
+            const rev = ocr.get("caption_revision") orelse return error.InvalidDocumentExtractionConfig;
+            if (rev != .string or (rev.string.len != 40 and rev.string.len != 64)) return error.InvalidDocumentExtractionConfig;
+            for (rev.string) |c| if (!std.ascii.isHex(c)) return error.InvalidDocumentExtractionConfig;
+            for (model) |c| if (c <= ' ' or c == 0x7f or c == '@') return error.InvalidDocumentExtractionConfig;
+            const pinned = try std.fmt.allocPrint(alloc, "{s}/{s}@{s}", .{ provider, model, rev.string });
+            if (pinned.len > 512) {
+                alloc.free(pinned);
+                return error.InvalidDocumentExtractionConfig;
+            }
+            alloc.free(model);
+            config.ocr_model = pinned;
+        }
+        if (config.ocr_executor == .generator) {
+            for ([_][]const u8{ "generator", "output_schema", "instructions", "output", "batch", "tools", "tool_choice", "tool_name", "tool_output", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
+        }
+        const format = ocr.get("caption_format") orelse std.json.Value{ .string = if (config.ocr_executor == .reader) "grounding" else "regions" };
+        if (format != .string) return error.InvalidDocumentExtractionConfig;
+        const instruction: []const u8 = if (std.mem.eql(u8, format.string, "page")) visual.page_prompt else if (std.mem.eql(u8, format.string, "regions")) visual.prompt else if (config.ocr_executor == .reader and std.mem.eql(u8, format.string, "grounding")) "grounding" else return error.InvalidDocumentExtractionConfig;
+        config.ocr_prompt = try alloc.dupe(u8, instruction);
+    }
     try parseTranscriptionOptions(alloc, object, &config);
     config.route_preset = try parseRoutePreset(object);
     config.routes = try parseRoutesAlloc(alloc, object);
+    if (config.ocr_mode == .visual_descriptions and
+        (config.route_preset != .explicit_only or config.routes.len != 1 or config.routes[0].extractor_type != .pdf)) return error.InvalidDocumentExtractionConfig;
     // An explicit OCR or audio route asks for a producer, so it needs one
     // configured. Presets only detect content: units they route to OCR or
     // transcription without a producer are marked *_not_configured instead.
@@ -2773,7 +2813,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
+    try rejectUnknownFields(ocr, &.{ "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
     if (reader != null and generator != null) return error.InvalidDocumentExtractionConfig;
@@ -2809,11 +2849,14 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         if (mode != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_mode = if (std.mem.eql(u8, mode.string, "auto"))
             .auto
+        else if (std.mem.eql(u8, mode.string, "visual_descriptions"))
+            .visual_descriptions
         else if (std.mem.eql(u8, mode.string, "always"))
             .always
         else
             return error.InvalidDocumentExtractionConfig;
     }
+    if (config.ocr_mode != .visual_descriptions and (ocr.contains("caption_format") or ocr.contains("caption_revision"))) return error.InvalidDocumentExtractionConfig;
     if (ocr.get("prompt")) |prompt| {
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
@@ -2962,7 +3005,7 @@ test "document extraction Apple OCR defaults to a plain prompt" {
     ));
 }
 
-fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8) !void {
+fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8, visual: bool) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionConfig,
@@ -2979,7 +3022,13 @@ fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8) !void {
         std.mem.eql(u8, provider.string, "ollama") or
         std.mem.eql(u8, provider.string, "vertex") or
         std.mem.eql(u8, provider.string, "gemini");
-    if (!known_provider) return error.InvalidDocumentExtractionConfig;
+    // These adapters also take image parts and report a finish reason.
+    // Preserve the existing transcription contract for non-caption recipes.
+    const vision_adapter = visual and (std.mem.eql(u8, provider.string, "anthropic") or
+        std.mem.eql(u8, provider.string, "bedrock") or
+        std.mem.eql(u8, provider.string, "openrouter") or
+        std.mem.eql(u8, provider.string, "cloudflare"));
+    if (!known_provider and !vision_adapter) return error.InvalidDocumentExtractionConfig;
     if (object.get("max_tokens")) |value| {
         if (value != .integer or value.integer <= 0) return error.InvalidDocumentExtractionConfig;
     }
@@ -3835,6 +3884,23 @@ fn nativeEmptyGridTables(alloc: Allocator, parsed: *pdf.reader.Reader, page_num:
     return try std.json.Stringify.valueAlloc(alloc, [_]documents.types.Table{.{ .id = 0, .rows = grid.shape.rows, .columns = grid.shape.columns, .cells = &.{} }}, .{});
 }
 
+// Caption producers never inherit native text, tables or OCR fallbacks.
+// Keep page slots stable for resumable jobs and source citations.
+fn visualPage(a: Allocator, parsed: *pdf.reader.Reader, number: usize) !Unit {
+    const selected = try parsed.pageMayHaveVisuals(number);
+    const box = try parsed.extractPageBox(number);
+    const rotation = try parsed.extractPageRotation(number);
+    const id = try std.fmt.allocPrint(a, "page:{d:0>6}", .{number});
+    errdefer a.free(id);
+    const label = try std.fmt.allocPrint(a, "{d}", .{number});
+    errdefer a.free(label);
+    const kind = try a.dupe(u8, "page");
+    errdefer a.free(kind);
+    const method = try a.dupe(u8, if (selected) "visual_pending" else "visual_skipped");
+    errdefer a.free(method);
+    return .{ .unit_id = id, .unit_type = kind, .method = method, .text = &.{}, .page_number = @intCast(number), .page_label = label, .page_bbox = .{ box.min_x, box.min_y, box.max_x, box.max_y }, .page_rotation = rotation, .char_start = 0, .char_end = 0, .extraction_status = if (selected) try a.dupe(u8, "pending_ocr") else null };
+}
+
 fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, decode_limits: pdf.reader.DecodeLimits) !Result {
     var parsed = try pdf.reader.Reader.initWithDecodeLimits(alloc, bytes, decode_limits);
     defer parsed.deinit();
@@ -3850,6 +3916,11 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
     var page_num: usize = 1;
     var cursor: usize = 0;
     while (page_num <= page_count) : (page_num += 1) {
+        if (ocr_mode == .visual_descriptions) {
+            units[initialized] = try visualPage(alloc, &parsed, page_num);
+            initialized += 1;
+            continue;
+        }
         const force_ocr = ocr_mode == .always;
         // `.always` forces the OCR attempt, but the merger still needs the
         // embedded candidate in order to retain whichever text is better.
@@ -4054,6 +4125,14 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         if (inspection_budget) |budget| {
             budget.inspection_page = page_num;
             budget.probe().check() catch |err| return budget.classifyError(err);
+        }
+        if (ocr_mode == .visual_descriptions) {
+            var visual = try visualPage(alloc, parsed, page_num);
+            defer visual.deinit(alloc);
+            const started = if (inspection_budget) |budget| try budget.beginDownstream() else 0;
+            try sink.on_unit(sink.ptr, &visual);
+            if (inspection_budget) |budget| try budget.endDownstream(started);
+            continue;
         }
         const force_ocr = ocr_mode == .always;
         // Keep embedded text even in forced mode so OCR is not a blind
@@ -7825,4 +7904,42 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     const fingerprint = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", changed, other)).?;
     defer a.free(fingerprint);
     try std.testing.expect(!std.mem.eql(u8, before, fingerprint));
+}
+
+test "visual descriptions require independent pinned PDF producers" {
+    const a = std.testing.allocator;
+    const prefix = "{\"route_preset\":\"explicit_only\",\"routes\":[{\"extractor\":{\"type\":\"pdf\"}}],\"ocr\":{\"mode\":\"visual_descriptions\",";
+    const pin = "@0123456789abcdef0123456789abcdef01234567";
+    inline for (.{ "reader", "generator" }, .{ "example/new-reader", "example/new-vision" }) |field, model| {
+        const head = prefix ++ "\"" ++ field ++ "\":{\"provider\":\"antfly\",\"model\":\"" ++ model;
+        var config = try parseConfig(a, head ++ pin ++ "\"}}}");
+        defer config.deinit(a);
+        try std.testing.expectEqual(OcrMode.visual_descriptions, config.ocr_mode);
+        try std.testing.expect(config.ocr_prompt.len > 0);
+        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, head ++ "\"}}}"));
+    }
+}
+
+test "visual descriptions keep external provider model names separate from configured identity" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_format":"page","caption_revision":"0123456789abcdef0123456789abcdef01234567","generator":{"provider":"openai","model":"vision-2026"}}}
+    ;
+    var config = try parseConfig(a, raw);
+    defer config.deinit(a);
+    try std.testing.expectEqualStrings(@import("visual_descriptions.zig").page_prompt, config.ocr_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "vision-2026@") == null);
+    try std.testing.expect(std.mem.startsWith(u8, config.ocr_model, "openai/vision-2026@"));
+}
+
+test "visual descriptions cannot override the pinned generator or use constrained output" {
+    const prefix =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_revision":"0123456789abcdef0123456789abcdef01234567","generator":{"provider":"anthropic","model":"vision"
+    ;
+    const a = std.testing.allocator;
+    var valid = try parseConfig(a, prefix ++ "}}}");
+    defer valid.deinit(a);
+    inline for (.{ ",\"generator\":{\"provider\":\"openai\",\"model\":\"other\"}", ",\"output_schema\":{\"type\":\"string\"}", ",\"tool_output\":\"arguments\"" }) |field| {
+        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ field ++ "}}}"));
+    }
 }

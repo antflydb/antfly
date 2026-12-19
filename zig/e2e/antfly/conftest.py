@@ -1996,6 +1996,31 @@ class PdfOcrE2EServer:
                 self.wfile.write(pdf)
 
             def do_POST(self) -> None:
+                if self.path == "/v1/chat/completions":
+                    payload = json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                    )
+                    outer.generator_calls.append(payload)
+                    body = json.dumps(
+                        {
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": outer.generator_text,
+                                    },
+                                    "finish_reason": outer.generator_finish_reason,
+                                }
+                            ]
+                        }
+                    ).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
                     payload = json.loads(
                         self.rfile.read(int(self.headers["Content-Length"]))

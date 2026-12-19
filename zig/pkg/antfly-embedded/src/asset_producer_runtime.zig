@@ -1295,6 +1295,12 @@ pub const Runtime = struct {
                 if (!remote) {
                     const local = self.antfly_provider orelse return error.InferenceInvocationMemoryUnavailable;
                     allocator_owner = try localInvocationAllocatorOwner(local);
+                    // The completion-aware JSON callback embeds image parts as data URIs.
+                    // Its caller owns the conversion even with a binary callback installed.
+                    if (requests[0].require_complete_generation) {
+                        if (local.generate_json == null) return error.UnsupportedInferenceFeature;
+                        break :blk .data_uri;
+                    }
                     if (parsed.output_schema != null and local.generate_json != null) break :blk .borrowed_binary;
                     if (local.generate_messages_with_attachments != null or
                         local.generate_messages_with_attachments_with_context != null) break :blk .borrowed_binary;
@@ -1540,6 +1546,7 @@ pub const Runtime = struct {
                 const local = self.antfly_provider orelse break :blk true;
                 if (parsed.generator.provider != .antfly or parsed.generator.url.len != 0)
                     break :blk true;
+                if (request.require_complete_generation) break :blk local.generate_json != null;
                 if (request.media.len > 0)
                     break :blk local.generate_messages_with_attachments_with_context != null;
                 break :blk local.generate_messages_with_context != null or
@@ -1910,7 +1917,7 @@ pub const Runtime = struct {
 
     fn requestsShareRoute(requests: []const asset_producer.Request) bool {
         for (requests[1..]) |request| {
-            if (request.producer_type != requests[0].producer_type) return false;
+            if (request.producer_type != requests[0].producer_type or request.require_complete_generation != requests[0].require_complete_generation) return false;
             if (!std.mem.eql(u8, request.config_json, requests[0].config_json)) return false;
         }
         return true;
@@ -3952,7 +3959,7 @@ pub const Runtime = struct {
             }
         }
 
-        const local_attachments = cfg.provider == .antfly and cfg.url.len == 0 and
+        const local_attachments = !request.require_complete_generation and cfg.provider == .antfly and cfg.url.len == 0 and
             self.antfly_provider != null and
             (self.antfly_provider.?.generate_messages_with_attachments_with_context != null or
                 self.antfly_provider.?.generate_messages_with_attachments != null) and
@@ -3967,8 +3974,6 @@ pub const Runtime = struct {
         const messages = [_]generating_runtime.ChatMessage{.{ .role = .user, .content = content }};
         try generating_runtime.validateGenerationMessagesTokenBudget(cfg, &messages);
         if (local_attachments) {
-            // This linked callback returns bare text without a completion reason.
-            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
             if ((try provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled())
                 return error.UnsupportedLocalRateLimit;
             const local = self.antfly_provider.?;
@@ -8356,10 +8361,19 @@ fn parseAntflyGenerateBatchResponseAlloc(
         }
         const response = item.object.get("response") orelse return error.InvalidGenerateBatchResponse;
         if (response == .null) return error.InvalidGenerateBatchResponse;
-        out[index] = .{
-            .identity = identity,
-            .result = .{ .value = try generateResponseContentAlloc(alloc, response, requests[index].require_complete_generation) },
+        // Once the index is authenticated, a truncated or malformed completion
+        // belongs to that item. Retain successful siblings without resubmission.
+        const complete = requests[index].require_complete_generation;
+        const content = generateResponseContentAlloc(alloc, response, complete) catch |err| {
+            if (!complete or (err != error.InferenceOutputIncomplete and err != error.InvalidGenerateBatchResponse)) return err;
+            out[index] = .{ .identity = identity, .result = .{ .item_error = .{
+                .cause = error.InferenceOutputIncomplete,
+                .code = .generation_failed,
+            } } };
+            seen[index] = true;
+            continue;
         };
+        out[index] = .{ .identity = identity, .result = .{ .value = content } };
         seen[index] = true;
     }
 
@@ -8404,7 +8418,7 @@ fn nonNegativeJsonUsize(value: ?std.json.Value) !usize {
 fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value, require_complete: bool) ![]u8 {
     if (response != .object) return error.InvalidGenerateBatchResponse;
     const choices = response.object.get("choices") orelse return error.InvalidGenerateBatchResponse;
-    if (choices != .array or choices.array.items.len == 0) return error.InvalidGenerateBatchResponse;
+    if (choices != .array or choices.array.items.len == 0 or (require_complete and choices.array.items.len != 1)) return error.InvalidGenerateBatchResponse;
     const choice = choices.array.items[0];
     if (choice != .object) return error.InvalidGenerateBatchResponse;
     if (require_complete) {
@@ -12044,4 +12058,43 @@ test "index document checkpoint producer refuses incomplete image transcripts be
             try std.testing.expectEqualStrings(text, items[0].text);
         }
     }
+}
+
+test "asset producer runtime isolates incomplete visual descriptions in an unordered batch" {
+    const a = std.testing.allocator;
+    const requests = [_]asset_producer.Request{
+        .{ .producer_type = .generator, .config_json = "{}", .source_text = "one", .item_id = "page-1", .require_complete_generation = true },
+        .{ .producer_type = .generator, .config_json = "{}", .source_text = "two", .item_id = "page-2", .require_complete_generation = true },
+    };
+    const payload =
+        \\{"data":[
+        \\{"index":1,"response":{"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}},
+        \\{"index":0,"response":{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}}]}
+    ;
+    const parsed = try parseAntflyGenerateBatchResponseAlloc(a, payload, &requests);
+    var batch = asset_producer.ProducedBatch{ .items = parsed.items, .execution = parsed.execution };
+    defer batch.deinit(a);
+    try batch.validateForRequests(&requests);
+    try std.testing.expectEqualStrings("ok", batch.items[0].result.value);
+    try std.testing.expectEqual(error.InferenceOutputIncomplete, batch.items[1].result.item_error.cause);
+    try std.testing.expect(!batch.items[1].result.item_error.retryable);
+}
+
+test "asset producer runtime plans visual descriptions for the completion-aware local route" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        fn generate(_: *anyopaque, _: Allocator, _: []const u8, _: ?RequestContext) ![]u8 {
+            unreachable;
+        }
+    };
+    var context: u8 = 0;
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .antfly_provider = .{ .ptr = &context, .owns_invocation_admission = true, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Fixture.generate } });
+    defer runtime.deinit();
+    const req = asset_producer.Request{ .producer_type = .generator, .config_json = "{\"provider\":\"antfly\",\"model\":\"local\"}", .source_text = "", .require_complete_generation = true, .inline_media_trusted = true, .media = &.{.{ .bytes = "x", .mime_type = "image/png" }} };
+    const plan = try runtime.producer().invocationMemoryForRequests(a, &.{req});
+    try std.testing.expectEqual(inference_work.AttachmentTransport.data_uri, plan.attachment_transport);
+    runtime.antfly_provider.?.generate_json = null;
+    try std.testing.expectError(error.UnsupportedInferenceFeature, runtime.producer().invocationMemoryForRequests(a, &.{req}));
 }
