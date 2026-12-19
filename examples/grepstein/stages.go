@@ -61,9 +61,13 @@ func waitCmd(args []string) error {
 	}
 }
 
-func indexComplete(raw []byte) (bool, error) {
+func indexComplete(raw []byte) (bool, error) { return indexReady(raw, false) }
+func indexReady(raw []byte, available bool) (bool, error) {
 	type observation struct {
 		Readiness struct {
+			Target         *uint64  `json:"target_revision"`
+			Published      *uint64  `json:"published_revision"`
+			Incarnation    string   `json:"incarnation"`
 			Complete       bool     `json:"complete"`
 			Queryable      bool     `json:"queryable"`
 			State          string   `json:"state"`
@@ -80,6 +84,10 @@ func indexComplete(raw []byte) (bool, error) {
 	check := func(o observation) (bool, error) {
 		if o.Readiness.State == "failed" {
 			return false, fmt.Errorf("index failed: %v", o.Readiness.PendingReasons)
+		}
+		r := o.Readiness
+		if available && !r.Complete {
+			return r.Queryable && r.Incarnation != "" && r.Target != nil && r.Published != nil && *r.Published == *r.Target && *r.Target > 0, nil
 		}
 		return o.Readiness.Complete && o.Readiness.Queryable, nil
 	}

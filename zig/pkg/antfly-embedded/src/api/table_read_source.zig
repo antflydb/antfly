@@ -971,7 +971,7 @@ pub const TableReadSource = struct {
             if (f.len == 0 or f[0] == '-' or std.mem.eql(u8, f, "*")) return invalid;
             try fields.append(a, f);
         }
-        for ([_][]const u8{ "unit_id", "provenance.source_sha256", "provenance.page_number", "provenance.page_bbox", "provenance.page_rotation" }) |f| {
+        for ([_][]const u8{ "unit_id", "provenance.tasks", "provenance.source_sha256", "provenance.page_number", "provenance.page_bbox", "provenance.page_rotation" }) |f| {
             for (fields.items) |existing| {
                 if (std.mem.eql(u8, f, existing) or (std.mem.eql(u8, existing, "provenance") and std.mem.startsWith(u8, f, "provenance."))) break;
             } else try fields.append(a, f);
@@ -1915,7 +1915,7 @@ pub fn testVisualHierarchy() !void {
             const digest: []const u8 = if (fixture.stale and image) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" else "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             const method: []const u8 = if (image) "visual_description" else "native";
             const payload: []const u8 = if (image) "disk" else "ABC";
-            const unit = .{ .unit_id = "page:000001", .text = payload, .provenance = .{ .method = method, .page_number = 1, .page_rotation = 0, .page_bbox = .{ 0, 0, 100, 100 }, .source_sha256 = digest, .reader_model = "acme/reader", .reader_revision = "ffffffffffffffffffffffffffffffffffffffff", .extraction_status = "completed", .text_regions = .{.{ .bbox = .{ 1, 1, 10, 10 }, .span = .{ 0, 4 } }} } };
+            const unit = .{ .unit_id = "page:000001", .text = payload, .provenance = .{ .method = method, .tasks = .{ .native_text = "completed", .ocr = "partial" }, .page_number = 1, .page_rotation = 0, .page_bbox = .{ 0, 0, 100, 100 }, .source_sha256 = digest, .reader_model = "acme/reader", .reader_revision = "ffffffffffffffffffffffffffffffffffffffff", .extraction_status = "completed", .text_regions = .{.{ .bbox = .{ 1, 1, 10, 10 }, .span = .{ 0, 4 } }} } };
             const hit = .{ ._source = unit, ._sort = .{ token, "id" } };
             return .{ .json = try std.json.Stringify.valueAlloc(a, .{ .responses = .{.{ .hits = .{ .hits = .{hit} } }} }, .{}) };
         }
@@ -1928,6 +1928,8 @@ pub fn testVisualHierarchy() !void {
     defer result.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, result.json, "\"caption\":\"disk\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result.json, "\"text\":\"ABC\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.json, "\"captioning\":\"completed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.json, "\"ocr\":\"partial\"") != null);
     fixture.stale = true;
     try std.testing.expectError(error.HierarchyCursorStale, source.query(a, "docs", req, .read_index));
 }

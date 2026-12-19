@@ -933,6 +933,33 @@ class NativeStreams(unittest.TestCase):
         self.assertTrue(events[-1]["stats"]["complete"])
         self.assertNotIn("incomplete extraction coverage", result.stderr)
 
+    def test_allow_incomplete_preserves_coverage_and_rejects_drift(self):
+        self.complete = False
+        for pattern, code in [("Tuesday", 0), ("absent", 1)]:
+            result = self.run_grep(pattern, "--allow-incomplete")
+            self.assertEqual(result.returncode, code, result.stderr)
+            stats = json.loads(result.stdout.splitlines()[-1])["stats"]
+            self.assertTrue(stats["scan_complete"])
+            self.assertFalse(stats["coverage_complete"])
+            self.assertFalse(stats["complete"])
+        self.assertEqual(
+            self.run_grep(
+                "Tuesday", "--allow-incomplete", "--require-complete"
+            ).returncode,
+            2,
+        )
+        handler = self.server.RequestHandlerClass
+        post = handler.do_POST
+
+        def change(request):
+            post(request)
+            self.revision += 1
+
+        handler.do_POST = change
+        result = self.run_grep("Tuesday", "--allow-incomplete")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("observation_changed", result.stdout)
+
     def test_available_content_is_searched_with_incomplete_coverage(self):
         self.complete = False
         for pattern, expected_matches in [("Tuesday", 2), ("absent", 0)]:

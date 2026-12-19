@@ -128,7 +128,7 @@ func TestMigrationCutover(t *testing.T) {
 		t.Fatal("graph marker crossed pipelines")
 	}
 	var writes, creates atomic.Int32
-	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "attach", "ok", "restore"} {
+	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "available", "attach", "validate", "ok", "restore"} {
 		t.Run(problem, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus")
@@ -147,12 +147,21 @@ func TestMigrationCutover(t *testing.T) {
 					}
 					json.NewEncoder(w).Encode(doc)
 				case path == "/query":
+					if problem == "available" {
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"retained","provenance":{"method":"pdf_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"failed_ocr"}}}]}}]}`, doc["url"], hash)
+						return
+					}
 					servePDFUnits(w, doc["url"].(string), []int{1})
 				case path == "/documents/doc/artifacts/document_units_v2":
 					if r.URL.Query().Get("detail") != "raw" {
 						t.Error("missing raw manifest")
 					}
 					m := map[string]any{"source_url": doc["url"], "source_fingerprint": "f", "generation": 1, "unit_count": 1, "ocr_attempted_count": 1, "ocr_failed_count": 0, "route_type": "pdf", "_parent_doc_key": "doc", "_artifact_name": "document_units_v2", "pdf_sha256": hash, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+					if problem == "available" {
+						m["ocr_failed_page_numbers"] = []int{1}
+						m["ocr_failed_count"] = 1
+						m["incomplete_unit_count"] = 1
+					}
 					if problem == "digest" {
 						m["pdf_sha256"] = strings.Repeat("b", 64)
 					}
@@ -196,6 +205,11 @@ func TestMigrationCutover(t *testing.T) {
 					if problem == "wrong" || problem == "restore" {
 						artifact = "document_chunks_v1"
 					}
+					if problem == "available" && path != "/indexes/full_text_index_v1" {
+						status := json.RawMessage(`{"readiness":{"queryable":true,"incarnation":"a","target_revision":2,"published_revision":2}}`)
+						json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": artifact}}}, "status": status, "shard_status": map[string]any{"one": status}})
+						return
+					}
 					ready := problem != "pending" || path != "/indexes/document_text_v2"
 					fmt.Fprintf(w, `{"config":{"type":"full_text","field":"text","sources":[{"artifact":"%s"}]},"status":{"doc_count":%d,"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":%t,"queryable":true}}}}`, artifact, count, ready)
 				case path == "/index-aliases/document_search" && r.Method == "GET":
@@ -209,6 +223,9 @@ func TestMigrationCutover(t *testing.T) {
 					var b map[string]any
 					_ = json.NewDecoder(r.Body).Decode(&b)
 					target, old, require := "document_text_v2", "document_text", "complete"
+					if problem == "available" {
+						require = "queryable"
+					}
 					if problem == "restore" {
 						target, old, require = old, target, "queryable"
 					}
@@ -230,11 +247,22 @@ func TestMigrationCutover(t *testing.T) {
 			if problem == "restore" {
 				action, pipeline, expected = "restore", "v1", "document_text_v2"
 			}
-			if problem == "attach" {
-				action = "attach"
+			if problem == "attach" || problem == "validate" {
+				action = problem
 			}
-			err := migrateCmd([]string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"})
-			if (err == nil) != (problem == "ok" || problem == "attach" || problem == "restore") {
+			args := []string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"}
+			if problem == "available" {
+				if migrateCmd(args) == nil {
+					t.Fatal("default promoted partial coverage")
+				}
+				args = append(args, "--coverage", "available")
+				if err := migrateCmd(args); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			err := migrateCmd(args)
+			if (err == nil) != (problem == "ok" || problem == "validate" || problem == "attach" || problem == "restore") {
 				t.Fatal(problem, err)
 			}
 		})
@@ -242,7 +270,7 @@ func TestMigrationCutover(t *testing.T) {
 	if creates.Load() != 2 {
 		t.Fatal(creates.Load())
 	}
-	if writes.Load() != 3 {
+	if writes.Load() != 4 {
 		t.Fatal(writes.Load())
 	}
 }

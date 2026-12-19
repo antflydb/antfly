@@ -164,6 +164,7 @@ fn scanStream(search: anytype, http: *httpx.Client, config: Config, table: Table
         return;
     }
     if (search.stopped() and !quietCoverageOnly(search)) {
+        search.stable_coverage = false;
         // A quiet match does not certify unobserved streams when cancellation
         // or budget exhaustion prevents their readiness checks.
         search.summary.coverage_complete = false;
@@ -198,7 +199,10 @@ fn scanStream(search: anytype, http: *httpx.Client, config: Config, table: Table
     }
     // These observations are not a coverage certificate for remote_snapshot.
     // A moving revision cannot certify complete coverage of that scan's cut.
-    if (before.complete and (!after.complete or !before.sameRevision(after))) {
+    if (before.complete != after.complete or !before.sameRevision(after)) search.stable_coverage = false;
+    if (!before.complete and (after.complete or !before.sameRevision(after))) {
+        try search.reportCoverage(table.alias orelse table.name, stream.artifact.?, false, "observation_changed", after);
+    } else if (before.complete and (!after.complete or !before.sameRevision(after))) {
         try search.reportCoverage(table.alias orelse table.name, stream.artifact.?, false, if (!after.complete) "source_incomplete" else "observation_changed", after);
     } else if (before.complete) {
         // Even an exhaustive no-match must identify the revision at which

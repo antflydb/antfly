@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -65,6 +66,9 @@ func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id
 }
 
 func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool) (int, error) {
+	return checkPublishedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, nil)
+}
+func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int) (int, error) {
 	var expectedPDF string
 	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && unitsArtifact != corpusUnits {
 		uri, err := url.Parse(source)
@@ -79,7 +83,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 	attempts := 0
 	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
 	var headers http.Header
-	if visual {
+	if visual || len(failedPages) > 0 {
 		headers = http.Header{"Prefer": {"retained-snapshot"}}
 	}
 	pageSize := 100
@@ -94,7 +98,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && unitsArtifact != corpusUnits {
-			body["fields"] = []string{"text", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
+			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -143,7 +147,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 								Source          string          `json:"source_url"`
 								Used            bool            `json:"transcript_used"`
 								Attempted       *bool           `json:"ocr_attempted"`
-								OCRUsed         bool            `json:"ocr_used"`
+								OCRUsed         *bool           `json:"ocr_used"`
 								TranscriptSpans []struct {
 									Start     *uint64 `json:"start_ms"`
 									End       *uint64 `json:"end_ms"`
@@ -198,11 +202,11 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 				}
 				valid := unit.Text != nil && !p.Quality.Verified && p.Attempted != nil && *p.Attempted == (p.Method != "visual_skipped")
 				if text == "" {
-					valid = valid && !p.OCRUsed && (len(p.Regions) == 0 || string(p.Regions) == "null" || string(p.Regions) == "[]") && ((p.Method == "visual_skipped" && p.Status == "") || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
+					valid = valid && (p.OCRUsed == nil || !*p.OCRUsed) && (len(p.Regions) == 0 || string(p.Regions) == "null" || string(p.Regions) == "[]") && ((p.Method == "visual_skipped" && p.Status == "") || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
 				} else {
 					var ok bool
 					regions, ok = captionRegions(p.Regions, text)
-					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
+					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed != nil && *p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
 					evidence++
 				}
 				if !valid {
@@ -211,8 +215,23 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			}
 
 			if profile.Evidence == pdfPageEvidence {
-				if state := unit.Provenance.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
+				p := unit.Provenance
+				if _, failed := slices.BinarySearch(failedPages, units+1); failed {
+					// Only retain the original literal evidence. A generated replacement
+					// cannot satisfy an incomplete transcription.
+					if p.Status != "failed_ocr" || p.Method != "pdf_text" || p.OCRUsed == nil || *p.OCRUsed || p.Attempted == nil || !*p.Attempted || strings.TrimSpace(text) == "" {
+						return 0, fmt.Errorf("%s: unverifiable partial PDF page %d", id, units+1)
+					}
+				} else if state := p.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
+				}
+				if !visual && len(failedPages) > 0 {
+					if p.Attempted == nil || unit.Text == nil {
+						return 0, fmt.Errorf("%s: missing attempt or text evidence on page %d", id, units+1)
+					}
+					if *p.Attempted {
+						attempts++
+					}
 				}
 				if !visual && unitsArtifact != corpusUnits {
 					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) {
@@ -230,7 +249,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			}
 			if profile.Evidence == groundedImageEvidence {
 				blocks, err := validateGroundedImage(text)
-				if err != nil || !unit.Provenance.OCRUsed {
+				if err != nil || unit.Provenance.OCRUsed == nil || !*unit.Provenance.OCRUsed {
 					return 0, fmt.Errorf("%s: missing grounded image evidence: %v", id, err)
 				}
 				evidence += blocks
@@ -264,10 +283,13 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			break
 		}
 		next := hits[len(hits)-1].Sort
-		if (visual && snapshot == "") || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
+		if ((visual || len(failedPages) > 0) && snapshot == "") || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
 			return 0, fmt.Errorf("%s: native unit traversal has no stable continuation", id)
 		}
 		cursor = next
+	}
+	if len(failedPages) > 0 && attempts != expectedAttempts {
+		return 0, fmt.Errorf("%s: partial OCR attempts differ from manifest", id)
 	}
 	if visual && expectedAttempts >= 0 && attempts != expectedAttempts {
 		return 0, fmt.Errorf("%s: visual attempts differ from manifest", id)

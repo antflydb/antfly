@@ -53,6 +53,7 @@ function pageEvidence(match) {
   const known = q?.version === 1 && Object.hasOwn(qualityLabels, q.status);
   return {
     status: known ? q.status : "unknown",
+    partial: field("extraction_status") === "failed_ocr",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
     method: field("method"), warning: field("extraction_warning"),
@@ -210,7 +211,7 @@ function reviewControls(side, original, page, version) {
 
 function pageReview(card, info, url, offset, transcript, version) {
   const badge = document.createElement("strong");
-  badge.textContent = info.generated ? (info.method === "visual_page_description" ? "AI-generated whole-page description" : "AI-generated description") + " · verify the original before citing" : [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified",
+  badge.textContent = info.generated ? (info.method === "visual_page_description" ? "AI-generated whole-page description" : "AI-generated description") + " · verify the original before citing" : [info.partial && "Some text could not be transcribed", qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified",
     info.model, info.revision].filter(Boolean).join(" · ");
   card.append(document.createElement("br"), badge);
   if (!Number.isSafeInteger(info.page) || info.page < 1) return;
@@ -494,6 +495,9 @@ async function searchPage(submitted, page) {
     status.textContent =
       total +
       " results. Semantic and graph modes require their enrichment stages to finish.";
+    const coverage = (data.responses || []).map(group => group.observed_coverage);
+    if (coverage.includes("partial")) status.textContent += " Some PDF text is missing. A search can miss matches.";
+    else if (coverage.includes("unknown")) status.textContent += " PDF coverage could not be verified.";
   } catch (error) {
     if (request === current && error.name !== "AbortError") status.textContent = error.message;
   }

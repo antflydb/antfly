@@ -45,6 +45,7 @@ pub const Options = struct {
     table_token: ?[]const u8 = null,
     table_filter: ?[]const u8 = null,
     require_complete: bool = false,
+    allow_incomplete: bool = false,
     max_index_documents: usize = 100000,
     max_spill_bytes: usize = 1024 * 1024 * 1024,
     max_pending_output: usize = 64 * 1024 * 1024,
@@ -555,7 +556,7 @@ pub const Options = struct {
                     self.json_compact = true;
                     continue;
                 }
-                const toggles = .{ .{ "--require-complete", "require_complete" }, .{ "--fixed-strings", "fixed" }, .{ "--ignore-case", "ignore_case" }, .{ "--word-regexp", "word" }, .{ "--line-regexp", "whole_line" }, .{ "--invert-match", "invert" }, .{ "--line-number", "line_numbers" }, .{ "--files-with-matches", "files_with_matches" }, .{ "--count", "count" }, .{ "--quiet", "quiet" }, .{ "--files", "files" }, .{ "--hidden", "hidden" }, .{ "--no-ignore", "no_ignore" }, .{ "--text", "text" }, .{ "--json", "json" }, .{ "--help", "help" }, .{ "--version", "version" } };
+                const toggles = .{ .{ "--require-complete", "require_complete" }, .{ "--allow-incomplete", "allow_incomplete" }, .{ "--fixed-strings", "fixed" }, .{ "--ignore-case", "ignore_case" }, .{ "--word-regexp", "word" }, .{ "--line-regexp", "whole_line" }, .{ "--invert-match", "invert" }, .{ "--line-number", "line_numbers" }, .{ "--files-with-matches", "files_with_matches" }, .{ "--count", "count" }, .{ "--quiet", "quiet" }, .{ "--files", "files" }, .{ "--hidden", "hidden" }, .{ "--no-ignore", "no_ignore" }, .{ "--text", "text" }, .{ "--json", "json" }, .{ "--help", "help" }, .{ "--version", "version" } };
                 var handled = false;
                 inline for (toggles) |toggle| {
                     if (std.mem.eql(u8, name, toggle[0])) {
@@ -905,6 +906,7 @@ pub const Options = struct {
 
         if (self.column and !self.line_numbers_explicit) self.line_numbers = true;
 
+        if (self.allow_incomplete and self.require_complete) return error.ConflictingFlags;
         if (self.ask != null and self.pattern_files.items.len > 0) return error.ConflictingFlags;
     }
 };
