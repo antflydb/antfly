@@ -3797,7 +3797,20 @@ def _assert_repair_clears_debt(stateful_api, cluster=None):
     assert queued["table_name"] == table
     control = f"{repair}/jobs/{queued['job_id']}"
     cancelled = stateful_api.post(control + "/cancel", {})
-    assert cancelled["phase"] == "cancelled", cancelled
+
+    # A scheduler can claim the queued job between POSTs. Cancellation
+    # then persists the request while the active attempt winds down.
+    def cancellation_complete():
+        nonlocal cancelled
+        if cancelled["phase"] == "cancelled":
+            return True
+        assert cancelled["phase"] == "running" and cancelled["cancel_requested"], (
+            cancelled
+        )
+        cancelled = stateful_api.get(control)
+        return cancelled["phase"] == "cancelled"
+
+    assert wait_until(cancellation_complete, timeout_s=60, interval_s=0.5), cancelled
     assert stateful_api.get(control)["phase"] == "cancelled"
 
     document.update(
