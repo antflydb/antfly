@@ -1289,6 +1289,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn bounds unresolved coordinator decision retries",
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn participant fanout is bounded and concurrent",
+            "distributed txn scoped follower redelivery",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
             "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
@@ -1498,6 +1499,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "api query contract serializes hydrated unit ancestor for direct unit hits",
             "table read distributed sorted merge uses catalog runtime schema and rejects incomplete shard windows",
             "provisioned standby read gate permits stale reads and routes non-stale reads to primary",
+            "graph projection routes preserve stale reads",
             "provisioned routed searches require derived visibility before admission",
             "provisioned searches and scans never weaken failed read index to stale",
             "provisioned local query reuses resident generation without readonly open",
@@ -1991,6 +1993,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     evaluation_graph_step.dependOn(&evaluation_public_graph.step);
     evaluation_graph_step.dependOn(&evaluation_distributed_graph.step);
     const run_api_table_writes_docid_tests = @import("linked_tests.zig").runPair(b, api_table_writes_docid_tests, write_implementation_tests);
+    const follower_recovery_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{
+        "distributed txn scoped follower redelivery",
+        "distributed txn abort fanout",
+        "distributed txn coordinator never aborts after durable commit decision",
+    });
+    follower_recovery_run.addArg("--require-no-skips");
+    b.step("antfly-api-follower-recovery-test", "Check participant decision delivery and durable recovery obligations").dependOn(&follower_recovery_run.step);
     const graph_atomic_lane_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_writes_docid_tests.executable, &.{ "raft single-group fast path retains ordinary graph transforms and rejects protected effects", "single group write cancels inside catalog capture" });
     graph_atomic_lane_run.addArg("--require-no-skips");
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);

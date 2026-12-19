@@ -4008,6 +4008,27 @@ fn runPrepareFanout(
     }
 }
 
+/// Only followers of an established decision reach this path. A hidden
+/// restore participant is outside ordinary serving routes. Redeliver the
+/// identical decision while the plan's scoped router is still attached.
+/// Never retry a prepare or infer success from an ambiguous response.
+fn deliverFollowerDecision(worker: anytype, alloc: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !void {
+    const scoped = req.restore_staging_scope != null and req.restore_staging_plan_id != null;
+    var retries: usize = 0;
+    while (true) {
+        worker.resolveGroupWithCancellation(alloc, group, table, req, cancellation) catch |err| {
+            if (!scoped or retries == 2 or cancellation.isCancelled()) return err;
+            switch (err) {
+                error.UnexpectedHttpStatus, error.RaftBatchWriteOutcomeUnknown, error.StorageReadTemporarilyUnavailable, error.RestoreStagingProgressChanged, error.GroupLeaderUnavailable, error.ConnectionResetByPeer, error.ConnectionClosed, error.ConnectionRefused, error.Timeout => {},
+                else => return err,
+            }
+            retries += 1;
+            continue;
+        };
+        return;
+    }
+}
+
 const ResolveFollowerFanoutTask = struct {
     fn run(
         worker: ParticipantWorker,
@@ -4023,7 +4044,7 @@ const ResolveFollowerFanoutTask = struct {
     ) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        worker.resolveGroupWithCancellation(arena.allocator(), participant.group_id, participant.table_name, .{
+        deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, .{
             .restore_staging_scope = participant.restore_staging_scope,
             .restore_staging_plan_id = participant.restore_staging_plan_id,
             .txn_id = txn_id,
@@ -6377,14 +6398,14 @@ const AbortFollowerFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         slot.reset();
-        if (resolve) worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+        if (resolve) deliverFollowerDecision(worker, arena.allocator(), participant.group_id, participant.table_name, .{
             .restore_staging_scope = participant.restore_staging_scope,
             .restore_staging_plan_id = participant.restore_staging_plan_id,
             .txn_id = txn_id,
             .status = .aborted,
             .commit_version = timestamp,
             .sync_level = .write,
-        }) catch |err| {
+        }, .none) catch |err| {
             if (!allow_missing_state or err != error.TxnNotFound) {
                 slot.err = err;
                 return;
@@ -7989,6 +8010,41 @@ fn consumerTests() type {
                 ),
             );
             try std.testing.expectEqual(@as(usize, 1), local_probe.calls);
+        }
+
+        test "distributed txn scoped follower redelivery preserves the exact decision and bounds failure" {
+            const Fixture = struct {
+                expected: TxnResolveRequest,
+                calls: usize = 0,
+                failure: anyerror = error.UnexpectedHttpStatus,
+                fn resolveGroupWithCancellation(self: *@This(), _: std.mem.Allocator, group: u64, table: []const u8, req: TxnResolveRequest, _: db_mod.types.CancellationToken) !void {
+                    try std.testing.expectEqual(@as(u64, 42), group);
+                    try std.testing.expectEqualStrings("hidden", table);
+                    try std.testing.expectEqualDeep(self.expected, req);
+                    self.calls += 1;
+                    if (self.calls != 2 or self.failure != error.UnexpectedHttpStatus) return self.failure;
+                }
+                fn deliver(self: *@This()) !void {
+                    self.calls = 0;
+                    return deliverFollowerDecision(self, std.testing.allocator, 42, "hidden", self.expected, .none);
+                }
+            };
+            var fixture: Fixture = .{ .expected = .{ .txn_id = @splat(1), .commit_version = 17, .status = .committed, .sync_level = .write, .restore_staging_scope = @splat(2), .restore_staging_plan_id = @splat(3) } };
+            for ([_]db_mod.types.TxnStatus{ .committed, .aborted }) |status| {
+                fixture.expected.status = status;
+                try fixture.deliver();
+                try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+            }
+            fixture.failure = error.DecisionConflict;
+            try std.testing.expectError(error.DecisionConflict, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+            fixture.failure = error.ConnectionResetByPeer;
+            try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+            fixture.expected.restore_staging_scope = null;
+            fixture.expected.restore_staging_plan_id = null;
+            try std.testing.expectError(error.ConnectionResetByPeer, fixture.deliver());
+            try std.testing.expectEqual(@as(usize, 1), fixture.calls);
         }
 
         test "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery" {
