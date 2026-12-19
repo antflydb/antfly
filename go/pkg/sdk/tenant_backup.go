@@ -218,7 +218,7 @@ func checkTenantFragment(first, e *TenantLogEntry, head uint64) (*TenantLogEntry
 	return first, nil
 }
 
-func (s *tenantSnapshot) applyEntry(e *TenantLogEntry) error {
+func (s *tenantSnapshot) validateEntry(e *TenantLogEntry) error {
 	part, err := NewTenantPartition(s.TenantID)
 	if err != nil || !validArchiveRows(part, *s, e.Inserts) {
 		return errTenantBackup
@@ -227,6 +227,15 @@ func (s *tenantSnapshot) applyEntry(e *TenantLogEntry) error {
 		if !validArchiveKey(part, k) {
 			return errTenantBackup
 		}
+	}
+	return nil
+}
+
+func (s *tenantSnapshot) applyEntry(e *TenantLogEntry) error {
+	if err := s.validateEntry(e); err != nil {
+		return err
+	}
+	for _, k := range e.Deletes {
 		delete(s.Rows, k)
 	}
 	for k, v := range e.Inserts {

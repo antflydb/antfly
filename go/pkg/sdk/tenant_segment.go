@@ -147,49 +147,55 @@ func ApplyTenantLogSegment(ctx context.Context, r io.Reader, raw, key []byte) ([
 	if err != nil {
 		return nil, err
 	}
-	header := make([]byte, 8+aead.Overhead())
-	if _, err := io.ReadFull(r, header); err != nil {
+	if err := replayTenantSegment(ctx, r, aead, a.Checksum, a.Snapshot.Cursor, a.Snapshot.applyEntry); err != nil {
 		return nil, err
 	}
-	token, err := aead.Open(nil, nil, header, []byte(segmentDomain+a.Checksum))
+	return a.Snapshot.encode()
+}
+
+// A caller must stage all effects privately until the entire segment has
+// been verified, including the last commit boundary and end of input.
+func replayTenantSegment(ctx context.Context, r io.Reader, aead cipher.AEAD, checksum string, cursor TenantLogCursor, emit func(*TenantLogEntry) error) error {
+	header := make([]byte, 8+aead.Overhead())
+	if _, err := io.ReadFull(r, header); err != nil {
+		return err
+	}
+	token, err := aead.Open(nil, nil, header, []byte(segmentDomain+checksum))
 	if err != nil {
-		return nil, errTenantBackup
+		return errTenantBackup
 	}
 	head := binary.BigEndian.Uint64(token)
-	s := &a.Snapshot
-	if head < s.Cursor.After {
-		return nil, errTenantBackup
+	if head < cursor.After {
+		return errTenantBackup
 	}
 	var first *TenantLogEntry
-	for s.Cursor.After < head {
+	for cursor.After < head {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		position := s.Cursor.After + 1
+		position := cursor.After + 1
 		var e TenantLogEntry
 		if err := readTenantFrame(r, aead, header, position, maxLogFrame, &e); err != nil {
-			return nil, err
+			return err
 		}
-		page := TenantLogPage{Scope: s.Cursor.Scope, AvailableFrom: 1, Head: head, Cursor: position, Entry: &e}
-		if _, err := validateTenantLog(&page, &s.Cursor); err != nil {
-			return nil, err
+		page := TenantLogPage{Scope: cursor.Scope, AvailableFrom: 1, Head: head, Cursor: position, Entry: &e}
+		if _, err := validateTenantLog(&page, &cursor); err != nil {
+			return err
 		}
 		first, err = checkTenantFragment(first, &e, head)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if err := s.applyEntry(&e); err != nil {
-			return nil, err
+		if err := emit(&e); err != nil {
+			return err
 		}
+		cursor.After = position
 	}
 	var extra [1]byte
 	if _, err := io.ReadFull(r, extra[:]); err != io.EOF || first != nil {
-		return nil, errTenantBackup
+		return errTenantBackup
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return s.encode()
+	return ctx.Err()
 }
 
 func readTenantFrame(r io.Reader, aead cipher.AEAD, header []byte, position uint64, limit uint32, value any) error {

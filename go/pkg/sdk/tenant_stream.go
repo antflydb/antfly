@@ -28,6 +28,8 @@ import (
 
 const streamDomain = "antfly/tenant/stream/1/"
 const maxStreamFrame = 2 << 20
+const maxSnapshotPageBytes = 1 << 20
+const maxSnapshotPageRows = 128
 
 type tenantStreamInfo struct {
 	tenant, column string
@@ -38,7 +40,7 @@ type tenantStreamInfo struct {
 }
 
 func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
-	if !page.WholeTenant || page.Scope == "" || page.Rows == nil || len(page.Rows) > 128 || !tenantIdentifier.MatchString(page.TenantColumn) {
+	if !page.WholeTenant || page.Scope == "" || page.Rows == nil || len(page.Rows) > maxSnapshotPageRows || !tenantIdentifier.MatchString(page.TenantColumn) {
 		return errTenantBackup
 	}
 	cursor := TenantLogCursor{Scope: page.Scope, After: page.Head}
@@ -64,11 +66,16 @@ func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
 		return errTenantBackup
 	}
 	data, err := json.Marshal(page.Rows)
-	if err != nil || len(data) > 1<<20 {
+	if err != nil || len(data) > maxSnapshotPageBytes {
 		return errors.New("tenant snapshot page exceeds 1 MiB, reduce page size")
 	}
 	s.rows += len(page.Rows)
 	return nil
+}
+
+func newTenantStreamWriter(w io.Writer, aead cipher.AEAD, table string) (*tenantSegmentWriter, error) {
+	writer := &tenantSegmentWriter{w: w, aead: aead, header: aead.Seal(nil, nil, nil, []byte(streamDomain+table))}
+	return writer, writer.write(writer.header)
 }
 
 // WriteTenantSnapshot writes a bounded-memory encrypted snapshot, including
@@ -82,8 +89,8 @@ func (c *AntflyClient) WriteTenantSnapshot(ctx context.Context, w io.Writer, tab
 	if w == nil || !tenantIdentifier.MatchString(table) {
 		return TenantLogCursor{}, errTenantBackup
 	}
-	writer := tenantSegmentWriter{w: w, aead: aead, header: aead.Seal(nil, nil, nil, []byte(streamDomain+table))}
-	if err := writer.write(writer.header); err != nil {
+	writer, err := newTenantStreamWriter(w, aead, table)
+	if err != nil {
 		return TenantLogCursor{}, err
 	}
 	var pos *TenantExportCursor
