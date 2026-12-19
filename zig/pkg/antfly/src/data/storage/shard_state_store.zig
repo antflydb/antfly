@@ -5543,6 +5543,23 @@ test "shard state snapshot recovers the installed statement route after owner re
                 try std.testing.expectEqualDeep(point, left.parent);
                 try std.testing.expectEqual(point.position.index, left.entry.predecessor);
                 try std.testing.expectEqualDeep(prepared.next.ranges[0].bounds, left.bounds);
+                const floor = try receipts.visibility.successorFloor(left.entry.owner, &.{point});
+                const accepted: receipts.visibility.InstalledBaseline = .{ .binding = mounted, .progress = .{
+                    .owner = left.entry.owner,
+                    .position = .{ .term = 3, .index = 32 },
+                    .last = floor,
+                    .closed = floor,
+                } };
+                const installed_left = try activation.Split.Installed.sign(&prepared, prepared.next.ranges[0], left, accepted, key);
+                try installed_left.verify(&prepared, 0, proof, key.public_key, 0, key.public_key);
+                try std.testing.expectError(error.InvalidTimelineOwner, installed_left.verify(&prepared, 1, proof, key.public_key, 0, key.public_key));
+                var altered_ack = installed_left;
+                altered_ack.ack.index += 1;
+                try std.testing.expectError(error.InvalidTimelineBaseline, altered_ack.verify(&prepared, 0, proof, key.public_key, 0, key.public_key));
+                var later = accepted;
+                later.progress.position.index += 1;
+                try std.testing.expectError(error.InvalidTimelineBaseline, activation.Split.Installed.sign(&prepared, prepared.next.ranges[0], left, later, key));
+                try std.testing.expectError(error.InvalidTimelineBaseline, installed_left.ack.verify(try prepared.next.digest(a), prepared.next.ranges[0], key.public_key));
                 const right = try successor(&prepared, destination, proof, key.public_key, 0, .{ .term = 1, .index = 2 });
                 try std.testing.expectEqualDeep(point, right.parent);
                 try std.testing.expectEqual(0, right.entry.predecessor);

@@ -2682,16 +2682,18 @@ pub const TopologyEpoch = struct {
     }
 
     pub fn add(self: *@This(), range: *const RangeRecord) void {
-        self.hasher.update(std.mem.asBytes(&range.group_id));
-        self.hasher.update(std.mem.asBytes(&range.range_id));
-        const identity_shard_id = rangeDocIdentityShardId(range.*);
-        const identity_range_id = rangeDocIdentityRangeId(range.*);
+        self.addParts(range.group_id, range.range_id, rangeDocIdentityShardId(range.*), rangeDocIdentityRangeId(range.*), range.start_key, range.end_key);
+    }
+
+    pub fn addParts(self: *@This(), group_id: u64, range_id: u64, identity_shard_id: u64, identity_range_id: u64, start_key: []const u8, end_key: ?[]const u8) void {
+        self.hasher.update(std.mem.asBytes(&group_id));
+        self.hasher.update(std.mem.asBytes(&range_id));
         self.hasher.update(std.mem.asBytes(&identity_shard_id));
         self.hasher.update(std.mem.asBytes(&identity_range_id));
-        self.hasher.update(range.start_key);
-        if (range.end_key) |end_key| {
+        self.hasher.update(start_key);
+        if (end_key) |upper| {
             self.hasher.update(&[_]u8{1});
-            self.hasher.update(end_key);
+            self.hasher.update(upper);
         } else {
             self.hasher.update(&[_]u8{0});
         }

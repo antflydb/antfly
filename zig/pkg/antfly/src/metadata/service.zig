@@ -5162,7 +5162,7 @@ fn requireStatementDecoder(decoders: *metadata_api.StatementDecoders, command: s
     switch (command) {
         .publish_statement_frontier => decoders.frontier = true,
         .prepare_statement_timeline, .activate_statement_timeline => decoders.timeline = true,
-        .decide_statement_split => {
+        .decide_statement_split, .publish_statement_split => {
             decoders.timeline = true;
             decoders.split = true;
         },
@@ -11579,6 +11579,35 @@ pub const MetadataHttpService = struct {
             const committed = try store.decidedStatementSplit(self.alloc, group, decision.prior.table, budget) orelse return error.InvalidTableTransitionFence;
             defer self.alloc.free(committed);
             if (!std.mem.eql(u8, committed, encoded)) return error.InvalidTableTransitionFence;
+        }
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+    }
+
+    /// A committed command can lose its compare-and-set. Require the
+    /// installed route to identify this exact decision before returning.
+    pub fn publishStatementSplit(self: *MetadataHttpService, term: u64, publication: TimelineActivation.Split.Publication, context: api_operation.RequestContext) !void {
+        const request = try context.platformDeadline();
+        try request.ensureActive();
+        if (!metadata_api.statement_split_decoder_ready) return error.UnsupportedRaftBatchProtocolVersion;
+        if (request.deadline_ns == null or publication.table == 0 or publication.owners.len > 4096) return error.InvalidTableTransitionFence;
+        if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const group = self.metadata_group_id;
+        const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{ .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
+        try self.ensureLinearizableReadWithContext(request);
+        if (!try store.statementSplitPublished(group, publication.table, publication.decision, budget)) {
+            const committed = try store.decidedStatementSplit(self.alloc, group, publication.table, budget) orelse return error.InvalidTableTransitionFence;
+            defer self.alloc.free(committed);
+            const Split = TimelineActivation.Split;
+            if (!std.meta.eql(Split.Publication.identity(committed), publication.decision)) return error.InvalidTableTransitionFence;
+            var temp = std.heap.ArenaAllocator.init(self.alloc);
+            defer temp.deinit();
+            const cut = try Split.Decision.read(temp.allocator(), committed);
+            if (publication.owners.len != cut.prior.ranges.len + 1) return error.InvalidTableTransitionFence;
+            const encoded = try std.json.Stringify.valueAlloc(temp.allocator(), publication, .{});
+            const applied = try self.proposeTransitionCommandWithReceiptInContext(.{ .publish_statement_split = encoded }, term, null, null, request, true, null);
+            try self.waitForTransitionAppliedWithContext(applied, request);
+            if (!try store.statementSplitPublished(group, publication.table, publication.decision, budget)) return error.InvalidTableTransitionFence;
         }
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
     }
@@ -23110,6 +23139,9 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const decision_term = try svc.statementLeaderTerm(request);
         try std.testing.expectError(error.NotLeader, svc.decideStatementSplit(decision_term + 1, proposed, request));
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.decideStatementSplit(decision_term, proposed, request));
+        const invalid_publication = migration.Split.Publication{ .table = 99, .decision = @splat(7), .owners = &.{} };
+        try std.testing.expectError(error.NotLeader, svc.publishStatementSplit(decision_term + 1, invalid_publication, request));
+        try std.testing.expectError(error.InvalidTableTransitionFence, svc.publishStatementSplit(decision_term, invalid_publication, request));
         try std.testing.expect(try store.decidedStatementSplit(a, group, 99, .{}) == null);
         try std.testing.expect(!try store.hasStatementFrontier(group, head.table));
         return;

@@ -34,7 +34,7 @@ pub const Range = struct {
     primary_root: u128,
     placement: Placement,
 
-    fn domain(self: Range, table: u64) ![16]u8 {
+    pub fn domain(self: Range, table: u64) ![16]u8 {
         const binding = visibility.Binding{ .root = self.primary_root, .namespace = .{
             .table_id = table,
             .shard_id = self.shard,
@@ -213,8 +213,49 @@ pub const Receipt = struct {
         return bytes;
     }
 
-    pub fn read(bytes: []const u8) !?@This() {
-        if (!std.mem.startsWith(u8, bytes, "SAC2")) return null;
+    // A split adds one immutable birth certificate per additional live
+    // range. No query, election or replay tick appends to this lineage.
+    pub const Birth = struct {
+        parent: [32]u8,
+        decision: [32]u8,
+        fence: u64,
+        source: u64,
+        child: u64,
+        prior_epoch: u64,
+        next_epoch: u64,
+
+        pub const size = 104;
+        pub fn at(bytes: []const u8, i: usize) Birth {
+            const b = bytes[i * size ..][0..size];
+            return .{ .parent = b[0..32].*, .decision = b[32..64].*, .fence = std.mem.readInt(u64, b[64..72], .big), .source = std.mem.readInt(u64, b[72..80], .big), .child = std.mem.readInt(u64, b[80..88], .big), .prior_epoch = std.mem.readInt(u64, b[88..96], .big), .next_epoch = std.mem.readInt(u64, b[96..104], .big) };
+        }
+    };
+
+    pub fn lineage(bytes: []const u8) ![]const u8 {
+        if (!std.mem.startsWith(u8, bytes, "SAC3")) return &.{};
+        if (bytes.len <= 124 or (bytes.len - 124) % Birth.size != 0 or (bytes.len - 124) / Birth.size >= 4096) return error.InvalidTableTransitionFence;
+        return bytes[124..];
+    }
+
+    pub fn successor(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8) ![]u8 {
+        const prior = try read(previous) orelse return error.InvalidTableTransitionFence;
+        const history = try lineage(previous);
+        if (history.len >= 4095 * Birth.size) return error.InvalidTableTransitionFence;
+        const result = try a.alloc(u8, 124 + history.len + Birth.size);
+        result[0..124].* = self.encode();
+        result[0..4].* = "SAC3".*;
+        @memcpy(result[124..][0..history.len], history);
+        const entry = result[124 + history.len ..];
+        entry[0..32].* = prior.digest;
+        entry[32..64].* = decision;
+        inline for (.{ cut.fence_generation, cut.source, cut.destination.group, cut.prior_epoch, cut.next_epoch }, 0..) |v, i| std.mem.writeInt(u64, entry[64 + i * 8 ..][0..8], v, .big);
+        return result;
+    }
+
+    pub fn read(raw: []const u8) !?@This() {
+        const history = try lineage(raw);
+        const bytes = raw[0 .. raw.len - history.len];
+        if (history.len == 0 and !std.mem.startsWith(u8, bytes, "SAC2")) return null;
         if (bytes.len != @sizeOf(Encoded)) return error.InvalidTableTransitionFence;
         const receipt = @This(){
             .table = std.mem.readInt(u64, bytes[4..12], .big),
@@ -436,6 +477,81 @@ pub const Split = struct {
             .bounds = next.bounds,
         };
     }
+
+    pub const Publication = struct {
+        table: u64,
+        decision: [32]u8,
+        owners: []const Installed,
+
+        pub fn identity(bytes: []const u8) [32]u8 {
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-split-decision/v1");
+            hash.update(bytes);
+            var out: [32]u8 = undefined;
+            hash.final(&out);
+            return out;
+        }
+    };
+
+    /// A signed freeze is not proof that the receiving group installed
+    /// the successor. Bind the local owner and the exact parent record
+    /// before allowing the metadata leader to consume an acknowledgment.
+    /// The ordinary baseline signature cannot be reused for this purpose.
+    pub const Installed = struct {
+        mounted: Range,
+        ack: Ack,
+
+        fn digest(plan: *const Prepared, range: Range, cut: Successor) ![32]u8 {
+            _ = try plan.next.validateMountedRange(range);
+            if (!std.meta.eql(cut.bounds, range.bounds) or !std.meta.eql(cut.entry.owner.incarnation, try range.domain(plan.next.table)) or
+                !std.meta.eql(cut.entry.owner.lineage, (try plan.next.timeline()).lineage)) return error.InvalidTimelineOwner;
+            const record = try visibility.successorRecord(cut.entry, cut.bounds, &.{cut.parent}, cut.receiver);
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-installed-split/v1");
+            hash.update(&plan.plan);
+            hash.update(&record);
+            hash.update(&cut.entry.owner.incarnation);
+            const place = range.placement;
+            for ([_]u64{ range.group, place.node, place.store, place.replica, place.version }) |n| number(&hash, n);
+            var root: [16]u8 = undefined;
+            std.mem.writeInt(u128, &root, place.root, .big);
+            hash.update(&root);
+            var result: [32]u8 = undefined;
+            hash.final(&result);
+            return result;
+        }
+
+        /// Called after an independent raw-route check and an ordered native
+        /// read. Recovery must not repair a missing installation by signing
+        /// a later sample that happens to have the same logical time.
+        pub fn sign(plan: *const Prepared, range: Range, cut: Successor, installed: visibility.InstalledBaseline, signer: root_signing.State) !Installed {
+            const position = installed.progress.position;
+            const floor = try visibility.successorFloor(cut.entry.owner, &.{cut.parent});
+            if (signer.root_incarnation != range.placement.root or installed.binding.root != range.primary_root or
+                !std.meta.eql(installed.binding.domain() orelse return error.InvalidTimelineOwner, cut.entry.owner.incarnation) or
+                !std.meta.eql(installed.progress.owner, cut.entry.owner) or installed.progress.seal != null or
+                position.term != cut.entry.term or position.index != cut.entry.index or
+                installed.progress.last != floor or installed.progress.closed != floor) return error.InvalidTimelineBaseline;
+            const message = try Ack.message(try digest(plan, range, cut), range.group, position.term, position.index);
+            return .{ .mounted = range, .ack = .{ .term = position.term, .index = position.index, .signature = try signer.sign(&message) } };
+        }
+
+        pub fn recover(a: std.mem.Allocator, plan: *const Prepared, range: Range, proof: Frozen, parent_key: [32]u8, sequence: u64, record: anytype, db: anytype, signer: root_signing.State) !Installed {
+            if (record.fence.route.group_id != range.group) return error.InvalidTimelineOwner;
+            try record.verifySplitSide(a, plan, .next);
+            const cut = try successor(plan, range, proof, parent_key, sequence, record.installed);
+            const checked = try db.verifyOrderedTimelineSuccessor(cut.entry, cut.bounds, &.{cut.parent}, cut.receiver);
+            return sign(plan, range, cut, checked, signer);
+        }
+
+        /// Resolve the parent key from durable historical enrollment and the
+        /// child key from the current serving placement in the same transaction.
+        pub fn verify(self: Installed, plan: *const Prepared, ordinal: usize, proof: Frozen, parent_key: [32]u8, sequence: u64, current_key: [32]u8) !void {
+            if (ordinal >= plan.next.ranges.len or plan.next.ranges[ordinal].group != self.mounted.group) return error.InvalidTimelineOwner;
+            const cut = try successor(plan, self.mounted, proof, parent_key, sequence, .{ .term = self.ack.term, .index = self.ack.index });
+            try self.ack.verify(try digest(plan, self.mounted, cut), self.mounted, current_key);
+        }
+    };
 
     /// One receipt per old range, including neighbors whose bounds do
     /// not change. The destination must never sign as a parent.
