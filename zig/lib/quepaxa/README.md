@@ -1242,6 +1242,27 @@ from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
 
+On December 18, 2026, the [extended public matrix](../../e2e/antfly/README.md#matched-public-route-observations)
+passed all 148 tests in one run on macOS arm64. The runner used 74 scenarios
+with both Raft and QuePaxa for data and metadata. Of 249 public database
+operations, 241 succeeded on both engines and eight returned the
+[expected rejections](../../e2e/antfly/replication_matrix.py) on both.
+The CLI, data servers and metadata servers used one ReleaseFast executable
+built with `-Dstrip=true` and SHA-256
+`24f14e2ae93284a7bb8ae052df75b8006db61c597fad0cb42c4dfe94bd243129`.
+Run with `--include-recovery` and Wasmtime C API v45.0.2 to include the
+SQL extension and recovery cases. The passing run took 52 minutes 47 seconds.
+
+The matrix checks outcomes within each workflow's deadline. Earlier runs
+observed read timeouts, temporary projection unavailability and delayed
+resolver progress. A cold savepoint test also received a precommit abort.
+The fixture now verifies the committed balance on the recovering owner
+before rollback. Read retries preserve the expected status and row contents.
+In the grouped-source test, recovery confirms the original transaction
+decision separately from enrichment visibility. An unconfirmed decision
+still fails the test. These checks establish neither a latency bound nor
+coverage of every operation variant.
+
 The production-process scenarios in the table run against the same Antfly
 API and state machines used by the default Raft backend. Each passing
 scenario establishes the behavior described in that row.
