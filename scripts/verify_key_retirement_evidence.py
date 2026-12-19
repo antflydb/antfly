@@ -36,7 +36,8 @@ quorum checks, successor-only restarts and a final cluster-wide check.
 Pin keyrings in each cluster for an exact available-key set per voter.
 Version 5 further requires
 restore, cold reopen and read evidence for retained local backup payloads
-and every audited S3 object version. Use stable, unique key identifiers
+and every audited S3 object version. Rolling plans with retained local backups
+require version 2 recovery receipts. Use stable, unique key identifiers
 across the fleet for versions 2 through 8. Version 6 adds Compute Engine
 snapshot, EBS snapshot and AWS Backup recovery point drills with independent
 restored directory audits.
@@ -2415,7 +2416,7 @@ def cloud_archive_counts(entries, reports, results, *, rolling):
 
 
 def match_backup_recovery(
-    recovery, raw, reports, now, *, allow_empty=False, sources=None
+    recovery, raw, reports, now, *, allow_empty=False, sources=None, rolling=False
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
     versions = (2,) if "report_version" in recovery else (1, 2)
@@ -2437,6 +2438,10 @@ def match_backup_recovery(
                     or copy["format"] not in BACKUP_FORMATS
                 ):
                     continue
+                if rolling and version != 2:
+                    raise ValueError(
+                        "rolling local backup recovery requires version 2 receipts"
+                    )
                 source = {"ref": copy["ref"]}
                 digest = copy["expected_sha256"]
             else:
@@ -2812,12 +2817,8 @@ def reconcile(
                     raise ValueError(
                         "missing or inconsistent backup audit for recovery"
                     )
-                cloud = cloud_archive_counts(
-                    entries,
-                    reports,
-                    results,
-                    rolling="rolling" in recoveries.get("voter_recovery", {}),
-                )
+                rolling = "rolling" in recoveries.get("voter_recovery", {})
+                cloud = cloud_archive_counts(entries, reports, results, rolling=rolling)
                 match_signed_publications(recovery, results.values())
                 outcome = match_backup_recovery(
                     recovery,
@@ -2826,6 +2827,7 @@ def reconcile(
                     verification_time(),
                     allow_empty="snapshot_recovery" in recoveries or bool(cloud),
                     sources=recovery_sources,
+                    rolling=rolling,
                 )
                 if cloud:
                     outcome.update(cloud, status="verified")

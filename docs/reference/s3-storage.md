@@ -911,8 +911,11 @@ only after checking the data against an independent expectation. Pin the
 completed report separately from the voter report. Its path is relative
 to the plan. For new local drills, add `"report_version": 2` inside
 `backup_recovery` to require the full Lite scan observations described
-below. The following older version 1 receipt remains readable when the
-plan omits that pin.
+below. Rolling plans with backup recovery and any retained local backup
+require version 2 even without the pin. A version 1 summary then blocks
+both restart progress and final retirement. Non-rolling plans without
+the pin can still replay the following version 1 receipt. Cloud-only
+drills can use an empty local summary with independent provider reports.
 
 ```json
 {

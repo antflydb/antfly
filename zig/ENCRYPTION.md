@@ -41,7 +41,10 @@ For local Lite snapshots and portable archives, the
 [local restore drill](../docs/reference/s3-storage.md#verifying-retained-backup-recovery)
 generates version 2 per-copy fleet receipts after a cold read. Set
 `backup_recovery.report_version` to 2 to require this format in the
-fleet plan. It preserves the full Lite scan for physical snapshots
+fleet plan. Rolling plans that check backup recovery require version 2
+automatically when the inventory contains a retained local backup.
+This applies to restart checkpoints and final verification. Version 2
+preserves the full Lite scan for physical snapshots
 and restored portable archives. Managed receipts preserve the checks
 digest, probe count, table inventory and authenticated file and field
 key descriptors. The fleet verifier compares them with independently

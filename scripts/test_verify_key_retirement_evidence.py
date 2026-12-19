@@ -5392,6 +5392,41 @@ def test_rolling_rotation_rejects_incomplete_or_inconsistent_evidence(
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
 
 
+@pytest.mark.parametrize("version", [1, 2])
+def test_rolling_local_backup_recovery_requires_detailed_receipts(
+    voter_plan, backup_plan, version
+):
+    plan, _, _, summary, _, publish, _ = backup_plan
+    _, _, _, reconcile = make_rolling_plan(voter_plan, "local")
+    summary["copies"].pop()  # No cloud scopes in this rollout.
+    summary["version"] = version
+    if version == 2:
+        for index, row in enumerate(summary["copies"], start=1):
+            row["lite_scan"] = {
+                "file_id": f"{index:032x}",
+                "sha256": f"{index:064x}",
+                "documents": 3,
+                "cipher": "aes256-gcm",
+                "envelope_cipher": "aes256-gcm",
+                "wrapping_key_id": "temporary",
+            }
+    # Neither plan explicitly pins a schema. The rolling policy sets the floor.
+    assert "report_version" not in plan["backup_recovery"]
+    publish()
+    result = reconcile(dependency_manifest=True)
+    progress = reconcile(rotation_progress=True)
+    if version == 1:
+        assert result["status"] == evidence.UNVERIFIED, result
+        assert "version 2" in result["fleet"]["backup_recovery"]["reason"]
+        assert "dependency_manifest" not in result
+        assert progress["status"] == evidence.UNVERIFIED
+        assert "clusters" not in progress
+    else:
+        assert result["status"] == evidence.CLEAR, result
+        assert result["fleet"]["backup_recovery"]["copy_count"] == 2
+        assert progress["status"] == evidence.PROGRESS, progress
+
+
 def test_rolling_recovery_keeps_old_cloud_kms_versions_in_retirement_inventory(
     rolling_plan,
 ):
@@ -7691,6 +7726,16 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
         )
     for resource in manifest_scopes(fleet)["archives"]["resources"]:
         assert resource["cipher_scope_complete"] is True
+    # Replay these real scans with a synthetic rolling voter roster. The
+    # archive key must remain a blocker even after all voters have restarted.
+    _, _, rolling, _ = make_rolling_plan(voter_plan, "archives")
+    del approved["backup_recovery"]["report_version"]
+    progress = evidence.reconcile(
+        publish(rolling), lambda: datetime.now(UTC), rotation_progress=True
+    )
+    assert progress["status"] == evidence.PROGRESS, progress
+    assert progress["retained_dependency"] is True
+    assert "archive" in progress["retirement_blockers"]["keys"]
     # An operator can pin a newly generated digest. The independent
     # snapshot and mirror bindings must still agree across the fleet.
     for fault in (
@@ -7719,7 +7764,7 @@ def test_packaged_local_receipts_reconcile_with_fleet(voter_plan, tmp_path, caps
                 del row["lite_scan"]
         approved["backup_recovery"]["sha256"] = write(recovery, changed)
         denied = evidence.reconcile(
-            publish(), lambda: datetime.now(UTC), dependency_manifest=True
+            publish(rolling), lambda: datetime.now(UTC), dependency_manifest=True
         )
         assert denied["status"] == evidence.UNVERIFIED, (fault, denied)
         assert denied["fleet"]["backup_recovery"]["status"] == evidence.UNVERIFIED
