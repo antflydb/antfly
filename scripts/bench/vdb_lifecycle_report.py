@@ -19,10 +19,81 @@ import argparse
 import json
 from pathlib import Path
 
+from passage_write_stall import summary
 from vdb_compare import check, verified_cap, recovery_evidence, paired_warm_p95
 from vdb_control import key
 from vdb_retirement import retired
 from vdb_scale import arm_args
+
+
+def stable_postings(r):
+    """Measure the observed chain separately from the single-segment gate."""
+    probe = r["posting_lifecycle"]
+    end = r["reopened_warm"]["end"]
+    layout = end.get("layout") or {}
+    gen = layout.get("checkpoint_generation")
+    count = layout.get("segments")
+    if not (
+        type(gen) is int
+        and gen > 0
+        and type(count) is int
+        and count > 0
+        and end["target"]
+        == end["consolidated"]
+        == end["searchable"]
+        == r["replacement_status"]["dense_replay_target_sequence"]
+        and all(
+            layout.get(k) == 0
+            for k in ("overlay_depth", "debt_runs", "debt_chunks", "debt_leaves")
+        )
+    ):
+        return None
+    post = probe["post_restart"]
+    groups = post["segment_sets"]
+    matches = [g for g in groups if f"segment-{gen}.afps" in g]
+    if len(matches) != 1 or len(matches[0]) != count:
+        return None
+
+    def same(f):
+        return (
+            f["segment_sets"] == groups
+            and f["posting_bytes"] == post["posting_bytes"]
+            and not any(
+                f[k] for k in ("deleted_mapping", "deleted_open_bytes", "unstable")
+            )
+        )
+
+    if not same(post) or not same(probe["pre_restart"]):
+        return None
+    stable = []
+    for w in reversed(probe["windows"]):
+        if not same(w["files"]):
+            break
+        # Reopening can verify scans without changing the published generation.
+        if any(
+            (v.get("layout") or {}).get("checkpoint_generation") != gen
+            or v["target"] != end["target"]
+            or v["searchable"] != end["target"]
+            or v["consolidated"] != end["target"]
+            or v["layout"].get("segments") != count
+            for v in (w["before"], w["after"])
+        ):
+            break
+        stable.append(w["elapsed_s"])
+    if len(stable) < 2:
+        return None
+    # Align both arms on the first four waves following the first
+    # observation, even when a valid live delta remains after restart.
+    aligned = probe["windows"][-len(stable) + 1 :][:4]
+    return dict(
+        stable_ms=summary([t for w in aligned for t in w["ms"]])
+        if len(aligned) == 4
+        else None,
+        segments=count,
+        posting_bytes=post["posting_bytes"],
+        confirmed_s=stable[-2],
+        observations=len(stable),
+    )
 
 
 def metrics(r):
@@ -69,6 +140,15 @@ def metrics(r):
         }
 
     return dict(
+        stable_across_restart=stable_postings(r),
+        single_segment_outcome=probe["outcome"],
+        sampled_peak_posting_bytes=max(
+            x["posting_bytes"]
+            for x in [
+                probe["initial"],
+                *(v["files"] for v in probe["samples"] + windows),
+            ]
+        ),
         convergence_s=elapsed,
         rows_per_s=total / elapsed,
         load_and_drain_per_row=per_row(r["load_and_drain_io"]),

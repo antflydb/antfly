@@ -133,3 +133,30 @@ class Retirement(unittest.TestCase):
             v = inventory(run, "fixture")
             self.assertTrue(v["deleted_mapping"])
             self.assertEqual(v["posting_bytes"], f.stat().st_blocks * 512)
+
+    def test_live_delta_is_not_an_obsolete_file(self):
+        from vdb_lifecycle_report import stable_postings
+
+        view = dict(self.view, layout=dict(self.layout, segments=2))
+        files = dict(self.files, segment_sets=[["segment-4.afps", "segment-5.afps"]])
+        self.assertFalse(retired(view, files))
+        windows = [
+            dict(before=view, after=view, elapsed_s=t, files=files) for t in [10, 15]
+        ]
+        probe = dict(pre_restart=files, post_restart=files, windows=windows)
+        r = dict(
+            posting_lifecycle=probe,
+            reopened_warm={"end": view},
+            replacement_status={"dense_replay_target_sequence": 9},
+        )
+        self.assertEqual(stable_postings(r)["segments"], 2)
+        for changed in (
+            dict(files, deleted_mapping=True),
+            dict(files, posting_bytes=99),
+            dict(files, segment_sets=files["segment_sets"] * 2),
+        ):
+            probe["post_restart"] = changed
+            self.assertIsNone(stable_postings(r))
+        probe["post_restart"] = files
+        windows[0]["before"] = self.view
+        self.assertIsNone(stable_postings(r))

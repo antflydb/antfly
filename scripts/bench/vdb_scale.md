@@ -9112,3 +9112,12 @@ deadline checked between waves leaves final storage and retirement
 unreported. The normal restart and vector audit still run. Report
 recovery and retirement separately. The probe cannot prove that every
 reader lease has been released or that the filesystem freed every extent.
+
+The offline report additionally checks whether a valid *multi-segment*
+chain remained stable across restart. It requires a matching generation,
+a count matching the published layout, unchanged segment sets and posting
+allocation over consecutive observations and both restart samples, and
+no evidence of deleted mappings. This leaves the original single-segment
+outcome intact. A live delta can be fully covered indefinitely. Compare
+the first four complete waves after the first stable observation across
+arms when available. These short samples include any competing maintenance.
