@@ -103,6 +103,9 @@ pub const Catalog = struct {
         std.mem.writeInt(u64, out[32..40], self.generation, .little);
         std.mem.writeInt(u64, out[40..48], self.transaction_admission_bytes, .little);
         out[48] = @backingInt(self.row_policy_phase);
+        // Older readers reject the marker. A flipped storage-mode byte on
+        // a protected relational catalog cannot turn it into a document.
+        if (self.row_policy_phase != .disabled and self.storage_mode == .document) out[49] = 1;
         std.mem.writeInt(u64, out[56..64], self.row_policy_generation, .little);
         std.mem.writeInt(u64, out[64..72], self.row_policy_catalog_epoch, .little);
         return out;
@@ -203,8 +206,9 @@ pub const Catalog = struct {
             (catalog.row_policy_phase != .disabled and catalog.row_policy_generation == 0)) return error.InvalidTableCatalog;
         // Zero is the initial, durable relational schema epoch, not absence.
         // Generation/catalog epoch above still fence installed policy state.
-        if (catalog.row_policy_phase != .disabled and catalog.storage_mode != .relational) return error.InvalidTableCatalog;
-        if (version >= format_version) for (data[49..56]) |reserved| {
+        const document_policy = catalog.row_policy_phase != .disabled and catalog.storage_mode == .document;
+        if (version >= format_version and data[49] != @intFromBool(document_policy)) return error.InvalidTableCatalog;
+        if (version >= format_version) for (data[50..56]) |reserved| {
             if (reserved != 0) return error.InvalidTableCatalog;
         };
         if (catalog.transaction_admission_bytes == 0) return error.InvalidTableCatalog;
@@ -483,8 +487,10 @@ test "table catalog has a stable canonical representation" {
         try std.testing.expectEqual(initial, try Catalog.decode(&initial_bytes));
     }
     initial.storage_mode = .document;
-    const invalid_mode = initial.encode();
-    try std.testing.expectError(error.InvalidTableCatalog, Catalog.decode(&invalid_mode));
+    var document = initial.encode();
+    try std.testing.expectEqual(initial, try Catalog.decode(&document));
+    document[49] = 0;
+    try std.testing.expectError(error.InvalidTableCatalog, Catalog.decode(&document));
     var revoked = preparing;
     revoked.row_policy_phase = .disabled;
     revoked.row_policy_generation += 1;

@@ -65,6 +65,9 @@ pub const DeploymentMode = enum {
     }
 };
 
+pub const TenantProfile = @import("tenant_profile.zig").Profile;
+pub const TenantAdmission = @import("tenant_profile.zig").Admission;
+
 pub const Config = struct {
     registry: provider_registry.Registry,
     transcribers: transcribing.Registry,
@@ -72,6 +75,7 @@ pub const Config = struct {
     text_to_speech: synthesizing.Registry,
     public_inference: PublicInferenceConfig = .{},
     auth_enabled: bool = false,
+    tenant_isolation: ?TenantProfile = null,
     deployment_mode: DeploymentMode = .distributed,
     health_enabled: bool = true,
     health_port: ?u16 = null,
@@ -1072,7 +1076,22 @@ pub const Config = struct {
             if (wire.replication_publication) |publication| alloc.free(publication);
             if (wire.replication_spool) |spool| alloc.free(spool.directory);
         };
+        const auth_enabled = try optionalBoolField(root, "enable_auth") orelse false;
+        const tenant_profile: ?TenantProfile = if (root.get("tenant_isolation")) |input| blk: {
+            if (!auth_enabled) return error.InvalidConfig;
+            var parsed = std.json.parseFromValue(TenantProfile, alloc, input, .{}) catch return error.InvalidConfig;
+            defer parsed.deinit();
+            var profile = parsed.value;
+            try profile.validate();
+            if (pgwire) |wire| {
+                if (wire.enabled and (!profile.pgwire_reads or wire.replication_publication != null or wire.replication_spool != null)) return error.InvalidConfig;
+            }
+            try profile.cloneTables(alloc);
+            break :blk profile;
+        } else null;
+        errdefer if (tenant_profile) |profile| profile.freeTables(alloc);
         return .{
+            .tenant_isolation = tenant_profile,
             .pgwire = pgwire,
             .connectors = connectors,
             .registry = registry,
@@ -1080,7 +1099,7 @@ pub const Config = struct {
             .readers = reader_registry,
             .text_to_speech = text_to_speech,
             .public_inference = public_inference,
-            .auth_enabled = try optionalBoolField(root, "enable_auth") orelse false,
+            .auth_enabled = auth_enabled,
             .deployment_mode = deployment_mode,
             .health_enabled = try optionalBoolField(root, "health_enabled") orelse true,
             .health_port = if (validated.value.health_port) |value|
@@ -1338,6 +1357,7 @@ pub const Config = struct {
     }
 
     pub fn deinit(self: *Config) void {
+        if (self.tenant_isolation) |profile| profile.freeTables(self.registry.allocator);
         if (self.pgwire) |wire| {
             if (wire.bind_host) |host| self.registry.allocator.free(host);
             if (wire.replication_publication) |publication| self.registry.allocator.free(publication);

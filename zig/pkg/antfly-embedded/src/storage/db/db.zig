@@ -3311,7 +3311,8 @@ test "db corrupt table catalog open releases native reclaimers" {
     const options: OpenOptions = .{ .start_optional_runtimes = false, .start_index_workers = false };
     var db = try DB.open(std.testing.allocator, directory.path(), options);
     const invalid: table_catalog_mod.Catalog = .{ .mode_initialized = true, .storage_mode = .document, .row_policy_phase = .active, .row_policy_generation = 1, .row_policy_catalog_epoch = 1 };
-    const encoded = invalid.encode();
+    var encoded = invalid.encode();
+    encoded[49] = 0;
     db.core.table_catalog = invalid;
     try db.core.store.put(table_catalog_mod.key, &encoded);
     db.close();
@@ -10375,7 +10376,7 @@ pub const DB = struct {
         if (!std.mem.eql(u8, &actual_descriptor_digest, &request.expected_descriptor_digest))
             return error.RowPolicyCatalogChanged;
         const expected_current_version = if (pair_schemas) |pair| pair.before.version else publication.schema_version;
-        if (previous.storage_mode != .relational or previous.active_schema_version != expected_current_version or
+        if (previous.storage_mode != current_schema.storage_mode or previous.active_schema_version != expected_current_version or
             publication.policy_generation < previous.row_policy_generation or
             (publication.policy_generation == previous.row_policy_generation and !stage_with_serving and
                 previous.row_policy_phase != .preparing))
@@ -25887,8 +25888,8 @@ pub const DB = struct {
     /// Called under the serialized apply lock, after transform coalescing and
     /// optimistic schema validation but before any primary/index side effect.
     /// A single read snapshot observes the old image for each affected key;
-    /// new images reuse the already prepared AROW bytes. Both sides are
-    /// evaluated on typed ordinals, not reconstructed JSON projections.
+    /// new images use the prepared AROW or normalized primary JSON.
+    /// Both sides are evaluated before projection or mutation.
     pub const enforceRowPolicyMutationLocked = local_mutation.enforceRowPolicyMutationLocked;
 
     fn enforceRowPolicyIntentsLocked(
@@ -25920,6 +25921,7 @@ pub const DB = struct {
         var probe = try self.core.store.beginProbeTxn();
         defer probe.abort();
         var primary_keys: std.StringHashMapUnmanaged(void) = .empty;
+        if (schema.storage_mode == .document and graph_sources.len != 0) return error.RowPolicyMutationUnsupported;
         if (graph_sources.len != 0) for (intents) |intent| {
             if (!isMetadataKey(intent.key)) try primary_keys.put(scratch, intent.key, {});
         };
@@ -25950,7 +25952,10 @@ pub const DB = struct {
             });
         }
         for (intents) |intent| {
-            if (@import("graph_transaction_effects.zig").isEffect(intent.key)) continue;
+            if (@import("graph_transaction_effects.zig").isEffect(intent.key)) {
+                if (schema.storage_mode == .document) return error.RowPolicyMutationUnsupported;
+                continue;
+            }
             if (isMetadataKey(intent.key)) return error.RowPolicyMutationUnsupported;
             const requirement = try requirements.forKey(intent.key);
             if ((intent.value == null and (requirement.isInsert() or requirement.isUpdate())) or
@@ -25961,6 +25966,11 @@ pub const DB = struct {
                 error.NotFound => null,
                 else => return err,
             };
+            if (schema.storage_mode == .document) {
+                if (old_bytes != null and requirement.isInsert() or old_bytes == null and requirement.isUpdate()) return error.RowPolicyDenied;
+                try row_policy_bundle_mod.requireDocumentMutation(old_bytes, intent.value, insert_check, update_old, update_new, delete_old, if (requirement.requiresSelect()) select_check else null);
+                continue;
+            }
             if (old_bytes) |bytes| {
                 if (requirement.isInsert()) return error.RowPolicyDenied;
                 var physical = try row_policy_bundle_mod.PhysicalRow.init(self.core, schema_view, bytes);
@@ -26337,14 +26347,18 @@ pub const DB = struct {
                 );
         } else null;
         if (verified_principal) |*principal| {
-            const row = ordinal_row orelse return error.RowPolicyCatalogChanged;
             const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             if (principal.value.purpose != .integrity) {
                 const logical = schema_view orelse return error.RowPolicyCatalogChanged;
                 var evaluation = try bundle.captureReadEvaluationAtSchemaView(alloc, logical, &principal.value);
                 defer evaluation.deinit();
-                if (!try evaluation.permits(row)) return null;
-            }
+                if (ordinal_row) |row| {
+                    if (!try evaluation.permits(row)) return null;
+                } else {
+                    if (internal_keys.isInternalUserKey(key) or page != null) return error.RowPolicyUnsupported;
+                    if (!try evaluation.permitsDocument(raw)) return null;
+                }
+            } else if (ordinal_row == null) return error.RowPolicyUnsupported;
             try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         }
         if (!internal_keys.isInternalUserKey(key)) {
@@ -26400,9 +26414,12 @@ pub const DB = struct {
             var primary_digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(raw, &primary_digest, .{});
             digest = primary_digest;
-            if (version == null) {
-                version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
-            }
+        }
+        // Return the version from the same authorized snapshot. Otherwise
+        // the public lookup adapter falls back to a second, raw getTimestamp
+        // request after releasing the policy lease.
+        if (version == null and (opts.include_primary_digest or verified_principal != null)) {
+            version = (if (pinned == null) primary_timestamp else null) orelse try lookupSnapshotTimestamp(alloc, key, probe);
         }
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         const json_null_fields = if (opts.include_json_null_fields)
@@ -39866,6 +39883,26 @@ pub const DB = struct {
         return self.local_execution.row_policy_gate.enterVerifiedPrincipal(&principal.value, now_seconds);
     }
 
+    /// Called with the admission lease held. A pinned graph snapshot cannot
+    /// confer its old authority to a new reader, even at the same schema.
+    pub fn captureDocumentPolicy(self: *DB, a: Allocator, schema: ?schema_registry_mod.SchemaView, opts: types.ScanOptions, cut: ?*CypherPinnedSnapshot) !?*row_policy_bundle_mod.ReadEvaluation {
+        if (cut) |pinned| {
+            const gate = &self.local_execution.row_policy_gate;
+            if (gate.currentPhase() != pinned.row_policy_phase or
+                gate.generation.load(.acquire) != pinned.row_policy_generation or
+                gate.catalog_epoch.load(.acquire) != pinned.row_policy_catalog_epoch) return error.RowPolicyCatalogChanged;
+        }
+        if (opts.row_policy_principal_proof.len == 0) return null;
+        const view = schema orelse return error.RowPolicyCatalogChanged;
+        if (view.storageMode() != .document or opts.privacy_status or opts.privacy_original) return error.RowPolicyUnsupported;
+        const now: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+        var principal = try self.verifyRowPolicyPrincipal(a, opts.row_policy_principal_proof, opts.row_policy_database, .read, now);
+        defer principal.deinit();
+        if (principal.value.purpose != .ordinary) return error.RowPolicyAuthenticationRequired;
+        const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+        return try bundle.captureReadEvaluationAtSchemaView(a, view, &principal.value);
+    }
+
     /// Apply the retained owner policy to a staged SQL postimage. The caller
     /// cannot use a storage lookup: this row may not exist in the captured cut.
     pub fn permitsCypherDocument(self: *DB, alloc: Allocator, document: std.json.Value, json_null_fields: []const []const u8, proof: []const u8, database: []const u8) !bool {
@@ -39883,6 +39920,7 @@ pub const DB = struct {
         const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
         var evaluation = try bundle.captureReadEvaluation(alloc, view.tableSchema().*, &principal.value);
         defer evaluation.deinit();
+        if (view.storageMode() == .document) return evaluation.permitsDocumentValue(alloc, document);
         const scalar = @import("../../sql/scalar.zig");
         const columns = view.tableSchema().relational_columns;
         const cells = try alloc.alloc(scalar.Datum, columns.len);
@@ -42604,6 +42642,7 @@ pub const DB = struct {
     ) !usize {
         if (std.mem.eql(u8, old_key, new_key)) return 0;
         if (new_key.len == 0) return error.InvalidGraphEdgeArtifact;
+        try @import("resolver_domain.zig").requireRedirect(old_key, new_key);
         var policy = try self.local_execution.row_policy_gate.enterRaw();
         defer policy.release();
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
@@ -53931,7 +53970,16 @@ pub const DB = struct {
             }
         }
         try self.maybeFinalizePendingRowPolicyPublication();
-        var row_policy_lease = if (statement) |cut| blk: {
+        var verified_principal: ?std.json.Parsed(row_policy_authority_mod.Payload) = null;
+        defer if (verified_principal) |*proof| proof.deinit();
+        var row_policy_lease = if (opts.row_policy_principal_proof.len != 0) bound: {
+            const now_seconds: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s));
+            verified_principal = try self.verifyRowPolicyPrincipal(alloc, opts.row_policy_principal_proof, opts.row_policy_database, .read, now_seconds);
+            const proof = &verified_principal.?.value;
+            if (statement) |cut| if (cut.row_policy_phase != .active or cut.row_policy_generation != proof.policy_generation or
+                cut.row_policy_catalog_epoch != proof.catalog_epoch) return error.RowPolicyCatalogChanged;
+            break :bound try self.local_execution.row_policy_gate.enterVerifiedPrincipal(proof, now_seconds);
+        } else if (statement) |cut| blk: {
             if (cut.row_policy_phase != .disabled) return error.RowPolicyAuthenticationRequired;
             const lease = if (cut.row_policy_lease) |*active| active else return error.RowPolicyAuthenticationRequired;
             break :blk lease.clone();
@@ -53965,6 +54013,10 @@ pub const DB = struct {
         owns_txn = false;
         const session = try DocumentReadSession.openSnapshot(alloc, self.core.store, txn, schema, .{ .start = start, .end = end }, from_key, to_key, opts, now);
         errdefer session.deinit();
+        if (verified_principal) |*proof| {
+            const bundle = if (self.local_execution.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
+            session.policy = try bundle.captureReadEvaluationAtSchemaView(alloc, schema orelse return error.RowPolicyCatalogChanged, &proof.value);
+        }
         session.required_indexes = required;
         required = null;
         try self.initializeDocumentReadSessionPrivacy(session, opts);
@@ -54366,7 +54418,7 @@ pub const DB = struct {
             if (special.all_artifacts or special.all_chunks or special.all_embeddings) return error.PrivacyUnsupportedProjection;
         }
         if (cut == null and opts.isRelational()) return self.scanRelationalRowsVisit(alloc, from_key, to_key, opts, visitor);
-        var row_policy_lease = if (cut != null) try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database) else try self.local_execution.row_policy_gate.enterRaw();
+        var row_policy_lease = if (cut != null or opts.row_policy_principal_proof.len != 0) try self.acquireCypherReadAuthority(alloc, opts.row_policy_principal_proof, opts.row_policy_database) else try self.local_execution.row_policy_gate.enterRaw();
         defer row_policy_lease.release();
         const projection_plan = db_query_projection.buildLookupFieldSelectionPlan(.{
             .fields = opts.fields,
@@ -54393,6 +54445,8 @@ pub const DB = struct {
         const ttl_duration_ns = if (schema_view) |view| view.visibilityTtlDurationNs() else 0;
         const scan_now_ns = if (cut) |pinned| pinned.now else if (ttl_duration_ns == 0) 0 else currentTimeNs();
 
+        const evaluation = try self.captureDocumentPolicy(alloc, schema_view, opts, cut);
+        defer if (evaluation) |check| check.deinit();
         const borrowed_range = if (cut) |pinned| pinned.byte_range else self.core.byteRange();
         const range_start = try alloc.dupe(u8, borrowed_range.start);
         defer alloc.free(range_start);
@@ -54487,6 +54541,7 @@ pub const DB = struct {
             stream_plan: ?*const @import("document_query.zig").SpanProjectionPlan,
             read_txn: *docstore_mod.DocStore.Txn,
             projection_context: *TransactionProjectionContext,
+            document_policy: ?*row_policy_bundle_mod.ReadEvaluation,
             privacy_policy: ?privacy.PolicySnapshot,
             privacy_status_published: bool,
             // Reuse independently reclaimable row scratch even when the
@@ -54629,6 +54684,7 @@ pub const DB = struct {
                 }
                 // Optional owner progress precedes TTL and row-filter rejection.
                 // Ordinary scans have no callback and keep their page contract.
+                if (state.document_policy) |check| if (!try check.permitsDocument(stored_value)) return .@"continue";
                 try state.visitor.reportProgress(1);
                 if (state.opts.cypher_node_keys_only and !DB.cypherDocumentKeyAllowed(raw_key)) return .@"continue";
                 const privacy_row_arena = &state.privacy_row_arena;
@@ -54802,6 +54858,7 @@ pub const DB = struct {
             .stream_plan = if (stream_plan) |*plan| plan else null,
             .read_txn = &read_txn,
             .projection_context = &projection_context,
+            .document_policy = evaluation,
             .privacy_policy = policy,
             .privacy_status_published = privacy_status_published,
             .privacy_row_arena = .init(@import("antfly_platform").allocator.reclaimingScratch(alloc)),

@@ -100,8 +100,8 @@ func configureSource(action string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(data) >= 1<<20 {
-		return errors.New("source profile exceeds 1 MiB")
+	if len(data) >= sources.MaxProfileBytes {
+		return errors.New("source profile exceeds 64 MiB")
 	}
 	f, err := os.CreateTemp(home, ".sources-*")
 	if err != nil {
@@ -136,7 +136,7 @@ func addSource(profile *sources.Profile, args []string) error {
 	if !regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]*$").MatchString(*credentials) {
 		return errors.New("invalid credentials environment variable")
 	}
-	if len(profile.Principals) == 0 || len(profile.Sources) >= 1000 {
+	if len(profile.Principals) == 0 || len(profile.Sources) >= sources.MaxProfileSources {
 		return errors.New("a local reader and a free source slot are required")
 	}
 	for _, s := range profile.Sources {

@@ -1,0 +1,800 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Kill elected processes in a private loopback Raft cluster with durable roots."""
+
+import json
+import os
+import secrets
+import time
+from pathlib import Path
+
+import pytest
+import requests
+from conftest import (
+    ANTFLY_PUBLIC_API_ROOT,
+    AUTH_BOOTSTRAP_PASSWORD,
+    DEFAULT_ANTFLY_BIN,
+    antfly_public_api_url,
+    internal_service_headers,
+    resolve_binary_path,
+)
+from e2e_scheduler import e2e_resource
+from helpers import wait_until
+from tenant_capacity import encode as _encode
+from tenant_capacity import measure, placement_report, qualify, signed_headers
+from test_backup_restore import (
+    PgwireBackupCluster,
+    ThreeByThreeBackupCluster,
+    _create_cluster_table_when_admitted,
+    _seed_cluster_docs_when_writable,
+)
+
+
+class TenantCluster(ThreeByThreeBackupCluster):
+    auth_enabled = True
+
+    def _data_command(self, index):
+        return [*super()._data_command(index), "--auth", "true"]
+
+
+@pytest.fixture
+@e2e_resource("antfly_process")
+def tenant_cluster(request, monkeypatch):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    if not Path(binary).is_file():
+        pytest.skip("build antfly for the six-process tenant test")
+    monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
+    cluster = (
+        PgwireBackupCluster(binary, {})
+        if getattr(request, "param", None) == "pgwire"
+        else TenantCluster(binary)
+    )
+    try:
+        yield cluster
+    finally:
+        report = getattr(request.node, "rep_call", None)
+        cluster.stop(test_failed=bool(report and report.failed))
+
+
+def _headers(tenant, table="tenant_reference"):
+    return signed_headers(
+        tenant,
+        table,
+        "tenant-e2e",
+        os.environ["ANTFLY_TRUSTED_PRINCIPAL_SECRET"].encode(),
+    )
+
+
+def _stop(cluster, metadata, index):
+    proc = (cluster.metadata_procs if metadata else cluster.data_procs)[index]
+    assert proc.poll() is None
+    proc.kill()
+    proc.wait(timeout=10)
+
+
+def test_tenant_quota_process_loss(tenant_cluster):
+    c = tenant_cluster
+    key = "v1/" + _encode(b"alpha") + "/" + _encode(b"trusted:tenant-e2e:reader")
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_grants", {"num_shards": 1}
+        )
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {key: {"enabled": True, "revision": 1, "audience_id": "red"}},
+        )
+    table_id = c.table_ids["tenant_grants"]
+    # Pin the real table identity before starting any tenant traffic.
+    config = json.loads(c.config_path.read_text())
+    config["enable_auth"] = True
+    config["tenant_isolation"] = {
+        "tables": [],
+        "grants_table_id": table_id,
+        "cluster_quota": {
+            "concurrent": 1,
+            "lease_ms": 60000,
+            "requests_per_minute": 60,
+        },
+    }
+    c.config_path.write_text(json.dumps(config))
+    for metadata in (False, True):
+        for index in range(3):
+            _stop(c, metadata, index)
+            c.restart_crashed_node(metadata=metadata, index=index)
+            assert c.metadata_stable_leader_id(timeout_s=30)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    urls = [
+        antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
+        for url in c.metadata_admin_urls
+    ]
+
+    observed_version = None
+
+    def verify(index):
+        nonlocal observed_version
+
+        # No tables are classified for tenant reads. A constant SELECT
+        # exercises admission and result release without exposing the ledger.
+        def probe(tenant):
+            return requests.post(
+                urls[index] + "/sql",
+                headers=_headers(tenant),
+                json={"statement": "SELECT 1 AS ok"},
+                timeout=15,
+            )
+
+        before = time.monotonic()
+        while True:
+            response = probe("alpha")
+            if response.status_code == 200:
+                break
+            assert response.status_code == 503 and time.monotonic() - before < 30, (
+                response.status_code,
+                response.text[:400],
+            )
+            time.sleep(0.2)
+        assert response.json()["rows"] == [["1"]], response.text[:400]
+        hidden = probe("beta")
+        assert hidden.status_code == 403 and "rows" not in hidden.json(), hidden.text[
+            :400
+        ]
+
+        # Verify the reservation actually committed, and its slot was
+        # released through the elected group, independently of the SQL result.
+        ledger = requests.get(
+            c.metadata_public_urls[index]
+            + "/tables/tenant_grants/documents/q1%2F"
+            + _encode(b"alpha"),
+            timeout=10,
+        )
+        assert ledger.status_code == 200, (ledger.status_code, ledger.text[:150])
+        value = ledger.json()
+        version = int(ledger.headers["X-Antfly-Version"])
+        assert (
+            version > 0
+            and version != observed_version
+            and value["requests"] >= 1
+            and value["slots"] == []
+        )
+        observed_version = version
+
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    group = next(
+        int(row["group_id"])
+        for row in c.metadata_snapshot(leader - 1)["ranges"]
+        if int(row["table_id"]) == table_id
+    )
+    old = int(c.wait_for_group_leader(group)["leader_store_id"])
+    verify(leader - 1)
+    _stop(c, False, old - 4)
+
+    def successor():
+        return next(
+            (
+                int(s["leader_store_id"])
+                for s in c.metadata_snapshot(leader - 1)["merged_group_statuses"]
+                if int(s["group_id"]) == group
+                and s["leader_known"]
+                and int(s["leader_store_id"]) not in (old, 0)
+            ),
+            None,
+        )
+
+    new = wait_until(successor, timeout_s=60)
+    assert new
+    verify(leader - 1)
+    c.restart_crashed_node(metadata=False, index=old - 4)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    _stop(c, True, leader - 1)
+    next_leader = c.metadata_leader_id(timeout_s=45)
+    assert next_leader and next_leader != leader
+    verify(next_leader - 1)
+    c.restart_crashed_node(metadata=True, index=leader - 1)
+    assert c.metadata_stable_leader_id(timeout_s=45)
+    c.assert_processes_alive()
+
+
+def _install_tenant_policy(c, admin, table_id, column="tenant_id", table="tenant_docs"):
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    base = c.metadata_admin_urls[leader - 1]
+
+    def ddl(statement, *params):
+        response = admin.post(
+            base + ANTFLY_PUBLIC_API_ROOT + "/sql",
+            json={"statement": statement, "parameters": list(params)},
+            timeout=30,
+        )
+        assert response.status_code in (200, 202), (
+            response.status_code,
+            response.text[:500],
+        )
+
+    ddl(
+        f"CREATE POLICY app_access ON {table} AS PERMISSIVE FOR ALL TO PUBLIC USING (true) WITH CHECK (true)"
+    )
+    test = {"term": {column: {"$auth": "metadata.tenant_id"}}}
+    ddl(
+        "CREATE TENANT POLICY $1 ON $2",
+        {
+            "name": "tenant_boundary",
+            "mode": "restrictive",
+            "operations": ["select", "insert", "update", "delete"],
+            "using": test,
+            "with_check": test,
+        },
+        table,
+    )
+    ddl(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
+
+    def serving():
+        response = requests.post(
+            base + "/internal/v1/system-catalog",
+            json={"policy_publication_status": table_id},
+            headers={
+                **internal_service_headers(),
+                "X-Antfly-Raft-Mutation-Remaining-Ms": "5000",
+                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+            },
+            timeout=6,
+        )
+        assert response.ok, (response.status_code, response.text[:200])
+        stamp = response.json()
+        if stamp and stamp["phase"] == "active" and int(stamp["table_id"]) == table_id:
+            return {
+                "table_id": table_id,
+                "tenant_keys": True,
+                "policy_generation": int(stamp["generation"]),
+                "catalog_epoch": int(stamp["catalog_epoch"]),
+            }
+
+    pin = wait_until(serving, timeout_s=60)
+    assert pin
+    return pin
+
+
+def _install_document_cluster(c, n, *, documents=False, indexed_writes=False):
+    column = "account" if documents else "tenant_id"
+    schema = {
+        "storage_mode": "document",
+        "default_type": "row",
+        "document_schemas": {
+            "row": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        k: {"type": "string"} for k in (column, "label", "embedding")
+                    },
+                }
+            }
+        },
+    }
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_grants", {"num_shards": 1}
+        )
+        _create_cluster_table_when_admitted(
+            c, admin, "tenant_docs", {"num_shards": 1, "schema": schema}
+        )
+        if indexed_writes:
+            _create_cluster_table_when_admitted(
+                c, admin, "tenant_copy", {"num_shards": 1, "schema": schema}
+            )
+        for offset in range(0, n, 250):
+            grants = {}
+            docs = {}
+            for i in range(offset, min(n, offset + 250)):
+                tenant = f"t{i}"
+                encoded = _encode(tenant.encode())
+                docs[f"t/{encoded}/YQ"] = {
+                    column: tenant,
+                    "label": tenant,
+                    "embedding": "[1,0]",
+                }
+                grants[f"v1/{encoded}/" + _encode(b"trusted:tenant-e2e:reader")] = {
+                    "enabled": True,
+                    "revision": 1,
+                    "audience_id": "red",
+                }
+            for table, data in (("tenant_docs", docs), ("tenant_grants", grants)):
+                _seed_cluster_docs_when_writable(c, admin, table, data, timeout_s=60)
+        pin = _install_tenant_policy(c, admin, c.table_ids["tenant_docs"], column)
+        if documents:
+            pin.update(
+                tenant_column=column,
+                document_api=True,
+                document_writes=True,
+                durable_changes=True,
+                sql_writes=indexed_writes,
+                sql_set_writes=indexed_writes,
+                server_jobs=indexed_writes,
+                search_index=indexed_writes,
+                follow_policy=True,
+            )
+        tables = [pin]
+        if indexed_writes:
+            target = _install_tenant_policy(
+                c, admin, c.table_ids["tenant_copy"], column, "tenant_copy"
+            )
+            tables.append({**pin, **target, "replica_source": pin["table_id"]})
+    config = json.loads(c.config_path.read_text())
+    config["enable_auth"] = True
+    config["tenant_isolation"] = {
+        "tables": tables,
+        "grants_table_id": c.table_ids["tenant_grants"],
+        "max_concurrent_requests": 1 if indexed_writes else 8,
+        "pgwire_reads": isinstance(c, PgwireBackupCluster),
+    }
+    c.config_path.write_text(json.dumps(config))
+    if isinstance(c, PgwireBackupCluster):
+        for path in c.data_configs:
+            pgwire = json.loads(path.read_text())["pgwire"]
+            path.write_text(json.dumps({**config, "pgwire": pgwire}))
+    for metadata in (False, True):
+        for index in range(3):
+            _stop(c, metadata, index)
+            c.restart_crashed_node(metadata=metadata, index=index)
+            assert c.metadata_stable_leader_id(timeout_s=30)
+            assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
+
+
+@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+def test_tenant_pgwire_delivery(tenant_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    c = tenant_cluster
+    _install_document_cluster(c, 3, documents=True)
+    query = "SELECT account, label FROM tenant_docs"
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="__antfly_trusted_principal__",
+        password=_headers("t0", "tenant_docs")["X-Antfly-Trusted-Principal"],
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        assert conn.execute(query, prepare=True).fetchall() == [("t0", "t0")]
+        with pytest.raises(psycopg.Error):
+            conn.execute("DELETE FROM tenant_docs")
+        assert conn.execute(query, prepare=True).fetchall() == [("t0", "t0")]
+        with requests.Session() as admin:
+            admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+            _seed_cluster_docs_when_writable(
+                c,
+                admin,
+                "tenant_grants",
+                {grant: {"enabled": False, "revision": 1, "audience_id": "red"}},
+            )
+        with pytest.raises(psycopg.Error):
+            conn.execute(query, prepare=True).fetchall()
+    c.assert_processes_alive()
+
+
+def test_tenant_document_write_delivery(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 3, documents=True, indexed_writes=True)
+    base = endpoints[0]
+    password = secrets.token_urlsafe(24)
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        response = admin.post(
+            c.metadata_admin_urls[0] + "/auth/v1/users/profile-writer",
+            json={
+                "password": password,
+                "metadata": {"tenant_id": "t0", "auth_revision": 1},
+                "initial_policies": [
+                    {"resource": table, "resource_type": "table", "type": op}
+                    for table in ("tenant_docs", "tenant_copy")
+                    for op in ("read", "write")
+                ],
+            },
+            timeout=15,
+        )
+        assert response.status_code == 201, (response.status_code, response.text[:150])
+        grant = f"v1/{_encode(b't0')}/{_encode(b'basic:profile-writer')}"
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {
+                grant: {
+                    "enabled": True,
+                    "revision": 1,
+                    "audience_id": "red",
+                    "replicate": True,
+                }
+            },
+        )
+
+    def write(statement, params):
+        response = requests.post(
+            base + "/sql",
+            auth=("profile-writer", password),
+            json={"statement": statement, "parameters": params},
+            timeout=20,
+        )
+        assert response.status_code == 200, (
+            response.status_code,
+            response.text[:250],
+            [line for line in c.debug_logs().splitlines() if "tenant document" in line][
+                -2:
+            ],
+        )
+        assert response.json()["rows_affected"] == 1
+        assert response.json()["mutation_outcome"] == "committed"
+
+    def poll(endpoint, opts):
+        response = requests.post(
+            endpoint + "/sql",
+            headers=_headers("t0", "tenant_docs"),
+            json={
+                "statement": "POLL TENANT CHANGES $1 ON $2",
+                "parameters": [opts, "tenant_docs"],
+            },
+            timeout=20,
+        )
+        assert response.status_code == 200, (response.status_code, response.text[:250])
+        return json.loads(response.json()["rows"][0][0])
+
+    key = f"t/{_encode(b't0')}/Yg"
+    write(
+        "INSERT INTO tenant_docs (_id,account,label,embedding) VALUES ($1,$2,$3,$4)",
+        [key, "t0", "created", "[1,0]"],
+    )
+    write("UPDATE tenant_docs SET label = $1 WHERE _id = $2", ["renamed", key])
+    job = {"job": 1, "images": True}
+    page = poll(endpoints[1], job)
+    assert page["cursor"] == 2
+    assert len(bytes.fromhex(page["scope"])) == 32
+    assert [event["documents"][key]["label"] for event in page["events"]] == [
+        "renamed",
+        "renamed",
+    ]
+    assert (
+        poll(
+            endpoints[2],
+            {**job, "ack": {"scope": page["scope"], "from": 0, "through": 2}},
+        )["events"]
+        == []
+    )
+    assert poll(endpoints[1], job)["events"] == []
+    query = {"indexed": True, "text": "renamed", "vector": [1, 0], "fields": ["label"]}
+    response = requests.post(
+        endpoints[2] + "/tables/tenant_docs/query",
+        headers=_headers("t0", "tenant_docs"),
+        json=query,
+        timeout=20,
+    )
+    assert response.status_code == 200, (response.status_code, response.text[:250])
+    assert [hit["_id"] for hit in response.json()["responses"][0]["hits"]["hits"]] == [
+        key
+    ]
+    write("DELETE FROM tenant_docs WHERE _id = $1", [key])
+    removed = poll(endpoints[2], job)
+    assert removed["cursor"] == 3
+    assert removed["events"] == [
+        {"sequence": 3, "keys": [], "invalidate": True, "documents": {}}
+    ]
+    original = f"t/{_encode(b't0')}/YQ"
+    write("INDEX TENANT DOCUMENTS $1 ON $2", [{"keys": [original]}, "tenant_docs"])
+    result = requests.post(
+        endpoints[1] + "/tables/tenant_docs/query",
+        headers=_headers("t0", "tenant_docs"),
+        json={"indexed": True, "text": "t0"},
+        timeout=20,
+    )
+    assert result.status_code == 200, (result.status_code, result.text[:250])
+    assert [hit["_id"] for hit in result.json()["responses"][0]["hits"]["hits"]] == [
+        original
+    ]
+
+    def sql(statement, params, expected=200):
+        response = requests.post(
+            base + "/sql",
+            auth=("profile-writer", password),
+            json={"statement": statement, "parameters": params},
+            timeout=30,
+        )
+        assert response.status_code == expected, (
+            statement,
+            response.status_code,
+            response.text[:300],
+            [
+                line
+                for line in c.debug_logs().splitlines()
+                if "tenant job" in line or "tenant document" in line
+            ][-4:],
+        )
+        return response.json()
+
+    def work(statement, data, table="tenant_docs"):
+        return json.loads(sql(statement + " $1 ON $2", [data, table])["rows"][0][0])
+
+    def advance(cutover=False):
+        return work(
+            "CUTOVER TENANT REPLICA" if cutover else "SYNC TENANT REPLICA",
+            {"source": "tenant_docs", "limit": 1},
+            "tenant_copy",
+        )
+
+    def rows(table):
+        return sorted(sql(f"SELECT label FROM {table}", [])["rows"])
+
+    key2 = f"t/{_encode(b't0')}/Yw"
+    first = sql(
+        "INSERT INTO tenant_docs (_id,account,label,embedding) VALUES ($1,'t0','a','[1,0]'),($2,'t0','b','[0,1]') RETURNING label",
+        [key, key2],
+    )
+    assert sorted(first["rows"]) == [["a"], ["b"]]
+    sql("UPDATE tenant_docs SET account='t1' WHERE label='a' RETURNING label", [], 403)
+    assert rows("tenant_docs") == [["a"], ["b"], ["t0"]]
+    sql(
+        "INSERT INTO tenant_copy (_id,account,label) VALUES ($1,'t0','forbidden')",
+        [key],
+        403,
+    )
+    sql("SYNC TENANT REPLICA $1 ON $2", [{"source": "tenant_copy"}, "tenant_copy"], 403)
+    assert advance()["status"] == "copying"
+    job_id = {"id": "change-labels"}
+    task = {
+        **job_id,
+        "statement": "UPDATE tenant_docs SET label=upper(label) WHERE label=$1",
+        "parameters": ["t0"],
+    }
+    assert work("SUBMIT TENANT JOB", task)["status"] == "pending"
+
+    def done():
+        # The worker can occupy the sole tenant admission slot.
+        response = requests.post(
+            base + "/sql",
+            auth=("profile-writer", password),
+            json={
+                "statement": "TENANT JOB STATUS $1 ON $2",
+                "parameters": [job_id, "tenant_docs"],
+            },
+            timeout=20,
+        )
+        if response.status_code == 429:
+            return None
+        assert response.status_code == 200, response.text[:250]
+        status = json.loads(response.json()["rows"][0][0])
+        assert status["status"] in ("pending", "completed"), status
+        return status if status["status"] == "completed" else None
+
+    assert wait_until(done, timeout_s=45)["rows_affected"] == 1
+    sql("SUBMIT TENANT JOB $1 ON $2", [task, "tenant_docs"], 409)
+    assert work("CANCEL TENANT JOB", job_id)["status"] == "completed"
+    assert rows("tenant_docs") == [["T0"], ["a"], ["b"]]
+    for _ in range(12):
+        if advance()["status"] == "caught_up":
+            break
+    else:
+        raise AssertionError("replication failed to catch up")
+    assert rows("tenant_copy") == rows("tenant_docs")
+    joined = sql(
+        "UPDATE tenant_docs AS d SET label = upper(s.label) FROM tenant_copy AS s WHERE d._id=s._id AND s.label='b' RETURNING d.label",
+        [],
+    )
+    assert joined["rows"] == [["B"]]
+    assert advance()["status"] == "caught_up"
+    assert rows("tenant_copy") == rows("tenant_docs")
+    write("DELETE FROM tenant_docs WHERE _id=$1", [key])
+    assert advance(True)["status"] == "cutover"
+    assert advance(True)["status"] == "cutover"
+    assert rows("tenant_copy") == [["B"], ["T0"]]
+    sql("DELETE FROM tenant_docs WHERE _id=$1", [original], 403)
+    write("DELETE FROM tenant_copy WHERE _id=$1", [original])
+    assert rows("tenant_copy") == [["B"]]
+    assert rows("tenant_docs") == [["B"], ["T0"]]
+    # A replacement grant with the same auth_revision cannot resume the
+    # old job or inspect replica progress without replication authority.
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {grant: {"enabled": True, "revision": 1, "audience_id": "red"}},
+        )
+    sql("TENANT JOB STATUS $1 ON $2", [job_id, "tenant_docs"], 403)
+    sql("SYNC TENANT REPLICA $1 ON $2", [{"source": "tenant_docs"}, "tenant_copy"], 403)
+    assert rows("tenant_copy") == [["B"]]
+    c.assert_processes_alive()
+
+
+def test_tenant_document_grant_withdrawal(tenant_cluster):
+    c = tenant_cluster
+    endpoints = _install_document_cluster(c, 3, documents=True)
+    key = "t/" + _encode(b"t0") + "/YQ"
+    path = "/tables/tenant_docs"
+    cursor = {"search_after": [key], "fields": ["label"]}
+    poll = {
+        "statement": "POLL TENANT CHANGES $1 ON $2",
+        "parameters": [{"after": 0}, "tenant_docs"],
+    }
+
+    def read(base, route, body, expected, tenant="t0"):
+        # Registration can precede routing convergence after rolling restart.
+        # Only replay reads, never a mutation or an authorization decision.
+        deadline = time.monotonic() + 30
+        while True:
+            response = requests.post(
+                base + route,
+                headers=_headers(tenant, "tenant_docs"),
+                json=body,
+                allow_redirects=False,
+                timeout=15,
+            )
+            # Restart a whole read-only SELECT on a retryable snapshot conflict.
+            retry_select = (
+                response.status_code == 409
+                and body.get("statement", "").startswith("SELECT ")
+                and response.json().get("code") == "40001"
+                and response.json().get("retryable") is True
+            )
+            if (
+                (response.status_code != 503 and not retry_select)
+                or route.endswith("/batch")
+                or time.monotonic() >= deadline
+            ):
+                break
+            time.sleep(0.15)
+        assert response.status_code == expected, (
+            route,
+            response.status_code,
+            response.text[:350],
+            [
+                line
+                for line in c.debug_logs().splitlines()
+                if "tenant document request unavailable" in line
+                or "tenant checkpoint" in line
+            ][-3:],
+        )
+        if expected == 403:
+            assert "rows" not in response.json() and "responses" not in response.json()
+            assert key not in response.text
+        return response.json()
+
+    for base in endpoints:
+        result = read(
+            base, "/sql", {"statement": "SELECT account, label FROM tenant_docs"}, 200
+        )
+        assert result["rows"] == [["t0", "t0"]]
+        page = read(base, path + "/query", {"fields": ["label"]}, 200)
+        hits = page["responses"][0]["hits"]
+        assert hits["total"]["value"] == 1
+        assert hits["hits"][0]["_source"] == {"label": "t0"}
+        assert hits["hits"][0]["_sort"] == [key]
+        lookup = base + path + "/documents/" + key.replace("/", "%2F")
+        for who, expected in (("t0", 200), ("t1", 403)):
+            image = requests.get(
+                lookup,
+                headers=_headers(who, "tenant_docs"),
+                allow_redirects=False,
+                timeout=15,
+            )
+            assert image.status_code == expected, (image.status_code, image.text[:300])
+            if expected == 200:
+                assert image.json()["account"] == "t0"
+            else:
+                assert "label" not in image.json()
+        read(base, path + "/query", cursor, 403, "t1")
+        read(base, path + "/batch", {"deletes": [key]}, 403)
+        read(base, "/sql", poll, 200)
+        read(
+            base,
+            "/sql",
+            {
+                "statement": "DELETE FROM tenant_docs WHERE _id = $1",
+                "parameters": [key],
+            },
+            403,
+        )
+        job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
+        assert json.loads(read(base, "/sql", job, 200)["rows"][0][0])["events"] == []
+
+    # Change just one grant, then resume the page and poll via every ingress.
+    with requests.Session() as admin:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+        _seed_cluster_docs_when_writable(
+            c,
+            admin,
+            "tenant_grants",
+            {grant: {"enabled": False, "revision": 1, "audience_id": "red"}},
+        )
+    for base in endpoints:
+        read(base, path + "/query", cursor, 403)
+        read(base, "/sql", poll, 403)
+        read(base, "/sql", job, 403)
+        page = read(
+            base, path + "/query", {"vector": [1, 0], "fields": ["label"]}, 200, "t1"
+        )
+        assert page["responses"][0]["hits"]["hits"][0]["_source"] == {"label": "t1"}
+    c.assert_processes_alive()
+
+
+def test_capacity_physical_inventory():
+    endpoints = ["https://a/db/v1", "https://b/db/v1"]
+    inventory = {
+        "ingress": dict(zip(endpoints, ["m1", "m2"], strict=True)),
+        "replicas": {"grants": ["a", "b"], "docs": ["b", "c"]},
+    }
+    assert placement_report(endpoints, inventory) == {
+        "source": "operator_inventory",
+        "ingress_hosts": 2,
+        "data_hosts": 3,
+        "replica_groups": 2,
+    }
+    with pytest.raises(ValueError, match="endpoints"):
+        placement_report(endpoints[:1], inventory)
+    for bad in (
+        {"ingress": dict.fromkeys(endpoints, "m1")},
+        {"replicas": {"docs": ["A", " a "]}},
+    ):
+        with pytest.raises(ValueError, match="colocated"):
+            placement_report(endpoints, {**inventory, **bad})
+
+
+def test_capacity_objectives_check_each_endpoint_and_pass():
+    sample = {
+        "round": 0,
+        "hot": False,
+        "qps": 100,
+        "retries": 0,
+        "per_endpoint_p99_ms": [30, 40],
+    }
+    hot = {
+        **sample,
+        "hot": True,
+        "qps": 90,
+        "retries": 1,
+        "per_endpoint_p99_ms": [30, 80],
+    }
+    qualify([sample, hot], min_qps=90, max_p99_ms=80, max_retries=1)
+    with pytest.raises(RuntimeError, match="endpoint 1"):
+        qualify([sample, hot], max_p99_ms=75)
+    with pytest.raises(RuntimeError, match="reads/s"):
+        qualify([sample, hot], min_qps=95)
+    with pytest.raises(RuntimeError, match="retries"):
+        qualify([sample, hot], max_retries=0)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_CLUSTER_SCALE"),
+    reason="opt-in replicated tenant capacity run",
+)
+def test_tenant_cluster_capacity(tenant_cluster):
+    c = tenant_cluster
+    n = int(os.environ["ANTFLY_TENANT_CLUSTER_SCALE"])
+    assert 3 <= n <= 10000
+    endpoints = _install_document_cluster(c, n)
+    report = measure(endpoints, n, 6, lambda tenant: _headers(tenant, "tenant_docs"))
+    assert [run["reads"] for run in report] == [n, 2 * n]
+    for run in report:
+        assert sum(run["per_endpoint"]) == run["reads"]
+        assert len(run["per_endpoint_p99_ms"]) == len(endpoints)
+    c.assert_processes_alive()

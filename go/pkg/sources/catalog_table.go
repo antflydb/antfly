@@ -174,7 +174,7 @@ func (s CatalogStore) Publish(ctx context.Context, record CatalogRecord) error {
 // Read uses bounded ID queries, never an unbounded tenant-wide scan. Missing
 // records are pending, not permission to reconstruct searchable state elsewhere.
 func (s CatalogStore) Read(ctx context.Context, ids []string) (map[string]CatalogRecord, error) {
-	if len(ids) > 1000 {
+	if len(ids) > MaxProfileSources {
 		return nil, fmt.Errorf("catalog source budget exceeded")
 	}
 	out := map[string]CatalogRecord{}
@@ -199,7 +199,7 @@ func (s CatalogStore) Read(ctx context.Context, ids []string) (map[string]Catalo
 			} `json:"responses"`
 		}
 		totalBytes += len(data)
-		if len(data) > 8<<20 || totalBytes > 32<<20 {
+		if len(data) > 8<<20 || totalBytes > MaxCatalogBytes {
 			return nil, fmt.Errorf("catalog response exceeds budget")
 		}
 		if err := json.Unmarshal(data, &result); err != nil {

@@ -23,7 +23,7 @@ pub fn digest(a: A, raw: []const u8) ![]const u8 {
     return a.dupe(u8, &std.fmt.bytesToHex(hash, .lower));
 }
 pub fn update(a: A, txn: anytype, root: []const u8, template: []const u8, add: bool) !void {
-    const static_prefix = template[0 .. std.mem.indexOf(u8, template, "{{") orelse template.len];
+    const static_prefix = @import("resolver_namespace.zig").routePrefix(template);
     const edge = try std.fmt.allocPrint(a, "{s}route/{s}/{s}", .{ root, try digest(a, static_prefix), try digest(a, template) });
     const exists = if (txn.get(edge)) |_| true else |err| if (err == error.NotFound) false else return err;
     if (exists == add) return;

@@ -1,0 +1,427 @@
+# Native tenant isolation
+
+Status is experimental. This document tracks [#2189](https://github.com/antflydb/antfly/issues/2189)
+and [PR #2191](https://github.com/antflydb/antfly/pull/2191). See the
+[operator reference](../reference/auth.md#tenant-policies) for configuration
+and [source knowledge](source-knowledge.md#contribution-access-on-shared-entities)
+for the requirements on shared evidence.
+
+## Security contract
+
+An application selects one tenant through a verified credential. Antfly owns
+the checks on each relation, primary image, candidate, edge and result.
+No tenant needs an external authorization service for permissions stored in
+Antfly. The profile starts closed. Enabling a new request type requires a path
+from authenticated admission to the storage owner and back through validation
+before delivery. Keep unqualified routes private.
+
+A tenant key prefix improves routing. It cannot authorize a row. Require a
+restrictive `PUBLIC` predicate for every operation and both image checks.
+The configured string column must equal `auth_attribute('tenant_id')`.
+Other restrictive policies and credential filters still apply. A matching
+permissive policy must also exist. Approve a shared reference table separately
+and only when every authorized tenant may read every row.
+
+Use separate authorization domains for ordinary application documents and
+for collections with mixed contribution permissions. The document dispatcher
+refuses audience-scoped membership tables. Keep raw evidence, resolver, grant
+and policy tables private, including on other listeners and older nodes.
+
+## Admission and release
+
+1. Verify the local account, API key or gateway assertion. Resolve the active
+   tenant from authenticated metadata. Acquire local and optional cluster
+   capacity. Bind the grant to the tenant, credential principal and revision.
+2. Resolve every logical name to a physical table ID through the catalog.
+   Check table permissions, schema, tenant column, policy generation and
+   catalog epoch. Reject unknown IDs, replaced tables and incomplete policies.
+3. Record each observed policy generation in a request-local map. Multiple
+   uses of one table must agree. Sign the owner proof and apply the policy at
+   the owner before projection. On joins, filter each input before matching
+   or adding outer-join nulls. A cached plan cannot supply current permission.
+4. Derive search candidates from permitted rows. A graph hop requires a
+   visible destination. Compute aggregations and totals over authorized matches
+   before pagination. Buffer a complete page. Discard it on resource exhaustion,
+   cancellation, loss of authorization or a changed policy.
+5. Check the observed tables against the active publication stamps and re-read
+   the credential grant. A grant revision, primary version or content digest
+   change invalidates the request. Changes committed after the final check can
+   race network delivery. A later revocation cannot recall delivered bytes.
+
+### PostgreSQL wire protocol
+
+A listener requires `pgwire_reads` and an explicit grants table. Its backend
+exposes authenticated Describe and Execute for one-shot SELECT statements in
+`default.public`. Both acquire tenant capacity, read the grant, record policy
+generations while binding and validate both before returning. The listener
+has no replication, native streaming, COPY, SQL cursor or transaction
+callbacks. The configuration rejects replication publication and spool
+settings. Ordinary deployment defaults are unchanged.
+
+Prepared plans cache syntax. Executing a bound statement reauthenticates its
+authority at execution time. A buffered portal retains its original grant
+alongside the catalog and permission observations. Delivery checks that
+same grant at the protocol's validation boundaries, including resumption.
+Grant replacement invalidates the result even if the audience is unchanged.
+See the [listener example](../reference/auth.md#tenant-pgwire-reads).
+
+### Remote document reads
+
+A routed read carries the signed principal and database in internal headers.
+A separate document mode distinguishes a projected scan, a full image scan
+for ranking, and a point lookup. These headers never become query parameters.
+The owner requires an authenticated internal service even on listeners which
+permit some legacy anonymous requests. It passes the scope into the normal
+storage evaluator. A service token alone cannot supply a tenant identity.
+
+An owner accepting a protected request acknowledges the document policy in
+the response headers. The caller checks the acknowledgement before consuming
+a successful response. Missing acknowledgement, incomplete headers or a
+peer without streaming support stop the read. Keep every node upgraded.
+The public API buffers the complete result before release so partial scans
+cannot appear successful.
+
+### Online policy publication
+
+Exact generation pins remain the default. For an opted-in table,
+`follow_policy` treats the generation and catalog epoch as lower bounds.
+Every successor must still enforce the configured tenant equality on the
+same physical table. A missing, disabled, pending or regressed publication
+blocks access. A changed publication during execution requires a new request.
+This allows an operator to publish a compatible policy on the existing table
+without distributing a new profile to every server. A column change, table
+replacement, restored catalog or audience reclassification requires fresh
+approval. Never reuse generations for different policy contents.
+
+### Document mutations and invalidations
+
+The bounded document API accepts tenant-prefixed keys. It requires local
+read and write authority, an enabled private grant, and write opt-in for
+batches. Credential filters which cannot be enforced on both images prevent
+writing. The owner evaluates existing and proposed documents with the signed
+mutation proof. With `sql_writes` the SQL compiler admits a single VALUES
+row with an explicit `_id` or an UPDATE or DELETE whose complete predicate
+is equality on `_id`. Inspect the parsed statement before lowering. Reject
+expressions, joined sources, RETURNING, conflicts and missing predicates on this point path.
+INSERT requires an absent primary. UPDATE and DELETE first read the complete
+visible image and fence the transaction with its version and digest. A missing
+visible image affects zero rows. The same transaction handles HTTP batches,
+point SQL mutations and their corresponding index and change records.
+
+With `sql_set_writes` the native binder and executor can also plan
+multi-row INSERT, INSERT SELECT, UPDATE FROM and DELETE USING, expressions,
+predicates and RETURNING. The dispatcher supplies a restricted catalog
+backend. Only the named document target can publish, once, for up to 128
+rows. Reads of up to eight other managed document tables require their own
+permissions, policy proof and tenant range. Bind source stream heads before
+opening cursors and predicate the commit on those heads too. This detects
+inserts and deletes in the scanned tenant range that per-key version checks
+could miss. The transaction can conflict with an unrelated write in that
+same tenant. Out-of-band operator writes do not participate in this protocol.
+
+Prepare the proposed images with the target's pinned schema validator.
+Reject sequences, advisory operations, triggers, incoming foreign keys
+and conflict clauses. Supply the signed SQL operation and the SELECT
+requirement to storage for every mutation. Validate the tenant column and
+the prefix on every write. Check the grant and every bound policy again
+before releasing RETURNING rows. Set mutations are one-shot HTTP operations.
+
+A transaction includes the primary writes, a predicate on the credential
+grant version and digest, and a compare-and-swap on a private stream head
+for the table and tenant. Each successful batch increments the head and
+writes one of 256 ring slots by default. Keys start with `c1/<table-id>/t/<tenant>/`.
+The head serializes concurrent writers in that tenant and table. A collision
+requires rereading state. An uncertain commit requires reconciliation.
+Authorization changes can prevent delivery even after a successful commit.
+
+A consumer reads the head, scans the visible documents, then polls from that
+head. Reapply invalidations idempotently. Polling checks the current grant
+and reauthorizes each referenced document. Deletes and newly unreadable
+keys request a rescan without publishing the old ID or payload. A cursor
+ahead of the head, a missing slot or overflow returns a conflict. Restart
+from a fresh head and scan. Stream positions expose batch activity within
+a tenant. Use this interface only where that is acceptable. A numeric cursor
+is a position within the caller's current scope and cannot confer authority.
+
+With `durable_changes` the first durable transaction pins the next sequence
+as `durable_from`. Later entries use `log/<sequence>` under the same prefix.
+Old ring positions are checked relative to the end of the ring period.
+An older reader must never interpret the durable segment as a new ring.
+Durable records consume storage until operator retirement of the stream.
+They retain keys privately, including the deleted IDs needed for replay.
+Delivery can hydrate current images under the
+same proof as lookup. Historical images and invisible delete keys cannot
+be recovered from this interface.
+
+A background consumer owns one of 16 slots per tenant, table, principal and
+grant incarnation. The worker calls back only on a validated page. The
+server accepts a separate acknowledgment with the observed scope, starting
+position and ending position. An atomic predicate on the cursor and grant
+serializes acknowledgments. The scope identifies a checkpoint and grants
+no access. A replacement grant starts a fresh consumer at the beginning
+of the durable segment. Work is at least once. Use idempotent effects and
+rebuild state on invalidations. A worker that acknowledges a page is trusted
+to have processed it. This consumer runs in the application.
+
+This feed covers writes and index backfill through this dispatcher.
+SQL changes by operators, background maintenance, permission changes and general CDC require separate
+refresh or invalidation. Never treat a cached result as durable permission.
+The unrestricted changefeed service remains operator-only.
+
+### Server-managed SQL jobs
+
+With `server_jobs` a local unfiltered writer can submit a single statement
+on a managed table. The private `j1/` record binds a job ID to a table ID,
+tenant, credential, user incarnation and exact grant version and digest.
+The pending record retains SQL and parameters. Treat that storage and
+backups as private. Operators own retention. A reused ID in this scope
+conflicts even after cancellation or completion.
+
+Submission and status requests schedule pending work through the existing
+bounded background scheduler. A pass keeps only owned identifiers. It reads
+the pending record again, rebuilds delegated local credentials, binds the
+current tenant, acquires admission and quota and validates the exact job
+scope. Each attempt is limited to the submitted table. It cannot gain a
+second input by waiting for another permission grant. A successful mutation
+and a completed record consume the pending version in the same transaction.
+A zero-row attempt checks the observed head too. Cancellation uses that
+same version. Only one can commit, even on different API nodes.
+
+After an interruption, poll status to request another pass. A retryable
+failure can leave a job pending. A terminal policy or statement rejection
+can mark the original attempt failed. Status never returns a stored result
+set. Jobs under a replaced grant become inaccessible. A lost response
+cannot authorize a new execution under another grant.
+
+### Retrieval and indexes
+
+| Path | Visibility and freshness |
+| --- | --- |
+| Document query | Bounded ReadIndex scan of the selected prefix with an owner proof and credential filter. Score text and vectors and compute metrics from the admitted primary images. |
+| Indexed document query | Look up private text and angular postings, deduplicate keys, read authorized primaries and compare the original stream head again before ranking. |
+| Document graph search | Build the adjacency map and angular index in the request arena. Keys identify nodes. Missing targets cannot bridge components. Use exact mode for exhaustive ranking. |
+| Uniform evidence | Use the protected audience projection. The caller cannot choose the audience. |
+| Published contributions | Bind an ordinal bitmap to a specific immutable publication, credential, revision and expiry. Skip denied directories and intersect postings with that bitmap before fetching vectors. |
+| Live contributions | Check current source and record permissions, deduplicate observations and validate the grant, records and catalog entries together with version and digest predicates in a distributed read-only prepare. |
+| External authority | Optional version 5 extension for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
+
+The document posting directory lives in the private control table under
+`c1/<table-id>/t/<tenant>/i1/`. Each document has a reverse directory
+and each normalized term or angular bucket has a posting list. Changes
+to both directions commit with the primary write and stream head. A
+concurrent writer invalidates that head. A backfill transaction reads
+each authorized primary and pins its version and digest without rewriting
+its data. Before routing indexed requests, backfill every preexisting key
+and keep all writers on this path. An operator writing directly must
+coordinate another backfill. Changing tokenization or the four eight-bit
+angular projections requires rebuilding the directory.
+
+Term candidates use the scoring tokenizer and ASCII case folding. Angular
+buckets include vector dimensionality. Hybrid search unions the two sets.
+The candidate list may include keys inaccessible within the tenant.
+Only visible images can contribute to scores, counts, projections and
+aggregates. Broad queries can exhaust the private candidate budget or
+reveal timing differences. Use exhaustive search for exact vector results.
+The published knowledge path continues to use its own visibility bitmap.
+A bounded exact baseline is important for comparing candidate recall. A
+general persistent HBC or full-text index needs a matching generation of
+owner-visible postings at every shard, including after a split or rebuild.
+A stale index may omit an eligible row even when final hydration is correct.
+Keep general index routes closed until they can prove coverage at that cut.
+
+### Tenant replication and write handoff
+
+A configured replica is an ordinary document table whose `replica_source`
+pins a different source table ID. Both use the same tenant column, managed
+writes and durable logs. Reject cycles and cascading replicas. Only an
+unfiltered local principal with read and write access to both tables and
+an explicit `replicate` grant can advance a replica. Both sides must have
+the mandatory tenant boundary, an unconditional PUBLIC SELECT allowance
+and no additional restrictive read predicate. Otherwise a missing image
+could mean either deletion or restricted access.
+
+1. Save the source head before the first page. Merge the two ordered
+   tenant key ranges, copying current source images and removing stale
+   target keys. Keep the target private until it has caught up. Each
+   page commits its position, grant condition, target writes, postings
+   and target stream advancement together.
+2. Replay the durable suffix from that first head, including private
+   deleted keys. Reread current images. A newer source write during
+   replay has its own later entry. Public change delivery continues to
+   omit deleted IDs. Missing or incompatible entries stop replay.
+3. Bind progress to the credential principal, source ID, both schema
+   versions and both serving policy generations and epochs. Check the
+   target head on each step. A new worker can resume after a crash with
+   the same authority. Rebuild into a fresh target on incompatible changes.
+4. Only a cutover request at the observed head can publish the permanent
+   handoff. Its final transaction compares that source head and the
+   absent handoff with the last target changes. All dispatcher commits
+   on the old table require absence of the handoff. Direct target writes
+   require its presence and their exact target ID. A concurrent source
+   commit either precedes the handoff and forces replay, or fails its
+   condition. A repeat of a completed cutover reads the durable result.
+
+This protocol transfers one tenant's write access between physical tables.
+It does not change names or route clients. Require uniform, upgraded
+dispatchers, prevent administrative writes, schema changes and restores
+during replication, and redirect application traffic after confirmation.
+Source reads remain subject to the original policies.
+
+### Migration and recovery
+
+For an already isolated, correctly keyed table, publish policies through the
+existing owner installation protocol. Start with a verified floor, exercise
+two tenants with colliding local IDs, and test loss of a grant during a
+request. Retain the last approved boundary during rollback. A missing owner
+or a partially installed generation must deny access.
+
+Rekeying needs an independent ownership map. Use the [offline backfill](../reference/auth.md#validating-and-rekeying-a-document-export)
+for exports. For a fixed key space use the
+[Go migration API](../reference/auth.md#copying-while-application-writes-continue).
+Keep the target private until validation and policy activation.
+
+The cooperative protocol stores a checkpoint at `m1/<source-table-id>` in
+the private grants table. It binds a digest of the assignment, source and
+target IDs, control table ID and tenant column to a sequence, a sorted
+key position and a seal. Each step conditionally replaces this record in
+the same transaction as its writes. This serializes a migration and bounds
+its throughput. It avoids an asynchronous log and an unbounded replay lag.
+
+- Initially the copied prefix is empty. A copy reads source images with
+  ReadIndex and checks the versions, including absences, plus the absence
+  of every corresponding destination key. Advance the prefix on commit.
+- For a key outside the prefix, a participating writer changes the source.
+  The next copy sees that change or conflicts. For a key inside the prefix
+  it changes both copies in one transaction. This rule covers inserts,
+  replacements and deletes. A copy and a writer using the same checkpoint
+  cannot both advance it.
+- After the last key, sealing the checkpoint rejects stale and future
+  participating writes. A crash is recoverable by reopening the same plan
+  and reading the checkpoint. Reconcile uncertain writes before retrying.
+
+The manifest is the operator's completeness assertion. Verify it independently.
+Prevent restores and DDL for the duration. If legacy applications continue
+writing directly during copy, use `Reconcile` to refresh copied ranges.
+For a dedicated plain source, `FenceAndSeal` stages the sole PUBLIC SELECT
+policy and enables RLS. An operator-only inspection checks the table ID,
+catalog definitions and the actual active owner publication. With no
+permissive mutation policy the owners reject direct writes. Reject existing
+policies, disabled publications, profiled tables and grant storage. The
+method waits for active publication and verifies the fence before and
+after reading each page. The source stays out of the write transaction
+because even predicate-only participation requires write authorization.
+The publication freezes those images. The destination versions, absences
+and checkpoint remain guarded by the transaction. The source stays
+read-only after cutover or interruption. Exclude concurrent DDL, restores
+and background mutations such as TTL expiry. Keep the target private.
+
+For sources with other policies, drain direct writers and run
+`ReconcileAndSeal` before opening the target.
+It rereads each assigned source and destination, guards versions and
+absences, and repairs mismatched images and tombstones in bounded pages.
+The last page seals the checkpoint. Restart an interrupted reconciliation
+from the first page. The manual variant needs an external write fence for the
+whole pass and cutover since the transaction protects one page at a time.
+An administrator must switch traffic after checking the target. There is no automatic rename,
+general CDC or reference rewrite.
+The bounded change ring cannot supply that missing coordination. For a
+known commit with recovery pending, the SDK verifies every affected image
+and deletion between reads of the same checkpoint. A conflicting or
+unconfirmed outcome requires reconciliation. Never replay a write just
+because the response was lost.
+
+## Qualification
+
+The mounted SQL suite exercises cold activation, independent join filters,
+lookup, scans, foreign cursors, document queries and writes, graph expansion,
+point and set SQL mutations, buffered pgwire delivery, index maintenance and job
+acknowledgments across grant and policy changes. The SDK probe also runs
+migration reconciliation, publication reads and withdrawals. Run the [local six-process sweep](../reference/auth.md#replicated-tenant-capacity)
+and the VOPR replays alongside these tests. The 10,000-tenant sweep measures
+ordinary SQL reads on one host. Measure write contention, graph cost and
+replicated capacity independently before sizing a deployment.
+
+SQL writes outside the managed document backend, raw replication,
+unrestricted exports and changefeeds, user-supplied executable code, agents
+and MCP stay outside the profile.
+Each would require current grant checks on every resumption and independent
+owner-level qualification.
+Keep administrative operations on private credentials and listeners.
+
+### Local measurements
+
+The [tested revision](https://github.com/antflydb/antfly/commit/642c7c438e54b1b01b41d12579ccae47a9cab546)
+ran on an Apple M4 Max with 36 GiB of RAM. Three metadata processes and
+three data processes shared one host. Each scale used a fresh cluster,
+one document per tenant with the same local key and vector, a separate
+grant per tenant, and six clients. Every signed SQL query had to return
+exactly the caller's one row. Each ingress also had to reject an ungranted
+caller. The skewed pass visits every tenant in reverse order and adds
+one extra read of the busiest tenant after each visit.
+
+| Tenants | Traffic | Reads | Retries | Reads/s | p50 ms | p95 ms | p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | Uniform | 10 | 0 | 71.3 | 59.5 | 73.2 | 73.2 |
+| 10 | Skewed | 20 | 0 | 96.7 | 46.3 | 67.7 | 67.7 |
+| 100 | Uniform | 100 | 0 | 116.2 | 46.1 | 58.7 | 67.8 |
+| 100 | Skewed | 200 | 0 | 119.0 | 45.7 | 60.4 | 74.6 |
+| 1,000 | Uniform | 1,000 | 0 | 122.2 | 45.7 | 61.5 | 86.9 |
+| 1,000 | Skewed | 2,000 | 0 | 118.7 | 46.0 | 67.2 | 102.8 |
+| 10,000 | Uniform | 10,000 | 0 | 114.9 | 47.4 | 71.1 | 102.6 |
+| 10,000 | Skewed | 20,000 | 0 | 115.0 | 47.3 | 71.9 | 106.3 |
+
+All checked responses matched their expected scope. The smaller runs
+are functional checks with few samples. These are single runs, with
+other tests active during some measurements. They do not establish
+production capacity, per-tenant latency guarantees or performance under
+a saturated writer. No physical host or zone failed during these runs.
+
+A [follow-up](https://github.com/antflydb/antfly/commit/074512f7f88a27e31326e30be49f6a234d26be47)
+added per-endpoint measurements. During development the same 10,000-tenant
+SQL workload returned 30,000 correct results with zero retries. The uniform
+pass averaged 112.9 reads/s with endpoint p99 latencies of 109.8, 113.9
+and 117.1 ms. The skewed pass averaged 111.3 reads/s with endpoint p99
+latencies of 111.3, 121.6 and 121.3 ms. Concurrent builds ran on the
+same host. The sweep measures signed HTTP SELECTs. Separate functional
+cases cover writes, indexed queries, change delivery and pgwire.
+
+A separate mounted SDK probe used 10,000 contributions in one collection.
+Ten approximate searches recovered 98 of the 100 exact top results while
+scoring 49,526 candidates across 99,980 eligible inputs. Withdrawing 257
+contributions took 3.20 seconds. The live source case checked 10,000
+mentions across 100 primary records. Exact retrieval took 2.31 seconds.
+A second search after an ACL withdrawal and a record revision took 2.38
+seconds. These measurements cover the published collection path. The
+bounded primary document query has a different size limit and cost.
+
+At [b5b1f1b4ed](https://github.com/antflydb/antfly/commit/b5b1f1b4ed2f8da57b35e070c48e919978c57990)
+the local cluster ran three metadata and three data processes with six
+clients and 10,000 tenants. Every response matched the expected tenant.
+Mounted integration tests shared the host during the sweep.
+
+| Workload | Reads | Retries | Reads/s | Overall p99 | Endpoint p99 in ms |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Uniform | 10,000 | 0 | 109.0 | 111.0 ms | 113.1, 116.1, 102.3 |
+| Skewed | 20,000 | 0 | 114.5 | 106.1 ms | 108.3, 107.0, 101.8 |
+
+These rates describe SELECT workloads. The separate correctness test ran
+a job with one tenant slot, changed the source during a one-key page copy,
+executed a joined UPDATE, replayed a delete and repeated cutover. It checked
+both tables after the handoff and replaced the credential grant without
+changing its application revision. The mounted SDK test also sealed a
+legacy source, resumed the sealed plan and confirmed that a direct write
+was denied. VOPR replayed all 24 modeled orderings of the two worker
+attempts, cancellation and cutover followed by recovery.
+
+## Design references
+
+- [PostgreSQL row security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html)
+  describes per-relation filtering, write checks and races involving other
+  policy tables.
+- [OpenSearch document-level security](https://docs.opensearch.org/latest/security/access-control/document-level-security/)
+  illustrates principal-specific query restrictions and their write limits.
+- [Spanner multi-tenancy](https://docs.cloud.google.com/spanner/docs/implement-multi-tenancy)
+  describes tenant-leading primary keys, shared placement and their isolation
+  tradeoffs.
+- [SpiceDB list authorization](https://authzed.com/docs/spicedb/modeling/protecting-a-list-endpoint)
+  discusses bulk permission checks at a consistent revision.

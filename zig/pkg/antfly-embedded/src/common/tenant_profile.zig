@@ -1,0 +1,377 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Operator-approved publication identities. Names are reusable, table IDs
+//! and immutable serving generations are the authorization boundary.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Profile = struct {
+    max_concurrent_requests: u16 = 8,
+    /// Optional node-local upstream authorization service. Only this
+    /// operator-owned configuration selects where the node may connect.
+    external_acl: ?ExternalACL = null,
+    /// Optional per-tenant limits shared by all API servers through the
+    /// private grants table. The local admission gate remains in front.
+    cluster_quota: ?Quota = null,
+    /// A private, replicated default.public.tenant_grants table. Its ID is
+    /// pinned independently of classifications and cannot be tenant-readable.
+    grants_table_id: ?u64 = null,
+    pgwire_reads: bool = false,
+    tables: []const Table,
+
+    pub const ExternalACL = struct {
+        authority_id: u32,
+        port: u16,
+        timeout_ms: u32 = 2000,
+    };
+
+    pub const Quota = struct {
+        concurrent: u16,
+        requests_per_minute: u32 = 0,
+        lease_ms: u32 = 60000,
+
+        pub const Nonce = [16]u8;
+        const Slot = struct { nonce: Nonce, until_ms: u64 };
+        pub const Ledger = struct {
+            minute: u64,
+            requests: u32,
+            slots: []const Slot,
+
+            // Only an absent row starts empty. Missing fields in a stored
+            // ledger must never erase another ingress's reservations.
+            pub const empty: Ledger = .{ .minute = 0, .requests = 0, .slots = &.{} };
+
+            /// Only for a *known committed* single-key change whose reply
+            /// missed the visibility barrier. Other slots can change in the
+            /// meantime, but this reservation must have the intended state.
+            pub fn confirm(self: Ledger, prior_version: u64, version: u64, nonce: Nonce, now: u64, acquiring: bool) !void {
+                if (version <= prior_version or self.slots.len > 256) return error.TenantQuotaUnavailable;
+                var found = false;
+                for (self.slots) |slot| {
+                    if (!std.mem.eql(u8, &slot.nonce, &nonce)) continue;
+                    if (found or slot.until_ms <= now) return error.TenantQuotaUnavailable;
+                    found = true;
+                }
+                if (found != acquiring) return error.TenantQuotaUnavailable;
+            }
+        };
+
+        /// Compute a new snapshot in the transaction attempt arena. Only a
+        /// committed change can admit work or free a slot.
+        pub fn advance(quota: Quota, a: Allocator, prior: Ledger, nonce: Nonce, now: u64, acquiring: bool) !Ledger {
+            if (prior.slots.len > 256) return error.TenantQuotaUnavailable;
+            var slots: std.ArrayList(Slot) = .empty;
+            var owned = false;
+            for (prior.slots) |slot| {
+                if (slot.until_ms <= now) continue;
+                if (std.mem.eql(u8, &slot.nonce, &nonce)) {
+                    if (acquiring or owned) return error.TenantQuotaUnavailable;
+                    owned = true;
+                } else try slots.append(a, slot);
+            }
+            const minute = @max(prior.minute, now / 60000);
+            var count = if (minute == prior.minute) prior.requests else 0;
+            if (acquiring) {
+                if (slots.items.len >= quota.concurrent or (quota.requests_per_minute != 0 and count >= quota.requests_per_minute))
+                    return error.TenantOverloaded;
+                try slots.append(a, .{ .nonce = nonce, .until_ms = now +| quota.lease_ms });
+                count +|= 1;
+            } else if (!owned) return error.TenantQuotaUnavailable;
+            return .{ .minute = minute, .requests = count, .slots = slots.items };
+        }
+    };
+
+    pub const Table = struct {
+        table_id: u64,
+        // Exactly one classification is required. A tenant table must pin
+        // both components of a publication that the operator has verified.
+        shared_reference: bool = false,
+        policy_generation: ?u64 = null,
+        catalog_epoch: ?u64 = null,
+        tenant_keys: bool = false,
+        tenant_column: []const u8 = "tenant_id",
+        /// Accept successors only after verifying their mandatory boundary.
+        follow_policy: bool = false,
+        document_api: bool = false,
+        document_writes: bool = false,
+        sql_writes: bool = false,
+        sql_set_writes: bool = false,
+        server_jobs: bool = false,
+        replica_source: ?u64 = null,
+        durable_changes: bool = false,
+        search_index: bool = false,
+        /// Only the fixed, grant-bound retrieval projection can read this
+        /// relation. Ordinary SQL must never expose another audience's rows.
+        audience_scoped: bool = false,
+
+        pub fn requireServing(self: Table, generation: ?u64, epoch: ?u64) !void {
+            if (self.follow_policy) {
+                if ((generation orelse 0) < (self.policy_generation orelse return error.Forbidden) or
+                    (epoch orelse 0) < (self.catalog_epoch orelse return error.Forbidden)) return error.Forbidden;
+                return;
+            }
+            if (self.policy_generation != generation or self.catalog_epoch != epoch)
+                return error.Forbidden;
+        }
+    };
+
+    pub fn validate(self: Profile) !void {
+        if (self.pgwire_reads and self.grants_table_id == null) return error.InvalidConfig;
+        if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
+        if (self.external_acl) |acl| {
+            if (self.grants_table_id == null or acl.authority_id == 0 or acl.port == 0 or acl.timeout_ms == 0 or acl.timeout_ms > 30000)
+                return error.InvalidConfig;
+        }
+        if (self.cluster_quota) |quota| {
+            if (self.grants_table_id == null or quota.concurrent == 0 or quota.concurrent > 256 or quota.lease_ms < 1000 or quota.lease_ms > 300000)
+                return error.InvalidConfig;
+        }
+        for (self.tables, 0..) |entry, i| {
+            if (entry.table_id == 0 or entry.table_id == self.grants_table_id) return error.InvalidConfig;
+            if (entry.tenant_column.len == 0 or entry.tenant_column.len > 63) return error.InvalidConfig;
+            for (entry.tenant_column, 0..) |c, j| if (c != '_' and !std.ascii.isLower(c) and !(j > 0 and std.ascii.isDigit(c))) return error.InvalidConfig;
+            if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
+            if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
+            if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
+            if (entry.server_jobs and (!entry.sql_set_writes or !entry.durable_changes)) return error.InvalidConfig;
+            if (entry.replica_source) |source| {
+                const origin = self.lookup(source) catch return error.InvalidConfig;
+                if (source == entry.table_id or !entry.durable_changes or !origin.durable_changes or origin.replica_source != null or
+                    !std.mem.eql(u8, entry.tenant_column, origin.tenant_column)) return error.InvalidConfig;
+            }
+            if ((entry.sql_writes or entry.durable_changes or entry.search_index) and !entry.document_writes) return error.InvalidConfig;
+            if (entry.document_writes and (!entry.document_api or self.grants_table_id == null)) return error.InvalidConfig;
+            if (entry.audience_scoped and (entry.shared_reference or self.grants_table_id == null)) return error.InvalidConfig;
+            for (self.tables[0..i]) |other| if (other.table_id == entry.table_id) return error.InvalidConfig;
+            if (entry.shared_reference) {
+                if (entry.tenant_keys or entry.policy_generation != null or entry.catalog_epoch != null) return error.InvalidConfig;
+            } else if ((entry.policy_generation orelse 0) == 0 or (entry.catalog_epoch orelse 0) == 0) return error.InvalidConfig;
+        }
+    }
+
+    pub fn cloneTables(self: *Profile, a: Allocator) !void {
+        const owned = try a.dupe(Table, self.tables);
+        errdefer a.free(owned);
+        var copied: usize = 0;
+        errdefer for (owned[0..copied]) |item| a.free(item.tenant_column);
+        for (owned) |*item| {
+            item.tenant_column = try a.dupe(u8, item.tenant_column);
+            copied += 1;
+        }
+        self.tables = owned;
+    }
+
+    pub fn freeTables(self: Profile, a: Allocator) void {
+        for (self.tables) |item| a.free(item.tenant_column);
+        a.free(self.tables);
+    }
+
+    /// Keep an entire tenant together when an automatic range split can
+    /// move the cut to the first byte of its prefix. A range already inside
+    /// a large tenant still has to split at the storage-selected median.
+    pub fn splitKey(self: Profile, id: u64, lower: []const u8, median: []const u8) []const u8 {
+        const entry = self.lookup(id) catch return median;
+        if (!entry.tenant_keys or !std.mem.startsWith(u8, median, "t/")) return median;
+        const end = std.mem.indexOfScalarPos(u8, median, 2, '/') orelse return median;
+        if (end + 1 >= median.len or end == 2) return median;
+        const prefix = median[0 .. end + 1];
+        if (!std.mem.lessThan(u8, lower, prefix)) return median;
+        const encoded = median[2..end];
+        const codec = std.base64.url_safe_no_pad;
+        var raw: [256]u8 = undefined;
+        const n = codec.Decoder.calcSizeForSlice(encoded) catch return median;
+        if (n == 0 or n > raw.len) return median;
+        codec.Decoder.decode(raw[0..n], encoded) catch return median;
+        if (!std.unicode.utf8ValidateSlice(raw[0..n]) or std.mem.indexOfScalar(u8, raw[0..n], 0) != null) return median;
+        var check: [344]u8 = undefined;
+        if (!std.mem.eql(u8, codec.Encoder.encode(&check, raw[0..n]), encoded)) return median;
+        return prefix;
+    }
+
+    pub fn lookup(self: Profile, id: u64) !Table {
+        for (self.tables) |entry| if (entry.table_id == id) return entry;
+        return error.Forbidden;
+    }
+};
+
+/// Track only in-flight tenants. The slot is held across all statement work,
+/// including forwarding, publication checks, and error paths.
+pub const Admission = struct {
+    mutex: std.Io.Mutex = .init,
+    active: std.AutoHashMapUnmanaged([32]u8, u16) = .empty,
+
+    pub const Lease = struct {
+        owner: *Admission,
+        key: [32]u8,
+        pub fn release(self: Lease) void {
+            self.owner.mutex.lockUncancelable(std.Options.debug_io);
+            defer self.owner.mutex.unlock(std.Options.debug_io);
+            const count = self.owner.active.getPtr(self.key).?;
+            count.* -= 1;
+            if (count.* == 0) _ = self.owner.active.remove(self.key);
+        }
+    };
+
+    pub fn acquire(self: *Admission, a: Allocator, tenant: []const u8, limit: u16) !Lease {
+        if (tenant.len == 0 or limit == 0) return error.Forbidden;
+        var key: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(tenant, &key, .{});
+        self.mutex.lockUncancelable(std.Options.debug_io);
+        defer self.mutex.unlock(std.Options.debug_io);
+        const slot = try self.active.getOrPut(a, key);
+        if (!slot.found_existing) slot.value_ptr.* = 0;
+        if (slot.value_ptr.* >= limit) return error.TenantOverloaded;
+        slot.value_ptr.* += 1;
+        return .{ .owner = self, .key = key };
+    }
+
+    pub fn deinit(self: *Admission, a: Allocator) void {
+        std.debug.assert(self.active.count() == 0);
+        self.active.deinit(a);
+    }
+};
+
+test "profile refuses ambiguous, missing, stale and deactivated table generations" {
+    const boundary: Profile.Table = .{ .table_id = 1, .policy_generation = 4, .catalog_epoch = 9 };
+    const shared: Profile.Table = .{ .table_id = 2, .shared_reference = true };
+    const profile: Profile = .{ .tables = &.{ boundary, shared } };
+    try profile.validate();
+    try std.testing.expectError(error.Forbidden, profile.lookup(3));
+    try (try profile.lookup(1)).requireServing(4, 9);
+    try std.testing.expectError(error.Forbidden, boundary.requireServing(null, null));
+    try std.testing.expectError(error.Forbidden, boundary.requireServing(5, 9));
+    try std.testing.expectError(error.Forbidden, boundary.requireServing(4, 10));
+    try std.testing.expectError(error.Forbidden, shared.requireServing(4, 9));
+    try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{ shared, shared } }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 1 }} }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 2, .shared_reference = true, .tenant_keys = true }} }).validate());
+}
+
+test "a saturated tenant cannot consume another tenant's concurrency budget" {
+    var admission: Admission = .{};
+    const a = std.testing.allocator;
+    defer admission.deinit(a);
+    const first = try admission.acquire(a, "busy", 1);
+    try std.testing.expectError(error.TenantOverloaded, admission.acquire(a, "busy", 1));
+    const second = try admission.acquire(a, "quiet", 1);
+    defer second.release();
+    first.release();
+    const retry = try admission.acquire(a, "busy", 1);
+    defer retry.release();
+}
+
+test "automatic splits prefer whole tenant boundaries and preserve hot-tenant progress" {
+    const profile: Profile = .{ .tables = &.{.{ .table_id = 17, .tenant_keys = true, .policy_generation = 2, .catalog_epoch = 10 }} };
+    const mid = "t/YmV0YQ/eA";
+    try std.testing.expectEqualStrings("t/YmV0YQ/", profile.splitKey(17, "t/YWxwaGE/", mid));
+    try std.testing.expectEqualStrings(mid, profile.splitKey(17, "t/YmV0YQ/", mid));
+    try std.testing.expectEqualStrings(mid, profile.splitKey(18, "", mid));
+    for ([_][]const u8{ "t//a", "t/!!/a", "t/YQ", "t/YQ/", "t/AA/d", "legacy" }) |bad| try std.testing.expectEqualStrings(bad, profile.splitKey(17, "", bad));
+    try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = profile.tables, .grants_table_id = 17 }).validate());
+    try std.testing.expectError(error.InvalidConfig, (Profile{ .tables = &.{.{ .table_id = 17, .audience_scoped = true, .policy_generation = 2, .catalog_epoch = 10 }} }).validate());
+}
+
+test "cluster quota requires a private ledger and bounded leases" {
+    var profile: Profile = .{ .tables = &.{}, .cluster_quota = .{ .concurrent = 1 } };
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.grants_table_id = 17;
+    try profile.validate();
+    for ([_]Profile.Quota{
+        .{ .concurrent = 0 },                  .{ .concurrent = 257 },
+        .{ .concurrent = 1, .lease_ms = 999 }, .{ .concurrent = 1, .lease_ms = 300001 },
+    }) |invalid| {
+        profile.cluster_quota = invalid;
+        try std.testing.expectError(error.InvalidConfig, profile.validate());
+    }
+}
+
+test "cluster quota preserves charges through release and clock rollback, and expires abandoned slots" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const quota: Profile.Quota = .{ .concurrent = 1, .requests_per_minute = 2, .lease_ms = 1000 };
+    const x: Profile.Quota.Nonce = @splat(1);
+    const y: Profile.Quota.Nonce = @splat(2);
+    try std.testing.expectError(error.MissingField, std.json.parseFromSliceLeaky(Profile.Quota.Ledger, a, "{}", .{}));
+    const first = try quota.advance(a, .empty, x, 60000, true);
+    try std.testing.expectError(error.TenantOverloaded, quota.advance(a, first, y, 60999, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, quota.advance(a, first, x, 61000, false));
+    const second = try quota.advance(a, first, y, 61000, true);
+    try std.testing.expectError(error.TenantQuotaUnavailable, quota.advance(a, second, x, 61001, false));
+    const released = try quota.advance(a, second, y, 61002, false);
+    try std.testing.expectEqual(0, released.slots.len);
+    try second.confirm(1, 2, y, 61001, true);
+    try released.confirm(2, 3, y, 61002, false);
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(2, 2, y, 61001, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(1, 2, y, 62000, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(1, 2, x, 61001, true));
+    try std.testing.expectError(error.TenantQuotaUnavailable, second.confirm(1, 2, y, 61001, false));
+    try std.testing.expectError(error.TenantQuotaUnavailable, released.confirm(2, 0, y, 61002, false));
+    for ([_]u64{ 59999, 61003, 119999 }) |now| {
+        try std.testing.expectError(error.TenantOverloaded, quota.advance(a, released, x, now, true));
+    }
+    const next = try quota.advance(a, released, x, 120000, true);
+    try std.testing.expectEqual(1, next.requests);
+    try std.testing.expectEqual(2, next.minute);
+}
+
+test "external authority requires both a pinned grant table and a bounded local endpoint" {
+    var p: Profile = .{ .tables = &.{}, .grants_table_id = 45, .external_acl = .{ .authority_id = 7, .port = 9070 } };
+    try p.validate();
+    p.grants_table_id = null;
+    try std.testing.expectError(error.InvalidConfig, p.validate());
+    p.grants_table_id = 45;
+    for ([_]Profile.ExternalACL{
+        .{ .authority_id = 0, .port = 9070 },
+        .{ .authority_id = 7, .port = 0 },
+        .{ .authority_id = 7, .port = 9070, .timeout_ms = 0 },
+        .{ .authority_id = 7, .port = 9070, .timeout_ms = 30001 },
+    }) |bad| {
+        p.external_acl = bad;
+        try std.testing.expectError(error.InvalidConfig, p.validate());
+    }
+}
+
+test "following validated publications still pins the floor and isolates document capabilities" {
+    var tables = [_]Profile.Table{.{ .table_id = 9, .policy_generation = 4, .catalog_epoch = 8, .tenant_column = "org_id", .follow_policy = true, .document_api = true, .tenant_keys = true }};
+    var profile: Profile = .{ .tables = &tables };
+    try profile.validate();
+    try tables[0].requireServing(5, 9);
+    try std.testing.expectError(error.Forbidden, tables[0].requireServing(3, 9));
+    try std.testing.expectError(error.Forbidden, tables[0].requireServing(5, 7));
+    try std.testing.expectError(error.Forbidden, tables[0].requireServing(null, null));
+    tables[0].search_index = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    tables[0].search_index = false;
+    tables[0].durable_changes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    tables[0].durable_changes = false;
+    tables[0].sql_writes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    tables[0].document_writes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    profile.grants_table_id = 11;
+    try profile.validate();
+    var copy = profile;
+    try copy.cloneTables(std.testing.allocator);
+    defer copy.freeTables(std.testing.allocator);
+    tables[0].tenant_column = "a OR b";
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+    try std.testing.expectEqualStrings("org_id", copy.tables[0].tenant_column);
+    tables[0].tenant_column = "org_id";
+    tables[0].audience_scoped = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
+}

@@ -44,6 +44,15 @@ fn entry(entity: std.json.Value) !?struct { local: []const u8, ref: std.json.Val
     return .{ .local = local.string, .ref = ref };
 }
 pub fn append(a: std.mem.Allocator, map: *std.json.ObjectMap, raw: []const u8) !void {
+    return appendChecked(a, map, raw, "", "");
+}
+
+pub fn appendForDocument(a: std.mem.Allocator, map: *std.json.ObjectMap, raw: []const u8, cfg: anytype, document: []const u8) !void {
+    const binding = try @import("resolver_domain.zig").bind(a, cfg.candidate_key_prefix, cfg.key_template, document);
+    return appendChecked(a, map, raw, binding.prefix, cfg.table);
+}
+
+fn appendChecked(a: std.mem.Allocator, map: *std.json.ObjectMap, raw: []const u8, prefix: []const u8, table: []const u8) !void {
     const root = (try parse(a, raw)) orelse return;
     const entities = if (root == .object) root.object.get("entities") else null;
     if (entities == null or entities.? != .array) {
@@ -55,7 +64,15 @@ pub fn append(a: std.mem.Allocator, map: *std.json.ObjectMap, raw: []const u8) !
             std.log.warn("graph replay ignored invalid resolution entry {d}", .{i});
             continue;
         };
-        if (resolved) |value| try map.put(a, value.local, value.ref);
+        if (resolved) |value| {
+            const domains = @import("resolver_domain.zig");
+            if (domains.isShared(prefix)) {
+                const target = value.ref.object.get("table") orelse return error.InvalidResolutionArtifact;
+                if (!std.mem.eql(u8, target.string, table)) return error.InvalidResolutionArtifact;
+                try domains.require(prefix, value.ref.object.get("key").?.string);
+            }
+            try map.put(a, value.local, value.ref);
+        }
     }
 }
 /// Validate an already flattened endpoint map with the same isolation policy.

@@ -19,18 +19,21 @@
 import argparse
 import json
 import os
-from pathlib import Path
-import socket
 import shlex
+import socket
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--binary", type=Path)
+    parser.add_argument(
+        "--tenant-sdk", action="store_true", help="also test the Go source-to-SDK publisher"
+    )
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     binary = (args.binary or root / "zig/zig-out/bin/antfly").resolve()
@@ -152,6 +155,10 @@ def main():
                         state / "knowledge-restart.json"
                     ),
                 }
+                if args.tenant_sdk:
+                    env["ANTFLY_SOURCES_KNOWLEDGE_PROBE_STATE"] = str(
+                        state / "knowledge-probe.json"
+                    )
                 subprocess.run(
                     [
                         "go",
@@ -161,14 +168,14 @@ def main():
                         "-count=1",
                         "-v",
                         "-run",
-                        "^TestNative(SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|SourceKnowledge|SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration)$",
+                        "^TestNative(SourceSearchStreams|TranscriptSearchEvidence|PDFInputAdmission|SourceKnowledge|SourceKnowledgePrivateDomains|SourceKnowledgeSharedDomains|SourceKnowledgeContributionACL|SourceKnowledgeCardinality|SourceKnowledgePrefixResolution|SourceKnowledgeRecipeMigration)$",
                         "-timeout",
-                        "4m",
+                        "26m" if env.get("ANTFLY_SOURCES_KNOWLEDGE_SCALE") else "4m",
                     ],
                     cwd=root,
                     env=env,
                     check=True,
-                    timeout=270,
+                    timeout=1590 if env.get("ANTFLY_SOURCES_KNOWLEDGE_SCALE") else 270,
                 )
                 subprocess.run(
                     [
@@ -187,6 +194,20 @@ def main():
                     check=True,
                     timeout=150,
                 )
+                if args.tenant_sdk:
+                    # Keep the independently released modules free of production
+                    # dependencies on one another. Only this probe links both.
+                    workspace = state / "go.work"
+                    workspace.write_text(
+                        "go 1.26.0\nuse (\n../go/pkg/sdk\n../go/pkg/sources\n)\n"
+                    )
+                    subprocess.run(
+                        ["go", "test", "-count=1", "-v", "scripts/ci/source_tenant_test.go"],
+                        cwd=root,
+                        env={**env, "GOWORK": str(workspace)},
+                        check=True,
+                        timeout=150,
+                    )
                 # Reopen the same durable owner and qualify migrated recipes,
                 # shared curation and owner retraction without rebuilding inputs.
                 command = server.args
@@ -217,7 +238,7 @@ def main():
                         "-count=1",
                         "-v",
                         "-run",
-                        "^TestNativeSourceKnowledgeAfterRestart$",
+                        "^TestNativeSourceKnowledge(Shared)?AfterRestart$",
                         "-timeout",
                         "3m",
                     ],

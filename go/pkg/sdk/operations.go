@@ -648,6 +648,8 @@ func (e *SQLExecutionError) Error() string {
 }
 
 // ExecuteSQL executes one statement without retrying ambiguous mutations.
+// Check MutationOutcome before relying on visibility. A known commit can
+// return successfully with committed_pending or committed_repair_required.
 // Result cells remain json.RawMessage so arbitrary JSON numbers retain precision.
 func (c *AntflyClient) ExecuteSQL(ctx context.Context, request SQLRequest) (*SQLResponse, error) {
 	resp, err := c.client.ExecuteSQL(ctx, request)
@@ -756,15 +758,33 @@ func validSQLCatalogReceipt(receipt SQLCatalogOperationReceipt) bool {
 }
 
 func readSQLResourceResponse(resp *http.Response) ([]byte, error) {
+	return readSQLBody(resp, false)
+}
+
+func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		body, truncated, err := readLimitedBody(resp.Body, maxErrorResponseBytes)
+		pending := acceptPending && resp.StatusCode == http.StatusAccepted
+		limit := int64(maxErrorResponseBytes)
+		if pending {
+			limit = 16 << 20
+		}
+		body, truncated, err := readLimitedBody(resp.Body, limit)
 		if err != nil {
 			return nil, fmt.Errorf("reading SQL diagnostic: %w", err)
 		}
 		var diagnostic SQLDiagnostic
 		var result SQLResponse
-		if !truncated && json.Unmarshal(body, &result) == nil && validSQLCatalogReceipt(result.CatalogReceipt) {
+		decoded := !truncated && json.Unmarshal(body, &result) == nil
+		// Preserve recovery receipts and diagnostics for ambiguous DDL. Only
+		// explicit committed outcomes can turn a 202 into a SQL result.
+		if pending && decoded && (result.MutationOutcome == oapi.SQLMutationOutcomeCommittedPending || result.MutationOutcome == oapi.SQLMutationOutcomeCommittedRepairRequired) && (!validSQLCatalogReceipt(result.CatalogReceipt) || result.CatalogReceipt.State == "committed") {
+			return body, nil
+		}
+		if int64(len(body)) > maxErrorResponseBytes {
+			return nil, fmt.Errorf("executing SQL: HTTP %d with oversized diagnostic", resp.StatusCode)
+		}
+		if decoded && validSQLCatalogReceipt(result.CatalogReceipt) {
 			receipt := result.CatalogReceipt
 			diagnostic = receipt.Diagnostic
 			if len(diagnostic.Code) != 5 || diagnostic.Message == "" {
@@ -789,7 +809,7 @@ func readSQLResourceResponse(resp *http.Response) ([]byte, error) {
 }
 
 func parseSQLResponse(resp *http.Response) (*SQLResponse, error) {
-	body, err := readSQLResourceResponse(resp)
+	body, err := readSQLBody(resp, true)
 	if err != nil {
 		return nil, err
 	}

@@ -129,7 +129,7 @@ func TestBoundedAdmissionSharedProductsFIFOAndBorrowedPool(t *testing.T) {
 	server.Start()
 	defer server.Close()
 	defer unblock()
-	client, err := NewClient(Config{BaseURL: server.URL, HTTPClient: server.Client(), RequestAdmission: &RequestAdmissionConfig{1, 2, 2 * time.Second}})
+	client, err := NewClient(Config{BaseURL: server.URL, HTTPClient: server.Client(), RequestAdmission: &RequestAdmissionConfig{MaxConcurrentRequests: 1, MaxQueuedRequests: 2, MaxQueueWait: 2 * time.Second}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestBoundedAdmissionCancellationExpiryAndCloseNeverSend(t *testing.T) {
 			if mode == "wait_timeout" {
 				wait = 40 * time.Millisecond
 			}
-			client, err := NewBoundedHTTPClient(next, &RequestAdmissionConfig{1, 1, wait})
+			client, err := NewBoundedHTTPClient(next, &RequestAdmissionConfig{MaxConcurrentRequests: 1, MaxQueuedRequests: 1, MaxQueueWait: wait})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -292,7 +292,7 @@ func TestBoundedAdmissionResponseFailureOwnership(t *testing.T) {
 					return response, io.ErrUnexpectedEOF
 				}
 				return response, nil
-			}), &RequestAdmissionConfig{1, 0, 0})
+			}), &RequestAdmissionConfig{MaxConcurrentRequests: 1})
 			defer client.Close()
 			response, err := client.Do(admissionRequest(t, context.Background(), "/body"))
 			if mode == "transport" || mode == "response_and_error" {
@@ -342,7 +342,7 @@ func TestBoundedAdmissionPreservesSQLNoReplayAndCustomPolicy(t *testing.T) {
 	borrowed := server.Client()
 	redirects := 0
 	borrowed.CheckRedirect = func(*http.Request, []*http.Request) error { redirects++; return nil }
-	bounded, err := NewBoundedHTTPClient(borrowed, &RequestAdmissionConfig{1, 0, 0})
+	bounded, err := NewBoundedHTTPClient(borrowed, &RequestAdmissionConfig{MaxConcurrentRequests: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +374,7 @@ func TestBoundedAdmissionOriginalContextDeadlineSurvivesGrant(t *testing.T) {
 			observed, _ = r.Context().Deadline()
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
-	}), &RequestAdmissionConfig{1, 1, time.Second})
+	}), &RequestAdmissionConfig{MaxConcurrentRequests: 1, MaxQueuedRequests: 1, MaxQueueWait: time.Second})
 	defer client.Close()
 	held, _ := client.Do(admissionRequest(t, context.Background(), "/held"))
 	defer held.Body.Close()
@@ -415,7 +415,11 @@ func TestBoundedAdmissionDefaultsAndValidation(t *testing.T) {
 	if db.admission != nil || inference.admission != nil {
 		t.Fatal("legacy constructors enabled admission")
 	}
-	for _, policy := range []RequestAdmissionConfig{{0, 1, time.Second}, {1, -1, time.Second}, {1, 1, -time.Second}} {
+	for _, policy := range []RequestAdmissionConfig{
+		{MaxConcurrentRequests: 0, MaxQueuedRequests: 1, MaxQueueWait: time.Second},
+		{MaxConcurrentRequests: 1, MaxQueuedRequests: -1, MaxQueueWait: time.Second},
+		{MaxConcurrentRequests: 1, MaxQueuedRequests: 1, MaxQueueWait: -time.Second},
+	} {
 		if _, err := NewBoundedHTTPClient(nil, &policy); err == nil {
 			t.Fatal("invalid policy accepted")
 		}
@@ -430,7 +434,7 @@ func TestBoundedAdmissionCanceledMiddleWaiterPreservesSurvivorOrder(t *testing.T
 		calls = append(calls, r.URL.Path)
 		mu.Unlock()
 		return &http.Response{StatusCode: 200, Body: &admissionTestBody{}}, nil
-	}), &RequestAdmissionConfig{1, 3, time.Second})
+	}), &RequestAdmissionConfig{MaxConcurrentRequests: 1, MaxQueuedRequests: 3, MaxQueueWait: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +497,7 @@ func TestBoundedAdmissionUnsentWriteClosesBodyWithoutReading(t *testing.T) {
 	client, _ := NewBoundedHTTPClient(admissionDoerFunc(func(*http.Request) (*http.Response, error) {
 		calls.Add(1)
 		return &http.Response{StatusCode: 200, Body: &admissionTestBody{}}, nil
-	}), &RequestAdmissionConfig{1, 0, 0})
+	}), &RequestAdmissionConfig{MaxConcurrentRequests: 1})
 	defer client.Close()
 	held, err := client.Do(admissionRequest(t, context.Background(), "/held"))
 	if err != nil {

@@ -7455,6 +7455,10 @@ pub fn runFromIterator(
     defer if (trusted_principal_secret) |value| alloc.free(value);
     const trusted_principal_issuer = try resolveRuntimeSecretValue(alloc, &secret_store, "antfly.trusted_principal.issuer");
     defer if (trusted_principal_issuer) |value| alloc.free(value);
+    if (loaded_config) |cfg| {
+        if (cfg.tenant_isolation != null and (!auth_enabled or trusted_principal_secret == null or trusted_principal_secret.?.len < 32 or
+            trusted_principal_issuer == null or trusted_principal_issuer.?.len == 0)) return error.InvalidConfig;
+    }
     if ((trusted_principal_secret == null) != (trusted_principal_issuer == null)) return error.InvalidConfig;
 
     var sql_preparation_authority = try antfly.common.sql_preparation_authority_config.loadRuntime(alloc, setup_io.io(), &secret_store, !hot_standby_role_requested and trusted_principal_secret == null and trusted_principal_issuer == null);

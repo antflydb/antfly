@@ -1,0 +1,199 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestTenantMigrationBindings(t *testing.T) {
+	if !sameMigrationImage([]byte(`{"z":9007199254740993,"a":null}`), map[string]any{"z": json.Number("9007199254740993"), "a": nil}) ||
+		sameMigrationImage([]byte(`{"z":9007199254740992}`), map[string]any{"z": json.Number("9007199254740993")}) {
+		t.Fatal("migration readback lost precision")
+	}
+	var client AntflyClient
+	spec := TenantMigrationPlan{Source: "src", Target: "dst", SourceID: 1, TargetID: 2, GrantsTableID: 3, Column: "account", Owners: map[string]TenantMigrationOwner{"x": {"alpha", "k"}, "y": {"beta", "k"}}}
+	m, err := client.TenantMigration(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Owners["y"] = spec.Owners["x"]
+	if _, err := client.TenantMigration(spec); err == nil {
+		t.Fatal("colliding destination keys")
+	}
+	if m.rows[1].tenant != "beta" {
+		t.Fatal("mutable ownership")
+	}
+	for _, raw := range []string{`{"account":"beta"}`, `{"tenant_id":"beta"}`, `{"a":1,"a":2}`, `{"_id":"spoof"}`, `{"audience_id":"red"}`, `null`} {
+		if _, _, err := m.images(m.rows[0], []byte(raw)); err == nil {
+			t.Fatalf("accepted %s", raw)
+		}
+	}
+	old, next, err := m.images(m.rows[0], []byte(`{"v":9007199254740993}`))
+	wire, e := json.Marshal(next)
+	if err != nil || e != nil || old["account"] != nil || string(wire) != `{"account":"alpha","v":9007199254740993}` {
+		t.Fatal(string(wire), err, e)
+	}
+	if _, err := m.Write(context.Background(), "unassigned", []byte("{}")); err == nil {
+		t.Fatal("unassigned key")
+	}
+}
+
+func testNativeTenantMigration(t *testing.T, ctx context.Context, c *AntflyClient) {
+	id := func(name string) uint64 {
+		v, err := c.GetTable(ctx, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := strconv.ParseUint(v.TableId, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	// Dedicated keys in the fixture's two private document tables.
+	spec := TenantMigrationPlan{
+		Source: liveTable, Target: liveCatalog, SourceID: id(liveTable), TargetID: id(liveCatalog), GrantsTableID: id(migrationControl),
+		Column: "account", Owners: map[string]TenantMigrationOwner{
+			"mig-a": {"alpha", "x"}, "mig-b": {"beta", "x"}, "mig-c": {"alpha", "y"},
+		},
+	}
+	newPlan := func() *TenantMigration {
+		m, err := c.TenantMigration(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := newPlan()
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Inserts: map[string]any{
+		"mig-a": map[string]any{"label": "first"},
+		"mig-c": map[string]any{"label": "gone"},
+	}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(s TenantMigrationProgress, err error) TenantMigrationProgress {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	check(m.Begin(ctx))
+	if _, err := m.Begin(ctx); err == nil {
+		t.Fatal("replaced active migration")
+	}
+	if _, err := m.Seal(ctx); err == nil {
+		t.Fatal("early migration seal")
+	}
+	if s := check(m.Copy(ctx, 1)); s.Next != 1 {
+		t.Fatal(s)
+	}
+	if _, err := m.Write(ctx, "mig-a", []byte(`{"account":"beta"}`)); err == nil {
+		t.Fatal("conflicting owner")
+	}
+	check(m.Write(ctx, "mig-a", []byte(`{"label":"updated"}`)))
+	check(m.Write(ctx, "mig-b", []byte(`{"label":"inserted"}`)))
+	check(m.Delete(ctx, "mig-c"))
+	m = newPlan()
+	if s := check(m.Progress(ctx)); s.Next != 1 || s.Sealed {
+		t.Fatal(s)
+	}
+	if s := check(m.Copy(ctx, 2)); s.Next != 3 {
+		t.Fatal(s)
+	}
+	for i, label := range []string{"updated", "inserted"} {
+		row := m.rows[i]
+		doc, err := c.LookupKey(ctx, spec.Target, row.dest)
+		if err != nil || doc["account"] != row.tenant || doc["label"] != label {
+			t.Fatalf("migration %v %+v", err, doc)
+		}
+	}
+	check(m.Delete(ctx, "mig-b"))
+	for _, row := range m.rows[1:] {
+		raw, err := m.read(ctx, c.NewTransaction(), spec.Target, row.dest)
+		if err != nil || raw != nil {
+			t.Fatalf("copied tombstone %s: %v", raw, err)
+		}
+	}
+	// A direct writer modifies an already copied key, creates one of the
+	// reserved keys, then deletes it after the first catch-up pass.
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Inserts: map[string]any{
+		"mig-a": map[string]any{"label": "legacy"},
+		"mig-b": map[string]any{"label": "temporary"},
+	}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	check(newPlan().Reconcile(ctx, 0, 3))
+	if doc, err := c.LookupKey(ctx, spec.Target, m.rows[1].dest); err != nil || doc["label"] != "temporary" || doc["account"] != "beta" {
+		t.Fatal(doc, err)
+	}
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Deletes: []string{"mig-b"}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	stale := c.NewTransaction()
+	prior := check(m.state(ctx, stale))
+	if s := check(newPlan().ReconcileAndSeal(ctx)); !s.Sealed {
+		t.Fatal(s)
+	}
+	if _, err := m.commit(ctx, stale, prior, map[string]BatchRequest{spec.Source: {Deletes: []string{"mig-a"}}}); err == nil || !strings.Contains(err.Error(), "aborted") {
+		t.Fatalf("stale migration transaction: %v", err)
+	}
+	if _, err := m.Delete(ctx, "mig-a"); err == nil {
+		t.Fatal("accepted a sealed write")
+	}
+	if doc, err := c.LookupKey(ctx, spec.Source, "mig-a"); err != nil || doc["label"] != "legacy" {
+		t.Fatalf("stale legacy writer changed the source %v %v", err, doc)
+	}
+	if doc, err := c.LookupKey(ctx, spec.Target, m.rows[0].dest); err != nil || doc["label"] != "legacy" || doc["account"] != "alpha" {
+		t.Fatal(doc, err)
+	}
+	if raw, err := m.read(ctx, c.NewTransaction(), spec.Target, m.rows[1].dest); err != nil || raw != nil {
+		t.Fatal(raw, err)
+	}
+	// The migration source is private and outside the dispatcher. Once all
+	// owners publish the SELECT-only policy even a direct batch must fail.
+	spec.Source = "migration_docs"
+	spec.SourceID = id(spec.Source)
+	spec.Owners = map[string]TenantMigrationOwner{"legacy": {"alpha", "legacy"}}
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Inserts: map[string]any{"legacy": map[string]any{"enabled": true, "revision": 1}}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	fenced := newPlan()
+	check(fenced.Begin(ctx))
+	check(fenced.Copy(ctx, 1))
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Inserts: map[string]any{"legacy": map[string]any{"enabled": false, "revision": 2}}, SyncLevel: SyncLevelWrite}); err != nil {
+		t.Fatal(err)
+	}
+	if s := check(fenced.FenceAndSeal(ctx)); !s.Sealed {
+		t.Fatal(s)
+	}
+	if s := check(newPlan().FenceAndSeal(ctx)); !s.Sealed {
+		t.Fatal(s)
+	}
+	if _, err := c.Batch(ctx, spec.Source, BatchRequest{Deletes: []string{"legacy"}, SyncLevel: SyncLevelWrite}); err == nil {
+		t.Fatal("direct write after source fence")
+	}
+	if row, err := c.LookupKey(ctx, spec.Target, fenced.rows[0].dest); err != nil || row["enabled"] != false || row["account"] != "alpha" {
+		t.Fatal(row, err)
+	}
+	t.Log("tenant_migration write fence and sealed replay verified")
+	t.Log("tenant_migration checkpoint, replay, mirror, tombstones and stale-writer rejection verified")
+}
