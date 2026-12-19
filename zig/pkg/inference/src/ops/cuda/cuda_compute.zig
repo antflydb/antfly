@@ -29714,13 +29714,19 @@ fn moeTunedSchedulesEnabled() bool {
 /// (`quant_matmul`) instead of the per-value tile kernels.
 /// ANTFLY_INFERENCE_CUDA_QUANT_MM=0 keeps the tile kernels.
 fn launchQuantMmRows(self: *CudaCompute, format: kernels_mod.KernelModule.RoutedRowFormat, dst: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) !bool {
-    if (rows < grouped_routed_min_tokens or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_QUANT_MM", true)) return false;
+    if (!quantMmRowsSelected(rows)) return false;
     self.kernels.launchQuantMm(&self.ctx, format, dst, input, weight, rows, in_dim, out_dim) catch |err| switch (err) {
         error.CudaKernelUnavailable, error.InvalidCudaState => return false,
         else => return err,
     };
     self.stats.launch_linear += 1;
     return true;
+}
+
+/// Whether a prompt-sized projection takes `launchQuantMmRows`; prepared
+/// routes select the same kernel so they match the direct projection.
+fn quantMmRowsSelected(rows: usize) bool {
+    return rows >= grouped_routed_min_tokens and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_QUANT_MM", true);
 }
 
 /// A routed call's routes grouped by expert for the WMMA tiles.
@@ -46652,7 +46658,7 @@ const PreparedCudaProjection = struct {
     const Dense = cublaslt_mod.CublasLt;
     const Family = enum { vendor_f32, vendor_f16, vendor_bf16, f32, f32_tiled, f32_bias, f32_bias_tiled, f16_scalar, bf16_scalar, quantized, f32_direct };
     const Packed = struct {
-        const Kind = enum { q4_0_hmma_bf16, q4_0_hmma_f16, q4_0_q8_tile8, q4_0_q8_tile4, q4_0_q8_w8, q8_hmma, q8_variant, q8_base, q8_tile4, q4k_hmma, q4k_variant, q4k_tile4, q4k_tile8, q4k_bias4, q4k_bias4r2, q4k_span, q6k_q8, q6k_tile4 };
+        const Kind = enum { q4_0_hmma_bf16, q4_0_hmma_f16, q4_0_q8_tile8, q4_0_q8_tile4, q4_0_q8_w8, q8_hmma, q8_variant, q8_base, q8_tile4, q4k_hmma, q4k_variant, q4k_tile4, q4k_tile8, q4k_bias4, q4k_bias4r2, q4k_span, q6k_q8, q6k_tile4, q4k_mm, q6k_mm };
         kind: Kind,
         function: driver_mod.CUfunction,
         variant: kernels_mod.QMatmulVariant = .legacy,
@@ -46763,6 +46769,8 @@ const PreparedCudaProjection = struct {
                         if (useGlinerSpanQ4Kernel(self, g.rows, g.width, g.columns)) {
                             selected = .{ .kind = .q4k_span, .function = self.kernels.linear_q4_k_span_bias_f32_tile4_r8 orelse return null };
                         } else selected = if (g.rows >= 2) .{ .kind = .q4k_bias4r2, .function = self.kernels.linear_q4_k_bias_f32_tile4_r2 orelse return null } else .{ .kind = .q4k_bias4, .function = self.kernels.linear_q4_k_bias_f32_tile4 orelse return null };
+                    } else if (quantMmRowsSelected(g.rows) and g.width % 256 == 0 and self.kernels.q4_k_quant_mm != null) {
+                        selected = .{ .kind = .q4k_mm, .function = self.kernels.q4_k_quant_mm };
                     } else if (g.rows == 1 and cudaEnableQ4KDecodeFast() and cudaEnableQ4KDecodeTile8() and self.kernels.linear_q4_k_f32_tile8 != null) selected = .{ .kind = .q4k_tile8, .function = self.kernels.linear_q4_k_f32_tile8 } else selected = .{ .kind = .q4k_tile4, .function = self.kernels.linear_q4_k_f32_tile4 orelse return null };
                 },
                 .Q6_K => {
@@ -46770,6 +46778,8 @@ const PreparedCudaProjection = struct {
                     if (g.rows == 1 and g.width == 2560 and g.columns >= 32768 and g.columns % 8 == 0 and cudaQ6KLmHeadQ8_1Enabled(self) and self.kernels.quantize_f32_q8_1_rows != null and self.kernels.linear_q6_k_q8_1_f32_tile8_e4b != null) {
                         selected = .{ .kind = .q6k_q8, .function = self.kernels.linear_q6_k_q8_1_f32_tile8_e4b };
                         p.workspace_bytes = try checkedMul(g.width / 32, 36);
+                    } else if (quantMmRowsSelected(g.rows) and g.width % 256 == 0 and self.kernels.q6_k_quant_mm != null) {
+                        selected = .{ .kind = .q6k_mm, .function = self.kernels.q6_k_quant_mm };
                     } else selected = .{ .kind = .q6k_tile4, .function = self.kernels.linear_q6_k_f32_tile4 orelse return null };
                 },
                 else => return null,
@@ -46815,6 +46825,8 @@ const PreparedCudaProjection = struct {
                 .q4k_bias4r2 => try compute.kernels.launchLinearQ4KBiasTile4Rows2F32(&compute.ctx, output, input, p.weight, bias, g.rows, g.width, g.columns),
                 .q6k_q8 => try compute.kernels.launchLinearQ6KQ8_1F32Tile8E4B(&compute.ctx, output, input, p.weight, g.width, g.columns),
                 .q6k_tile4 => try compute.kernels.launchLinearQ6KTile4F32(&compute.ctx, output, input, p.weight, g.rows, g.width, g.columns),
+                .q4k_mm => try compute.kernels.launchQuantMm(&compute.ctx, .q4_k, output, input, p.weight, g.rows, g.width, g.columns),
+                .q6k_mm => try compute.kernels.launchQuantMm(&compute.ctx, .q6_k, output, input, p.weight, g.rows, g.width, g.columns),
             }
             if (self.append_bias) try compute.kernels.launchAddBiasRowsF32(&compute.ctx, output, bias, g.rows, g.columns);
         }
