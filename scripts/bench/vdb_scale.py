@@ -894,6 +894,8 @@ POLICY_FLAGS = {
     "capture": ("CHECKPOINT_DURING_CAPTURE",),
     "replay_handoff": ("CHECKPOINT_DURING_CAPTURE", "DENSE_CHECKPOINT_YIELD"),
     "headroom": ("REPLAY_HEADROOM",),
+    "adaptive_checkpoint": ("ADAPTIVE_CHECKPOINT",),
+    "adaptive_isolated": ("ADAPTIVE_CHECKPOINT", "STORAGE_IO", "SCAN_ROTATION"),
     "broad": ("BROAD_POSTING_REWRITE",),
     "coalesce_broad": ("BROAD_POSTING_REWRITE", "COALESCE_BROAD"),
     "flat_base": ("BROAD_POSTING_REWRITE", "FLAT_BASE_REWRITE"),
@@ -1033,6 +1035,11 @@ POLICY_FLAGS["row_io"] = (*POLICY_FLAGS["row_edges"], "PATCH_WINDOW")
 
 
 def arm_args(arm):
+    if arm == "adaptive_protected":
+        return arm_args("adaptive_isolated") + [
+            "-e",
+            "ANTFLY_EXPERIMENT_HOT_POSTING_MIB=256",
+        ]
     if arm in EXACT_ARMS:
         args = ["-e", "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE=1"]
         if arm == "exact_cached":
@@ -1627,6 +1634,21 @@ def prefix_questions(questions, data, rows, manifest, *, replay_probe=False):
 def run(a):
     import httpx
 
+    track = getattr(a, "posting_lifecycle", False)
+    if track:
+        import vdb_retirement as retirement
+
+        if (
+            a.native_macos
+            or not a.snapshot
+            or not a.prefix_oracle
+            or a.seed_only
+            or a.replay_probe
+            or a.scan_interference
+        ):
+            raise ValueError(
+                "posting lifecycle requires a seeded Linux prefix comparison"
+            )
     root = a.output.resolve()
     root.mkdir(parents=True, exist_ok=False)
     name = "af-scale-" + hashlib.sha256(str(root).encode()).hexdigest()[:12]
@@ -1688,6 +1710,11 @@ def run(a):
         "seed_sha256": digest(a.snapshot / "seed.json") if seed else None,
     }
 
+    if track:
+        receipt["posting_lifecycle"] = {
+            "probe_sha256": digest(Path(retirement.__file__)),
+            "samples": [],
+        }
     if trace_inserts:
         receipt.update(diagnostic_only=True, trace_inserts=trace_inserts)
     if replay_probe:
@@ -1955,6 +1982,13 @@ def run(a):
             if worker.done():
                 worker.result()
                 raise RuntimeError("serving ended during ingestion")
+            if track:
+                lifecycle["samples"].append(
+                    {
+                        "elapsed_s": clock() - origin,
+                        "files": retirement.inventory(run_cmd, name),
+                    }
+                )
             completed = samples[sample_cursor:]
             sample_cursor += len(completed)
             rec["serving_completed"] = {
@@ -2238,6 +2272,9 @@ def run(a):
             stop()
             return
         target_before_batch = status("replacement").get("dense_replay_target_sequence")
+        if track:
+            lifecycle = receipt["posting_lifecycle"]
+            lifecycle["initial"] = retirement.inventory(run_cmd, name)
         receipt["baseline"] = sample()
         if getattr(a, "async_witness", False):
             witness_lane = WitnessLane()
@@ -2352,6 +2389,16 @@ def run(a):
         )
         # Shutdown/restart destroys the cgroup. Account for work during
         # warm serving and recall before those counters are lost.
+        if track:
+            retirement.observe_lifecycle(
+                lambda: replacement_boundary(status("replacement"), a.rows),
+                lambda: retirement.inventory(run_cmd, name),
+                lambda i: ranking_digest(search("replacement", q[i][0])),
+                sample,
+                device_difference,
+                save,
+                lifecycle,
+            )
         validation_start = clock()
         receipt["warm_after"] = warm()
         receipt["serving_status"] = status("serve")
@@ -2372,6 +2419,8 @@ def run(a):
                 a.rows,
                 sample=sample if profile_scans else None,
             )
+        if track:
+            lifecycle["pre_restart"] = retirement.inventory(run_cmd, name)
         receipt["after_validation"] = sample()
         receipt["validation_s"] = clock() - validation_start
         if disk:
@@ -2471,6 +2520,8 @@ def run(a):
         if native:
             restart["native_through_search"] = through_search
         restart["search_sample_s"] = clock() - t
+        if track:
+            lifecycle["post_restart"] = retirement.inventory(run_cmd, name)
         audit = getattr(a, "recovery_audit", "sample")
         if audit != "sample":
             save()
@@ -2506,6 +2557,7 @@ def run(a):
             receipt["probe_finished"] = True
         receipt["verified"] = (
             not replay_probe
+            and (not track or not lifecycle["changed"])
             and not receipt["errors"]
             and not receipt["skips"]
             and receipt["arrivals"] > 0
@@ -2567,6 +2619,7 @@ def parse_args(argv=None):
             "candidate",
             "incremental",
             *POLICY_FLAGS,
+            "adaptive_protected",
             *PROTECTED_ARMS,
             *REFILL_ARMS,
             *EXACT_ARMS,
@@ -2577,6 +2630,11 @@ def parse_args(argv=None):
         "--native-macos",
         action="store_true",
         help="Run an uncapped native standalone process on loopback using fresh local storage.",
+    )
+    p.add_argument(
+        "--posting-lifecycle",
+        action="store_true",
+        help="Observe bounded checkpoint retirement before validation on Linux",
     )
     p.add_argument("--rows", type=int, default=N)
     p.add_argument("--preload", type=int, default=65536)
