@@ -18454,6 +18454,30 @@ test "relational integrity restore staging overwrite keeps old generation until 
     _ = try txn.get(try tableKeyForGroup(&buf, group_id, 1));
     try std.testing.expectError(error.NotFound, txn.get(try tableKeyForGroup(&buf, group_id, 11)));
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .old_fenced, .expected_revision = 3, .receipt = .{ .group_id = 601, .range_id = 601, .plan_digest = digest, .completion_digest = @splat(3) } });
+    // An older binary could have reserved a restore with a copied
+    // timeline. Model its durable job after all old-owner fences arrive.
+    // Even a digest-valid plan must not replace the current generation.
+    {
+        var stale = target;
+        stale.table.statement_timeline = .{ .activation_epoch = 7, .lineage = @splat(3) };
+        var fork = plan;
+        fork.targets = &.{stale};
+        const job = restore_staging.Job{ .plan = fork, .plan_digest = try fork.digest(alloc) };
+        try job.validateRetained(alloc);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, job, .{});
+        defer alloc.free(encoded);
+        var job_buf: [256]u8 = undefined;
+        const key = try restore_staging.jobKey(&job_buf, group_id, plan.id);
+        const original = try alloc.dupe(u8, try txn.get(key));
+        defer alloc.free(original);
+        try txn.put(key, encoded);
+        try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 3 });
+        _ = try txn.get(try tableKeyForGroup(&buf, group_id, 1));
+        _ = try txn.get(try rangeKeyForGroup(&buf, group_id, 601));
+        try std.testing.expectError(error.NotFound, txn.get(try tableKeyForGroup(&buf, group_id, 11)));
+        try std.testing.expectError(error.NotFound, txn.get(try rangeKeyForGroup(&buf, group_id, 701)));
+        try txn.put(key, original);
+    }
     try applyRestoreStagingForTest(&store, &txn, group_id, .{ .id = plan.id, .action = .publish, .expected_revision = 3 });
     try std.testing.expectError(error.NotFound, txn.get(try tableKeyForGroup(&buf, group_id, 1)));
     try std.testing.expectError(error.NotFound, txn.get(try rangeKeyForGroup(&buf, group_id, 601)));

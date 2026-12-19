@@ -3218,9 +3218,12 @@ def _three_by_three_cluster_backup_restore(
     *,
     damage_sibling: bool = False,
     crash_coordinator: bool = False,
+    table_name: str | None = None,
+    table_config: dict | None = None,
+    seed=None,
 ) -> None:
     cluster = three_by_three_backup_cluster
-    table_name = f"metadata_leader_backup_{time.time_ns()}"
+    table_name = table_name or f"metadata_leader_backup_{time.time_ns()}"
     backup_id = f"metadata-leader-backup-{time.time_ns()}"
     session = requests.Session()
     session.headers["Content-Type"] = "application/json"
@@ -3231,7 +3234,7 @@ def _three_by_three_cluster_backup_restore(
         cluster,
         session,
         table_name,
-        {"num_shards": 3, "description": "3x3 backup and restore docs"},
+        table_config or {"num_shards": 3, "description": "3x3 backup and restore docs"},
     )
 
     original_topology = wait_until(
@@ -3258,7 +3261,9 @@ def _three_by_three_cluster_backup_restore(
             "content": "high range backup and restore coverage",
         },
     }
-    batch = _seed_cluster_docs_when_writable(cluster, session, table_name, source_docs)
+    batch = (seed or _seed_cluster_docs_when_writable)(
+        cluster, session, table_name, source_docs
+    )
     if batch is not None:
         assert batch["inserted"] == len(source_docs)
     assert wait_until(

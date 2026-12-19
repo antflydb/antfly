@@ -1219,16 +1219,37 @@ delivery can itself need a stable topology. Only a clean round enables
 source PREPARE. The term-scoped result is disposable. A new leader
 repeats the round from the replicated split record.
 
+The startup selector chooses which logical name to migrate in the
+qualification binary. Once committed, the physical table ID, storage name
+and durable timeline determine the split protocol. A new leader must be
+able to finish that work without resolving the original public alias.
+If the active split basis is unavailable, discard stale copy observations
+and reject new admissions or cancellation proposals. Never translate
+either proposal into an ordinary range mutation.
+
+A placement version is part of the signed owner identity. Serving
+placements retain the physical byte watermark from cutover. Compaction
+and copying can change disk usage without changing a single document.
+Bumping the version for those changes invalidates a frozen owner even
+when the same replica remains leader. Logical document count advances
+still update the persisted relocation floor in case store reports
+disappear. New targets and draining sources sample current evidence.
+Membership, store, root and actual serving-state changes still require
+the ordinary placement checks.
+
 The V5 split header additionally certifies decoding of a named capability
-in the existing Raft topology activation. Before deciding an exact frozen
-request the leader probes every protected member. It records the named
+in the existing Raft topology activation. Before ordering a freeze the
+leader probes every protected member. It records the named
 capability alongside the numeric floor, cluster incarnation, protected
 member count and membership fingerprint. An ordinary numeric proposal
 cannot create that capability or erase it for an unchanged roster.
 The split decision and owner receipts keep their existing SSD1 identity.
 
-Only publication of an already decided split can use this proof after
-an election without another live probe. Recheck current membership and
+Once a freeze is durable, an election can leave the previous leader
+unreachable while the source is already sealed. Allow a replacement to
+use the proof for a matching decision, ordered rollback, retirement or
+publication. Never require a downed voter to sign off on its own absence.
+New work still requires a live probe. Recheck current membership and
 term under the runtime lock at append. A different roster, incarnation,
 legacy activation or mixed decoder requirement needs fresh evidence.
 A numeric version alone never proves split support. Installing a

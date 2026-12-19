@@ -56,6 +56,28 @@ profile before seeding, on every read and after restart. Compare advancement
 separately from the opaque revision token. Legacy shard counters alone
 cannot qualify this gate.
 
+For automatic selection in an isolated cluster, build with
+`zig build antfly '-Dstatement-qualification-table=hourly_*' -Dstrip=true -j1`.
+Set `ANTFLY_HOURLY_ACTIVATION_SCAN=1` and run
+`test_hourly_failover.py -k catalog_activation`. Keep this selector
+out of ordinary builds.
+
+- [ ] Prove the scanner wraps after insertion behind its cursor. Only
+  published default-namespace bindings in scope may activate. A sibling
+  must reject another table's minimum revision. Recheck identity before
+  enrollment and prioritize recovery of pending preparations.
+- [ ] Run `test_hourly_participant_loss.py` with the activated settings.
+  After COMMIT, remove the participant leader during resolution. Require
+  retirement of that decision on the surviving quorum without resubmission
+  and exact histograms after restart. Check coordinator-only delivery debt.
+- [ ] Run `test_lake_sql.py -k 'native_remote_incremental and replacement'`
+  with PyArrow. For a same-key Parquet replacement the one-row hybrid
+  page must reduce to 2 before replacement and 4 after. Unavailable
+  external objects must produce no results. Replay the new pinned token.
+- [ ] During concurrent SQL snapshot renewal, a late success must observe
+  an overlapping loss. Verify a single retirement and no subsequent
+  renewals with `zig build antfly-api-sql-transaction-characteristics-unit-test -Dstrip=true -j1`.
+
 Run `test_hourly_failover.py` with the same binary and environment.
 Require a pre-election floor to work on the surviving majority, a new
 batch to advance logical time there, and the restarted node to honor
@@ -68,6 +90,43 @@ validation as separate gates.
 
 
 ### Main qualification checkpoints
+
+- [ ] Restore an activated three-owner table under the original public
+  name. Require fresh physical identities, exact restored buckets, rejection
+  of the previous revision token, a new distributed write and reads above
+  the new floor from every node. Run `test_hourly_failover.py -k restore_forks`
+  with the activated settings.
+- [x] Main rejected a staged restore with a valid digest but a foreign
+  timeline at atomic cutover. The previous generation remained intact.
+  One test passed with zero skips or leaks and 61/61 build steps using
+  `zig build antfly-metadata-test -Dtest-filter='relational integrity restore staging overwrite' -Dstrip=true -j1`.
+- [ ] For a routed text/vector query, keep significant-term foreground
+  and background counts fixed across a delete and an overwrite. Check
+  stored and recomputed vectors, page order and a filtered background.
+  Run `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
+- [ ] Charge Lake manifest discovery and linked fallback to the original
+  read deadline. Reject cancellation even on an uncontended lock. Verify
+  immediate reacquisition and no outstanding leases under
+  `zig build antfly-api-native-query-repository-test antfly-storage-native-query-maintenance-test -Dstrip=true -j1`.
+- [ ] Require a 200 or 201 full-index write on all three distributed
+  overwrites after a split. In the December 19 run based on `0182b56bca`
+  with the byte-watermark change, six of eight split cases passed.
+  The third overwrite returned 202 after a committed decision. The
+  completion path reported `GroupLeaderUnavailable`. The log assigns
+  the same failure to multiple slots and cannot identify the failing
+  participant. Exercise one lost leader during certification or retirement
+  and require bounded redelivery of only the same control message.
+  Never retry a mutation. Persistent loss must retain recovery debt.
+- [ ] Recover both branches of a frozen split on a surviving majority.
+  The overtaken copy rolled back successfully without an election.
+  With an election, the replacement logged 76 decoder admission failures
+  probing the dead voter and could not retire the parents in 90 seconds.
+  Persist decoder evidence before freeze. Verify rollback with an
+  intervening write and forward completion without one.
+- [ ] Requalify the complete suite after the fixes. The initial run
+  passed individual inserts, signed movement, loss of all four first
+  installation replies, post-decision election and blocked resolution
+  in addition to the overtaken copy with stable leadership.
 
 - [x] Qualify the activated hourly workload at `843df2d732` (December 19).
   Use the activated procedure above with `ANTFLY_STATEMENT_PHASES=1`,
@@ -201,9 +260,19 @@ validation as separate gates.
 - [ ] Resolve the individual-insert split timeout. Four of five cases
   passed on the paired-operation binary. In the fifth the transition
   disappeared from all three snapshots without a confirmed four-shard
-  topology in 180 s. A cold rerun passed. Record the range IDs,
-  placements and health reports on each voter before attributing the
-  failure to cutover or convergence.
+  topology in 180 s. The preserved Raft log shows a freeze at entry
+  187, placement refreshes at 190–192, rollback at 223 and retirement
+  at 242. A serving replica's version advanced from 2 to 3 and eventually
+  17 while the document count stayed at one and applied index at five.
+  Physical storage grew from 18,790 to 94,216 bytes. The log confirms
+  rollback and version churn but does not encode the initiating cause.
+  The first overtaken-copy fault also rolled back after multiple version
+  changes on the source. Require stable placements for byte-only changes,
+  preservation of the logical floor after losing reports, exact placement
+  changes on real moves and repeated cold runs of both faults.
+  Run `zig build antfly-metadata-test -Dtest-filter='metadata reconciler' -Dstrip=true -j1`
+  and `test_hourly_split.py -k 'individual or overtaken'` with the
+  activated settings above.
 - [ ] Reject a downgraded voter on cold open and prevent a same-roster
   numeric activation or Raft snapshot from erasing named split support.
   On December 19 the main qualification build passed 129/129 steps
@@ -219,6 +288,21 @@ validation as separate gates.
   A paused signer caused an election observation timeout. The isolated
   main crash and restart case passed in 32.58 s including setup and
   teardown. This covers signed rollback during freeze only.
+- [x] Resolve an activated table by physical identity after leadership
+  changes without relying on the migration selector. Main `0182b56bca`
+  passed all ten `zig build antfly-statement-frontier-worker-test -Dstrip=true -j1`
+  checks. A conflicting name and a stale second admission were rejected.
+  This tests metadata workers with simulated owner replies.
+- [ ] Replace the metadata leader after a right-side update overtakes the
+  copy but before the source can seal. With the old leader still offline,
+  require the replacement to reissue the freeze, observe a signed advance,
+  retire every parent and retain the original three groups. Check both the
+  indexed and scanned histograms after restart and after a new overwrite.
+  Use `test_hourly_split.py -k 'overtaken and election'`.
+- [ ] Lose the first successful successor reply on each range in
+  `test_hourly_split.py -k successor_reply_loss`. Require repeated
+  successful delivery of one decision to all four groups, exact hourly
+  counts before any overwrite and three subsequent distributed updates.
 - [ ] Verify the source and hidden destination attest the same sequence
   and attempt before freeze. Race a right-side mutation against sealing.
   Require ordered rollback, resumed writes and no partial handoff.

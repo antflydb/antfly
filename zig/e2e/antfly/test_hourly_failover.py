@@ -57,15 +57,7 @@ def activation_errors(cluster):
     return counts.most_common(12)
 
 
-@pytest.mark.skipif(
-    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
-    reason="requires the opt-in timeline qualification binary",
-)
-def test_hourly_owner_replacement(replicated_cluster):
-    cluster = replicated_cluster
-    name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
-    assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
-    assert cluster.host == "127.0.0.1"
+def hourly_fixture(name):
     field = {"type": "string", "x-antfly-field": {"type": "date", "sortable": True}}
     config = {
         "num_shards": 3,
@@ -112,6 +104,19 @@ def test_hourly_owner_replacement(replicated_cluster):
             }
         },
     }
+    return config, table, query
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the opt-in timeline qualification binary",
+)
+def test_hourly_owner_replacement(replicated_cluster):
+    cluster = replicated_cluster
+    name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
+    assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
+    assert cluster.host == "127.0.0.1"
+    config, table, query = hourly_fixture(name)
     with requests.Session() as s:
         s.headers["Connection"] = "close"
         backup._create_cluster_table_when_admitted(cluster, s, name, config)
@@ -244,3 +249,153 @@ def test_hourly_owner_replacement(replicated_cluster):
         finally:
             cluster.restart_crashed_node(metadata=True, index=metadata_id - 1)
         verify((victim + 2) % 3, third, newest)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the opt-in timeline qualification binary",
+)
+def test_hourly_restore_forks_timeline(replicated_cluster):
+    cluster = replicated_cluster
+    name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
+    assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
+    assert cluster.host == "127.0.0.1"
+    config, table, query = hourly_fixture(name)
+    first = "2026-12-01T03:00:00Z"
+    second = "2026-12-01T04:00:00Z"
+    source = {}
+    urls = [url + table for url in cluster.data_api_urls]
+
+    def read(session, node, hour, *, activating=False, minimum=None):
+        body = dict(query)
+        if minimum:
+            body["consistency"] = {
+                "mode": "at_least",
+                "minimum_revision_token": minimum,
+            }
+        deadline = time.monotonic() + 90
+        while True:
+            reply = session.post(urls[node] + "/query", json=body, timeout=30)
+            data = reply.json() if reply.ok else {}
+            row = data.get("responses", [data])[0]
+            status = row.get("status", reply.status_code)
+            if status == 200 and row.get("profile", {}).get("statement_read_time"):
+                break
+            assert (
+                activating and status in (200, 409, 503) and time.monotonic() < deadline
+            ), (status, activation_errors(cluster))
+            time.sleep(0.25)
+        token = row["revision_token"]
+        assert token.startswith("rev3_")
+        assert len({item["group_id"] for item in row["shard_reads"]}) == 3
+        if hour:
+            assert not list(
+                histogram_errors("h", row["aggregations"]["h"]["buckets"], {hour: 3})
+            )
+        return token
+
+    def write(session, node, docs):
+        reply = session.post(
+            urls[node] + "/batch",
+            json={"inserts": docs, "sync_level": "full_index"},
+            timeout=60,
+        )
+        assert reply.status_code in (200, 201), reply.text[:256]
+        result = reply.json()
+        assert result["status"] == "committed" and result["inserted"] == 3
+        return result
+
+    def seed(cluster, session, table_name, docs):
+        assert table_name == name
+        read(session, 0, None, activating=True)
+        for doc in docs.values():
+            doc["at"] = first
+        source["docs"] = docs
+        result = write(session, 0, docs)
+        source["token"] = read(session, 1, first)
+        return result
+
+    backup._three_by_three_cluster_backup_restore(
+        cluster, table_name=name, table_config=config, seed=seed
+    )
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        fresh = read(session, 2, first, activating=True)
+        assert fresh != source["token"]
+        # Even a byte-identical restore under the same public name is a new
+        # history. The old lower bound cannot authorize any rows or buckets.
+        stale = session.post(
+            urls[1] + "/query",
+            json=dict(
+                query,
+                consistency={
+                    "mode": "at_least",
+                    "minimum_revision_token": source["token"],
+                },
+            ),
+            timeout=30,
+        )
+        result = stale.json()
+        row = result.get("responses", [result])[0]
+        assert row.get("status", stale.status_code) in (400, 409, 422), stale.text[:256]
+        assert not row.get("aggregations") and not row.get("hits")
+        write(session, 1, {k: dict(v, at=second) for k, v in source["docs"].items()})
+        for node in range(3):
+            read(session, node, second, minimum=fresh)
+
+
+@pytest.mark.skipif(
+    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "1",
+    reason="requires the isolated hourly_* activation build",
+)
+def test_hourly_catalog_activation(replicated_cluster):
+    """A scan must wrap, honor the public prefix and isolate revision tokens."""
+    cluster = replicated_cluster
+    assert cluster.host == "127.0.0.1"
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+
+        def create(name):
+            config, path, query = hourly_fixture(name)
+            config["num_shards"] = 1
+            backup._create_cluster_table_when_admitted(cluster, session, name, config)
+            deadline = time.monotonic() + 90
+            while not cluster.fully_replicated_topology(name, shard_count=1):
+                assert time.monotonic() < deadline, name
+                time.sleep(0.5)
+            return cluster.data_api_urls[0] + path, query
+
+        def read(table, *, activated):
+            url, query = table
+            deadline = time.monotonic() + 90
+            while True:
+                response = session.post(url + "/query", json=query, timeout=15)
+                payload = response.json() if response.ok else {}
+                result = payload.get("responses", [payload])[0]
+                assert response.status_code in (200, 409, 503), response.text[:256]
+                assert result.get("status", 200) in (200, 409, 503), result
+                if response.ok and result.get("status") == 200:
+                    if result.get("profile", {}).get("statement_read_time"):
+                        assert activated, result
+                        assert result["revision_token"].startswith("rev3_")
+                        return result["revision_token"]
+                    if not activated:
+                        return None
+                assert time.monotonic() < deadline, activation_errors(cluster)
+                time.sleep(0.25)
+
+        excluded = create("control_hourly")
+        last = create("hourly_zeta")
+        first_token = read(last, activated=True)
+        # Insert behind the scan cursor after the first activation.
+        earlier = create("hourly_alpha")
+        assert read(earlier, activated=True) != first_token
+        read(excluded, activated=False)
+        url, query = earlier
+        wrong = dict(
+            query,
+            consistency={"mode": "at_least", "minimum_revision_token": first_token},
+        )
+        response = session.post(url + "/query", json=wrong, timeout=15)
+        assert response.status_code in (400, 409, 422), response.text[:256]
+        read(last, activated=True)
