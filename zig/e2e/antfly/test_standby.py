@@ -2311,6 +2311,13 @@ def _start_captured_standby(cluster: HACluster, capture, generation, binding):
     # The startup gate validates the receipt. Route the standalone process to
     # the activated catalog and replica data rather than an empty directory.
     live = target / activated["generation_path"]
+    if os.name == "posix":
+        assert (live / "metadata/local-metadata.json").stat().st_mode & 0o077 == 0
+        staged = cluster.root / "standby-staging"
+        files = [path for path in staged.rglob("*") if path.is_file()]
+        assert any(path.name == "standalone-metadata.bin" for path in files)
+        for path in files:
+            assert path.stat().st_mode & 0o077 == 0, path
     (cluster.standby.node_root / "metadata").symlink_to(
         live / "metadata", target_is_directory=True
     )
@@ -2445,6 +2452,10 @@ def _recover_captured_verifiers(cluster, capture, hybrid):
     assert artifact["path"] == "standalone-metadata.bin"
     pin = artifact["sha256"]
     checkpoint = root / artifact["path"]
+    if os.name == "posix":
+        for path in root.rglob("*"):
+            if path.is_file():
+                assert path.stat().st_mode & 0o077 == 0, path
     archive = cluster.root / "public.afver"
     incomplete = cluster.root / "incomplete.bin"
     storage = [cluster.primary.binary, "storage"]
@@ -2476,7 +2487,10 @@ def _recover_captured_verifiers(cluster, capture, hybrid):
             stripped.extend(data[offset:end])
         offset = end
     assert removed == saved["enrollments"] + saved["pq_verifiers"]
-    incomplete.write_bytes(stripped)
+    with open(
+        incomplete, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)
+    ) as stream:
+        stream.write(stripped)
     destination = cluster.root / "recovered-content"
     shutil.copytree(root, destination, ignore=shutil.ignore_patterns(artifact["path"]))
     output = destination / artifact["path"]

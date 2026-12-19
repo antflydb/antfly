@@ -3253,7 +3253,10 @@ without a SQL relation writer marker. A valid classical receipt remains
 readable after later enrollment. A hybrid receipt requires the enrolled
 verifier for that root incarnation. Stripped Debug recovery tests rejected
 a missing verifier, a valid Ed25519 receipt countersigned by a different
-ML-DSA key, and an orphaned malformed cohort record.
+ML-DSA key, and an orphaned malformed cohort record. The snapshot
+and hot-standby validators also check classical enrollments against
+the metadata cluster incarnation. Missing and foreign incarnations
+fail recovery before a new snapshot can become active.
 
 Once a metadata group has activated protocol 338 or later, Raft
 snapshot replacement and standby replay must retain at least that
@@ -11698,6 +11701,16 @@ lowercase SHA-256 recorded in the trusted seed inventory. Run offline
 in a private directory on an encrypted volume. Keep the digest separately
 from both artifacts. The raw checkpoint contains sensitive metadata.
 
+The [standby seed file helpers](pkg/antfly/src/storage/hot_standby/seed_files.zig)
+request owner-only permissions on POSIX for new seed copies and atomic
+writes, even when a source file has broader permissions. Restore checks
+the file size, checksum and digest before publishing an assembled file.
+It stages each replacement separately so that a payload whose name ends
+in `.tmp` cannot collide with a neighbor. These permissions do not
+encrypt the seed or change permissions on existing generations.
+Use encrypted volumes for capture, staging and activation, and require
+provider encryption on the object store.
+
 ```sh
 antfly storage archive-checkpoint-verifiers \
   metadata.checkpoint roots.afver "$TRUSTED_CHECKPOINT_SHA256"
@@ -11744,8 +11757,10 @@ receipt, restore, repeat activation, start live replication and promote.
 The vector case uses classical enrollment. The artifact case enrolls an
 ML-DSA-87 verifier before capture. Both exercise source authorization
 after promotion. Both drills and the four offline archive tests passed on
-stripped Debug CLI `e2c68c56b6b5` on macOS arm64. Never obtain the trusted
-digest from the damaged copy.
+stripped Debug CLI `131592575cc9` on macOS arm64. Both drills checked
+that captured content, restored staging files and the activated catalog
+had no group or other access bits. Never obtain the trusted digest from
+the damaged copy.
 
 For fleet retirement, pin all retained checkpoint and archive pairs in
 the [standby recovery inventory](../docs/reference/s3-storage.md#checking-retained-standby-verifiers).
@@ -11764,9 +11779,16 @@ three enrolled data voters. It withholds their on-disk signing keys,
 restarts all three metadata voters and reads the row after leader
 election. It restores the keys and stops all three data voters. It checks the
 stopped disks for the generated row marker, reopens the data voters, reads
-the row through each listener and checks SQLSTATE `23502`. Replacement
-of the schema owner during a pending
-validation and recovery under a retired verifier require separate drills.
+the row through each listener and checks SQLSTATE `23502`.
+
+The [schema ledger replacement test](pkg/antfly/src/metadata/schema_validation/ledger.zig)
+archives a hybrid ready acknowledgment, adopts two replacement physical
+images and cold-opens the ledger. The checkpoint decoder verifies the
+historical acknowledgment against the original signing root. It rejects
+a changed countersignature or a missing original verifier while continuing
+to read a separate classical receipt with its own enrollment. This uses
+a ledger fixture. Replacing the schema owner during pending validation
+in a packaged cluster remains a separate drill.
 
 Decoder 349 extends hybrid verification to all six logical capture
 families. Upgrade data owners before activating the decoder. The

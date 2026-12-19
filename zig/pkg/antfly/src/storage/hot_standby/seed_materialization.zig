@@ -21,6 +21,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const data_format = @import("../../common/data_format.zig");
+const seed_files = @import("seed_files.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const raft_catalog = @import("../../raft/storage/catalog.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -286,7 +287,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         const relative = artifact.path["extensions/".len..];
         const destination = try std.fs.path.join(alloc, &.{ extension_root, relative });
         defer alloc.free(destination);
-        try copyFileDurably(io, source, destination);
+        try seed_files.copy(io, source, destination);
     }
 
     try fs_paths.syncDirPortable(io, request.live_installing_root);
@@ -771,18 +772,10 @@ fn fileSha256HexAlloc(alloc: Allocator, io: std.Io, path: []const u8) ![]u8 {
     return encoded;
 }
 
-fn copyFileDurably(io: std.Io, source: []const u8, destination: []const u8) !void {
-    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), source, std.Io.Dir.cwd(), destination, io, .{
-        .make_path = true,
-        .replace = false,
-    });
-    try fs_paths.syncFileAndParentPortable(io, destination);
-}
-
 fn writeNewFileDurably(io: std.Io, path: []const u8, body: []const u8) !void {
     const parent = std.fs.path.dirname(path) orelse return error.InvalidMaterializedPath;
     try fs_paths.createDirPathPortable(io, parent);
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true });
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .permissions = seed_files.permissions });
     defer file.close(io);
     try file.writeStreamingAll(io, body);
     try file.sync(io);

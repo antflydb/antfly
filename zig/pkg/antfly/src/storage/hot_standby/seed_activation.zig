@@ -35,6 +35,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const seed_files = @import("seed_files.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const db_core = @import("antfly_local_sources").storage_db_core;
 const backup_manifest = @import("backup_manifest.zig");
@@ -1146,11 +1147,7 @@ fn directoryExists(io: std.Io, path: []const u8) !bool {
 }
 
 fn copyFileDurably(io: std.Io, source_path: []const u8, destination_path: []const u8, sync_root: []const u8) !void {
-    try std.Io.Dir.copyFile(std.Io.Dir.cwd(), source_path, std.Io.Dir.cwd(), destination_path, io, .{
-        .make_path = true,
-        .replace = false,
-    });
-    try fs_paths.syncFileAndParentPortable(io, destination_path);
+    try seed_files.copy(io, source_path, destination_path);
     var parent = std.fs.path.dirname(destination_path) orelse return error.InvalidActivationPath;
     while (!std.mem.eql(u8, parent, sync_root)) {
         if (!pathContains(sync_root, parent)) return error.InvalidActivationPath;
@@ -1164,10 +1161,7 @@ fn copyFileDurably(io: std.Io, source_path: []const u8, destination_path: []cons
 /// of identical bytes is treated as an idempotent success; different bytes are
 /// always a conflict.
 fn writeImmutableFile(io: std.Io, alloc: Allocator, path: []const u8, body: []const u8, conflict: anyerror) !bool {
-    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
-        .make_path = false,
-        .replace = false,
-    });
+    var atomic_file = try seed_files.atomic(io, path, .create);
     defer atomic_file.deinit(io);
     try atomic_file.file.writeStreamingAll(io, body);
     try atomic_file.file.sync(io);
@@ -1191,10 +1185,7 @@ fn replaceActiveFile(io: std.Io, alloc: Allocator, path: []const u8, body: []con
     if (std.mem.eql(u8, current, body)) return false;
     try validateMaterializedHandoffAuthority(alloc, current, request);
 
-    var atomic_file = try std.Io.Dir.cwd().createFileAtomic(io, path, .{
-        .make_path = false,
-        .replace = true,
-    });
+    var atomic_file = try seed_files.atomic(io, path, .replace);
     defer atomic_file.deinit(io);
     try atomic_file.file.writeStreamingAll(io, body);
     try atomic_file.file.sync(io);

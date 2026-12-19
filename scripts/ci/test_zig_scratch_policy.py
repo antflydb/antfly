@@ -1696,6 +1696,40 @@ class StorageKeyPolicy(unittest.TestCase):
 
 
 class ScratchPolicy(unittest.TestCase):
+    def test_standby_seed_files_use_private_creation_and_copy(self):
+        root = ROOT / "antfly/src/storage/hot_standby"
+        creation = {
+            "createFile",
+            "createFileAbsolute",
+            "createFileAtomic",
+            "copyFile",
+            "writeFile",
+        }
+        found = []
+        for path in root.glob("seed_*.zig"):
+            for function, method in operations(path.read_text(), creation):
+                found.append((path.name, function, method))
+        self.assertCountEqual(
+            found,
+            [
+                ("seed_files.zig", "atomic", "createFileAtomic"),
+                ("seed_files.zig", "copy", "copyFile"),
+                ("seed_materialization.zig", "writeNewFileDurably", "createFile"),
+                # Fixture setup deliberately exercises older filesystem modes.
+                ("seed_capture.zig", "writeTestFile", "createFile"),
+                ("seed_activation.zig", "prepareTestStagingWithBinding", "createFile"),
+                ("seed_activation.zig", "prepareMaterializedTestStaging", "createFile"),
+            ],
+        )
+        policy = (root / "seed_files.zig").read_text()
+        for operation in ("atomic", "copy"):
+            self.assertIn(".permissions=permissions", function_flow(policy, operation))
+        materialize = (root / "seed_materialization.zig").read_text()
+        self.assertIn(
+            ".permissions=seed_files.permissions",
+            function_flow(materialize, "writeNewFileDurably"),
+        )
+
     def test_only_reviewed_adapters_may_grant_host_scratch(self):
         # Every provider defaults to no filesystem staging. Keep overrides
         # confined to reviewed adapters, even if a future backend lives outside
