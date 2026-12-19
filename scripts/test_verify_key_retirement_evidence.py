@@ -9291,3 +9291,106 @@ def test_native_gcs_recheck_rejects_replaced_receipt(
     monkeypatch.setattr(evidence, "fleet_status", replace)
     with pytest.raises(ValueError, match="evidence changed"):
         evidence.reconcile(path, lambda: now, dependency_manifest=True)
+
+
+@pytest.mark.parametrize("order", ["first", "last"])
+def test_gcs_native_zip_inherits_managed_field_keys_without_s3_storage_key(
+    native_gcs_fleet, inventories, order
+):
+    plan, reports, _, _ = inventories
+    entry, audit, native, check, prepare, now = native_gcs_fleet
+    if order == "first":
+        plan["scopes"].remove(entry)
+        plan["scopes"].insert(0, entry)
+    archive = reports["s3"]["copies"][0]
+    archive["managed_tables"][0]["field_wrapping_key_id"] = "previous"
+    archive["required_retiring_keys"] = ["previous"]
+    reports["s3"]["status"] = evidence.DEPENDENCY
+    audit["copies"][0]["name"] = audit["copies"][0]["name"].replace(
+        "manifest.json", "objects/part.afe"
+    )
+    audit["copies"][0]["size_bytes"] = check["native_bytes"] = archive["size_bytes"]
+    native["objects"]["objects/part.afe"] = dict(
+        native["objects"].pop("manifest.json"),
+        sha256=archive["sha256"],
+        size_bytes=archive["size_bytes"],
+    )
+    result = evidence.reconcile(prepare(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.DEPENDENCY, result["scopes"]
+    key = next(row for row in result["fleet"]["keys"] if row["key"] == "previous")
+    deps = [row for row in key["dependencies"] if row["scope_id"] == "gcs"]
+    assert [row["native_container"] for row in deps] == ["object", "zip"]
+    assert [row["name"] for row in deps] == [copy["name"] for copy in audit["copies"]]
+    scope = next(
+        row for row in result["dependency_manifest"]["scopes"] if row["id"] == "gcs"
+    )
+    matches = [row for row in scope["resources"] if "native_member" in row["resource"]]
+    assert len(matches) == 2
+    for row in matches:
+        assert row["authenticated_scopes"] == ["s3"]
+        assert row["sha256"] == archive["sha256"]
+        assert row["resource"]["native_member"] == "objects/part.afe"
+        assert not any(c["role"] == "s3_kms" for c in row["components"])
+        assert [
+            (c["role"], c["member"])
+            for c in row["components"]
+            if c["key_reference"] == "previous"
+        ] == [("field", "documents")]
+
+    # Content agreement cannot discharge a generation's independent restore gate.
+    plan["fleet_retiring_archive_ciphers"] = ["aes256-gcm", "xchacha20-poly1305"]
+    result = evidence.reconcile(prepare(), lambda: now)
+    assert result["status"] == evidence.UNVERIFIED
+    suite = next(
+        row
+        for row in result["fleet"]["archive_ciphers"]
+        if row["cipher"] == "xchacha20-poly1305"
+    )
+    assert {
+        row["native_container"]
+        for row in suite["dependencies"]
+        if row["scope_id"] == "gcs"
+    } == {"object", "zip"}
+    assert len([row for row in suite["unresolved"] if row["scope_id"] == "gcs"]) == 2
+
+
+def test_native_gcs_indexes_repository_blobs_by_content_and_not_manifest():
+    from recovery import gcs_native
+
+    components = evidence.local_components(
+        dict(
+            format="native_repository",
+            verified_object_count=2,
+            wrappers=[
+                dict(
+                    path="catalog.afe",
+                    role="catalog",
+                    content_sha256="aa" * 32,
+                    stream_id="ab" * 16,
+                    wrapping_key_id="catalog",
+                ),
+                dict(
+                    path="shard.afe",
+                    role="encrypted_shard",
+                    content_sha256="bb" * 32,
+                    stream_id="ac" * 16,
+                    wrapping_key_id="shard",
+                ),
+            ],
+        ),
+        False,
+    )
+    index = {}
+    gcs_native.index_archives(
+        index,
+        components,
+        "ff" * 32,
+        [
+            dict(path="shard.afe", content_sha256="bb" * 32),
+            dict(path="catalog.afe", content_sha256="aa" * 32),
+        ],
+    )
+    assert {
+        digest: [component.key_reference for component in uses]
+        for digest, uses in index.items()
+    } == {"aa" * 32: ["catalog"], "bb" * 32: ["shard"]}

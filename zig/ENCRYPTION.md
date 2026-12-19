@@ -13176,6 +13176,15 @@ ID for a ZIP generation and the digest of each shared generation.
 Local tests used simulated GCS responses and an actual ZIP containing
 two native files. The comparison supplies no restore or cipher clearance.
 
+When a native member matches independently authenticated archive bytes,
+the verifier tracks the known application keys on both the live object
+and its ZIP entry. Signed native repositories contribute one digest per
+blob. The manifest itself cannot establish ownership of every blob's
+keys by content equality. Simulated cross-provider tests found a
+managed field key in both copies while keeping the S3 storage key on
+its own version. All GCS generations still required independent recovery
+for fleet cipher clearance.
+
 For dedicated portable AFE prefixes, version 3 through 8 fleet plans can
 pin a restore report for every GCS generation. Reconciliation checks
 provider metadata, the known document digest and the authenticated

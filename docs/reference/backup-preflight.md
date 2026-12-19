@@ -1418,9 +1418,21 @@ The scope result counts selected backups, native objects and ZIPs.
 With `--dependency-manifest`, each matching live resource has a
 `native_copy` entry with its kind, SHA-256, size and report digest.
 Noncurrent and soft-deleted generations keep their own dependencies.
-The scope remains `provider_only`. A native copy check cannot clear
-application ciphers, supply a restore receipt or satisfy a rolling
-recovery gate. Use separate scopes for portable `archive_recoveries`.
+If another audit in the plan authenticated the same ciphertext, the
+verifier also attributes known application keys and ciphers to the
+GCS object and its uncompressed ZIP member. The manifest records
+`native_member`, `native_container` and the contributing
+`authenticated_scopes`. The key index can therefore point to a managed
+field key retained in a downloaded copy. Signed repositories match each
+catalog or shard blob by content digest. Storage-provider keys remain
+specific to their physical copies.
+
+The scope remains `provider_only` because this comparison cannot prove
+complete application-key coverage. A missing digest match gives no
+assurance that a member is free of retired keys. A native copy check
+cannot clear application ciphers, supply a restore receipt or satisfy
+a rolling recovery gate. Use separate scopes for portable
+`archive_recoveries`.
 
 ## Report version 1
 

@@ -549,7 +549,13 @@ class FleetEvidence:
     """Collect matches while independently validating one report's components."""
 
     def __init__(
-        self, targets, *, manifest=False, retiring_ciphers=(), fleet_ciphers=()
+        self,
+        targets,
+        *,
+        manifest=False,
+        retiring_ciphers=(),
+        fleet_ciphers=(),
+        index_archives=False,
     ):
         self.resources = [] if manifest else None
         self.receipts = RecoveryReceiptIndex() if manifest else None
@@ -562,6 +568,8 @@ class FleetEvidence:
         self.retiring_ciphers = self.fleet_ciphers or set(retiring_ciphers)
         self.cipher_unknown = []
         self.pending_generations = {}
+        self.archive_components = {} if index_archives else None
+        self.native_members = []
         self.cipher_matches = []
         self.matches = []
         self.unresolved = []
@@ -570,7 +578,11 @@ class FleetEvidence:
         self.restored_from = None
         self.snapshot_paths = SnapshotPaths()
 
-    def components(self, dependencies, *, digest, **resource):
+    def components(self, dependencies, *, digest, repository=None, **resource):
+        if self.archive_components is not None:
+            gcs_native.index_archives(
+                self.archive_components, dependencies, digest, repository
+            )
         if self.fleet_ciphers and dependencies.cipher_scope_complete is not True:
             self.cipher_unknown.extend(
                 (cipher, resource)
@@ -587,6 +599,16 @@ class FleetEvidence:
         )
         if self.receipts is not None:
             self.receipts.register(row)
+
+    def native_member(self, components, resource, digest, origins):
+        # Positive evidence only. A byte match never dismisses a pending
+        # generation or manufactures an independent recovery receipt.
+        suites = {suite for component in components for suite in component.ciphers}
+        for suite in sorted(self.retiring_ciphers.intersection(suites)):
+            self.cipher_matches.append((suite, resource))
+        self._observe(
+            components, resource, sha256=digest, authenticated_scopes=sorted(origins)
+        )
 
     def provider(self, components, **resource):
         self._observe(components, resource)
@@ -995,6 +1017,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
     }
     # Copies on different voters or retained volumes can share the exact
     # envelope bytes. Their independently authenticated identities must agree.
+    gcs_native.attribute_members(reports)
     bindings, conflicts = {}, set()
     for scope in reports.values():
         for digest, binding in retained_bindings(*scope):
@@ -1099,6 +1122,9 @@ def local_status(report, scope, keys, ciphers, fleet):
             fleet.components(
                 dependencies,
                 digest=copy.get("expected_sha256"),
+                repository=copy["wrappers"]
+                if copy["format"] == "native_repository"
+                else None,
                 ref=copy["ref"],
                 format=copy["format"],
             )
@@ -2499,6 +2525,7 @@ def reconcile(
         return current
 
     results, reports, observed = {}, {}, {}
+    index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
     for entry in entries:
         identity = entry["id"]
@@ -2518,6 +2545,7 @@ def reconcile(
                 FleetEvidence(
                     retiring,
                     manifest=dependency_manifest,
+                    index_archives=index_archives,
                     retiring_ciphers=entry["retiring_archive_ciphers"],
                     fleet_ciphers=fleet_ciphers,
                 )

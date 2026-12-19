@@ -24,6 +24,7 @@ from verify_gcs_native_copies import copy_summary, layout
 from verify_retained_backup_keys import recovery_generation
 
 from .evidence import timestamp, unique_fields
+from .key_dependency import BACKUP_FORMATS
 
 
 def validate_pins(pins, base):
@@ -68,6 +69,7 @@ def match_copies(pins, audit, scan, sources, now):
     bundles = set()
     checked = {}
     prefixes = set()
+    members = []
     for pin in pins:
         inventory = _load(pin, "inventory", sources)
         prefix, bundle = layout(inventory)
@@ -115,6 +117,7 @@ def match_copies(pins, audit, scan, sources, now):
         bundles.add(bundle)
         for name, item in inventory["objects"].items():
             checked[prefix + name] = (item, pin["report_sha256"])
+            members.append((item["sha256"], prefix + name, bundle, name))
         checked[bundle] = (inventory["zip"], pin["report_sha256"])
 
     # Canonical record prefixes are disjoint. Only the closest preceding
@@ -139,6 +142,11 @@ def match_copies(pins, audit, scan, sources, now):
                 (item["sha256"], item["size_bytes"]),
             )
         )
+    for digest, name, bundle, relative in members:
+        scan.envelope_bindings.append(
+            (("archive_size", digest), live[name]["size_bytes"])
+        )
+        scan.native_members.append((digest, live[name], live[bundle], relative))
     if scan.resources is not None:
         for row in scan.resources:
             resource = row["resource"]
@@ -156,3 +164,45 @@ def match_copies(pins, audit, scan, sources, now):
         "native_objects": len(checked) - len(bundles),
         "zip_objects": len(bundles),
     }
+
+
+def index_archives(index, dependencies, digest, repository):
+    # A signed manifest references the ciphertext. Its own bytes do not
+    # contain the catalog or shard envelopes. Index each blob separately.
+    blobs = {row["path"]: row["content_sha256"] for row in repository or ()}
+    for component in dependencies.components:
+        if component.scope not in BACKUP_FORMATS or component.role == "s3_kms":
+            continue
+        content = blobs[component.member] if repository is not None else digest
+        if content:
+            index.setdefault(content, {})[component] = None
+
+
+def attribute_members(reports):
+    """Project independently authenticated dependencies onto matching GCS bytes."""
+    wanted = {
+        digest for _, _, scan in reports.values() for digest, *_ in scan.native_members
+    }
+    if not wanted:
+        return
+    components, origins = {}, {}
+    for scope, (_, _, scan) in reports.items():
+        for digest, uses in (scan.archive_components or {}).items():
+            if digest in wanted:
+                components.setdefault(digest, {}).update(uses)
+                origins.setdefault(digest, set()).add(scope)
+    for _, _, scan in reports.values():
+        for digest, obj, bundle, member in scan.native_members:
+            if digest not in components:
+                continue
+            for copy, kind in ((obj, "object"), (bundle, "zip")):
+                resource = dict(
+                    name=copy["name"],
+                    generation=copy["generation"],
+                    state="live",
+                    native_member=member,
+                    native_container=kind,
+                )
+                scan.native_member(
+                    components[digest], resource, digest, origins[digest]
+                )
