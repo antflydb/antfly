@@ -2232,7 +2232,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             "limit": 20,
         }
 
-        def hybrid_observation(limit, token=None):
+        def hybrid_page(limit, token=None):
             # Score native text and vector lists against one publication.
             # A one-row page still needs both rows in the reduction.
             request = dict(
@@ -2253,11 +2253,34 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                 row = hit["_source"]
                 assert row["body"] == f"needle marker{row['amount']}", result
                 amounts.append(row["amount"])
+            ranking = {
+                hit["_id"]: (hit["_source"]["amount"], hit["_score"]) for hit in hits
+            }
+            assert len(ranking) == len(hits), result
             return (
                 result["remote_snapshot"],
                 sorted(amounts),
                 result["aggregations"]["total"]["value"],
+                ranking,
             )
+
+        def hybrid_observation(limit, token=None):
+            return hybrid_page(limit, token)[:3]
+
+        def check_cold_hybrid(*pages):
+            # The input files remain immutable. Reopen a historical cut first
+            # so the live publication cannot populate the replacement cache.
+            server.restart()
+            for page in pages:
+                reopened = hybrid_page(20, page[0])
+                assert reopened[:3] == page[:3]
+                assert reopened[3].keys() == page[3].keys()
+                for key, (amount, score) in page[3].items():
+                    actual_amount, actual_score = reopened[3][key]
+                    assert actual_amount == amount
+                    assert actual_score == pytest.approx(score, abs=1e-6)
+            # Reusing a retained cut must not change the next ordinary read.
+            assert hybrid_observation(20)[1:] == pages[-1][1:3]
 
         def hybrid(expected):
             snapshot, amounts, total = hybrid_observation(1)
@@ -2487,7 +2510,8 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         # including the matching publication token, rows and sum.
         from concurrent.futures import ThreadPoolExecutor
 
-        before = hybrid_observation(20)
+        initial_page = hybrid_page(20)
+        before = initial_page[:3]
         assert before[1:] == ([1], 1)
         # The new key sorts before the indexed file. A matching count or
         # position is not evidence that the old object still exists.
@@ -2544,6 +2568,9 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             assert min(samples) > 1, samples
             assert hybrid_observation(20, before[0]) == before
             assert hybrid_observation(20, after[0]) == after
+            current_page = hybrid_page(20)
+            assert current_page[1:3] == (list(range(1, 19)), 171)
+            check_cold_hybrid(initial_page, hybrid_page(20, after[0]), current_page)
             print("concurrent Lake hybrid reads", samples)
             failed = False
             return
@@ -2649,6 +2676,11 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                 time.sleep(0.05)
         new_page = replacement_page()
         assert new_page[3] == 4 and new_page[0] != old_page[0], new_page
+        # Once published, a valid retained fusion must survive losing the
+        # coordinator. No stale-object 503 allowance applies to this phase.
+        server.restart()
+        assert replacement_page(new_page[0]) == new_page
+        assert replacement_page()[3] == 4
         for page in (observed_new, new_page):
             if page is not None:
                 assert replacement_page(page[0]) == page

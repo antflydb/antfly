@@ -508,6 +508,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         started = time.monotonic()
         deadline = started + 90
         probes = Counter()
+        first_unavailable = {}
         while True:
             response = api.s.post(
                 api.url + table + "/query",
@@ -528,6 +529,19 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             )
             state = activated_read(response, shards)
             probes[state] += 1
+            if state in ("http_503", "query_503") and state not in first_unavailable:
+                # This synthetic table is still empty. Capture only the first
+                # failure per layer before setup retries obscure its origin.
+                first_unavailable[state] = (
+                    round(time.monotonic() - started, 3),
+                    response.text[:512],
+                )
+                print(
+                    "hourly setup unavailable",
+                    state,
+                    first_unavailable[state],
+                    flush=True,
+                )
             now = time.monotonic()
             assert now < deadline, (
                 "timeline not active",
