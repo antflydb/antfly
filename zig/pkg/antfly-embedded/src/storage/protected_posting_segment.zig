@@ -40,8 +40,7 @@ pub const Scope = struct {
         std.crypto.hash.sha2.Sha256.hash(name, &result.name_hash, .{});
         return result;
     }
-    pub fn walOwner(self: Scope) ?wal.Protection {
-        if (!self.parent.index_format.includes(.posting_wal)) return null;
+    pub fn walOwner(self: Scope) wal.Protection {
         return self.parent.deriveIndex(&self.name_hash, "antfly/directory/hbc-posting-wal/v1");
     }
 
@@ -83,8 +82,6 @@ pub const Segment = struct {
     values: []CachedValue,
     mutex: std.Io.Mutex = .init,
     scope_hash: [32]u8,
-    paged_format: bool,
-    paged_vectors: bool,
     vector_index: ?usize = null,
     vector_directory: ?vectors.Reader = null,
     retained_bytes: usize = 0,
@@ -96,22 +93,21 @@ pub const Segment = struct {
         len: usize = 0,
     };
 
-    pub fn open(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, max_bytes: u64, paged_format: bool, paged_vectors: bool, is_base: bool, max_segment: usize) !*Segment {
+    pub fn open(a: Allocator, storage: Storage, path: []const u8, protection: *const Protection, id: u64, max_bytes: u64, is_base: bool, max_segment: usize) !*Segment {
         const self = try a.create(Segment);
         errdefer a.destroy(self);
-        self.* = .{ .alloc = a, .io = protection.io, .source = try pages.open(a, storage, path, protection, id), .paged_format = paged_format, .paged_vectors = paged_vectors, .scope_hash = undefined, .reader = undefined, .values = undefined };
+        self.* = .{ .alloc = a, .io = protection.io, .source = try pages.open(a, storage, path, protection, id), .scope_hash = undefined, .reader = undefined, .values = undefined };
         errdefer self.source.close();
-        if (self.source.len() > if (paged_format and is_base) max_segment else max_bytes) return error.ProtectedPostingGenerationTooLarge;
+        if (self.source.len() > if (is_base) max_segment else max_bytes) return error.ProtectedPostingGenerationTooLarge;
         std.crypto.hash.sha2.Sha256.hash(&protection.key, &self.scope_hash, .{});
         self.reader = try posting.Reader.initRange(a, .{ .context = self, .length = @intCast(self.source.len()), .read_into = read, .max_index_bytes = @intCast(max_bytes), .borrow_value = borrow });
         errdefer {
             std.crypto.secureZero(u8, @constCast(self.reader.data));
             a.free(self.reader.data);
         }
-        self.retained_bytes = @intCast(self.source.len());
         errdefer if (self.nested) |*nested| nested.deinit();
         errdefer if (self.vector_directory) |*directory| directory.deinit();
-        if (paged_format) {
+        {
             const budget: usize = @intCast(max_bytes);
             var charged = self.reader.data.len +| self.reader.entry_count *| (@sizeOf(CachedValue) + 1);
             if (charged > budget) return error.ProtectedPostingGenerationTooLarge;
@@ -126,7 +122,7 @@ pub const Segment = struct {
                     self.nested = try quantized.VerifiedReader.initRange(a, range, budget - charged);
                     const nested = &self.nested.?;
                     charged += nested.owned_index.?.len + nested.verification.len + nested.projection_offsets.len * @sizeOf(usize);
-                } else if (paged_vectors and is_base and entry.id == 0 and entry.kind == .vector_directory) {
+                } else if (is_base and entry.id == 0 and entry.kind == .vector_directory) {
                     if (self.vector_index != null) return error.CorruptedPostingSegment;
                     self.vector_index = entry.index;
                     const range = (try verified.nestedValueRange(0, .vector_directory)).?;
@@ -156,8 +152,7 @@ pub const Segment = struct {
         return crc.final();
     }
 
-    pub fn matches(self: *const Segment, protection: *const Protection, paged_format: bool, paged_vectors: bool) bool {
-        if (self.paged_format != paged_format or self.paged_vectors != paged_vectors) return false;
+    pub fn matches(self: *const Segment, protection: *const Protection) bool {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(&protection.key, &hash, .{});
         return std.mem.eql(u8, &self.scope_hash, &hash);

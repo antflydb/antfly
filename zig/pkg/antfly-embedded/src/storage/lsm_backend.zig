@@ -12153,7 +12153,7 @@ fn implementationTests() type {
             const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-owner" };
             var material = try keys.Material.create(io);
             defer material.deinit();
-            material.index_format = .source_vectors;
+            material.index_format = .graph;
             material.required_wal_cipher = .aes256_gcm;
             const wrapped = try material.wrap(a, io, managed);
             defer a.free(wrapped);
@@ -12444,7 +12444,7 @@ fn implementationTests() type {
             const managed: keys.Managed = .{ .io = io, .provider = ring.provider(), .owner = "retained-index-wal" };
             var material = try keys.Material.create(io);
             defer material.deinit();
-            material.index_format = .source_vectors;
+            material.index_format = .graph;
             const wrapped = try material.wrap(a, io, managed);
             defer a.free(wrapped);
             try tmp.dir.writeFile(io, .{ .sub_path = keys.basename, .data = wrapped });
@@ -12493,7 +12493,7 @@ fn implementationTests() type {
                 defer a.free(path);
                 var vector_parent = if (kind == .source_vector) parent.deriveSourceVectors().? else parent;
                 defer vector_parent.deinit();
-                var scope = if (is_posting) posting.Scope.init(&parent, "profiles").walOwner().? else frames.vectorScope(&vector_parent);
+                var scope = if (is_posting) posting.Scope.init(&parent, "profiles").walOwner() else frames.vectorScope(&vector_parent);
                 defer scope.deinit();
                 var appended = false;
                 try frames.appendScoped(a, storage, path, &scope, generation, 0, first, true, &appended, magic);

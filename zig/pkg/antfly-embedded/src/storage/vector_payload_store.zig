@@ -1504,13 +1504,13 @@ pub const Store = struct {
     }
 
     fn openWithPolicy(alloc: Allocator, storage: lsm.Storage, root: []const u8, read_only: bool, encoding: vector_block.Encoding, policy: OpenPolicy) !Store {
-        var scope = if (policy.directory_parent) |parent| parent.deriveSourceVectors() else null;
+        var scope = if (policy.directory_parent) |parent| parent.deriveSourceVectors() orelse return error.LsmDirectoryIndexProtectionRequired else null;
         defer if (scope) |*key| key.deinit();
         const owner = if (scope) |*key| key else null;
         const sizing = try SegmentSizing.fromEnvironment();
         const snapshot_reads = experimentEnabled("ANTFLY_SOURCE_VECTOR_SNAPSHOT_READS");
         if (read_only) {
-            var result: Store = .{ .alloc = alloc, .opened = try native.Store.openReaders(alloc, storage, root, owner, true, null), .read_only = true, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| if (parent.index_format.includes(.vector_wal)) parent.* else null else null };
+            var result: Store = .{ .alloc = alloc, .opened = try native.Store.openReaders(alloc, storage, root, owner, true, null), .read_only = true, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| parent.* else null };
             errdefer result.deinit();
             if (policy.inventory_read_only and !try result.loadCheckpointReceipt() and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
             try result.configureLocationCache();
@@ -1527,7 +1527,7 @@ pub const Store = struct {
             try current.store.publishEmptyBase(1, 0, .{ .shard_count = if (sizing.target_bytes == 0) 128 else sizing.min_shards, .encoding = encoding });
             break :blk try native.Store.openReaders(alloc, storage, root, owner, false, null);
         };
-        var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| if (parent.index_format.includes(.vector_wal)) parent.* else null else null };
+        var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts, .ann_owner = if (policy.directory_parent) |parent| parent.* else null };
         errdefer result.deinit();
         const blocks_end = if (profile_open) time.monotonicNs() else 0;
         if (restart_trace) |*trace| trace.mark("source_blocks");
@@ -8374,8 +8374,11 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     const storage = storage_owner.storage();
     var parent = lsm.WalProtection.initForDirectory(io, &@splat(17), @splat(41));
     defer parent.deinit();
-    parent.index_format = .source_vectors;
     const opts: Store.OpenPolicy = .{ .directory_parent = &parent, .checkpoint_receipts = true };
+    for ([_]bool{ false, true }) |read_only| {
+        try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openWithPolicy(a, storage, root, read_only, .float32, opts));
+    }
+    parent.index_format = .graph;
     var vector: [1536]f32 = undefined;
     for (&vector, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i)) * 0.13 + 0.14;
     const art = try codec.encodeDenseEmbeddingAlloc(a, 17, &vector);
@@ -8485,23 +8488,8 @@ test "enrolled source vector payloads reopen encrypted maintenance controls and 
     try std.testing.expect(try cold.loadCheckpointReceipt());
     var wrong = lsm.WalProtection.initForDirectory(io, &@splat(18), @splat(41));
     defer wrong.deinit();
-    wrong.index_format = .source_vectors;
+    wrong.index_format = .graph;
     try std.testing.expectError(error.AuthenticationFailed, Store.openWithPolicy(a, storage, target, true, .float32, .{ .directory_parent = &wrong }));
-    // A table enrolled before source-vector protection retains its legacy layout.
-    const legacy_path = try std.fs.path.join(a, &.{ base, "legacy" });
-    defer a.free(legacy_path);
-    wrong.index_format = .dense_lsm;
-    const historical: Store.OpenPolicy = .{ .directory_parent = &wrong };
-    {
-        var legacy = try Store.openWithPolicy(a, storage, legacy_path, false, .float32, historical);
-        defer legacy.deinit();
-        _ = try Put.commit(a, &legacy, key, art);
-        try std.testing.expect(legacy.opened.store.directoryScope() == null);
-    }
-    var old = try Store.openWithPolicy(a, storage, legacy_path, true, .float32, historical);
-    defer old.deinit();
-    try Put.check(a, &old, key, refs[0], art);
-    try std.testing.expectError(error.InvalidVectorBlockManifest, Store.openWithPolicy(a, storage, legacy_path, false, .float32, opts));
 }
 
 test "source checkpoint foreground write latency benchmark" {

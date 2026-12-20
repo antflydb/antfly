@@ -4825,12 +4825,13 @@ A protected sink prevents fallback to an untrusted directory across the
 index manager. Scratch protection does not authorize durable index key
 derivation or change the durable enrollment.
 
-Stripped Debug tests opened and reopened all 12 directory enrollment
-levels with a different owner's context in the supplied options. They
-checked each permitted key scope against the mounted owner. Separate
-tests covered the four native catalog sinks, text and sparse scratch
-on a primary-only directory, split keys, source vector replacement and
-native checkpoint recovery. These scope checks do not establish byte
+The directory mount tests exercise both authenticated roles with a
+different owner's context in the supplied options. Primary-only stores
+can use algebraic indexes in the primary. Admission and physical open
+reject separate text, sparse, dense and graph stores without an indexed
+owner. Separate tests cover native catalog sinks, encrypted scratch,
+split keys, source vector replacement and native checkpoint recovery.
+These scope checks do not establish byte
 coverage for every artifact. The macOS arm64 CLI `bad287d1ee05` passed
 six Lite checks covering independent keys, legacy wide keys, AFB and
 AFE restore, and deferred index reopen.
@@ -11046,8 +11047,14 @@ with af.open("patients", storage=af.Storage.DIRECTORY,
     db.create_table("visits", {})
 ```
 
-For a fresh directory opened through the embedded keyring API, the wrapped
-key records which index formats are enrolled at creation. Each full-text index derives separate
+The directory key envelope authenticates one of two storage roles.
+`primary` covers standalone stores. Indexed tables use `graph` for full
+index coverage. Mount and retained-key verification reject unassigned
+roles, including partial enrollments from PR builds. Rewrapping cannot
+promote a standalone store to an indexed table. Released plaintext stores
+use the existing migration path.
+
+Each full-text index derives separate
 catalog and WAL keys using the table's mounted key and the logical index name.
 Immutable segment files use authenticated 4 KiB pages bound to the segment ID.
 A query reads the pages it needs. Builders that patch offsets stage their output
@@ -11063,7 +11070,7 @@ checkpoints protect posting lists, document mappings, scores and compaction
 records. Restore an encrypted logical archive into a fresh owner to rebuild
 the index under new keys. [Sparse storage](pkg/antfly-embedded/src/sparse/sparse.zig) · [Cold restore regression](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
 
-The `graph` enrollment includes the preceding formats and adds separate
+The `graph` enrollment also protects separate
 forward and reverse adjacency stores. Each derives its key from the
 mounted table, logical index name and direction. The two stores protect
 their WALs, live manifests, runs and checkpoint manifests. A pinned

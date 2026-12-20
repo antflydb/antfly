@@ -149,6 +149,8 @@ def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
     assert verified.returncode == 0, verified.stderr.decode(errors="replace")
     report = json.loads(verified.stdout)
     assert report["wrapping_key_id"] == expected_id
+    assert report["index_format"] in ("primary", "graph")
+    assert report["required_wal_cipher"] == "aes256-gcm"
     return report
 
 

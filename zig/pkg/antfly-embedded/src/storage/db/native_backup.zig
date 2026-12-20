@@ -1610,12 +1610,18 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
     const io = tree.io;
     // Repair can recover from a missing direction. Retirement evidence
     // must still establish the dependencies of the entire retained pair.
-    if (parent.index_format.includes(.graph)) {
-        for (snapshot.projections) |projection| {
+    if (parent.index_format == .primary) {
+        for (snapshot.artifacts) |artifact| {
             try ensureActive(cancellation);
-            if (projection.artifact_state == .complete and std.mem.eql(u8, projection.kind, "graph") and
-                !hasGraphCheckpoints(snapshot, projection.name)) return error.InvalidNativeBackupManifest;
+            if (artifact.role == .projection or artifact.role == .shared_acceleration or
+                std.mem.startsWith(u8, artifact.path, "source-vectors/"))
+                return error.LsmDirectoryIndexProtectionRequired;
         }
+    }
+    for (snapshot.projections) |projection| {
+        try ensureActive(cancellation);
+        if (projection.artifact_state == .complete and std.mem.eql(u8, projection.kind, "graph") and
+            !hasGraphCheckpoints(snapshot, projection.name)) return error.InvalidNativeBackupManifest;
     }
     var result: ProjectionCiphers = .{};
     const wal_audit: ArchivedWalAudit = .{
@@ -1627,27 +1633,27 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
     };
     for (snapshot.artifacts) |artifact| {
         try ensureActive(cancellation);
-        if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_wal) and
+        if (artifact.role == .shared_acceleration and
             std.mem.eql(u8, artifact.path, "indexes/vector-blocks/CURRENT"))
         {
             try wal_audit.verifyVector(artifact, parent);
             continue;
         }
         if (artifact.role == .primary and std.mem.eql(u8, artifact.path, "source-vectors/CURRENT")) {
-            if (parent.deriveSourceVectors()) |derived| {
-                var scope = derived;
+            {
+                var scope = parent.deriveSourceVectors() orelse return error.LsmDirectoryIndexProtectionRequired;
                 defer scope.deinit();
                 try wal_audit.verifyVector(artifact, &scope);
             }
             continue;
         }
-        if (artifact.role == .shared_acceleration and parent.index_format.includes(.vector_blocks)) {
+        if (artifact.role == .shared_acceleration) {
             if (try inspectVectorBlock(tree, artifact, parent, "indexes/vector-blocks/block-")) |suite| result.addRun(suite);
             continue;
         }
         if (artifact.role == .primary and std.mem.startsWith(u8, artifact.path, "source-vectors/block-")) {
-            if (parent.deriveSourceVectors()) |derived| {
-                var scope = derived;
+            {
+                var scope = parent.deriveSourceVectors() orelse return error.LsmDirectoryIndexProtectionRequired;
                 defer scope.deinit();
                 if (try inspectVectorBlock(tree, artifact, &scope, "source-vectors/block-")) |suite| result.addRun(suite);
             }
@@ -1655,7 +1661,6 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
         }
         const path = ProjectionArtifactPath.parse(artifact, snapshot.projections) orelse continue;
         if (path.checkpointScope()) |scope| {
-            if (!parent.index_format.includes(scope.minimumIndexFormat())) continue;
             var key = try scope.deriveEnrolled(parent, path.projection.name);
             defer key.deinit();
             const relative = std.fs.path.dirnamePosix(artifact.path) orelse return error.InvalidNativeBackupManifest;
@@ -1679,7 +1684,7 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
             continue;
         }
         const index_name = path.projection.name;
-        if (std.mem.eql(u8, path.projection.kind, "full_text") and parent.index_format.includes(.text)) {
+        if (std.mem.eql(u8, path.projection.kind, "full_text")) {
             const id = numberedArtifact(path.rest, "segments/", ".seg") orelse continue;
             const text = @import("../protected_text_segment.zig");
             var scope = text.directoryMainScope(parent, index_name);
@@ -1689,22 +1694,18 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
             result.addRun(try inspectArtifactRun(tree, artifact, &key, id));
         } else if (std.mem.eql(u8, path.projection.kind, "dense_vector")) {
             if (std.mem.eql(u8, path.rest, "posting-segments/" ++ @import("../posting_segment_store.zig").authority_name)) {
-                if (parent.index_format.includes(.posting_wal)) {
-                    // AUTHORITY authenticates a fixed marker with a MAC.
-                    try verifyPostingAuthority(tree, artifact, PostingScope.init(parent, index_name));
-                    result.cipher_free_controls += 1;
-                }
+                // AUTHORITY authenticates a fixed marker with a MAC.
+                try verifyPostingAuthority(tree, artifact, PostingScope.init(parent, index_name));
+                result.cipher_free_controls += 1;
                 continue;
             }
             if (std.mem.eql(u8, path.rest, "posting-segments/CURRENT")) {
-                if (PostingScope.init(parent, index_name).walOwner()) |derived| {
-                    var scope = derived;
-                    defer scope.deinit();
-                    try wal_audit.verifyPosting(artifact, &scope);
-                }
+                var scope = PostingScope.init(parent, index_name).walOwner();
+                defer scope.deinit();
+                try wal_audit.verifyPosting(artifact, &scope);
                 continue;
             }
-            if (std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name) and parent.index_format.includes(.leann)) {
+            if (std.mem.eql(u8, path.rest, @import("../leann_store.zig").file_name)) {
                 var key = @import("../leann_store.zig").directoryGraphProtection(parent, io, index_name);
                 defer key.deinit();
                 // Standalone and replicated graph writers bind IDs 0 and 1.
@@ -1712,7 +1713,7 @@ pub fn inspectProjectionCiphers(tree: AuditTree, snapshot: *const Manifest, pare
                     error.AuthenticationFailed => try inspectArtifactRun(tree, artifact, &key, 1),
                     else => return err,
                 });
-            } else if (parent.index_format.includes(.posting_segments)) {
+            } else {
                 const id = numberedArtifact(path.rest, "posting-segments/segment-", ".afps") orelse continue;
                 var key = PostingScope.init(parent, index_name).derive();
                 defer key.deinit();
@@ -2639,6 +2640,9 @@ test "backup preflight binds both graph checkpoints to their index and direction
             .repair_reason = "",
         }},
     };
+    parent.index_format = .primary;
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none));
+    parent.index_format = .graph;
     const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
     try std.testing.expectEqual(@as(u64, 2), result.aes256_gcm_artifacts);
     // An intact checkpoint from the other direction or a sibling graph
@@ -2660,9 +2664,6 @@ test "backup preflight binds both graph checkpoints to their index and direction
     defer loaded.deinit();
     try std.testing.expect(loaded.projectionInvalid("links"));
     try std.testing.expectEqual(InvalidProjectionReason.missing_artifact, loaded.invalid_projections.items[0].reason);
-    parent.index_format = .paged_vector_metadata;
-    const older = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
-    try std.testing.expectEqual(@as(u64, 0), older.total());
 }
 
 test "backup preflight authenticates archived vector and posting WAL commit boundaries" {
@@ -2693,11 +2694,11 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     }
     var parent = DirectoryProtection.initForDirectory(io, &@as([32]u8, @splat(8)), @splat(4));
     defer parent.deinit();
-    parent.index_format = .source_vectors;
+    parent.index_format = .graph;
     parent.setWriteSuite(.aes256_gcm);
     var source = parent.deriveSourceVectors().?;
     defer source.deinit();
-    var posting = PostingScope.init(&parent, "hbc").walOwner().?;
+    var posting = PostingScope.init(&parent, "hbc").walOwner();
     defer posting.deinit();
     var posting_control_key = WalFrames.postingControlScope(&posting);
     defer posting_control_key.deinit();

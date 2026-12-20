@@ -6011,7 +6011,10 @@ pub const DB = struct {
         const source = try self.alloc.create(vector_payload_store_mod.Store);
         errdefer self.alloc.destroy(source);
         var source_policy = vector_payload_store_mod.Store.OpenPolicy.fromEnvironment();
-        source_policy.directory_parent = self.core.index_manager.protection.vectors();
+        // Only a read-only decoder with an authenticated immutable lease
+        // may consume released plaintext vectors inside an encrypted spool.
+        const protection = self.core.index_manager.protection;
+        source_policy.directory_parent = if (self.restore_source_vector_lease != null) protection.owner() else protection.vectors();
         source_policy.inventory_read_only = self.open_mode != .query_readonly;
         source_policy.managed_checkpoint = !builtin.single_threaded and builtin.os.tag != .freestanding and
             self.start_index_workers and self.start_independent_maintenance;
@@ -42542,6 +42545,7 @@ pub const DB = struct {
     }
 
     fn installIndexForReconciliation(self: *DB, cfg: types.IndexConfig, admission_mode: IndexAdmissionMode, context: ?@import("artifact_reconcile_intent.zig").Context, replaces: ?[]const u8, prepared: ?*PreparedGraphReplacement) !InstalledIndex {
+        try self.core.index_manager.protection.requireIndex(cfg.kind);
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         {
@@ -107016,29 +107020,32 @@ test "db directory encryption binds index protection to the mounted primary acro
             const mounted = db.core.primary_store_owner.lsmBackend().?.owned_directory_protection.?;
             const protection = db.core.index_manager.protection;
             try std.testing.expect(protection.protectScratch());
-            const text_scope = protection.openIndex(.full_text, "docs");
-            const dense_scope = protection.openIndex(.dense_vector, "embeddings");
-            const sparse_scope = protection.openIndex(.sparse_vector, "tokens");
-            const graph_scope = protection.openIndex(.graph, "links");
-            protection.openIndex(.algebraic, "scalar");
+            try protection.openIndex(.algebraic, "scalar");
+            try std.testing.expect(protection.vectors() == mounted);
+            if (format == .primary) {
+                inline for (.{ .full_text, .dense_vector, .sparse_vector, .graph }) |kind| {
+                    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, protection.openIndex(kind, "derived"));
+                }
+                continue;
+            }
+            const text_scope = try protection.openIndex(.full_text, "docs");
+            const dense_scope = try protection.openIndex(.dense_vector, "embeddings");
+            const sparse_scope = try protection.openIndex(.sparse_vector, "tokens");
+            const graph_scope = try protection.openIndex(.graph, "links");
             try std.testing.expect(text_scope.protected_scratch);
             try std.testing.expectEqualStrings("mounted", protection.scratchDirectory("mounted", "fallback", null).?);
-            try std.testing.expectEqual(format.includes(.text), text_scope.directory != null);
+            try std.testing.expect(text_scope.directory != null);
             if (text_scope.directory) |scope| {
                 try std.testing.expect(scope.parent == mounted);
                 try std.testing.expectEqualStrings("docs", scope.index_name);
             }
-            try std.testing.expectEqual(format.includes(.leann), dense_scope.leann != null);
-            try std.testing.expectEqual(format.includes(.posting_segments), dense_scope.posting != null);
-            try std.testing.expectEqual(format.includes(.sparse), sparse_scope.directory != null);
-            try std.testing.expectEqual(format.includes(.graph), graph_scope.parent != null);
+            try std.testing.expect(dense_scope.leann != null);
+            try std.testing.expect(dense_scope.posting != null);
+            try std.testing.expect(sparse_scope.directory != null);
+            try std.testing.expect(graph_scope.parent != null);
             try std.testing.expect(db.core.index_manager.generationContext().parent == graph_scope.parent);
-            try std.testing.expectEqual(format.includes(.vector_wal), protection.vectors() != null);
-            for (std.enums.values(Format)) |minimum| {
-                const expected = if (format.includes(minimum)) mounted else null;
-                try std.testing.expect(protection.owner(minimum) == expected);
-                try std.testing.expect(db.index_backends.protection.owner(minimum) == expected);
-            }
+            try std.testing.expect(protection.owner() == mounted);
+            try std.testing.expect(db.index_backends.protection.owner() == mounted);
         }
     }
     var dir = try TestDirectory.init("unmanaged-index-protection");
@@ -107055,7 +107062,7 @@ test "db directory encryption binds index protection to the mounted primary acro
         try std.testing.expect(actual != .directory);
         try std.testing.expectEqual(policy.protectScratch(), actual.protectScratch());
         try std.testing.expectEqual(policy.protectScratch(), plain.index_backends.protection.protectScratch());
-        try std.testing.expectEqual(policy.protectScratch(), actual.openIndex(.full_text, "docs").protected_scratch);
+        try std.testing.expectEqual(policy.protectScratch(), (try actual.openIndex(.full_text, "docs")).protected_scratch);
         try std.testing.expect(actual.vectors() == null);
     }
 }
@@ -107085,7 +107092,7 @@ test "db directory encryption splits primary data under an independent child key
         var parent = try DB.open(a, source.path(), parent_opts);
         defer parent.close();
         try std.testing.expect(parent.core.index_manager.protection == .scratch_only);
-        try std.testing.expect(parent.core.index_manager.protection.owner(.text) == null);
+        try std.testing.expect(parent.core.index_manager.protection.owner() == null);
         try parent.batch(.{ .writes = &.{
             .{ .key = "doc:a", .value = "{\"side\":\"left\"}" },
             .{ .key = "doc:z", .value = "{\"side\":\"right\"}" },
@@ -107180,7 +107187,7 @@ test "db managed primary key policy binds document and relational directory owne
     wrong.identity_namespace.?.range_id += 1;
     try std.testing.expectError(error.InvalidPrimaryKeyPolicyBinding, DB.open(a, store_path.path(), wrong));
     wrong = opts;
-    wrong.primary_backend.lsm.directory_key.?.index_format = .source_vectors;
+    wrong.primary_backend.lsm.directory_key.?.index_format = .primary;
     try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, DB.open(a, store_path.path(), wrong));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store_path.path(), .{}));
 
@@ -107240,7 +107247,7 @@ test "db managed primary key policy binds document and relational directory owne
     var legacy_path = try TestDirectory.init("legacy-managed-primary");
     defer legacy_path.cleanup();
     var legacy = no_admission;
-    legacy.primary_backend.lsm.directory_key.?.index_format = .source_vectors;
+    legacy.primary_backend.lsm.directory_key.?.index_format = .primary;
     {
         var db = try DB.open(a, legacy_path.path(), legacy);
         defer db.close();
@@ -107381,8 +107388,8 @@ test "db managed directory key splits with a durable independent child identity"
     const keyring_path = try keys.dir.realPathFileAlloc(io, "keys.json", a);
     defer a.free(keyring_path);
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keyring_path };
-    const parent_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-parent", .index_format = .text };
-    const child_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-child", .index_format = .text };
+    const parent_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-parent", .index_format = .graph };
+    const child_key: lsm_backend_mod.DirectoryKey = .{ .io = io, .provider = ring.provider(), .owner = "test-child", .index_format = .graph };
     var source = try TestDirectory.init("parent");
     defer source.cleanup();
     var destination = try TestDirectory.init("child");
@@ -107441,7 +107448,7 @@ fn verifyManagedDirectoryCheckpointRecovery(include_text: bool, suite: @import("
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = keys.path(), .data = old_only });
     var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = keys.path() };
     var primary = db_config.primary_lsm_options_default;
-    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3", .index_format = if (include_text) .text else .primary, .wal_cipher = suite };
+    primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "test/table/15/shard/3", .index_format = if (include_text) .graph else .primary, .wal_cipher = suite };
     const options = OpenOptions{ .primary_backend = .{ .lsm = primary }, .start_optional_runtimes = false, .start_index_workers = false };
     const snapshot = try std.fmt.allocPrint(a, "{s}.snapshots/managed", .{source.path()});
     defer a.free(snapshot);
@@ -179000,7 +179007,7 @@ test "enrolled source vector database exports the protected pinned payload after
         .start_optional_runtimes = false,
         .start_index_workers = false,
     };
-    options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "profiles", .provider = ring.provider(), .index_format = .source_vectors };
+    options.primary_backend.lsm.directory_key = .{ .io = io, .owner = "profiles", .provider = ring.provider(), .index_format = .graph };
     const key = try expectedDocumentEmbeddingArtifactKeyAlloc(a, "doc", "model");
     defer a.free(key);
     const original = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(a, 17, &.{ 0.159, 0.265, 0.358 });

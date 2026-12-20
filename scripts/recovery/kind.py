@@ -137,12 +137,9 @@ def rotation_inventory(log, node, targets, generation):
         raise ValueError("missing rotation reports")
     seen = set()
     for (role, _, owner), row in zip(targets, reports, strict=True):
-        dependency = EnvelopeDependency.read(
-            row, "directory_key", owner=owner, required=True
-        )
+        dependency = EnvelopeDependency.directory_receipt(row, owner=owner)
         if (
-            row["format"] != "directory_key"
-            or dependency.key_reference != f"{node}-{role}-{generation}"
+            dependency.key_reference != f"{node}-{role}-{generation}"
             or not isinstance(row.get("store_id"), str)
             or not re.fullmatch("[0-9a-f]{32}", row["store_id"])
             or row["store_id"] in seen

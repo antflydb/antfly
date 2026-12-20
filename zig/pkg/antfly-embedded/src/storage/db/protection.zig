@@ -31,12 +31,12 @@ pub const IndexProtection = union(enum) {
     scratch_only,
     directory: *const lsm_backend_mod.WalProtection,
 
-    pub fn owner(self: IndexProtection, minimum: @import("../../common/directory_key.zig").IndexFormat) ?*const lsm_backend_mod.WalProtection {
+    pub fn owner(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
         const parent = switch (self) {
             .plaintext, .scratch_only => return null,
             .directory => |parent| parent,
         };
-        return if (parent.index_format.includes(minimum)) parent else null;
+        return if (parent.index_format == .graph) parent else null;
     }
 
     pub fn protectScratch(self: IndexProtection) bool {
@@ -66,35 +66,46 @@ pub const IndexProtection = union(enum) {
         };
     }
 
-    pub fn openIndex(self: IndexProtection, comptime kind: Kind, name: []const u8) Binding(kind) {
+    /// An algebraic index stays in the primary. All other kinds allocate
+    /// separate storage and must never fall back to plaintext on a managed mount.
+    pub fn requireIndex(self: IndexProtection, kind: Kind) !void {
+        if (kind != .algebraic and self == .directory and self.owner() == null)
+            return error.LsmDirectoryIndexProtectionRequired;
+    }
+
+    pub fn openIndex(self: IndexProtection, comptime kind: Kind, name: []const u8) !Binding(kind) {
+        try self.requireIndex(kind);
         return switch (kind) {
             .full_text => .{
-                .directory = if (self.owner(.text)) |parent| .{ .parent = parent, .index_name = name } else null,
+                .directory = if (self.owner()) |parent| .{ .parent = parent, .index_name = name } else null,
                 .protected_scratch = self.protectScratch(),
             },
             .dense_vector => .{
-                .posting = if (self.owner(.posting_segments)) |parent| .init(parent, name) else null,
-                .leann = if (self.owner(.leann)) |parent| .{ .parent = parent, .name = name } else null,
+                .posting = if (self.owner()) |parent| .init(parent, name) else null,
+                .leann = if (self.owner()) |parent| .{ .parent = parent, .name = name } else null,
             },
-            .sparse_vector => .{ .directory = if (self.owner(.sparse)) |parent| .{ .parent = parent, .index_name = name } else null },
-            .graph => .{ .parent = self.owner(.graph) },
+            .sparse_vector => .{ .directory = if (self.owner()) |parent| .{ .parent = parent, .index_name = name } else null },
+            .graph => .{ .parent = self.owner() },
             .algebraic => {},
         };
     }
 
+    /// Pass through even a primary-only owner. Both vector stores must
+    /// reject that role before opening files. Null selects unscoped storage.
     pub fn vectors(self: IndexProtection) ?*const lsm_backend_mod.WalProtection {
-        return self.owner(.vector_wal);
+        return switch (self) {
+            .directory => |parent| parent,
+            .plaintext, .scratch_only => null,
+        };
     }
 
-    /// Generation manifests and rebuild receipts share the graph enrollment
-    /// threshold. The manifest derives a separate key per publication path.
+    /// Generation manifests derive a separate key per publication path.
     pub fn bindGeneration(self: IndexProtection, files: ?lsm_backend_mod.Storage) @import("derived/index_generation_manifest.zig").Context {
-        return .{ .files = files, .parent = self.owner(.graph) };
+        return .{ .files = files, .parent = self.owner() };
     }
 
     pub fn bindRebuild(self: IndexProtection, state: Rebuild, name: []const u8, kind: Kind) Rebuild {
-        // Rebuild receipts across all kinds joined the graph enrollment.
-        return state.withProtection(self.owner(.graph), name, @tagName(kind));
+        return state.withProtection(self.owner(), name, @tagName(kind));
     }
 
     pub fn scratchDirectory(self: IndexProtection, base: []const u8, fallback: []const u8, storage: ?lsm_backend_mod.Storage) ?[]const u8 {

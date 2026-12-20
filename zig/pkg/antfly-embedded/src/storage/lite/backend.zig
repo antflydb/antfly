@@ -2200,18 +2200,22 @@ test "encrypted sparse scratch compacts and cold reopens directory and named Lit
     const path = try std.fs.path.join(a, &.{ std.fs.path.dirname(key_path).?, "sparse.aflite" });
     defer a.free(path);
     for ([_]bool{ false, true }) |reopened| {
-        for ([_]bool{ false, true }) |text_enrolled| {
+        for ([_]bool{ false, true }) |indexes_enrolled| {
             var opts = db_mod.OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false };
             opts.primary_backend = .{ .lsm = @import("../db/config.zig").primary_lsm_options_default };
-            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "sparse-owner", .index_format = if (text_enrolled) .text else .primary };
-            var db = try db_mod.DB.open(a, if (text_enrolled) directory.path() else historical.path(), opts);
+            opts.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = "sparse-owner", .index_format = if (indexes_enrolled) .graph else .primary };
+            var db = try db_mod.DB.open(a, if (indexes_enrolled) directory.path() else historical.path(), opts);
             defer db.close();
-            try std.testing.expectEqual(text_enrolled, db.core.index_manager.protection.owner(.text) != null);
-            // Even a primary-only enrollment must protect temporary text
-            // runs without changing the durable enrollment during reopen.
+            try std.testing.expectEqual(indexes_enrolled, db.core.index_manager.protection.owner() != null);
+            if (!indexes_enrolled) {
+                try std.testing.expect(db.core.index_manager.protection.protectScratch());
+                try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" }));
+                try std.testing.expect(db.core.index_manager.textIndexEntry("text") == null);
+                continue;
+            }
             if (!reopened) try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
             const text = &db.core.index_manager.textIndexEntry("text").?.persistent;
-            try std.testing.expectEqual(text_enrolled, text.text_scopes != null);
+            try std.testing.expect(text.text_scopes != null);
             try std.testing.expect(text.scratch_requires_encryption);
             try std.testing.expect(text.privateScratchDirectory("untrusted fallback") == null);
             const scratch = text.mergeScratch() orelse return error.MissingProtectedScratch;

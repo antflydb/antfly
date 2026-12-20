@@ -66,17 +66,6 @@ const aes_nonce: [Aes.nonce_length]u8 = @splat(0);
 
 fn checkpointKey(scope: *const Protection) [32]u8 {
     if (scope.index_format == .graph) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-graph/v1", &scope.runs.?.key);
-    if (scope.index_format == .paged_vector_metadata) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-paged-vector-metadata/v1", &scope.runs.?.key);
-    if (scope.index_format == .paged_postings) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-paged-postings/v1", &scope.runs.?.key);
-    if (scope.index_format == .source_vectors) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-source-vectors/v1", &scope.runs.?.key);
-    if (scope.index_format == .dense_lsm) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-dense-lsm/v1", &scope.runs.?.key);
-    if (scope.index_format == .posting_wal) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-hbc-posting-wal/v1", &scope.runs.?.key);
-    if (scope.index_format == .posting_segments) return scope.controlTag("antfly/directory/standalone-checkpoint-key/through-hbc-posting-segments/v1", &scope.runs.?.key);
-    if (scope.index_format == .vector_blocks) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-sparse-leann-and-exact-vector-storage/v1", &scope.runs.?.key);
-    if (scope.index_format == .vector_wal) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-sparse-leann-and-vector-wal/v1", &scope.runs.?.key);
-    if (scope.index_format == .leann) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-sparse-and-leann/v1", &scope.runs.?.key);
-    if (scope.index_format == .sparse) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-and-sparse-indexes/v1", &scope.runs.?.key);
-    if (scope.index_format == .text) return scope.controlTag("antfly/directory/standalone-checkpoint-key/text-indexes/v1", &scope.runs.?.key);
     if (scope.runs) |*runs| return scope.controlTag("antfly/directory/standalone-checkpoint-key/v1", &runs.key);
     return scope.controlTag("antfly/directory-wal/standalone-checkpoint-key/v1", "");
 }

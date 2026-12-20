@@ -2699,7 +2699,7 @@ def verify_directories(cli, stores, keyrings, excluded_keyrings=None):
         )
         assert result.returncode == 0, (path, result.stderr)
         envelope = json.loads(result.stdout)
-        EnvelopeDependency.read(envelope, "directory_key", owner=owner, required=True)
+        EnvelopeDependency.directory_receipt(envelope, owner=owner)
         if excluded_keyrings is not None:
             denied = subprocess.run(
                 [*command, str(excluded_keyrings[keyring_kind])],

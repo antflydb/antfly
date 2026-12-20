@@ -198,10 +198,10 @@ pub const RetainedSegment = union(enum) {
         };
     }
 
-    fn matchesProtection(self: RetainedSegment, key: ?protected.Protection, paged_format: bool, paged_vectors: bool) bool {
+    fn matchesProtection(self: RetainedSegment, key: ?protected.Protection) bool {
         return switch (self) {
-            .paged => |segment| if (key) |*scope| segment.matches(scope, paged_format, paged_vectors) else false,
-            .shared => |shared| shared.payload.matchesProtection(key, paged_format, paged_vectors),
+            .paged => |segment| if (key) |*scope| segment.matches(scope) else false,
+            .shared => |shared| shared.payload.matchesProtection(key),
             else => key == null,
         };
     }
@@ -650,8 +650,6 @@ fn replayHasStateRecords(replay: *const posting_wal.Replay) bool {
 }
 
 pub const Store = struct {
-    paged_quantized: bool = false,
-    paged_vectors: bool = false,
     base_retained_bytes: u64 = 0,
     generation_retained_bytes: u64 = 0,
     protection: ?protected.Protection = null,
@@ -743,6 +741,7 @@ pub const Store = struct {
         mode: OpenMode,
         scope: ?DirectoryScope,
     ) !Store {
+        if (scope) |key| if (key.parent.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
         if (scope != null and !storage.supportsHostPathGenerationPublication()) return error.Unsupported;
         const read_only = mode == .read_only or mode == .authoritative_read_only;
         const owned_root = try alloc.dupe(u8, root_dir);
@@ -753,8 +752,6 @@ pub const Store = struct {
 
         var store: Store = .{
             .read_only = read_only,
-            .paged_vectors = if (scope) |key| key.parent.index_format.includes(.paged_vector_metadata) else false,
-            .paged_quantized = if (scope) |key| key.parent.index_format.includes(.paged_postings) else false,
             .protection = if (scope) |key| key.derive() else null,
             .wal_protection = if (scope) |key| key.walOwner() else null,
             .alloc = alloc,
@@ -1177,7 +1174,7 @@ pub const Store = struct {
     }
 
     fn writeSegment(self: *Store, path: []const u8, generation: u64, bytes: []const u8) !void {
-        if (self.protection) |*scope| return protected.publish(self.alloc, self.storage, path, scope, generation, bytes, if (self.paged_quantized) max_segment_bytes else protected.max_generation_bytes);
+        if (self.protection) |*scope| return protected.publish(self.alloc, self.storage, path, scope, generation, bytes, max_segment_bytes);
         return generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
     }
 
@@ -1208,7 +1205,7 @@ pub const Store = struct {
             .path = path,
             .output_sink = output_sink,
             .sealed = self.protection != null,
-            .max_bytes = if (self.paged_quantized) max_segment_bytes else protected.max_generation_bytes,
+            .max_bytes = max_segment_bytes,
         };
     }
 
@@ -1387,7 +1384,7 @@ pub const Store = struct {
         for (segments, 0..) |*segment, index| {
             const wanted = checkpoint.segment(index);
             segment.* = reuse: {
-                for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized, next.paged_vectors)) if (retained.retainMatching(next.root_dir, wanted)) |shared|
+                for (previous) |retained| if (retained.matchesProtection(next.protection)) if (retained.retainMatching(next.root_dir, wanted)) |shared|
                     break :reuse shared;
                 break :reuse try next.readSegmentLimit(wanted, remaining, index == 0);
             };
@@ -1441,7 +1438,7 @@ pub const Store = struct {
             for (segments, 0..) |*segment, index| {
                 const descriptor = checkpoint.segment(index);
                 segment.* = reuse: {
-                    for (previous) |retained| if (retained.matchesProtection(next.protection, next.paged_quantized, next.paged_vectors)) if (retained.retainMatching(next.root_dir, descriptor)) |shared|
+                    for (previous) |retained| if (retained.matchesProtection(next.protection)) if (retained.retainMatching(next.root_dir, descriptor)) |shared|
                         break :reuse shared;
                     break :reuse try next.readSegmentRetainedFor(descriptor);
                 };
@@ -1743,12 +1740,12 @@ pub const Store = struct {
                 .compact_deltas => base_cost,
             };
             const remaining = protected.max_generation_bytes -| retained;
-            const cost = if (self.paged_quantized) cost: {
+            const cost = cost: {
                 const descriptor = next_checkpoint.segment(next_checkpoint.segmentCount() - 1);
                 var candidate = try self.readSegmentLimit(descriptor, remaining, mode == .full);
                 defer candidate.deinit(self.alloc);
                 break :cost candidate.retainedBytes();
-            } else published_segment_bytes;
+            };
             if (cost > remaining) return error.ProtectedPostingGenerationTooLarge;
             if (mode == .full) base_cost = cost;
             total_cost = retained + cost;
@@ -1977,7 +1974,7 @@ pub const Store = struct {
         const path = try self.segmentPathAlloc(descriptor.generation);
         defer self.alloc.free(path);
         if (self.protection) |*scope| {
-            const segment = try protected.Segment.open(self.alloc, self.storage, path, scope, descriptor.generation, max_bytes, self.paged_quantized, self.paged_vectors, is_base, max_segment_bytes);
+            const segment = try protected.Segment.open(self.alloc, self.storage, path, scope, descriptor.generation, max_bytes, is_base, max_segment_bytes);
             errdefer segment.deinit();
             if (descriptor.admission_checksum != 0) {
                 if (segment.reader.admissionChecksum() != descriptor.admission_checksum) return error.PostingSegmentChecksumMismatch;
@@ -3116,6 +3113,8 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
     const scope = DirectoryScope.init(&parent, "profiles");
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openScoped(a, storage, root, false, scope));
+    parent.index_format = .graph;
     const marker = "diagnosis-private-patient-posting";
     const value = try a.alloc(u8, 4 * 1024 * 1024);
     defer a.free(value);
@@ -3137,10 +3136,10 @@ test "enrolled HBC posting segments cold-load the directory and authenticate bor
         try store.commitPrepared(&prepared);
         var too_big = try store.beginStagedCheckpointSegment(2);
         defer too_big.deinit();
-        // Exceed the logical bound using encrypted scratch. The rejected
-        // generation never replaces CURRENT or the live posting receipts.
-        const chunk: [1024 * 1024]u8 = @splat(47);
-        for (0..protected.max_generation_bytes / chunk.len + 1) |_| try too_big.output().appendSlice(&chunk);
+        // Exercise the sealed writer limit without allocating a 4 GiB segment.
+        try std.testing.expectEqual(max_segment_bytes, too_big.max_bytes);
+        too_big.max_bytes = 8;
+        try too_big.output().appendSlice(marker);
         try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, too_big.finish(16));
         try std.testing.expectEqual(@as(u64, 1), store.checkpoint.?.segment_generation);
     }
@@ -3186,6 +3185,7 @@ test "enrolled HBC posting suffix compaction protects retired leases and binds i
     const storage = native.storage();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(39), @splat(107));
     defer parent.deinit();
+    parent.index_format = .graph;
     const scope = DirectoryScope.init(&parent, "profiles");
     const marker = "private-retained-posting";
     var writer = posting_segment.Writer.init(a);
@@ -3256,7 +3256,7 @@ test "enrolled HBC posting WAL authenticates sealed extents, active snapshot cut
     const storage = native.storage();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(91), @splat(7));
     defer parent.deinit();
-    parent.index_format = .posting_wal;
+    parent.index_format = .graph;
     parent.write_suite = .aes256_gcm;
     const scope = DirectoryScope.init(&parent, "profiles");
     const wrong = DirectoryScope.init(&parent, "profiles-other");

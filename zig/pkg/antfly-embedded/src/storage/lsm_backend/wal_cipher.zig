@@ -42,10 +42,7 @@ pub const IndexLsmScope = enum {
     pub fn minimumIndexFormat(self: IndexLsmScope) directory_key.IndexFormat {
         return switch (self) {
             .change_journal => .primary,
-            .text_catalog, .text_wal => .text,
-            .sparse => .sparse,
-            .hbc_compatibility => .dense_lsm,
-            .graph_forward, .graph_reverse => .graph,
+            .text_catalog, .text_wal, .sparse, .hbc_compatibility, .graph_forward, .graph_reverse => .graph,
         };
     }
 
@@ -143,7 +140,7 @@ pub const Protection = struct {
     }
 
     pub fn deriveSourceVectors(self: *const Protection) ?Protection {
-        if (!self.index_format.includes(.source_vectors)) return null;
+        if (!self.index_format.includes(.graph)) return null;
         var derived = self.deriveIndex("source-vectors", "antfly/directory/source-vector-store/v1");
         derived.index_format = self.index_format;
         return derived;
@@ -151,17 +148,6 @@ pub const Protection = struct {
 
     pub fn runMarker(self: *const Protection) [64]u8 {
         if (self.index_format == .graph) return self.directoryMarker("antfly/directory/required-mode/v15", "managed-directory-through-graph");
-        if (self.index_format == .paged_vector_metadata) return self.directoryMarker("antfly/directory/required-mode/v14", "managed-directory-through-paged-vector-metadata");
-        if (self.index_format == .paged_postings) return self.directoryMarker("antfly/directory/required-mode/v13", "managed-directory-through-paged-postings");
-        if (self.index_format == .source_vectors) return self.directoryMarker("antfly/directory/required-mode/v12", "managed-directory-through-source-vectors");
-        if (self.index_format == .dense_lsm) return self.directoryMarker("antfly/directory/required-mode/v11", "managed-directory-through-dense-lsm");
-        if (self.index_format == .posting_wal) return self.directoryMarker("antfly/directory/required-mode/v10", "managed-directory-through-hbc-posting-wal");
-        if (self.index_format == .posting_segments) return self.directoryMarker("antfly/directory/required-mode/v9", "managed-primary-text-sparse-leann-exact-vectors-and-posting-segments");
-        if (self.index_format == .vector_blocks) return self.directoryMarker("antfly/directory/required-mode/v8", "managed-primary-text-sparse-leann-and-exact-vector-storage");
-        if (self.index_format == .vector_wal) return self.directoryMarker("antfly/directory/required-mode/v7", "managed-primary-text-sparse-leann-and-vector-wal");
-        if (self.index_format == .leann) return self.directoryMarker("antfly/directory/required-mode/v6", "managed-primary-text-sparse-and-leann");
-        if (self.index_format == .sparse) return self.directoryMarker("antfly/directory/required-mode/v5", "managed-primary-text-and-sparse-indexes");
-        if (self.index_format == .text) return self.directoryMarker("antfly/directory/required-mode/v4", "managed-primary-and-text-indexes");
         if (self.managed) return self.directoryMarker("antfly/directory/required-mode/v3", "managed-wal-runs-and-manifests");
         return self.directoryMarker("antfly/directory/required-mode/v2", "wal-runs-and-manifests");
     }

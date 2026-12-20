@@ -477,7 +477,7 @@ const BuildSpools = struct {
         const a = store.alloc;
         var scope: ?lsm_backend.WalProtection = null;
         var build_id: [16]u8 = undefined;
-        if (store.blockOwner()) |owner| {
+        if (store.directoryScope()) |owner| {
             var secret: [32]u8 = undefined;
             defer std.crypto.secureZero(u8, &secret);
             try owner.io.randomSecure(&secret);
@@ -590,11 +590,6 @@ pub const Store = struct {
 
     pub fn directoryScope(self: *const Store) ?*const lsm_backend.WalProtection {
         return if (self.directory_owner) |*scope| scope else null;
-    }
-
-    fn blockOwner(self: *const Store) ?*const lsm_backend.WalProtection {
-        const owner = self.directoryScope() orelse return null;
-        return if (owner.index_format.includes(.vector_blocks)) owner else null;
     }
 
     fn shareManifest(self: *Store) !void {
@@ -1063,7 +1058,7 @@ pub const Store = struct {
         for (0..reader.count) |i| _ = try reader.entryAt(i);
         const path = try self.blockPathAlloc(generation, shard_id);
         defer self.alloc.free(path);
-        if (self.blockOwner()) |owner| {
+        if (self.directoryScope()) |owner| {
             var sink = try protected_block.Sink.init(self.alloc, self.storage, path, owner, generation, shard_id, .cold_sequential);
             defer sink.deinit();
             try sink.appendSlice(bytes);
@@ -1096,7 +1091,7 @@ pub const Store = struct {
         defer self.alloc.free(path);
         errdefer self.storage.deleteFileAbsolute(path) catch {};
         try cancellation.check();
-        const encrypted = if (self.blockOwner()) |owner|
+        const encrypted = if (self.directoryScope()) |owner|
             try protected_block.Block.openFresh(self.alloc, self.storage, path, owner, receipt.generation, receipt.shard_id, receipt.bytes)
         else
             null;
@@ -1217,7 +1212,7 @@ pub const Store = struct {
         try self.checkNewGeneration(generation);
         const path = try self.blockPathAlloc(generation, shard);
         defer self.alloc.free(path);
-        var sink = try protected_block.Sink.init(self.alloc, self.storage, path, self.blockOwner(), generation, shard, if (warmVectorWritePolicy("all")) .normal else cache_intent);
+        var sink = try protected_block.Sink.init(self.alloc, self.storage, path, self.directoryScope(), generation, shard, if (warmVectorWritePolicy("all")) .normal else cache_intent);
         errdefer sink.deinit();
         var writer = try vector_block.StreamingWriter.init(self.alloc, &sink, generation, shard, shards, sequence, encoding);
         writer.cluster_projections = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PROJECTION_CLUSTERING");
@@ -1555,7 +1550,7 @@ pub const Store = struct {
             if (replace_base and receipt.shard_id != i) return error.IncompleteVectorBlockBase;
             const path = try self.blockPathAlloc(generation, receipt.shard_id);
             defer self.alloc.free(path);
-            const wire_len = if (self.blockOwner() != null) try protected_block.physicalSize(receipt.bytes) else receipt.bytes;
+            const wire_len = if (self.directoryScope() != null) try protected_block.physicalSize(receipt.bytes) else receipt.bytes;
             if (try self.storage.fileSize(path) != wire_len) return error.MissingVectorBlock;
             previous_shard = receipt.shard_id;
         }
@@ -2878,7 +2873,7 @@ pub const Opened = struct {
             // Locations in a reference map address the pinned source blocks.
             // Open those files while retaining the caller's I/O admission.
             const opened = logical.external_payloads orelse logical;
-            if (opened.store.blockOwner() != null) return error.DescriptorAdmissionUnavailable;
+            if (opened.store.directoryScope() != null) return error.DescriptorAdmissionUnavailable;
             if (opened.blocks.len > opened.store.storage.coldSequentialReaderCapacity())
                 return error.DescriptorAdmissionCapacityTooSmall;
             const paths = try opened.store.alloc.alloc([]const u8, opened.readers.len);
@@ -4526,7 +4521,7 @@ pub const Opened = struct {
     fn canBorrowBlock(self: *const Opened, located: LocatedValue) bool {
         const block = located.block;
         const owner = block.owner orelse self;
-        if (owner.store.blockOwner() != null or owner.store.storage.vtable.authenticated_immutable_ranges) return false;
+        if (owner.store.directoryScope() != null or owner.store.storage.vtable.authenticated_immutable_ranges) return false;
         const reader = owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id) catch return false;
         return !reader.range_backed;
     }
@@ -6299,6 +6294,7 @@ fn openInternalWithState(
     validated: []const ValidatedBlock,
     directory_owner: ?*const lsm_backend.WalProtection,
 ) !Opened {
+    if (directory_owner) |owner| if (owner.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
     if (directory_owner != null and !storage.supportsHostPathGenerationPublication() and
         (!read_only or !storage.vtable.authenticated_immutable_ranges)) return error.UnsupportedVectorBlockStorage;
     var store: Store = if (prepared) |state| try state.clone(alloc) else blk: {
@@ -7218,7 +7214,7 @@ fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used
 /// Workers own disjoint reader slots and optional private digest images.
 /// A stale descriptor or unavailable mapping takes the normal refresh/read path.
 fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
-    if (store.blockOwner() != null) return false;
+    if (store.directoryScope() != null) return false;
     var mapped: usize = 0;
     var admitted = false;
     const use_metadata = metadataEnabled();
@@ -7293,7 +7289,7 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
 fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) !ValidatedBlock {
     const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
     defer store.alloc.free(path);
-    if (store.blockOwner()) |owner| {
+    if (store.directoryScope()) |owner| {
         if (descriptor.bytes > max_block_bytes) return error.VectorBlockTooLarge;
         const protected = try protected_block.Block.open(store.alloc, store.storage, path, owner, descriptor.generation, descriptor.shard_id, descriptor.bytes);
         errdefer protected.destroy(store.alloc);
@@ -10016,9 +10012,12 @@ test "enrolled vector WAL protects sealed and active vectors and restores an exa
     const storage = native.storage();
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(83), @splat(71));
     defer parent.deinit();
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, Store.openWriter(a, storage, root, &parent));
+    parent.index_format = .graph;
     parent.write_suite = .aes256_gcm;
     var other = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(71));
     defer other.deinit();
+    other.index_format = .graph;
     const marker = "private-vector-patient-unique";
     const values = try a.alloc(f32, 20_000);
     defer a.free(values);
@@ -10094,7 +10093,7 @@ test "enrolled vector block reads inherit the resolved payload owner across mixe
     defer native.deinit();
     var protection = lsm_backend.WalProtection.initForDirectory(io, &@splat(42), @splat(17));
     defer protection.deinit();
-    protection.index_format = .vector_blocks;
+    protection.index_format = .graph;
     const key = "mixed-reference";
     const vector = try a.alloc(f32, 65536);
     defer a.free(vector);
@@ -10167,7 +10166,7 @@ test "enrolled immutable vector blocks authenticate compact metadata and decode 
     const storage = native.storage();
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(69), @splat(13));
     defer owner.deinit();
-    owner.index_format = .vector_blocks;
+    owner.index_format = .graph;
     const marker = "private-patient-immutable-dense-vector";
     const vector = try a.alloc(f32, 65536);
     defer a.free(vector);
@@ -10235,7 +10234,7 @@ test "enrolled vector block tiered checkpoint seals both shards before publicati
     const storage = native.storage();
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(61), @splat(13));
     defer owner.deinit();
-    owner.index_format = .vector_blocks;
+    owner.index_format = .graph;
 
     const first = "checkpoint-private-vector-first";
     const second = for ([_][]const u8{ "checkpoint-private-vector-second", "checkpoint-private-vector-third", "checkpoint-private-vector-fourth" }) |candidate| {
@@ -10286,7 +10285,7 @@ test "enrolled immutable vector builds seal concurrent shard spools and fail on 
     const storage = native.storage();
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(63), @splat(9));
     defer owner.deinit();
-    owner.index_format = .vector_blocks;
+    owner.index_format = .graph;
     var store = try Store.openWriter(a, storage, root, &owner);
     defer store.deinit();
     var first = try BuildSpools.init(&store, 2, null);

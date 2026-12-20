@@ -5056,7 +5056,7 @@ pub fn restoreEncryptedDatabasePathToDirectory(
     try restoreDatabaseArchiveToDirectory(alloc, io, options.dest_path, &input.archive, .create, keys);
 }
 
-test "capi directory keyring rejects prerelease protection profiles" {
+test "capi directory keyring rejects a primary-only owner without modifying its envelope" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5071,7 +5071,7 @@ test "capi directory keyring rejects prerelease protection profiles" {
         \\{"active":"source","keys":[{"id":"source","key":"1111111111111111111111111111111111111111111111111111111111111111"}]}
     });
     var previous = try resolveOpenOptions(null);
-    previous.directory_keys = .{ .keyring_path = keyring, .owner = "original", .index_format = .text };
+    previous.directory_keys = .{ .keyring_path = keyring, .owner = "original", .index_format = .primary };
     var handle: ?*anyopaque = null;
     try std.testing.expectEqual(capi.ErrorCode.ok, openGenericHandle(source, previous, false, &handle));
     antfly_db_close(handle);

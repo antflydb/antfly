@@ -379,6 +379,21 @@ class EnvelopeDependency:
     cipher: str
     recovery: str
 
+    @staticmethod
+    def check_directory_policy(row):
+        """Validate a full verify-directory-key receipt before summarizing it."""
+        if (
+            row.get("format") != "directory_key"
+            or row.get("index_format") not in ("primary", "graph")
+            or row.get("required_wal_cipher") != "aes256-gcm"
+        ):
+            raise ValueError("invalid directory protection policy")
+
+    @classmethod
+    def directory_receipt(cls, row, *, owner):
+        cls.check_directory_policy(row)
+        return cls.read(row, "directory_key", owner=owner, required=True)
+
     @classmethod
     def read(
         cls,

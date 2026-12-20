@@ -454,6 +454,8 @@ def test_directory_envelope_coverage(
         report = {
             "format": "directory_key",
             "sha256": digest,
+            "index_format": "primary",
+            "required_wal_cipher": "aes256-gcm",
             "store_id": "12" * 16,
             "wrapping_key_id": "old" if requested == second else "successor",
         }
@@ -790,6 +792,7 @@ def test_file_cipher_audit_uses_native_evidence_and_fails_closed_for_other_forma
         store_id="ab" * 16,
         sha256=digest,
         wrapping_key_id="active-key",
+        index_format="graph",
         required_wal_cipher="aes256-gcm",
     )
 
@@ -2098,7 +2101,13 @@ def test_per_copy_keyring_profile_checks_only_its_selected_keyring(
     common = dict(sha256=sha, wrapping_key_id="historical")
     identity = "aa" * 16
     evidence = {
-        "directory_key": dict(format=fmt, store_id=identity, **common),
+        "directory_key": dict(
+            format=fmt,
+            store_id=identity,
+            index_format="primary",
+            required_wal_cipher="aes256-gcm",
+            **common,
+        ),
         "afe": dict(format=fmt, stream_id=identity, payload_format="other", **common),
         "aflite": dict(
             completeness=dict(scan_complete=True),
@@ -2272,6 +2281,8 @@ def test_native_result_cannot_certify_replaced_inputs(
     reports = {
         "directory_key": {
             "format": fmt,
+            "index_format": "graph",
+            "required_wal_cipher": "aes256-gcm",
             "store_id": object_id,
             "sha256": digest,
             **common,
@@ -3695,6 +3706,8 @@ def test_history_needs_replay_and_stable_journal(sealed_history, monkeypatch, fa
     pin = copy["quepaxa_history"]
     envelope = dict(
         format="directory_key",
+        index_format="primary",
+        required_wal_cipher="aes256-gcm",
         store_id="aa" * 16,
         wrapping_key_id="new",
         sha256=copy["sha256"],
@@ -3833,7 +3846,13 @@ def test_raft_snapshot_audit_includes_current_and_retained_paths(
             else "current",
         }
         if path.name == "directory.key":
-            return dict(**report, format="directory_key", store_id="ff" * 16)
+            return dict(
+                **report,
+                format="directory_key",
+                store_id="ff" * 16,
+                index_format="primary",
+                required_wal_cipher="aes256-gcm",
+            )
         assert command[1:3] == ["storage", "verify-raft-snapshot"]
         assert command[5:] == [str(keys), "27", "2", "--max-input-bytes", "100"]
         if change == "replaced_during_scan" and path == retained:

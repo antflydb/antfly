@@ -2707,7 +2707,7 @@ test "backup preflight requires the trusted owner and key for a managed native p
     defer a.free(snapshot);
     {
         var primary = @import("../db/config.zig").primary_lsm_options_default;
-        primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = owner, .index_format = .text, .wal_cipher = .aes256_gcm };
+        primary.directory_key = .{ .io = io, .provider = ring.provider(), .owner = owner, .index_format = .graph, .wal_cipher = .aes256_gcm };
         var db = try db_mod.DB.open(a, source_path, .{
             .primary_backend = .{ .lsm = primary },
             .start_index_workers = false,

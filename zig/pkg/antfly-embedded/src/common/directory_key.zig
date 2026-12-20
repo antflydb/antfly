@@ -13,9 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The AFSE ciphertext contains the 16-byte store ID followed by the
-//! 32-byte directory data key. Indexed owners append a format byte.
-//! A pinned writer appends the format byte and its two-byte cipher suite.
+//! The authenticated payload holds the 16-byte store ID, 32-byte directory
+//! data key, index coverage byte and two-byte mandatory WAL suite.
 //! The authenticated owner survives path moves.
 //! A wrapping-key change only requires replacing this small file.
 const std = @import("std");
@@ -29,28 +28,17 @@ const pinned_payload_bytes = payload_bytes + 1 + @sizeOf(u16);
 pub const max_envelope_bytes = record.header_bytes + scope.len + 2 * contract.max_identity_bytes +
     record.max_wrapped_key_bytes + pinned_payload_bytes + std.crypto.aead.aes_gcm.Aes256Gcm.tag_length;
 
-/// Cumulative formats authenticated in the owner envelope. The index format and
-/// mandatory WAL suite are always present, including for primary-only stores.
+/// Standalone primary storage and fully indexed storage are separate roles.
+/// Unassigned tags must fail decoding even on a primary-only mount.
 pub const IndexFormat = enum(u8) {
     primary = 0,
-    text = 1,
-    sparse = 2,
-    leann = 3,
-    vector_wal = 4,
-    vector_blocks = 5,
-    posting_segments = 6,
-    posting_wal = 7,
-    dense_lsm = 8,
-    source_vectors = 9,
-    paged_postings = 10,
-    paged_vector_metadata = 11,
     graph = 12,
 
     /// Required for new policy-bound tables and selected by SDK mounts.
     pub const current: IndexFormat = .graph;
 
     pub fn includes(self: IndexFormat, minimum: IndexFormat) bool {
-        return @backingInt(self) >= @backingInt(minimum);
+        return minimum == .primary or self == current;
     }
 };
 
@@ -219,42 +207,28 @@ test "managed directory key binds the owner and preserves store identity across 
     var current = try open(alloc, old, envelope);
     defer current.deinit();
     try std.testing.expect(current.index_format == .primary);
-    // Rewrapping cannot promote an old primary to a wider coverage claim.
+    // Rewrap preserves coverage. Only an indexed owner satisfies a table mount.
     var requested = new;
-    requested.index_format = .text;
-    const still_legacy = try current.wrap(alloc, io, requested);
-    defer alloc.free(still_legacy);
-    var legacy = try open(alloc, requested, still_legacy);
-    defer legacy.deinit();
-    try std.testing.expect(legacy.index_format == .primary);
-    second.index_format = .text;
-    const with_text = try second.wrap(alloc, io, new);
-    defer alloc.free(with_text);
-    var enrolled = try open(alloc, new, with_text);
-    defer enrolled.deinit();
-    try std.testing.expect(enrolled.index_format == .text);
-    requested.index_format = .leann;
-    var historical = try open(alloc, requested, with_text);
-    defer historical.deinit();
-    try std.testing.expect(historical.index_format == .text);
-
-    second.index_format = .sparse;
-    const indexed = try second.wrap(alloc, io, new);
+    requested.index_format = IndexFormat.current;
+    requested.minimum_index_format = IndexFormat.current;
+    try std.testing.expectError(error.LsmDirectoryIndexProtectionRequired, current.wrap(alloc, io, requested));
+    second.index_format = IndexFormat.current;
+    const indexed = try second.wrap(alloc, io, requested);
     defer alloc.free(indexed);
-    var full = try open(alloc, new, indexed);
+    var full = try open(alloc, requested, indexed);
     defer full.deinit();
-    try std.testing.expect(full.index_format == .sparse);
-    const still_sparse = try full.wrap(alloc, io, requested);
-    defer alloc.free(still_sparse);
-    var old_indexed = try open(alloc, requested, still_sparse);
-    defer old_indexed.deinit();
-    try std.testing.expectEqual(IndexFormat.sparse, old_indexed.index_format);
-    second.index_format = .leann;
-    const graph_owner = try second.wrap(alloc, io, new);
-    defer alloc.free(graph_owner);
-    var graph = try open(alloc, requested, graph_owner);
-    defer graph.deinit();
-    try std.testing.expectEqual(IndexFormat.leann, graph.index_format);
+    try std.testing.expectEqual(IndexFormat.current, full.index_format);
+
+    // Even an authenticated envelope cannot introduce an unassigned role.
+    var payload: [pinned_payload_bytes]u8 = @splat(0);
+    std.mem.writeInt(u16, payload[payload_bytes + 1 ..][0..2], @backingInt(WalCipher.aes256_gcm), .little);
+    for ([_]u8{ 1, 11, 13, 255 }) |tag| {
+        payload[payload_bytes] = tag;
+        const unknown = try keyEnvelope(new).wrap(alloc, io, &payload);
+        defer alloc.free(unknown);
+        try std.testing.expectError(error.CorruptInput, open(alloc, new, unknown));
+        try std.testing.expectError(error.CorruptInput, verifyRetainedEnvelopeJson(alloc, new, unknown));
+    }
     const rotated = try current.wrap(alloc, io, new);
     defer alloc.free(rotated);
     try std.testing.expectEqual(.aes256_gcm, (try record.decode(rotated)).cipher);

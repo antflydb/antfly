@@ -7734,6 +7734,7 @@ pub const IndexManager = struct {
     const DenseReopen = enum { existing, fresh };
 
     fn reopenDenseIndexStorage(self: *IndexManager, entry: *DenseIndex, path: []const u8, reopen: DenseReopen) !void {
+        const storage_binding = try self.protection.openIndex(.dense_vector, entry.config.name);
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
 
@@ -7773,7 +7774,7 @@ pub const IndexManager = struct {
             .no_meta_sync = self.relaxed_split_durability,
         }, .{
             .backend_options = self.dense_lsm_options,
-            .posting_scope = self.protection.openIndex(.dense_vector, entry.config.name).posting,
+            .posting_scope = storage_binding.posting,
             .storage = self.effectiveDenseStorage(),
             .cache = self.lsm_cache,
             .root_generation = self.lsm_root_generation,
@@ -7852,6 +7853,7 @@ pub const IndexManager = struct {
     }
 
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
+        const storage_binding = try self.protection.openIndex(.sparse_vector, index_name);
         const entry = self.sparseIndex(index_name) orelse return error.IndexNotFound;
         const path = try self.activeIndexPath(index_name);
         defer self.alloc.free(path);
@@ -7864,7 +7866,7 @@ pub const IndexManager = struct {
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
         entry.index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
-            .directory_index = self.protection.openIndex(.sparse_vector, index_name).directory,
+            .directory_index = storage_binding.directory,
             .no_sync = self.relaxed_split_durability,
             .no_meta_sync = self.relaxed_split_durability,
             .backend = self.sparse_backend,
@@ -25080,7 +25082,7 @@ pub const IndexManager = struct {
             &.{ index_path, "posting-segments", posting_segment_store_mod.authority_name },
         );
         defer self.alloc.free(marker_path);
-        const expected_authority = posting_segment_store_mod.authorityReceipt(self.protection.openIndex(.dense_vector, name).posting);
+        const expected_authority = posting_segment_store_mod.authorityReceipt((try self.protection.openIndex(.dense_vector, name)).posting);
         const authority = if (self.effectiveDenseStorage()) |storage|
             storage.readFileAlloc(
                 self.alloc,
@@ -25725,7 +25727,7 @@ pub const IndexManager = struct {
         authorize_dense_native_candidate: bool,
         ordered_graph_generation: bool,
     ) !OpenedIndex {
-        const storage_binding = self.protection.openIndex(kind, cfg.name);
+        const storage_binding = try self.protection.openIndex(kind, cfg.name);
         switch (kind) {
             .full_text => {
                 const managed_admission_pending = self.managedAdmissionPending(cfg.name);
@@ -42766,7 +42768,7 @@ fn checkRestoredNativeGeneration(protection: db_config.IndexProtection) !void {
         .{ posting_path, posting_segment_store_mod.authority_name },
     );
     defer alloc.free(authority_path);
-    const receipt = posting_segment_store_mod.authorityReceipt(protection.openIndex(.dense_vector, index_name).posting);
+    const receipt = posting_segment_store_mod.authorityReceipt((try protection.openIndex(.dense_vector, index_name)).posting);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
         .sub_path = authority_path,
         .data = receipt.bytes(),
@@ -57060,7 +57062,7 @@ test "split matrix payload proof never borrows authenticated range scratch" {
 fn exerciseSplitMatrix(duplicates: bool, protected: bool) !void {
     var protection = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(69), @splat(13));
     defer protection.deinit();
-    protection.index_format = .vector_blocks;
+    protection.index_format = .graph;
     const owner = if (protected) &protection else null;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

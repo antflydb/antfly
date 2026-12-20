@@ -2010,7 +2010,13 @@ class StorageKeyPolicy(unittest.TestCase):
                 [],
             )
         manager = (db / "catalog/index_manager.zig").read_text()
-        self.assertIn("self.protection.openIndex(kind, cfg.name)", manager)
+        self.assertIn("try self.protection.openIndex(kind, cfg.name)", manager)
+        policy = (db / "protection.zig").read_text()
+        self.assertIn("try self.requireIndex(kind)", policy)
+        self.assertIn(
+            "try self.core.index_manager.protection.requireIndex(cfg.kind)",
+            (db / "db.zig").read_text(),
+        )
         self.assertIn("self.protection.bindRebuild(", manager)
         self.assertIn(
             "self.protection.bindGeneration(self.generation_storage)", manager

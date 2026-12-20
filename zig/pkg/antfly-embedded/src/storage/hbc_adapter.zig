@@ -10471,7 +10471,8 @@ pub const HBCIndex = struct {
         var options = lsm_options;
         var compatibility_key: ?*lsm_backend.WalProtection = null;
         if (lsm_options.posting_scope) |scope| {
-            if (scope.parent.index_format.includes(.dense_lsm) and config.storage_backend == .lsm) {
+            if (scope.parent.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+            if (config.storage_backend == .lsm) {
                 if (options.backend_options.directory_key != null or options.backend_options.wal_protection != null) return error.InvalidArgument;
                 const child = try alloc.create(lsm_backend.WalProtection);
                 child.* = lsm_backend.IndexLsmScope.hbcCompatibility(scope.parent, &scope.name_hash);
@@ -18318,7 +18319,7 @@ pub const HBCIndex = struct {
         // here: hashing the entire nested container would fault every metadata
         // page on an otherwise cold mmap.
         if (restart_trace) |*trace| trace.mark("dense_metadata");
-        var vector_directory = if (opened.store.paged_vectors) opened.segments[0].vectorDirectory() else if (try segments[0].getNestedContainer(0, .vector_directory)) |bytes|
+        var vector_directory = if (opened.store.protection != null) opened.segments[0].vectorDirectory() else if (try segments[0].getNestedContainer(0, .vector_directory)) |bytes|
             try vectorindex_hbc_vector_directory.Reader.init(alloc, bytes)
         else
             null;
@@ -18334,7 +18335,7 @@ pub const HBCIndex = struct {
             }
         }
         if (restart_trace) |*trace| trace.mark("dense_vectors");
-        var quantized_directory = if (opened.store.paged_quantized)
+        var quantized_directory = if (opened.store.protection != null)
             opened.segments[0].quantizedDirectory()
         else if (try segments[0].getNestedContainer(0, .quantized_directory)) |bytes|
             try vectorindex_quantized_directory.VerifiedReader.init(alloc, bytes)
@@ -49636,7 +49637,7 @@ test "enrolled HBC compatibility LSM replays its own encrypted log after a crash
     defer a.free(path);
     var parent = lsm_backend.WalProtection.initForDirectory(io, &@splat(109), @splat(41));
     defer parent.deinit();
-    parent.index_format = .dense_lsm;
+    parent.index_format = .graph;
     const scope = posting_segment_store_mod.DirectoryScope.init(&parent, "profiles");
     const options: hbc_backend.LsmOptions = .{ .posting_scope = scope, .backend_options = .{ .flush_threshold = 1 << 20 } };
     const cfg: HBCConfig = .{ .dims = 2, .metric = .l2_squared, .storage_backend = .lsm };
@@ -49687,7 +49688,7 @@ test "enrolled large quantized posting directory cold-opens and leases individua
     var native = try lsm_backend.NativeStorage.init(a, .threaded);
     defer native.deinit();
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(82), @splat(24));
-    owner.index_format = .paged_postings;
+    owner.index_format = .graph;
     defer owner.deinit();
     const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-leaves");
     const leaves = 144;
@@ -49833,7 +49834,7 @@ test "enrolled large vector metadata directory leases selected rows and streams 
     var native = try lsm_backend.NativeStorage.init(a, .threaded);
     defer native.deinit();
     var owner = lsm_backend.WalProtection.initForDirectory(io, &@splat(89), @splat(51));
-    owner.index_format = .paged_vector_metadata;
+    owner.index_format = .graph;
     defer owner.deinit();
     const scope = posting_segment_store_mod.DirectoryScope.init(&owner, "enrolled-vector-metadata");
     const rows = 36_864;
@@ -49873,10 +49874,6 @@ test "enrolled large vector metadata directory leases selected rows and streams 
         defer prepared.deinit();
         try store.commitPrepared(&prepared);
     }
-    var old = owner;
-    old.index_format = .paged_postings;
-    defer old.deinit();
-    try std.testing.expectError(error.ProtectedPostingGenerationTooLarge, posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, .init(&old, "enrolled-vector-metadata")));
     const start = std.Io.Clock.awake.now(io).nanoseconds;
     const opened = try posting_segment_store_mod.Store.openScopedWithSegments(a, native.storage(), root, true, true, scope);
     const charged = opened.store.generation_retained_bytes;

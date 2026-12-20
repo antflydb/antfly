@@ -1707,9 +1707,11 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         try file.writeStreamingAll(std.testing.io, keyring);
     }
     var source_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = source_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
-    if (encrypted) source_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = source_keys.provider(), .owner = "archive-primary" };
+    // Exercise released plaintext vector archives against an encrypted
+    // destination without constructing a partially protected source table.
+    const protected_source = encrypted and (!external_vectors or mode == .legacy_native_vectors);
+    if (protected_source) source_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = source_keys.provider(), .owner = "archive-primary", .index_format = .graph };
     if (external_vectors) {
-        if (mode == .legacy_native_vectors) source_options.primary_backend.lsm.directory_key.?.index_format = .source_vectors;
         source_options.table_storage = .{ .dense_embeddings = .vector_store };
     }
     var source = try db.DB.open(alloc, source_path, source_options);
@@ -1732,7 +1734,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
         try source.sync(true);
         const payloads = source.local_execution.source_vectors.load(.acquire).?;
         try payloads.checkpoint();
-        try std.testing.expect((payloads.opened.store.directoryScope() != null) == (mode == .legacy_native_vectors));
+        try std.testing.expect((payloads.opened.store.directoryScope() != null) == protected_source);
     }
     const logical_sentinel = "plaintext from the unmanifested logical source";
     if (!portable and single_pass) try source.core.store.put("\x00\x00__metadata__:restore-test-sentinel", logical_sentinel);
@@ -1825,7 +1827,7 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     var artifact_digest: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&artifact_digest, integrity.sha256);
     var target_options: db.OpenOptions = .{ .backend_runtime = &runtime, .identity_namespace = target_namespace, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false, .start_index_workers = false };
-    if (encrypted) target_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = target_keys.provider(), .owner = "destination-primary" };
+    if (encrypted) target_options.primary_backend.lsm.directory_key = .{ .io = std.testing.io, .provider = target_keys.provider(), .owner = "destination-primary", .index_format = .graph };
     var target = try db.DB.open(alloc, target_path, target_options);
     var target_open = true;
     defer if (target_open) target.close();
@@ -2188,7 +2190,9 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
     if (encrypted and !portable and !single_pass) {
         try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, "change_journal"));
         const resume_request: Request = .{ .scope = scope, .action = .import_page, .source = unavailable, .max_rows = 1 };
-        for ([_][]const u8{ "restore-source.native-manifest", @import("antfly_local_sources").common_directory_key.basename }) |name| {
+        const files = [_][]const u8{ "restore-source.native-manifest", @import("antfly_local_sources").common_directory_key.basename };
+        if (!protected_source) try std.testing.expect(!try restoreFilePresent(alloc, env.io, cache_path, files[1]));
+        for (files[0..if (protected_source) 2 else 1]) |name| {
             const path = try std.fs.path.join(alloc, &.{ cache_path, name });
             defer alloc.free(path);
             const bytes = try native_backup.readFileAlloc(alloc, std.testing.io, path, native_backup.max_manifest_bytes);
@@ -2199,9 +2203,11 @@ fn testVerifiedDecoderOrigin(comptime portable: bool, comptime repository: bool,
             bytes[bytes.len - 1] ^= 1;
             _ = try native_backup.writeFileDurable(std.testing.io, path, bytes);
         }
-        _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "]}");
-        try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, executeResident(alloc, &target, env, resume_request, .{}));
-        _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, keyring);
+        if (protected_source) {
+            _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, "{\"active\":\"destination\",\"keys\":[" ++ target_entry ++ "]}");
+            try std.testing.expectError(error.NativeBackupRestoreKeyringUnavailable, executeResident(alloc, &target, env, resume_request, .{}));
+            _ = try native_backup.writeFileDurable(std.testing.io, keyring_path, keyring);
+        }
     }
     // Repository restores publish retained artifacts and projection records
     // on separate pages after the last primary row.

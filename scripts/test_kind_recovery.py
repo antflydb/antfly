@@ -186,8 +186,9 @@ def check(*reports):
     )
 
 
-def test_rotation_matches_owner_and_store():
-    [item] = check(report(1), report(2))
+@pytest.mark.parametrize("index_format", ["primary", "graph"])
+def test_rotation_matches_owner_and_store(index_format):
+    [item] = check(*(dict(report(i), index_format=index_format) for i in (1, 2)))
     assert item["key_dependency"]["member"] == "journal"
     assert item["wrapping_key_id"] == "3-wal-2"
     assert item["old_key_rejected"]
@@ -209,6 +210,15 @@ def test_rotation_matches_owner_and_store():
 def test_reject_changed_enrollment(field, value):
     with pytest.raises(ValueError):
         check(report(1), {**report(2), field: value})
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("index_format", "text"), ("index_format", None), ("required_wal_cipher", None)],
+)
+def test_reject_matching_noncanonical_enrollments(field, value):
+    with pytest.raises(ValueError, match="directory protection policy"):
+        check(*({**report(i), field: value} for i in (1, 2)))
 
 
 def test_reject_unbound_replacement():

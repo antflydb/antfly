@@ -284,7 +284,7 @@ pub const DirectoryIndexWal = struct {
 fn retainedVectorOwner(parent: *const directory_wal.Protection, kind: DirectoryIndexWal.Kind, index_name: ?[]const u8) !directory_wal.Protection {
     if (index_name != null) return error.InvalidArgument;
     return switch (kind) {
-        .exact_vector => if (parent.index_format.includes(.vector_wal)) parent.* else error.LsmDirectoryIndexProtectionRequired,
+        .exact_vector => if (parent.index_format == .graph) parent.* else error.LsmDirectoryIndexProtectionRequired,
         .source_vector => parent.deriveSourceVectors() orelse error.LsmDirectoryIndexProtectionRequired,
         .hbc_posting => unreachable,
     };
@@ -306,7 +306,8 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         .hbc_posting => block: {
             const name = request.index_name orelse return error.InvalidArgument;
             if (name.len == 0) return error.InvalidArgument;
-            var scope = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner() orelse return error.LsmDirectoryIndexProtectionRequired;
+            if (artifact.protection.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+            var scope = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner();
             defer scope.deinit();
             break :block try frames.verifyScoped(alloc, &scope, artifact.file, artifact.file_stat.size, request.generation, request.committed_bytes, frames.posting_frame_magic);
         },
@@ -381,7 +382,8 @@ pub fn verifyDirectoryIndexControl(alloc: Allocator, io: std.Io, request: Direct
         .hbc_posting => block: {
             const name = request.index_name orelse return error.InvalidArgument;
             if (name.len == 0) return error.InvalidArgument;
-            var owner = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner() orelse return error.LsmDirectoryIndexProtectionRequired;
+            if (artifact.protection.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
+            var owner = @import("../storage/protected_posting_segment.zig").Scope.init(&artifact.protection, name).walOwner();
             defer owner.deinit();
             var scope = frames.postingControlScope(&owner);
             defer scope.deinit();
@@ -563,15 +565,7 @@ fn indexProtection(request: DirectoryIndexArtifact, parent: *const directory_wal
         return derived.runs.?;
     }
     if (request.lsm_scope != null) return error.InvalidArgument;
-    const expected_format: @import("directory_key.zig").IndexFormat = switch (request.kind) {
-        .text_segment => .text,
-        .leann_graph => .leann,
-        .exact_vector_block => .vector_blocks,
-        .source_vector_block => .source_vectors,
-        .hbc_posting_segment => .posting_segments,
-        .lsm_run => unreachable,
-    };
-    if (!parent.index_format.includes(expected_format)) return error.LsmDirectoryIndexProtectionRequired;
+    if (parent.index_format != .graph) return error.LsmDirectoryIndexProtectionRequired;
     if (request.kind.usesShard()) {
         const shard = request.shard orelse return error.InvalidArgument;
         if (request.index_name != null) return error.InvalidArgument;
