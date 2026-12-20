@@ -15696,6 +15696,38 @@ test "metadata raft apply store statement frontier retains split capability on d
     }
 }
 
+test "metadata raft apply store statement frontier overwrites checkpoint while a reader is pinned" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/checkpoint", .{tmp.sub_path});
+    defer a.free(root);
+    const key = "test:frontier";
+    const value = try a.alloc(u8, 512 * 1024);
+    defer a.free(value);
+    @memset(value, 'x');
+    {
+        var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+        defer store.deinit();
+        try store.store.put(key, "original");
+        var pinned = try store.store.beginReadTxn();
+        defer pinned.abort();
+        // A single repeatedly advanced head never fills a key-count window.
+        for (0..96) |i| {
+            value[0] = @intCast(i);
+            try store.store.put(key, value);
+        }
+        try std.testing.expectEqualStrings("original", try pinned.get(key));
+        const retained = store.snapshotMaintenanceStats().wal_retained_bytes;
+        try std.testing.expect(retained < 32 * 1024 * 1024);
+    }
+    var reopened = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer reopened.deinit();
+    var latest = try reopened.store.beginReadTxn();
+    defer latest.abort();
+    try std.testing.expectEqualSlices(u8, value, try latest.get(key));
+}
+
 test "metadata raft apply store statement frontier rejects stale proposals and survives cold open" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -20516,6 +20548,13 @@ pub const RaftApplyStore = struct {
                 .read_only = cfg.read_only,
                 .create_if_missing = !cfg.read_only,
             },
+            // Repeated updates to a small set of timeline heads may never
+            // reach the entry-count flush threshold. Use the primary LSM's
+            // adaptive checkpoint policy to bound overwrite history without
+            // introducing a new hard admission failure after Raft commit.
+            .wal_checkpoint_dirty_bytes_multiplier = 2,
+            .wal_checkpoint_dirty_bytes_floor = 32 * 1024 * 1024,
+            .foreground_soft_wal_checkpoint = true,
             .flush_threshold = cfg.flush_threshold,
             .cache = block_cache,
         }) else null;
