@@ -930,6 +930,14 @@ fn mergeDocumentArtifactTableReprocessResult(
     }
 }
 
+// Catalog spans have an exclusive end. Artifact scans include their
+// upper bound, including when it is the first key of the next shard.
+fn resolveArtifactGroups(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, req: db_mod.types.DocumentArtifactTableReprocessRequest) ![]u64 {
+    const end = if (req.to_key.len == 0) "" else try std.mem.concat(alloc, u8, &.{ req.to_key, "\x00" });
+    defer if (end.len != 0) alloc.free(end);
+    return resolveCatalogGroupsEventually(alloc, catalog, table_name, req.from_key, end, 5 * std.time.ns_per_s, 10);
+}
+
 fn documentArtifactReprocessRequestForCursor(
     req: db_mod.types.DocumentArtifactTableReprocessRequest,
     cursor: db_mod.types.DocumentArtifactReprocessShardResume,
@@ -25353,15 +25361,7 @@ pub const ProvisionedTableWriteSource = struct {
                 try mergeDocumentArtifactTableReprocessResult(alloc, &result, &failures, &shard_cursors, group_id, group_result);
             }
         } else {
-            const group_ids = try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
+            const group_ids = try resolveArtifactGroups(alloc, self.catalog, table_name, req);
             defer alloc.free(group_ids);
             if (group_ids.len == 0) return null;
 
@@ -28560,15 +28560,7 @@ pub const HostedProvisionedTableWriteSource = struct {
             for (req.shard_cursors, ids) |cursor, *id| id.* = cursor.group_id orelse return error.InvalidArgument;
             break :blk ids;
         } else blk: {
-            break :blk try resolveCatalogGroupsEventually(
-                alloc,
-                self.catalog,
-                table_name,
-                req.from_key,
-                req.to_key,
-                5 * std.time.ns_per_s,
-                10,
-            );
+            break :blk try resolveArtifactGroups(alloc, self.catalog, table_name, req);
         };
         defer alloc.free(group_ids);
         if (group_ids.len == 0) return null;
@@ -40759,19 +40751,6 @@ fn consumerTests() type {
         }
 
         test "managed startup catch-up does not quarantine native publication contention" {
-            const lagging = [_]db_mod.DerivedReplayDebtStatus{.{
-                .index_name = "vec",
-                .kind = .dense_vector,
-                .applied_sequence = 126,
-                .target_sequence = 501,
-                .catch_up_required = true,
-            }};
-            // The final audit must reach native deferral, not return zero progress
-            // for a journal owned by a different worker. Isolated owners still repair
-            // that same durable lag; neither check changes the public watermark.
-            try std.testing.expect(!hasStartupOwnedReplayDebt(&lagging, true));
-            try std.testing.expect(hasStartupOwnedReplayDebt(&lagging, false));
-            try std.testing.expect(!hasStartupOwnedReplayDebt(&.{}, false));
             var handoff = ProvisionedTableWriteSource.StartupCatchUpResult{ .native_publication_busy = true };
             mergeLiveIndexRepairResult(&handoff, .{});
             try std.testing.expect(handoff.native_publication_busy);
@@ -43028,6 +43007,18 @@ fn implementationTests() type {
                 try std.testing.expectEqualStrings(key, decoded.value.request.from_key);
                 try std.testing.expectEqualStrings("end", decoded.value.request.to_key);
             }
+            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            catalog.expand_now.store(true, .release);
+            const target = db_mod.types.DocumentArtifactTableReprocessRequest{ .selection = .needs_review, .from_key = "doc:m", .to_key = "doc:m", .exact = true, .limit = 1 };
+            const groups = try resolveArtifactGroups(a, catalog.fencedIface(), "docs", target);
+            defer a.free(groups);
+            try std.testing.expectEqualSlices(u64, &.{7002}, groups);
+            const raw_target = try encodeStorageKernelArtifactRangeRequest(a, "document_units_v1", target);
+            defer a.free(raw_target);
+            var parsed_target = try std.json.parseFromSlice(StorageKernelArtifactRangeRequest, a, raw_target, .{});
+            defer parsed_target.deinit();
+            try std.testing.expect(parsed_target.value.request.exact);
+            try std.testing.expectEqual(.needs_review, parsed_target.value.request.selection);
             const initial = try encodeStorageKernelArtifactRangeRequest(a, "_privacy_document", .{});
             defer a.free(initial);
             try std.testing.expect(std.mem.indexOf(u8, initial, "resume_from_key") == null);
@@ -43074,7 +43065,7 @@ fn implementationTests() type {
             source.deinit();
         }
 
-        fn appendDenseReplayForTest(
+        pub fn appendDenseReplayForTest(
             seed_alloc: std.mem.Allocator,
             db: *db_mod.DB,
             index_name: []const u8,
@@ -45537,6 +45528,22 @@ fn implementationTests() type {
             try std.testing.expectEqual(db_mod.types.IndexKind.full_text, statuses.items[0].stats.indexes[1].kind);
             try std.testing.expect(!statuses.items[0].stats.async_indexing.startup.active);
             try std.testing.expectEqual(@as(u64, 2), statuses.items[0].stats.async_indexing.startup.configured_indexes);
+        }
+
+        test "managed startup catch-up leaves resident replay debt to the writer" {
+            const lagging = [_]db_mod.DerivedReplayDebtStatus{.{
+                .index_name = "vec",
+                .kind = .dense_vector,
+                .applied_sequence = 126,
+                .target_sequence = 501,
+                .catch_up_required = true,
+            }};
+            // The final audit must reach native deferral, not return zero progress
+            // for a journal owned by a different worker. Isolated owners still repair
+            // that same durable lag; neither check changes the public watermark.
+            try std.testing.expect(!hasStartupOwnedReplayDebt(&lagging, true));
+            try std.testing.expect(hasStartupOwnedReplayDebt(&lagging, false));
+            try std.testing.expect(!hasStartupOwnedReplayDebt(&.{}, false));
         }
 
         test "managed startup catch-up open constructs bounded enrichment runtime without workers" {
@@ -61368,7 +61375,7 @@ fn implementationTests() type {
             try std.testing.expect(result.index_repair_attempted or result.terminalDegraded());
         }
 
-        test "managed startup catch-up defers while shared writer cache owns the table" {
+        test "managed startup catch-up defers while a foreground operation holds the cached group" {
             const alloc = std.testing.allocator;
 
             var tmp = std.testing.tmpDir(.{});
@@ -61430,10 +61437,18 @@ fn implementationTests() type {
             var cached = try write_cache.getOrOpenLocked(path, Catalog.iface(), 7001, 0, "docs");
             defer cached.deinit(alloc);
 
-            const result = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
-            try std.testing.expect(result.busy);
-            try std.testing.expect(!result.had_debt);
-            try std.testing.expect(!result.cleared_debt);
+            // A cache lease alone can be shared with maintenance. Hold the
+            // actual group operation while testing admission contention.
+            {
+                try std.testing.expect(source.tryBeginGroupOperation("docs", 7001, @src().fn_name));
+                defer source.endGroupOperation("docs", 7001);
+                const result = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
+                try std.testing.expect(result.busy);
+                try std.testing.expect(!result.had_debt);
+                try std.testing.expect(!result.cleared_debt);
+            }
+            const retried = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
+            try std.testing.expect(!retried.busy);
             try std.testing.expectEqual(@as(usize, 0), startup_write_cache.entries.items.len);
         }
 
@@ -61472,12 +61487,20 @@ fn implementationTests() type {
             var startup_write_cache = ProvisionedTableWriteCache.init(alloc);
             defer startup_write_cache.deinit();
             var source = ProvisionedTableWriteSource.init(replica_root_dir, Catalog.iface());
+            defer source.deinit();
             source.write_cache = &write_cache;
             source.startup_write_cache = &startup_write_cache;
 
+            // A dirty marker without a live writer is stale. A different
+            // group of the same table keeps it live without lending its DB
+            // to the cold group being inspected.
+            const path = try std.fmt.allocPrint(alloc, "{s}/group-7001/table-db", .{replica_root_dir});
+            defer alloc.free(path);
+            var cached = try write_cache.getOrOpenLocked(path, ProvisionedWriteCoalesceTestCatalog.iface(), 7001, 0, "docs");
+            defer cached.deinit(alloc);
             source.markWriteCacheDirty("docs");
 
-            const result = try source.catchUpTableGroupBestEffort(alloc, 7001, "docs");
+            const result = try source.catchUpTableGroupBestEffort(alloc, 7002, "docs");
             try std.testing.expect(result.busy);
             try std.testing.expect(!result.had_debt);
             try std.testing.expect(!result.cleared_debt);

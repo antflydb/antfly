@@ -24556,6 +24556,57 @@ test "httpx lake query delivery requires a transport and forwards delegated JSON
     try std.testing.expect(state.closed);
 }
 
+test "SQL catalog native document count uses metadata without crossing the scan boundary" {
+    const alloc = std.testing.allocator;
+    const schema = "{\"version\":1,\"storage_mode\":\"document\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";
+    var directory = try @import("antfly_local_sources").common_test_directory.TestDirectory.init("http-document-count");
+    defer directory.cleanup();
+    var db = try db_mod.DB.open(alloc, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(alloc, schema);
+    try db.batch(.{ .writes = &.{ .{ .key = "1", .value = "{\"id\":1}" }, .{ .key = "2", .value = "{\"id\":2}" } } });
+    const Source = @import("sql/testing/parity_sources.zig").Tables(1);
+    var source: Source = .{ .records = .{.{ .table_id = 7, .name = "docs", .schema_json = schema }}, .reads = .{table_reads.BoundTableReadSource.init("docs", 7, &db, raft_mod.read_gate.alreadyReadSafeBarrier())} };
+    var runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(alloc, .{ .backend = .io_threaded });
+    defer runtime.deinit();
+    var server = ApiHttpServer.init(alloc, .{ .backend_runtime = runtime.ptr() }, .{ .ptr = &source, .vtable = &.{ .status = Source.status, .system_catalog = Source.systemCatalog, .admin_snapshot = Source.snapshot, .free_admin_snapshot = Source.freeSnapshot, .supports_query_definitions = true } }, source.source(), null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    var request = try httpx.Request.init(alloc, .POST, "http://127.0.0.1/db/v1/sql");
+    defer request.deinit();
+    for ([_][]const u8{
+        "SELECT COUNT(*) FROM docs",
+        "SELECT COUNT(*) FROM docs WHERE id = 2",
+        "EXPLAIN (ANALYZE, FORMAT JSON) SELECT COUNT(*) FROM docs",
+    }, 0..) |statement, index| {
+        const body = try std.json.Stringify.valueAlloc(alloc, .{ .statement = statement }, .{});
+        defer alloc.free(body);
+        request.body = body;
+        var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.executeSQL(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 200), response.status.code);
+        const parsed = try std.json.parseFromSlice(sql_wire.SQLResponse, alloc, response.body.?, .{});
+        defer parsed.deinit();
+        const cell = parsed.value.rows[0][0];
+        if (index != 2) {
+            try std.testing.expectEqualStrings(if (index == 0) "2" else "1", cell.string);
+            continue;
+        }
+        const plan = try std.json.parseFromSlice(std.json.Value, alloc, cell.string, .{});
+        defer plan.deinit();
+        const nodes = plan.value.object.get("runtime").?.object.get("nodes").?.array.items;
+        for (nodes) |node| {
+            const count = node.object.get("metadata_rows") orelse continue;
+            if (count == .null) continue;
+            try std.testing.expectEqual(@as(i64, 2), count.integer);
+            try std.testing.expectEqual(@as(i64, 0), node.object.get("rows").?.integer);
+            break;
+        } else return error.ExpectedMetadataCount;
+    }
+}
+
 test "SQL catalog NUMERIC HTTP delivery preserves exact cells descriptors and NULLs" {
     const alloc = std.testing.allocator;
     const schema = "{\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}";

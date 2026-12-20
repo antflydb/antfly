@@ -22,9 +22,13 @@ pub const RestartTrace = struct {
     const platform = @import("antfly_platform");
     start_ns: u64,
     previous: ?Device,
+    timing_only: bool = false,
 
     pub fn begin() ?RestartTrace {
-        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return null;
+        if (!@import("builtin").is_test) return null;
+        if (platform.env.getenvBool("ANTFLY_BENCH_OPEN_TIMING") and platform.env.getenv("ANTFLY_BENCH_RESTART_PATH") == null)
+            return .{ .start_ns = platform.time.monotonicNs(), .previous = null, .timing_only = true };
+        if (@import("builtin").os.tag != .linux) return null;
         if (platform.env.getenv("ANTFLY_BENCH_RESTART_PATH") == null) return null;
         const initial = Device.baseline() catch |err| {
             std.debug.print("passage_restart_io_error phase=baseline err={s}\n", .{@errorName(err)});
@@ -34,7 +38,14 @@ pub const RestartTrace = struct {
     }
 
     pub fn mark(self: *RestartTrace, comptime phase: []const u8) void {
-        if (!@import("builtin").is_test or @import("builtin").os.tag != .linux) return;
+        if (!@import("builtin").is_test) return;
+        if (self.timing_only) {
+            const elapsed = platform.time.monotonicNs() -| self.start_ns;
+            std.debug.print("checkpoint_stage phase={s} elapsed_ns={}\n", .{ phase, elapsed });
+            self.start_ns = platform.time.monotonicNs();
+            return;
+        }
+        if (@import("builtin").os.tag != .linux) return;
         const elapsed = platform.time.monotonicNs() -| self.start_ns;
         const current = Device.sample() catch |err| blk: {
             std.debug.print("passage_restart_io_error phase={s} err={s}\n", .{ phase, @errorName(err) });
@@ -54,6 +65,23 @@ pub const RestartTrace = struct {
 pub const Device = struct {
     reads: u64,
     bytes: u64,
+    writes: ?u64 = null,
+    written: ?u64 = null,
+
+    pub fn difference(self: @This(), start: @This()) !@This() {
+        const prior_writes = start.writes orelse return error.MissingDeviceCounter;
+        const prior_bytes = start.written orelse return error.MissingDeviceCounter;
+        const writes = self.writes orelse return error.MissingDeviceCounter;
+        const written = self.written orelse return error.MissingDeviceCounter;
+        if (writes < prior_writes or written < prior_bytes or self.reads < start.reads or self.bytes < start.bytes)
+            return error.DeviceCounterReset;
+        return .{
+            .reads = self.reads - start.reads,
+            .bytes = self.bytes - start.bytes,
+            .writes = writes - prior_writes,
+            .written = written - prior_bytes,
+        };
+    }
 
     pub fn sample() !?@This() {
         return sampleWithIo(std.testing.io);
@@ -104,15 +132,31 @@ pub const Device = struct {
             if (std.mem.trim(u8, fields.rest(), " \t").len == 0) return error.UnaccountedBenchmarkDevice;
             var reads: ?u64 = null;
             var bytes: ?u64 = null;
+            var writes: ?u64 = null;
+            var written: ?u64 = null;
             while (fields.next()) |field| {
+                if (std.mem.startsWith(u8, field, "wios=")) writes = try std.fmt.parseInt(u64, field[5..], 10);
+                if (std.mem.startsWith(u8, field, "wbytes=")) written = try std.fmt.parseInt(u64, field[7..], 10);
                 if (std.mem.startsWith(u8, field, "rios=")) reads = try std.fmt.parseInt(u64, field[5..], 10);
                 if (std.mem.startsWith(u8, field, "rbytes=")) bytes = try std.fmt.parseInt(u64, field[7..], 10);
             }
-            return .{ .reads = reads orelse return error.MissingDeviceCounter, .bytes = bytes orelse return error.MissingDeviceCounter };
+            return .{ .writes = writes, .written = written, .reads = reads orelse return error.MissingDeviceCounter, .bytes = bytes orelse return error.MissingDeviceCounter };
         }
         return error.MissingBenchmarkDevice;
     }
 };
+
+test "checkpoint device counters include writeback and reject resets" {
+    try checkLifecycleCounters();
+}
+
+pub fn checkLifecycleCounters() !void {
+    const start = try Device.parseCounters("8:1 wios=9 rios=1 rbytes=40 wbytes=100", "8:1");
+    const end = try Device.parseCounters("8:1 rios=3 wbytes=101 rbytes=120 wios=9", "8:1");
+    try std.testing.expectEqual(Device{ .reads = 2, .bytes = 80, .writes = 0, .written = 1 }, try end.difference(start));
+    try std.testing.expectError(error.DeviceCounterReset, start.difference(end));
+    try std.testing.expectError(error.MissingDeviceCounter, end.difference(.{ .reads = 0, .bytes = 0 }));
+}
 
 test "recovery sampler reads the selected device from the mounted peer counters" {
     var tmp = std.testing.tmpDir(.{});
@@ -193,15 +237,18 @@ test "cold benchmark verifies zero resident file pages before reading" {
 /// Sample outside timed intervals. VmHWM includes all generation setup.
 pub fn waveResidentMemory(warm: bool, after: bool) !void {
     if (@import("builtin").os.tag != .linux or std.c.getenv("ANTFLY_BENCH_WAVE_RSS") == null) return;
-    const io = std.testing.io;
+    const counts = try processMemoryKiB(std.testing.io);
+    std.debug.print("passage_resident warm={} after={} rss_kib={d} anon_kib={d} file_kib={d} peak_kib={d}\n", .{ warm, after, counts[0], counts[1], counts[2], counts[3] });
+}
+
+pub fn processMemoryKiB(io: std.Io) ![4]u64 {
     const file = try std.Io.Dir.cwd().openFile(io, "/proc/self/status", .{});
     defer file.close(io);
     var buffer: [4096]u8 = undefined;
     var stream = file.readerStreaming(io, &buffer);
     const raw = try stream.interface.allocRemaining(std.heap.page_allocator, .limited(65536));
     defer std.heap.page_allocator.free(raw);
-    const counts = try residentCounts(raw);
-    std.debug.print("passage_resident warm={} after={} rss_kib={d} anon_kib={d} file_kib={d} peak_kib={d}\n", .{ warm, after, counts[0], counts[1], counts[2], counts[3] });
+    return try residentCounts(raw);
 }
 
 fn residentCounts(raw: []const u8) ![4]u64 {
@@ -235,7 +282,11 @@ test "wave RSS separates anonymous and file pages from lifetime peak" {
 /// may race page release. Never start timing until mincore confirms
 /// every page is absent, including on the last attempt.
 pub fn evictSyncedFixture(alloc: std.mem.Allocator, file: std.Io.File, map: []align(std.heap.page_size_min) u8) !usize {
-    return evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .file = file, .map = map });
+    return evictSyncedFixtureIo(alloc, std.testing.io, file, map);
+}
+
+pub fn evictSyncedFixtureIo(alloc: std.mem.Allocator, io: std.Io, file: std.Io.File, map: []align(std.heap.page_size_min) u8) !usize {
+    return evictReconstructedFile(ReconstructedFile{ .alloc = alloc, .io = io, .file = file, .map = map });
 }
 
 fn evictReconstructedFile(file: anytype) !usize {
@@ -252,6 +303,7 @@ fn evictReconstructedFile(file: anytype) !usize {
 }
 
 const ReconstructedFile = struct {
+    io: std.Io,
     alloc: std.mem.Allocator,
     file: std.Io.File,
     map: []align(std.heap.page_size_min) u8,
@@ -261,8 +313,8 @@ const ReconstructedFile = struct {
     }
 
     fn wait(self: @This(), delay: u64) !void {
-        try self.file.sync(std.testing.io);
-        try std.testing.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
+        try self.file.sync(self.io);
+        try self.io.sleep(.fromMilliseconds(@intCast(delay)), .awake);
     }
 };
 

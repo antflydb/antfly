@@ -4,6 +4,7 @@ _arguments -s \
  '--after-context[after-context]:value:' \
  '--agent[agent]:value:(codex claude-code opencode)' \
  '--all-artifacts[all-artifacts]' \
+ '--allow-incomplete[allow-incomplete]' \
  '--allow-live[allow-live]' \
  '--answer[answer]' \
  '--artifact[artifact]:value:' \
@@ -211,4 +212,4 @@ _arguments -s \
  '--workspace-watch-limit[workspace-watch-limit]:value:' \
  '--workspace-watch-memory-limit[workspace-watch-memory-limit]:value:' \
  '--yes[yes]' \
- '1:command or pattern:(ask files auth sources doctor decision-doctor skill cache workspace)' '*:path:_files'
+ '1:command or pattern:(ask files auth source sources doctor decision-doctor skill cache workspace)' '*:path:_files'

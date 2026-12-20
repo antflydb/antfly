@@ -9851,6 +9851,10 @@ export interface components {
             unit_count: number;
             /** @description Number of indexable chunks derived from the units. */
             chunk_count: number;
+            /** @description Versioned page quality counts for this generation. Missing legacy evidence is unknown. */
+            quality_counts?: {
+                [key: string]: unknown;
+            } | null;
             /** @description Number of pages for which OCR was attempted. */
             ocr_attempted_count?: number;
             /** @description Number of pages where OCR text was selected over embedded text. */
@@ -10486,11 +10490,20 @@ export interface components {
         /** @description Bounded request for reprocessing a derived artifact across source rows in key order. */
         DocumentArtifactTableReprocessRequest: {
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description With needs_review, inspect retained quality evidence without scheduling work or calling inference.
+             * @default false
+             */
+            dry_run?: boolean;
+            /** @description Select pages matching any reason. Only valid for needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
+            /**
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete";
+            selection?: "all" | "incomplete" | "needs_review";
+            /** @description Restrict this pass to one nonempty source key. Cannot be combined with range bounds or shard cursors. A missing key scans zero rows. */
+            exact_key?: string;
             /**
              * @description Exclusive lower bound source document key. Use the prior response next_key to continue.
              * @default
@@ -10540,10 +10553,17 @@ export interface components {
         };
         DocumentArtifactTableReprocessResponse: {
             /**
-             * @description Indicates that reprocessing was accepted.
+             * @description Indicates acceptance or a read-only estimate.
              * @enum {string}
              */
-            reprocess: "triggered";
+            reprocess: "triggered" | "preview";
+            review_preview?: {
+                documents?: number;
+                /** @description Upper bound on page rereads for this pass, excluding transport retries. */
+                pages?: number;
+                reused_ocr_pages?: number;
+                unknown_documents?: number;
+            } | null;
             /**
              * @description Completion state for this bounded pass. `in_progress` means the caller should persist the returned cursor(s) and schedule another pass; `complete` means no continuation cursor remains.
              * @enum {string}
@@ -10574,12 +10594,14 @@ export interface components {
         };
         /** @description Request to create a durable table artifact reprocess job. */
         DocumentArtifactReprocessJobStartRequest: {
+            /** @description Select pages matching any reason. Only valid for needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete";
+            selection?: "all" | "incomplete" | "needs_review";
             /**
              * @description Exclusive lower bound source document key.
              * @default
@@ -10603,12 +10625,14 @@ export interface components {
             advance?: boolean;
         };
         DocumentArtifactReprocessJob: {
+            /** @description Select pages matching any reason. Only valid for needs_review. */
+            reasons?: ("footer_only" | "uncovered_text_regions" | "identifier_disagreement" | "identifier_unverified" | "low_confidence" | "garbled_text" | "redaction_marker" | "table_fragment")[];
             /**
-             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
+             * @description all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. needs_review selects compatible completed PDFs with retained OCR pages flagged for review. Other producer kinds reject selective repair. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion.
              * @default all
              * @enum {string}
              */
-            selection?: "all" | "incomplete";
+            selection?: "all" | "incomplete" | "needs_review";
             /**
              * Format: uint64
              * @description Server-assigned durable repair job identifier.
@@ -16510,6 +16534,10 @@ export interface components {
             _source?: {
                 [key: string]: unknown;
             };
+            /** @description Passage highlights for projected text. Offsets are UTF-8 bytes relative to the passage and spans relative to the fragment. */
+            _highlights?: {
+                [key: string]: components["schemas"]["HighlightFragment"][];
+            };
             hierarchy?: components["schemas"]["HierarchyMatchContext"];
         };
         QueryHitHierarchy: {
@@ -19477,16 +19505,77 @@ export interface components {
              */
             max_dimension?: number;
         };
+        /** @description Non-semantic execution policy for one producer or index maintenance operation. Updates persist separately from the frozen publication catalog and affect future invocations without invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use the bounded reprocess APIs. Node/provider ceilings still apply. */
+        ExecutionPolicy: {
+            /**
+             * Format: uint32
+             * @description Invocation output-token budget for reader/generator assets and document-extraction OCR pages. Overrides producer max_tokens at execution only; it does not change the stored recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject accepted output. Omit to use the producer budget.
+             */
+            max_output_tokens_per_item?: number;
+            /** @description Maximum items to process in one batch for this operation. */
+            batch_items?: number;
+            /**
+             * Format: uint64
+             * @description Approximate maximum source bytes to process in one batch for this operation.
+             */
+            batch_bytes?: number;
+            /**
+             * Format: uint32
+             * @description Maximum PDF pages admitted for one request-atomic document operation.
+             */
+            max_document_pages?: number;
+            /**
+             * Format: uint64
+             * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
+             */
+            max_encoded_bytes_per_attachment?: number;
+            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
+            max_ocr_recovery_regions?: number;
+        };
+        /** @description Independent generated visual evidence for PDF pages. Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each artifact independently after creation. */
+        DocumentExtractionCaptioningConfig: {
+            reader?: components["schemas"]["DocumentExtractionReaderConfig"];
+            generator?: components["schemas"]["GeneratorConfig"];
+            /**
+             * @description Auto uses reader grounding or whole-page generation. Region requires grounded output.
+             * @enum {string}
+             */
+            granularity?: "auto" | "region" | "page";
+            /**
+             * @description Auto checks visual eligibility. Explicit reads only the supplied one-based pages or pages with selected regions.
+             * @enum {string}
+             */
+            selection?: "auto" | "all" | "explicit";
+            /** @description Strictly increasing page numbers for explicit selection. */
+            pages?: number[];
+            /** @description For explicit grounded selection instead of pages. Run once per selected page and retain only boxes contained within one of its selected regions. */
+            regions?: {
+                page: number;
+                /** @description Left, top, right, bottom in displayed image coordinates normalized to 0–1000. */
+                bbox: number[];
+            }[];
+            /** @description Operator-declared immutable revision for external deployments. */
+            revision?: string;
+            render?: components["schemas"]["DocumentExtractionRenderConfig"];
+            execution?: components["schemas"]["ExecutionPolicy"];
+        };
         /** @description Reads scanned pages and images. Name exactly one of `reader` or `generator`. Readers run their own OCR task; generators receive a transcription instruction. */
         DocumentExtractionOcrConfig: {
             reader?: components["schemas"]["DocumentExtractionReaderConfig"];
             generator?: components["schemas"]["GeneratorConfig"];
             /**
-             * @description `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page.
+             * @description `auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader or generator. Omit prompt and OCR recovery options.
              * @default auto
              * @enum {string}
              */
-            mode?: "auto" | "always";
+            mode?: "auto" | "always" | "visual_descriptions";
+            /**
+             * @description Visual descriptions only. Reader-native grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
+             * @enum {string}
+             */
+            caption_format?: "grounding" | "regions" | "page";
+            /** @description Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead. */
+            caption_revision?: string;
             /** @description Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts. */
             prompt?: string;
             render?: components["schemas"]["DocumentExtractionRenderConfig"];
@@ -19720,6 +19809,7 @@ export interface components {
              */
             html_strip_tags?: boolean;
             native_text?: components["schemas"]["DocumentExtractionNativeTextConfig"];
+            captioning?: components["schemas"]["DocumentExtractionCaptioningConfig"];
             ocr?: components["schemas"]["DocumentExtractionOcrConfig"];
             transcription?: components["schemas"]["DocumentExtractionTranscriptionConfig"];
             /**
@@ -19923,33 +20013,6 @@ export interface components {
             mode?: "background" | "manual";
             /** @description Coalescing delay before a background rebuild (for example `2s`). */
             debounce?: string;
-        };
-        /** @description Non-semantic execution policy for one producer or index maintenance operation. Updates persist separately from the frozen publication catalog and affect future invocations without invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use the bounded reprocess APIs. Node/provider ceilings still apply. */
-        ExecutionPolicy: {
-            /**
-             * Format: uint32
-             * @description Invocation output-token budget for reader/generator assets and document-extraction OCR pages. Overrides producer max_tokens at execution only; it does not change the stored recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject accepted output. Omit to use the producer budget.
-             */
-            max_output_tokens_per_item?: number;
-            /** @description Maximum items to process in one batch for this operation. */
-            batch_items?: number;
-            /**
-             * Format: uint64
-             * @description Approximate maximum source bytes to process in one batch for this operation.
-             */
-            batch_bytes?: number;
-            /**
-             * Format: uint32
-             * @description Maximum PDF pages admitted for one request-atomic document operation.
-             */
-            max_document_pages?: number;
-            /**
-             * Format: uint64
-             * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
-             */
-            max_encoded_bytes_per_attachment?: number;
-            /** @description Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations. */
-            max_ocr_recovery_regions?: number;
         };
         /** @description Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it. */
         TranscriberDiarizationConfig: {

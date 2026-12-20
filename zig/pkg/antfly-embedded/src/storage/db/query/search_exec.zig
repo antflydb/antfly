@@ -224,6 +224,8 @@ pub const NativeTieOrder = struct {
 pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?LogicalSourceReader;
 
 pub const SearchTextQueryExecutor = struct {
+    storage_manager: ?*@import("../../resource_manager.zig").ResourceManager = null,
+    storage_io: ?std.Io = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
@@ -17463,6 +17465,22 @@ pub fn searchTextQuery(
     text_query: types.TextQuery,
     executor: SearchTextQueryExecutor,
 ) !types.SearchResult {
+    const Budget = @import("../../resource_manager.zig").StorageIo;
+    const previous = Budget.request;
+    Budget.request = Budget.Request.fromSearch(req);
+    defer Budget.request = previous;
+    return searchTextQueryScoped(alloc, req, text_query, executor) catch |err| {
+        if (err == error.Canceled) try checkSearchRequestDeadline(req);
+        return err;
+    };
+}
+
+fn searchTextQueryScoped(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    text_query: types.TextQuery,
+    executor: SearchTextQueryExecutor,
+) !types.SearchResult {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
     resetLastSortRejectionDiagnostic();
@@ -18016,24 +18034,35 @@ pub fn searchTextQuery(
         }
 
         const execute_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var result = if (effective_req.count_only)
-            try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
-        else
-            try search_mod.execute(alloc, snapshot, .{
-                .doc_num_predicate = doc_predicate,
-                .query = search_query,
-                .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
-                .k = if (collect_window_candidates) candidate_limit else paging.limit,
-                .offset = if (collect_window_candidates) 0 else paging.offset,
-                .include_stored = load_stored_in_search_engine,
-                .distributed_text_stats = effective_req.distributed_text_stats,
-                .minimum_competitive_score = effective_req.minimum_competitive_score,
-                .text_navigation_plan = effective_req.text_navigation_plan,
-                .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
-                .filter_doc_nums = native_constraints.filter_doc_nums,
-                .filter_doc_nums_positive = native_constraints.positive_filter,
-                .exclude_doc_nums = native_constraints.exclude_doc_nums,
-            });
+        // Only reserve the native posting scan. External predicates can
+        // re-enter storage, and hydration has separate bounded permits.
+        var result = scan: {
+            const Budget = @import("../../resource_manager.zig").StorageIo;
+            var permit = if (doc_predicate == null and effective_req.native_text_tie_rank == null and text_source.logical_tie_rank == null)
+                try Budget.acquireFor(executor.storage_manager, Budget.current, executor.storage_io)
+            else
+                Budget.Lease{};
+            defer permit.release();
+            try checkSearchRequestDeadline(effective_req);
+            break :scan if (effective_req.count_only)
+                try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
+            else
+                try search_mod.execute(alloc, snapshot, .{
+                    .doc_num_predicate = doc_predicate,
+                    .query = search_query,
+                    .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
+                    .k = if (collect_window_candidates) candidate_limit else paging.limit,
+                    .offset = if (collect_window_candidates) 0 else paging.offset,
+                    .include_stored = load_stored_in_search_engine,
+                    .distributed_text_stats = effective_req.distributed_text_stats,
+                    .minimum_competitive_score = effective_req.minimum_competitive_score,
+                    .text_navigation_plan = effective_req.text_navigation_plan,
+                    .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
+                    .filter_doc_nums = native_constraints.filter_doc_nums,
+                    .filter_doc_nums_positive = native_constraints.positive_filter,
+                    .exclude_doc_nums = native_constraints.exclude_doc_nums,
+                });
+        };
         defer result.deinit();
         if (collect_score_timing) execute_ns += platform_time.monotonicNs() - execute_start_ns;
 
@@ -19331,6 +19360,24 @@ fn searchDenseInternal(
     profile: *DenseSearchProfile,
     include_hbc_profile: bool,
 ) !types.SearchResult {
+    const Budget = @import("../../resource_manager.zig").StorageIo;
+    const previous = Budget.request;
+    Budget.request = Budget.Request.fromSearch(req);
+    defer Budget.request = previous;
+    return searchDenseInternalScoped(alloc, req, dense, executor, profile, include_hbc_profile) catch |err| {
+        if (err == error.Canceled) try checkSearchRequestDeadline(req);
+        return err;
+    };
+}
+
+fn searchDenseInternalScoped(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    dense: types.DenseKnnQuery,
+    executor: DenseSearchExecutor,
+    profile: *DenseSearchProfile,
+    include_hbc_profile: bool,
+) !types.SearchResult {
     resetLastSortRejectionDiagnostic();
     try rejectApproximateSortPageOptions(req);
     const total_start = platform_time.monotonicNs();
@@ -19585,6 +19632,10 @@ fn searchDenseInternal(
             hbc_cache_pressured,
             hbc_cache_residency_permille,
         );
+        if (entry.index.resource_manager) |manager| {
+            if (manager.conservative_exact and entry.index.leann == null and entry.index.hasExternalVectorLoader())
+                guardSpeculativeExact(&route, route_costs, effective_native_filter_candidate_count);
+        }
         // Only the standalone fixture installs this thread-local control.
         if (builtin.is_test) if (passage_route) |mode| {
             if (entry.index.leann != null or entry.leann_transient or passage_verify_hbc) return error.InvalidRouteControl;
@@ -19694,6 +19745,7 @@ fn searchDenseInternal(
             profile.hbc_admission_selected_scan_bytes = profiled.profile.admission_selected_scan_bytes;
             profile.hbc_admission_peak_reserved_bytes = profiled.profile.admission_peak_reserved_bytes;
             profile.hbc_admission_reservations = profiled.profile.admission_reservations;
+            profile.hbc_timed_scan_yields = profiled.profile.timed_scan_yields;
             profile.hbc_admission_fallback_leaves = profiled.profile.admission_fallback_leaves;
             profile.hbc_leaf_scan_bytes = profiled.profile.leaf_scan_bytes;
             profile.hbc_native_leaf_lookup_ns = profiled.profile.native_leaf_lookup_ns;
@@ -19731,6 +19783,10 @@ fn searchDenseInternal(
             profile.hbc_leaf_payload_stale = profiled.profile.leaf_payload_stale;
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
+            profile.hbc_native_directory_reuses = profiled.profile.native_directory_reuses;
+            if (profiled.profile.native_row_scans != 0 and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_BENCH_METRICS")) {
+                std.log.info("antfly_bench_row_scoring leaves={} resident={}", .{ profiled.profile.native_row_scans, profiled.profile.native_row_resident_hits });
+            }
             if (@import("builtin").is_test) if (vectorindex_mod.hbc_index.refinement_trace_ordinal) |ordinal| {
                 const stats = profiled.profile;
                 std.debug.print("passage_filter_total ordinal={d} eligible={d} candidates={d} rejected={d}\n", .{ ordinal, stats.traversal_eligible_vectors, stats.filter_candidates, stats.filter_rejected });
@@ -20063,10 +20119,47 @@ const DenseSearchRoute = struct {
     estimated_hbc_work_ns: u64 = 0,
 };
 
+// A cold HBC wave can inflate the moving average before any of the
+// concurrent callers completes an exact scan. Avoid multiplying the I/O
+// footprint on the strength of a slow HBC sample or a tiny exact probe.
+// Preserve initial routing and scans supported by a comparable observation.
+fn guardSpeculativeExact(route: *DenseSearchRoute, cost: hbc_mod.HBCIndex.DenseRouteCostSnapshot, candidates: u64) void {
+    if (!route.exact_native_filter or cost.hbc_observations == 0 or
+        candidates <= cost.last_exact_candidates *| 2 or
+        route.estimated_exact_storage_bytes <= route.estimated_hbc_storage_bytes *| 2) return;
+    route.exact_native_filter = false;
+    route.name = "hbc";
+    route.reason = "hbc_unproven_exact_amplification";
+}
+
+test "dense search route avoids speculative broad reads after a cold HBC pause" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .quantized_score_ns_per_candidate = 100_000,
+        .hbc_observations = 8,
+        .last_route = .hbc,
+        .last_exact_candidates = 8,
+        .exact_observations = 1,
+        .exact_artifact_read_decode_ns_per_vector = 200,
+    };
+    const control = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(control.exact_native_filter);
+    var guarded = control;
+    guardSpeculativeExact(&guarded, costs, 8192);
+    try std.testing.expect(!guarded.exact_native_filter);
+    var narrow = denseSearchRouteWithCosts(true, 8, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    guardSpeculativeExact(&narrow, costs, 8);
+    try std.testing.expect(narrow.exact_native_filter);
+    costs.last_exact_candidates = 8192;
+    var supported = control;
+    guardSpeculativeExact(&supported, costs, 8192);
+    try std.testing.expect(supported.exact_native_filter);
+}
+
 const DenseRouteResolvedCosts = struct {
     filter_scan_ns_per_candidate: u64,
     quantized_score_ns_per_candidate: u64,
     artifact_miss_read_decode_ns_per_vector: u64,
+    exact_artifact_work_ns_per_vector: u64,
     exact_distance_ns_per_vector: u64,
 };
 
@@ -20094,6 +20187,10 @@ fn resolveDenseRouteCosts(
     return .{
         .filter_scan_ns_per_candidate = denseRouteCostOrPrior(cost.filter_scan_ns_per_candidate, filter_prior_ns),
         .quantized_score_ns_per_candidate = denseRouteCostOrPrior(cost.quantized_score_ns_per_candidate, quantized_prior_ns),
+        .exact_artifact_work_ns_per_vector = denseRouteCostOrPrior(
+            cost.exact_artifact_read_decode_ns_per_vector,
+            artifact_miss_prior_ns,
+        ) *| (1000 -| @min(cost.exact_cache_hit_permille, 1000)) / 1000,
         .artifact_miss_read_decode_ns_per_vector = denseRouteCostOrPrior(
             cost.artifact_read_decode_ns_per_vector,
             artifact_miss_prior_ns,
@@ -20194,9 +20291,9 @@ fn denseSearchRouteWithCosts(
         const filter_ns = resolved_cost.filter_scan_ns_per_candidate;
         const artifact_ns = resolved_cost.artifact_miss_read_decode_ns_per_vector;
         const exact_lookup_ns = if (external_vector_storage)
-            artifact_ns
+            resolved_cost.exact_artifact_work_ns_per_vector
         else
-            denseRouteCostOrPrior(cost.exact_native_lookup_ns_per_read, artifact_ns);
+            denseRouteCostOrPrior(cost.exact_native_lookup_ns_per_read, resolved_cost.exact_artifact_work_ns_per_vector);
         const exact_work_ns = candidate_count *|
             (filter_ns +| cost.exact_residual_ns_per_candidate +| exact_lookup_ns +| resolved_cost.exact_distance_ns_per_vector);
         var hbc_work_ns = hbc_candidates *|
@@ -20332,6 +20429,30 @@ test "native exact lookup costs affect the exact route without pricing HBC reran
     try std.testing.expectEqual(measured.estimated_hbc_work_ns, residual.estimated_hbc_work_ns);
 }
 
+test "dense search route isolates warm rerank hits from broad exact scans" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .quantized_score_ns_per_candidate = 500,
+        .exact_distance_ns_per_vector = 80,
+        .artifact_read_decode_ns_per_vector = 200,
+        .rerank_cache_hit_permille = 1000,
+        .hbc_observations = 32,
+        .last_route = .hbc,
+    };
+    const cold = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(!cold.exact_native_filter);
+    // Reproduce the previous estimator by applying the rerank hit rate
+    // to the exact scan too. It erroneously treats all 8192 reads as free.
+    costs.exact_cache_hit_permille = costs.rerank_cache_hit_permille;
+    const pooled = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(pooled.exact_native_filter);
+    try std.testing.expectEqual(cold.estimated_hbc_work_ns, pooled.estimated_hbc_work_ns);
+    costs.exact_cache_hit_permille = 0;
+    costs.exact_artifact_read_decode_ns_per_vector = 7000;
+    const observed = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, true, 0);
+    try std.testing.expect(!observed.exact_native_filter);
+    try std.testing.expect(denseSearchRouteWithCosts(true, 8, 16384, 768, 10, 68, 128, true, true, costs, false, 1000).exact_native_filter);
+}
+
 test "dense search route uses measured per-index costs pressure and hysteresis" {
     const cold_50k = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, .{}, false, 1000);
     try std.testing.expect(cold_50k.exact_native_filter);
@@ -20347,6 +20468,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
         .filter_scan_ns_per_candidate = 1,
         .quantized_score_ns_per_candidate = 100,
         .artifact_read_decode_ns_per_vector = 10,
+        .exact_artifact_read_decode_ns_per_vector = 10,
         .exact_distance_ns_per_vector = 10,
         .rerank_cache_hit_permille = 0,
         .exact_observations = 2,
@@ -20360,6 +20482,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
 
     costs.quantized_score_ns_per_candidate = 1;
     costs.artifact_read_decode_ns_per_vector = 1000;
+    costs.exact_artifact_read_decode_ns_per_vector = 1000;
     costs.exact_distance_ns_per_vector = 100;
     const hbc = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, costs, false, 1000);
     try std.testing.expect(!hbc.exact_native_filter);
@@ -20370,6 +20493,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
 
     costs.last_route = .exact;
     costs.artifact_read_decode_ns_per_vector = 50;
+    costs.exact_artifact_read_decode_ns_per_vector = 50;
     costs.exact_distance_ns_per_vector = 10;
     const sticky_exact = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, costs, false, 1000);
     try std.testing.expect(sticky_exact.exact_native_filter);
@@ -21695,11 +21819,15 @@ const SearchPolicy = struct {
 
 var search_policy: SearchPolicy = .{};
 var search_policy_loaded = std.atomic.Value(bool).init(false);
+var search_policy_init = std.atomic.Mutex.unlocked;
 
 fn ensureSearchPolicyLoaded() void {
     if (search_policy_loaded.load(.acquire)) return;
-    // Benign race: concurrent first callers recompute identical values from
-    // the environment before either publishes the flag.
+    // An identical second initializer still races with readers of the
+    // published policy. Serialize only the first environment lookup.
+    while (!search_policy_init.tryLock()) std.atomic.spinLoopHint();
+    defer search_policy_init.unlock();
+    if (search_policy_loaded.load(.acquire)) return;
     loadSearchPolicyEnv();
     search_policy_loaded.store(true, .release);
 }
@@ -26873,6 +27001,207 @@ pub const HighlightQuery = struct {
     selected_field: ?[]const u8 = null,
 };
 
+// Evaluate the lowered membership tree against projected descendant text only.
+// A failed branch rolls back all marks, including partial conjunctions. An
+// unsupported predicate cannot prove membership and yields no evidence.
+const PassageEvidence = struct {
+    arena: Allocator,
+    tokens: []const analysis_mod.Token,
+    control: highlight_mod.Control,
+    remaining: usize = 2_000_000,
+    spans: std.ArrayListUnmanaged(highlight_mod.Span) = .empty,
+
+    fn step(self: *PassageEvidence) !void {
+        if (self.remaining == 0) return error.NoEvidence;
+        self.remaining -= 1;
+        if (self.remaining % 256 == 0) try self.control.check();
+    }
+
+    fn evaluate(self: *PassageEvidence, filter: query_mod.Filter) anyerror!bool {
+        try self.step();
+        const start = self.spans.items.len;
+        switch (filter) {
+            .match_none => return false,
+            .match_all => return true,
+            .bool_filter => |b| {
+                for (b.must) |child| {
+                    if (!try self.evaluate(child)) {
+                        self.spans.shrinkRetainingCapacity(start);
+                        return false;
+                    }
+                }
+                var matched: usize = 0;
+                for (b.should) |child| {
+                    if (try self.evaluate(child)) matched += 1;
+                }
+                // As in BoolFilter.executeWithScope, only an explicit
+                // match-all anchor admits a purely negative/empty filter.
+                const minimum = if (b.must.len == 0) @max(1, b.min_should_match) else b.min_should_match;
+                if ((b.must.len == 0 or b.should.len != 0) and matched < minimum) {
+                    self.spans.shrinkRetainingCapacity(start);
+                    return false;
+                }
+                for (b.must_not) |child| {
+                    if (try self.evaluate(child)) {
+                        self.spans.shrinkRetainingCapacity(start);
+                        return false;
+                    }
+                }
+                return true;
+            },
+            inline .term, .prefix, .phrase, .multi_phrase => |leaf, tag| {
+                if (!std.mem.eql(u8, leaf.field, "text")) return error.NoEvidence;
+                const phrase = tag == .phrase or tag == .multi_phrase;
+                if (phrase and (leaf.max_edits != 0 or leaf.auto_fuzzy)) return error.NoEvidence;
+                const count = switch (tag) {
+                    .phrase => leaf.terms.len,
+                    .multi_phrase => leaf.term_alternatives.len,
+                    else => 1,
+                };
+                if (count == 0) return false;
+                token: for (self.tokens, 0..) |first, i| {
+                    var end = first.end_byte;
+                    var cursor = i;
+                    for (0..count) |part| {
+                        const expected = first.position +| @as(u32, @intCast(part));
+                        const slop = if (phrase) leaf.slop else 0;
+                        // Membership checks each position independently against
+                        // the first position, including synonym alternatives.
+                        if (part != 0 and slop > 0) {
+                            while (cursor > 0 and self.tokens[cursor - 1].position >= expected -| slop) {
+                                try self.step();
+                                cursor -= 1;
+                            }
+                        }
+                        while (cursor < self.tokens.len) : (cursor += 1) {
+                            try self.step();
+                            const tok = self.tokens[cursor];
+                            if (tok.position > expected +| slop or (part == 0 and cursor != i)) continue :token;
+                            if (tok.position < expected -| slop) continue;
+                            const ok = switch (tag) {
+                                .term => std.mem.eql(u8, tok.term, leaf.term),
+                                .prefix => std.mem.startsWith(u8, tok.term, leaf.prefix),
+                                .phrase => std.mem.eql(u8, tok.term, leaf.terms[part]),
+                                .multi_phrase => for (leaf.term_alternatives[part]) |term| {
+                                    try self.step();
+                                    if (std.mem.eql(u8, tok.term, term)) break true;
+                                } else false,
+                                else => unreachable,
+                            };
+                            if (ok) {
+                                if (tok.start_byte < first.start_byte) return error.NoEvidence;
+                                end = @max(end, tok.end_byte);
+                                break;
+                            }
+                        } else continue :token;
+                    }
+                    if (self.spans.items.len >= 16384) return error.NoEvidence;
+                    try self.spans.append(self.arena, .{ .start = first.start_byte, .end = end });
+                }
+            },
+            else => return error.NoEvidence,
+        }
+        return self.spans.items.len > start;
+    }
+};
+
+pub fn attachPassageHighlights(alloc: Allocator, options: types.HighlightRequest, queries: []const HighlightQuery, hits: []types.SearchHit, control: highlight_mod.Control) !void {
+    if (queries.len != 1) return;
+    const indexed = queries[0];
+    var plan = std.heap.ArenaAllocator.init(alloc);
+    defer plan.deinit();
+    const analyzer = try resolveQueryAnalyzer("text", null, indexed.text_analysis, indexed.runtime_schema) orelse &analysis_mod.default_analyzer;
+    if (queryTextAnalyzer(analyzer) != analyzer) return;
+    const lowered = textQueryToSearchQuery(plan.allocator(), indexed.query, indexed.text_analysis, indexed.runtime_schema) catch |err| switch (err) {
+        error.UnsupportedQueryRequest, error.InvalidArgument => return,
+        else => return err,
+    };
+    const filter = search_mod.searchQueryToFilterArena(plan.allocator(), lowered) catch |err| switch (err) {
+        error.InvalidArgument => return,
+        else => return err,
+    };
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    for (hits) |hit| {
+        for (hit.chunk_hits) |*chunk| {
+            try control.check();
+            if (chunk.highlights.len != 0) continue;
+            const source = chunk.stored_data orelse continue;
+            if (source.len > 1024 * 1024) continue;
+            _ = scratch.reset(.retain_capacity);
+            const a = scratch.allocator();
+            // Mirror projectHierarchyMemberSource for scalar assets and
+            // chunks whose text is stored under their producer field.
+            const obj = std.json.parseFromSliceLeaky(std.json.Value, a, source, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => std.json.Value{ .string = source },
+            };
+            const text = switch (obj) {
+                .string => |value| value,
+                .object => |fields| if (chunk.artifact_ref != null and chunk.artifact_ref.?.kind == .chunk)
+                    @import("../../../chunking/chunk.zig").artifactText(obj, "text") orelse continue
+                else switch (fields.get("text") orelse continue) {
+                    .string => |value| value,
+                    else => continue,
+                },
+                else => continue,
+            };
+            if (!std.unicode.utf8ValidateSlice(text)) continue;
+            if (text.len > 128 * 1024) continue;
+            const tokens = try highlight_mod.passageTokens(a, analyzer, text, control) orelse continue;
+            var proof: PassageEvidence = .{ .arena = a, .tokens = tokens, .control = control };
+            if (!(proof.evaluate(filter) catch |err| switch (err) {
+                error.NoEvidence => continue,
+                else => return err,
+            })) continue;
+            const found = try highlight_mod.passageFragments(a, text, &proof.spans, options.max_fragments, options.fragment_size, control);
+            var fragments: std.ArrayListUnmanaged(types.HighlightFragment) = .empty;
+            var first_span: usize = 0;
+            for (found) |frag| {
+                var from = frag.offset;
+                var to = from + @as(u32, @intCast(frag.text.len));
+                // Never trim into evidence or mark a clipped match.
+                const spans = try a.alloc(types.HighlightSpan, frag.highlights.len);
+                var n: usize = 0;
+                while (first_span < proof.spans.items.len and proof.spans.items[first_span].start < from) first_span += 1;
+                for (proof.spans.items[first_span..]) |span| {
+                    if (span.end > to) break;
+                    if (span.start < span.end) {
+                        spans[n] = .{ .start = span.start, .end = span.end };
+                        n += 1;
+                    }
+                }
+                if (n == 0) continue;
+                // A stored offset alone does not establish that an edge
+                // word was clipped. Trim only cuts made by this window.
+                while (from > 0 and from < spans[0].start and !std.ascii.isWhitespace(text[from - 1])) from += 1;
+                while (from < spans[0].start and std.ascii.isWhitespace(text[from])) from += 1;
+                while (to < text.len and to > spans[n - 1].end and !std.ascii.isWhitespace(text[to])) to -= 1;
+                while (to > spans[n - 1].end and std.ascii.isWhitespace(text[to - 1])) to -= 1;
+                for (spans[0..n]) |*span| {
+                    span.start -= from;
+                    span.end -= from;
+                }
+                try fragments.append(a, .{ .text = @constCast(text[from..to]), .offset = from, .spans = spans[0..n] });
+            }
+            if (fragments.items.len > 0) chunk.highlights = try types.cloneHighlights(alloc, &.{.{ .field = @constCast("text"), .fragments = fragments.items }});
+        }
+    }
+}
+
+test "highlight grouped passage preserves phrase positions and UTF-8 byte offsets" {
+    const alloc = std.testing.allocator;
+    var chunks = [_]types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"red fox 🦊 red bird\"}") }};
+    defer types.freeHighlights(alloc, chunks[0].highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("p"), .chunk_hits = &chunks }};
+    const queries = [_]HighlightQuery{.{ .text_analysis = .{}, .runtime_schema = null, .query = .{ .phrase = .{ .field = "text", .terms = &.{ "red", "bird" } } } }};
+    try attachPassageHighlights(alloc, .{}, &queries, &hits, .none);
+    try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
+    const frag = chunks[0].highlights[0].fragments[0];
+    try std.testing.expectEqual(@as(usize, 1), frag.spans.len);
+    try std.testing.expectEqualStrings("red bird", frag.text[frag.spans[0].start..frag.spans[0].end]);
+}
+
 fn highlightUsesSchemaLessText(indexed: HighlightQuery) bool {
     if (indexed.selected_field != null) return true;
     return if (indexed.runtime_schema) |schema| !mapper_mod.runtimeHasSchemaDrivenText(schema) else true;
@@ -28478,7 +28807,7 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
     try std.testing.expectEqual(@as(u32, 391), resolveSearchWidth(10, 1.0, testIndexStats(50_000, 879, 128)));
 
     // The ramp is geometric on both sides of the balanced anchor, monotonic,
-    // and the balanced effort lands at the calibrated mid fraction (~50% of
+    // and the balanced effort lands at the calibrated mid fraction (~70% of
     // the leaf ceiling).
     const w03 = resolveSearchWidth(10, 0.3, testIndexStats(50_000, 879, 128));
     const w05 = resolveSearchWidth(10, default_balanced_search_effort, testIndexStats(50_000, 879, 128));
@@ -28499,6 +28828,12 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
 
     try std.testing.expectEqual(@as(usize, 6), resolveRerankFactor(0.0));
     try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(default_balanced_search_effort));
+    try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(0.55));
+    try std.testing.expectEqual(@as(usize, 10), resolveRerankFactor(0.60));
+    const large = testIndexStats(2_000_000, 17_591, 128);
+    const balanced = resolveSearchWidth(100, resolvedSearchEffort(null), large);
+    const intermediate = resolveSearchWidth(100, 0.55, large);
+    try std.testing.expect(balanced < intermediate and intermediate < resolveSearchWidth(100, 0.60, large));
     try std.testing.expectEqual(@as(usize, 12), resolveRerankFactor(1.0));
 }
 
@@ -44330,4 +44665,47 @@ test "optional numeric range cold and warm measurement" {
     std.mem.sort(u64, planning[1..], {}, std.sort.asc(u64));
     std.mem.sort(u64, filtering[1..], {}, std.sort.asc(u64));
     std.debug.print("optional numeric range rows={d} fields={d} build_ns={d} wide_fields={d} wide_build_ns={d} cold_planning_ns={d} cold_filtering_ns={d} warm_median_planning_ns={d} warm_median_filtering_ns={d}\n", .{ row_count, field_count, build_ns, wide_field_count, wide_build_ns, cold_planning_ns, cold_filtering_ns, (planning[5] + planning[6]) / 2, (filtering[5] + filtering[6]) / 2 });
+}
+
+test "highlight grouped passage rolls back failed Boolean branches and trims partial words" {
+    const a = std.testing.allocator;
+    const term = query_mod.Filter{ .term = .{ .field = "text", .term = "red" } };
+    const prefix = query_mod.Filter{ .prefix = .{ .field = "text", .prefix = "bir" } };
+    const rejected = query_mod.Filter{ .bool_filter = .{ .must = &.{term}, .should = &.{}, .must_not = &.{prefix} } };
+    const empty = query_mod.Filter{ .bool_filter = .{ .must = &.{}, .should = &.{}, .must_not = &.{} } };
+    const stopped = query_mod.Filter{ .bool_filter = .{ .must = &.{ term, empty }, .should = &.{}, .must_not = &.{} } };
+    const input = "incomplete red bird tomorrow";
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var proof: PassageEvidence = .{ .arena = scratch, .tokens = try analysis_mod.default_analyzer.analyzeWithSourceOffsets(scratch, input), .control = .none };
+    try std.testing.expect(try proof.evaluate(.{ .bool_filter = .{ .must = &.{}, .should = &.{ rejected, stopped, prefix }, .must_not = &.{} } }));
+    try std.testing.expectEqual(@as(usize, 1), proof.spans.items.len);
+    try std.testing.expectEqualStrings("bird", input[proof.spans.items[0].start..proof.spans.items[0].end]);
+    var chunks = [_]types.ChunkHit{.{ .id = @constCast("c"), .stored_data = @constCast("{\"text\":\"incomplete red bird tomorrow\"}") }};
+    defer types.freeHighlights(a, chunks[0].highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("p"), .chunk_hits = &chunks }};
+    const queries = [_]HighlightQuery{.{ .text_analysis = .{}, .runtime_schema = null, .query = .{ .match = .{ .field = "text", .text = "bird" } } }};
+    try attachPassageHighlights(a, .{ .fragment_size = 16 }, &queries, &hits, .none);
+    try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
+    try std.testing.expectEqualStrings("red bird", chunks[0].highlights[0].fragments[0].text);
+}
+
+test "highlight grouped passage resolves producer text, scalar assets and complete edge words" {
+    const a = std.testing.allocator;
+    var chunks = [_]types.ChunkHit{
+        .{ .id = @constCast("chunk"), .artifact_ref = .{ .document_id = @constCast("d"), .name = @constCast("p"), .kind = .chunk }, .stored_data = @constCast("{\"_source_field\":\"body\",\"body\":\"red bird flying\",\"_start_offset\":20,\"_end_offset\":35}") },
+        .{ .id = @constCast("asset"), .stored_data = @constCast("red bird flying") },
+        .{ .id = @constCast("scalar"), .stored_data = @constCast("\"red bird flying\"") },
+    };
+    defer for (&chunks) |chunk| types.freeHighlights(a, chunk.highlights);
+    var hits = [_]types.SearchHit{.{ .id = @constCast("doc"), .chunk_hits = &chunks }};
+    const queries = [_]HighlightQuery{.{ .text_analysis = .{}, .runtime_schema = null, .query = .{ .match = .{ .field = "text", .text = "bird" } } }};
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, attachPassageHighlights(a, .{}, &queries, &hits, types.CancellationToken.fromAtomic(&cancelled)));
+    try attachPassageHighlights(a, .{}, &queries, &hits, .none);
+    for (chunks) |chunk| {
+        try std.testing.expectEqual(@as(usize, 1), chunk.highlights.len);
+        try std.testing.expectEqualStrings("red bird flying", chunk.highlights[0].fragments[0].text);
+    }
 }

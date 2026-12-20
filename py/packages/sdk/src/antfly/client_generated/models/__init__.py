@@ -389,6 +389,7 @@ from .doc_id_query import DocIdQuery
 from .document_artifact_child_range import DocumentArtifactChildRange
 from .document_artifact_manifest import DocumentArtifactManifest
 from .document_artifact_manifest_list import DocumentArtifactManifestList
+from .document_artifact_manifest_quality_counts_type_0 import DocumentArtifactManifestQualityCountsType0
 from .document_artifact_manifest_resolution import DocumentArtifactManifestResolution
 from .document_artifact_manifest_resolution_entities_item import DocumentArtifactManifestResolutionEntitiesItem
 from .document_artifact_manifest_resolution_entities_item_doc_ref import (
@@ -400,9 +401,13 @@ from .document_artifact_publication_failed_error_error import DocumentArtifactPu
 from .document_artifact_reprocess_failure import DocumentArtifactReprocessFailure
 from .document_artifact_reprocess_job import DocumentArtifactReprocessJob
 from .document_artifact_reprocess_job_phase import DocumentArtifactReprocessJobPhase
+from .document_artifact_reprocess_job_reasons_item import DocumentArtifactReprocessJobReasonsItem
 from .document_artifact_reprocess_job_reprocess_status import DocumentArtifactReprocessJobReprocessStatus
 from .document_artifact_reprocess_job_selection import DocumentArtifactReprocessJobSelection
 from .document_artifact_reprocess_job_start_request import DocumentArtifactReprocessJobStartRequest
+from .document_artifact_reprocess_job_start_request_reasons_item import (
+    DocumentArtifactReprocessJobStartRequestReasonsItem,
+)
 from .document_artifact_reprocess_job_start_request_selection import DocumentArtifactReprocessJobStartRequestSelection
 from .document_artifact_reprocess_response import DocumentArtifactReprocessResponse
 from .document_artifact_reprocess_response_reprocess import DocumentArtifactReprocessResponseReprocess
@@ -416,18 +421,27 @@ from .document_artifact_reprocess_worker import DocumentArtifactReprocessWorker
 from .document_artifact_retry_backlog import DocumentArtifactRetryBacklog
 from .document_artifact_retry_backlog_admission_blocked_by import DocumentArtifactRetryBacklogAdmissionBlockedBy
 from .document_artifact_table_reprocess_request import DocumentArtifactTableReprocessRequest
+from .document_artifact_table_reprocess_request_reasons_item import DocumentArtifactTableReprocessRequestReasonsItem
 from .document_artifact_table_reprocess_request_selection import DocumentArtifactTableReprocessRequestSelection
 from .document_artifact_table_reprocess_response import DocumentArtifactTableReprocessResponse
 from .document_artifact_table_reprocess_response_reprocess import DocumentArtifactTableReprocessResponseReprocess
 from .document_artifact_table_reprocess_response_reprocess_status import (
     DocumentArtifactTableReprocessResponseReprocessStatus,
 )
+from .document_artifact_table_reprocess_response_review_preview_type_0 import (
+    DocumentArtifactTableReprocessResponseReviewPreviewType0,
+)
+from .document_extraction_captioning_config import DocumentExtractionCaptioningConfig
+from .document_extraction_captioning_config_granularity import DocumentExtractionCaptioningConfigGranularity
+from .document_extraction_captioning_config_regions_item import DocumentExtractionCaptioningConfigRegionsItem
+from .document_extraction_captioning_config_selection import DocumentExtractionCaptioningConfigSelection
 from .document_extraction_config import DocumentExtractionConfig
 from .document_extraction_config_checksum_algorithm import DocumentExtractionConfigChecksumAlgorithm
 from .document_extraction_config_route_preset import DocumentExtractionConfigRoutePreset
 from .document_extraction_native_text_config import DocumentExtractionNativeTextConfig
 from .document_extraction_native_text_config_policy import DocumentExtractionNativeTextConfigPolicy
 from .document_extraction_ocr_config import DocumentExtractionOcrConfig
+from .document_extraction_ocr_config_caption_format import DocumentExtractionOcrConfigCaptionFormat
 from .document_extraction_ocr_config_mode import DocumentExtractionOcrConfigMode
 from .document_extraction_reader_config import DocumentExtractionReaderConfig
 from .document_extraction_reader_config_provider import DocumentExtractionReaderConfigProvider
@@ -1078,6 +1092,7 @@ from .hierarchy_group_by_field import HierarchyGroupByField
 from .hierarchy_group_by_level import HierarchyGroupByLevel
 from .hierarchy_match_context import HierarchyMatchContext
 from .hierarchy_match_hit import HierarchyMatchHit
+from .hierarchy_match_hit_highlights import HierarchyMatchHitHighlights
 from .hierarchy_match_hit_source import HierarchyMatchHitSource
 from .hierarchy_matches import HierarchyMatches
 from .hierarchy_projection import HierarchyProjection
@@ -3327,6 +3342,7 @@ __all__ = (
     "DocumentArtifactChildRange",
     "DocumentArtifactManifest",
     "DocumentArtifactManifestList",
+    "DocumentArtifactManifestQualityCountsType0",
     "DocumentArtifactManifestResolution",
     "DocumentArtifactManifestResolutionEntitiesItem",
     "DocumentArtifactManifestResolutionEntitiesItemDocRef",
@@ -3336,9 +3352,11 @@ __all__ = (
     "DocumentArtifactReprocessFailure",
     "DocumentArtifactReprocessJob",
     "DocumentArtifactReprocessJobPhase",
+    "DocumentArtifactReprocessJobReasonsItem",
     "DocumentArtifactReprocessJobReprocessStatus",
     "DocumentArtifactReprocessJobSelection",
     "DocumentArtifactReprocessJobStartRequest",
+    "DocumentArtifactReprocessJobStartRequestReasonsItem",
     "DocumentArtifactReprocessJobStartRequestSelection",
     "DocumentArtifactReprocessResponse",
     "DocumentArtifactReprocessResponseReprocess",
@@ -3352,16 +3370,23 @@ __all__ = (
     "DocumentArtifactRetryBacklog",
     "DocumentArtifactRetryBacklogAdmissionBlockedBy",
     "DocumentArtifactTableReprocessRequest",
+    "DocumentArtifactTableReprocessRequestReasonsItem",
     "DocumentArtifactTableReprocessRequestSelection",
     "DocumentArtifactTableReprocessResponse",
     "DocumentArtifactTableReprocessResponseReprocess",
     "DocumentArtifactTableReprocessResponseReprocessStatus",
+    "DocumentArtifactTableReprocessResponseReviewPreviewType0",
+    "DocumentExtractionCaptioningConfig",
+    "DocumentExtractionCaptioningConfigGranularity",
+    "DocumentExtractionCaptioningConfigRegionsItem",
+    "DocumentExtractionCaptioningConfigSelection",
     "DocumentExtractionConfig",
     "DocumentExtractionConfigChecksumAlgorithm",
     "DocumentExtractionConfigRoutePreset",
     "DocumentExtractionNativeTextConfig",
     "DocumentExtractionNativeTextConfigPolicy",
     "DocumentExtractionOcrConfig",
+    "DocumentExtractionOcrConfigCaptionFormat",
     "DocumentExtractionOcrConfigMode",
     "DocumentExtractionReaderConfig",
     "DocumentExtractionReaderConfigProvider",
@@ -4007,6 +4032,7 @@ __all__ = (
     "HierarchyMatchContext",
     "HierarchyMatches",
     "HierarchyMatchHit",
+    "HierarchyMatchHitHighlights",
     "HierarchyMatchHitSource",
     "HierarchyProjection",
     "HighlightFragment",

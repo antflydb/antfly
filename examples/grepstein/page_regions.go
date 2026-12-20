@@ -1,0 +1,215 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"unicode/utf8"
+)
+
+type pageRegion struct {
+	BBox [4]float64 `json:"bbox"`
+}
+
+type pageRegionsList []pageRegion
+
+// The outer JSON decoder validates the complete value. Decode only the
+// visible prefix so dense pages cannot expand into unbounded Go slices.
+func (regions *pageRegionsList) UnmarshalJSON(raw []byte) error {
+	if bytes.Equal(raw, []byte("null")) {
+		*regions = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return errors.New("invalid text regions")
+	}
+	*regions = nil
+	for len(*regions) < 128 && dec.More() {
+		var region pageRegion
+		if err := dec.Decode(&region); err != nil {
+			return err
+		}
+		*regions = append(*regions, region)
+	}
+	return nil
+}
+
+type pageGeometry struct {
+	Method  string          `json:"method"`
+	Page    int             `json:"page_number"`
+	Box     [4]float64      `json:"page_bbox"`
+	Regions pageRegionsList `json:"text_regions"`
+}
+
+// Fetch coordinates only for the opened page. The first query skips preceding
+// units using a lightweight projection and the native opaque position cursor.
+func (c explorerCollection) pageRegions(client *http.Client) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		q := r.URL.Query()
+		id, version := q.Get("id"), q.Get("version")
+		page, err := strconv.Atoi(q.Get("page"))
+		if err != nil || page < 1 || len(id) > 1024 || id == "" || id == "." || id == ".." || !utf8.ValidString(id) || !reviewVersion.MatchString(version) {
+			http.Error(w, "Invalid page", 400)
+			return
+		}
+		conflict := func() { http.Error(w, "Page changed or unavailable", 409) }
+		failed := func() { http.Error(w, "Page lookup failed", 502) }
+		source := func() (int, string, bool) {
+			var h http.Header
+			raw, err := corpusRequestHeaders(r.Context(), client, "GET", c.tableURL+"/documents/"+url.PathEscape(id)+"?fields=version,metadata,mime_type", nil, nil, &h)
+			var doc reviewSource
+			rev := h.Get("X-Antfly-Version")
+			var upstream *corpusHTTPError
+			if errors.As(err, &upstream) && upstream.StatusCode == 404 {
+				conflict()
+				return 0, "", false
+			}
+			revision, parseErr := strconv.ParseUint(rev, 10, 64)
+			if err != nil || json.Unmarshal(raw, &doc) != nil || parseErr != nil || revision == 0 {
+				failed()
+				return 0, "", false
+			}
+			if doc.Version != version {
+				conflict()
+				return 0, "", false
+			}
+			first, ok := doc.window(page)
+			if !ok || page-first >= 100 {
+				conflict()
+				return 0, "", false
+			}
+			return page - first + 1, rev, true
+		}
+		local, rev, ok := source()
+		if !ok {
+			return
+		}
+		children := map[string]any{"level": "unit", "parent": map[string]string{"level": "source", "id": id}}
+		admin := iapActor(r.Context()) != ""
+		if c.Profile == "captions" {
+			p, err := visualPipeline(c.TextIndex)
+			if err != nil {
+				failed()
+				return
+			}
+			children["artifact"] = p.units
+		} else if suffix := q.Get("pipeline"); admin && (suffix == "v1" || suffix == "v2") {
+			p, _ := selectPipeline(suffix)
+			children["artifact"] = p.units
+		} else if v2, _ := selectPipeline("v2"); c.TextIndex == v2.text {
+			children["artifact"] = v2.units
+		} else if c.TextIndex == "" || c.TextIndex == corpusTextIndex {
+			children["artifact"] = corpusUnits
+		} else {
+			children["index_alias"] = c.TextIndex
+		}
+		body := map[string]any{"hierarchy": map[string]any{"children": children}, "order_by": []map[string]string{{"field": "_hierarchy.position"}}}
+		for _, n := range []int{local - 1, 1} {
+			if n == 0 {
+				continue
+			}
+			_, skipDone := body["search_after"]
+			skip := local > 1 && !skipDone
+			body["limit"] = n
+			body["fields"] = []string{"provenance.page_number", "provenance.page_bbox", "provenance.text_regions", "provenance.method"}
+			if admin {
+				body["fields"] = append(body["fields"].([]string), "text")
+			}
+			if skip {
+				body["fields"] = []string{"unit_id"}
+			}
+			raw, err := corpusRequestHeaders(r.Context(), client, "POST", c.tableURL+"/query", body, http.Header{"Prefer": {"retained-snapshot"}}, nil)
+			var res struct {
+				Errors    json.RawMessage
+				Responses []struct {
+					Status   int
+					Error    json.RawMessage
+					Snapshot string `json:"remote_snapshot"`
+					Hits     struct {
+						Hits []struct {
+							Hierarchy struct{ Artifact struct{ Name string } }
+							Sort      []string `json:"_sort"`
+							Source    struct {
+								Text     string
+								Geometry pageGeometry `json:"provenance"`
+							} `json:"_source"`
+						}
+					}
+				}
+			}
+			if err != nil || json.Unmarshal(raw, &res) != nil || hasQueryErrors(res.Errors) || len(res.Responses) != 1 {
+				failed()
+				return
+			}
+			group := res.Responses[0]
+			if group.Status != 200 || (len(group.Error) > 0 && string(group.Error) != "null") {
+				failed()
+				return
+			}
+			if len(group.Hits.Hits) != n || (body["remote_snapshot"] != nil && body["remote_snapshot"] != group.Snapshot) {
+				conflict()
+				return
+			}
+			hit := group.Hits.Hits[n-1]
+			if skip {
+				if len(hit.Sort) != 2 || (c.Profile == "captions" && group.Snapshot == "") {
+					conflict()
+					return
+				}
+				body["search_after"] = hit.Sort
+				if group.Snapshot != "" {
+					body["remote_snapshot"] = group.Snapshot
+				}
+				continue
+			}
+			geometry := hit.Source.Geometry
+			current, v, ok := source()
+			if !ok {
+				return
+			}
+			if current != local || v != rev || geometry.Page != local {
+				conflict()
+				return
+			}
+			if expected := q.Get("artifact"); expected != "" && expected != hit.Hierarchy.Artifact.Name {
+				conflict()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			out := map[string]any{"box": geometry.Box, "regions": geometry.Regions}
+			if c.Profile == "captions" {
+				if children["artifact"] != hit.Hierarchy.Artifact.Name || !captionMethod(geometry.Method) {
+					conflict()
+					return
+				}
+				out["generated"] = true
+				out["method"] = geometry.Method
+			}
+			if admin {
+				out["text"] = hit.Source.Text
+			}
+			json.NewEncoder(w).Encode(out)
+			return
+		}
+	}
+}

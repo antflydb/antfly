@@ -281,6 +281,8 @@ components:
           description: Strip HTML markup from HTML sources before storing their text.
         native_text:
           $ref: '#/components/schemas/DocumentExtractionNativeTextConfig'
+        captioning:
+          $ref: '#/components/schemas/DocumentExtractionCaptioningConfig'
         ocr:
           $ref: '#/components/schemas/DocumentExtractionOcrConfig'
         transcription:
@@ -372,6 +374,60 @@ components:
             - type: array
               items:
                 type: string
+    DocumentExtractionCaptioningConfig:
+      type: object
+      description: |-
+        Independent generated visual evidence for PDF pages. Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each artifact independently after creation.
+      x-antfly-exactly-one-of: [reader, generator]
+      properties:
+        reader:
+          $ref: '#/components/schemas/DocumentExtractionReaderConfig'
+        generator:
+          $ref: '../shared/generating.yaml#/components/schemas/GeneratorConfig'
+        granularity:
+          type: string
+          enum: [auto, region, page]
+          description: Auto uses reader grounding or whole-page generation. Region requires grounded output.
+        selection:
+          type: string
+          enum: [auto, all, explicit]
+          description: Auto checks visual eligibility. Explicit reads only the supplied one-based pages or pages with selected regions.
+        pages:
+          type: array
+          minItems: 1
+          maxItems: 4096
+          items:
+            type: integer
+            minimum: 1
+          description: Strictly increasing page numbers for explicit selection.
+        regions:
+          type: array
+          minItems: 1
+          maxItems: 256
+          description: For explicit grounded selection instead of pages. Run once per selected page and retain only boxes contained within one of its selected regions.
+          items:
+            type: object
+            required: [page, bbox]
+            properties:
+              page:
+                type: integer
+                minimum: 1
+              bbox:
+                type: array
+                description: Left, top, right, bottom in displayed image coordinates normalized to 0–1000.
+                minItems: 4
+                maxItems: 4
+                items:
+                  type: integer
+                  minimum: 0
+                  maximum: 1000
+        revision:
+          type: string
+          description: Operator-declared immutable revision for external deployments.
+        render:
+          $ref: '#/components/schemas/DocumentExtractionRenderConfig'
+        execution:
+          $ref: '#/components/schemas/ExecutionPolicy'
     DocumentExtractionOcrConfig:
       type: object
       description: |-
@@ -384,9 +440,17 @@ components:
           $ref: '../shared/generating.yaml#/components/schemas/GeneratorConfig'
         mode:
           type: string
-          enum: [auto, always]
+          enum: [auto, always, visual_descriptions]
           default: auto
-          description: "`auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page."
+          description: "`auto` reads PDF pages whose native text fails `native_text.quality`, and images. `always` reads every page. `visual_descriptions` produces only generated visual descriptions in a separate PDF-only artifact. Requires explicit_only routing and an image-capable reader or generator. Omit prompt and OCR recovery options."
+        caption_format:
+          type: string
+          enum: [grounding, regions, page]
+          description: Visual descriptions only. Reader-native grounding (reader default), prompted image blocks (generator default), or a prompted whole-page caption without inferred object coordinates.
+        caption_revision:
+          type: string
+          pattern: '^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$'
+          description: Operator-declared revision of an external vision deployment. Required for external captions. Antfly models use the immutable model reference instead.
         prompt:
           type: string
           description: Overrides the OCR prompt. Omit it to let the reader run its own OCR task. Apple readers reject prompts.

@@ -16,19 +16,22 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T) {
-	for _, problem := range []string{"", "embedded_only", "ocr_failed", "unknown_ocr", "stale_artifact", "stale_source", "missing_page", "unqualified_source", "pending", "unverified", "superseded", "published", "premature", "failed_reprocess", "in_progress", "last_error", "unknown_raw_ocr", "missing_manifest", "incomplete", "retryable_incomplete", "unknown_completion", "invalid_completion", "units_index_pending"} {
+	for _, problem := range []string{"", "changed_manifest", "failed_child", "publication_failed", "duplicate_page", "missing_published", "publication_changed", "embedded_only", "ocr_failed", "unknown_ocr", "stale_artifact", "stale_source", "missing_page", "unqualified_source", "pending", "unverified", "superseded", "published", "premature", "failed_reprocess", "in_progress", "last_error", "unknown_raw_ocr", "missing_manifest", "incomplete", "retryable_incomplete", "unknown_completion", "invalid_completion", "units_index_pending"} {
 		t.Run(problem, func(t *testing.T) {
 			state := t.TempDir()
 			hash := strings.Repeat("a", 64)
@@ -37,13 +40,15 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 			if problem == "unqualified_source" {
 				source = "s3://originals/objects/sha256/" + hash + ".pdf"
 			}
-			record := corpusRecord{ID: "source:1", Document: map[string]any{"url": source, "version": version, "metadata": map[string]any{"page_start": 1, "page_end": 2}}}
+			record := corpusRecord{ID: "source:1", Document: map[string]any{"url": source, "version": version, "metadata": map[string]any{"page_start": 1.0, "page_end": 2.0}}}
 			raw, _ := json.Marshal(record)
 			raw = append(raw, '\n')
 			os.WriteFile(filepath.Join(state, "published.ndjson"), raw, 0600)
 			digest := fmt.Sprintf("%x", sha256.Sum256(raw))
 			atomicCorpusJSON(filepath.Join(state, "publication.json"), map[string]any{"sha256": digest, "records": 1})
 			atomicCorpusJSON(filepath.Join(state, "sources.json"), corpusConfig{Profile: "pdf"})
+			var changed atomic.Bool
+			var manifests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.Contains(r.URL.Path, "/indexes/"):
@@ -52,8 +57,28 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 						return
 					}
 					fmt.Fprint(w, `{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
+				case strings.HasSuffix(r.URL.Path, "/query"):
+					if problem == "publication_failed" {
+						http.Error(w, `{"code":"document_artifact_publication_failed","message":"private"}`, 409)
+						return
+					}
+					if problem == "failed_child" {
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"","provenance":{"source_url":"%s","page_number":1}}},{"_id":"2","_source":{"text":"","provenance":{"source_url":"%s","page_number":2,"extraction_status":"failed_ocr"}}}]}}]}`, source, source)
+						return
+					}
+					pages := []int{1, 2}
+					if problem == "duplicate_page" {
+						pages[1] = 1
+					}
+					if problem == "missing_published" {
+						pages = pages[:1]
+					}
+					servePDFUnits(w, source, pages)
 				case strings.Contains(r.URL.Path, "/artifacts/"):
 					artifact := map[string]any{"source_url": source, "generation": 1, "unit_count": 2, "ocr_attempted_count": 2, "ocr_failed_count": 0, "route_type": "pdf", "merge_status": "converged"}
+					if manifests.Add(1) > 1 && problem == "publication_changed" {
+						artifact["generation"] = 2
+					}
 					switch problem {
 					case "pending", "unverified", "superseded", "published":
 						artifact["reprocess"] = map[string]any{"status": problem, "requested_generation": 1}
@@ -105,13 +130,19 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 					encoded, _ := json.Marshal(manifest)
 					if problem != "missing_manifest" {
 						artifact["manifest_json"] = string(encoded)
+						if problem == "changed_manifest" && manifests.Load() > 1 {
+							artifact["manifest_json"] = "{}"
+						}
 					}
 					if r.URL.Query().Get("detail") != "raw" {
 						t.Error("qualification must request raw OCR evidence")
 					}
 					json.NewEncoder(w).Encode(artifact)
 				default:
-					doc := map[string]any{"url": source, "version": version}
+					doc := map[string]any{"url": source, "version": version, "metadata": record.Document["metadata"]}
+					if changed.Load() && strings.Contains(r.URL.Query().Get("fields"), "ocr_reviews.") && changed.CompareAndSwap(true, false) {
+						doc["ocr_reviews"] = map[string]any{"v" + reviewHash([]byte(version)): map[string]any{"p1": map[string]any{"text": "reviewed", "location": map[string]any{"source_version": version, "original_page": 1}}}}
+					}
 					if problem == "stale_source" {
 						doc["version"] = "new-version"
 					}
@@ -119,7 +150,44 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 				}
 			}))
 			defer server.Close()
+			if problem == "" || problem == "failed_child" {
+				record.Document["original_url"] = source
+				base := filepath.Join(state, "record")
+				profile, _ := processingProfile("pdf")
+				err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base)
+				_, stat := os.Stat(base + ".json")
+				if (err == nil) != (problem == "") || (stat == nil) != (problem == "") {
+					t.Fatal(err, stat)
+				}
+				if problem == "" {
+					visual, _ := selectPipeline("captions_v1")
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", captionProfile(), visual, record, base); err == nil {
+						t.Fatal("reused cached rows without validating the caption producer")
+					}
+					if err := os.WriteFile(base+".jsonl", []byte("truncated"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base); err != nil {
+						t.Fatal(err)
+					}
+					changed.Store(true)
+					if err := exportRecord(t.Context(), server.Client(), server.URL+"/tables/corpus", profile, originalPipeline, record, base+"-changing"); err == nil || !strings.Contains(err.Error(), "published reviews changed") {
+						t.Fatal(err)
+					}
+					raw, err := os.ReadFile(base + ".jsonl")
+					if err != nil || strings.Contains(string(raw), "gs://") || !strings.Contains(string(raw), `"page":2`) {
+						t.Fatal(err, string(raw))
+					}
+				}
+				q, err := inspectPipeline(t.Context(), server.Client(), server.URL+"/tables/corpus", state, 2, originalPipeline, false, true)
+				if problem == "failed_child" && (err != nil || q.Unverified != 1 || q.Complete) {
+					t.Fatal(q, err)
+				}
+			}
 			q, err := qualifyCorpus(server.Client(), server.URL+"/tables/corpus", state)
+			if problem == "publication_failed" && (err == nil || !strings.Contains(err.Error(), "document_artifact_publication_failed") || strings.Contains(err.Error(), "private")) {
+				t.Fatal(err)
+			}
 			if problem == "ocr_failed" && (err == nil || !strings.Contains(err.Error(), "ReadOutputTruncated on page 2") || strings.Contains(err.Error(), "private")) {
 				t.Fatalf("missing or unsafe page diagnostic: %v", err)
 			}
@@ -142,7 +210,7 @@ func TestExtractionQualificationDoesNotEquateServingWithOCRCoverage(t *testing.T
 }
 
 func TestOCRFailureGuidance(t *testing.T) {
-	for outcome, want := range map[string]string{"missing_reference": "retained text", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "ReadOutputTruncated": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
+	for outcome, want := range map[string]string{"missing_reference": "retained text", "footer_echo": "repeated the footer", "generated_description": "described a figure", "reference_mismatch": "retained text", "partial": "retained text", "output_limit": "smaller crops", "ReadOutputTruncated": "smaller crops", "unsupported_geometry": "rotation", "unpinned_reader": "Pin", "private": "reader limit"} {
 		f := ocrFailure{Code: "ReadOutputTruncated", Message: "private; region_recovery=" + outcome + "; region_calls=2"}
 		if got := f.guidance(); !strings.Contains(got, want) || strings.Contains(got, "private") {
 			t.Fatalf("bad recovery guidance %q", got)
@@ -151,7 +219,7 @@ func TestOCRFailureGuidance(t *testing.T) {
 	if got := (ocrFailure{Message: "pdf_ocr failed: PdfRenderTimeout; private"}).guidance(); !strings.Contains(got, "PdfRenderTimeout") || strings.Contains(got, "private") {
 		t.Fatalf("missing legacy PDF guidance %q", got)
 	}
-	for _, code := range []string{"DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
+	for _, code := range []string{"InvalidReadResultCount", "DocumentUnresolved", "ReadOutputTruncated", "PdfRenderTimeout", "RenderWorkerMemoryLimitExceeded", "RenderedPageOutputTooLarge"} {
 		f := ocrFailure{Code: code, Message: "ocr_text failed: Other; private"}
 		if got := f.guidance(); !strings.Contains(got, code) || strings.Contains(got, "private") {
 			t.Fatalf("unexpected guidance %q", got)
@@ -161,5 +229,218 @@ func TestOCRFailureGuidance(t *testing.T) {
 		if got := (ocrFailure{Message: message}).guidance(); got != "" {
 			t.Fatalf("misclassified %q", message)
 		}
+	}
+}
+
+func servePDFUnits(w http.ResponseWriter, source string, pages []int) {
+	name, _, _ := strings.Cut(source, "?")
+	digest := strings.TrimSuffix(filepath.Base(name), ".pdf")
+	hits := []any{}
+	for _, n := range pages {
+		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"method": "pdf_text", "ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_no_text", "source_url": source, "source_sha256": digest, "page_number": n}}})
+	}
+	json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
+}
+func TestPublicationConflict(t *testing.T) {
+	inner := `{"code":"document_artifact_publication_failed"}`
+	wrapper, _ := json.Marshal(map[string]string{"error": inner})
+	hosted, _ := json.Marshal(map[string]string{"detail": string(wrapper)})
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   bool
+	}{{409, string(hosted), true}, {409, inner, true}, {500, inner, false}, {409, `{"message":"document_artifact_publication_failed"}`, false}} {
+		if publicationFailed(&corpusHTTPError{StatusCode: tc.status, Body: []byte(tc.body)}) != tc.want {
+			t.Error(tc)
+		}
+	}
+}
+
+func TestPDFUnitContinuation(t *testing.T) {
+	for _, tc := range []string{"exact", "extra", "changed", "missing", "partial", "unretained", "live"} {
+		t.Run(tc, func(t *testing.T) {
+			expected := 100
+			if tc == "extra" {
+				expected++
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				hits := []any{}
+				snapshot := "a"
+				if tc == "unretained" {
+					snapshot = ""
+				}
+				group := map[string]any{"status": 200, "live_read": tc == "live"}
+				first, last := 1, 100
+				if body["search_after"] != nil {
+					if fmt.Sprint(body["search_after"]) != "[100 last]" || body["remote_snapshot"] != "a" {
+						t.Error("lost continuation")
+					}
+					first, last = 101, expected
+					switch tc {
+					case "changed":
+						snapshot = "b"
+					case "missing":
+						hits = nil
+					case "partial":
+						group["errors"] = []string{"partial"}
+					}
+				}
+				for n := first; n <= last; n++ {
+					hits = append(hits, map[string]any{"_id": fmt.Sprint(n), "_sort": []string{fmt.Sprint(n), "last"}, "_source": map[string]any{"provenance": map[string]any{"source_url": "source", "page_number": n}}})
+				}
+				group["hits"] = map[string]any{"hits": hits}
+				group["remote_snapshot"] = snapshot
+				json.NewEncoder(w).Encode(map[string]any{"responses": []any{group}})
+			}))
+			defer server.Close()
+			_, err := qualifyMediaUnits(context.Background(), server.Client(), server.URL, "doc", "source", expected, corpusProfile{Evidence: pdfPageEvidence})
+			if (err == nil) != (tc == "exact" || tc == "extra") {
+				t.Fatalf("unexpected continuation result %v", err)
+			}
+		})
+	}
+}
+
+func TestExportUnitProjection(t *testing.T) {
+	for _, tc := range []string{"missing", "blank"} {
+		t.Run(tc, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body struct{ Limit int }
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+					return
+				}
+				switch body.Limit {
+				case 100:
+					w.WriteHeader(413)
+				case 50:
+					fmt.Fprint(w, `{"responses":[{"status":413}]}`)
+				case 25:
+					if tc == "blank" {
+						servePDFUnits(w, "source", []int{1})
+						return
+					}
+					fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"provenance":{"source_url":"source","page_number":1}}}]}}]}`)
+				default:
+					t.Errorf("unexpected limit %d", body.Limit)
+				}
+			}))
+			defer server.Close()
+			out := recordExport{enc: json.NewEncoder(io.Discard), generation: 1, first: 1}
+			_, err := walkQualifiedUnits(t.Context(), server.Client(), server.URL, "doc", "source", 1, corpusProfile{Evidence: pdfPageEvidence}, corpusUnits, &out, -1, true)
+			if tc == "blank" && err != nil || tc == "missing" && (err == nil || !strings.Contains(err.Error(), "missing unit text")) {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestPartialPublicationRequiresExactNativeEvidence(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	source := "gs://originals/objects/sha256/" + digest + ".pdf?generation=123"
+	id := "doj-01:EFTA00000528.pdf:p0000001"
+	record := corpusRecord{ID: id, unitsArtifact: "document_units_v2", Document: map[string]any{"url": source, "version": digest + ":123", "metadata": map[string]any{"page_start": 1.0, "page_end": 1.0}}}
+	one, zero := 1, 0
+	m := ocrInventory{Name: record.unitsArtifact, URL: source, ID: id, Generation: 9, Fingerprint: "f", Count: 1, PDFDigest: digest, Route: "pdf", Failed: &one, Attempted: &one, Incomplete: &one, Retryable: &zero, Pages: []int{1}}
+	raw := func() []byte {
+		manifest, _ := json.Marshal(m)
+		b, _ := json.Marshal(ocrSnapshot{ID: id, Name: record.unitsArtifact, URL: source, Fingerprint: "f", Generation: 9, Count: 1, Merge: "converged", Raw: string(manifest)})
+		return b
+	}
+	if validateCandidatePDF(raw(), record) == nil {
+		t.Fatal("strict publication accepted incomplete OCR")
+	}
+	var pages []int
+	if err := validatePDFCoverage(raw(), record, true, &pages); err != nil || len(pages) != 1 {
+		t.Fatal(pages, err)
+	}
+	for _, problem := range []string{"", "mismatch", "empty", "wrong_count", "missing_stamp", "missing_use", "generated", "pending", "unexpected", "stale", "completed_visual", "completed_count"} {
+		t.Run(problem, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				used := "false"
+				if problem == "missing_use" {
+					used = "null"
+				}
+				status, method, text, sha := "failed_ocr", "pdf_text", "EFTA00000528", digest
+				switch problem {
+				case "completed_visual":
+					status, method = "completed", "visual_description"
+				case "completed_count", "mismatch":
+					status = "completed"
+				case "empty":
+					text = ""
+				case "missing_stamp":
+					text = "other"
+				case "generated":
+					method = "visual_description"
+				case "pending":
+					status = "pending_ocr"
+				case "stale":
+					sha = strings.Repeat("b", 64)
+				}
+				fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":%q,"provenance":{"method":%q,"source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":%s,"extraction_status":%q}}}]}}]}`, text, method, source, sha, used, status)
+			}))
+			defer server.Close()
+			failed := pages
+			if problem == "unexpected" || strings.HasPrefix(problem, "completed_") {
+				failed = nil
+			}
+			expected := 1
+			if problem == "wrong_count" || problem == "completed_count" {
+				expected = 0
+			}
+			_, err := checkPublishedUnits(t.Context(), server.Client(), server.URL, id, source, 1, corpusProfile{Evidence: pdfPageEvidence}, record.unitsArtifact, nil, expected, true, failed)
+			if (err == nil) != (problem == "") {
+				t.Fatalf("unexpected qualification result %v", err)
+			}
+		})
+	}
+	m.Retryable = &one
+	if validatePDFCoverage(raw(), record, true, &pages) == nil {
+		t.Fatal("accepted a retryable failure")
+	}
+	m.Retryable = &zero
+	m.PDFDigest = strings.Repeat("b", 64)
+	if validatePDFCoverage(raw(), record, true, &pages) == nil {
+		t.Fatal("accepted changed digest")
+	}
+}
+
+func TestServingCoverageRequiresBothPublishedIndexes(t *testing.T) {
+	good := `{"milestones":{"queryable":{"reached":true}},"incarnation":"a","target_revision":2,"published_revision":2}`
+	for _, tc := range []struct{ key, change, want string }{
+		{"", "", "partial"},
+		{`"queryable":{"reached":true}},"incarnation":"a","target_revision":2`, `"queryable":{"reached":true},"complete":{"reached":true}},"incarnation":"a","target_revision":3`, "unknown"},
+		{`"published_revision":2`, `"published_revision":1`, "unknown"},
+		{`"incarnation":"a"`, `"incarnation":""`, "unknown"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				p, _ := selectPipeline("v2")
+				source, shard := p.chunks, good
+				switch r.URL.Path {
+				case "/index-aliases/document_search":
+					fmt.Fprintf(w, "{\"index\":%q}", p.text)
+					return
+				case "/indexes/" + p.pages:
+					source = p.units
+					shard = strings.Replace(good, tc.key, tc.change, 1)
+				case "/indexes/" + p.text:
+				default:
+					t.Errorf("unexpected %s", r.URL)
+					return
+				}
+				fmt.Fprintf(w, `{"config":{"type":"full_text","field":"text","sources":[{"artifact":%q}]},"status":%s,"shard_status":{"one":%s}}`, source, good, shard)
+			}))
+			defer s.Close()
+			if got := observePDFIndex(t.Context(), s.Client(), s.URL); got != tc.want {
+				t.Fatalf("got %s", got)
+			}
+		})
 	}
 }
