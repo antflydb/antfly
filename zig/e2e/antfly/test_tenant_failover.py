@@ -119,7 +119,7 @@ def recovery_cluster(request, monkeypatch):
 
 
 @contextmanager
-def _tenant_cluster(request, monkeypatch):
+def _tenant_cluster(request, monkeypatch, *, encrypted_root=None):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     if getattr(request, "param", None) == "rolling":
         previous = os.getenv("ANTFLY_TENANT_PREVIOUS_BIN")
@@ -136,7 +136,16 @@ def _tenant_cluster(request, monkeypatch):
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
     mode = getattr(request, "param", None)
-    if mode in ("pgwire", "pgwire-rw"):
+    if encrypted_root is not None:
+        assert mode is None
+        cluster = TenantCluster(
+            binary,
+            root_parent=encrypted_root,
+            protect_primary=True,
+            protect_raft_transfer=True,
+            protect_raft_wal=True,
+        )
+    elif mode in ("pgwire", "pgwire-rw"):
         cluster = PgwireBackupCluster(binary, {})
         cluster.writable = mode == "pgwire-rw"
     elif mode in ("metadata-partition", "data-partition"):
@@ -2698,7 +2707,22 @@ def test_tenant_wasm_jobs(tenant_cluster):
 
 
 def test_tenant_document_grant_withdrawal(tenant_cluster):
-    c = tenant_cluster
+    _check_document_grant_withdrawal(tenant_cluster)
+
+
+@e2e_resource("antfly_process")
+def test_encrypted_tenant_document_grant_withdrawal(request, monkeypatch):
+    from encrypted_volumes import encrypted_image
+
+    with encrypted_image("tenant-withdrawal") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        with _tenant_cluster(request, monkeypatch, encrypted_root=work) as cluster:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
+            _check_document_grant_withdrawal(cluster)
+    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+
+
+def _check_document_grant_withdrawal(c):
     endpoints = _install_document_cluster(c, 3, documents=True)
     key = "t/" + _encode(b"t0") + "/YQ"
     path = "/tables/tenant_docs"

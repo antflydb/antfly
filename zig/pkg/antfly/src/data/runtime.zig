@@ -4679,6 +4679,9 @@ const DataRaftProtocolCapabilityCacheEntry = struct {
 };
 
 const DataRaftProtocolActivationEntry = struct {
+    // Protected by data_raft_mutex. A failed enrollment probe must not
+    // turn every subsequent write into a metadata read.
+    directory_probe_after_ns: u64 = 0,
     revision_probe_after_ns: std.atomic.Value(u64) = .init(0),
     /// One reference belongs to the map; every request retains its own so an
     /// exact-placement cleanup can unlink the entry without racing readers.
@@ -19714,6 +19717,18 @@ pub const DataServer = struct {
         return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io, .checkpoint = credentials };
     }
 
+    fn snapshotVoterIdentity(stores: []const antfly.metadata.table_manager.StoreRecord, incarnation: [32]u8, node: u64) !Retention.Enrollment {
+        var found: ?Retention.Enrollment = null;
+        for (stores) |store| {
+            if (store.node_id != node) continue;
+            if (found != null or !store.live or store.drain_requested or !std.mem.eql(u8, store.role, "data")) return error.StoreRootEnrollmentChanged;
+            found = .{ .metadata_incarnation = incarnation, .node_id = node, .store_id = store.store_id, .root_incarnation = store.replica_root_incarnation, .public_key = store.replica_root_public_key };
+        }
+        const identity = found orelse return error.StoreRootEnrollmentChanged;
+        try identity.validate();
+        return identity;
+    }
+
     fn resolveManagedPeer(ptr: *anyopaque, a: std.mem.Allocator, transfer: ManagedPeer.Transfer, role: ManagedPeer.Role) !ManagedPeer.Access {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const node = if (role == .source) transfer.from else transfer.to;
@@ -19762,15 +19777,7 @@ pub const DataServer = struct {
         var placements: [2][]const u64 = undefined;
         var peers: [2]Retention.Enrollment = undefined;
         for ([_]u64{ transfer.from, transfer.to }, &peers, &placements) |id, *peer, *voters| {
-            var found = false;
-            for (catalog.stores) |store| {
-                if (store.node_id != id) continue;
-                if (found or !store.live or store.drain_requested or !std.mem.eql(u8, store.role, "data")) return error.StoreRootEnrollmentChanged;
-                peer.* = .{ .metadata_incarnation = incarnation, .node_id = id, .store_id = store.store_id, .root_incarnation = store.replica_root_incarnation, .public_key = store.replica_root_public_key };
-                found = true;
-            }
-            if (!found) return error.StoreRootEnrollmentChanged;
-            try peer.validate();
+            peer.* = try snapshotVoterIdentity(catalog.stores, incarnation, id);
             voters.* = if (selected == null)
                 try ManagedPeer.directoryVoters(catalog.placement_intents, transfer, peer.*)
             else
@@ -26850,9 +26857,38 @@ pub const DataServer = struct {
         };
     }
 
+    /// Protocol support alone cannot establish that the returning voters
+    /// can authenticate a snapshot. Check each donor/recipient pair using the
+    /// same pinned catalog read as delivery. Actual transfers recheck the pins.
+    fn requireDirectorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
+        if (plan.peers.len == 0) return;
+        const registration = self.store_registration orelse return error.StoreRegistrationRequired;
+        const context: antfly.public_api.operation.RequestContext = .{
+            .setting_admin = true,
+            .deadline_ns = @min(deadline, self.dataRaftMonotonicNs() +| std.time.ns_per_s),
+            .deadline_io = if (self.dataRaftIo()) |io| @import("antfly_runtime_abi").io_abi.Borrow.init(&io) else null,
+            .cancellation = .fromAtomic(&self.background_jobs_shutdown),
+        };
+        var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
+        defer self.status_source.freeAdminSnapshot(&catalog);
+        const incarnation = catalog.status.metadata_incarnation orelse return error.StoreRootEnrollmentChanged;
+        const donor = try snapshotVoterIdentity(catalog.stores, incarnation, node);
+        if (registration.node_id != node or registration.store_id != donor.store_id) return error.StoreRootEnrollmentChanged;
+        var donor_key: ?[32]u8 = null;
+        for (plan.peers) |peer| {
+            if (!self.dataRaftProtocolProbeActive(context.deadline_ns.?, cancellation)) return error.Timeout;
+            const recipient = try snapshotVoterIdentity(catalog.stores, incarnation, peer.node_id);
+            const bytes = try self.status_source.systemCatalog(a, context, .{ .store_root_pq_pins = .{ donor, recipient } });
+            defer a.free(bytes);
+            const pins = try ManagedPeer.CheckpointCredentials.enrolledPins(a, bytes);
+            if (donor_key) |key| if (!std.mem.eql(u8, &key, &pins[0].key_id)) return error.StoreRootEnrollmentChanged;
+            donor_key = pins[0].key_id;
+        }
+    }
+
     /// Probe outside the Raft lock. The usual decoder barrier survives a
     /// restart, but permission to compact is tied to this live roster.
-    fn admitDirectoryCompaction(self: *DataServer, a: std.mem.Allocator, raft: *antfly.raft.ManagedHttpHostService, group_id: u64, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
+    fn admitDirectoryCompaction(self: *DataServer, a: std.mem.Allocator, activation: *DataRaftProtocolActivationEntry, raft: *antfly.raft.ManagedHttpHostService, group_id: u64, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
         const server = raft.host.http_host.server;
         const store = server.snapshot_store orelse return;
         if (!store.supportsChunkedTransfer() or store.maxChunkBytes(server.cfg.max_request_bytes) == 0) return;
@@ -26865,6 +26901,8 @@ pub const DataServer = struct {
             defer self.data_raft_mutex.unlock();
             const group = host.runtime_host.group(group_id) orelse return;
             if (group.snapshotTransferAdmitted() or !host.isLocalLeader(group_id)) return;
+            const now = self.dataRaftMonotonicNs();
+            if (now < activation.directory_probe_after_ns) return;
             const status = group.status();
             const members = status.conf_state;
             if (members.voters_outgoing.len != 0 or members.auto_leave or
@@ -26873,12 +26911,18 @@ pub const DataServer = struct {
             term = status.hard.current_term;
             conf = try status.conf_state.clone(a);
             errdefer conf.deinit(a);
+            activation.directory_probe_after_ns = now +| std.time.ns_per_s;
             break :capture try self.dataRaftProtocolProbePlanLocked(a, raft, group_id, conf, host.cfg.local_node_id);
         };
         defer conf.deinit(a);
         defer plan.deinit(a);
         const required = @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version;
         if (self.dataRaftBatchProtocolPreflight(a, plan, required, deadline, cancellation).activatable_version < required) return;
+        self.requireDirectorySnapshotPins(a, host.cfg.local_node_id, plan, deadline, cancellation) catch |err| {
+            std.log.warn("Raft directory compaction deferred group_id={} err={s}", .{ group_id, @errorName(err) });
+            return;
+        };
+        if (!self.dataRaftProtocolProbeActive(deadline, cancellation)) return;
         lockAtomic(&self.data_raft_mutex);
         defer self.data_raft_mutex.unlock();
         if (host.runtime_host.group_incarnations.get(group_id) != incarnation) return;
@@ -28493,7 +28537,7 @@ pub const DataServer = struct {
                 // admit compaction once the local projection has applied it.
                 if (self.raft_directory_transfer != null and
                     activation_entry.protocol_version.load(.acquire) >= protocol.raft_portable_native_snapshot_protocol_version)
-                    try self.admitDirectoryCompaction(alloc, raft, group_id, deadline_ns, route.cancellation);
+                    try self.admitDirectoryCompaction(alloc, activation_entry, raft, group_id, deadline_ns, route.cancellation);
                 // Inference runs only on the preflighted leader, outside the
                 // Raft proposal lock. Receiver-owned source/catalog fences are
                 // rechecked atomically at ordered apply on every replica.

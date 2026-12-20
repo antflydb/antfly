@@ -756,6 +756,25 @@ class HybridProofPolicy(unittest.TestCase):
         for name in ("verifyUpload", "verifyReceipt", "verifyPublication"):
             self.assertIn(f"context.{name}(", verify)
 
+    def test_directory_compaction_checks_enrolled_peers_before_granting_transfer(self):
+        runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
+        readiness = function_flow(runtime, "requireDirectorySnapshotPins")
+        self.assertIn("for(plan.peers)", readiness)
+        self.assertIn(".store_root_pq_pins=.{donor,recipient}", readiness)
+        self.assertIn("CheckpointCredentials.enrolledPins(", readiness)
+        self.assertIn("snapshotVoterIdentity(", readiness)
+        self.assertIn(
+            "snapshotVoterIdentity(", function_flow(runtime, "resolveManagedPeer")
+        )
+        admission = function_flow(runtime, "admitDirectoryCompaction")
+        check = admission.index("self.requireDirectorySnapshotPins(")
+        grant = admission.index("group.admitSnapshotTransfer(")
+        self.assertLess(check, grant)
+        # The metadata read leaves the Raft mutex free. Recheck incarnation
+        # after the read and retain the exact term and voter configuration.
+        self.assertIn("group_incarnations.get(group_id)", admission[check:grant])
+        self.assertIn("group.admitSnapshotTransfer(term,conf)", admission)
+
     def test_native_and_managed_raft_channels_require_enrolled_voters(self):
         root = ROOT / "antfly/src"
         metadata = (root / "metadata/storage/apply_store.zig").read_text()

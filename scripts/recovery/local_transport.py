@@ -58,7 +58,22 @@ MANAGED_CHECKPOINTS = managed_cases(
     "relational-aes-strict-pq-compacted-catchup",
 )
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
+REPLICA_FOCUS = "encrypted-replica-recovery"
 FOCUSED = {
+    REPLICA_FOCUS: {
+        "test_tenant_failover": {
+            "test_encrypted_tenant_document_grant_withdrawal": (None,),
+        },
+        "test_backup_restore": {
+            "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),
+            "test_encrypted_replica_handoff": (
+                "document-raft-quepaxa",
+                "document-quepaxa-raft",
+                "relational-raft-quepaxa",
+                "relational-quepaxa-raft",
+            ),
+        },
+    },
     SNAPSHOT_FOCUS: {
         "test_managed_raft_upgrade": {
             "test_managed_snapshot_upload_and_bootstrap_over_post_quantum_tls": (None,),
@@ -333,7 +348,9 @@ def qualify_focused(binary, focus):
         SNAPSHOT_FOCUS,
     )
     env = local_environment(tools, TLS_TOOLS if tls else ())
-    if focus == "managed-encrypted-checkpoints":
+    if focus == REPLICA_FOCUS:
+        env["ANTFLY_E2E_QUEPAXA"] = "1"
+    if focus in ("managed-encrypted-checkpoints", REPLICA_FOCUS):
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
     started = datetime.now(UTC)

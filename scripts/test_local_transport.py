@@ -293,6 +293,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+        ("encrypted-replica-recovery", 7, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )
@@ -327,13 +328,18 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         assert ("ANTFLY_PQ_OPENSSL" in env) == ("openssl" in expected_tools)
         selectors = {arg for arg in command if ".py::" in arg}
         assert selectors == {
-            name.split("[")[0] if "column_replacement" in name else name
+            name.split("[")[0]
+            if "column_replacement" in name or focus == local.REPLICA_FOCUS
+            else name
             for name in expected
         }
         path = next(
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
-        mounted = focus == "managed-encrypted-checkpoints"
+        mounted = focus in ("managed-encrypted-checkpoints", local.REPLICA_FOCUS)
+        assert env.get("ANTFLY_E2E_QUEPAXA") == (
+            "1" if focus == local.REPLICA_FOCUS else None
+        )
         assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
         results(path, expected, volume=mounted)
         calls.append(command)
@@ -387,9 +393,12 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
     assert calls == [(local.OUT / "bin" / default, focus), (override, focus)]
 
 
-def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path):
+@pytest.mark.parametrize(
+    "focus", ["managed-encrypted-checkpoints", local.REPLICA_FOCUS]
+)
+def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, focus):
     path = tmp_path / "results.xml"
-    matrix = local.MANAGED_CHECKPOINTS
+    matrix = local.FOCUSED[focus]
     suite = results(path, local.expected_cases(matrix), volume=True)
     suite[0].remove(suite[0].find("properties"))
     ET.ElementTree(suite).write(path)

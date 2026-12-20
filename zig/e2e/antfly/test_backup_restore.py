@@ -1375,7 +1375,9 @@ class ThreeByThreeBackupCluster:
         data_voters: int = 3,
         repair_placements: bool = False,
         protect_raft_wal: bool = False,
+        snapshot_enrollment_nodes: Iterable[int] | None = None,
     ):
+        self.snapshot_enrollment_nodes = snapshot_enrollment_nodes
         self.binary = binary
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
@@ -1808,12 +1810,20 @@ class ThreeByThreeBackupCluster:
             )
         if self.backend == "raft":
             self._enroll_store_roots()
+            # Admission pins the physical identity first. Protected snapshot
+            # transfers also require the ML-DSA verifier bound to that root.
+            if self.process_env.get("ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING"):
+                self._enroll_store_roots(
+                    prepare_pq=True, nodes=self.snapshot_enrollment_nodes
+                )
 
     @property
     def metadata_ready_path(self) -> str:
         return "/readyz" if self.backend == "quepaxa" else "/metadata/v1/status"
 
-    def _enroll_store_roots(self, *, prepare_pq: bool = False) -> None:
+    def _enroll_store_roots(
+        self, *, prepare_pq: bool = False, nodes: Iterable[int] | None = None
+    ) -> None:
         target = 0
         if self.backend == "raft":
             leader = self.metadata_stable_leader_id(timeout_s=30)
@@ -1826,7 +1836,7 @@ class ThreeByThreeBackupCluster:
             current = self.metadata_leader_id_once(request_timeout_s=min(1, remaining))
             return None if current is None else self.metadata_public_urls[current - 1]
 
-        for node_id in self.data_node_ids:
+        for node_id in self.data_node_ids if nodes is None else nodes:
             proof = subprocess.run(
                 [
                     self.cli_binary,
@@ -5373,7 +5383,9 @@ def _rotate_raft_snapshots(binary, directory, owner, old, new, next_id):
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("data_voters", [3, 5])
-def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_voters):
+def test_raft_encrypted_checkpoint_catches_up_offline_voter(
+    monkeypatch, data_voters, request
+):
     from encrypted_volumes import encrypted_image
     from test_encrypted_volume_recovery import keyring
 
@@ -5400,6 +5412,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             protect_raft_wal=True,
             data_health=True,
             data_voters=data_voters,
+            snapshot_enrollment_nodes=(4, 5) if data_voters == 3 else None,
         )
 
         def counter(index, name):
@@ -5413,6 +5426,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             )
 
         try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             table = "checkpoint_transfer"
             _create_full_roster_table(cluster, session, table, {"num_shards": 1})
             topology = wait_until(
@@ -5428,6 +5442,40 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
             followup = {"ready": {"body": "admitted"}}
             _batch_cluster_docs_when_writable(cluster, session, table, inserts=followup)
             docs.update(followup)
+            if data_voters == 3:
+                # The log crosses the compaction threshold twice while one
+                # voter has only a physical enrollment. Writes must continue.
+                def append_probe():
+                    batch = {f"probe-{len(docs)}": {"body": "pending"}}
+                    _batch_cluster_docs_when_writable(
+                        cluster, session, table, inserts=batch
+                    )
+                    docs.update(batch)
+
+                def publications():
+                    return sum(
+                        counter(i, "snapshot_compaction_completions")
+                        for i in range(data_voters)
+                    )
+
+                for _ in range(26):
+                    append_probe()
+                _assert_group_local_rows(cluster, topology, docs)
+                assert publications() == 0, cluster.debug_logs()
+                assert any(
+                    f"directory compaction deferred group_id={group} err=InvalidCheckpointVerifier"
+                    in path.read_text()
+                    for path in cluster.data_log_paths
+                ), cluster.debug_logs()
+                cluster._enroll_store_roots(prepare_pq=True, nodes=(6,))
+
+                def admitted():
+                    append_probe()
+                    return publications() > 0
+
+                assert wait_until(admitted, timeout_s=30, interval_s=0.25), (
+                    cluster.debug_logs()
+                )
             _assert_group_local_rows(cluster, topology, docs)
             leader = int(cluster.wait_for_group_leader(group)["leader_store_id"]) - 4
             # Leave the write endpoint and leader running on a bare majority.
@@ -5671,6 +5719,7 @@ def test_raft_encrypted_checkpoint_catches_up_offline_voter(monkeypatch, data_vo
                 )
         finally:
             cluster.stop()
+    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
 
 
 @e2e_resource("antfly_process")
@@ -8166,6 +8215,38 @@ _RAFT_ROLL_ORDERS = ("metadata-first", "data-first", "node-order", "leader-first
 
 @e2e_resource("antfly_process")
 @pytest.mark.skipif(
+    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+)
+@pytest.mark.parametrize(
+    "source_backend,target_backend", [("raft", "quepaxa"), ("quepaxa", "raft")]
+)
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_encrypted_replica_handoff(
+    request, monkeypatch, source_backend, target_backend, storage_mode
+):
+    """Move only a rewrapped archive between independently encrypted clusters."""
+    from encrypted_volumes import encrypted_disk
+
+    with encrypted_disk("encrypted-handoff") as (work, offline):
+        assert work.is_mount()
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            source_backend,
+            target_backend,
+            "encrypted-portable",
+            True,
+            storage_mode,
+            offline,
+            raft_recipient=target_backend == "raft",
+            protect_raft_replica=target_backend == "raft",
+        )
+    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
     not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
     reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
 )
@@ -8586,7 +8667,7 @@ def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypa
     )
 
 
-def _assert_released_recovery_refuses_wrong_keys(cluster, *, protect_data):
+def _assert_recovery_refuses_wrong_keys(cluster, *, protect_data):
     """Reject same-ID, wrong-material keys before retrying the exact cut."""
     from test_encrypted_volume_recovery import keyring
 
@@ -8767,7 +8848,11 @@ def _cross_backend_table_recovery(
         definition["schema"] = _indexed_body_schema()
 
     with requests.Session() as session:
-        if source_encrypted:
+        encrypted_raft_source = source_backend == "raft" and source_encrypted
+        encrypted_handoff = source_encrypted and (
+            encrypted_raft_source or protect_raft_replica
+        )
+        if source_encrypted and source_backend == "quepaxa":
             configure_quepaxa()
         with ExitStack() as sources:
             rejected_rows = {}
@@ -8789,15 +8874,20 @@ def _cross_backend_table_recovery(
                     released_raft_binary or binary,
                     backend=source_backend,
                     root_parent=work,
+                    protect_primary=encrypted_raft_source,
+                    protect_raft_transfer=encrypted_raft_source,
+                    protect_raft_wal=encrypted_raft_source,
                 )
                 sources.callback(source.stop)
+                assert source.root.stat().st_dev == work.stat().st_dev
                 _create_cluster_table_when_admitted(source, session, table, definition)
-                assert wait_until(
+                source_topology = wait_until(
                     lambda: source.fully_replicated_topology(
                         table, shard_count=shard_count
                     ),
                     timeout_s=90,
-                ), source.debug_logs()
+                )
+                assert source_topology, source.debug_logs()
                 _seed_cluster_docs_when_writable(source, session, table, documents)
             source_primaries = list(source.root.rglob("table-db"))
             assert len(source_primaries) == 3 * shard_count, source.debug_logs()
@@ -8857,6 +8947,19 @@ def _cross_backend_table_recovery(
                 )
                 original.unlink()
                 writer.unlink()
+                if encrypted_handoff:
+                    # Check a stable source cut before discarding its keys.
+                    markers = [row["body"].encode() for row in documents.values()]
+                    markers += [base64.b64encode(value) for value in markers]
+                    for proc in source.data_procs:
+                        proc.kill()
+                    for proc in source.data_procs:
+                        proc.wait(timeout=10)
+                    source_stores = _assert_table_protection(
+                        source, source_topology[1], markers
+                    )
+                    assert len(source_stores) == 3 * (2 + 4 * shard_count)
+                    assert not contains_marker(archive, markers)
             else:
                 backup = _check_response(
                     session.post(
@@ -8896,6 +8999,7 @@ def _cross_backend_table_recovery(
             protect_raft_wal=protect_raft_replica,
         )
         try:
+            assert target.root.stat().st_dev == work.stat().st_dev
             if encrypted_export:
                 shutil.rmtree(backup_dir)
                 backup_dir.mkdir()
@@ -9153,14 +9257,17 @@ def _cross_backend_table_recovery(
                     for index, path in enumerate(paths):
                         logs[index] = path.open("a")
 
+            if encrypted_handoff:
+                target_ids = store_ids if raft_recipient else set(stores.values())
+                assert target_ids.isdisjoint(source_stores.values())
             recovery_envelopes = {}
-            if released_raft_binary is not None:
-                recovery_envelopes = _assert_released_recovery_refuses_wrong_keys(
+            if released_raft_binary is not None or encrypted_handoff:
+                recovery_envelopes = _assert_recovery_refuses_wrong_keys(
                     target,
                     protect_data=target_backend == "quepaxa" or protect_raft_replica,
                 )
 
-            if plaintext_migration:
+            if plaintext_migration or encrypted_handoff:
                 target.restart_crashed_nodes(metadata=True, indices=range(3))
                 target.restart_crashed_nodes(metadata=False, indices=range(3))
             else:
@@ -9179,7 +9286,7 @@ def _cross_backend_table_recovery(
                 == topology
             ), target.debug_logs()
 
-            if plaintext_migration:
+            if plaintext_migration or encrypted_handoff:
                 _assert_group_local_rows(
                     target,
                     topology,

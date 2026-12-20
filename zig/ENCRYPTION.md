@@ -9858,8 +9858,15 @@ with the store. Never configure a QuePaxa primary as a Raft primary.
 
 The leader can compact the log for a stable multi-voter group once
 its local projection has applied protocol 120 and each voter advertises
-support for chunked transfer. The leader checks its term and membership
-again at publication. A voter that missed activation can receive an
+support for chunked transfer. Enroll each physical store root with
+`internal store-root proof` first, then submit the ML-DSA-87 binding from
+`internal store-root prepare-pq-enrollment` for the same root. Before
+admitting compaction the leader resolves the current voter identities and
+checks the pinned verifier pair for each transfer from that leader. Missing
+pins defer compaction and keep log entries available for replay. Writes can
+continue and trigger another admission check after the retry interval.
+The leader checks its term and membership again at publication. Delivery
+checks the enrolled pair again. A voter that missed activation can receive an
 authenticated checkpoint from a current leader. The signed grant binds
 both enrolled roots, membership, the table namespace and checkpoint.
 Serving replicas may have document counts, byte counts and a target
@@ -10627,6 +10634,30 @@ relational index queries on every data endpoint. Both reverse cases also
 passed on encrypted APFS with the stripped CLI at SHA-256 prefix
 `5a927311c5e7`.
 [Encrypted export and restore](BACKUPS.md#encrypted-afb-exports) · [Cross-backend recovery drill](e2e/antfly/test_backup_restore.py)
+
+#### Local encrypted replica recovery
+
+Run the seven-case recovery check from the repository root with the E2E
+Python environment and the CLI under test.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-replica-recovery --binary zig/zig-out/bin/antfly
+```
+
+The three-voter Raft case withholds one verifier through the compaction
+threshold, checks continued writes, then completes enrollment. Both three-
+and five-voter cases exercise offline catch-up and transfer key rotation.
+Four portable handoffs cover document and relational tables in both
+directions between Raft and QuePaxa with protection enabled on both
+clusters. The tenant test withdraws a grant across failover and checks
+document queries, change polling and jobs after restart while a second
+tenant retains vector access. Every case must report a mounted encrypted
+volume and complete cleanup. This scope uses local connections and provides
+no evidence about deployed TLS or cloud recovery identities.
+
+All seven cases passed on encrypted APFS in 364.86 seconds with the
+stripped macOS Debug CLI at SHA-256 prefix `59533881e1d6`.
 
 ### Managed directory primaries
 
