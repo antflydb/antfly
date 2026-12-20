@@ -461,11 +461,51 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     stale.tenure = guard.tenure.? +% 1;
     try std.testing.expectError(error.SessionLeaseLost, registry.admitSql(a, id, "alice", 7, null, stale));
     try std.testing.expectEqual(before_admission + 1, fixture.proposals);
+    const before_reader = fixture.proposals;
+    fixture.interrupt_scans = 1;
+    try std.testing.expect((try first.durable.connectionLifecycle(id)) != null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    fixture.interrupt_scans = 1;
+    fixture.interrupt_gets = 1;
+    try std.testing.expectEqual(guard.tenure, try registry.sqlReaderTenure(a, id, "alice", 7));
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_reader, fixture.proposals);
+
+    // SET TRANSACTION must first reload the authoritative session. A cut
+    // invalidated during that point read has not exposed any session bytes.
+    const before_settings = fixture.proposals;
+    fixture.interrupt_gets = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.setSqlCharacteristics(a, guard, .{ .isolation = .repeatable_read }));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_settings, fixture.proposals);
+    try registry.setSqlCharacteristics(a, guard, .{ .isolation = .repeatable_read });
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_settings + 1, fixture.proposals);
+    var updated = try registry.admitSql(a, id, "alice", 7, null, guard);
+    defer updated.state.deinit(a);
+    try std.testing.expectEqual(.repeatable_read, updated.state.metadata.isolation);
+
     const proposals = fixture.proposals;
     fixture.competitor = &second.store;
     _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
     try std.testing.expect(fixture.competitor == null);
     try std.testing.expectEqual(proposals + 2, fixture.proposals);
+
+    // The unscoped rollback must also tolerate a concurrent lease refresh
+    // between its version read and its guarded deletion. Never adopt a new
+    // tenure or submit a second deletion after an ambiguous result.
+    var retiring = try registry.admitSql(a, id, "alice", 7, null, guard);
+    defer retiring.state.deinit(a);
+    const before_retire = fixture.proposals;
+    try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(a, stale, retiring.state.version, false));
+    try std.testing.expectEqual(before_retire, fixture.proposals);
+    fixture.competitor = &second.store;
+    try std.testing.expect(try registry.retireBeforeExecution(a, guard, retiring.state.version, false));
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqual(before_retire + 2, fixture.proposals);
+    try std.testing.expect((try second.durable.load(id)) == null);
+
     var before_delete = try second.store.beginRead();
     defer before_delete.abort();
     for (0..17) |i| {

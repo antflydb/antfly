@@ -2261,12 +2261,26 @@ pub const DurableSessionStore = struct {
         try context.ensureActive();
         return switch (self.backend) {
             .docstore => self.load(id),
-            .runtime => |store| result: {
-                var txn = try self.beginRoutingRead(store, context);
-                defer txn.abort();
-                break :result try self.loadSessionTxn(&txn, id);
-            },
+            .runtime => |store| self.loadRemoteSession(store, self.alloc, id, null, context),
         };
+    }
+
+    // Only a standalone point lookup can restart at a fresh cut. A caller
+    // reading multiple keys through loadSessionTxn owns its entire snapshot.
+    fn loadRemoteSession(self: *DurableSessionStore, store: *backend_erased.Store, alloc: std.mem.Allocator, id: db_mod.types.TxnId, recovery_owner: ?u64, context: ?RoutingContext) !?Session {
+        const key = try makeSessionKey(self.alloc, id);
+        defer self.alloc.free(key);
+        var attempt: usize = 0;
+        while (true) : (attempt += 1) {
+            var txn = if (context) |routing| try self.beginRoutingRead(store, routing) else try store.beginRead();
+            defer txn.abort();
+            const raw = txn.get(key) catch |err| {
+                if (err == error.NotFound) return null;
+                if (retrySessionCompare(err, attempt)) continue;
+                return err;
+            };
+            return try self.decodeDurableSessionForOwner(alloc, id, raw, recovery_owner);
+        }
     }
 
     fn loadWithRecoveryOwner(self: *DurableSessionStore, txn_id: db_mod.types.TxnId, recovery_owner: ?u64) !?Session {
@@ -2278,22 +2292,15 @@ pub const DurableSessionStore = struct {
     }
 
     fn loadIntoForOwner(self: *DurableSessionStore, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, recovery_owner: ?u64) !?Session {
+        const store = switch (self.backend) {
+            .runtime => |runtime| return self.loadRemoteSession(runtime, alloc, txn_id, recovery_owner, null),
+            .docstore => |store| store,
+        };
         const key = try makeSessionKey(self.alloc, txn_id);
         defer self.alloc.free(key);
-        const value = switch (self.backend) {
-            .docstore => |store| store.get(self.alloc, key) catch |err| switch (err) {
-                error.NotFound => return null,
-                else => return err,
-            },
-            .runtime => |store| {
-                var txn = try store.beginRead();
-                defer txn.abort();
-                const raw = txn.get(key) catch |err| switch (err) {
-                    error.NotFound => return null,
-                    else => return err,
-                };
-                return try self.decodeDurableSessionForOwner(alloc, txn_id, raw, recovery_owner);
-            },
+        const value = store.get(self.alloc, key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
         };
         defer self.alloc.free(value);
         return try self.decodeDurableSessionForOwner(alloc, txn_id, value, recovery_owner);
@@ -3434,11 +3441,22 @@ pub const DurableSessionStore = struct {
                 try txn.commit();
             },
             .runtime => |store| {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
-                errdefer txn.abort();
-                try deleteSessionAndExpiryTxn(self, &txn, key, txn_id, expected, cutoff, guard, sql_commit);
-                try context.ensureActive();
-                try txn.commit();
+                // A renewal can invalidate the remote cut between loading
+                // the session and checking its lease. Keep both caller fences
+                // fixed across retries. Expiry scans own their own restart.
+                const guarded = cutoff == null and guard != null and guard.?.tenure != null;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    try context.ensureActive();
+                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    errdefer txn.abort();
+                    self.deleteSessionAndExpiryTxn(&txn, key, txn_id, expected, cutoff, guard, sql_commit) catch |err| {
+                        if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
+                        return err;
+                    };
+                    try context.ensureActive();
+                    if (try commitSessionCompare(&txn, guarded, attempt)) break;
+                }
             },
         }
         self.volatile_payloads.forget(txn_id);
@@ -3699,9 +3717,15 @@ pub const DurableSessionStore = struct {
                 return self.sqlConnectionTransactionOpenTxn(&txn, connection, use);
             },
             .runtime => |store| {
-                var txn = try store.beginRead();
-                defer txn.abort();
-                return self.sqlConnectionTransactionOpenTxn(&txn, connection, use);
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try store.beginRead();
+                    defer txn.abort();
+                    return self.sqlConnectionTransactionOpenTxn(&txn, connection, use) catch |err| {
+                        if (retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
             },
         }
     }
@@ -3765,9 +3789,15 @@ pub const DurableSessionStore = struct {
                 return self.connectionLifecycleTxn(&txn, id, bounded);
             },
             .runtime => |store| {
-                var txn = try store.beginRead();
-                defer txn.abort();
-                return self.connectionLifecycleTxn(&txn, id, bounded);
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try store.beginRead();
+                    defer txn.abort();
+                    return self.connectionLifecycleTxn(&txn, id, bounded) catch |err| {
+                        if (retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
             },
         }
     }
@@ -5289,9 +5319,18 @@ pub const SessionRegistry = struct {
                 break :blk try requireDurableReader(alloc, &read, txn_id, principal, owner, shared_lease);
             },
             .runtime => |store| blk: {
-                var read = try store.beginRead();
-                defer read.abort();
-                break :blk try requireDurableReader(alloc, &read, txn_id, principal, owner, shared_lease);
+                // Read the session, lease and generation together. Only an
+                // invalidated storage cut may restart this admission.
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try store.beginRead();
+                    defer txn.abort();
+                    var read = AdmissionRead{ .txn = &txn };
+                    break :blk requireDurableReader(alloc, &read, txn_id, principal, owner, shared_lease) catch |err| {
+                        if (read.changed and self.durableMissIsAuthoritative() and DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
             },
         };
         return if (shared_lease) epoch else self.leaseTenure(alloc, txn_id, owner);

@@ -319,9 +319,15 @@ pub const FailedRootProof = struct {
                 break :blk try self.verifyTxn(a, &txn);
             },
             .runtime => |backend| blk: {
-                var txn = try backend.beginRead();
-                defer txn.abort();
-                break :blk try self.verifyTxn(a, &txn);
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try backend.beginRead();
+                    defer txn.abort();
+                    break :blk self.verifyTxn(a, &txn) catch |err| {
+                        if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
             },
         };
     }
@@ -477,9 +483,15 @@ fn uncertainConnection(store: *transactions.DurableSessionStore, a: A, id: [32]u
             break :blk try uncertainConnectionTxn(store, a, &txn, id);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginRead();
-            defer txn.abort();
-            break :blk try uncertainConnectionTxn(store, a, &txn, id);
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                break :blk uncertainConnectionTxn(store, a, &txn, id) catch |err| {
+                    if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+            }
         },
     };
 }
