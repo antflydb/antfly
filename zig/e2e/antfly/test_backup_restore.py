@@ -411,7 +411,8 @@ def _lookup_doc_from_url(
 ) -> dict | None:
     try:
         response = session.get(
-            f"{api_url}/tables/{table_name}/documents/{key}", timeout=timeout_s
+            f"{api_url}/tables/{table_name}/documents/{quote(key, safe='')}",
+            timeout=timeout_s,
         )
         if response.status_code >= 400:
             return None
@@ -1236,7 +1237,7 @@ def _batch_cluster_docs_when_writable(
                         return False
                     try:
                         response = session.get(
-                            f"{base}/tables/{table_name}/documents/{key}",
+                            f"{base}/tables/{table_name}/documents/{quote(key, safe='')}",
                             timeout=min(10.0, remaining),
                         )
                     except requests.RequestException:
@@ -3357,6 +3358,41 @@ def test_setup_batch_observes_ambiguous_write_without_replaying(
         assert reads == [("http://leader", key) for key in docs]
     assert posts == [
         ("http://leader/tables/rows/batch", {"sync_level": "write", "inserts": docs})
+    ]
+
+
+def test_setup_batch_observes_tenant_keys_as_single_path_segments():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    pending = requests.Response()
+    pending.status_code = 409
+    pending._content = b"write outcome unknown"
+    session = Mock()
+    session.post.return_value = pending
+    session.get.side_effect = [
+        Mock(status_code=200, json=lambda: {"value": 1}),
+        Mock(status_code=404),
+    ]
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://fixture"],
+        debug_logs=lambda: "fixture logs",
+    )
+    assert (
+        _batch_cluster_docs_when_writable(
+            cluster,
+            session,
+            "rows",
+            inserts={"t/dDA/YQ": {"value": 1}},
+            deletes=("t/dDA/Yg",),
+        )
+        is None
+    )
+    session.post.assert_called_once()
+    assert [c.args[0] for c in session.get.call_args_list] == [
+        "http://fixture/tables/rows/documents/t%2FdDA%2FYQ",
+        "http://fixture/tables/rows/documents/t%2FdDA%2FYg",
     ]
 
 

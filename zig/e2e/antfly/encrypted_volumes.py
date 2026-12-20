@@ -88,7 +88,7 @@ def encrypted_image(name, *, size_gib=4):
 def _detach_apfs(disk, mount):
     # A recently stopped fixture may briefly hold the volume busy. Never
     # force an eject or remove the backing image while it is still mounted.
-    for delay in (0.25, 0.5, 1.0, 2.0):
+    for delay in (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0):
         try:
             disk("detach", mount)
             return

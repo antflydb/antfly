@@ -31,7 +31,8 @@ import pytest
     "code, mounted, failures, expected_calls",
     [
         (errno.EBUSY, True, 2, 3),
-        (errno.EBUSY, True, 5, 5),
+        (errno.EBUSY, True, 5, 6),
+        (errno.EBUSY, True, 8, 8),
         (errno.EBUSY, False, 1, 1),
         (errno.EPERM, True, 1, 1),
     ],
