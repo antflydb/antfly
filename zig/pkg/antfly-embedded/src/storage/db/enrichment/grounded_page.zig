@@ -18,6 +18,8 @@ const document = @import("document_extraction.zig");
 
 const PixelBox = [4]f64;
 pub const Detection = struct {
+    polygon: ?[]const [2]f64 = null,
+    label: ?[]const u8 = null,
     bbox: PixelBox,
     confidence: f64,
     text: []const u8,
@@ -43,6 +45,10 @@ pub fn decode(a: std.mem.Allocator, raw: []const u8, model: []const u8, w: u32, 
     if (rows.len != 1 or rows[0].regions.len > 1024 or !std.mem.eql(u8, rows[0].status, "complete") or std.mem.trim(u8, rows[0].text, &std.ascii.whitespace).len != 0) return error.InvalidDetection;
     for (rows[0].regions) |region| {
         if (region.text.len != 0 or !std.mem.eql(u8, region.coordinate_space, "image_pixels_top_left") or !(region.confidence >= 0 and region.confidence <= 1)) return error.InvalidDetection;
+        if (region.polygon) |points| {
+            if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+            for (points) |pt| if (!(pt[0] >= region.bbox[0] and pt[1] >= region.bbox[1] and pt[0] <= region.bbox[2] and pt[1] <= region.bbox[3])) return error.InvalidDetection;
+        }
         _ = @import("ocr_routing.zig").translate(.{ 0, 0, w, h }, region.bbox) orelse return error.InvalidDetection;
     }
     return .{ .width = w, .height = h, .detector = model, .detections = rows[0].regions };

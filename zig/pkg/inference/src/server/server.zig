@@ -23907,15 +23907,31 @@ pub const Node = struct {
         return raw.object.contains("detector") or (flag == .string and std.mem.eql(u8, flag.string, "detect"));
     }
     fn validDetectionForm(obj: std.json.ObjectMap) bool {
-        if (obj.get("task")) |v| if (v != .string or (!std.mem.eql(u8, v.string, "read") and !std.mem.eql(u8, v.string, "detect"))) return false;
+        if (obj.contains("images")) {
+            if (obj.get("task")) |v| if (v != .string or (!std.mem.eql(u8, v.string, "read") and !std.mem.eql(u8, v.string, "detect"))) return false;
+        }
         if (obj.get("detector")) |v| if (v != .string) return false;
         return !requestsDetection(.{ .object = obj }) or obj.contains("images");
     }
+    fn apiPolygon(a: std.mem.Allocator, polygon: ?[]const [2]f64) !?[]const []const f64 {
+        const points = polygon orelse return null;
+        if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+        // The request arena must outlive the detector's result for composed reads.
+        const copy = try a.dupe([2]f64, points);
+        const rows = try a.alloc([]const f64, copy.len);
+        for (rows, copy) |*row, *point| row.* = point;
+        return rows;
+    }
+
     fn validateDetections(result: readers_mod.Result) !void {
         if (result.completion != .complete or result.text.len != 0 or result.regions.len > 1024) return error.InvalidDetection;
         for (result.regions) |r| {
             const score = r.confidence orelse return error.InvalidDetection;
             const b = r.bbox;
+            if (r.polygon) |points| {
+                if (points.len < 3 or points.len > 64) return error.InvalidDetection;
+                for (points) |pt| if (!(pt[0] >= b[0] and pt[1] >= b[1] and pt[0] <= b[2] and pt[1] <= b[3])) return error.InvalidDetection;
+            }
             if (r.text.len != 0 or r.coordinate_space != .image_pixels_top_left or !(score >= 0 and score <= 1) or
                 !(b[0] >= 0 and b[1] >= 0 and b[2] > b[0] and b[3] > b[1] and std.math.isFinite(b[2]) and std.math.isFinite(b[3]))) return error.InvalidDetection;
         }
@@ -23923,7 +23939,7 @@ pub const Node = struct {
     fn copyDetections(a: std.mem.Allocator, result: readers_mod.Result) ![]const api.TextRegion {
         try validateDetections(result);
         const out = try a.alloc(api.TextRegion, result.regions.len);
-        for (result.regions, out) |r, *region| region.* = .{ .text = "", .bbox = try a.dupe(f64, &r.bbox), .confidence = r.confidence.?, .coordinate_space = @tagName(r.coordinate_space), .label = if (r.label) |label| try a.dupe(u8, label) else null };
+        for (result.regions, out) |r, *region| region.* = .{ .text = "", .bbox = try a.dupe(f64, &r.bbox), .polygon = try apiPolygon(a, r.polygon), .confidence = r.confidence.?, .coordinate_space = @tagName(r.coordinate_space), .label = if (r.label) |label| try a.dupe(u8, label) else null };
         return out;
     }
 
@@ -24432,6 +24448,7 @@ pub const Node = struct {
         defer reader.deinit();
         if (reader == .multistage and reader.multistage.pipeline.recognizer == null and reader.multistage.pipeline.layout == null) {
             if ((body.task != null and !detecting) or body.detector != null) return ctx.status(400).json(.{ .@"error" = "RECOGNITION_UNSUPPORTED" });
+            if (body.prompt != null or body.max_tokens != null or (body.retain_artifact orelse false)) return ctx.status(400).json(.{ .@"error" = "INVALID_DETECTION_REQUEST" });
             detecting = true;
         }
         if (detecting and reader != .multistage) return ctx.status(400).json(.{ .@"error" = "DETECTION_UNSUPPORTED" });
@@ -24490,7 +24507,7 @@ pub const Node = struct {
             filled = i + 1;
         }
 
-        const prompt_tokens = std.math.mul(usize, exact_prompt_tokens, (body.images orelse @as([]const api.ImageURL, &.{})).len) catch
+        const prompt_tokens = if (detecting) 0 else std.math.mul(usize, exact_prompt_tokens, (body.images orelse @as([]const api.ImageURL, &.{})).len) catch
             std.math.maxInt(usize);
         return ctx.json(api.ReadResponse{
             .object = "list",
@@ -24560,6 +24577,7 @@ pub const Node = struct {
                 out[i] = .{
                     .text = try alloc.dupe(u8, region.text),
                     .bbox = bbox,
+                    .polygon = try apiPolygon(alloc, region.polygon),
                     .coordinate_space = @tagName(region.coordinate_space),
                     .confidence = if (region.confidence) |c| @floatCast(c) else null,
                     .label = if (region.label) |l| try alloc.dupe(u8, l) else null,
@@ -29295,7 +29313,7 @@ fn readerRegionsAlloc(a: std.mem.Allocator, regions: []const readers_mod.Region)
     for (regions) |region| {
         var box: [4]f64 = undefined;
         for (&box, region.bbox) |*v, coord| v.* = coord;
-        const borrowed = readers_api.Region{ .text = region.text, .bbox = box, .coordinate_space = @tagName(region.coordinate_space), .confidence = if (region.confidence) |v| v else null, .label = region.label };
+        const borrowed = readers_api.Region{ .text = region.text, .bbox = box, .polygon = region.polygon, .coordinate_space = @tagName(region.coordinate_space), .confidence = if (region.confidence) |v| v else null, .label = region.label };
         result[n] = try borrowed.clone(a);
         n += 1;
     }
@@ -56368,13 +56386,15 @@ test "reader task detection isolates typed image evidence and rejects non-image 
         ,
         \\{"task":"read","detector":"example/det","images":[]}
         ,
+        \\{"task":"transcriber","audio":"a"}
+        ,
         \\{"task":"detect","audio":"a"}
         ,
         \\{"task":"typo","images":[]}
         ,
     }, 0..) |raw, n| {
         const obj = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
-        try std.testing.expectEqual(n < 2, Node.validDetectionForm(obj.object));
+        try std.testing.expectEqual(n < 3, Node.validDetectionForm(obj.object));
         if (n < 2) try std.testing.expect(Node.requestsDetection(obj));
     }
     var regions = [_]readers_mod.Region{.{ .text = "", .bbox = .{ 1, 2, 3, 4 }, .confidence = 0.97, .coordinate_space = .image_pixels_top_left }};

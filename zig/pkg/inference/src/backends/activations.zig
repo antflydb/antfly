@@ -235,16 +235,30 @@ test "embeddinggemma2 CPU parallel GELU cancellation drains borrowed chunks and 
 /// The erf approximation has a maximum absolute error around 1.5e-7 and is
 /// shared semantically with the device implementation.
 pub fn geluExact(data: []f32) void {
+    geluExactInto(data, data);
+}
+
+// Share the vector polynomial and tail between the graph's standalone
+// primitive and exact GELU. Exact aliasing is supported for consumed inputs.
+pub fn erfInto(input: []const f32, output: []f32) void {
+    var i: usize = 0;
+    while (i + VEC_LEN <= input.len) : (i += VEC_LEN) {
+        output[i..][0..VEC_LEN].* = erfApproxVec(input[i..][0..VEC_LEN].*);
+    }
+    while (i < input.len) : (i += 1) output[i] = erfApproxF32(input[i]);
+}
+
+pub fn geluExactInto(input: []const f32, data: []f32) void {
     const half: F32xN = @splat(0.5);
     const one: F32xN = @splat(1.0);
     const inv_sqrt_two: F32xN = @splat(0.7071067811865476);
     var i: usize = 0;
     while (i + VEC_LEN <= data.len) : (i += VEC_LEN) {
-        const x: F32xN = data[i..][0..VEC_LEN].*;
+        const x: F32xN = input[i..][0..VEC_LEN].*;
         data[i..][0..VEC_LEN].* = half * x * (one + erfApproxVec(x * inv_sqrt_two));
     }
     while (i < data.len) : (i += 1) {
-        const x = data[i];
+        const x = input[i];
         data[i] = 0.5 * x * (1.0 + erfApproxF32(x * 0.7071067811865476));
     }
 }

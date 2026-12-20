@@ -9405,6 +9405,7 @@ const UnsupportedEnrichmentRuntime = struct {
     extract_batches_completed: u64 = 0,
     extract_items_completed: u64 = 0,
     total_extract_ns: u64 = 0,
+    detector_cache: DetectionCache = .{},
     inference_recovery_mutex: std.atomic.Mutex = .unlocked,
     inference_recovery: std.AutoHashMapUnmanaged(InferenceRecoveryKey, InferenceRecoveryState) = .empty,
     inference_timeout_count: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -9515,6 +9516,7 @@ const UnsupportedEnrichmentRuntime = struct {
         clearIndexEmbeddingActivity(self);
         clearPublishedGeneratedArtifacts(self);
         clearIsolatedFailedIndexes(self);
+        self.detector_cache.deinit(self.alloc);
         self.inference_recovery.deinit(self.alloc);
         if (self.pending_scoped_retries) |*state| state.deinit(self.alloc);
         if (self.owns_store) self.store.deinit();
@@ -9983,6 +9985,7 @@ const PlatformEnrichmentRuntime = struct {
     extract_batches_completed: u64 = 0,
     extract_items_completed: u64 = 0,
     total_extract_ns: u64 = 0,
+    detector_cache: DetectionCache = .{},
     inference_recovery_mutex: std.atomic.Mutex = .unlocked,
     inference_recovery: std.AutoHashMapUnmanaged(InferenceRecoveryKey, InferenceRecoveryState) = .empty,
     inference_timeout_count: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -10125,6 +10128,7 @@ const PlatformEnrichmentRuntime = struct {
         clearIndexEmbeddingActivity(self);
         clearPublishedGeneratedArtifacts(self);
         clearIsolatedFailedIndexes(self);
+        self.detector_cache.deinit(self.alloc);
         self.inference_recovery.deinit(self.alloc);
         if (self.pending_scoped_retries) |*state| state.deinit(self.alloc);
         self.publication_flights.deinit(self.alloc);
@@ -23283,6 +23287,7 @@ pub const PrecommitDocumentExecution = struct {
         clearIndexEmbeddingActivity(&self.runtime);
         clearPublishedGeneratedArtifacts(&self.runtime);
         clearIsolatedFailedIndexes(&self.runtime);
+        self.runtime.detector_cache.deinit(alloc);
         self.runtime.inference_recovery.deinit(alloc);
         self.runtime.vector_label_cache.deinit();
         if (builtin.os.tag != .freestanding) self.runtime.ownership.deinit(alloc);
@@ -27881,6 +27886,75 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
 
 const grounded_page = @import("grounded_page.zig");
 
+// Per runtime. Direct mapping bounds both probe time and memory (4 MiB).
+// Contended, oversized and unpinned reads simply use normal inference.
+const DetectionCache = struct {
+    const Digest = [32]u8;
+    const Entry = struct { key: Digest, value: []const u8 };
+    const slot_count = 64;
+    mutex: std.atomic.Mutex = .unlocked,
+    entries: [slot_count]?Entry = @splat(null),
+
+    fn key(req: asset_producer_mod.Request, model: []const u8, width: u32, height: u32) ?Digest {
+        if (req.reader_task != .detect or !req.inline_media_trusted or req.media.len != 1 or !asset_producer_mod.immutableAntflyModel(model)) return null;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly:pdf_text_detection:v1");
+        hash.update(std.mem.asBytes(&width));
+        hash.update(std.mem.asBytes(&height));
+        for ([_][]const u8{ model, req.config_json, req.media[0].mime_type, req.media[0].bytes }) |part| {
+            hash.update(std.mem.asBytes(&part.len));
+            hash.update(part);
+        }
+        return hash.finalResult();
+    }
+
+    fn deinit(self: *DetectionCache, a: Allocator) void {
+        for (&self.entries) |*slot| if (slot.*) |entry| {
+            a.free(entry.value);
+            slot.* = null;
+        };
+    }
+
+    fn lookup(self: *DetectionCache, scratch: Allocator, digest: Digest) ?[]const u8 {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const entry = self.entries[digest[0] % slot_count] orelse return null;
+        if (!std.mem.eql(u8, &entry.key, &digest)) return null;
+        return scratch.dupe(u8, entry.value) catch null;
+    }
+
+    fn store(self: *DetectionCache, a: Allocator, digest: Digest, value: []const u8) void {
+        if (value.len > 64 * 1024 or !self.mutex.tryLock()) return;
+        defer self.mutex.unlock();
+        const slot = &self.entries[digest[0] % slot_count];
+        const copy = a.dupe(u8, value) catch return;
+        if (slot.*) |old| a.free(old.value);
+        slot.* = .{ .key = digest, .value = copy };
+    }
+};
+
+test "content aware OCR cache isolates model, config and exact pixels, owns lookup snapshots" {
+    const a = std.testing.allocator;
+    var cache: DetectionCache = .{};
+    defer cache.deinit(a);
+    const model = "example/det@0123456789abcdef0123456789abcdef01234567";
+    var req = asset_producer_mod.Request{ .producer_type = .reader, .reader_task = .detect, .config_json = "{}", .source_text = "", .inline_media_trusted = true, .media = &.{.{ .bytes = "frame", .mime_type = "image/png" }} };
+    try std.testing.expect(DetectionCache.key(req, "example/det", 1, 1) == null);
+    const first = DetectionCache.key(req, model, 1, 1).?;
+    cache.store(a, first, "first");
+    const snapshot = cache.lookup(a, first).?;
+    defer a.free(snapshot);
+    cache.store(a, first, "replacement");
+    try std.testing.expectEqualStrings("first", snapshot);
+    try std.testing.expect(cache.lookup(a, DetectionCache.key(req, model, 2, 1).?) == null);
+    try std.testing.expect(cache.lookup(a, DetectionCache.key(req, "example/det@0123456789abcdef0123456789abcdef01234568", 1, 1).?) == null);
+    req.config_json = "{\"side\":512}";
+    try std.testing.expect(cache.lookup(a, DetectionCache.key(req, model, 1, 1).?) == null);
+    req.config_json = "{}";
+    req.media = &.{.{ .bytes = "other", .mime_type = "image/png" }};
+    try std.testing.expect(cache.lookup(a, DetectionCache.key(req, model, 1, 1).?) == null);
+}
+
 fn detectPdfPage(runtime: *EnrichmentRuntime, alloc: Allocator, work: Allocator, producer: asset_producer_mod.Producer, config: document_extraction_mod.Config, original: asset_producer_mod.Request, raster: ?document_extraction_mod.RenderedPdfPageRaster, unit: *document_extraction_mod.Unit, source_content_type: []const u8) !bool {
     var arena = std.heap.ArenaAllocator.init(work);
     defer arena.deinit();
@@ -27901,15 +27975,24 @@ fn detectPdfPage(runtime: *EnrichmentRuntime, alloc: Allocator, work: Allocator,
         media[0] = .{ .bytes = encoded, .mime_type = "image/png" };
         req.media = &media;
     }
-    const result = try produceRuntimeOcrCrop(runtime, producer, scratch, req, null);
-    const raw = switch (result) {
+    try producer.invocation_context.check();
+    const started = if (runtimeReadProfileEnabled()) runtime.clock.nowRealtimeNs() else 0;
+    const width = unit.ocr_rendered_width orelse return error.InvalidDetection;
+    const height = unit.ocr_rendered_height orelse return error.InvalidDetection;
+    const digest = DetectionCache.key(req, config.detector_model, width, height);
+    const cached = if (digest) |key| runtime.detector_cache.lookup(scratch, key) else null;
+    const raw = cached orelse switch (try produceRuntimeOcrCrop(runtime, producer, scratch, req, null)) {
         .value => |v| v,
         .item_error => |err| return err.cause,
     };
-    const page = try grounded_page.decode(scratch, raw, config.detector_model, unit.ocr_rendered_width.?, unit.ocr_rendered_height.?);
+    const page = try grounded_page.decode(scratch, raw, config.detector_model, width, height);
+    try producer.invocation_context.check();
     try grounded_page.save(alloc, unit, page);
+    if (cached == null) if (digest) |key| runtime.detector_cache.store(runtime.alloc, key, raw);
     // Grounding explicitly requests visual evidence even on a stamped photo.
-    return !std.mem.eql(u8, config.ocr_prompt, "grounding") and std.mem.eql(u8, unit.ocr_trigger_reasons orelse "", "too_short") and nativeSpansCover(unit.*) and grounded_page.coversNative(unit.*, page);
+    const covered = !std.mem.eql(u8, config.ocr_prompt, "grounding") and std.mem.eql(u8, unit.ocr_trigger_reasons orelse "", "too_short") and nativeSpansCover(unit.*) and grounded_page.coversNative(unit.*, page);
+    if (started != 0) std.log.info("read-profile phase=detector page={?d} regions={d} hit={} reader_skipped={} reason={s} elapsed_ms={d:.3}", .{ unit.page_number, page.detections.len, cached != null, covered, if (covered) "native_covered" else if (page.detections.len == 0) "abstain" else "reader_required", profileElapsedMs(runtime, started) });
+    return covered;
 }
 
 fn splitGroundedPage(a: Allocator, unit: *document_extraction_mod.Unit, parsed: *RuntimeParsedGeneratedUnitText, frame: document_extraction_mod.Unit, model: []const u8) !void {

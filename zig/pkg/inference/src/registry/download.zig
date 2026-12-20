@@ -1151,6 +1151,7 @@ fn writeSyntheticMetadata(
             const metadata = try std.json.Stringify.valueAlloc(allocator, .{
                 .model_type = "paddleocr",
                 .pipeline_type = "multistage_ocr",
+                .reader_tasks = .{"detect"},
                 .stages = .{ .detection = .{ .model_file = "inference.onnx", .post_processor = "db", .bgr = true, .threshold = item.threshold, .box_threshold = item.box_threshold, .unclip_ratio = item.unclip_ratio } },
             }, .{});
             defer allocator.free(metadata);
@@ -5956,6 +5957,7 @@ test "native detector pull installs a pinned detection-only reader" {
         defer a.free(raw);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
         defer parsed.deinit();
+        try std.testing.expectEqualStrings("detect", parsed.value.object.get("reader_tasks").?.array.items[0].string);
         const stages = parsed.value.object.get("stages").?.object;
         try std.testing.expect(stages.get("recognition") == null);
         try std.testing.expect(stages.get("detection").?.object.get("bgr").?.bool);

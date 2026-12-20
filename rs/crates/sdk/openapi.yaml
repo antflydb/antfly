@@ -57090,6 +57090,17 @@ components:
         text:
           type: string
           description: Recognized text within the region
+        polygon:
+          type: array
+          description: Optional outline in the same coordinate space as bbox, in vertex order.
+          minItems: 3
+          maxItems: 64
+          items:
+            type: array
+            minItems: 2
+            maxItems: 2
+            items:
+              type: number
         bbox:
           type: array
           nullable: true

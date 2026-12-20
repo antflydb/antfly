@@ -1167,14 +1167,13 @@ fn fuseMatmulNoBias(allocator: std.mem.Allocator, work: *Graph, reachable: []con
 
 // ── GELU Pattern Detection (erf and tanh approximations) ─────────────
 //
-// Two canonical primitive forms produce fused_gelu:
+// Two canonical primitive forms produce distinct GELU operations:
 //   * Erf-form (exact):
 //       0.5 · x · (1 + erf(x · (1/√2)))
 //   * Tanh-form (approximate, the form Builder.gelu emits):
 //       0.5 · x · (1 + tanh(√(2/π) · (x + 0.044715 · x³)))
 //
-// Both anchor on a top-level `mul` whose two operands are
-// `mul(x, 0.5)` (or `mul(0.5, x)`) and `add(1, inner)`.
+// The half factor may precede the gate or follow it for erf-form graphs.
 
 fn fuseGELUFromPrimitives(allocator: std.mem.Allocator, work: *Graph, reachable: []const bool) !PairFusionResult {
     var redirects = std.ArrayListUnmanaged(Redirect).empty;
@@ -1193,17 +1192,12 @@ fn fuseGELUFromPrimitives(allocator: std.mem.Allocator, work: *Graph, reachable:
         const b = n.inputs[1];
         if (a == null_node or b == null_node) continue;
 
-        // Try both operand orders. Each side must be either a halfX
-        // factor (mul(x, 0.5)) or a one_plus_inner factor.
-        const x_id_opt: ?NodeId = blk: {
-            if (matchesGELUOperands(work, a, b)) |x| break :blk x;
-            if (matchesGELUOperands(work, b, a)) |x| break :blk x;
-            break :blk null;
-        };
-        const x_id = x_id_opt orelse continue;
+        const exact = exactGeluInput(work, a, b) orelse exactGeluInput(work, b, a);
+        const x_id = exact orelse matchesGELUOperands(work, a, b) orelse matchesGELUOperands(work, b, a) orelse continue;
+        if (!shapesEqual(work.node(x_id).output_shape, n.output_shape)) continue;
 
         const fused_id = try work.addNode(.{
-            .op = .{ .fused_gelu = {} },
+            .op = if (exact != null) .{ .fused_gelu_exact = {} } else .{ .fused_gelu = {} },
             .output_shape = n.output_shape,
             .inputs = .{ x_id, null_node, null_node, null_node },
             .num_inputs = 1,
@@ -1215,8 +1209,29 @@ fn fuseGELUFromPrimitives(allocator: std.mem.Allocator, work: *Graph, reachable:
     return .{ .redirects = redirects, .num_rewrites = num_rewrites };
 }
 
-/// Returns the underlying `x` if (`half_x_id`, `one_plus_inner_id`) form
-/// the GELU canonical pair `(0.5·x, 1 + erf(...) | 1 + tanh(...))`.
+// ONNX exports may multiply by 0.5 before or after the gate. Match
+// the exact constants and the same input edge in both branches. The erf
+// and tanh forms require different fused opcodes.
+fn exactGeluInput(g: *const Graph, a: NodeId, b: NodeId) ?NodeId {
+    if (g.node(a).op != .mul) return null;
+    const pair = g.node(a).inputs;
+    if (isConstScalarValue(g, b, 0.5)) {
+        if (exactGeluGate(g, pair[1], pair[0])) return pair[0];
+        if (exactGeluGate(g, pair[0], pair[1])) return pair[1];
+        return null;
+    }
+    const x = if (isConstScalarValue(g, pair[0], 0.5)) pair[1] else if (isConstScalarValue(g, pair[1], 0.5)) pair[0] else return null;
+    return if (exactGeluGate(g, b, x)) x else null;
+}
+
+fn exactGeluGate(g: *const Graph, gate: NodeId, x: NodeId) bool {
+    if (gate == null_node or x == null_node or g.node(gate).op != .add) return false;
+    const pair = g.node(gate).inputs;
+    const inner = if (isConstScalarValue(g, pair[0], 1)) pair[1] else if (isConstScalarValue(g, pair[1], 1)) pair[0] else return false;
+    if (inner == null_node or g.node(inner).op != .erf) return false;
+    return matchErfOfScaledX(g, g.node(inner).inputs[0], x);
+}
+
 fn matchesGELUOperands(graph: *const Graph, half_x_id: NodeId, one_plus_inner_id: NodeId) ?NodeId {
     const x_id = matchHalfX(graph, half_x_id) orelse return null;
     if (!matchOnePlusGELUInner(graph, one_plus_inner_id, x_id)) return null;
@@ -1233,8 +1248,7 @@ fn matchHalfX(graph: *const Graph, id: NodeId) ?NodeId {
     return null;
 }
 
-/// Matches `add(1, erf(x · 1/√2))` (erf form) or
-///         `add(1, tanh(√(2/π) · (x + 0.044715·x³)))` (tanh form).
+/// Matches `add(1, tanh(√(2/π) · (x + 0.044715·x³)))` (tanh form).
 fn matchOnePlusGELUInner(graph: *const Graph, id: NodeId, x_id: NodeId) bool {
     if (id == null_node or id >= graph.nodeCount()) return false;
     const add_node = graph.node(id);
@@ -1244,7 +1258,6 @@ fn matchOnePlusGELUInner(graph: *const Graph, id: NodeId, x_id: NodeId) bool {
     if (inner_id == null_node or inner_id >= graph.nodeCount()) return false;
     const inner = graph.node(inner_id);
     switch (inner.op) {
-        .erf => return matchErfOfScaledX(graph, inner.inputs[0], x_id),
         .tanh => return matchTanhOfTanhGELUInner(graph, inner.inputs[0], x_id),
         else => return false,
     }
@@ -1264,12 +1277,12 @@ fn matchErfOfScaledX(graph: *const Graph, scaled_id: NodeId, x_id: NodeId) bool 
     const sqrt_2: f32 = 1.41421356;
     switch (n.op) {
         .mul => {
-            if (n.inputs[0] == x_id and isApproxScalarValue(graph, n.inputs[1], inv_sqrt_2)) return true;
-            if (n.inputs[1] == x_id and isApproxScalarValue(graph, n.inputs[0], inv_sqrt_2)) return true;
+            if (n.inputs[0] == x_id and isConstScalarValue(graph, n.inputs[1], inv_sqrt_2)) return true;
+            if (n.inputs[1] == x_id and isConstScalarValue(graph, n.inputs[0], inv_sqrt_2)) return true;
             return false;
         },
         .div => {
-            if (n.inputs[0] == x_id and isApproxScalarValue(graph, n.inputs[1], sqrt_2)) return true;
+            if (n.inputs[0] == x_id and isConstScalarValue(graph, n.inputs[1], sqrt_2)) return true;
             return false;
         },
         else => return false,
@@ -4825,7 +4838,26 @@ test "fuse detects erf-form GELU pattern" {
     defer result.deinit();
 
     const out_id = result.graph.outputs.items[0];
-    try std.testing.expectEqual(@as(std.meta.Tag(node_mod.OpCode), .fused_gelu), std.meta.activeTag(result.graph.node(out_id).op));
+    try std.testing.expectEqual(@as(std.meta.Tag(node_mod.OpCode), .fused_gelu_exact), std.meta.activeTag(result.graph.node(out_id).op));
+}
+
+test "fuse detects erf-form GELU with a trailing half and preserves nearby constants" {
+    const allocator = std.testing.allocator;
+    for ([_]f32{ 1.41421356, 1.41425 }, 0..) |divisor, idx| {
+        var g = Graph.init(allocator);
+        defer g.deinit();
+        var b = Builder.init(&g);
+        const x = try b.parameter("x", Shape.init(.f32, &.{ 3, 4 }));
+        const scaled = try b.div(x, try b.scalarConst(.f32, divisor));
+        const gate = try b.add(try b.erfOp(scaled), try b.scalarConst(.f32, 1.0));
+        const y = try b.mul(try b.mul(x, gate), try b.scalarConst(.f32, 0.5));
+        try g.markOutput(y);
+        var result = try fuse(allocator, &g);
+        defer result.deinit();
+        const op = result.graph.node(result.graph.outputs.items[0]).op;
+        try std.testing.expect((op == .fused_gelu_exact) == (idx == 0));
+        try std.testing.expect(op != .fused_gelu);
+    }
 }
 
 test "fuse detects tanh-form GELU pattern" {

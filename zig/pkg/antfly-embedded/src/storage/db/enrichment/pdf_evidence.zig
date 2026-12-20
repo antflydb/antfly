@@ -196,12 +196,35 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
     return .{ .literal = try a.dupe(u8, text), .repaired = false, .figure = figure, .conflict = conflict, .unchanged_prefix = prefix };
 }
 
-// Readers may emphasize the exact identifier. Accept only a balanced
-// Markdown wrapper around the complete token, without modifying evidence.
+// A reader can place a stamp in its own table cell or emphasize it in
+// Markdown. Require matching wrappers and a complete token. Attributes,
+// adjacent prose and partial identifiers remain ambiguous.
 fn matchesStampToken(token: []const u8, id: []const u8) bool {
     if (std.mem.eql(u8, token, id)) return true;
+    inline for (.{ "th", "td" }) |cell| {
+        const open = "<" ++ cell ++ ">";
+        const close = "</" ++ cell ++ ">";
+        if (token.len == id.len + open.len + close.len and
+            std.ascii.eqlIgnoreCase(token[0..open.len], open) and
+            std.mem.eql(u8, token[open.len..][0..id.len], id) and
+            std.ascii.eqlIgnoreCase(token[token.len - close.len ..], close)) return true;
+    }
     for ([_][]const u8{ "*", "**", "_", "__", "`" }) |wrapper| {
         if (token.len == id.len + 2 * wrapper.len and std.mem.startsWith(u8, token, wrapper) and std.mem.endsWith(u8, token, wrapper) and std.mem.eql(u8, token[wrapper.len..][0..id.len], id)) return true;
     }
     return false;
+}
+
+test "content aware OCR preserves exact table cell stamps without accepting partial identifiers" {
+    const a = std.testing.allocator;
+    const id = "TEST00001234";
+    for ([_][]const u8{ "<th>TEST00001234</th>", "<TD>TEST00001234</TD>" }) |valid| {
+        try std.testing.expect(try project(a, id, valid) == null);
+    }
+    for ([_][]const u8{ "<th>TEST00001234</td>", "<td>TEST000012345</td>", "<th>TEST00001235</th>", "<td>TEST00001234!</td>", "<th>TEST00001234" }) |invalid| {
+        const check = (try project(a, id, invalid)).?;
+        defer a.free(check.literal);
+        try std.testing.expect(check.conflict);
+        try std.testing.expectEqualStrings(invalid, check.literal);
+    }
 }

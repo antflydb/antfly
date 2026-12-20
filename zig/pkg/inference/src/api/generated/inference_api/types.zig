@@ -4981,6 +4981,8 @@ pub const TextRegion = struct {
     fields: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Recognized text within the region
     text: []const u8,
+    /// Optional outline in the same coordinate space as bbox, in vertex order.
+    polygon: ?[]const []const f64 = null,
     /// Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing.
     bbox: ?[]const f64,
     /// Recognition confidence score (0-1)
@@ -5000,6 +5002,7 @@ pub const TextRegion = struct {
         .{ "tables", "tables", true },
         .{ "fields", "fields", false },
         .{ "text", "text", false },
+        .{ "polygon", "polygon", true },
         .{ "bbox", "bbox", false },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
@@ -5067,6 +5070,10 @@ pub const TextRegion = struct {
         }
         try jw.objectField("text");
         try jw.write(self.text);
+        if (self.polygon) |value| {
+            try jw.objectField("polygon");
+            try jw.write(value);
+        }
         try jw.objectField("bbox");
         try jw.write(self.bbox);
         if (self.confidence) |value| {

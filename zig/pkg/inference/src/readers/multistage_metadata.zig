@@ -149,7 +149,27 @@ fn loadMetadata(allocator: std.mem.Allocator, artifacts: *const PublishedArtifac
         }
     }
 
+    if (isMultiStage(&metadata)) if (obj.get("reader_tasks")) |tasks| {
+        try validateTasks(&metadata, tasks);
+    };
     return metadata;
+}
+
+// Older packages infer these tasks from their stages. An explicit list
+// describes the same executable pipeline and cannot add a missing stage.
+fn validateTasks(metadata: *const MultiStageMetadata, tasks: std.json.Value) !void {
+    if (tasks != .array or tasks.array.items.len == 0 or tasks.array.items.len > 2) return error.InvalidMetadata;
+    var detect = false;
+    var read = false;
+    for (tasks.array.items) |item| {
+        if (item != .string) return error.InvalidMetadata;
+        if (std.mem.eql(u8, item.string, "detect") and !detect) {
+            detect = true;
+        } else if (std.mem.eql(u8, item.string, "read") and !read) {
+            read = true;
+        } else return error.InvalidMetadata;
+    }
+    if (!detect or !metadata.stages.contains("detection") or read != (metadata.stages.contains("recognition") or metadata.stages.contains("layout"))) return error.InvalidMetadata;
 }
 
 pub fn isMultiStage(metadata: *const MultiStageMetadata) bool {
@@ -396,4 +416,24 @@ test "parses vision2seq recognition stage metadata" {
     try std.testing.expectEqualStrings("rec_decoder.onnx", recognition.decoder_file.?);
     try std.testing.expectEqualStrings("layout.onnx", metadata.stages.get("layout").?.model_file.?);
     try std.testing.expectEqualStrings("order.onnx", metadata.stages.get("order").?.model_file.?);
+}
+
+test "reader task detection checks executable stages and legacy inference" {
+    const a = std.testing.allocator;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", dir.sub_path[0..] });
+    defer a.free(path);
+    for ([_][]const u8{ "", "\"reader_tasks\":[\"detect\"],", "\"reader_tasks\":[\"detect\",\"read\"],", "\"reader_tasks\":[\"detect\",\"detect\"],", "\"reader_tasks\":[\"layout\"]," }, 0..) |field, index| {
+        const raw = try std.mem.concat(a, u8, &.{
+            "{", field,
+            \\ "pipeline_type":"multistage_ocr","stages":{"detection":{"model_file":"det.onnx","post_processor":"db"}}}
+        });
+        defer a.free(raw);
+        try dir.dir.writeFile(std.testing.io, .{ .sub_path = "antfly_metadata.json", .data = raw });
+        if (index < 2) {
+            var meta = try loadFromDir(a, path);
+            defer meta.deinit();
+        } else try std.testing.expectError(error.InvalidMetadata, loadFromDir(a, path));
+    }
 }

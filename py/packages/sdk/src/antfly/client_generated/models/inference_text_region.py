@@ -37,6 +37,7 @@ class InferenceTextRegion:
         tables (list[InferenceTextRegionTablesItem] | Unset): Tables owned by this region, including cells and
             provenance.
         fields (InferenceTextRegionFieldsType0 | None | Unset): Structured output owned by this region.
+        polygon (list[list[float]] | Unset): Optional outline in the same coordinate space as bbox, in vertex order.
         confidence (float | Unset): Recognition confidence score (0-1)
         label (str | Unset): Semantic label from layout analysis (e.g., text, title, table)
         coordinate_space (InferenceTextRegionCoordinateSpace | Unset): Coordinate convention reported by the reader for
@@ -52,6 +53,7 @@ class InferenceTextRegion:
     children: list[InferenceTextRegionChildrenItem] | Unset = UNSET
     tables: list[InferenceTextRegionTablesItem] | Unset = UNSET
     fields: InferenceTextRegionFieldsType0 | None | Unset = UNSET
+    polygon: list[list[float]] | Unset = _attrs_field(default=UNSET, kw_only=True)
     confidence: float | Unset = UNSET
     label: str | Unset = UNSET
     coordinate_space: InferenceTextRegionCoordinateSpace | Unset = UNSET
@@ -109,6 +111,14 @@ class InferenceTextRegion:
         else:
             fields = self.fields
 
+        polygon: list[list[float]] | Unset = UNSET
+        if not isinstance(self.polygon, Unset):
+            polygon = []
+            for polygon_item_data in self.polygon:
+                polygon_item = polygon_item_data
+
+                polygon.append(polygon_item)
+
         confidence = self.confidence
 
         label = self.label
@@ -139,6 +149,8 @@ class InferenceTextRegion:
             field_dict["tables"] = tables
         if fields is not UNSET:
             field_dict["fields"] = fields
+        if polygon is not UNSET:
+            field_dict["polygon"] = polygon
         if confidence is not UNSET:
             field_dict["confidence"] = confidence
         if label is not UNSET:
@@ -234,6 +246,15 @@ class InferenceTextRegion:
 
         fields = _parse_fields(d.pop("fields", UNSET))
 
+        _polygon = d.pop("polygon", UNSET)
+        polygon: list[list[float]] | Unset = UNSET
+        if _polygon is not UNSET:
+            polygon = []
+            for polygon_item_data in _polygon:
+                polygon_item = cast(list[float], polygon_item_data)
+
+                polygon.append(polygon_item)
+
         confidence = d.pop("confidence", UNSET)
 
         label = d.pop("label", UNSET)
@@ -255,6 +276,7 @@ class InferenceTextRegion:
             children=children,
             tables=tables,
             fields=fields,
+            polygon=polygon,
             confidence=confidence,
             label=label,
             coordinate_space=coordinate_space,
