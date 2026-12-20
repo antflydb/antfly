@@ -84,13 +84,22 @@ pub const Read = struct {
         bind_scope: ?*const fn (*anyopaque, types.SearchRequest) anyerror!void = null,
         /// The retained reader owns a certifiable completed prefix. Call
         /// only after releasing the capture fence, within admission's budget.
-        validate_admission: ?*const fn (*anyopaque, u64) anyerror!void = null,
+        validate_admission: ?*const fn (*anyopaque, u64, bool) anyerror!void = null,
+        check_primary_interval: ?*const fn (*anyopaque) anyerror!void = null,
     };
     const Abi = callbacks.Boundary(VTable);
 
-    pub fn validateAdmission(self: Read, deadline: u64) !void {
+    /// Called on the original owner after the last statement pin. The
+    /// epoch never leaves the storage engine and cannot be compared across
+    /// owners. A missed interval requires a completely new admission.
+    pub fn checkPrimaryInterval(self: Read) !void {
+        const check = self.vtable.check_primary_interval orelse return error.SqlStatementSnapshotRequired;
+        return Abi.call("check_primary_interval", self.boundary_dispatch, check, .{self.ptr});
+    }
+
+    pub fn validateAdmission(self: Read, deadline: u64, unchanged: bool) !void {
         const check = self.vtable.validate_admission orelse return error.SqlStatementSnapshotRequired;
-        return Abi.call("validate_admission", self.boundary_dispatch, check, .{ self.ptr, deadline });
+        return Abi.call("validate_admission", self.boundary_dispatch, check, .{ self.ptr, deadline, unchanged });
     }
 
     pub fn authorizeGraphKeys(self: Read, a: Allocator, keys: []const []const u8) ![]bool {
@@ -147,6 +156,22 @@ pub const Read = struct {
         const Owner = struct {
             alloc: Allocator,
             pin: DB.RankedStatement,
+            primary_admission: @TypeOf(fence.primary.admission),
+            primary_epoch: u64,
+
+            fn checkPrimaryInterval(raw: *anyopaque) !void {
+                const owner = from(raw);
+                if (owner.pin.reader.db.core.snapshot_admission != owner.primary_admission) return error.CatalogGenerationChanged;
+                const current = owner.primary_admission.quietRevision() orelse {
+                    std.log.debug("statement interval busy", .{});
+                    return error.Backpressured;
+                };
+                if (current != owner.primary_epoch) {
+                    std.log.debug("statement interval mutation from={d} to={d}", .{ owner.primary_epoch, current });
+                    return error.Backpressured;
+                }
+            }
+
             fn from(raw: *anyopaque) *@This() {
                 return @ptrCast(@alignCast(raw));
             }
@@ -207,7 +232,7 @@ pub const Read = struct {
         const target = try db.statementFenceSequence(fence);
         const owner = try a.create(Owner);
         errdefer a.destroy(owner);
-        owner.* = .{ .alloc = a, .pin = try db.captureRankedStatementAtFence(a, input.request, fence) };
+        owner.* = .{ .alloc = a, .primary_admission = fence.primary.admission, .primary_epoch = fence.primary.admission.mutationRevision(), .pin = try db.captureRankedStatementAtFence(a, input.request, fence) };
         errdefer owner.pin.deinit();
         const schema = owner.pin.schemaVersion();
         if (input.schema_version != null and input.schema_version != schema) return error.SchemaVersionChanged;
@@ -220,7 +245,7 @@ pub const Read = struct {
         return .{
             .ptr = owner,
             .reserved = if (@hasDecl(DB.RankedStatement, "canAlign")) owner.pin.canAlign() else false,
-            .vtable = &.{ .authorize_graph_keys = Owner.authorize, .bind_scope = Owner.bind, .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
+            .vtable = &.{ .authorize_graph_keys = Owner.authorize, .bind_scope = Owner.bind, .align_reserved = Owner.advance, .validate = Owner.check, .check_primary_interval = Owner.checkPrimaryInterval, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,

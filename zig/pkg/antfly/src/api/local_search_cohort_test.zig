@@ -1378,6 +1378,7 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
             break :blk try left.captureRankedReadAtFence(alloc, &fence, .{ .table = "docs", .table_id = 7, .schema_version = null, .request = hour_req });
         };
         defer empty.deinit();
+        try empty.checkPrimaryInterval();
         var rows = try empty.search(alloc, &.{});
         defer rows.deinit();
         try std.testing.expectEqual(0, rows.total_hits);
@@ -1589,6 +1590,9 @@ fn checkOwnerPair(comptime Owner: type, reopen: bool, missing_projection: bool) 
         // or aggregation. Only the two old rows are valid for this statement.
         try left.batch(.{ .deletes = &.{"a"}, .sync_level = .full_index });
         try right.batch(.{ .writes = &.{.{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":80}" }}, .sync_level = .full_index });
+        // The retained image remains readable, but cannot establish a new
+        // overlapping physical cut across the intervening primary write.
+        try std.testing.expectError(error.Backpressured, retained.checkPrimaryInterval());
     }
     {
         var totals = query_api.QueryResponseMeta{};
@@ -2857,4 +2861,26 @@ test "retained read client search cohort rejects a rewound quorum and allows new
     try std.testing.expectError(error.ReadUnavailable, prefix.qualify(5, 7, 9, true, 19, 22));
     try std.testing.expect(try prefix.qualify(5, 7, 9, true, 21, 20) == null);
     try proof.validateRetained((try prefix.qualify(5, 7, 9, true, 21, 22)).?);
+}
+
+test "retained read client search cohort physical interval rejects an advancing control entry" {
+    const Barrier = @import("../raft/read_gate.zig").ReadSafetyBarrier;
+    const Probe = struct {
+        fn wait(_: *anyopaque, _: u64, _: []const u8) anyerror!void {
+            return error.UnexpectedCall;
+        }
+        fn certify(raw: *anyopaque, _: u64, _: u64, _: u64, _: ?u64, _: db_mod.types.CancellationToken) anyerror!Barrier.FrozenProof {
+            const proof: *Barrier.FrozenProof = @ptrCast(@alignCast(raw));
+            return proof.*;
+        }
+    };
+    const captured = Barrier.FrozenProof{ .incarnation = 5, .term = 9, .applied_index = 20, .local_mount = 7 };
+    var current = captured;
+    const barrier = Barrier{ .ptr = &current, .vtable = &.{ .wait_read_safe = Probe.wait, .certify_completed_prefix = Probe.certify } };
+    try barrier.validateRetainedPosition(1, captured, null, .none, .unchanged);
+    current.applied_index += 1;
+    try barrier.validateRetainedProof(1, captured, null, .none);
+    try std.testing.expectError(error.Backpressured, barrier.validateRetainedPosition(1, captured, null, .none, .unchanged));
+    current.local_mount = 8;
+    try std.testing.expectError(error.NotLeader, barrier.validateRetainedPosition(1, captured, null, .none, .unchanged));
 }

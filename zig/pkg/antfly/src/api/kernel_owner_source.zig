@@ -12350,11 +12350,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             try validate(raw);
             return if (advanced) self.native.identity_generation else null;
         }
-        fn validateAdmission(raw: *anyopaque, deadline: u64) !void {
+        fn validateAdmission(raw: *anyopaque, deadline: u64, unchanged: bool) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (self.authority != .certified) return error.SqlStatementSnapshotRequired;
-            try RoutedStatementSnapshot.checkAuthority(self, .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation });
+            try RoutedStatementSnapshot.checkPosition(self, .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation }, if (unchanged) .unchanged else .prefix);
             try self.native.validate();
+            if (unchanged) try self.native.checkPrimaryInterval();
         }
         fn validate(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -12439,6 +12440,10 @@ pub const ProvisionedKernelOwnerSource = struct {
             return checkAuthority(self, request);
         }
         fn checkAuthority(self: anytype, request: db_types.ScanOptions) !void {
+            return checkPosition(self, request, .prefix);
+        }
+        fn checkPosition(self: anytype, request: db_types.ScanOptions, position: read_gate.ReadSafetyBarrier.Position) !void {
+            if (position == .unchanged and self.route.route.execution != .raft) return error.SqlStatementSnapshotRequired;
             if (self.cancellation) |token| try token.check();
             const now = platform_time.monotonicNs();
             if (self.deadline_ns) |deadline| if (now >= deadline) return error.DeadlineExceeded;
@@ -12474,7 +12479,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;
                 };
-                self.source.read_safety_barrier.validateRetainedProof(self.group, proof, deadline, request.cancellation orelse .none) catch |err| {
+                self.source.read_safety_barrier.validateRetainedPosition(self.group, proof, deadline, request.cancellation orelse .none, position) catch |err| {
                     if (err != error.ReadUnavailable) return err;
                     budget.sleepNs(std.time.ns_per_ms) catch return error.ReadUnavailable;
                     continue;

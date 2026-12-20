@@ -73,12 +73,27 @@ pub const ReadSafetyBarrier = struct {
     };
 
     pub fn validateRetainedProof(self: ReadSafetyBarrier, group: u64, proof: FrozenProof, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        return self.validateRetainedPosition(group, proof, deadline, cancellation, .prefix);
+    }
+
+    pub const Position = enum { prefix, unchanged };
+
+    pub fn validateRetainedPosition(self: ReadSafetyBarrier, group: u64, proof: FrozenProof, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken, position: Position) !void {
+        if (position == .unchanged and (proof.native != null or proof.quepaxa != null or proof.local_mount == null))
+            return error.SqlStatementSnapshotRequired;
         if (proof.quepaxa != null) {
             const validate = self.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
             return validate(self.ptr, group, proof, deadline, cancellation);
         }
         const certify = self.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
-        try proof.validateRetained(try certify(self.ptr, group, proof.term, proof.applied_index, deadline, cancellation));
+        const completed = try certify(self.ptr, group, proof.term, proof.applied_index, deadline, cancellation);
+        try proof.validateRetained(completed);
+        // A logical window tolerates newer commits. A physical interval
+        // cannot span even a metadata-only Raft operation such as install.
+        if (position == .unchanged and completed.applied_index != proof.applied_index) {
+            std.log.debug("statement interval advanced group={d} from={d} to={d}", .{ group, proof.applied_index, completed.applied_index });
+            return error.Backpressured;
+        }
     }
 
     pub const CompletedPrefix = struct {

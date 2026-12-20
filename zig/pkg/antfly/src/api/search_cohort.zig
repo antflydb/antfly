@@ -398,6 +398,9 @@ pub const CaptureQueue = struct {
         alignment_repins: usize = 0,
         fence_misses: usize = 0,
         prefix_misses: usize = 0,
+        require_overlap: bool = false,
+        prefer_overlap_once: bool = false,
+        interval_repins: usize = 0,
         last_busy_group: u64 = 0,
 
         pub fn enter(self: *Turn, phase: Phase, group: u64) void {
@@ -692,6 +695,7 @@ pub fn Participant(comptime Pin: type) type {
         // Only local owners that check routing on capture and prove the
         // frozen prefix again at validation can retry without re-admission.
         recapturable: bool = false,
+        validate_interval: ?*const fn (*Pin, u64) anyerror!void = null,
         capture: *const fn (*anyopaque, std.mem.Allocator) anyerror!?Fence,
         pin: *const fn (*anyopaque, std.mem.Allocator, Fence) anyerror!Reader(Pin),
     };
@@ -998,13 +1002,26 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
         try part.admit(part.ctx);
     }
-    if (opts.required_lineage != null and opts.companion == null) {
-        // A catalog-bound timeline proves visibility at the intersection
-        // of immutable windows. Each range needs only its own capture
-        // fence. Never infer this mode from an untrusted first reply.
+    // With immutable local owners, prove overlap using the primary
+    // mutation epoch. Every pin precedes every validation. If no primary
+    // changed in its interval, all primary cuts coexisted at the last pin.
+    // Replacing a pin invalidates every earlier interval proof.
+    // Contention is transient. Give the simultaneous capture one turn,
+    // then allow interval proofs again if it failed to acquire all owners.
+    const overlap = if (opts.capture_turn) |turn| blk: {
+        defer turn.prefer_overlap_once = false;
+        break :blk turn.require_overlap or turn.prefer_overlap_once;
+    } else false;
+    const intervals = opts.required_lineage == null and opts.companion == null and
+        !overlap and
+        opts.deadline_ns != null and participants.len > 1 and for (participants) |part|
+    {
+        if (part.validate_interval == null) break false;
+    } else true;
+    if (intervals or (opts.required_lineage != null and opts.companion == null)) {
         for (participants, readers) |part, *entry| {
             try opts.check();
-            entry.* = try captureWindow(Pin, alloc, part, opts);
+            entry.* = try captureWindow(Pin, alloc, part, opts, intervals);
             pinned += 1;
             if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
             entry.fenced = .{
@@ -1012,6 +1029,44 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
                 .identity = try entry.proof.fencedIdentity(),
             };
         }
+        if (intervals) {
+            // Only a full lap after the latest capture proves overlap.
+            // Charge the whole invalidated lap against a budget of N
+            // extra checks. Even a moving last shard costs at most 2N
+            // checks before falling back to simultaneous fencing.
+            var index: usize = 0;
+            var verified: usize = 0;
+            var remaining = readers.len;
+            while (verified < readers.len) : (index = (index + 1) % readers.len) {
+                try opts.check();
+                if (opts.replay_budget) |budget| try budget.checkpoint();
+                const part = participants[index];
+                const entry = &readers[index];
+                if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
+                part.validate_interval.?(&entry.value, opts.deadline_ns.?) catch |err| {
+                    if (err == error.Backpressured and remaining > verified) {
+                        remaining -= verified + 1;
+                        if (opts.capture_turn) |turn| turn.interval_repins +|= 1;
+                        try replaceReader(Pin, alloc, part, entry, opts, true);
+                        verified = 0;
+                        continue;
+                    }
+                    if (opts.capture_turn) |turn| switch (err) {
+                        error.SqlStatementSnapshotRequired, error.Backpressured => {
+                            if (err == error.SqlStatementSnapshotRequired)
+                                turn.require_overlap = true
+                            else
+                                turn.prefer_overlap_once = true;
+                            return error.Backpressured;
+                        },
+                        else => {},
+                    };
+                    return err;
+                };
+                verified += 1;
+            }
+        }
+        try opts.check();
     } else {
         // Physical positions and independent table clocks require an overlapping cut.
         const extra = if (opts.companion) |secondary| secondary.fence_count else 0;
@@ -1154,13 +1209,13 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
 /// Each logical window is proven independently. Losing the final
 /// owner's try-lock or frozen prefix cannot invalidate earlier windows.
 /// Only re-admit after repin has released the fence and rejected reader.
-fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options) !Reader(Pin) {
-    const budget = opts.replay_budget orelse return repin(Pin, alloc, part, opts);
+fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool) !Reader(Pin) {
+    const budget = opts.replay_budget orelse return repin(Pin, alloc, part, opts, defer_proof);
     var delay: u64 = std.time.ns_per_ms;
     for (0..12) |attempt| {
         try opts.check();
         try budget.checkpoint();
-        return repin(Pin, alloc, part, opts) catch |err| {
+        return repin(Pin, alloc, part, opts, defer_proof) catch |err| {
             if (opts.capture_turn) |turn| {
                 turn.window_retries +|= 1;
                 turn.capture_failures[@backingInt(turn.phase)] +|= 1;
@@ -1183,6 +1238,22 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
         };
     }
     unreachable;
+}
+
+fn replaceReader(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), entry: *Reader(Pin), opts: Options, defer_proof: bool) !void {
+    const prior = entry.proof;
+    var replacement = try captureWindow(Pin, alloc, part, opts, defer_proof);
+    errdefer replacement.value.deinit();
+    const next = replacement.proof;
+    if (!std.meta.eql(next.sequence_domain, prior.sequence_domain) or
+        !std.meta.eql(next.range_digest, prior.range_digest) or
+        !std.meta.eql(next.publication, prior.publication) or
+        next.schema_version != prior.schema_version or next.target_revision < prior.target_revision)
+        return error.CatalogGenerationChanged;
+    if (next.read_revision < prior.read_revision) return error.IndexRebuilding;
+    replacement.fenced = .{ .revision = next.target_revision, .identity = try next.fencedIdentity() };
+    entry.value.deinit();
+    entry.* = replacement;
 }
 
 /// A busy range can advance on every new acquisition while an idle
@@ -1229,20 +1300,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             // in captureWindow. A failed validation still forces admission
             // there. Remote preparations are consumed by the first pin.
             if (!part.recapturable) try part.admit(part.ctx);
-            var replacement = try captureWindow(Pin, alloc, part, opts);
-            var transferred = false;
-            defer if (!transferred) replacement.value.deinit();
-            const next = replacement.proof;
-            if (!std.meta.eql(next.sequence_domain, prior.sequence_domain) or
-                !std.meta.eql(next.range_digest, prior.range_digest) or
-                !std.meta.eql(next.publication, prior.publication) or
-                next.schema_version != prior.schema_version or next.target_revision < prior.target_revision)
-                return error.CatalogGenerationChanged;
-            if (next.read_revision < prior.read_revision) return error.IndexRebuilding;
-            replacement.fenced = .{ .revision = next.target_revision, .identity = try next.fencedIdentity() };
-            entry.value.deinit();
-            entry.* = replacement;
-            transferred = true;
+            try replaceReader(Pin, alloc, part, entry, opts, false);
         }
         if (opts.capture_turn) |turn| turn.enter(.visibility, 0);
         if (try commonInstant(alloc, readers, opts)) |instant| return instant;
@@ -1288,7 +1346,7 @@ fn alignAtFence(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             }
             if (opts.capture_turn) |turn| turn.enter(.replay, part.group_id);
             try part.admit(part.ctx);
-            var replacement = try repin(Pin, alloc, part, opts);
+            var replacement = try repin(Pin, alloc, part, opts, false);
             var transferred = false;
             defer if (!transferred) replacement.value.deinit();
             const next = replacement.proof;
@@ -1334,7 +1392,7 @@ fn consumeReservation(comptime Pin: type, entry: *Reader(Pin), target: u64) !boo
     return true;
 }
 
-fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options) !Reader(Pin) {
+fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), opts: Options, defer_proof: bool) !Reader(Pin) {
     var pinned: ?Reader(Pin) = null;
     errdefer if (pinned) |*entry| entry.value.deinit();
     if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
@@ -1346,6 +1404,10 @@ fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), o
     pinned = try part.pin(part.ctx, alloc, fence);
     pinned.?.remote = fence.remote;
     try pinned.?.proof.check(opts, part.group_id);
+    if (defer_proof) {
+        if (fence.remote or part.validate_interval == null) return error.SqlStatementSnapshotRequired;
+        return pinned.?;
+    }
     if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
     // A bound logical interval needs proof of its immutable completed
     // prefix, not equality with the current commit tip. Do not wait for
@@ -1386,6 +1448,8 @@ const Fixture = struct {
     busy_pin: bool = false,
     miss_one_fence: bool = false,
     retained_check: bool = false,
+    interval_check: bool = false,
+    interval_fault: enum { none, persistent, remount } = .none,
     signal: std.atomic.Value(bool) = .init(false),
     alignment: enum { none, recover, overtake, replace, cancel, lost } = .none,
     fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
@@ -1435,14 +1499,14 @@ const Fixture = struct {
         }
         fn capture(ptr: *anyopaque, _: std.mem.Allocator) !?Fence {
             const state = get(ptr).state;
-            if (state.validated >= state.width) {
+            if (!state.interval_check and state.validated >= state.width) {
                 if (state.successor) |next| try std.testing.expect(next.ready(false));
                 try std.testing.expect(state.alignment != .none);
                 try std.testing.expectEqual(0, state.held);
             } else try std.testing.expectEqual(state.width + state.displaced, state.admitted);
             if (state.independent) {
                 try std.testing.expectEqual(0, state.held);
-                try std.testing.expectEqual(state.validated, state.pinned);
+                if (!state.interval_check) try std.testing.expectEqual(state.validated, state.pinned);
             }
             if (state.miss_one_fence and state.held == 1) {
                 state.miss_one_fence = false;
@@ -1454,7 +1518,7 @@ const Fixture = struct {
         }
         fn validate(ptr: *anyopaque) !void {
             const state = get(ptr).state;
-            if (state.validated >= state.width) {
+            if (!state.interval_check and state.validated >= state.width) {
                 try std.testing.expectEqual(1, state.held);
                 try std.testing.expectEqual(state.width + 1, state.pinned);
                 state.validated += 1;
@@ -1478,7 +1542,7 @@ const Fixture = struct {
             const owner = get(ptr);
             const state = owner.state;
             try std.testing.expectEqual(ptr, fence.ptr);
-            const reacquiring = state.validated >= state.width;
+            const reacquiring = !state.interval_check and state.validated >= state.width;
             try std.testing.expectEqual(@as(usize, if (reacquiring or state.independent) 1 else state.width), state.held);
             if (state.busy_pin and state.pinned == 1 and state.displaced == 0) {
                 state.displaced += 1;
@@ -1488,6 +1552,12 @@ const Fixture = struct {
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
             proof.publication = @splat(@intCast(owner.id));
             proof.sequence_domain = @splat(@intCast(owner.id));
+            if (state.interval_check and state.pinned == state.width) {
+                try std.testing.expectEqual(4, owner.id);
+                proof.read_revision += 1;
+                proof.target_revision += 1;
+                if (state.interval_fault == .remount) proof.sequence_domain = @splat(99);
+            }
             if (state.windows) |pair| {
                 if (reacquiring) {
                     try std.testing.expectEqual(4, owner.id);
@@ -1648,6 +1718,77 @@ test "retained read client search cohort keeps a hot pin while an idle range clo
             try std.testing.expectEqual(@as(usize, if (local) 3 else 4), state.admitted);
             try std.testing.expectEqual(0, state.pinned);
             try std.testing.expectEqual(0, state.held);
+        }
+    }
+}
+
+test "retained read client search cohort validates every physical interval after the last pin" {
+    const Test = struct {
+        fn validate(pin: *Fixture.Pin, _: u64) anyerror!void {
+            const state = pin.state;
+            try std.testing.expectEqual(0, state.held);
+            try std.testing.expectEqual(state.width, state.pinned);
+            state.validated += 1;
+            if (state.validated == 3) try std.testing.expectEqual(10 * 123, pin.revision);
+            if (state.validated == 4) try std.testing.expectEqual(4 * 123 + 1, pin.revision);
+            if ((state.interval_fault == .persistent and state.validated % state.width == 0) or state.validated == 2) switch (state.fault) {
+                .busy => return error.Backpressured,
+                .lost => return error.NotLeader,
+                .cancel => return error.Cancelled,
+                else => {},
+            };
+        }
+    };
+    const Case = struct {
+        fault: @FieldType(Fixture, "fault"),
+        interval: @FieldType(Fixture, "interval_fault") = .none,
+        expected: ?anyerror = null,
+        checks: usize = 2,
+    };
+    for ([_]Case{
+        .{ .fault = .none },
+        .{ .fault = .busy, .checks = 4 },
+        .{ .fault = .lost, .expected = error.NotLeader },
+        .{ .fault = .cancel, .expected = error.Cancelled },
+        .{ .fault = .busy, .interval = .persistent, .expected = error.Backpressured, .checks = 4 },
+        .{ .fault = .busy, .interval = .remount, .expected = error.CatalogGenerationChanged },
+    }) |case| {
+        var state = Fixture{ .independent = true, .interval_check = true, .fault = case.fault, .interval_fault = case.interval };
+        var left = Fixture.Owner{ .state = &state, .id = 10 };
+        var right = Fixture.Owner{ .state = &state, .id = 4 };
+        var parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
+        for (&parts) |*part| part.validate_interval = Test.validate;
+        var opts = Fixture.options;
+        opts.deadline_ns = std.math.maxInt(u64);
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        const result = acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+        if (case.expected) |expected| {
+            try std.testing.expectError(expected, result);
+        } else {
+            var cohort = try result;
+            defer cohort.deinit();
+            try std.testing.expect(cohort.read_time == null);
+            if (case.fault == .busy) try std.testing.expectEqual(4 * 123 + 1, cohort.readers[1].fenced.?.revision);
+        }
+        try std.testing.expect(!turn.require_overlap);
+        try std.testing.expectEqual(case.interval == .persistent, turn.prefer_overlap_once);
+        try std.testing.expectEqual(case.checks, state.validated);
+        try std.testing.expectEqual(@as(usize, if (case.fault == .busy) 1 else 0), turn.interval_repins);
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(0, state.pinned);
+        if (case.interval == .persistent) {
+            // The simultaneous attempt also misses. The next attempt
+            // must again be able to prove independent capture intervals.
+            state = .{ .miss_one_fence = true };
+            try std.testing.expectError(error.Backpressured, acquire(Fixture.Pin, std.testing.allocator, &parts, opts));
+            try std.testing.expect(!turn.prefer_overlap_once);
+            try std.testing.expectEqual(0, state.held);
+            try std.testing.expectEqual(0, state.pinned);
+            state = .{ .independent = true, .interval_check = true };
+            var recovered = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+            defer recovered.deinit();
+            try std.testing.expectEqual(state.width, state.validated);
         }
     }
 }
