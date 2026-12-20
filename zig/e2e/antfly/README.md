@@ -301,11 +301,13 @@ log the TLS group for each request that reaches HTTP.
 ### Packaged transport and recovery qualification
 
 For a targeted rerun against an existing CLI, select one scope from the
-repository root. Both commands reuse the executable and run cases serially.
+repository root. Each command reuses the executable and runs cases serially.
 
 ```sh
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus managed-grants
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus managed-checkpoints
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus encrypted-native-archives
+uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
 
 The five grant cases cover projected HTTP and CLI lookups, revocation during
@@ -313,8 +315,23 @@ remote reads, and SQL column selection across failover. The two checkpoint
 cases require HAProxy and OpenSSL with hybrid TLS support. They write enough
 document and relational rows to trigger compaction, recover a lagging voter
 and cold restart the cluster. Each focused report identifies its scope as
-`local-loopback/managed-grants` or `local-loopback/managed-checkpoints`.
-Only the combined check produces a `local-loopback` report.
+`local-loopback/<focus>`. Only the combined check produces a `local-loopback`
+report.
+
+The four native archive cases mount separate encrypted source and destination
+filesystems. Run on macOS with `hdiutil` or a Linux host with LUKS2 and mount
+permissions. Each case must detach and remount its destination before cold
+recovery and fleet verification. See [native archive recovery](../../ENCRYPTION.md).
+
+The six peer cases require HAProxy with `ssl_fc_curve` logging and OpenSSL
+with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set
+`ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL` to select specific executables.
+The tests check negotiated TLS 1.3, SecP384r1MLKEM1024 and
+TLS_AES_256_GCM_SHA384 on successful requests through local listeners.
+They cover Raft metadata checkpoint upload, hosted agents, data failover
+and QuePaxa cold and rolling issuer changes. HAProxy terminates TLS and
+forwards HTTP to loopback peers. Deployment checks must cover each actual
+proxy leg and client identity separately.
 
 Run the combined check from the repository root with the Python environment
 for `zig/e2e/antfly`. Build the Go proxy as described above and install the

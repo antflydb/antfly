@@ -60,7 +60,14 @@ MANAGED_CHECKPOINTS = managed_cases(
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
 REPLICA_FOCUS = "encrypted-replica-recovery"
 NATIVE_FOCUS = "encrypted-native-archives"
+PEER_FOCUS = "consensus-peer-tls"
+PEER_CASES = {
+    "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
+    "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
+    "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+}
 FOCUSED = {
+    PEER_FOCUS: {"test_post_quantum_ingress": PEER_CASES},
     NATIVE_FOCUS: {
         "test_backup_restore": {
             **{
@@ -123,9 +130,7 @@ SERVER = {
             "SecP384r1MLKEM1024-rsa:2048",
             "SecP384r1MLKEM1024-ML-DSA-87",
         ),
-        "test_metadata_raft_requires_post_quantum_tls": ("checkpoint", "hosted-agents"),
-        "test_data_raft_requires_post_quantum_tls": ("data-only", "full-cluster"),
-        "test_quepaxa_peers_require_post_quantum_tls": ("cold", "rolling"),
+        **PEER_CASES,
         "test_strict_tls_relay_verifies_both_http_and_pgwire_hops": (None,),
     },
     "test_standby": {
@@ -378,9 +383,10 @@ def qualify_focused(binary, focus):
         "managed-checkpoints",
         "managed-encrypted-checkpoints",
         SNAPSHOT_FOCUS,
+        PEER_FOCUS,
     )
     env = local_environment(tools, TLS_TOOLS if tls else ())
-    if focus in (REPLICA_FOCUS, NATIVE_FOCUS):
+    if focus in (REPLICA_FOCUS, NATIVE_FOCUS, PEER_FOCUS):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
     if focus in ("managed-encrypted-checkpoints", REPLICA_FOCUS, NATIVE_FOCUS):
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"

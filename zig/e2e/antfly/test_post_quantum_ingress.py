@@ -406,6 +406,7 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                 group,
                 [(control_ports[i], admin_ports[i]) for i in node_ids],
                 lambda start: ports.handoff_to(tuple(control_ports.values()), start),
+                peer_log=True,
             )
         )
         admin_urls = {i: f"http://127.0.0.1:{admin_ports[i]}" for i in node_ids}
@@ -474,6 +475,7 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                 tls_group,
                 [(proxy_ports[i], raft_ports[i]) for i in node_ids],
                 start_process,
+                peer_log=True,
             )
 
         processes = {}
@@ -611,9 +613,11 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                     assert response.json()["query"] == query, response.text
 
                 assert wait_until(
-                    lambda: (
-                        '"POST /quepaxa/v1/peer '
-                        in accepted.read_text()[peer_trace_start:]
+                    lambda: any(
+                        _strict_peer_requests(
+                            accepted.read_text()[peer_trace_start:],
+                            '"POST /quepaxa/v1/peer ',
+                        )
                     ),
                     timeout_s=10,
                 ), accepted.read_text()
@@ -698,16 +702,14 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
                     processes[lagging].send_signal(signal.SIGCONT)
 
             def uploaded_snapshot():
-                for line in accepted.read_text().splitlines():
-                    if not any(
-                        f'"POST /raft/{version}/snapshot/upload/' in line
-                        for version in ("v1", "v2")
-                    ):
-                        continue
-                    _, _, listener, _, _, status, *_ = line.split()
-                    if listener == f"peer{lagging - 1}~" and status.startswith("2"):
-                        return True
-                return False
+                trace = accepted.read_text()
+                return any(
+                    listener == f"peer{lagging - 1}~"
+                    for version in ("v1", "v2")
+                    for _, listener in _strict_peer_requests(
+                        trace, f'"POST /raft/{version}/snapshot/upload/'
+                    )
+                )
 
             assert wait_until(uploaded_snapshot, timeout_s=45), (
                 "the strict TLS listener for the lagging voter received no snapshot"
@@ -730,22 +732,77 @@ def test_metadata_raft_requires_post_quantum_tls(tmp_path, hosted_agents):
             successor = wait_for_quorum(survivors)
             assert successor in survivors, accepted.read_text()
             read_routing_snapshot(successor)
-            assert "POST /raft/" in accepted.read_text()
+            assert any(_strict_peer_requests(accepted.read_text(), '"POST /raft/'))
+
+
+def _strict_peer_requests(trace, route):
+    """Only count successful peer calls with the required negotiated parameters."""
+    for line in trace.splitlines():
+        if route not in line:
+            continue
+        fields = line.split()
+        if len(fields) != 9 or not line.endswith('"'):
+            continue
+        source, listener, status, protocol, group, cipher = fields[:6]
+        if not (
+            len(status) == 3
+            and status.isascii()
+            and status.isdecimal()
+            and status.startswith("2")
+        ):
+            continue
+        assert protocol == "TLSv1.3", line
+        assert group.upper() == "SECP384R1MLKEM1024", line
+        assert cipher == "TLS_AES_256_GCM_SHA384", line
+        yield source, listener
+
+
+def test_peer_tls_trace_requires_negotiated_parameters():
+    route = '"POST /raft/v1/batch '
+    trace = (
+        "127.0.0.1:41007 peer2~ 202 TLSv1.3 SecP384r1MLKEM1024 "
+        'TLS_AES_256_GCM_SHA384 "POST /raft/v1/batch HTTP/1.1"'
+    )
+    assert list(_strict_peer_requests(trace, route)) == [("127.0.0.1:41007", "peer2~")]
+    assert not list(_strict_peer_requests(trace.replace("202", "503"), route))
+    assert not list(_strict_peer_requests(trace[:-1], route))
+    for old, new in (
+        ("TLSv1.3", "TLSv1.2"),
+        ("SecP384r1MLKEM1024", "X25519MLKEM768"),
+        ("TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256"),
+    ):
+        with pytest.raises(AssertionError):
+            list(_strict_peer_requests(trace.replace(old, new), route))
 
 
 @contextmanager
 def _raft_tls_proxy(
-    haproxy, directory, pem, group, listeners, start_process, *, snapshot_log=False
+    haproxy,
+    directory,
+    pem,
+    group,
+    listeners,
+    start_process,
+    *,
+    snapshot_log=False,
+    peer_log=False,
 ):
     config, log = directory / "raft.cfg", directory / "raft.log"
     directory.mkdir()
     # Record only the operation, never the snapshot authorization headers.
-    snapshot_logging = (
+    request_logging = (
         "    http-request set-var(txn.op) req.hdr(x-antfly-raft-snapshot-operation)\n"
         '    log-format "%[ssl_fc_protocol] %HM %HP %[var(txn.op)] %ST %[ssl_fc_curve]"\n'
         if snapshot_log
         else ""
     )
+    if peer_log:
+        assert not snapshot_log
+        # Omit headers, query strings and request bodies from qualification logs.
+        request_logging = (
+            "    log-format '%ci:%cp %ft %ST %[ssl_fc_protocol] %[ssl_fc_curve] "
+            '%[ssl_fc_cipher] "%HM %HP %HV"\'\n'
+        )
     config.write_text(
         "global\n"
         "    log stdout format raw local0\n"
@@ -760,7 +817,7 @@ def _raft_tls_proxy(
             f"listen peer{index}\n"
             f"    bind 127.0.0.1:{port} ssl ssl-min-ver TLSv1.3 "
             f"crt {pem} curves {group} alpn http/1.1\n"
-            f"{snapshot_logging}"
+            f"{request_logging}"
             f"    server raft 127.0.0.1:{backend}\n"
             for index, (port, backend) in enumerate(listeners)
         ),
@@ -853,6 +910,7 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
                         lambda start: self.port_reservations.handoff_to(
                             tuple(proxy_ports), start
                         ),
+                        peer_log=True,
                     )
                 )
                 self.first_data_log = data_proxy.enter_context(
@@ -893,6 +951,7 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
                     tls_group,
                     list(zip(self.peer_ports, self.data_raft_ports, strict=True)),
                     start_process,
+                    peer_log=True,
                 )
 
         cluster = TlsCluster(binary)
@@ -901,10 +960,9 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
 
             def reuses_raft_connection(log):
                 seen = set()
-                for line in log.read_text().splitlines():
-                    if '"POST /raft/v1/batch ' not in line:
-                        continue
-                    source, _, listener, *_ = line.split()
+                for source, listener in _strict_peer_requests(
+                    log.read_text(), '"POST /raft/v1/batch '
+                ):
                     connection = (source, listener)
                     if connection in seen:
                         return True
@@ -973,7 +1031,10 @@ def test_data_raft_requires_post_quantum_tls(tmp_path, monkeypatch, strict_metad
             successor = wait_until(lambda: leader(first), timeout_s=45)
             assert successor in ({4, 5, 6} - {first}), accepted.read_text()
             assert wait_until(
-                lambda: "POST /raft/v1/batch" in accepted.read_text(), timeout_s=10
+                lambda: any(
+                    _strict_peer_requests(accepted.read_text(), '"POST /raft/v1/batch ')
+                ),
+                timeout_s=10,
             )
             successor_url = cluster.data_api_urls[successor - 4]
             assert wait_until(
@@ -1019,7 +1080,9 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
     if not haproxy or not openssl:
         pytest.skip("Requires HAProxy and OpenSSL with ML-KEM-1024 and ML-DSA-87")
     group = "SecP384r1MLKEM1024"
-    supported_groups = _require_tls_support(openssl, group, pq_certificate=True)
+    _require_tls_support(openssl, group, pq_certificate=True)
+    if not rolling:
+        _require_tls_support(openssl, "X25519MLKEM768", pq_certificate=False)
     ca, _, pem = _tls_certificate(tmp_path, openssl, "ML-DSA-87")
     replacement = tmp_path / "replacement"
     replacement.mkdir()
@@ -1139,6 +1202,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                     tls_group,
                     list(zip(ports, backends, strict=True)),
                     start_process,
+                    peer_log=True,
                 )
 
             def control(self, name, identity, *, reserved=False):
@@ -1173,13 +1237,10 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
 
         def require_peer_traffic(log, route='"POST /quepaxa/v1/peer ', *, single=False):
             def served_all():
-                listeners = set()
-                for line in log.read_text().splitlines():
-                    if route not in line:
-                        continue
-                    fields = line.split()
-                    if fields[5].startswith("2"):
-                        listeners.add(fields[2])
+                listeners = {
+                    listener
+                    for _, listener in _strict_peer_requests(log.read_text(), route)
+                }
                 return listeners == (
                     {"peer0~"} if single else {"peer0~", "peer1~", "peer2~"}
                 )
@@ -1222,6 +1283,9 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
             # The active owner handles catalog updates. Every control
             # endpoint independently serves runtime topology discovery.
             discovery = '"GET /metadata/v1/runtime-topology '
+            # Recovered nodes already have a topology. Use their continuing
+            # catalog reads to witness every replacement control listener.
+            catalog_read = '"GET /metadata/v1/head '
             peer_rpc = '"POST /quepaxa/v1/peer '
             if rolling:
                 for (role, _), (_, _, _, log) in cluster.listeners.items():
@@ -1379,18 +1443,19 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                     _seed_cluster_docs_when_writable(cluster, api, table, batch)
                     witnessed.update(batch)
                     require_peer_traffic(
-                        log, discovery if role == "control" else peer_rpc, single=True
+                        log,
+                        catalog_read if role == "control" else peer_rpc,
+                        single=True,
                     )
                 roll_trust(new_ca, "contract")
             else:
                 exercise_peers("classical", "X25519", "no suitable key share", "after")
-                if "X25519MLKEM768" in supported_groups:
-                    exercise_peers(
-                        "smaller-hybrid",
-                        "X25519MLKEM768",
-                        "no suitable key share",
-                        "after-smaller-hybrid",
-                    )
+                exercise_peers(
+                    "smaller-hybrid",
+                    "X25519MLKEM768",
+                    "no suitable key share",
+                    "after-smaller-hybrid",
+                )
                 # Isolate peer authentication from the key exchange and trust
                 # bundle. This RSA leaf uses the same trusted ML-DSA-87 CA,
                 # DNS name and hybrid group as the original listeners.
@@ -1442,7 +1507,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
             # Retired listeners still offer the required ML-KEM group and
             # ML-DSA-87 leaf. Only the issuer has fallen out of trust.
             if not rolling:
-                require_peer_traffic(rotated_control, discovery)
+                require_peer_traffic(rotated_control, catalog_read)
             control_proxy.close()
             offsets = [path.stat().st_size for path in cluster.data_log_paths]
             with cluster.control("control-retired", pem) as rejected:
@@ -1476,7 +1541,7 @@ def test_quepaxa_peers_require_post_quantum_tls(tmp_path, rolling):
                 cluster.control("control-current", new_pem)
             )
             cluster.restart_crashed_nodes(metadata=False, indices=range(3))
-            require_peer_traffic(current_control, discovery)
+            require_peer_traffic(current_control, catalog_read)
             exercise_peers("retired", group, "SSL handshake failure", "rotated")
             success = True
         finally:

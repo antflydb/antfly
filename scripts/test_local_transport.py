@@ -297,6 +297,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+        ("consensus-peer-tls", 6, {"antfly", "haproxy", "openssl"}),
         ("encrypted-replica-recovery", 15, {"antfly"}),
         ("encrypted-native-archives", 4, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
@@ -310,7 +311,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     matrix = local.FOCUSED[focus]
     expected = local.expected_cases(matrix)
     assert len(expected) == count
-    if focus.endswith("checkpoints"):
+    if focus.endswith("checkpoints") or focus == local.PEER_FOCUS:
         assert expected <= local.expected_cases(local.SERVER)
     calls = []
 
@@ -336,7 +337,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             name.split("[")[0]
             if "column_replacement" in name
             or "multi_roster_retirement" in name
-            or focus == local.REPLICA_FOCUS
+            or focus in (local.REPLICA_FOCUS, local.PEER_FOCUS)
             else name
             for name in expected
         }
@@ -349,7 +350,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.NATIVE_FOCUS,
         )
         assert env.get("ANTFLY_E2E_QUEPAXA") == (
-            "1" if focus in (local.REPLICA_FOCUS, local.NATIVE_FOCUS) else None
+            "1"
+            if focus in (local.REPLICA_FOCUS, local.NATIVE_FOCUS, local.PEER_FOCUS)
+            else None
         )
         assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
         results(path, expected, volume=mounted)

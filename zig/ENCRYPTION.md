@@ -3496,6 +3496,31 @@ configured peer or upstream hostname. Test elections, snapshots and
 standby catch-up through these addresses before enforcing the policy.
 Keep each backend listener on its private network.
 
+Run the six [peer TLS cases](e2e/antfly/test_post_quantum_ingress.py)
+against a packaged server with the following command. Put HAProxy and
+OpenSSL on PATH or set `ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL`.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus consensus-peer-tls --binary zig/zig-out/bin/antfly
+```
+
+The runner records the CLI, HAProxy and OpenSSL digests. Successful peer
+requests used as evidence must report TLS 1.3, SecP384r1MLKEM1024 and
+TLS_AES_256_GCM_SHA384. Raft checkpoint evidence must include an upload
+to the lagging voter's own listener. For QuePaxa, observe initial topology
+discovery on every control listener. After issuer rotation, verify catalog
+version reads on the replacement listeners. Restarted nodes can reuse the
+topology already on disk. The listener logs exclude query strings, headers
+and bodies. The loopback backend uses HTTP, so qualify any deployed proxy
+to server connection separately.
+
+Stripped Debug CLI `fa8d91d9b557` passed all six cases in 328.03 seconds
+on macOS arm64 with HAProxy 3.5.0 and the OpenSSL 3.5.9 CLI. The cold
+QuePaxa case required the X25519MLKEM768 rejection check. The rolling
+case observed successful requests on all nine replacement listeners
+before removing the old issuer from the trust bundle.
+
 The stripped macOS arm64 package `eece12805835` ran a six-process
 QuePaxa cluster with an encrypted table primary and a private ML-DSA-87
 CA. Catalog and data peer RPCs used HAProxy 3.2.28 with OpenSSL 3.5.9.
