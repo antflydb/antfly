@@ -299,6 +299,7 @@ def stalled_discovery_backup_cluster(
     return three_by_three_backup_cluster
 
 
+@backups.both_replication_backends
 def test_backup_restore_discovers_leader_past_stalled_topology(
     stalled_discovery_backup_cluster, metadata_transport_fault
 ):
@@ -312,6 +313,7 @@ def test_backup_restore_discovers_leader_past_stalled_topology(
     assert metadata_transport_fault[1].is_set()
 
 
+@backups.both_replication_backends
 @pytest.mark.parametrize("metadata_transport_fault", ["all"], indirect=True)
 def test_catalog_mutations_do_not_wait_for_diagnostic_status(
     stalled_discovery_backup_cluster,

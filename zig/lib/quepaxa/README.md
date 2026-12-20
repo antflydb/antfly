@@ -586,6 +586,16 @@ than live primary rows. Chunk documents may raise the count above that
 minimum. Debt on an older index cannot reopen the target, and a pending
 repair keeps its existing backoff.
 
+The scheduler gives catalog lookup and storage work separate budgets.
+Remote descriptor admission starts the 25 ms build slice once, within a
+one-second ordinary repair turn or the remaining 100 ms schema pass. The
+worker still checks foreground waiters, cancellation and ownership. The
+[discovery fault suite](../../e2e/antfly/test_metadata_mutation_discovery.py)
+delays catalog reads by 50 ms and checks index queries before and after a
+cold backup and restore on each engine. It also drops a committed schema
+reply and verifies that a cold quorum recovers the original version without
+resubmission.
+
 The [storage owner](../../pkg/antfly/src/api/kernel_owner_source.zig) also uses the barrier when a catalog or coordinator decision can arrive ahead of the local shard log.
 
 - Before a cold open installs a versioned schema from an ordinary catalog observation, the voter catches up through a fresh quorum read. It holds neither the registry lock nor an open reservation during replay. It rechecks the descriptor after the wait. This prevents a new CHECK constraint from rejecting an earlier committed insert on a lagging replica. Ordered replay uses the descriptor in the command and bypasses the wait.

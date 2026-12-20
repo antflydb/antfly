@@ -5952,15 +5952,36 @@ const IndexRepairCancellationFence = struct {
 const IndexRepairYieldFence = struct {
     server: *DataServer,
     deadline_ns: u64,
+    turn_limit_ns: u64,
+    admitted: bool = false,
+
+    fn init(server: *DataServer, turn_limit_ns: u64) @This() {
+        // Local paths without a remote descriptor still get a bounded slice.
+        return .{
+            .server = server,
+            .deadline_ns = @min(turn_limit_ns, server.backgroundMonotonicNs() +| provisioned_index_repair_build_slice_ns),
+            .turn_limit_ns = turn_limit_ns,
+        };
+    }
 
     fn catalogDeadline(self: @This()) ?u64 {
-        // Scheduler and catalog clocks may have different epochs (notably
-        // Threaded awake versus native MONOTONIC on Darwin). Preserve only
-        // the remaining quantum at the descriptor-admission boundary.
+        // The catalog can use a different clock epoch. Only transfer the
+        // remaining admission budget, independent of the storage build slice.
         const io = if (self.server.backend_runtime) |runtime| runtime.io() else null;
         return self.server.write_source.catalog.deadlineFrom(
-            antfly.public_api.table_catalog.RoutingBudget.initIo(self.deadline_ns, io),
+            antfly.public_api.table_catalog.RoutingBudget.initIo(self.turn_limit_ns, io),
         );
+    }
+
+    fn descriptorAdmitted(ptr: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.beginBuildAt(self.server.backgroundMonotonicNs());
+    }
+
+    fn beginBuildAt(self: *@This(), now_ns: u64) void {
+        if (self.admitted) return;
+        self.admitted = true;
+        self.deadline_ns = @min(self.turn_limit_ns, now_ns +| provisioned_index_repair_build_slice_ns);
     }
 
     fn requested(ptr: *anyopaque) bool {
@@ -36210,7 +36231,7 @@ pub const DataServer = struct {
                 .root_generation = self.liveRuntimeWriteSource().visibleRootGenerationForRepair(group_id),
                 .ownership_generation = self.local_group_status_generation.load(.acquire),
             };
-            var schema_yield = IndexRepairYieldFence{ .server = self, .deadline_ns = @min(schema_deadline_ns, self.backgroundMonotonicNs() +| provisioned_index_repair_build_slice_ns) };
+            var schema_yield = IndexRepairYieldFence.init(self, schema_deadline_ns);
             const result = result_blk: {
                 self.setProvisionedStartupCatchUpTarget(group_id, table.name) catch |err| {
                     _ = self.provisioned_startup_catch_up_failed.fetchAdd(1, .monotonic);
@@ -36233,6 +36254,7 @@ pub const DataServer = struct {
                         // slice to its remote descriptor fetch can starve every
                         // attempt when catalog latency exceeds that slice.
                         .admission_deadline_ns = if (schema_index_name != null) schema_yield.catalogDeadline() else null,
+                        .descriptor_admitted = if (schema_index_name != null) .{ .ptr = &schema_yield, .begin = IndexRepairYieldFence.descriptorAdmitted } else null,
                         .target_index_name = schema_index_name,
                         .cancel_check = .{ .ptr = &schema_fence, .is_requested = SchemaRepairFence.cancelled },
                         .yield_check = if (schema_index_name != null) .{ .ptr = &schema_yield, .is_requested = IndexRepairYieldFence.requested } else null,
@@ -36763,10 +36785,9 @@ pub const DataServer = struct {
                 .server = self,
                 .group_id = group_id,
             };
-            var yield_fence = IndexRepairYieldFence{
-                .server = self,
-                .deadline_ns = self.backgroundMonotonicNs() +| provisioned_index_repair_build_slice_ns,
-            };
+            // Bound descriptor I/O before taking the owner. Even a successful
+            // remote catalog read can take longer than a full build slice.
+            var yield_fence = IndexRepairYieldFence.init(self, self.backgroundMonotonicNs() +| std.time.ns_per_s);
             ownership_fence.owner_epoch = ownership_fence.currentOwnerEpoch();
             if (replica_host != null and ownership_fence.owner_epoch == 0) {
                 found_pending = true;
@@ -36783,6 +36804,7 @@ pub const DataServer = struct {
                 .advance_index_repairs = true,
                 .index_repair_options = .{
                     .admission_deadline_ns = yield_fence.catalogDeadline(),
+                    .descriptor_admitted = .{ .ptr = &yield_fence, .begin = IndexRepairYieldFence.descriptorAdmitted },
                     .cancel_check = .{
                         .ptr = &cancellation_fence,
                         .is_requested = IndexRepairCancellationFence.requested,
@@ -52819,6 +52841,18 @@ fn consumerTests() type {
                 DataServer.QueuedRepairOwnershipAction.remove,
                 DataServer.queuedRepairOwnershipAction(.skip_nonlocal),
             );
+        }
+
+        test "index repair descriptor admission preserves the build slice and turn limit" {
+            const ms = std.time.ns_per_ms;
+            var fence = IndexRepairYieldFence{ .server = undefined, .deadline_ns = 25 * ms, .turn_limit_ns = 100 * ms };
+            fence.beginBuildAt(50 * ms);
+            try std.testing.expectEqual(75 * ms, fence.deadline_ns);
+            fence.beginBuildAt(70 * ms);
+            try std.testing.expectEqual(75 * ms, fence.deadline_ns);
+            var late = IndexRepairYieldFence{ .server = undefined, .deadline_ns = 25 * ms, .turn_limit_ns = 100 * ms };
+            late.beginBuildAt(90 * ms);
+            try std.testing.expectEqual(100 * ms, late.deadline_ns);
         }
 
         test "data runtime preserves tagged aggregate index repair wake semantics" {
