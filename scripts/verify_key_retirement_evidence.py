@@ -2562,7 +2562,15 @@ def match_backup_recovery(
             )
             # A second retained copy needs its own isolated cold restore.
             # Voters of one restore may share a physical envelope.
-            envelopes = {member["envelope_sha256"] for member in proof["voters"]}
+            if local.get("row_count") != primary_summary["row_count"]:
+                raise ValueError(
+                    "native primary recovery count differs from archive inspection"
+                )
+            envelopes = {
+                member["envelope_sha256"]
+                for group in proof["destination_groups"]
+                for member in group["voters"]
+            }
             if restored_envelopes.intersection(envelopes):
                 raise ValueError("reused native primary restore envelope")
             restored_envelopes.update(envelopes)

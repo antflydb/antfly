@@ -164,6 +164,8 @@ def archive_bindings(copy, fmt, *, local):
         # Match projections and WAL counts by physical shard, independent
         # of report order. Only the envelope cipher is fixed across
         # distinct archives that reuse the same directory envelope.
+        if "row_count" in copy:
+            yield ("native_primary_rows", digest), copy["row_count"]
         if "native_unclassified_artifacts" in copy:
             yield ("unclassified", digest), copy["native_unclassified_artifacts"]
         for primary in copy["native_primaries"]:

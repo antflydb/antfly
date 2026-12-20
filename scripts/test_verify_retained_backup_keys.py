@@ -3347,6 +3347,15 @@ def test_ordinary_raft_retirement_checks_wal_apply_and_snapshots(
     ("receipt_change", "exit_code", "status", "reason"),
     [
         (None, 1, "requires_key", None),
+        ("empty_count", 1, "requires_key", None),
+        ("maximum_count", 1, "requires_key", None),
+        ("partial_count", 1, "requires_key", None),
+        ("legacy_count", 1, "requires_key", None),
+        ("missing_count", 2, "unverified", "verification_failed"),
+        ("boolean_count", 2, "unverified", "verification_failed"),
+        ("negative_count", 2, "unverified", "verification_failed"),
+        ("overflow_count", 2, "unverified", "verification_failed"),
+        ("invalid_completeness", 2, "unverified", "verification_failed"),
         ("missing_group", 2, "unverified", "incomplete_native_primary_inventory"),
         ("digest_mismatch", 2, "unverified", "digest_mismatch"),
         ("incomplete_scan", 2, "unverified", "incomplete_scan"),
@@ -3471,8 +3480,23 @@ def test_native_primary_archive_checks_inner_keys(
                 wal_ciphers={"aes256_gcm_records": 0},
                 cipher_free_controls=1 if receipt_change == "cipher_control" else True,
             )
+        completeness = {"scan_complete": receipt_change != "incomplete_scan"}
+        if receipt_change != "legacy_count":
+            completeness["counts_complete"] = receipt_change != "partial_count"
+        if receipt_change == "invalid_completeness":
+            completeness["counts_complete"] = 1
+        count = {
+            "empty_count": 0,
+            "maximum_count": 2**64 - 1,
+            "boolean_count": True,
+            "negative_count": -1,
+            "overflow_count": 2**64,
+        }.get(receipt_change, 17)
         return {
-            "completeness": {"scan_complete": receipt_change != "incomplete_scan"},
+            "completeness": completeness,
+            "inventory": {}
+            if receipt_change == "missing_count"
+            else {"documents": count},
             "source": {
                 "format": "native",
                 "archive_protection": {
@@ -3536,6 +3560,16 @@ def test_native_primary_archive_checks_inner_keys(
     assert copy["status"] == status
     assert copy.get("reason") == reason
     assert len(calls) == 1
+    if status == "unverified" or receipt_change in ("legacy_count", "partial_count"):
+        assert "row_count" not in copy
+    else:
+        assert copy["row_count"] == {"empty_count": 0, "maximum_count": 2**64 - 1}.get(
+            receipt_change, 17
+        )
+    if receipt_change is None:
+        for invalid in (None, True, -1, 2**64):
+            with pytest.raises(ValueError, match="native primary archive row count"):
+                retention.retained_dependencies(dict(copy, row_count=invalid), False)
     if cipher_audit:
         assert copy["cipher_scope_complete"] is (
             receipt_change

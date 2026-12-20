@@ -984,7 +984,7 @@ completion through verification within the plan window.
 ##### Native primary cold restore evidence
 
 For each retained `native_primary_afe`, pin the destination wrapping key,
-expected document digest and complete destination voter roster under
+expected row count, ordered row digest and destination voter rosters under
 `backup_recovery.native_primary_probes`, indexed by scope ID and inventory
 reference. This format requires a version 2 recovery report. A version 1
 report or a row containing only the three success flags cannot qualify it.
@@ -996,8 +996,9 @@ report or a row containing only the three success flags cannot qualify it.
     "tables": {
       "retained-native:1": {
         "destination_key": "quepaxa-drill",
-        "document_sha256": "<SHA-256 of the expected probe row>",
-        "voters": ["4", "5", "6"]
+        "row_count": 33,
+        "rows_sha256": "<SHA-256 of the ordered group inventories>",
+        "voter_rosters": [["4", "5", "6"]]
       }
     }
   }
@@ -1005,38 +1006,51 @@ report or a row containing only the three success flags cannot qualify it.
 ```
 
 Use an isolated recovery controller. Restore the exact audited ciphertext
-with the historical keys available. Read the pinned row locally on each
-voter. Stop all data voters, remove the archive and staging repository
-from the recovery environment, and leave only the replacement key in
-the destination keyring. Verify each stopped directory envelope against
-its owner and record its SHA-256 and actual wrapping key ID. Restart all
-voters and compare every local read with the expected row again. The
-[QuePaxa drill](../../zig/e2e/antfly/test_backup_restore.py) hashes the
-expected application fields as sorted compact JSON, excluding system
-metadata. Use the same encoding for both observations and the plan.
+with the historical keys available. Scan every destination group on each
+voter and compare the full set of application rows with the approved
+source inventory. Stop all data voters, remove the archive and staging
+repository from the recovery environment, and leave only the replacement
+key in the destination keyring. Verify each stopped directory envelope
+against its owner and record its SHA-256 and actual wrapping key ID.
+Restart all voters and repeat each local scan.
 
-In the local drill plan, use the same three probe fields plus `report`
+Use [group_inventory and rows_digest](../../scripts/recovery/native_primary.py)
+to calculate both the independent pin and the observations. Supply
+`group_inventory` with strictly increasing UTF-8 keys and the corresponding
+application fields, excluding system metadata. It hashes a domain prefix,
+then each length-prefixed key and length-prefixed compact sorted JSON row.
+Supply `rows_digest` with one inventory per destination range, in range
+order, including empty ranges. It commits to each count and binary digest.
+The source and restored group IDs can differ. List one nonempty voter roster
+per destination range in that same order. Rosters may overlap. Each
+voter contributes once to the verified voter count even if it hosts
+more than one range.
+
+In the local drill plan, use the same four probe fields plus `report`
 and `report_sha256` for the controller observation file. The file has
 `version` 1, `recovery_identity`, `scope_id`, `inventory_sha256`, `ref`,
 `sha256` of the retained ciphertext, `recovered_at` in UTC, and
 `native_primary_restore`. The latter contains these fields.
 
 - `job_id` is the positive decimal string from the completed restore.
-- `source_groups` lists all audited source group IDs. `destination_group`
-  identifies the group holding the probe row. These are positive integers.
-- `destination_key` and `document_sha256` must match the independent plan.
-- `voters` contains one record per expected voter with `voter`, distinct
-  `before_process` and `after_process` identity strings, `envelope_sha256`,
-  `wrapping_key_id` and `document_sha256`. Process identities must be
-  unique across the drill, including across hosts.
+- `source_groups` lists all audited source group IDs.
+- `destination_key`, `row_count` and `rows_sha256` must match the independent plan.
+- `destination_groups` contains one record per range with `group_id`,
+  `row_count`, `rows_sha256` and `voters`. Group IDs are positive integers.
+- Each group's `voters` contains one record per pinned voter with `voter`,
+  `before_process`, `after_process`, `envelope_sha256`, `wrapping_key_id`,
+  `before_count`, `after_count`, `before_sha256` and `after_sha256`.
+  Process identities must distinguish hosts and restarts. A voter must
+  report the same process pair for every group it hosts.
 
 The local verifier replays the pinned observations offline. The fleet
-verifier compares the receipt with the audited groups and keys, rejects
-retiring destination keys, and requires separate restored envelopes for
-distinct copies. The manifest keeps the job ID, source groups, destination
-group and verified voter count. The controller remains responsible for
-the cold restart and reads. A single row probe establishes recovery of
-that row. Full shard comparisons require additional checks.
+verifier compares the receipt with the audited source groups, keys and
+complete archive row count. Regenerate audits without a complete count
+and receipts that only checked one probe row. Retiring destination keys
+and reused restored envelopes across groups or retained copies prevent
+clearance. The manifest keeps the job ID, source and destination groups,
+row count and verified voter count. The controller remains responsible
+for the cold restart and scans.
 
 ##### Signed native repository recovery
 

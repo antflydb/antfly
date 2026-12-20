@@ -20,6 +20,7 @@ import json
 
 import pytest
 import verify_local_backup_recovery as local
+from recovery.native_primary import rows_digest
 
 
 def write(path, data):
@@ -295,7 +296,13 @@ def test_unrelated_status_failure_cannot_prove_file_key_required(
         "source_groups",
         "voters",
         "destination_key",
-        "document_sha256",
+        "rows_sha256",
+        "row_count",
+        "legacy_probe",
+        "before_sha256",
+        "after_sha256",
+        "before_count",
+        "after_count",
         "replaced",
     ],
 )
@@ -307,29 +314,35 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
     )
     pin = scope["inventory_sha256"] = write(inventory, {"version": 1, "copies": [row]})
     report_path = inventory.parent / "primary.json"
+    group = dict(group_id=7, row_count=3, rows_sha256="aa" * 32)
     probe = scope["probes"]["one"] = dict(
         destination_key="successor",
-        document_sha256="aa" * 32,
-        voters=["4", "5", "6"],
+        rows_sha256=rows_digest([group]),
+        row_count=group["row_count"],
+        voter_rosters=[["4", "5", "6"]],
         report=report_path.name,
     )
+    group["voters"] = [
+        dict(
+            voter=voter,
+            before_process=f"old-{voter}",
+            after_process=f"new-{voter}",
+            envelope_sha256=voter * 64,
+            wrapping_key_id=probe["destination_key"],
+            before_sha256=group["rows_sha256"],
+            after_sha256=group["rows_sha256"],
+            before_count=group["row_count"],
+            after_count=group["row_count"],
+        )
+        for voter in probe["voter_rosters"][0]
+    ]
     proof = dict(
         job_id="42",
         source_groups=[9],
-        destination_group=7,
+        destination_groups=[group],
         destination_key=probe["destination_key"],
-        document_sha256=probe["document_sha256"],
-        voters=[
-            dict(
-                voter=voter,
-                before_process=f"old-{voter}",
-                after_process=f"new-{voter}",
-                envelope_sha256=voter * 64,
-                wrapping_key_id=probe["destination_key"],
-                document_sha256=probe["document_sha256"],
-            )
-            for voter in probe["voters"]
-        ],
+        rows_sha256=probe["rows_sha256"],
+        row_count=probe["row_count"],
     )
     report = dict(
         version=1,
@@ -348,8 +361,17 @@ def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
     elif fault == "source_groups":
         proof["source_groups"] = [8]
     elif fault == "voters":
-        proof["voters"].pop()
-    elif fault in ("destination_key", "document_sha256"):
+        group["voters"].pop()
+    elif fault == "legacy_probe":
+        probe["document_sha256"] = probe.pop("rows_sha256")
+        del probe["row_count"]
+    elif fault == "row_count":
+        probe["row_count"] -= 1
+    elif fault in ("before_count", "after_count"):
+        group["voters"][1][fault] -= 1
+    elif fault in ("before_sha256", "after_sha256"):
+        group["voters"][1][fault] = "ff" * 32
+    elif fault in ("destination_key", "rows_sha256"):
         probe[fault] = "ff" * 32
     elif fault == "probe_field":
         probe["extra"] = True

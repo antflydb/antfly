@@ -831,6 +831,8 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
     complete = True if check_ciphers else None
 
     if fmt == NATIVE_PRIMARY_AFE_FORMAT:
+        if "row_count" in copy and not valid_cipher_count(copy["row_count"]):
+            raise ValueError("invalid native primary archive row count")
         envelope, primary_descriptors = native_archive_descriptors(copy)
     else:
         envelope = EnvelopeDependency.read(copy, fmt, owner=owner)
@@ -2412,6 +2414,17 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
             return {"status": "unverified", "reason": "source_changed"}
         if report["completeness"]["scan_complete"] is not True:
             return {"status": "unverified", "reason": "incomplete_scan"}
+        # A key scan may finish without a complete logical row inventory.
+        # Never carry a partial count into a cold recovery comparison.
+        counts_complete = report["completeness"].get("counts_complete", False)
+        if type(counts_complete) is not bool:
+            raise ValueError("invalid native primary count completeness")
+        rows = {}
+        if counts_complete:
+            count = report["inventory"]["documents"]
+            if not valid_cipher_count(count):
+                raise ValueError("invalid native primary archive row count")
+            rows["row_count"] = count
         inspected = report["source"]
         if inspected["format"] != "native":
             return {"status": "unverified", "reason": "unexpected_format"}
@@ -2470,6 +2483,7 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
         args,
         copy,
         {
+            **rows,
             **cipher_coverage,
             "scope": (
                 "archive_and_native_wrapping_keys_and_classified_ciphers"

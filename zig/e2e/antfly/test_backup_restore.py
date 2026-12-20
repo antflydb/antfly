@@ -6118,7 +6118,21 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
         row = {"body": marker}
         if storage_mode == "document":
             row["content"] = text_term
-        markers = _retained_row_markers(row)
+        documents = {"retained": row}
+        if replace_live:
+            # Spread distinct values across the byte keyspace and include
+            # keys on both sides of the original probe in lexical order.
+            for index in range(32):
+                key = f"{index:02x}-row" if index < 16 else f"z-{index:02x}"
+                fields = {"body": secrets.token_hex(32)}
+                if storage_mode == "document":
+                    fields["content"] = secrets.token_hex(32)
+                documents[key] = fields
+        markers = [
+            marker
+            for fields in documents.values()
+            for marker in _retained_row_markers(fields)
+        ]
         definition = {"num_shards": 1}
         if storage_mode == "relational":
             definition["schema"] = _indexed_body_schema()
@@ -6140,7 +6154,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     json={
                         "schema_version": schema_version,
                         "mutations": [
-                            {"key": "retained", "expected_version": "0", "row": row}
+                            {"key": key, "expected_version": "0", "row": fields}
+                            for key, fields in documents.items()
                         ],
                         "sync_level": "write",
                     },
@@ -6149,7 +6164,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert response.status_code == 201, response.text
             else:
                 _batch_cluster_docs_when_writable(
-                    cluster, session, table, inserts={"retained": row}
+                    cluster, session, table, inserts=documents
                 )
 
             def search_retained(api_url):
@@ -6455,7 +6470,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 assert inspection["completeness"]["scan_complete"], inspection
                 assert inspection["completeness"]["counts_complete"], inspection
                 assert inspection["inventory"]["shards"] == 1, inspection
-                assert inspection["inventory"]["documents"] == 1, inspection
+                assert inspection["inventory"]["documents"] == len(documents), (
+                    inspection
+                )
                 wrapping = inspection["source"]["archive_protection"]
                 ciphertext_sha256 = file_sha256(exported).hex()
                 assert wrapping["ciphertext_sha256"] == ciphertext_sha256
@@ -6958,7 +6975,12 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     ),
                     timeout_s=90,
                 ), cluster.debug_logs()
-                _assert_group_local_rows(cluster, restored_topology, {"retained": row})
+                _assert_group_local_rows(cluster, restored_topology, documents)
+                monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+                from recovery.native_primary import group_inventory, rows_digest
+
+                expected = group_inventory(sorted(documents.items()))
+                _scan_restored_rows(cluster, restored_topology, documents, expected)
                 _check_voter_retirement(
                     cluster,
                     inventory,
@@ -6968,9 +6990,8 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     live_stores,
                     next_primary_ring,
                     restored_group,
-                    document_sha256=hashlib.sha256(
-                        json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
-                    ).hexdigest(),
+                    rows_sha256=rows_digest([expected]),
+                    row_count=expected["row_count"],
                     recover_archive=partial(
                         _recover_retained_native,
                         binary,
@@ -6979,18 +7000,104 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         replacement,
                         primary_ring,
                         table,
-                        row,
+                        documents,
+                        expected,
                     ),
                 )
     finally:
         cluster.stop()
 
 
+def _scan_restored_rows(cluster, topology, documents, expected, *, group=None):
+    """Stream the entire primary keyspace from each voter, without a result limit."""
+    from recovery.native_primary import group_inventory
+
+    table_id, groups = topology
+    if group is None:
+        (group,) = groups
+    assert group in groups
+    snapshot = cluster.last_metadata_snapshots[0]
+    (physical,) = [t["name"] for t in snapshot["tables"] if t["table_id"] == table_id]
+    fields = sorted({name for row in documents.values() for name in row})
+
+    def entries(response):
+        for line in response.iter_lines():
+            row = json.loads(line)
+            yield row.pop("_id"), row
+
+    observed = {}
+    with requests.Session() as session:
+        session.headers.update(internal_service_headers())
+        for node, url in zip(cluster.data_node_ids, cluster.data_urls, strict=True):
+            endpoint = f"{url}/internal/v1/groups/{group}/tables/{quote(physical, safe='')}/documents"
+
+            def scan(endpoint=endpoint):
+                try:
+                    with session.post(
+                        endpoint,
+                        json={"fields": fields},
+                        timeout=10,
+                        stream=True,
+                        allow_redirects=False,
+                    ) as response:
+                        if response.status_code in (409, 503):
+                            return None
+                        assert response.status_code == 200, response.status_code
+                        return group_inventory(entries(response))
+                except (requests.ConnectionError, requests.Timeout):
+                    return None
+
+            observed[node] = wait_until(scan, timeout_s=30)
+            assert observed[node] == expected, (node, group, observed[node], expected)
+    return observed
+
+
+def _verify_restored_ranges(cluster, topology, documents):
+    """Verify every range on a full-roster replicated table, including empty ranges."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.native_primary import group_inventory, rows_digest
+
+    table_id, groups = topology
+    snapshot = cluster.last_metadata_snapshots[0]
+    ranges = sorted(
+        (r for r in snapshot["ranges"] if r["table_id"] == table_id),
+        key=lambda r: r["start_key"],
+    )
+    assert {r["group_id"] for r in ranges} == groups and len(ranges) == len(groups)
+    assert ranges[0]["start_key"] == "" and ranges[-1]["end_key"] is None
+    assert all(
+        left["end_key"] == right["start_key"] for left, right in zip(ranges, ranges[1:])
+    )
+    expected = []
+    for part in ranges:
+        group = part["group_id"]
+        inventory = group_inventory(
+            (key, documents[key])
+            for key in sorted(documents)
+            if part["start_key"] <= key
+            and (part["end_key"] is None or key < part["end_key"])
+        )
+        _scan_restored_rows(cluster, topology, documents, inventory, group=group)
+        expected.append(inventory)
+    assert sum(g["row_count"] for g in expected) == len(documents)
+    return rows_digest(expected)
+
+
 def _recover_retained_native(
-    binary, monkeypatch, work, transport, historical, table, row, archived
+    binary,
+    monkeypatch,
+    work,
+    transport,
+    historical,
+    table,
+    documents,
+    expected,
+    archived,
 ):
     """Restore the audited AFE into a fresh cluster, then remove the source keys."""
     from test_encrypted_volume_recovery import recovery_cli
+    from recovery.native_primary import rows_digest
 
     setting = "ANTFLY_QUEPAXA_PRIMARY_KEYRING"
     ring = work / "drill-primary.json"
@@ -7073,7 +7180,8 @@ def _recover_retained_native(
         )
         assert topology is not None, target.debug_logs()
         (group,) = topology[1]
-        _assert_group_local_rows(target, topology, {"retained": row})
+        _assert_group_local_rows(target, topology, documents)
+        original = _scan_restored_rows(target, topology, documents, expected)
         before = [str(process.pid) for process in target.data_procs]
         opened = {}
 
@@ -7081,7 +7189,11 @@ def _recover_retained_native(
             archive.unlink()
             shutil.rmtree(repository)
             ring.write_text(json.dumps({"active": active["id"], "keys": [active]}))
-            markers = _retained_row_markers(row)
+            markers = [
+                marker
+                for row in documents.values()
+                for marker in _retained_row_markers(row)
+            ]
             for node in target.data_node_ids:
                 root = target.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
@@ -7098,21 +7210,12 @@ def _recover_retained_native(
         target.restart_cold_majority(
             metadata=False, voters=(0, 1, 2), inspect_stopped=remove_sources
         )
-        _assert_group_local_rows(target, topology, {"retained": row})
-        # The direct reads above compare every field of the pinned row on
-        # each voter. Commit only to those fields, excluding system metadata.
-        document_sha256 = hashlib.sha256(
-            json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        return {
-            "native_primary_restore": {
-                "job_id": job["job_id"],
-                "source_groups": sorted(
-                    item["group_id"] for item in archived["native_primary_owners"]
-                ),
-                "destination_group": group,
-                "destination_key": active["id"],
-                "document_sha256": document_sha256,
+        _assert_group_local_rows(target, topology, documents)
+        reopened = _scan_restored_rows(target, topology, documents, expected)
+        destination_groups = [
+            {
+                "group_id": group,
+                **expected,
                 "voters": [
                     {
                         "voter": str(node),
@@ -7120,12 +7223,27 @@ def _recover_retained_native(
                         "after_process": str(process.pid),
                         "envelope_sha256": opened[node]["sha256"],
                         "wrapping_key_id": opened[node]["wrapping_key_id"],
-                        "document_sha256": document_sha256,
+                        "before_count": original[node]["row_count"],
+                        "before_sha256": original[node]["rows_sha256"],
+                        "after_count": reopened[node]["row_count"],
+                        "after_sha256": reopened[node]["rows_sha256"],
                     }
                     for node, prior, process in zip(
                         target.data_node_ids, before, target.data_procs, strict=True
                     )
                 ],
+            }
+        ]
+        return {
+            "native_primary_restore": {
+                "job_id": job["job_id"],
+                "source_groups": sorted(
+                    item["group_id"] for item in archived["native_primary_owners"]
+                ),
+                "destination_groups": destination_groups,
+                "destination_key": active["id"],
+                "row_count": expected["row_count"],
+                "rows_sha256": rows_digest(destination_groups),
             },
             "source": {"ref": archived["ref"]},
             "sha256": digest,
@@ -7149,7 +7267,8 @@ def _check_voter_retirement(
     group,
     *,
     recover_archive,
-    document_sha256,
+    rows_sha256,
+    row_count,
 ):
     # Act as the operator after verifying a cold quorum and direct local reads.
     # Independently re-open each live envelope with only the replacement key.
@@ -7261,7 +7380,10 @@ def _check_voter_retirement(
             assert archive_resource["backup_recovery"]["native_primary_restore"] == {
                 "job_id": proof["job_id"],
                 "source_groups": proof["source_groups"],
-                "destination_group": proof["destination_group"],
+                "destination_groups": [
+                    item["group_id"] for item in proof["destination_groups"]
+                ],
+                "row_count": row_count,
                 "verified_voter_count": len(cluster.data_node_ids),
             }
         assert fleet["voter_recovery"]["status"] == "verified", fleet
@@ -7291,8 +7413,9 @@ def _check_voter_retirement(
     (archived,) = [entry for entry in copies if entry["format"] == "native_primary_afe"]
     probe = {
         "destination_key": "quepaxa-drill",
-        "document_sha256": document_sha256,
-        "voters": [str(node) for node in cluster.data_node_ids],
+        "rows_sha256": rows_sha256,
+        "row_count": row_count,
+        "voter_rosters": [[str(node) for node in cluster.data_node_ids]],
     }
 
     def publish(receipts):
@@ -8005,6 +8128,9 @@ def _three_by_three_cluster_backup_restore(
     )
 
     if verify_protection:
+        before_restart = _verify_restored_ranges(
+            cluster, restored_topology, source_docs
+        )
         for process in cluster.data_procs:
             process.kill()
         for process in cluster.data_procs:
@@ -8022,6 +8148,10 @@ def _three_by_three_cluster_backup_restore(
             timeout_s=90,
         ), cluster.debug_logs()
         _assert_group_local_rows(cluster, restored_topology, source_docs)
+        assert (
+            _verify_restored_ranges(cluster, restored_topology, source_docs)
+            == before_restart
+        )
 
     def restored_docs_visible_from_every_data_node() -> bool | None:
         for api_url in cluster.data_api_urls:

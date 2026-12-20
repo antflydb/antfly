@@ -3558,6 +3558,9 @@ def backup_plan(voter_plan, tmp_path):
     [
         None,
         "flags_only",
+        "conflicting_counts",
+        "missing_count",
+        "wrong_count",
         "missing_pin",
         "extra_pin",
         "other_group",
@@ -3592,6 +3595,7 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
         if copy["ref"] in refs:
             copy.update(
                 format="native_primary_afe",
+                row_count=34 if fault == "wrong_count" else 33,
                 native_primaries=[
                     dict(
                         group_id=7,
@@ -3600,6 +3604,12 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
                     )
                 ],
             )
+            if fault == "conflicting_counts" and copy["ref"] == "offline":
+                copy["row_count"] += 1
+            if fault == "missing_count":
+                del copy["row_count"]
+    from recovery.native_primary import rows_digest
+
     summary["version"] = 1 if fault == "downgrade" else 2
     pins = {}
     plan["backup_recovery"]["native_primary_probes"] = {"local": pins}
@@ -3613,22 +3623,37 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
             "archive_key": "new",
             "retiring_key": plan["fleet_retiring_keys"][0],
         }.get(fault, "drill")
-        pins[ref] = dict(destination_key=dest, document_sha256="ab" * 32, voters=["a"])
+        groups = [
+            dict(
+                group_id=1,
+                row_count=33,
+                rows_sha256="ab" * 32,
+                voters=[
+                    dict(
+                        voter="a",
+                        before_process="prior",
+                        after_process="next",
+                        envelope_sha256=("dd" if not index else "ee") * 32,
+                        wrapping_key_id=dest,
+                        before_sha256="ab" * 32,
+                        after_sha256="ab" * 32,
+                        before_count=33,
+                        after_count=33,
+                    )
+                ],
+            )
+        ]
+        pins[ref] = dict(
+            destination_key=dest,
+            rows_sha256=rows_digest(groups),
+            row_count=33,
+            voter_rosters=[["a"]],
+        )
         row["native_primary_restore"] = dict(
-            **{k: v for k, v in pins[ref].items() if k != "voters"},
+            **{k: v for k, v in pins[ref].items() if k != "voter_rosters"},
             job_id="9",
             source_groups=[7],
-            destination_group=1,
-            voters=[
-                dict(
-                    voter="a",
-                    before_process="prior",
-                    after_process="next",
-                    envelope_sha256=("dd" if not index else "ee") * 32,
-                    wrapping_key_id=dest,
-                    document_sha256="ab" * 32,
-                )
-            ],
+            destination_groups=groups,
         )
     first, second = summary["copies"][:2]
     proof = second["native_primary_restore"]
@@ -3641,7 +3666,7 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
     elif fault == "other_group":
         proof["source_groups"] = [8]
     elif fault == "old_envelope":
-        proof["voters"][0]["envelope_sha256"] = "cd34" * 16
+        proof["destination_groups"][0]["voters"][0]["envelope_sha256"] = "cd34" * 16
     elif fault == "reused_drill":
         second["native_primary_restore"] = first["native_primary_restore"]
     elif fault == "retiring_key":
@@ -3649,6 +3674,12 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
             evidence.reconcile(publish(), lambda: now)
         return
     result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault == "conflicting_counts":
+        audit = next(s for s in result["scopes"] if s["id"] == "local")
+        assert audit["status"] == evidence.UNVERIFIED
+        assert audit["reason"] == "conflicting fleet envelope bindings"
+        assert "dependency_manifest" not in result
+        return
     for scope_row in result["scopes"]:
         assert scope_row["status"] != evidence.UNVERIFIED, scope_row.get("reason")
     recovery = result["fleet"]["backup_recovery"]
@@ -3674,7 +3705,8 @@ def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path,
             dict(
                 job_id="9",
                 source_groups=[7],
-                destination_group=1,
+                destination_groups=[1],
+                row_count=33,
                 verified_voter_count=1,
             )
         ]

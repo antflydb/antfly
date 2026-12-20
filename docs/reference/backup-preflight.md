@@ -453,7 +453,10 @@ bindings from the catalog. Use `--archive-keyring` for the export wrapper
 and `--directory-keyring` for the primary envelopes, or select independent
 named keyrings with `recovery_profile` and `primary_recovery_profile`.
 One authenticated inspection checks the archive and every recorded primary
-through direct reads from AFE. Legacy logical shards use an encrypted temporary
+through direct reads from AFE. A complete logical count also supplies
+`row_count` for [native primary cold restore evidence](s3-storage.md#native-primary-cold-restore-evidence).
+An incomplete count can support key inventory alone. Repeat the inspection
+with complete counts before qualifying recovery. Legacy logical shards use an encrypted temporary
 database in the configured `--staging-dir`. A match on either
 layer returns exit 1. An incomplete scan or mismatched digest returns exit 2.
 This entry covers wrapping keys for the archive and native primaries.

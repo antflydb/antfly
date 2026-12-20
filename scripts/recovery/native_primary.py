@@ -15,28 +15,38 @@
 
 """Verify cold native primary restores against an independent fleet inventory."""
 
+import hashlib
+import json
 import re
 
 from .evidence import string_set
 from .key_dependency import valid_name, valid_source_pin
 
 
-def _roster(probe):
+def _count(value):
+    return type(value) is int and 0 <= value < 2**64
+
+
+def _rosters(probe):
     if (
         not isinstance(probe, dict)
-        or probe.keys() != {"destination_key", "document_sha256", "voters"}
+        or probe.keys()
+        != {"destination_key", "rows_sha256", "row_count", "voter_rosters"}
+        or not _count(probe["row_count"])
         or not valid_name(probe["destination_key"])
-        or not valid_source_pin(probe["document_sha256"])
+        or not valid_source_pin(probe["rows_sha256"])
     ):
         raise ValueError("invalid native primary restore probe")
-    voters = string_set(probe["voters"])
-    if not voters or not all(map(valid_name, voters)):
+    if not isinstance(probe["voter_rosters"], list) or not probe["voter_rosters"]:
+        raise ValueError("missing native primary voter rosters")
+    rosters = [string_set(group) for group in probe["voter_rosters"]]
+    if any(not roster or not all(map(valid_name, roster)) for roster in rosters):
         raise ValueError("invalid native primary voter roster")
-    return voters
+    return rosters
 
 
 def native_primary_probes(recovery):
-    """Index independently approved destination keys, voters and document digests."""
+    """Index independently approved destination keys, voters and row digests."""
     if not isinstance(recovery, dict):
         raise ValueError("invalid native primary recovery plan")
     if "native_primary_probes" not in recovery:
@@ -51,7 +61,7 @@ def native_primary_probes(recovery):
         for ref, probe in entries.items():
             if not valid_name(ref):
                 raise ValueError("invalid native primary recovery reference")
-            _roster(probe)
+            _rosters(probe)
             pins[scope, ref] = probe
     return pins
 
@@ -77,37 +87,66 @@ def _source_groups(groups):
     return result
 
 
-def verify_primary_restore(proof, probe, groups):
-    """Bind every cold read to the pinned destination and audited source groups."""
-    roster = _roster(probe)
-    source_groups = _source_groups(groups)
-    if (
-        not isinstance(proof, dict)
-        or proof.keys()
-        != {
-            "job_id",
-            "source_groups",
-            "destination_group",
-            "destination_key",
-            "document_sha256",
-            "voters",
-        }
-        or not isinstance(proof["job_id"], str)
-        or not re.fullmatch("[1-9][0-9]{0,18}", proof["job_id"])
-        or int(proof["job_id"]) >= 2**63
-        or not isinstance(proof["source_groups"], list)
-        or _source_groups(proof["source_groups"]) != source_groups
-        or not _group_id(proof["destination_group"])
-        or proof["destination_key"] != probe["destination_key"]
-        or proof["document_sha256"] != probe["document_sha256"]
-        or not isinstance(proof["voters"], list)
-        or len(proof["voters"]) != len(roster)
-    ):
-        raise ValueError("native primary restore differs from inventory or probe")
+def group_inventory(rows):
+    """Hash an ordered stream of (row key, application fields) with bounded memory."""
+    digest = hashlib.sha256(b"antfly/native-primary-group/v1\x00")
+    count = 0
+    previous = None
+    for key, fields in rows:
+        if not isinstance(key, str) or not key or not isinstance(fields, dict):
+            raise ValueError("invalid native primary scan row")
+        encoded = key.encode("utf-8")
+        if previous is not None and encoded <= previous:
+            raise ValueError("duplicate or unordered native primary row")
+        previous = encoded
+        payload = json.dumps(
+            fields,
+            sort_keys=True,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        for part in (encoded, payload):
+            digest.update(len(part).to_bytes(8, "big"))
+            digest.update(part)
+        count += 1
+    return {"row_count": count, "rows_sha256": digest.hexdigest()}
 
-    # Process identities must be unique across the entire restart boundary.
-    processes = set()
-    for member in proof["voters"]:
+
+def rows_digest(groups):
+    """Commit to ordered group counts and row digests independently of target IDs."""
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("missing native primary row groups")
+    digest = hashlib.sha256(b"antfly/native-primary-rows/v1\x00")
+    total = 0
+    empty_digest = group_inventory(())["rows_sha256"]
+    for group in groups:
+        if (
+            not isinstance(group, dict)
+            or not _count(group.get("row_count"))
+            or not valid_source_pin(group.get("rows_sha256"))
+        ):
+            raise ValueError("invalid native primary row group")
+        if (group["row_count"] == 0) != (group["rows_sha256"] == empty_digest):
+            raise ValueError("inconsistent native primary empty group")
+        total += group["row_count"]
+        if not _count(total):
+            raise ValueError("native primary row count overflow")
+        digest.update(group["row_count"].to_bytes(8, "big"))
+        digest.update(bytes.fromhex(group["rows_sha256"]))
+    return digest.hexdigest()
+
+
+def _verify_group(group, roster, key, envelopes):
+    if (
+        group.keys() != {"group_id", "row_count", "rows_sha256", "voters"}
+        or not _group_id(group["group_id"])
+        or not isinstance(group["voters"], list)
+        or len(group["voters"]) != len(roster)
+    ):
+        raise ValueError("invalid native primary destination group")
+    pairs = {}
+    for member in group["voters"]:
         if (
             not isinstance(member, dict)
             or member.keys()
@@ -117,23 +156,84 @@ def verify_primary_restore(proof, probe, groups):
                 "after_process",
                 "envelope_sha256",
                 "wrapping_key_id",
-                "document_sha256",
+                "before_sha256",
+                "after_sha256",
+                "before_count",
+                "after_count",
             }
             or not valid_name(member["voter"])
             or member["voter"] not in roster
+            or member["voter"] in pairs
             or not valid_source_pin(member["envelope_sha256"])
-            or member["wrapping_key_id"] != probe["destination_key"]
-            or member["document_sha256"] != probe["document_sha256"]
+            or member["wrapping_key_id"] != key
+            or not valid_name(member["before_process"])
+            or not valid_name(member["after_process"])
+            or not _count(member["before_count"])
+            or not _count(member["after_count"])
+            or member["before_count"] != group["row_count"]
+            or member["after_count"] != group["row_count"]
+            or member["before_sha256"] != group["rows_sha256"]
+            or member["after_sha256"] != group["rows_sha256"]
         ):
             raise ValueError("invalid native primary voter recovery")
-        roster.remove(member["voter"])
-        for process in (member["before_process"], member["after_process"]):
-            if not valid_name(process) or process in processes:
-                raise ValueError("invalid or reused native primary voter process")
-            processes.add(process)
+        if (
+            envelopes.setdefault(member["envelope_sha256"], group["group_id"])
+            != group["group_id"]
+        ):
+            raise ValueError("native primary envelope reused across groups")
+        pairs[member["voter"]] = member["before_process"], member["after_process"]
+    return pairs
+
+
+def verify_primary_restore(proof, probe, groups):
+    """Bind all voter scans to the pinned inventory across one cold restart."""
+    rosters = _rosters(probe)
+    source_groups = _source_groups(groups)
+    if (
+        not isinstance(proof, dict)
+        or proof.keys()
+        != {
+            "job_id",
+            "source_groups",
+            "destination_groups",
+            "destination_key",
+            "rows_sha256",
+            "row_count",
+        }
+        or not isinstance(proof["job_id"], str)
+        or not re.fullmatch("[1-9][0-9]{0,18}", proof["job_id"])
+        or int(proof["job_id"]) >= 2**63
+        or not isinstance(proof["source_groups"], list)
+        or _source_groups(proof["source_groups"]) != source_groups
+        or proof["destination_key"] != probe["destination_key"]
+        or proof["rows_sha256"] != probe["rows_sha256"]
+        or not _count(proof["row_count"])
+        or proof["row_count"] != probe["row_count"]
+        or rows_digest(proof["destination_groups"]) != probe["rows_sha256"]
+        or len(proof["destination_groups"]) != len(rosters)
+        or sum(g["row_count"] for g in proof["destination_groups"])
+        != probe["row_count"]
+    ):
+        raise ValueError("native primary restore differs from inventory or probe")
+
+    processes = {}
+    destinations = []
+    envelopes = {}
+    for group, roster in zip(proof["destination_groups"], rosters, strict=True):
+        pairs = _verify_group(group, roster, probe["destination_key"], envelopes)
+        for voter, pair in pairs.items():
+            if processes.setdefault(voter, pair) != pair:
+                raise ValueError("native primary voter processes changed across groups")
+        destinations.append(group["group_id"])
+    if len({pid for pair in processes.values() for pid in pair}) != 2 * len(processes):
+        raise ValueError("reused native primary voter process")
+    if len(set(destinations)) != len(destinations):
+        raise ValueError("duplicate native primary destination group")
+
     return {
         "job_id": proof["job_id"],
         "source_groups": sorted(source_groups),
-        "destination_group": proof["destination_group"],
-        "verified_voter_count": len(proof["voters"]),
+        "destination_groups": destinations,
+        "verified_voter_count": len(processes),
+        "row_count": proof["row_count"],
     }

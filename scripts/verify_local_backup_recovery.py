@@ -164,10 +164,8 @@ def recover_copy(options, copy, source, probe, observed):
 
 def verify_primary_observation(report, probe, *, identity, scope_id, digest, copy):
     """Bind the controller's cold reads to this exact local archive inventory."""
-    require_fields(
-        probe,
-        {"report", "report_sha256", "destination_key", "document_sha256", "voters"},
-    )
+    pins = {"destination_key", "rows_sha256", "row_count", "voter_rosters"}
+    require_fields(probe, pins | {"report", "report_sha256"})
     expected = {
         "version": 1,
         "recovery_identity": identity,
@@ -186,10 +184,7 @@ def verify_primary_observation(report, probe, *, identity, scope_id, digest, cop
     proof = report["native_primary_restore"]
     verify_primary_restore(
         proof,
-        {
-            field: probe[field]
-            for field in ("destination_key", "document_sha256", "voters")
-        },
+        {field: probe[field] for field in pins},
         native_primary_owner_groups(copy["native_primary_owners"]),
     )
     return report["recovered_at"], {"native_primary_restore": proof}
