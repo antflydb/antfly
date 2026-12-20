@@ -40,6 +40,7 @@ pub const RegionCoordinateSpace = enum {
 };
 
 pub const Region = struct {
+    polygon: ?[]const [2]f64 = null,
     text: []const u8,
     bbox: [4]f64,
     confidence: ?f32 = null,
@@ -47,6 +48,7 @@ pub const Region = struct {
     coordinate_space: RegionCoordinateSpace = .unknown,
 
     pub fn deinit(self: *Region, allocator: std.mem.Allocator) void {
+        if (self.polygon) |points| allocator.free(points);
         allocator.free(self.text);
         if (self.label) |label| allocator.free(label);
     }

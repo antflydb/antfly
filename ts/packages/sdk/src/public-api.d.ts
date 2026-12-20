@@ -26745,6 +26745,8 @@ export interface components {
             } | null;
             /** @description Recognized text within the region */
             text: string;
+            /** @description Optional outline in the same coordinate space as bbox, in vertex order. */
+            polygon?: number[][];
             /** @description Bounding box [x1, y1, x2, y2] in the document source coordinate space, or pixels for ordinary image requests. Null when source geometry cannot be established, including unsupported vertical PDF writing. */
             bbox: number[] | null;
             /** @description Recognition confidence score (0-1) */

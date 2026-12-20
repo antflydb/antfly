@@ -72,7 +72,7 @@ KEYWORD_ONLY_FIELDS = {
         "base_reader_attribution",
         "reader_evidence",
     ),
-    "inference_text_region": ("reader_attribution", "reader_evidence"),
+    "inference_text_region": ("reader_attribution", "reader_evidence", "polygon"),
 }
 
 

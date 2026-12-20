@@ -20,7 +20,7 @@ import json
 import statistics
 import time
 
-from paddle_reference import PaddleDetector
+from paddle_reference import EXPORTS, PaddleDetector
 from PIL import Image
 
 
@@ -30,8 +30,12 @@ def main():
     parser.add_argument("pages", nargs="+")
     parser.add_argument("--side", type=int, default=512)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--variant", choices=EXPORTS, default="rapidocr-v5")
     args = parser.parse_args()
-    detector = PaddleDetector(args.weights, side=args.side, threads=args.threads)
+    detector = PaddleDetector(
+        args.weights, variant=args.variant, side=args.side, threads=args.threads
+    )
+    times = {"prepare": [], "execute": [], "decode": []}
     durations = []
     counts = []
     for path in args.pages:
@@ -42,14 +46,24 @@ def main():
             if not durations:
                 detector(page)
             start = time.perf_counter()
-            boxes = detector(page)
-            durations.append((time.perf_counter() - start) * 1000)
+            tensor = detector.prepare(page)
+            prepared = time.perf_counter()
+            heatmap = detector.execute(tensor)
+            executed = time.perf_counter()
+            boxes = detector.decode(heatmap, page)
+            done = time.perf_counter()
+            times["prepare"].append((prepared - start) * 1000)
+            times["execute"].append((executed - prepared) * 1000)
+            times["decode"].append((done - executed) * 1000)
+            durations.append((done - start) * 1000)
             counts.append(len(boxes))
     print(
         json.dumps(
             {
                 "detector": detector.model,
                 "threads": args.threads,
+                "variant": args.variant,
+                "stage_median_ms": {k: statistics.median(v) for k, v in times.items()},
                 "pages": len(counts),
                 "regions": sum(counts),
                 "median_ms": statistics.median(durations),

@@ -1257,18 +1257,16 @@ fn materializeViewData(buf: *Buf) !void {
 }
 
 // Abramowitz & Stegun 7.1.26 — max error ~1.5e-7
-fn erfApprox(x: f32) f32 {
-    const a1: f32 = 0.254829592;
-    const a2: f32 = -0.284496736;
-    const a3: f32 = 1.421413741;
-    const a4: f32 = -1.453152027;
-    const a5: f32 = 1.061405429;
-    const p: f32 = 0.3275911;
-    const sign: f32 = if (x < 0) -1.0 else 1.0;
-    const ax = @abs(x);
-    const t = 1.0 / (1.0 + p * ax);
-    const poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
-    return sign * (1.0 - poly * @exp(-ax * ax));
+test "native detector erf in-place, special lanes and tail agree with scalar" {
+    var values: [517]f32 = undefined;
+    for (&values, 0..) |*v, idx| v.* = (@as(f32, @floatFromInt(idx)) - 258) / 40;
+    values[0] = std.math.nan(f32);
+    values[1] = std.math.inf(f32);
+    values[2] = -std.math.inf(f32);
+    const original = values;
+    activations_mod.erfInto(&values, &values);
+    try std.testing.expect(std.math.isNan(values[0]));
+    for (original[1..], values[1..]) |x, y| try std.testing.expectApproxEqAbs(activations_mod.erfApproxF32(x), y, 0.00000025);
 }
 
 pub fn getData(ct: CT) []f32 {
@@ -11045,10 +11043,10 @@ fn geluOp(ctx: *anyopaque, input: CT) anyerror!CT {
 
 fn geluExactOp(ctx: *anyopaque, input: CT) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
-    var owned_output = try OwnedDenseOutput.copy(self, getData(input));
+    var owned_output = try OwnedDenseOutput.alloc(self, getData(input).len);
     defer owned_output.deinit();
     const output = owned_output.storage.?;
-    activations_mod.geluExact(output);
+    activations_mod.geluExactInto(getData(input), output);
     return owned_output.intoLike(input);
 }
 
@@ -11113,7 +11111,7 @@ fn applyUnaryConsume(op: ops.UnaryConsumeOp, data: []f32) void {
             else => unreachable,
         },
         .erf => {
-            for (data) |*v| v.* = erfApprox(v.*);
+            activations_mod.erfInto(data, data);
         },
     }
 }
@@ -35832,27 +35830,36 @@ const DepthwiseConv = struct {
             const kernel = self.weight[c * taps ..][0..taps];
             const source = self.input[plane * self.height * self.width ..][0 .. self.height * self.width];
             const target = self.output[plane * self.out_h * self.out_w ..][0 .. self.out_h * self.out_w];
-            for (0..self.out_h) |oy| {
-                const row = target[oy * self.out_w ..][0..self.out_w];
-                @memset(row, self.bias[c]);
-                for (0..self.kernel_h) |ky| {
-                    const in_y = oy * self.stride_h + ky;
-                    if (in_y < self.padding_h or in_y - self.padding_h >= self.height) continue;
-                    const src = source[(in_y - self.padding_h) * self.width ..][0..self.width];
-                    for (0..self.kernel_w) |kx| {
-                        const tap = kernel[ky * self.kernel_w + kx];
-                        // Valid ox: padding_w <= ox * stride_w + kx < width + padding_w.
-                        const first = if (kx >= self.padding_w) 0 else std.math.divCeil(usize, self.padding_w - kx, self.stride_w) catch unreachable;
-                        const limit = self.width + self.padding_w;
-                        if (kx >= limit) continue;
-                        const last = @min(self.out_w, (limit - kx - 1) / self.stride_w + 1);
-                        if (first >= last) continue;
+            // Clip once per tap, outside the scanline loop. Preserve row-major
+            // accumulation order, including the bias and all border pixels.
+            @memset(target, self.bias[c]);
+            for (0..self.kernel_h) |ky| {
+                const y_limit = self.height + self.padding_h;
+                if (ky >= y_limit) continue;
+                const top = std.math.divCeil(usize, self.padding_h -| ky, self.stride_h) catch unreachable;
+                const bottom = @min(self.out_h, (y_limit - ky - 1) / self.stride_h + 1);
+                if (top >= bottom) continue;
+                for (0..self.kernel_w) |kx| {
+                    const x_limit = self.width + self.padding_w;
+                    if (kx >= x_limit) continue;
+                    const first = std.math.divCeil(usize, self.padding_w -| kx, self.stride_w) catch unreachable;
+                    const last = @min(self.out_w, (x_limit - kx - 1) / self.stride_w + 1);
+                    if (first >= last) continue;
+                    const tap = kernel[ky * self.kernel_w + kx];
+                    const start = first * self.stride_w + kx - self.padding_w;
+                    for (top..bottom) |oy| {
+                        const src = source[(oy * self.stride_h + ky - self.padding_h) * self.width + start ..];
+                        const row = target[oy * self.out_w + first ..][0 .. last - first];
                         if (self.stride_w == 1) {
-                            const offset = first + kx - self.padding_w;
-                            for (row[first..last], src[offset..][0 .. last - first]) |*out, value| out.* += value * tap;
-                        } else for (first..last) |ox| {
-                            row[ox] += src[ox * self.stride_w + kx - self.padding_w] * tap;
-                        }
+                            const factor: F32xN = @splat(tap);
+                            var x: usize = 0;
+                            while (x + VEC_LEN <= row.len) : (x += VEC_LEN) {
+                                const input: F32xN = src[x..][0..VEC_LEN].*;
+                                const acc: F32xN = row[x..][0..VEC_LEN].*;
+                                row[x..][0..VEC_LEN].* = acc + input * factor;
+                            }
+                            while (x < row.len) : (x += 1) row[x] += src[x] * tap;
+                        } else for (row, 0..) |*v, x| v.* += src[x * self.stride_w] * tap;
                     }
                 }
             }
@@ -37922,6 +37929,7 @@ fn negateIntegers(comptime T: type, bytes: []u8) void {
 
 /// Allocating, consuming and planned primitives share one vector/scalar loop.
 fn primitiveUnaryInto(comptime op: ops.kernel_descriptor.Unary, input: []const f32, output: []f32) void {
+    if (op == .erf) return activations_mod.erfInto(input, output);
     if (op == .negate) {
         var i: usize = 0;
         while (i + VEC_LEN <= input.len) : (i += VEC_LEN) {
@@ -37941,14 +37949,7 @@ fn primitiveUnaryInto(comptime op: ops.kernel_descriptor.Unary, input: []const f
             .cos => @cos(value),
             .tanh => std.math.tanh(value),
             .abs => @abs(value),
-            .erf => blk: {
-                const x = @abs(value);
-                const t = 1.0 / (1.0 + 0.3275911 * x);
-                const poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
-                const result = 1.0 - poly * @exp(-x * x);
-                break :blk if (value >= 0) result else -result;
-            },
-            .negate => unreachable,
+            .erf, .negate => unreachable,
             else => @compileError("activation uses its existing specialized implementation"),
         };
     }

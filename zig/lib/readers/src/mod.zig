@@ -300,6 +300,7 @@ pub const Completion = enum { complete, length, unresolved };
 
 /// Image-space evidence. Structured documents retain their complete report in document_json.
 pub const Region = struct {
+    polygon: ?[]const [2]f64 = null,
     text: []const u8,
     bbox: ?[4]f64 = null,
     coordinate_space: ?[]const u8 = null,
@@ -308,12 +309,19 @@ pub const Region = struct {
     id: ?i64 = null,
 
     pub fn deinit(self: Region, a: Allocator) void {
+        if (self.polygon) |points| a.free(points);
         a.free(self.text);
         if (self.coordinate_space) |v| a.free(v);
         if (self.label) |v| a.free(v);
     }
     pub fn clone(self: Region, a: Allocator) !Region {
         var copy = self;
+        if (self.polygon) |points| {
+            if (points.len < 3 or points.len > 64) return error.InvalidReadResultCount;
+            for (points) |pt| if (!std.math.isFinite(pt[0]) or !std.math.isFinite(pt[1])) return error.InvalidReadResultCount;
+            copy.polygon = try a.dupe([2]f64, points);
+        }
+        errdefer if (copy.polygon) |points| a.free(points);
         copy.text = try a.dupe(u8, self.text);
         errdefer a.free(copy.text);
         if (self.coordinate_space) |v| copy.coordinate_space = try a.dupe(u8, v);
@@ -344,7 +352,7 @@ pub fn cloneRegions(a: Allocator, regions: []const Region) ![]const Region {
 
 pub fn regionsBytes(regions: []const Region) usize {
     var total = regions.len *| @sizeOf(Region);
-    for (regions) |r| total +|= r.text.len +| (if (r.coordinate_space) |v| v.len else 0) +| (if (r.label) |v| v.len else 0);
+    for (regions) |r| total +|= (if (r.polygon) |poly| poly.len *| @sizeOf([2]f64) else 0) +| r.text.len +| (if (r.coordinate_space) |v| v.len else 0) +| (if (r.label) |v| v.len else 0);
     return total;
 }
 
@@ -2473,7 +2481,7 @@ test "reader task detection transports typed regions and preserves response owne
     defer a.free(body);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"task\":\"detect\"") != null);
     const raw =
-        \\{"data":[{"text":"","regions":[{"text":"","confidence":0.97,"bbox":[1,2,31,40],"coordinate_space":"image_pixels_top_left","label":"text"}]}]}
+        \\{"data":[{"text":"","regions":[{"text":"","confidence":0.97,"bbox":[1,2,31,40],"polygon":[[1,2],[31,2],[31,40]],"coordinate_space":"image_pixels_top_left","label":"text"}]}]}
     ;
     var batch = try documentBatchResult(a, raw);
     defer batch.deinit(a);
@@ -2482,5 +2490,7 @@ test "reader task detection transports typed regions and preserves response owne
     try std.testing.expectEqual([4]f64{ 1, 2, 31, 40 }, regions[0].bbox.?);
     try std.testing.expectEqual(@as(f64, 0.97), regions[0].confidence.?);
     try std.testing.expectEqualStrings("image_pixels_top_left", regions[0].coordinate_space.?);
+    try std.testing.expect(regions[0].polygon.?.ptr != batch.items[0].regions[0].polygon.?.ptr);
+    try std.testing.expectEqual([2]f64{ 31, 40 }, regions[0].polygon.?[2]);
     try std.testing.expect(regions[0].label.?.ptr != batch.items[0].regions[0].label.?.ptr);
 }

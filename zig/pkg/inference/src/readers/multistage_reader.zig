@@ -396,6 +396,7 @@ pub const LoadedMultiStageReader = struct {
         for (result.regions, regions) |region, *output| output.* = .{
             .text = region.text,
             .bbox = region.bbox,
+            .polygon = if (region.polygon.len != 0) region.polygon else null,
             .confidence = @floatCast(if (region.rec_confidence != 0) region.rec_confidence else region.confidence),
             .label = region.label,
             .coordinate_space = .image_pixels_top_left,
