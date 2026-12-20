@@ -3873,11 +3873,11 @@ pub const ProvisionedTableReadSource = struct {
                 // An idle close or the very first migration entry can displace
                 // a frozen proof. Pre-migration routes also contend with graph
                 // replay while pinning. No owner has begun evaluation here.
-                const displaced = err == error.ReadUnavailable and
+                const displaced = turn.canRediscoverOwner(err) or (err == error.ReadUnavailable and
                     (prepared.statement_timeline != null or switch (turn.phase) {
                         .fence, .pin, .validate => true,
                         else => false,
-                    });
+                    }));
                 if (!displaced and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) return err;
                 // Failed capture has unwound every owner. Drop structural
                 // admission before waiting so the next attempt can align

@@ -399,6 +399,17 @@ pub const CaptureQueue = struct {
             self.group = group;
         }
 
+        // A newly visible range may not yet have a routable leader. A
+        // failed discovery has no execution result to replay. Do not
+        // generalize this to lost replies or errors during evaluation.
+        pub fn canRediscoverOwner(self: *const Turn, err: anyerror) bool {
+            if (self.phase != .route and self.phase != .admit) return false;
+            return switch (err) {
+                error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader => true,
+                else => false,
+            };
+        }
+
         pub fn conflict(self: *Turn) void {
             self.conflicts[@backingInt(self.phase)] +|= 1;
             self.last_busy_group = self.group;
@@ -507,6 +518,17 @@ test "retained read client search cohort rotates conflicting readers without blo
     try std.testing.expect(readers[2].ready(false));
     for (&readers) |*reader| reader.leave();
     try std.testing.expect(queue.waiting("orders", false) == null);
+}
+
+test "retained read client search cohort rediscovers missing leaders only before capture" {
+    var turn: CaptureQueue.Turn = .{};
+    for (std.enums.values(CaptureQueue.Turn.Phase)) |phase| {
+        turn.enter(phase, 7);
+        try std.testing.expectEqual(phase == .route or phase == .admit, turn.canRediscoverOwner(error.GroupLeaderUnavailable));
+        try std.testing.expect(!turn.canRediscoverOwner(error.ConnectionResetByPeer));
+        try std.testing.expect(!turn.canRediscoverOwner(error.Canceled));
+        try std.testing.expect(!turn.canRediscoverOwner(error.RowPolicyDenied));
+    }
 }
 
 test "retained read client search cohort queues busy captures until release or cancellation" {
