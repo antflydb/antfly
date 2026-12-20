@@ -13,7 +13,7 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. Real account revocation passed between requests. Repeat during delivery. |
+| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
 | No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Resolve the separate uncertain seed write, sustained replacement and release-branch timeout. |
 | Bounded readers with writer progress | Eleven commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
@@ -264,11 +264,26 @@ Separate adverse cases on that binary are tracked independently.
   the distinct-table test passed on three replicated owners. The same
   account read both joined rows, received the exact masked 400 response
   after revocation, retained left-only access and saw the original hits
-  after regrant. This covers separate requests. The delivery-time check
-  still needs a live revocation while the join is in flight.
+  after regrant. A second regression holds a successful page from a
+  confirmed right-table shard before the coordinator receives it. Revoking
+  that table grant before releasing the page returned 403 without hits or
+  seller identifiers. The left-only read retained a complete three-shard
+  proof and regrant restored the original joined hits. This checks the
+  database grant, independently of external provider revocation.
 - One independent setup attempt returned transaction_outcome_unknown on
   the seller seed. The expected rows were absent after 60 seconds.
-  Preserve the original failure. Never resubmit an ambiguous mutation.
+  Logs identified TopologyChanged during producer BEGIN. They do not
+  establish whether Raft had accepted the proposal. Preserve the original
+  failure and never resubmit an ambiguous mutation. The revised admission
+  path classifies stale catalog rejection only at validation before BEGIN
+  submission. Ordinary writes keep the original error. The decision path
+  still requires its separate proof. A replaced catalog now exercises all
+  three outcomes. The transaction target passed 59 and 149 checks with
+  zero leaks or skips after supplying the route validator and the real
+  user incarnation to the two test fixtures.
+- At 22ae252622 the separate authenticated revocation run passed again
+  with an additional assertion requiring native logical time, revision
+  token and three distinct shard observations for the surviving left read.
 
 **Revised main candidate, December 19, 2026.** The binary with code
 through `269f27d360` passed all 28 local cases in 856.15 s. Repeat the

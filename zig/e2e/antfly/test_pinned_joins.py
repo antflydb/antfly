@@ -19,16 +19,18 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 
 import pytest
 import requests
 import test_backup_restore as backup
+import test_online_merge_recovery as recovery
 from helpers import wait_until
 from test_hourly_failover import activation_errors
 from test_hourly_statement import activated_read, record_tag_time
 
 replicated_cluster = backup.three_by_three_backup_cluster
+owner_link_fault = recovery.owner_link_fault
 PAIRS = {"00:order": "ff:seller", "ff:order": "00:seller"}
 ROUNDS = 8
 
@@ -58,7 +60,20 @@ def sellers(version):
 )
 @pytest.mark.parametrize("same_table", [True, False], ids=["self", "distinct"])
 def test_hourly_pinned_ranked_join(replicated_cluster, same_table):
-    cluster = replicated_cluster
+    run_join(replicated_cluster, same_table)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the hourly timeline qualification binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["join_delivery"], indirect=True)
+def test_revoke_during_remote_join(owner_link_fault, request):
+    owner_link_fault.heal()
+    run_join(request.getfixturevalue("replicated_cluster"), False, owner_link_fault)
+
+
+def run_join(cluster, same_table, fault=None):
     assert cluster.host == "127.0.0.1"
     left = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", left)
@@ -124,6 +139,12 @@ def test_hourly_pinned_ranked_join(replicated_cluster, same_table):
                     break
                 assert time.monotonic() < deadline, activation_errors(cluster)
                 time.sleep(0.25)
+
+        if fault is not None:
+            check_right_revocation(
+                cluster, left, right, query, len(groups[left]), fault, groups[right]
+            )
+            return
 
         def read(node, floor=None):
             payload = query.copy()
@@ -284,10 +305,12 @@ def test_hourly_pinned_ranked_join(replicated_cluster, same_table):
         assert set(rows) == {"00:order"}, rows
 
         if not same_table:
-            check_right_revocation(cluster, left, right, query)
+            check_right_revocation(cluster, left, right, query, len(groups[left]))
 
 
-def check_right_revocation(cluster, left, right, query):
+def check_right_revocation(
+    cluster, left, right, query, left_shards, fault=None, right_groups=()
+):
     """Recheck a remote right-table grant even on an existing connection."""
     from urllib.parse import urlsplit
 
@@ -317,6 +340,8 @@ def check_right_revocation(cluster, left, right, query):
         def read(payload):
             response = reader.post(endpoint, json=payload, timeout=30)
             assert response.status_code == 200, response.text[:256]
+            if "join" not in payload:
+                assert activated_read(response, left_shards) == "active"
             body = response.json()
             result = body.get("responses", [body])[0]
             assert result["status"] == 200, result
@@ -325,12 +350,52 @@ def check_right_revocation(cluster, left, right, query):
 
         before = read(query)
         assert all(f"{right}.label" in h["_source"] for h in before["hits"]["hits"])
-        revoked = admin.delete(
-            account + "/permissions",
-            params={"resource": right, "resourceType": "table"},
-            timeout=10,
-        )
-        assert revoked.ok, revoked.status_code
+
+        def revoke():
+            revoked = admin.delete(
+                account + "/permissions",
+                params={"resource": right, "resourceType": "table"},
+                timeout=10,
+            )
+            assert revoked.ok, revoked.status_code
+
+        if fault is None:
+            revoke()
+        else:
+            # Hold the owner's successful page reply until the coordinator
+            # has acknowledged withdrawal. Never modify the request or page.
+            observed, release = Event(), Event()
+            original = fault.observe_response
+            timed_out = Event()
+
+            def hold_page(index, body, response):
+                original(index, body, response)
+                path = body.get("_fault_path", "")
+                if (
+                    path.endswith("/retained-read")
+                    and any(f"/groups/{group}/" in path for group in right_groups)
+                    and body.get("operation") == "next"
+                    and response.status_code == 200
+                ):
+                    observed.set()
+                    if not release.wait(15):
+                        timed_out.set()
+
+            fault.observe_response = hold_page
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pending = pool.submit(reader.post, endpoint, json=query, timeout=30)
+                try:
+                    assert observed.wait(10), "no successful right-owner page"
+                    revoke()
+                    assert not pending.done()
+                finally:
+                    fault.observe_response = original
+                    release.set()
+                stopped = pending.result(timeout=30)
+                assert not timed_out.is_set()
+                assert stopped.status_code == 403, stopped.text[:180]
+                assert all(value not in stopped.text for value in PAIRS.values())
+                assert "hits" not in stopped.text
         denied = reader.post(endpoint, json=query, timeout=30)
         # Join admission intentionally masks an unreadable right table as
         # InvalidQueryRequest. Require the exact public rejection and prove
