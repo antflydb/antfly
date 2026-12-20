@@ -1618,6 +1618,15 @@ decision separately from enrichment visibility. An unconfirmed decision
 still fails the test. These checks establish neither a latency bound nor
 coverage of every operation variant.
 
+Both engines now replicate grouped-source acknowledgements and finishes
+against each receiver's storage sequence. The receiver checks the logical
+invalidation or the snapshot revision and input digest before clearing work.
+Raft requires batch protocol 101 before logging either local-cut command.
+QuePaxa already supports these commands. Standalone and older log entries
+retain exact sequence comparisons. The [grouped-source scenario](../../e2e/antfly/test_grouped_sources.py)
+restarts a data majority and resubmits unchanged input. Both gateways passed
+without another model invocation on the retry.
+
 The production-process scenarios in the table run against the same Antfly
 API and state machines used by the default Raft backend. Each passing
 scenario establishes the behavior described in that row.

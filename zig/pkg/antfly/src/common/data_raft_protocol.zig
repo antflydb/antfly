@@ -109,7 +109,9 @@ pub const batch_subscription_ordered_image_protocol_version: u16 = 98;
 /// DAG votes and source resolutions can carry a retained-history owner.
 pub const batch_dag_history_completion_protocol_version: u16 = 99;
 pub const batch_online_merge_history_protocol_version: u16 = 100;
-pub const batch_protocol_version: u16 = batch_online_merge_history_protocol_version;
+/// Older Raft replicas only understand exact sender-local grouped source cuts.
+pub const batch_group_receiver_cut_protocol_version: u16 = 101;
+pub const batch_protocol_version: u16 = batch_group_receiver_cut_protocol_version;
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
     return switch (req.transaction orelse return false) {

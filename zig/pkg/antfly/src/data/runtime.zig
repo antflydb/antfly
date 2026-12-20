@@ -7833,17 +7833,12 @@ pub const DataServer = struct {
             break :activation .{ .artifact_catalog = planned, .sync_level = .write };
         } else .{ .group_source = command, .sync_level = .write };
         const remaining_ns = job.budget.deadline_ns.? -| job.budget.nowNs();
+        const ordered_req = orderedGroupSourceRequest(req);
         if (server.quepaxa_shards) |host| {
             const target = host.route(selected.group_id);
             if (target != .raft) {
                 var fence = route.fence() orelse return error.TopologyChanged;
                 catalog.narrowRouteFenceBudget(&fence, job.budget);
-                var ordered_req = req;
-                if (ordered_req.group_source) |*control| switch (control.action) {
-                    .finish => control.finish.?.through_sequence = @import("antfly_local_sources").storage_db_group_source_contract.Finish.receiver_local_sequence,
-                    .acknowledge => control.action = .acknowledge_at_local_cut,
-                    else => {},
-                };
                 if (authority) |owner| {
                     if (target != .mounted or owner != .quepaxa) return error.NotLeader;
                     return target.mounted.batchOwned(a, fence, job.table, ordered_req, cancellation, owner.quepaxa);
@@ -7863,7 +7858,7 @@ pub const DataServer = struct {
             return;
         }
         if (authority) |owner| if (owner != .raft) return error.NotLeader;
-        try server.proposeRaftBatchGroupWithLeaderWait(a, selected.group_id, job.table, req, .{
+        try server.proposeRaftBatchGroupWithLeaderWait(a, selected.group_id, job.table, ordered_req, .{
             .discovery = .cached,
             .allow_remote_forward = authority == null,
             .required_local_work = if (authority) |owner| owner.raft else null,
@@ -7872,6 +7867,21 @@ pub const DataServer = struct {
             .visibility_cancellation = cancellation,
         }, remaining_ns);
     }
+
+    // The ordered log fixes the logical input, but storage replay sequences
+    // can differ on each receiver. Standalone still compares the exact cut.
+    fn orderedGroupSourceRequest(req: antfly.db.types.BatchRequest) antfly.db.types.BatchRequest {
+        var ordered = req;
+        if (ordered.group_source) |*control| switch (control.action) {
+            .finish => if (control.finish) |*finish| {
+                finish.through_sequence = @import("antfly_local_sources").storage_db_group_source_contract.Finish.receiver_local_sequence;
+            },
+            .acknowledge => control.action = .acknowledge_at_local_cut,
+            else => {},
+        };
+        return ordered;
+    }
+
     fn groupSourceFanIn(ptr: *anyopaque, a: std.mem.Allocator, definition: @import("antfly_local_sources").storage_db_group_source_worker.Definition, partition: @import("antfly_local_sources").storage_db_group_source_index.Partition, ordinal: i64) !@import("antfly_local_sources").storage_db_group_source_worker.FanIn {
         const job: *GroupSourceJob = @ptrCast(@alignCast(ptr));
         try checkGroupSourceJob(job);
@@ -21961,6 +21971,22 @@ pub const DataServer = struct {
     }
 
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
+        const shared = try requiredSharedBatchProtocolVersion(alloc, req);
+        // QuePaxa has understood both forms since its first decoder. Raft
+        // must establish the member barrier before logging either one.
+        if (req.group_source) |control| {
+            const contract = @import("antfly_local_sources").storage_db_group_source_contract;
+            const local_cut = switch (control.action) {
+                .acknowledge_at_local_cut => true,
+                .finish => if (control.finish) |finish| finish.through_sequence == contract.Finish.receiver_local_sequence else false,
+                else => false,
+            };
+            if (local_cut) return @max(shared, @import("../common/data_raft_protocol.zig").batch_group_receiver_cut_protocol_version);
+        }
+        return shared;
+    }
+
+    pub fn requiredSharedBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
         const protocol = @import("../common/data_raft_protocol.zig");
@@ -78953,6 +78979,31 @@ test "grouped source protocol negotiates coexisting graph envelope features" {
     var decoded = try data_raft_batch.decode(std.testing.allocator, encoded);
     defer decoded.deinit(std.testing.allocator);
     try std.testing.expectEqual(@TypeOf(request.group_source.?.action).activate_catalog, decoded.batch.req.group_source.?.action);
+
+    const contract = @import("antfly_local_sources").storage_db_group_source_contract;
+    request.group_source.?.backfill = null;
+    request.group_source.?.action = .acknowledge;
+    request.group_source.?.acknowledge = .{ .document = "doc", .key_base64 = "YQ==", .observed_base64 = "Yg==" };
+    const ack = DataServer.orderedGroupSourceRequest(request);
+    try std.testing.expectEqual(contract.Action.acknowledge, request.group_source.?.action);
+    try std.testing.expectEqual(contract.Action.acknowledge_at_local_cut, ack.group_source.?.action);
+    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredSharedBatchProtocolVersion(std.testing.allocator, ack));
+    try std.testing.expectEqual(protocol.batch_group_receiver_cut_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, ack));
+    const bytes = try data_raft_batch.encode(std.testing.allocator, "docs", ack);
+    defer std.testing.allocator.free(bytes);
+    var replay = try data_raft_batch.decode(std.testing.allocator, bytes);
+    defer replay.deinit(std.testing.allocator);
+    try std.testing.expectEqualDeep(ack.group_source, replay.batch.req.group_source);
+
+    request.group_source.?.action = .finish;
+    request.group_source.?.acknowledge = null;
+    request.group_source.?.finish = std.mem.zeroes(contract.Finish);
+    request.group_source.?.finish.?.through_sequence = 41;
+    const finish = DataServer.orderedGroupSourceRequest(request);
+    try std.testing.expectEqual(41, request.group_source.?.finish.?.through_sequence);
+    try std.testing.expectEqual(contract.Finish.receiver_local_sequence, finish.group_source.?.finish.?.through_sequence);
+    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    try std.testing.expectEqual(protocol.batch_group_receiver_cut_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, finish));
 }
 
 const SourcePlanHttpFixture = struct {

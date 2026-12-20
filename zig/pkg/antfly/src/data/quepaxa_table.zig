@@ -1407,7 +1407,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const random = entropy.interface();
             const source = self.apply.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            const required = @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req));
+            const required = @max(row_protocol, try runtime.DataServer.requiredSharedBatchProtocolVersion(a, req));
             while (true) {
                 try context.ensureActive();
                 const prefix = try quorum.run(.admission, ownedPredecessor, .{ self, token, random });
@@ -1677,7 +1677,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             defer owner.deinit(a);
             const time: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
             const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(.{ .relational_topology = command }, row_protocol, time);
-            if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, proposal) > row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
+            if (try runtime.DataServer.requiredSharedBatchProtocolVersion(a, proposal) > row_protocol) return error.UnsupportedRaftBatchProtocolVersion;
             const encoded = try runtime.DataServer.encodeAdmittedTableBatch(a, table, proposal, row_protocol, time, owner.view());
             defer a.free(encoded);
             try self.peer.validateProposalSize(encoded.len);
@@ -1794,7 +1794,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
 
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const active = try projection.raftBatchProtocolVersionForRequest(group);
-            const required = @max(row_protocol, try runtime.DataServer.requiredRaftBatchProtocolVersion(a, ordered));
+            const required = @max(row_protocol, try runtime.DataServer.requiredSharedBatchProtocolVersion(a, ordered));
             if (required > protocol.batch_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
             const time: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
             const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(ordered, required, time);
@@ -1943,7 +1943,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (authorized != change.predecessor) return error.RestoreStagingProgressChanged;
             }
             const admitted = try binding.requireBatch(change.batch, change.recovery_work != null);
-            if (try runtime.DataServer.requiredRaftBatchProtocolVersion(a, admitted) > restore_protocol)
+            if (try runtime.DataServer.requiredSharedBatchProtocolVersion(a, admitted) > restore_protocol)
                 return error.UnsupportedRaftBatchProtocolVersion;
             const now: u64 = @intCast(@max(1, std.Io.Clock.real.now(self.peer.io).nanoseconds));
             const proposal = try runtime.DataServer.raftBatchRequestForActiveProtocol(admitted, restore_protocol, now);
@@ -4208,7 +4208,7 @@ fn validateSqlLockRoute(command: sql_locks.Command, fence: metadata.CatalogRoute
 
 fn requiredBatchProtocol(a: std.mem.Allocator, req: types.BatchRequest) !u16 {
     return protocol.withExactEnvelopeFloor(
-        try runtime.DataServer.requiredRaftBatchProtocolVersion(a, req),
+        try runtime.DataServer.requiredSharedBatchProtocolVersion(a, req),
         local.api_internal_batch.requiresExactPrepareProtocol(req),
     ).?;
 }
