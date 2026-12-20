@@ -598,8 +598,7 @@ under one key agree, the frame keeps its own executable. From then on
 - it launches the executable.
 
 The plan then does its bookkeeping as if every node had run.
-`Stats.relaunched` counts these segments, and
-`ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off. An allocation
+`Stats.relaunched` counts these segments. An allocation
 outside the arena, a result header that is not plain, or a free of a tensor
 outside the arena leaves the frame unrelaunchable. The arena reuses places,
 so the log tells an input's free apart from a later free of the same address
@@ -1629,8 +1628,7 @@ What changed to get here:
   matrices as Q8_0. A single row went to a kernel with one thread per
   output walking the whole input (500 us a call) or to the tensor-core
   kernel, which unpacks the matrix for one row. Both now take the tiled
-  one-row kernel (`ANTFLY_INFERENCE_CUDA_Q8_0_ONE_ROW_TILE=0` restores the
-  old routes): 7.7 to 20 tok/s. The summation order differs, so long
+  one-row kernel: 7.7 to 20 tok/s. The summation order differs, so long
   greedy outputs can diverge from the old kernel's; the ids checked
   against llama.cpp are unchanged. What remains is launch count: about
   3,500 launches a token, most of them the hyper-connection read and

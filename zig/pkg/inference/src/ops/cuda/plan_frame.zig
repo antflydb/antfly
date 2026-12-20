@@ -37,7 +37,7 @@
 //! state, the frame keeps its own executable and later runs of the segment
 //! are relaunched: the arena events are replayed, result headers made at
 //! their places, and the executable launched, with no call run on the
-//! host. `ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off.
+//! host.
 //!
 //! A decode step's frame (`PlanSegmentFrame.step`) is relaunched across
 //! steps. Its kernels that take the step's position or length read them
@@ -195,11 +195,6 @@ pub const State = struct {
     trust_first_recording: bool = false,
 };
 
-fn relaunchEnabled() bool {
-    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_RELAUNCH") orelse return true;
-    return !std.mem.eql(u8, value, "0");
-}
-
 /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why a second recording under one
 /// relaunchable key did not agree with the first, capped at 8 lines.
 var same_diag_logged: u8 = 0;
@@ -224,7 +219,7 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
     const self = compute(ctx);
     if (!enabled() or self.plan_frame.active or self.debug_cuda_graph_capture_active) return false;
     if (try self.ctx.streamCaptureActive()) return false;
-    const relaunchable = frame.relaunchable and relaunchEnabled();
+    const relaunchable = frame.relaunchable;
     const step = if (relaunchable) frame.step else null;
     var settled: u64 = 0;
     if (step) |current| {
@@ -472,7 +467,7 @@ fn evictOne(self: *CudaCompute) void {
 pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentFrame, outputs: []CT) anyerror!bool {
     const self = compute(ctx);
     const state = &self.plan_frame;
-    if (!enabled() or !relaunchEnabled() or state.active or self.debug_cuda_graph_capture_active) return false;
+    if (!enabled() or state.active or self.debug_cuda_graph_capture_active) return false;
     const entry = state.relaunchable.getPtr(frame.key) orelse return false;
     if (entry.exec == null) return false;
     const log = &entry.log;
