@@ -1469,14 +1469,20 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         /// holds the predecessor can publish its decision and the next vote
         /// together once their original WAL frames are durable.
         pub fn recordWithPredecessor(self: *Self, sender: u64, req: Request, content: ?PeerProtocol.Content, predecessor: ?u256) !Reply {
+            if (std.mem.indexOfScalar(u64, &self.config.members, sender) == null) return error.UnknownVoter;
             try self.checkVoting();
             try self.checkSlot(req.slot);
             try self.checkProposalSlot(req.slot.index);
             var pending_decision: ?PendingDecision = null;
             if (predecessor) |value| {
-                if (self.config.ordered_membership and req.slot.index > 1 and self.committed == req.slot.index - 2) {
-                    if (std.mem.indexOfScalar(u64, &self.config.members, sender) == null) return error.UnknownVoter;
-                    const index = req.slot.index - 1;
+                if (req.slot.index == 1) return error.InvalidRequest;
+                const index = req.slot.index - 1;
+                // A retry can arrive after the original vote made its
+                // predecessor durable. Check any retained decision before
+                // accepting a new payload or advancing the recorder.
+                if (self.decisionValue(index)) |known| {
+                    if (known != value) return error.ConflictingDecision;
+                } else if (self.config.ordered_membership and self.committed == index - 1) {
                     try self.checkFrontier(index);
                     const payload = self.nativePayload(value, index) catch |err| switch (err) {
                         error.MissingPayload => return error.MissingPredecessorPayload,

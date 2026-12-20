@@ -573,6 +573,43 @@ test "QuePaxa HTTP recovers scoped windowed writes and rejects expired retries" 
     try std.testing.expectError(error.RequestConflict, second.submitWindowedAfter(base + 2, live, "different update", random, 32));
 }
 
+test "QuePaxa HTTP refuses a conflicting predecessor before recording a vote and recovers the valid vote" {
+    var cluster: Cluster = undefined;
+    try cluster.initGroups(group_id, 0, true, members, null);
+    defer cluster.deinit();
+    const follower = &cluster.logs[1];
+    const first = Log.digest(11, "insert");
+    try follower.catchUp(members[0], try follower.slot(1), first, 11, "insert");
+    const key = follower.config.peerKey(cluster.peers[1].config.key);
+    const slot = try follower.slot(2);
+    const value = Log.digest(12, "update");
+    const prior_lsn = follower.store.last_lsn;
+    for ([_]u256{ first ^ 1, first }, [_]u16{ 409, 200 }) |hint, expected| {
+        const frame = try Log.PeerProtocol.encode(a, &key, 4096, .{
+            .from = members[0],
+            .to = members[1],
+            .slot = slot,
+            .message = .{ .record = .{
+                .req = .{ .slot = slot, .step = 4, .proposal = .{ .priority = 1, .value = value } },
+                .content = .{ .request = 12, .value = value, .bytes = "update" },
+                .predecessor = hint,
+            } },
+        });
+        defer a.free(frame);
+        var response = try cluster.http.executor().execute(a, .{ .method = .POST, .uri = cluster.endpoints[1], .body = frame });
+        defer response.deinit(a);
+        try std.testing.expectEqual(expected, response.status);
+        if (expected == 409) {
+            try std.testing.expectEqual(prior_lsn, follower.store.last_lsn);
+            try std.testing.expectEqual(null, try follower.recordedValue(slot));
+        }
+    }
+    cluster.stop(1);
+    try cluster.recover(1);
+    try std.testing.expectEqual(first, (try follower.decision(try follower.slot(1))).?);
+    try std.testing.expectEqual(value, (try follower.recordedValue(slot)).?);
+}
+
 test "QuePaxa HTTP sends a predecessor hint with the next vote and retries without it on frame limits" {
     const Wire = Log.PeerProtocol;
     const Http = @import("antfly").raft.transport.http_common;

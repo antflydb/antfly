@@ -527,6 +527,9 @@ fn verifyGroupedPredecessorVote(windowed: bool) !void {
             try std.testing.expectEqual(@as(u64, 3), wal.lastLsn());
             const commits = wal.statsSnapshot().physical_commits;
             const reply = try log.recordWithPredecessor(1, vote, second, first.value);
+            try std.testing.expectError(error.UnknownVoter, log.recordWithPredecessor(99, vote, second, first.value));
+            try std.testing.expectError(error.UnknownVoter, log.recordWithPredecessor(99, vote, second, null));
+            try std.testing.expectError(error.ConflictingDecision, log.recordWithPredecessor(1, vote, second, first.value ^ 1));
             try std.testing.expectEqualDeep(reply, try log.recordWithPredecessor(1, vote, second, first.value));
             try std.testing.expectEqual(@as(u64, 6), wal.lastLsn());
             try std.testing.expectEqual(commits + 1, wal.statsSnapshot().physical_commits);
