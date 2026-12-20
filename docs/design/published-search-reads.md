@@ -63,6 +63,13 @@ and the actual leader path. Keep the gate open until both pass.
   Forwarded reads wait for normal delivery and leadership loss prevents
   early release. The serial stripped run passed 431 Raft and 53 snapshot
   publication tests with zero skips or allocator leaks.
+- **Snapshot publication fairness.** With one owner paused after a build,
+  the second group stayed at first index 1 through its five-second
+  deadline. Requeueing the newest target and releasing the unborrowed
+  result let group 67 compact to first index 2 during the pause. Group
+  66 resumed at first index 6. Admitted asynchronous writes keep their
+  borrowed payload through completion. All 432 Raft and 53 snapshot
+  publication tests passed on the local branch.
 - **Retention evidence on the same branch.** Recovery scans the WAL for
   the last checkpoint and streams its suffix. The small-allocator case
   places a 128 KiB obsolete record before the checkpoint and supplies

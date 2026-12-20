@@ -1636,6 +1636,14 @@ test "multi raft shutdown cancels a blocked snapshot materialization" {
 }
 
 test "multi raft snapshot scheduling is fair when a hot group requeues" {
+    try checkSnapshotFairness(false);
+}
+
+test "multi raft paused snapshot owner releases the publication slot and resumes its newest candidate" {
+    try checkSnapshotFairness(true);
+}
+
+fn checkSnapshotFairness(pause: bool) !void {
     var hot_store = core.MemoryStorage.init(std.testing.allocator);
     defer hot_store.deinit();
     var cold_store = core.MemoryStorage.init(std.testing.allocator);
@@ -1681,7 +1689,19 @@ test "multi raft snapshot scheduling is fair when a hot group requeues" {
         try std.testing.expectEqual(@as(usize, 1), try drainGroup(&host, 66));
     }
 
+    if (pause) try host.quiesceGroup(66);
     apply_recorder.release_snapshot_materialization.set(std.testing.io);
+    if (pause) {
+        const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+        while (try cold_store.storage().firstIndex() == 1 and clock.monotonicNs() < deadline) {
+            _ = try host.drainReady(0);
+            sleepOneMillisecond();
+        }
+        try std.testing.expectEqual(@as(u64, 2), try cold_store.storage().firstIndex());
+        try std.testing.expectEqual(@as(u64, 1), try hot_store.storage().firstIndex());
+        try std.testing.expectEqual(@as(usize, 2), apply_recorder.snapshot_materializations.load(.acquire));
+        try host.resumeGroup(66);
+    }
     const completion_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
     while (apply_recorder.snapshot_materializations.load(.acquire) < 3 and clock.monotonicNs() < completion_deadline) {
         _ = try host.drainReady(0);
@@ -1690,6 +1710,13 @@ test "multi raft snapshot scheduling is fair when a hot group requeues" {
     try std.testing.expect(apply_recorder.snapshot_materializations.load(.acquire) >= 3);
     try std.testing.expectEqual(@as(core.types.GroupId, 66), apply_recorder.materialized_groups[0].load(.acquire));
     try std.testing.expectEqual(@as(core.types.GroupId, 67), apply_recorder.materialized_groups[1].load(.acquire));
+    if (pause) {
+        while (try hot_store.storage().firstIndex() == 1 and clock.monotonicNs() < completion_deadline) {
+            _ = try host.drainReady(0);
+            sleepOneMillisecond();
+        }
+        try std.testing.expectEqual(@as(u64, 6), try hot_store.storage().firstIndex());
+    }
 }
 
 test "multi raft quiescing skips host round and drain fairness" {

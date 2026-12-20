@@ -2362,6 +2362,7 @@ pub const MultiRaft = struct {
             var candidates = self.snapshot_candidates.iterator();
             while (candidates.next()) |candidate| {
                 if (candidate.value_ptr.retry_after_ns > now_ns) continue;
+                if (self.scheduler.isQuiesced(candidate.key_ptr.*)) continue;
                 if (selected_group_id == null or candidate.value_ptr.enqueue_sequence < selected.enqueue_sequence) {
                     selected_group_id = candidate.key_ptr.*;
                     selected = candidate.value_ptr.*;
@@ -2502,7 +2503,18 @@ pub const MultiRaft = struct {
                     return;
                 }
                 const group_storage = self.hooks.group_storage orelse return;
-                if (self.scheduler.isQuiesced(completed.group_id)) return;
+                // An active snapshot persistence operation borrows this
+                // payload until completion. Never drop its owner early.
+                if (self.pending_persistence.getPtr(completed.group_id)) |pending| {
+                    if (pending.kind == .snapshot) return;
+                }
+                if (self.scheduler.isQuiesced(completed.group_id)) {
+                    // A paused or quarantined group must not hold the only
+                    // publication slot. Keep just the newest applied target.
+                    try self.queueSnapshotCandidate(completed.group_id, completed.metadata.index, completed.incarnation, completed.metadata.conf_state, false);
+                    self.clearSnapshotPublish(result);
+                    return;
+                }
                 if (self.pending_persistence.contains(completed.group_id)) return;
                 if (grp.asyncStorageWrites()) {
                     if (group_storage.vtable.begin_compact_snapshot) |begin| {
