@@ -23963,6 +23963,8 @@ pub const DB = struct {
         }
 
         var shadow_backends = self.index_backends;
+        // Private repair shares foreground pressure and buffer accounting.
+        if (cfg.kind == .full_text) shadow_backends.resource_manager = self.core.index_manager.resource_manager;
         // The parent catalog capability floor authorizes creation of this
         // private candidate. It must become independently authoritative before
         // the checksummed manifest and active pointer can publish it.
@@ -24001,11 +24003,7 @@ pub const DB = struct {
         shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.source_payload_store = self.core.index_manager.source_payload_store;
         if (cfg.kind == .full_text) if (self.text_merge_runtime) |runtime| {
-            const high = runtime.config.max_pending_segments;
-            if (high != 0) {
-                const headroom = runtime.producerSegmentReservationLimit();
-                shadow_manager.text_repair_segment_limit = @intCast(@min(shadow_manager.text_repair_segment_limit, @max(1, high -| headroom)));
-            }
+            shadow_manager.text_repair_segment_limit = runtime.config.repairSegmentLimit();
         };
         shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.setIo(self.backend_runtime.io());
@@ -135178,6 +135176,34 @@ test "index repair resumes promptly only for runnable material progress" {
     }
 }
 
+test "db cooperative text repair reserves a live segment at zero low watermark" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-config");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{ .start_index_workers = false });
+    defer db.close();
+    const resources = db.core.batchExecutionResources();
+    const Runtime = text_merge_runtime_mod.TextMergeRuntime;
+    try std.testing.expectError(error.InvalidTextMergeBackpressureConfig, Runtime.init(
+        alloc,
+        resources.index_manager,
+        resources.apply_mutex,
+        db.backend_runtime,
+        .{ .enabled = true, .max_pending_segments = 1 },
+    ));
+    for ([_]u64{ 0, 1, 4, 64, 99 }) |low| {
+        const cfg = text_merge_runtime_mod.Config{ .enabled = true, .max_pending_segments = 64, .resume_pending_segments = low };
+        var runtime = try Runtime.init(alloc, resources.index_manager, resources.apply_mutex, db.backend_runtime, cfg);
+        defer runtime.deinit();
+        try std.testing.expectEqual(@max(1, @min(63, low)), cfg.repairSegmentLimit());
+        try std.testing.expectEqual(@as(usize, 64), cfg.repairSegmentLimit() + runtime.producerSegmentReservationLimit());
+    }
+    const unlimited = text_merge_runtime_mod.Config{ .enabled = true, .max_pending_segments = 0 };
+    try std.testing.expectEqual(std.math.maxInt(usize), unlimited.repairSegmentLimit());
+}
+
 test "db cooperative text repair bounds publication debt before first full index update" {
     const alloc = std.testing.allocator;
     var tmp = try TestDirectory.init("cooperative-text-pressure");
@@ -135186,7 +135212,8 @@ test "db cooperative text repair bounds publication debt before first full index
     defer cleanupTempDir(path);
     var db = try DB.open(alloc, std.mem.span(path), .{
         .open_mode = .writer_no_replay,
-        .start_index_workers = false,
+        .start_index_workers = true,
+        .text_merge = .{ .enabled = true, .max_pending_segments = 16, .resume_pending_segments = 4 },
         .start_optional_runtime_workers = false,
         .ttl_cleanup = .{ .enabled = false },
     });
@@ -135217,19 +135244,12 @@ test "db cooperative text repair bounds publication debt before first full index
         if (step.repaired) break;
     } else return error.TestUnexpectedResult;
     // No worker can hide debt between activation and the first producer.
-    const config = text_merge_runtime_mod.Config{ .enabled = true };
+    const runtime = db.text_merge_runtime orelse return error.TestUnexpectedResult;
+    const config = runtime.config;
     const resources = db.core.batchExecutionResources();
     const active = resources.index_manager.textActiveSegmentCountSnapshot(cfg.name);
     try std.testing.expect(active > 0);
     try std.testing.expectEqual(@as(u64, 0), active -| config.resume_pending_segments);
-    var runtime = try text_merge_runtime_mod.TextMergeRuntime.init(
-        alloc,
-        resources.index_manager,
-        resources.apply_mutex,
-        db.backend_runtime,
-        config,
-    );
-    defer runtime.deinit();
     {
         resources.apply_mutex.lockExclusive();
         defer resources.apply_mutex.unlockExclusive();
@@ -135247,6 +135267,7 @@ test "db cooperative text repair bounds publication debt before first full index
     var hits = try db.search(alloc, .{ .index_name = cfg.name, .full_text = .{ .match = .{ .field = "body", .text = "changed" } } });
     defer hits.deinit();
     try std.testing.expectEqual(@as(u32, 1), hits.total_hits);
+    try std.testing.expectEqual(@as(u64, 0), runtime.stats().backpressure_timeouts);
 }
 
 test "db cooperative text repair drains a legacy candidate in cancellable steps across reopen" {
@@ -135268,6 +135289,7 @@ test "db cooperative text repair drains a legacy candidate in cancellable steps 
         }
     };
     var token: u8 = 0;
+    var denied_width: usize = 0;
     var interrupted_count: u64 = 0;
     {
         // A worker-free owner with the same small segments an older build
@@ -135293,10 +135315,14 @@ test "db cooperative text repair drains a legacy candidate in cancellable steps 
         try std.testing.expectEqual(@as(u64, 64), manager.textActiveSegmentCountSnapshot(name));
         repair.cancel_check = null;
         repair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
-        const handoff = try manager.prepareTextRepairHandoff(name, repair);
+        // Force a failure after reservation. The next owner has to pick
+        // up the reduced width even when this slice ends immediately.
+        manager.test_repair_max_inputs = 2;
+        try std.testing.expect(try manager.prepareTextRepairHandoff(name, repair) == .progressed);
+        try std.testing.expect(manager.test_repair_max_attempt > 2);
+        denied_width = manager.test_repair_max_attempt;
         interrupted_count = manager.textActiveSegmentCountSnapshot(name);
-        try std.testing.expect(interrupted_count < 64);
-        try std.testing.expectEqual(interrupted_count <= 4, handoff == .ready);
+        try std.testing.expectEqual(@as(u64, 64), interrupted_count);
     }
     var db = try DB.open(alloc, std.mem.span(path), opts);
     defer db.close();
@@ -135304,6 +135330,7 @@ test "db cooperative text repair drains a legacy candidate in cancellable steps 
     try std.testing.expectEqual(interrupted_count, manager.textActiveSegmentCountSnapshot(name));
     manager.text_repair_segment_limit = 4;
     try std.testing.expect(try manager.prepareTextRepairHandoff(name, repair_completion_test_options) == .ready);
+    try std.testing.expect(manager.test_repair_max_attempt >= 2 and manager.test_repair_max_attempt <= denied_width / 2);
     try std.testing.expect(manager.textActiveSegmentCountSnapshot(name) <= 4);
     try std.testing.expectEqual(@as(u64, 64), manager.textIndex(name).?.snapshot().liveDocCount());
 }
