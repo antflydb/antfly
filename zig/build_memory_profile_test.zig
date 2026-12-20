@@ -19,4 +19,5 @@ pub const embedded = @import("build_support/embedded/shared_library.zig");
 test {
     _ = runtime;
     _ = embedded;
+    _ = @import("lib/platform/strip.zig");
 }
