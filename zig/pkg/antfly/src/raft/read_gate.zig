@@ -99,12 +99,16 @@ pub const AppliedReadTracker = struct {
     }
 
     pub fn takeCompleted(self: *AppliedReadTracker, token: Token) bool {
+        return self.takeCompletedIndex(token) != null;
+    }
+
+    pub fn takeCompletedIndex(self: *AppliedReadTracker, token: Token) ?u64 {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const waiter = self.waiters.get(token) orelse return false;
-        if (!waiter.complete) return false;
+        const waiter = self.waiters.get(token) orelse return null;
+        if (!waiter.complete) return null;
         _ = self.waiters.remove(token);
-        return true;
+        return waiter.target_index;
     }
 
     /// Retransmit only until one quorum proof arrives. Local apply can lag

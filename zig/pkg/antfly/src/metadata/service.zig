@@ -5767,14 +5767,15 @@ fn applyTransitionMetrics(
 // the observed index there, using the same restart-scoped opaque contexts
 // as data groups so a delayed follower reply cannot satisfy a new request.
 const LinearizableMetadataReadTracker = struct {
+    metadata_group_id: u64,
     barriers: AppliedReadTracker,
     downstream: ?raft_state_machine.ReadStateObserver = null,
 
-    fn create(alloc: std.mem.Allocator, io: std.Io, downstream: ?raft_state_machine.ReadStateObserver) !*@This() {
+    fn create(alloc: std.mem.Allocator, io: std.Io, metadata_group_id: u64, downstream: ?raft_state_machine.ReadStateObserver) !*@This() {
         var incarnation: u128 = undefined;
         try io.randomSecure(std.mem.asBytes(&incarnation));
         const tracker = try alloc.create(@This());
-        tracker.* = .{ .barriers = .init(alloc, incarnation), .downstream = downstream };
+        tracker.* = .{ .metadata_group_id = metadata_group_id, .barriers = .init(alloc, incarnation), .downstream = downstream };
         return tracker;
     }
 
@@ -5783,13 +5784,32 @@ const LinearizableMetadataReadTracker = struct {
         self.* = undefined;
     }
 
+    // A recovered follower may already cover a proof without receiving
+    // another entry. Only seed from the provider's completed installation.
+    fn seedRecovered(self: *@This(), host: anytype) !void {
+        const group_id = self.metadata_group_id;
+        const completed = if (host.owned_wal_replica_provider) |provider|
+            if (provider.stateForGroup(group_id)) |state| state.completedAppliedIndex() else 0
+        else if (host.owned_file_replica_provider) |provider|
+            if (provider.stateForGroup(group_id)) |state| state.completedAppliedIndex() else 0
+        else
+            0;
+        try self.barriers.noteApplied(group_id, completed);
+    }
+
+    fn onApplied(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId, index: u64) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (group_id == self.metadata_group_id) try self.barriers.noteApplied(group_id, index);
+        if (self.downstream) |downstream| try downstream.onApplied(group_id, index);
+    }
+
     fn observer(self: *@This()) raft_state_machine.ReadStateObserver {
-        return .{ .ptr = self, .vtable = &.{ .on_read_states = onReadStates } };
+        return .{ .ptr = self, .vtable = &.{ .on_read_states = onReadStates, .on_applied = onApplied } };
     }
 
     fn onReadStates(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId, read_states: []const raft_engine.core.ReadState) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        self.barriers.observeReadStates(group_id, read_states);
+        if (group_id == self.metadata_group_id) self.barriers.observeReadStates(group_id, read_states);
         if (self.downstream) |downstream| try downstream.onReadStates(group_id, read_states);
     }
 };
@@ -7623,7 +7643,7 @@ pub const MetadataService = struct {
     ) !MetadataService {
         const metadata_group_id = host_cfg.host.metadata_group_id orelse return error.MissingMetadataGroupId;
         var host_deps = deps.host;
-        const read_tracker = try LinearizableMetadataReadTracker.create(alloc, host_deps.host.io, host_deps.read_state_observer);
+        const read_tracker = try LinearizableMetadataReadTracker.create(alloc, host_deps.host.io, metadata_group_id, host_deps.read_state_observer);
         var read_tracker_owned = true;
         errdefer if (read_tracker_owned) {
             read_tracker.deinit();
@@ -7660,6 +7680,7 @@ pub const MetadataService = struct {
         };
         read_tracker_owned = false;
         errdefer service.deinit();
+        try read_tracker.seedRecovered(&service.raft.host);
         if (service.projectedStore()) |store| try store.ensureDerivedCatalogIndexes(metadata_group_id);
         try foreign_mod.registerDefaultPostgresExecutor(alloc, &service.cdc_backfill_registry);
         return service;
@@ -7762,12 +7783,13 @@ pub const MetadataService = struct {
         defer barriers.cancel(registration.token);
         const request_ctx = registration.request_ctx;
 
+        var retry_ns: u64 = linearizable_metadata_read_retry_ns;
         var next_request_ns: u64 = 0;
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
-            if (barriers.takeObservedIndex(registration.token) != null) return;
+            if (barriers.takeCompletedIndex(registration.token) != null) return;
             const now_ns = platform_time.monotonicNs();
-            if (now_ns >= next_request_ns) {
+            if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
                 self.lockRuntime();
                 {
                     defer self.unlockRuntime();
@@ -7776,14 +7798,15 @@ pub const MetadataService = struct {
                         else => return err,
                     };
                 }
-                next_request_ns = now_ns + linearizable_metadata_read_retry_ns;
+                next_request_ns = now_ns + retry_ns;
+                retry_ns = @min(retry_ns * 2, 250 * std.time.ns_per_ms);
             }
             self.lockRuntime();
             {
                 defer self.unlockRuntime();
                 try self.raft.runRaftProgressOnly();
             }
-            if (barriers.takeObservedIndex(registration.token) != null) return;
+            if (barriers.takeCompletedIndex(registration.token) != null) return;
             try request.ensureActive();
             platform_clock.Clock.real().sleepMs(1);
         }
@@ -10464,7 +10487,7 @@ pub const MetadataHttpService = struct {
         };
         var http_deps = deps.http;
         http_deps.http.backend_runtime = backend_runtime;
-        const read_tracker = try LinearizableMetadataReadTracker.create(alloc, backend_runtime.io() orelse return error.BackendIoUnavailable, http_deps.read_state_observer);
+        const read_tracker = try LinearizableMetadataReadTracker.create(alloc, backend_runtime.io() orelse return error.BackendIoUnavailable, metadata_group_id, http_deps.read_state_observer);
         var read_tracker_owned = true;
         errdefer if (read_tracker_owned) {
             read_tracker.deinit();
@@ -10508,6 +10531,7 @@ pub const MetadataHttpService = struct {
         owned_backend_runtime = null;
         errdefer service.deinit();
         service.publishTransitionMetricsLocked();
+        try read_tracker.seedRecovered(&service.raft.host);
         if (service.projectedStore()) |store| try store.ensureDerivedCatalogIndexes(metadata_group_id);
         try foreign_mod.registerDefaultPostgresExecutor(alloc, &service.cdc_backfill_registry);
         return service;
@@ -13896,6 +13920,7 @@ pub const MetadataHttpService = struct {
         defer barriers.cancel(registration.token);
         const request_ctx = registration.request_ctx;
 
+        var retry_ns: u64 = linearizable_metadata_read_retry_ns;
         var next_request_ns: u64 = 0;
         var request_attempts: usize = 0;
         var not_leader_count: usize = 0;
@@ -13904,9 +13929,9 @@ pub const MetadataHttpService = struct {
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
-            if (barriers.takeObservedIndex(registration.token)) |index| return index;
+            if (barriers.takeCompletedIndex(registration.token)) |index| return index;
             const now_ns = platform_time.monotonicNs();
-            if (now_ns >= next_request_ns) {
+            if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
                 try self.lockRuntimeForRequest(request);
                 {
                     defer self.unlockRuntime();
@@ -13922,7 +13947,8 @@ pub const MetadataHttpService = struct {
                         else => return err,
                     };
                 }
-                next_request_ns = now_ns + linearizable_metadata_read_retry_ns;
+                next_request_ns = now_ns + retry_ns;
+                retry_ns = @min(retry_ns * 2, 250 * std.time.ns_per_ms);
             }
             var raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
             var drove_progress = false;
@@ -13945,11 +13971,11 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
-            if (barriers.takeObservedIndex(registration.token)) |index| return index;
+            if (barriers.takeCompletedIndex(registration.token)) |index| return index;
             try request.ensureActive();
             platform_clock.Clock.real().sleepMs(1);
         }
-        if (barriers.takeObservedIndex(registration.token)) |index| return index;
+        if (barriers.takeCompletedIndex(registration.token)) |index| return index;
         try request.ensureActive();
         self.logLinearizableReadTimeout(registration.token.request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
         return error.MetadataLinearizableReadTimeout;
@@ -24847,9 +24873,9 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
 
 test "metadata service linearizable metadata read tracker completes only matching request across restart" {
     const alloc = std.testing.allocator;
-    var before: LinearizableMetadataReadTracker = .{ .barriers = .init(alloc, 1) };
+    var before: LinearizableMetadataReadTracker = .{ .metadata_group_id = 42, .barriers = .init(alloc, 1) };
     defer before.deinit();
-    var after: LinearizableMetadataReadTracker = .{ .barriers = .init(alloc, 2) };
+    var after: LinearizableMetadataReadTracker = .{ .metadata_group_id = 42, .barriers = .init(alloc, 2) };
     defer after.deinit();
     var old_buf: [96]u8 = undefined;
     var first_buf: [96]u8 = undefined;
@@ -24868,7 +24894,12 @@ test "metadata service linearizable metadata read tracker completes only matchin
     try std.testing.expect(after.barriers.takeObservedIndex(second.token) == null);
     try observer.onReadStates(42, &.{.{ .index = 10, .request_ctx = @constCast(second.request_ctx) }});
     try std.testing.expect(after.barriers.takeObservedIndex(first.token) == null);
-    try std.testing.expectEqual(@as(?u64, 10), after.barriers.takeObservedIndex(second.token));
+    try std.testing.expect(!after.barriers.needsReadIndex(second.token));
+    try observer.onApplied(43, 11);
+    try observer.onApplied(42, 9);
+    try std.testing.expect(after.barriers.takeCompletedIndex(second.token) == null);
+    try observer.onApplied(42, 11);
+    try std.testing.expectEqual(@as(?u64, 10), after.barriers.takeCompletedIndex(second.token));
     try std.testing.expect(after.barriers.takeObservedIndex(second.token) == null);
 }
 
