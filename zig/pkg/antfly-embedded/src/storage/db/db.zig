@@ -70595,7 +70595,7 @@ fn cachedEnvU64(cache: *AtomicU64, name: [:0]const u8, default_value: u64) u64 {
 
     const value = readEnvU64(name, default_value);
     const encoded = value +% 1;
-    _ = cache.cmpxchgWeak(0, encoded, .acq_rel, .acquire);
+    _ = cache.cmpxchgStrong(0, encoded, .acq_rel, .acquire);
     return cache.load(.acquire) - 1;
 }
 
