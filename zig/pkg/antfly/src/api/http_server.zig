@@ -19356,7 +19356,11 @@ pub const ApiHttpServer = struct {
             return normalized;
         };
         defer query_req.deinit(alloc);
-        query_req.req.public_query_started_ns = query_started_ns;
+        // The response encoder interprets this timestamp on the native
+        // monotonic clock. A borrowed executor may use a virtual clock.
+        // Preserve the read source's own elapsed time in that case.
+        const borrowed_clock = if (self.cfg.backend_runtime) |runtime| runtime.usesBorrowedIo() else false;
+        query_req.req.public_query_started_ns = if (borrowed_clock) null else query_started_ns;
         if (query_req.req.usesInferenceBinding()) {
             if (self.cfg.node_config) |config| query_req.req.inference_binding = .{
                 .connections = &config.connections,

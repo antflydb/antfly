@@ -4568,6 +4568,7 @@ pub const DB = struct {
             };
             const open_primary_started_ns = monotonicTimeNs();
             var opened_primary = try openPrimaryStore(alloc, path, core_opts);
+            opened_primary.store.runtime_store.write_gate_io = backend_runtime.io();
             var opened_primary_owned = true;
             errdefer if (opened_primary_owned) {
                 var failed_primary = opened_primary;
