@@ -322,6 +322,30 @@ func (p tenantRestoreProgress) validFor(req tenantRestoreRequest, previous tenan
 	return p.Last == last
 }
 
+// A tenant 503 may follow a durable commit. Observe the checkpoint once
+// without sending any inserts. Only the exact acknowledgement of this page
+// permits continuing in the current pass. Never replay an uncertain write.
+func (c *AntflyClient) tenantRestoreStep(ctx context.Context, table string, req tenantRestoreRequest, previous tenantRestoreProgress) (tenantRestoreProgress, error) {
+	var next tenantRestoreProgress
+	const command = "RESTORE TENANT DOCUMENTS"
+	err := c.tenantWork(ctx, table, command, "restore", req, &next)
+	if req.After != nil && errors.Is(err, ErrTenantOperationUnavailable) {
+		probe := tenantRestoreRequest{TenantID: req.TenantID, TenantColumn: req.TenantColumn, Archive: req.Archive, Total: req.Total}
+		if readErr := c.tenantWork(ctx, table, command, "restore", probe, &next); readErr != nil {
+			return previous, readErr
+		}
+		if next == previous {
+			return previous, err
+		}
+	} else if err != nil {
+		return previous, err
+	}
+	if !next.validFor(req, previous) {
+		return previous, errTenantDelivery
+	}
+	return next, nil
+}
+
 // RestoreTenantDocuments loads an archive into a pristine managed tenant
 // destination. Keep that destination private through completion. Each page
 // commits with its checkpoint. Retry with the same bytes after interruption.
@@ -347,11 +371,11 @@ func (c *AntflyClient) RestoreTenantDocuments(ctx context.Context, table string,
 		if err := ctx.Err(); err != nil {
 			return progress.Rows, err
 		}
-		var p tenantRestoreProgress
-		if err := c.tenantWork(ctx, table, "RESTORE TENANT DOCUMENTS", "restore", req, &p); err != nil {
+		p, err := c.tenantRestoreStep(ctx, table, req, progress)
+		if err != nil {
 			return progress.Rows, err
 		}
-		if !p.validFor(req, progress) || p.Rows > 0 && p.Last != keys[p.Rows-1] {
+		if p.Rows > 0 && p.Last != keys[p.Rows-1] {
 			return progress.Rows, errTenantDelivery
 		}
 		progress = p

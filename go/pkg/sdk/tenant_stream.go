@@ -239,15 +239,9 @@ func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 	req := tenantRestoreRequest{TenantID: tenant, TenantColumn: s.column, Total: s.rows, Archive: s.archive}
 	var progress tenantRestoreProgress
 	send := func() error {
-		var next tenantRestoreProgress
-		if err := c.tenantWork(ctx, table, "RESTORE TENANT DOCUMENTS", "restore", req, &next); err != nil {
-			return err
-		}
-		if !next.validFor(req, progress) {
-			return errTenantDelivery
-		}
-		progress = next
-		return nil
+		var err error
+		progress, err = c.tenantRestoreStep(ctx, table, req, progress)
+		return err
 	}
 	if err := send(); err != nil {
 		return 0, err

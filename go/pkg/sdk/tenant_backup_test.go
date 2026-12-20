@@ -489,6 +489,26 @@ func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
 	}
 }
 
+type lostTenantRestoreAck struct {
+	http.RoundTripper
+	calls int
+	lost  bool
+}
+
+func (l *lostTenantRestoreAck) RoundTrip(r *http.Request) (*http.Response, error) {
+	l.calls++
+	resp, err := l.RoundTripper.RoundTrip(r)
+	if l.calls != 2 || err != nil || resp.StatusCode != http.StatusOK {
+		return resp, err
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return nil, err
+	}
+	l.lost = true
+	return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(`{"error":"tenant operation unavailable"}`))}, nil
+}
+
 func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
 	ctx := t.Context()
 	base, err := os.Open(filepath.Join(dir, "base"))
@@ -527,8 +547,24 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) 
 		t.Fatal(err)
 	}
 	reader := &interruptedTenantSnapshot{SectionReader: io.NewSectionReader(next, 0, size), end: first + 4 + int64(binary.BigEndian.Uint32(length[:]))}
-	if n, err := restore(reader); err == nil || n != 128 {
-		t.Fatal("interrupted page", n, err)
+	// Lose the first page acknowledgement only after the live cluster
+	// accepted it. The SDK must observe that checkpoint in the same pass
+	// before reaching the injected EOF at the second page.
+	transport, ok := c.client.Client.(*http.Client)
+	if !ok {
+		t.Fatalf("expected fixture HTTP client, got %T", c.client.Client)
+	}
+	httpClient := *transport
+	lost := &lostTenantRestoreAck{RoundTripper: transport.Transport}
+	if lost.RoundTripper == nil {
+		lost.RoundTripper = http.DefaultTransport
+	}
+	httpClient.Transport = lost
+	c.client.Client = &httpClient
+	n, err := restore(reader)
+	c.client.Client = transport
+	if !errors.Is(err, io.EOF) || n != 128 || !lost.lost || lost.calls != 3 {
+		t.Fatal("interrupted page", n, err, lost.lost, lost.calls)
 	}
 	for range 2 {
 		if n, err := restore(next); err != nil || n != 138 {
@@ -665,8 +701,8 @@ func TestTenantRestoreUnavailableSignal(t *testing.T) {
 	}
 }
 
-// A 503 after commit leaves the caller uncertain. The next invocation
-// must probe the durable cursor and send only the uncommitted suffix.
+// A lost acknowledgement and unavailable checkpoint leave the caller
+// uncertain. A new invocation must read the cursor before sending the suffix.
 func TestTenantRestoreLostPageResponse(t *testing.T) {
 	key := bytes.Repeat([]byte{27}, 32)
 	aead, err := tenantBackupCipher(key)
@@ -701,12 +737,17 @@ func TestTenantRestoreLostPageResponse(t *testing.T) {
 		if requests == 1 {
 			progress = tenantRestoreProgress{Total: 2, Scope: "destination", Archive: req.Archive}
 		}
-		if req.Archive != progress.Archive || (req.After == nil) != (requests == 1 || requests == 3) || requests > 4 {
+		if req.Archive != progress.Archive || (req.After == nil) != (requests == 1 || requests == 3 || requests == 4) || requests > 5 {
 			t.Error("expected probe before resume", requests)
 			w.WriteHeader(409)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if requests == 3 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":"tenant operation unavailable"}`)
+			return
+		}
 		if req.After != nil {
 			want := []string{"t/dDA/a", "t/dDA/b"}[progress.Rows]
 			if req.Scope != progress.Scope || *req.After != progress.Rows || len(req.Inserts) != 1 || req.Inserts[want] == nil {
@@ -740,5 +781,100 @@ func TestTenantRestoreLostPageResponse(t *testing.T) {
 	}
 	if n, err := restore(); n != 2 || err != nil {
 		t.Fatal("resume", n, err)
+	}
+}
+
+func TestTenantRestoreReconcilePage(t *testing.T) {
+	previous := tenantRestoreProgress{Archive: "snapshot", Total: 5, Scope: "grant", Rows: 2, Head: 1, Last: "t/dDA/b"}
+	req := tenantRestoreRequest{
+		Archive: previous.Archive, Total: previous.Total, Scope: previous.Scope,
+		TenantID: "t0", TenantColumn: "owner", After: &previous.Rows,
+		Inserts: map[string]json.RawMessage{
+			"t/dDA/c": json.RawMessage(`{"owner":"t0"}`),
+			"t/dDA/d": json.RawMessage(`{"owner":"t0"}`),
+		},
+	}
+	accepted := previous
+	accepted.Rows, accepted.Head, accepted.Last = 4, 2, "t/dDA/d"
+	for _, tc := range []struct {
+		name        string
+		status      int
+		probeStatus int
+		change      func(*tenantRestoreProgress)
+		want        error
+	}{
+		{"committed", 503, 200, nil, nil},
+		{"unchanged", 503, 200, func(p *tenantRestoreProgress) { *p = previous }, ErrTenantOperationUnavailable},
+		{"wrong key", 503, 200, func(p *tenantRestoreProgress) { p.Last = "t/dDA/e" }, errTenantDelivery},
+		{"different archive", 503, 200, func(p *tenantRestoreProgress) { p.Archive = "other" }, errTenantDelivery},
+		{"different scope", 503, 200, func(p *tenantRestoreProgress) { p.Scope = "changed" }, errTenantDelivery},
+		{"different event", 503, 200, func(p *tenantRestoreProgress) { p.Head++ }, errTenantDelivery},
+		{"partial", 503, 200, func(p *tenantRestoreProgress) { p.Rows-- }, errTenantDelivery},
+		{"conflicting probe", 503, 409, nil, nil},
+		{"denied probe", 503, 403, nil, nil},
+		{"conflicting write", 409, 0, nil, nil},
+		{"denied write", 403, 0, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				var sql SQLRequest
+				var q tenantRestoreRequest
+				if json.NewDecoder(r.Body).Decode(&sql) != nil || len(sql.Parameters) != 2 || json.Unmarshal(sql.Parameters[0], &q) != nil || q.Archive != req.Archive || q.Total != req.Total || q.TenantID != req.TenantID || q.TenantColumn != req.TenantColumn {
+					t.Error("invalid restore identity")
+					w.WriteHeader(400)
+					return
+				}
+				status := tc.status
+				if calls == 1 {
+					if q.After == nil || *q.After != previous.Rows || len(q.Inserts) != 2 || q.Scope != previous.Scope {
+						t.Error("missing page")
+					}
+				} else {
+					if calls != 2 || tc.probeStatus == 0 || q.After != nil || q.Inserts != nil || q.Scope != "" {
+						t.Error("unexpected request or replay")
+						w.WriteHeader(400)
+						return
+					}
+					status = tc.probeStatus
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				if status != 200 {
+					_, _ = io.WriteString(w, `{"error":"tenant operation unavailable"}`)
+					return
+				}
+				reply := accepted
+				if tc.change != nil {
+					tc.change(&reply)
+				}
+				data, _ := json.Marshal(reply)
+				_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": "restore", "type": "string"}}, "rows": [][]string{{string(data)}}})
+			}))
+			defer server.Close()
+			c, err := NewAntflyClient(server.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			p, err := c.tenantRestoreStep(t.Context(), "dest", req, previous)
+			if (tc.probeStatus == 0 && calls != 1) || (tc.probeStatus != 0 && calls != 2) {
+				t.Fatal("request count", calls)
+			}
+			if tc.probeStatus != 200 {
+				if err == nil || errors.Is(err, ErrTenantOperationUnavailable) || p != previous {
+					t.Fatal(p, err)
+				}
+				return
+			}
+			want := previous
+			if tc.want == nil {
+				want = accepted
+			}
+			if !errors.Is(err, tc.want) || p != want {
+				t.Fatal(p, err)
+			}
+		})
 	}
 }

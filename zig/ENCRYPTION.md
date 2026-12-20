@@ -11105,6 +11105,17 @@ The test logs elapsed times for export through file sync and both restore
 calls. Those calls include file verification and destination writes.
 Cluster setup, voter restarts and final comparison are separate.
 
+The Go SDK now checks an uncertain page once against the durable
+checkpoint on an explicit tenant unavailable response. An exact match
+allows the verified pass to continue without replaying the write or
+reading the whole snapshot again. The incremental fixture substitutes
+that response after the cluster acknowledges the first page, then checks
+for 128 confirmed rows at the injected file interruption. It expects only
+three requests through that point (initial probe, write, read-only probe).
+The encrypted APFS incremental case passed with this injected response
+and the stripped ReleaseFast CLI `10603cf939da`, including resume to 138
+rows and an idempotent repeat.
+
 Only an explicit tenant operation unavailable response allows another
 restore attempt. The probe checks durable progress first and stops after
 three consecutive stalls. Conflicts and permission errors stop immediately.
@@ -11115,7 +11126,7 @@ A 64-row run restored all 8,193 rows but exhausted the shared deadline
 during readback. Separate verification now checks the final checkpoint and
 row digest without sharing the restore process or its time budget.
 
-Both the incremental and large APFS cases passed locally with the stripped
+Before adding the SDK checkpoint probe, both APFS cases passed with the stripped
 ReleaseFast CLI `10603cf939da`. In the large run, exporting and syncing
 34,359,815 bytes took 61.56 s. Restoring the first 4,096 rows took 164.37 s.
 The probe verified the checkpoint after each of three voter restarts.
