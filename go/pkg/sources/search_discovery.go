@@ -47,7 +47,7 @@ func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) er
 	}
 	return r.withStateLock(ctx, func() error {
 		var catalog Catalog
-		if err := loadJSON(r.CatalogPath, &catalog, 32<<20); err != nil {
+		if err := loadJSON(r.CatalogPath, &catalog, MaxCatalogBytes); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
 			}
@@ -122,7 +122,7 @@ func (r *Runner) RefreshSearchDiscovery(ctx context.Context, sourceID string) er
 				if err := (CatalogStore{Client: r.Publisher, Table: r.Profile.CatalogTable}).Publish(ctx, record); err != nil {
 					return err
 				}
-				return writeJSON(r.CatalogPath, catalog, 32<<20)
+				return writeJSON(r.CatalogPath, catalog, MaxCatalogBytes)
 			}
 		}
 		return nil

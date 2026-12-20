@@ -32,7 +32,9 @@ def main():
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--binary", type=Path)
     parser.add_argument(
-        "--tenant-sdk", action="store_true", help="also test the Go source-to-SDK publisher"
+        "--tenant-sdk",
+        action="store_true",
+        help="also test the Go source-to-SDK publisher",
     )
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
@@ -202,7 +204,13 @@ def main():
                         "go 1.26.0\nuse (\n../go/pkg/sdk\n../go/pkg/sources\n)\n"
                     )
                     subprocess.run(
-                        ["go", "test", "-count=1", "-v", "scripts/ci/source_tenant_test.go"],
+                        [
+                            "go",
+                            "test",
+                            "-count=1",
+                            "-v",
+                            "scripts/ci/source_tenant_test.go",
+                        ],
                         cwd=root,
                         env={**env, "GOWORK": str(workspace)},
                         check=True,

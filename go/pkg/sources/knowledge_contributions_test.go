@@ -282,6 +282,24 @@ func cardinalityProfile(t *testing.T, endpoint string, count int) (Profile, Know
 	return profile, domains
 }
 
+func TestSharedKnowledgePurgeLargeProfile(t *testing.T) {
+	profile, _ := cardinalityProfile(t, "http://127.0.0.1:8080", 800)
+	svc := &Service{directory: t.TempDir(), profile: profile}
+	queue := sourcePurges{Version: 1, Sources: slices.Clone(profile.Sources[:400])}
+	require.NoError(t, writeJSON(svc.purgePath(), queue, MaxProfileBytes))
+	removed := map[string]bool{profile.Sources[0].ID: true}
+	require.NoError(t, svc.commitPurgeCompletion(queue, 1, removed))
+	var persisted Profile
+	require.NoError(t, loadJSON(svc.profilePath(), &persisted, MaxProfileBytes))
+	require.Len(t, persisted.Sources, 799)
+	require.Equal(t, profile.Sources[1].ID, persisted.Sources[0].ID)
+	require.NoError(t, svc.queuePurge(profile.Sources[400]))
+	pending, err := svc.readPurges()
+	require.NoError(t, err)
+	require.Len(t, pending.Sources, 400)
+	require.Equal(t, profile.Sources[1].ID, pending.Sources[0].ID)
+}
+
 func TestSharedKnowledgeCheckpointInterrupted(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "interrupted", http.StatusForbidden)
