@@ -13,8 +13,8 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
-| No avoidable search failures | Three cold-start 503s in one 16-shard run. 32 and 64 shards also exposed deadline failures at admission. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
+| No mixed revisions | 29 combined cases passed at bbb602c8af, including 213 tagged reads, pinned joins, Lake replacement and failover. A separate 600-rotation run returned 1,571 exact histograms. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
+| No avoidable search failures | 1,571 successful reads during 600 rotations on 16 shards after retained-prefix validation. Legacy enrollment still timed out on 32 and 64 shards. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
 | Bounded readers with writer progress | Seventeen commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
@@ -51,6 +51,78 @@ abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
+
+- **Activated #2164 pass at `bbb602c8af`.** Four readers ran alongside
+  600 overwrites on 120k rows across 16 shards. All 1,571 histograms
+  matched, including 1,478 materialized results, 91 exact control scans
+  and two stale-index fallbacks. Zero HTTP errors or mixed buckets.
+  Final replay converged. Ten commits overlapped one slow scan and all
+  624 decisions retired. In 543.185 s, throughput reached 2.89 reads/s
+  with materialized p99 3.188 s, forced scan p99 7.733 s, overall p99
+  6.693 s and batch p99 1.713 s. Peak sampled combined RSS was
+  1,917,728 KiB, disk 523,420 KiB and metadata WAL 32,800 KiB with
+  four WAL drops. This single run does not clear the separate startup
+  failures, prove an indefinite retention bound or isolate speedup
+  from machine load.
+
+- **Startup gate failed on the same binary.** The 16-shard start passed
+  in 4.130 s. The 32-shard probe exhausted its deadline across 22 attempts
+  (six routing, eight fence, eight validation). The 64-shard probe failed
+  across seven attempts (six fence, one validation). Both returned 504
+  before logical alignment. The retained-prefix change does not apply to
+  those unbound physical cuts. Keep the migration opt-in.
+- **29/29 local integration cases passed** with the same migration binary
+  in 601.98 s. Tagged writes produced 57 reads across 16 shards and 156
+  across four. All 54 fallback reads passed. The suite covered indexed
+  restart, graph replacement, failed reranking, joins and revocation
+  during delivery, 95 concurrent Lake hybrid reads during replacement,
+  split recovery and rollback, restore, participant loss and failover.
+  Run the same pytest command and environment below, substituting the
+  tagged (4 and 16), distributed_fallback (16) and restart_indexed (4)
+  cases and the `test_hourly_reachable`, `test_native_rerank_budget`,
+  `test_joins`, `test_pinned_joins`, `test_hourly_split`,
+  `test_hourly_failover` and `test_hourly_participant_loss` modules,
+  plus `test_lake_sql.py::test_native_remote_incremental_generations_keep_public_identity_and_file_artifacts`.
+- **Keep quorum waits outside the write fence.** When the catalog binds
+  a timeline, a local routed immutable reader can use its retained
+  authority once the capture fence is released. Validate the original
+  incarnation, mount, term and completed prefix under the admission
+  deadline, then recheck the native reader. Later committed entries
+  cannot change a pinned image. Interval intersection still determines
+  whether the readers share a logical instant. Legacy physical cuts,
+  companion relations, graph captures, remote owners and readers without
+  this capability still require their existing frozen proofs. The focused
+  cohort suite passed 67 checks including second-owner leadership loss
+  after release. Confirm availability and writer progress independently.
+- Before that change, the server with `b47e608d43` and fence counters
+  completed all 600 rotations, 1,585 materialized histograms, 99 forced
+  scans and three stale-index fallbacks. Three requests timed out.
+  Of 646 retries, 313 were failed captures, 178 failed validation
+  and 155 realignment requests. The last sampled physical lag was zero
+  for each. In 723.974 s the workload reached 2.33 reads/s. Materialized
+  p99 was 3.193 s, scan p99 19.485 s and batch p99 2.289 s. Sixteen
+  commits overlapped one scan. All 624 decisions retired. The fixed
+  collector included retirement and passed the sample budgets at
+  1,956,624 KiB combined RSS, 535,228 KiB disk, 32,796 KiB metadata
+  WAL and four WAL drops. These samples do not bound all future growth.
+
+- **Startup remains blocked.** The first 64-shard run at `0abbd901bf`
+  failed ten acquisitions in routing and twelve at the initial fence.
+  No attempt reached validation or timeline alignment. A diagnostic
+  rebuild isolated 48 busy owner acquisitions, 42 on one group, and
+  25 unavailable captures. No database capture lock rejected a request
+  in that trace. Neither batching routes nor preparing all owners
+  before freezing fixed the timeout. Both experiments were removed.
+- At `b47e608d43` the registry now permits a shared statement borrow
+  of a warm group while an unrelated group opens. The focused regression
+  held the second open paused, rejected capture under the first group's
+  exclusive inspection and admitted it after downgrade. Run
+  `zig build antfly-storage-owner-source-test -Dstorage-owner-source-test-filter="query joins cold owner recovery while a warm" -Dstrip=true -j1`.
+  The 16-shard start passed. At 32 shards six attempts failed routing,
+  eight failed capture and nine failed validation. At 64 shards seven
+  failed routing and six failed capture. Both wider starts hit HTTP 504.
+  The registry regression proves a specific contention fix. It does
+  not establish availability while Raft owners are enrolling.
 
 - At `d2f0464742`, 66 cohort checks passed with local read admission
   reused only inside a single request. Each replacement still needs a
