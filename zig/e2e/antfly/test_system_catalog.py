@@ -4324,10 +4324,16 @@ def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash
 
         def close(connection):
             # Closing the successor also drives durable namespace retirement.
-            # Use the native lifecycle deadline without repeating the DELETE.
-            response = session.delete(
-                writer + "/sql/connections/" + connection, timeout=30
-            )
+            # Native.foregroundContext allows 30s for retirement. Allow the
+            # server to return its deadline error before the transport expires.
+            try:
+                response = session.delete(
+                    writer + "/sql/connections/" + connection, timeout=(5, 35)
+                )
+            except requests.Timeout as exc:
+                raise AssertionError(
+                    ("TEMP close exceeded the transport deadline", cluster.debug_logs())
+                ) from exc
             assert response.status_code in (200, 204), (
                 response.text,
                 cluster.debug_logs(),
