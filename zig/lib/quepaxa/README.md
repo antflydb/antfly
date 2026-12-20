@@ -322,11 +322,21 @@ admission marker so a later lost WAL cannot trigger another predecessor import.
 
 This protocol pauses new writes between the terminal decision and activation of a successor majority. A fresh data voter can install the full sealed history or use an authenticated native application snapshot. Snapshot-backed staging retains decision identities, request fingerprints, and the replay suffix. The voter stays fenced until the installed application checkpoint matches the snapshot's prefix. Peer transfer bounds each chunk by the frame budget and streams up to 16 GiB per handoff package. The receiver can retry with the earlier 1 GiB or 256 MiB limits before accepting the first chunk.
 
-A sealed successor can resume an interrupted transfer from its last synced
-offset. The private progress record binds the spool to the successor plan,
-sealed cut, and authenticated image. If a donor serves a different image,
-the receiver starts that image from byte zero. The complete package still
-passes authentication and cut verification before installation.
+Learner pre-copy and sealed successor transfer can resume from a synced
+offset after interruption. The learner keeps one partial file per local
+replica. A changed plan or checkpoint index invalidates its saved offset.
+Sealed transfer also binds progress to the cut hash. A donor serving a
+different image restarts the transfer at byte zero. Both paths authenticate
+the completed package and verify its cut before publication. A learner
+still needs confirmation of its prefix against sealed history before the
+successor can adopt its checkpoint.
+
+The stripped Debug build passed both hosted learner replacement scenarios
+on December 20, 2026. The first recovered the original receipt and a new
+write after donor loss. The second activated the successor while the
+learner was offline and recovered both writes on its return. A separate
+transport test interrupted a copy, reopened the partial file, and verified
+that only the same plan and index could reuse its offset.
 
 When a compacted voter retires, the data host publishes a sealed read-only archive before reclaiming its replica WAL. Once the archive verifies and the old WAL is fenced, the host releases redundant links to its verified snapshot package from the retired root. On cold start, the host takes the archive publication lock and removes staging directories left by interrupted publications. The host retains a published archive through its immediate successor epoch. It only reclaims that archive after a linearizable read in the same catalog incarnation confirms the next activation. The catalog records that activation after a majority of the new voter set attests to the sealed cut. The host renames the archive durably, drains its peer route, and resumes any interrupted deletion on restart. A fresh voter can also recover inherited history from an active successor that retains the snapshot. Keep a donor for the sealed cut available until a successor majority has installed it durably. A surviving old majority can recover a chosen terminal entry whose proposer crashed before announcing it. [Hosted replacement trials](../../bench/consensus/README.md#quepaxa-voter-replacement) measure the public write interruption during automatic replacement and verify cold recovery after restoring an admitted voter's original WAL. A compacted predecessor advertises its checkpoint boundary, and successor staging requests bounded pages of authenticated history through the sealed cut. For a reserved placement change, the metadata worker can copy a checkpoint to a new voter root while the predecessor serves writes. The copy stays outside the voter WAL until the destination checks its prefix against the sealed history. Download authorization belongs to the running donor. A cold donor deletes its expired source package and any partial export. The destination keeps its completed copy for sealed staging. If pre-copy is unavailable, staging can still use a sealed donor.
 

@@ -33351,7 +33351,7 @@ pub const DataServer = struct {
             if (retained != null) return error.WrongReplicaPlacement;
             try fs_paths.createDirPathPortable(host.io, group_dir);
             const index = command.action.copy_learner.index;
-            try Replica.copyLearnerCheckpoint(tmp, host.io, learner_path, donor, plan, index, peer.key);
+            try Replica.copyLearnerCheckpoint(tmp, host.io, learner_path, std.fs.path.basename(layout.root_dir), donor, plan, index, peer.key);
             return std.json.Stringify.valueAlloc(a, SuccessorControl.LearnerCheckpoint{ .index = index }, .{});
         }
 

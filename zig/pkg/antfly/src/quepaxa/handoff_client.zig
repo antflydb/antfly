@@ -30,6 +30,15 @@ pub const SnapshotResume = struct {
     const magic = "QPSPOOL1";
     const encoded_size = 8 + 32 + 32 + 8 + 8 + 32;
 
+    pub fn learner(dir: std.Io.Dir, name: []const u8, plan: [32]u8, index: u64) SnapshotResume {
+        var input: [40]u8 = undefined;
+        input[0..32].* = plan;
+        std.mem.writeInt(u64, input[32..40], index, .little);
+        var scope: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(&input, &scope, .{});
+        return .{ .dir = dir, .name = name, .scope = scope };
+    }
+
     pub fn clear(self: SnapshotResume, io: std.Io) !void {
         self.dir.deleteFile(io, self.name) catch |err| switch (err) {
             error.FileNotFound => {},
@@ -237,11 +246,11 @@ pub fn Client(comptime Log: type) type {
             };
         }
 
-        pub fn downloadLearnerSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64, plan: [32]u8) !bool {
+        pub fn resumeLearnerSnapshot(self: *const Self, a: std.mem.Allocator, io: std.Io, file: std.Io.File, index: u64, plan: [32]u8, progress: SnapshotResume) !bool {
             if (self.max_bytes < Wire.handoff_chunk_request_max_size) return false;
             var learner = self.*;
             learner.key = Wire.learnerKey(self.key, plan);
-            return learner.downloadChunks(a, io, file, index, .learner_snapshot_chunk, null);
+            return learner.downloadChunks(a, io, file, index, .learner_snapshot_chunk, progress);
         }
 
         pub fn confirmsSealedPrefix(self: *const Self, a: std.mem.Allocator, index: u64, application: u64, prefix: [32]u8) !bool {
@@ -660,6 +669,73 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
     try std.testing.expectEqual(donor.transferred, try spool.length(io));
     try std.testing.expect(try client.resumeApplicationSnapshot(std.testing.allocator, io, spool, cut.index, progress));
     try std.testing.expectEqualDeep(donor.image, try Snapshot.openNativeFile(io, spool, key, null, Wire.max_handoff_snapshot_bytes));
+}
+
+test "QuePaxa learner resumes interrupted copy only for the same plan and cut" {
+    const Wire = @import("quepaxa").wire.Protocol(3);
+    const Download = Client(struct {
+        pub const PeerProtocol = Wire;
+    });
+    const Donor = struct {
+        const frame_limit = 1024;
+        const key: [32]u8 = @splat(3);
+        const plan: [32]u8 = @splat(4);
+        const image: [32]u8 = @splat(5);
+        calls: usize = 0,
+
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const transport_key = Wire.learnerKey(key, plan);
+            const frame = try Wire.decode(&transport_key, frame_limit, request.body);
+            const chunk = frame.message.learner_snapshot_chunk;
+            try std.testing.expectEqual(@as(u64, if (self.calls == 0) 0 else 16), chunk.offset);
+            if (self.calls != 0) try std.testing.expectEqual(image, chunk.image_id.?);
+            self.calls += 1;
+            if (self.calls == 2) return .{ .status = 503, .body = try a.dupe(u8, "") };
+            return .{ .status = 200, .body = try Wire.encode(a, &transport_key, frame_limit, .{
+                .from = frame.to,
+                .to = frame.from,
+                .slot = frame.slot,
+                .correlation = try Wire.tag(request.body),
+                .message = .{ .handoff_snapshot_piece = .{
+                    .image_id = image,
+                    .total = image.len,
+                    .offset = chunk.offset,
+                    .bytes = image[chunk.offset..][0..16],
+                } },
+            }) };
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var donor: Donor = .{};
+    const client: Download = .{
+        .group = 1,
+        .epoch = 1,
+        .donor = 1,
+        .receiver = 2,
+        .key = Donor.key,
+        .endpoint = "http://donor.test",
+        .transport = .{ .ptr = &donor, .vtable = &.{ .execute = Donor.execute } },
+        .max_bytes = Donor.frame_limit,
+        .timeout_ms = 5000,
+    };
+    const progress = SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 11);
+    {
+        const file = try tmp.dir.createFile(io, "partial", .{ .read = true });
+        defer file.close(io);
+        try std.testing.expectError(error.HandoffUnavailable, client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
+        try std.testing.expectEqual(@as(u64, 16), (try progress.load(io)).?.offset);
+        try std.testing.expect(try SnapshotResume.learner(tmp.dir, "marker", Donor.plan, 12).load(io) == null);
+        try std.testing.expect(try SnapshotResume.learner(tmp.dir, "marker", @splat(9), 11).load(io) == null);
+    }
+    const file = try tmp.dir.openFile(io, "partial", .{ .mode = .read_write });
+    defer file.close(io);
+    try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
+    try std.testing.expect(try client.resumeLearnerSnapshot(a, io, file, 11, Donor.plan, progress));
+    try std.testing.expectEqual(@as(usize, 3), donor.calls);
 }
 
 test "QuePaxa negotiates earlier snapshot transfer limits before accepting bytes" {

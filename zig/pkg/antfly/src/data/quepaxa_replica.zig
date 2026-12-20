@@ -507,25 +507,40 @@ pub fn Replica(comptime voters: usize) type {
             return pin.cut.index;
         }
 
-        pub fn copyLearnerCheckpoint(a: std.mem.Allocator, io: std.Io, path: []const u8, donor: Peer.HandoffClient, plan: successor_plan.Plan, index: u64, key: [32]u8) !void {
+        pub fn copyLearnerCheckpoint(a: std.mem.Allocator, io: std.Io, path: []const u8, replica_name: []const u8, donor: Peer.HandoffClient, plan: successor_plan.Plan, index: u64, key: [32]u8) !void {
             if (comptime !linked_storage) return error.UnsupportedOperation;
             const fs = @import("antfly_runtime_fs").fs_paths;
             const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{ .follow_symlinks = false });
             defer dir.close(io);
             const name = std.fs.path.basename(path);
-            const partial = try std.fmt.allocPrint(a, "{s}.partial", .{name});
+            // Successor control serializes copies under the reconcile mutex.
+            // Keep one spool per local replica even when a plan is abandoned.
+            const partial = try std.fmt.allocPrint(a, "{s}-learner.partial", .{replica_name});
             defer a.free(partial);
-            const file = try dir.createFile(io, partial, .{ .read = true });
+            const marker = try std.fmt.allocPrint(a, "{s}-learner.progress", .{replica_name});
+            defer a.free(marker);
+            const digest = try plan.digest();
+            const progress = @import("../quepaxa/handoff_client.zig").SnapshotResume.learner(dir, marker, digest, index);
+            const file = try dir.createFile(io, partial, .{ .read = true, .truncate = false });
             defer file.close(io);
-            defer dir.deleteFile(io, partial) catch {};
-            if (!try donor.downloadLearnerSnapshot(a, io, file, index, try plan.digest()))
+            if (!try donor.resumeLearnerSnapshot(a, io, file, index, digest, progress))
                 return error.ApplicationSnapshotUnavailable;
-            const image = try Snapshot.openNativeFile(io, file, key, plan.metadata_incarnation, staged_snapshot_limit);
-            if (image.cut.group != plan.group or image.cut.application != plan.application or image.cut.index != index)
+            // A complete spool skips the network on retry. Discard it if
+            // authentication or cut validation fails, or it would poison retries.
+            const image = Snapshot.openNativeFile(io, file, key, plan.metadata_incarnation, staged_snapshot_limit) catch |err| {
+                try progress.clear(io);
+                try file.setLength(io, 0);
+                return err;
+            };
+            if (image.cut.group != plan.group or image.cut.application != plan.application or image.cut.index != index) {
+                try progress.clear(io);
+                try file.setLength(io, 0);
                 return error.InvalidApplicationSnapshot;
+            }
             try donor.context.ensureActive();
             try file.sync(io);
             try std.Io.Dir.rename(dir, partial, dir, name, io);
+            try progress.clear(io);
             try fs.syncDirectoryHandlePortable(io, dir);
         }
 
