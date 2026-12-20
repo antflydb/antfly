@@ -1580,6 +1580,71 @@ floating-point instruction sequence; `row_gemv` gained NVFP4 and MXFP8
 formats over repacked 32-value blocks, rendered only where an entry uses
 them.
 
+## CUDA results on the GB10, 2026-12-19
+
+Measured on one GB10 against llama.cpp with the same GGUF, prompt and
+token budget, greedy, three runs a side. The host is shared, so readings
+taken while another tenant held the GPU are left out.
+
+| Model | Case | Antfly | llama.cpp |
+|-------|------|--------|-----------|
+| Qwen3 0.6B Q4_K_M | decode, short prompt | 280 tok/s | 361-364 tok/s |
+| Qwen3 0.6B Q4_K_M | decode after 3,614 tokens | 144 tok/s | 214 tok/s |
+| Qwen3 0.6B Q4_K_M | prefill, 3,614 tokens | 496-516 ms | 162-170 ms |
+| Gemma 4 E2B | decode, short / long | 129 / 118 tok/s | 127 / 114 tok/s |
+| Gemma 4 E2B | prefill, 3,465 tokens | 783-785 ms | 213-261 ms |
+| Gemma 4 E4B | decode, short | 55-60 tok/s | 54 tok/s |
+| Gemma 4 A4B | decode, short | 61.6-61.8 tok/s | 60.5-60.7 tok/s |
+| Gemma 4 A4B | decode after 3,465 tokens | 37.6-38.6 tok/s | 54.0-54.4 tok/s |
+| Gemma 4 A4B | prefill, 3,465 tokens | 4.0 s | 1.5 s |
+| Gemma 4 E2B | audio, decode | 108-110 tok/s | 108-115 tok/s |
+| Gemma 4 E4B | audio, decode | 64-65 tok/s | 48-55 tok/s |
+| Qwen4 35B-A3B Q4_K_M | decode (`qwen4-ops`) | 20 tok/s | 44-58 tok/s |
+
+llama.cpp has no video input on that host (no ffmpeg) and no whisper.cpp
+build, so A4B video (56-60 tok/s decode) and Whisper have no reference
+there. The image rows are not in the table: llama.cpp caps an image at 280
+tokens by default and the CLI numbers include one-time encoder setup, so
+those need the equal-token warm-server recipe.
+
+What changed to get here:
+
+- **Qwen3 decode frames relaunch.** Two launches carried per-step values
+  in their arguments, so no two recordings matched: dense grouped
+  attention baked the KV length and position, and the q8 RMS ring advanced
+  across steps. Attention now reads the step's device words (batch 1, one
+  query row, no mask, bias or sliding window) and the ring phase resets at
+  `uploadStep`. Launches per token went from about 540 to 17.5 and decode
+  from 238 to 280 tok/s. After a long prompt a step still takes about 129
+  launches.
+- **Temporary buffers are matched by size.** The device temporary cache
+  handed the smallest cached buffer at least as large as the request, so
+  a 4 KB request took a 42 MB buffer and the next 42 MB request paid a
+  synchronous allocation (about 1.6 ms). `Policy.tempFits` accepts a
+  cached buffer only when the waste is at most the request or a slack
+  (`ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB`; 1 MiB by default for
+  resident A4B). A4B image preparation went from about 1.5 s to 1.0-1.2 s
+  with the same output.
+- **One-row Q8_0 projections.** The latest Qwen4 release stores most
+  matrices as Q8_0. A single row went to a kernel with one thread per
+  output walking the whole input (500 us a call) or to the tensor-core
+  kernel, which unpacks the matrix for one row. Both now take the tiled
+  one-row kernel (`ANTFLY_INFERENCE_CUDA_Q8_0_ONE_ROW_TILE=0` restores the
+  old routes): 7.7 to 20 tok/s. The summation order differs, so long
+  greedy outputs can diverge from the old kernel's; the ids checked
+  against llama.cpp are unchanged. What remains is launch count: about
+  3,500 launches a token, most of them the hyper-connection read and
+  write built from elementwise ops.
+- **Qwen4 release.** The release is qualified by content (architecture,
+  block count, widths, PLE arrays, tensor count), not file hash, and the
+  PLE table format (IQ4_NL or Q5_0) comes from the GGUF. `qwen4-ops`
+  matches llama.cpp's ids on text and its prompt-token count with an
+  image. The served graph path still requires the Q5_0 table and refuses
+  the new release.
+- **Split GGUF checkpoints.** `antfly inference pull` selects a split
+  checkpoint as its complete shard set, merges it, re-parses the merged
+  file and only then removes the shards and writes the receipt.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
