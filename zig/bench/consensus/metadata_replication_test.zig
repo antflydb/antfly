@@ -5187,3 +5187,52 @@ test "QuePaxa HTTP metadata enrollment fences writers at genesis and after reope
         try std.testing.expectEqualStrings(value, neighbor);
     }
 }
+
+test "QuePaxa metadata ownership refreshes publication races without reusing a prior token" {
+    const Token = antfly.metadata.job_state.WorkToken;
+    const Group = struct {
+        peer: struct {
+            log: struct {
+                config: struct { node: u64 = 1, members: []const u64 = &.{1} } = .{},
+            } = .{},
+
+            pub fn probeVoter(_: @This(), _: u64) !void {
+                return error.TestUnexpectedResult;
+            }
+        } = .{},
+        reads: usize = 0,
+        failures: []const anyerror = &.{},
+
+        pub fn readOwnership(self: *@This()) !TokenView {
+            defer self.reads += 1;
+            if (self.reads < self.failures.len) return self.failures[self.reads];
+            return .{};
+        }
+
+        const TokenView = struct {
+            pub fn current(_: @This()) ?Token {
+                return .{ .engine = .quepaxa, .node = 1, .group = 7, .generation = 31, .incarnation = @splat('a') };
+            }
+        };
+
+        pub fn workToken(_: *@This(), owner: Token) Token {
+            return owner;
+        }
+
+        pub fn claimWork(_: *@This(), _: u64) !Token {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var coordinator: antfly.metadata.quepaxa_catalog.WorkCoordinator = .{};
+    var group = Group{ .failures = &.{ error.PrefixChanged, error.CatalogPublicationProofPending } };
+    const token = (try coordinator.step(&group, 0)).?;
+    try std.testing.expectEqual(@as(u64, 31), token.generation);
+    try std.testing.expectEqual(@as(usize, 3), group.reads);
+
+    group = .{ .failures = &.{error.QuorumUnavailable} };
+    try std.testing.expectError(error.QuorumUnavailable, coordinator.step(&group, 1));
+    try std.testing.expectEqual(@as(usize, 1), group.reads);
+    group = .{ .failures = &.{ error.PrefixChanged, error.PrefixChanged, error.PrefixChanged } };
+    try std.testing.expectError(error.PrefixChanged, coordinator.step(&group, 2));
+    try std.testing.expectEqual(@as(usize, 3), group.reads);
+}

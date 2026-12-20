@@ -140,9 +140,16 @@ pub const WorkCoordinator = struct {
     suspected: ?struct { generation: u64, since_ns: u64 } = null,
 
     pub fn step(self: *WorkCoordinator, group: anytype, now_ns: u64) !?jobs.WorkToken {
-        const observed = group.readOwnership() catch |err| {
-            self.suspected = null;
-            return err;
+        // A publication can advance between the barrier and projection
+        // capture. Reacquire a quorum cut before suspending dispatch.
+        // Never carry a suspicion interval or a cached owner across a miss.
+        var attempt: usize = 0;
+        const observed = while (true) : (attempt += 1) {
+            break group.readOwnership() catch |err| {
+                self.suspected = null;
+                if (attempt < 2 and (err == error.PrefixChanged or err == error.CatalogPublicationProofPending)) continue;
+                return err;
+            };
         };
         const cfg = group.peer.log.config;
         const generation = if (observed.current()) |owner| generation: {
