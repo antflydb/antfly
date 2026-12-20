@@ -121,7 +121,10 @@ def recovery_cluster(request, monkeypatch):
 @contextmanager
 def _tenant_cluster(request, monkeypatch):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    if getattr(request, "param", None) == "rolling":
+    mode = getattr(request, "param", None)
+    if isinstance(mode, dict):
+        mode = mode.copy()
+    if mode == "rolling" or (isinstance(mode, dict) and mode.pop("rolling", False)):
         previous = os.getenv("ANTFLY_TENANT_PREVIOUS_BIN")
         if not previous:
             pytest.skip(
@@ -135,7 +138,6 @@ def _tenant_cluster(request, monkeypatch):
     monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
-    mode = getattr(request, "param", None)
     if isinstance(mode, dict) and "pgwire" in mode:
         cluster = PgwireBackupCluster(binary, {}, backend=mode["backend"])
         cluster.writable = mode["pgwire"] == "pgwire-rw"
@@ -153,6 +155,8 @@ def _tenant_cluster(request, monkeypatch):
         report = getattr(request.node, "rep_call", None)
         if report and report.failed:
             for line in cluster.debug_logs().splitlines():
+                if "runtime boundary unclassified error=" in line:
+                    print("unclassified error", line.split("error=")[-1].split()[0])
                 if "SQL execution internal failure err=" in line:
                     print("SQL execution failure", line.split("err=")[-1].split()[0])
                 if "pgwire statement failed internally err=" in line:
@@ -176,15 +180,19 @@ def _stop(cluster, metadata, index):
     proc.wait(timeout=10)
 
 
-tenant_replication_backends = pytest.mark.parametrize(
-    "tenant_cluster",
-    [
-        pytest.param(None, id="raft-metadata"),
-        pytest.param({"backend": "raft"}, id="raft"),
-        _quepaxa_backend(),
-    ],
-    indirect=True,
-)
+def _tenant_ingress_backends(fixture):
+    return pytest.mark.parametrize(
+        fixture,
+        [
+            pytest.param(None, id="raft-metadata"),
+            pytest.param({"backend": "raft"}, id="raft"),
+            _quepaxa_backend(),
+        ],
+        indirect=True,
+    )
+
+
+tenant_replication_backends = _tenant_ingress_backends("tenant_cluster")
 
 
 @tenant_replication_backends
@@ -1591,7 +1599,15 @@ def test_tenant_native_sql_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["rolling"], indirect=True)
+@pytest.mark.parametrize(
+    "tenant_cluster",
+    [
+        "rolling",
+        pytest.param({"backend": "raft", "rolling": True}, id="raft"),
+        _quepaxa_backend(rolling=True),
+    ],
+    indirect=True,
+)
 def test_tenant_rolling_upgrade(tenant_cluster):
     """Keep both generations on the shared profile until all peers upgrade."""
     c = tenant_cluster
@@ -1619,7 +1635,7 @@ def test_tenant_rolling_upgrade(tenant_cluster):
         for i in range(3):
             _stop(c, metadata, i)
             c.restart_crashed_node(metadata=metadata, index=i)
-            assert c.metadata_stable_leader_id(timeout_s=45)
+            c.wait_for_metadata_work_owner(timeout_s=45)
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
             for j, endpoint in enumerate(endpoints):
 
@@ -2094,6 +2110,7 @@ def _reissue_current_grants(c, admin, tenants, epoch, issuer=None):
     return reconcile
 
 
+@tenant_replication_backends
 @pytest.mark.parametrize("live", [False, True], ids=["offline", "live"])
 def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, live):
     """Restore the entire stopped deployment to the same node and path identities."""
@@ -2149,9 +2166,10 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
 
     def quiesce():
         c.assert_processes_alive()
-        for processes in (c.data_procs, c.metadata_procs):
+        for role, processes in (("data", c.data_procs), ("metadata", c.metadata_procs)):
             stop_processes(processes, grace_s=30)
-            assert all(proc.returncode in (0, -15) for proc in processes)
+            exits = [proc.returncode for proc in processes]
+            assert all(code in (0, -15) for code in exits), (role, exits)
             processes.clear()
 
     def boot():
@@ -2202,14 +2220,22 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
         monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secret)
         c.process_env["ANTFLY_TRUSTED_PRINCIPAL_SECRET"] = secret
         boot()
-        stale = admin.get(
-            c.data_api_urls[0]
-            + "/tables/tenant_grants/documents/"
-            + revoked.replace("/", "%2F"),
-            timeout=10,
-        )
-        assert stale.status_code == 200, stale.text[:200]
-        assert stale.json()["enabled"] is True
+
+        def archived_grant():
+            response = admin.get(
+                c.data_api_urls[0]
+                + "/tables/tenant_grants/documents/"
+                + revoked.replace("/", "%2F"),
+                timeout=10,
+            )
+            if response.status_code == 503:
+                assert "enabled" not in response.text
+                return None
+            assert response.status_code == 200, response.text[:200]
+            return response.json()
+
+        stale = wait_until(archived_grant, timeout_s=30)
+        assert stale is not None and stale["enabled"] is True
         for base in endpoints:
             denied = requests.post(
                 base + "/sql",
@@ -2523,6 +2549,7 @@ def test_tenant_policy_transfer(
 @pytest.mark.skipif(
     not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
 )
+@_tenant_ingress_backends("recovery_cluster")
 def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 

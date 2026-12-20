@@ -258,6 +258,29 @@ QuePaxa starts with a build from its first release series. Each cluster
 keeps its original replication mode. The route inventory excludes tests
 that switch binaries during the workload.
 
+### Tenant recovery across replication backends
+
+Run the tenant recovery cases from the repository root with `ANTFLY_BIN`
+set to the absolute path of the combined server. Set
+`ANTFLY_TENANT_PREVIOUS_BIN` to a distinct earlier build for rolling
+restarts. Both builds must support the same tenant profile. Use two builds
+from the first QuePaxa release series for that backend.
+
+```bash
+mkdir -p zig/zig-out/bin
+(cd go/pkg/sdk && GOWORK=off GOEXPERIMENT=simd go test -c -o ../../../zig/zig-out/bin/tenant-sdk-probe .)
+cd zig/e2e/antfly
+ANTFLY_TENANT_SDK_PROBE="$PWD/../../zig-out/bin/tenant-sdk-probe" \
+  ANTFLY_E2E_QUEPAXA=1 uv run --locked --with PyYAML python -m pytest -n0 \
+  test_tenant_failover.py -k 'streamed_snapshot or snapshot_and_log or operator_cluster_restore or rolling_upgrade'
+```
+
+The stream check transfers a snapshot and log to a fresh deployment. The
+operator cases reopen an older image with the same node identities and
+require current grants before serving tenant rows. Both use the original
+replication backend. The rolling case verifies a cursor issued before the
+first process restart against a write made after the final restart.
+
 ## Matched public route observations
 
 To check all public database routes on a single candidate, build the combined

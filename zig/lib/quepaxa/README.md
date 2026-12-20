@@ -1407,6 +1407,24 @@ skipped because the fixture requires QuePaxa shard ownership. All three
 five-voter DAG placements passed, as did four additional paired repetitions
 of the active graph cutover. The full matrix above predates this read fix.
 
+The [tenant recovery suite](../../e2e/antfly/README.md#tenant-recovery-across-replication-backends)
+used a stripped Debug build of `66d392e69e` on macOS arm64. The Go SDK
+stream and log checks passed all six cases, including a fresh restore of
+138 rows. The operator recovery rerun passed all six cases with offline
+and live grant reconciliation. The 17 quota, backup, policy transfer and
+Wasmtime cases passed. The three-shard portable QuePaxa restore also
+passed 12 consecutive repetitions. If admission explicitly reports an
+unknown outcome, the client repeats the same request with the same key
+and checks that the returned job ID is unchanged.
+
+Rolling tenant upgrades from `6f1fe42d3f` to `66d392e69e` passed on Raft
+metadata ingress and both data gateways. One earlier Raft data gateway
+run returned SQLSTATE `XX000` with `RuntimeBoundaryFailure` during restart.
+Six additional Raft repetitions passed. A separate Raft operator run
+failed the clean shutdown assertion. Both failures remain unexplained.
+These two Debug builds exercise a development upgrade within the first
+QuePaxa release series.
+
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
 resolver progress. A cold savepoint test also received a precommit abort.
