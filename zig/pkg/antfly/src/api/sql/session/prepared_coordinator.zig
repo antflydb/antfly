@@ -1897,6 +1897,13 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     };
     const seal: transactions.ExternalPreparationSeal = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = actor, .participants = cohort.manifest };
     if (context.sql_completion) |completion| try completion.prepare_transaction(completion.ptr, id);
+    // Participant deadlines use platform monotonic time. Convert the
+    // request's remaining budget before sealing and share that deadline
+    // across preparation, abort delivery and decision recovery.
+    const participant_options: distributed.ExecuteOptions = .{
+        .fanout_io = server.sharedApiIo(),
+        .external_deadline_ns = (try context.platformDeadline()).deadline_ns,
+    };
     var plan = (try server.txn_sessions.sealExternalPlanWithGuard(server.alloc, id, seal, encoded, guard)) orelse return error.SqlTransactionNotActive;
     defer plan.deinit();
     const bytes = plan.external_seal;
@@ -1923,13 +1930,13 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
                 break :deliver;
             }
         else
-            cohort.prepare(a, transport.worker(), source.authority(), identity, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = context.deadline_ns }) catch |err| {
+            cohort.prepare(a, transport.worker(), source.authority(), identity, participant_options) catch |err| {
                 diagnoseScopedFailure(.prepare, err, @errorReturnTrace());
                 // Deliver a voted abort through the same native participants
                 // before observing the session seal. Recovery rereads the
                 // durable decision, including after a raced or lost reply.
                 if (err == error.VersionConflict)
-                    _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = context.deadline_ns }) catch break :deliver;
+                    _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, participant_options) catch break :deliver;
                 break :deliver;
             };
         if (cohort.manifest.len == 0) {
@@ -1941,7 +1948,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
             _ = recoverEmptyCohort(&source, a, record, now) catch break :deliver;
         } else {
             if (abort) record = Registry.advance(&source, a, record, .{ .abort = distributed.commitVersion(info.begin_timestamp) catch break :deliver }) catch break :deliver;
-            _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = context.deadline_ns }) catch break :deliver;
+            _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), operation_id, now, participant_options) catch break :deliver;
         }
     }
     // Exact native receipt adoption persists the terminal result before ACK.
