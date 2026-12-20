@@ -65,3 +65,13 @@ sessions and close them when the selected identity or its rights change.
 The local six-process test test_tenant_gateway_sdk in
 zig/e2e/antfly/test_tenant_failover.py exercises the Go issuer against the
 native verifier, conditional updates, withdrawal and reactivation.
+
+For small evidence exclusions, pass the complete Withdrawn list with every
+base grant replacement. The private document still has a 2 KiB limit. Use
+the staged contribution APIs for larger, expiring visibility sets.
+
+An authenticated gateway with a live grant may qualify its SQL connection
+by sending an empty POST to /db/v1/sql with X-Antfly-SQL-Probe set to 12 and
+X-Antfly-SQL-Fence set to capability-probe-v12. Check the capability and
+empty completion receipt on that socket before dispatch. Private settlement
+and acknowledgement still require a separate operator credential.

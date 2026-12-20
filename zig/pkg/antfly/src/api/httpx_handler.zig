@@ -10134,7 +10134,7 @@ pub const AntflyApiHandler = struct {
             const tenant = try usermgr.row_policy_authority.tenantFromMetadata(ctx.allocator, caller.metadata_json) orelse return jsonErrorResponse(ctx, 403, "tenant claim required");
             defer ctx.allocator.free(tenant);
             if ((caller.live_user_manager == null and caller.gateway_policy == null) or caller.tenant_session.len == 0 or
-                mode != .statement or ctx.header("X-Antfly-SQL-Settlement") != null or ctx.header("X-Antfly-SQL-Probe") != null)
+                mode != .statement or ctx.header("X-Antfly-SQL-Settlement") != null)
                 return jsonErrorResponse(ctx, 403, "tenant operation unavailable");
             tenant_lease = self.api_server.tenant_admission.acquire(self.api_server.owner_alloc, tenant, self.api_server.tenantProfile().?.max_concurrent_requests) catch |err| switch (err) {
                 error.TenantOverloaded => return jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
@@ -10145,6 +10145,19 @@ pub const AntflyApiHandler = struct {
         // a client statement. The gateway probes the exact socket it will use.
         if (ctx.header("X-Antfly-SQL-Probe")) |version| {
             if (!std.mem.eql(u8, version, "12")) return ctx.status(400).text("unsupported SQL completion probe");
+            if (tenant_lease != null) {
+                // Allow the exact empty connection probe only for a verified
+                // gateway with a live grant. It never grants settlement rights.
+                const fence = ctx.header("X-Antfly-SQL-Fence") orelse "";
+                const probe_body: []const u8 = (try ctx.body()) orelse "";
+                if (identity.?.gateway_policy == null or self.api_server.tenantProfile().?.grants_table_id == null or
+                    !std.mem.eql(u8, fence, "capability-probe-v12") or probe_body.len != 0)
+                    return jsonErrorResponse(ctx, 403, "tenant probe unavailable");
+                var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+                defer arena.deinit();
+                _ = @import("sql/execution/tenant_grant.zig").capture(arena.allocator(), self.api_server, identity.?, operationContext(ctx, identity)) catch
+                    return jsonErrorResponse(ctx, 403, "tenant probe unavailable");
+            }
             if (!@import("sql/session/completion.zig").capableJoined(self.api_server, ctx.io)) return ctx.status(503).text("durable SQL completion unavailable");
             var response = try ctx.status(204).text("");
             try response.headers.set("X-Antfly-SQL-Capability", "12");

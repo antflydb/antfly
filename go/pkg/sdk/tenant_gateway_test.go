@@ -68,7 +68,7 @@ func TestTenantGatewayScope(t *testing.T) {
 
 func TestTenantGatewayDiscovery(t *testing.T) {
 	h := http.Header{}
-	for _, value := range []string{"", `{"version":2}`, `{"version":1,"version":1}`, `{"version":1,"grants_table_id":-1}`} {
+	for _, value := range []string{"", `{"version":1}`, `{"version":2}`, `{"version":1,"version":1}`, `{"version":1,"grants_table_id":-1}`} {
 		h.Set(TenantGatewayHeader, value)
 		if _, err := ParseTenantGatewayCapabilities(h); err == nil {
 			t.Fatal("accepted invalid version", value)
@@ -103,7 +103,7 @@ func TestTenantGatewayNative(t *testing.T) {
 	if _, _, err := admin.GetTenantGatewayGrant(ctx, id); !errors.Is(err, ErrTenantGrantNotFound) {
 		t.Fatalf("expected absent grant: %v", err)
 	}
-	grant := TenantGatewayGrant{Revision: 2, AudienceID: "blue", GrantEpoch: cap.GrantEpoch}
+	grant := TenantGatewayGrant{Revision: 2, AudienceID: "blue", GrantEpoch: cap.GrantEpoch, Withdrawn: []string{"memo"}}
 	v, err := admin.SetTenantGatewayGrant(ctx, id, 0, grant)
 	if err != nil {
 		t.Fatal(err)

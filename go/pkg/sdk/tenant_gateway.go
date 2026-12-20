@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -56,6 +57,15 @@ func ParseTenantGatewayCapabilities(h http.Header) (TenantGatewayCapabilities, e
 	if len(values) != 1 || len(values[0]) > 1024 || jsonv2.Unmarshal([]byte(values[0]), &result) != nil || result.Version != 1 {
 		return TenantGatewayCapabilities{}, errors.New("unsupported tenant gateway contract")
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(values[0]), &fields); err != nil {
+		return TenantGatewayCapabilities{}, err
+	}
+	for _, key := range []string{"grants_table_id", "grant_epoch", "gateway_sql_writes", "pgwire_reads", "pgwire_writes", "pgwire_sessions", "pgwire_transactions", "tenant_tools"} {
+		if len(fields[key]) == 0 || string(fields[key]) == "null" {
+			return TenantGatewayCapabilities{}, errors.New("incomplete tenant gateway contract")
+		}
+	}
 	return result, nil
 }
 
@@ -68,7 +78,7 @@ func (c *AntflyClient) TenantGatewayCapabilities(ctx context.Context) (TenantGat
 	if resp.StatusCode != http.StatusOK {
 		return TenantGatewayCapabilities{}, errors.New("tenant operator status unavailable")
 	}
-	if _, _, err = readLimitedBody(resp.Body, 64<<10); err != nil {
+	if _, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)); err != nil {
 		return TenantGatewayCapabilities{}, err
 	}
 	return ParseTenantGatewayCapabilities(resp.Header)
@@ -153,6 +163,8 @@ type TenantGatewayGrant struct {
 	GrantEpoch       uint64
 	AudienceID       string
 	GatewaySQLWrites bool
+	// Withdrawn is the complete set of evidence exclusions for this revision.
+	Withdrawn []string
 }
 
 func (id TenantGatewayIdentity) grantKey() (string, error) {
@@ -179,7 +191,18 @@ func (c *AntflyClient) SetTenantGatewayGrant(ctx context.Context, id TenantGatew
 	if !tenantKeyValid(g.AudienceID) {
 		return 0, errors.New("invalid tenant audience")
 	}
-	return c.changeGatewayGrant(ctx, id, expectedVersion, TenantGrant{Enabled: true, Revision: g.Revision, AudienceID: g.AudienceID, GrantEpoch: g.GrantEpoch, GatewaySQLWrites: g.GatewaySQLWrites})
+	if len(g.Withdrawn) > 128 {
+		return 0, errors.New("too many tenant evidence withdrawals")
+	}
+	for _, evidence := range g.Withdrawn {
+		if !tenantKeyValid(evidence) {
+			return 0, errors.New("invalid tenant evidence withdrawal")
+		}
+	}
+	return c.changeGatewayGrant(ctx, id, expectedVersion, TenantGrant{
+		Enabled: true, Revision: g.Revision, AudienceID: g.AudienceID, GrantEpoch: g.GrantEpoch,
+		GatewaySQLWrites: g.GatewaySQLWrites, Withdrawn: g.Withdrawn,
+	})
 }
 
 // RevokeTenantGatewayGrant writes a disabled tombstone. It can also fence an
