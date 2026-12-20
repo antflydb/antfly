@@ -51,6 +51,26 @@ abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
+- **Availability still failed at 9ce7164914.** The 16-shard run had
+  three HTTP 504s at rotation 514 after a 4.142 s Raft hold (4.126 s in
+  statement apply). Another 8.747 s hold occurred during seeding.
+  The fixture stopped after 531 completed rotations with Darwin errno
+  49 during a primary check. The server also reported AddressUnavailable.
+  This does not establish the cause of the earlier timeouts.
+- **Bounded WAL deferral at 51018a564a.** An oversized optional prefix
+  rewrite must permit watermark persistence and another append while
+  replay debt fits the task budget. Once debt reaches that budget,
+  normal pressure reporting resumes. The new test failed before the fix.
+  It now recovers the tail on restart, rejects an oversized required
+  snapshot and verifies a fitting compaction across another restart.
+  All 54 snapshot and 432 Raft tests passed. Mixed-version compaction
+  and repeated sustained runs remain open.
+- **Ordered admission at 6afe89e603.** All 28 admission tests passed.
+  A held shared reader forces ordinary replicated BEGIN, timeline
+  PREPARE, ABORT, conflict, completion, purge and close to yield before
+  recording a receipt. Durable work after lock acquisition can still
+  delay the shared driver. Qualify under sustained traffic.
+
 - **Admission gate open at experimental e1461ce010.** In 422.739 s,
   600 rotations on 16 shards and 120,000 rows yielded 1,438 exact
   materialized reads, 78 forced scans and one natural fallback. A 503

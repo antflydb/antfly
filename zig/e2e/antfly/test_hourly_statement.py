@@ -608,7 +608,7 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
         ("bounded_scan", 120000, 16, 0),
     ],
 )
-def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
+def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, rounds):
     api = stateful_api
     if mode == "distributed":
         # Keep the default CI control and let a quiet host run a longer
@@ -616,6 +616,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         rounds = int(os.environ.get("ANTFLY_HOURLY_BATCHES", rounds))
         if not 20 <= rounds <= 2000:
             pytest.fail("ANTFLY_HOURLY_BATCHES must be between 20 and 2000")
+        if rounds > 20:
+            # A sustained run can verify over 40,000 pending primary rows.
+            # Reuse each reader's own HTTP session and the serialized writer
+            # session. Keep every lookup, deadline and status assertion.
+            monkeypatch.setitem(api.s.headers, "Connection", "keep-alive")
     tagged = mode == "tagged"
     # Track only extrema per tag, independent of reader throughput.
     tagged_versions = {}
