@@ -3143,12 +3143,13 @@ test "SQL command producer native atomically publish failure rollback and resume
         _ = try finishMachine(&native, &root);
         var session_lock = try advisory.Machine.init(advisoryFrame(&source, fence), .pg_advisory_lock, &.{Datum.json(.{ .integer = 611 })}, null, native.nonce());
         _ = try finishMachine(&native, &session_lock);
+        const admitted = try fixtureMutation(&registry, txn);
         for ([_]@FieldType(transactions.DurableSessionStore, "fail_savepoint_publication_for_test"){ .session, .source }) |failure| {
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
             plan.value.failure = true;
             source.fail_savepoint_publication_for_test = failure;
-            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.failSqlWithControl(a, txn, plan.value));
+            try std.testing.expectError(error.InjectedSessionStoreFailure, registry.failSqlWithControl(a, admitted, plan.value));
             source.fail_savepoint_publication_for_test = null;
             var persisted = (try source.loadInto(a, txn)).?;
             defer persisted.deinit(a);
@@ -3165,7 +3166,10 @@ test "SQL command producer native atomically publish failure rollback and resume
             var plan = try savepointPlan(&native, &source, txn);
             defer plan.deinit();
             plan.value.failure = true;
-            try registry.failSqlWithControl(a, txn, plan.value);
+            var stale = admitted;
+            stale.tenure = 123;
+            try std.testing.expectError(error.SessionLeaseLost, registry.failSqlWithControl(a, stale, plan.value));
+            try registry.failSqlWithControl(a, admitted, plan.value);
         }
         // Drop a native control reply and cold-open after every quantum.
         // Only the persisted rollback intent is resumed, never the SQL body.

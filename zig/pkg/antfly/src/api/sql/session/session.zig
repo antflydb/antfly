@@ -134,6 +134,13 @@ pub const Coordinator = struct {
     /// work under a bounded cleanup budget. The failed SQL shell stays attached.
     pub fn failed(ptr: *anyopaque, scope: sql.Scope, id: sql.Id) !void {
         const self: *Coordinator = @ptrCast(@alignCast(ptr));
+        const guard = try self.server.txn_sessions.mutation(self.server.alloc, id, self.server.localSessionNodeId());
+        return failedAdmitted(ptr, scope, guard);
+    }
+
+    pub fn failedAdmitted(ptr: *anyopaque, scope: sql.Scope, guard: transactions.Mutation) !void {
+        const self: *Coordinator = @ptrCast(@alignCast(ptr));
+        const id = guard.id;
         const old = self.context;
         defer self.context = old;
         self.context.cancellation = .none;
@@ -178,7 +185,7 @@ pub const Coordinator = struct {
             };
             var plan = try producer.observeControlPlan(self.server.alloc, owned.value, instance, id, now, nonce, native.port());
             plan.failure = true;
-            self.server.txn_sessions.failSqlWithControl(self.server.alloc, id, plan) catch |err| switch (err) {
+            self.server.txn_sessions.failSqlWithControl(self.server.alloc, guard, plan) catch |err| switch (err) {
                 error.SqlConnectionChanged => continue,
                 else => return err,
             };
@@ -406,7 +413,7 @@ pub const Adapter = struct {
     commit_fn: *const fn (*anyopaque, sql.Scope, transactions.Mutation) anyerror!sql.CommitResult,
     rollback_fn: ?*const fn (*anyopaque, sql.Scope, transactions.Mutation) anyerror!void = null,
     savepoint_fn: ?*const fn (*anyopaque, sql.Scope, sql.Id, []const u8, transactions.SessionRegistry.SqlSavepointAction) anyerror!void = null,
-    failed_fn: ?*const fn (*anyopaque, sql.Scope, sql.Id) anyerror!void = null,
+    failed_fn: ?*const fn (*anyopaque, sql.Scope, transactions.Mutation) anyerror!void = null,
     supports_range_guards: bool = false,
     observed_execution_started: bool = false,
     begin_prepared_completion_only: bool = false,
@@ -586,7 +593,7 @@ pub const Adapter = struct {
         const self = cast(ptr);
         var state = try self.check(scope, id);
         defer state.deinit(self.alloc);
-        if (self.failed_fn) |callback| return callback(self.commit_context, scope, id);
+        if (self.failed_fn) |callback| return callback(self.commit_context, scope, self.admitted.?);
         try self.registry.setSqlFailed(self.alloc, self.admitted.?, true);
     }
 
