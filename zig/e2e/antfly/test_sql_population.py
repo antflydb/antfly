@@ -24,10 +24,16 @@ from pathlib import Path
 import pytest
 import requests
 from conftest import DEFAULT_ANTFLY_BIN, StatefulAntflyServer, resolve_binary_path
-from helpers import execute_distributed_sql
+from helpers import (
+    execute_distributed_sql,
+    retryable_precommit_read,
+    retryable_snapshot_restart,
+)
 from test_backup_restore import (
     AUTH_BOOTSTRAP_PASSWORD,
     _replication_backends,
+)
+from test_backup_restore import (
     three_by_three_backup_cluster as replicated_cluster_fixture,
 )
 
@@ -260,9 +266,16 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
             # Retry these side-effect-free lock probes only after known
             # cleanup. Explicit transactions keep their failed status until
             # ROLLBACK. An uncertain decision must fail this test.
-            assert diagnostic.get("transaction_status") == (
+            if diagnostic.get("transaction_status") != (
                 "failed" if explicit else "idle"
-            ), (blocked.text, server.debug_logs())
+            ):
+                logs = server.debug_logs()
+                cleanup = [
+                    line for line in logs.splitlines() if "implicit SQL failure" in line
+                ]
+                pytest.fail(
+                    f"{statement=} {explicit=} {blocked.text} {cleanup=}\n{logs}"
+                )
             for key in (
                 "transaction_id",
                 "mutation_outcome",
@@ -410,12 +423,21 @@ def test_repeatable_read_renews_remote_snapshot(three_by_three_backup_cluster):
         assert opened.status_code == 200, opened.text
         connection = opened.json()["connection_id"]
 
-        def statement(query):
+        def statement(query, *, idle_read=False):
             response = session.post(
                 gateway + "/sql",
                 json={"statement": query, "connection_id": connection},
                 timeout=30,
             )
+            if idle_read and response.status_code in (409, 503):
+                assert query == read
+                diagnostic = response.json()
+                if response.status_code == 409 and retryable_snapshot_restart(
+                    diagnostic
+                ):
+                    return None
+                if response.status_code == 503 and retryable_precommit_read(diagnostic):
+                    return None
             assert response.status_code == 200, (response.text, cluster.debug_logs())
             return response.json()
 
@@ -434,7 +456,9 @@ def test_repeatable_read_renews_remote_snapshot(three_by_three_backup_cluster):
         time.sleep(32)
         assert statement(read)["rows"] == [["original"]]
         statement("ROLLBACK")
-        assert statement(read)["rows"] == [["later"]]
+        # Only this post-rollback SELECT is an independent autocommit read.
+        current = wait_until(lambda: statement(read, idle_read=True), timeout_s=30)
+        assert current and current["rows"] == [["later"]], cluster.debug_logs()
         # A read-committed query needs no transaction-wide snapshot, but
         # switching isolation after returning its rows must still fail.
         statement("BEGIN ISOLATION LEVEL READ COMMITTED")

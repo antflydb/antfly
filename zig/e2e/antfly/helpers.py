@@ -287,6 +287,19 @@ def retryable_precommit_read(diagnostic):
     )
 
 
+def retryable_snapshot_restart(diagnostic):
+    """Only a complete idle read may restart after losing its retained snapshot."""
+    return (
+        diagnostic.get("code") == "40001"
+        and diagnostic.get("retryable") is True
+        and diagnostic.get("transaction_status") == "idle"
+        and diagnostic.get("transaction_id") is None
+        and diagnostic.get("message", "").startswith(
+            "The retained read snapshot is no longer available."
+        )
+    )
+
+
 def execute_distributed_sql(
     cluster,
     session,
@@ -311,14 +324,7 @@ def execute_distributed_sql(
             # effects. Follow the API's explicit snapshot restart result.
             assert statement.startswith("SELECT ")
             diagnostic = response.json()
-            if (
-                diagnostic.get("code") == "40001"
-                and diagnostic.get("retryable") is True
-                and diagnostic.get("transaction_status") == "idle"
-                and diagnostic.get("message", "").startswith(
-                    "The retained read snapshot is no longer available."
-                )
-            ):
+            if retryable_snapshot_restart(diagnostic):
                 return None
         if response.status_code == 503:
             diagnostic = response.json()
