@@ -47,6 +47,7 @@ type GoogleConfig struct {
 // GoogleConnector receives an already authorized HTTP client. Credential storage
 // and renewal policy belong to its caller, not to acquisition.
 type GoogleConnector struct {
+	extractPDF   bool // Set only on the copy used for standalone Drive text publication.
 	ProviderName string
 	HTTPClient   *http.Client
 	APIBase      string
@@ -381,7 +382,11 @@ func (c *GoogleConnector) enumerateDrive(ctx context.Context, client *http.Clien
 	return nil
 }
 func (c *GoogleConnector) read(ctx context.Context, client *http.Client, r Request, o Item) ([]byte, error) {
-	return c.readWithin(ctx, client, r, o, maxImportSourceObjectBytes)
+	data, err := c.readWithin(ctx, client, r, o, maxImportSourceObjectBytes)
+	if err != nil || !c.extractPDF || !isDrivePDF(o) {
+		return data, err
+	}
+	return ExtractAttachmentText(ctx, o.Filename, "application/pdf", data)
 }
 func (c *GoogleConnector) readWithin(ctx context.Context, client *http.Client, r Request, o Item, limit int) ([]byte, error) {
 	if limit < 0 || limit > maxImportSourceObjectBytes {
@@ -483,7 +488,15 @@ func (c *GoogleConnector) ReadBatch(ctx context.Context, r Request, objects []It
 	inputs := make([]Input, 0, len(objects))
 	for _, o := range objects {
 		input := inputFromObject(o)
-		input.Bytes, input.ReadError = c.read(ctx, client, r, o)
+		readCtx := ctx
+		if c.extractPDF && isDrivePDF(o) {
+			input.OmittedPDFPages = nil
+			readCtx = input.Item.captureOmittedPDFPages(ctx)
+		}
+		input.Bytes, input.ReadError = c.read(readCtx, client, r, o)
+		if input.ReadError == nil && c.extractPDF && isDrivePDF(o) {
+			input.Size = int64(len(input.Bytes))
+		}
 		inputs = append(inputs, input)
 	}
 	return inputs, nil
@@ -513,7 +526,7 @@ func (c *GoogleConnector) OpenSource(ctx context.Context, r Request, o Item) (io
 	// durable staging store. Native Workspace exports retain the bounded reader
 	// because their enumerated size is only an upper bound.
 	upper, _ := o.Metadata["size_is_upper_bound"].(bool)
-	if o.Size > 0 && !upper && configString(o.Metadata, "export_mime_type") == "" && !strings.HasPrefix(configString(o.Metadata, "mime_type"), "application/vnd.google-apps.") {
+	if !(c.extractPDF && isDrivePDF(o)) && o.Size > 0 && !upper && configString(o.Metadata, "export_mime_type") == "" && !strings.HasPrefix(configString(o.Metadata, "mime_type"), "application/vnd.google-apps.") {
 		return c.OpenMedia(ctx, r, o, MediaRange{Length: o.Size})
 	}
 	client, err := c.client(ctx, r)

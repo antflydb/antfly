@@ -21,10 +21,12 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"image/png"
 	"io"
-	"os"
+	"log/slog"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -35,6 +37,39 @@ import (
 // AttachmentExtractor must return complete, bounded UTF-8 text or an error.
 // Applications may inject their document/OCR service without changing acquisition.
 type AttachmentExtractor func(context.Context, string, string, []byte) ([]byte, error)
+
+// AttachmentDiagnostic identifies content omitted from normalized attachment text.
+// Page is one-based; Name is provider-supplied and may be private.
+type AttachmentDiagnostic struct {
+	Name string
+	Page int
+	Code string
+}
+
+type attachmentDiagnosticKey struct{}
+
+// WithAttachmentDiagnostic installs a synchronous observer for attachment warnings.
+// Observers on a parent context continue to receive the same warnings.
+func WithAttachmentDiagnostic(ctx context.Context, fn func(AttachmentDiagnostic)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	if parent, _ := ctx.Value(attachmentDiagnosticKey{}).(func(AttachmentDiagnostic)); parent != nil {
+		next := fn
+		fn = func(d AttachmentDiagnostic) { parent(d); next(d) }
+	}
+	return context.WithValue(ctx, attachmentDiagnosticKey{}, fn)
+}
+
+func reportAttachmentDiagnostic(ctx context.Context, d AttachmentDiagnostic) {
+	if fn, _ := ctx.Value(attachmentDiagnosticKey{}).(func(AttachmentDiagnostic)); fn != nil {
+		fn(d)
+		return
+	}
+	// An unconfigured caller can still observe the omission. Keep private
+	// filenames out of the process-wide log.
+	slog.WarnContext(ctx, "PDF page omitted from extracted text", "code", d.Code, "page", d.Page)
+}
 
 func htmlText(data []byte) []byte {
 	z := html.NewTokenizer(bytes.NewReader(data))
@@ -65,13 +100,15 @@ func htmlText(data []byte) []byte {
 	}
 }
 
-// ExtractAttachmentText supports text/HTML, DOCX/PPTX, PDF (pdftotext), and
+// ExtractAttachmentText supports text/HTML, DOCX/PPTX, PDF (Poppler, with Tesseract for textless pages), and
 // images (tesseract). Missing tools and unsupported formats fail explicitly.
-// Subprocesses receive private temporary files and inherit the caller's deadline.
+// Input is sent over stdin; all pages share one extraction deadline.
 func ExtractAttachmentText(ctx context.Context, name, mime string, data []byte) ([]byte, error) {
 	if len(data) > maxImportSourceObjectBytes {
 		return nil, fmt.Errorf("attachment exceeds byte limit")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
 	mime = strings.ToLower(strings.TrimSpace(strings.Split(mime, ";")[0]))
 	ext := strings.ToLower(filepath.Ext(name))
 	var text []byte
@@ -84,9 +121,9 @@ func ExtractAttachmentText(ctx context.Context, name, mime string, data []byte) 
 	case ext == ".docx" || ext == ".pptx" || mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
 		text, err = officeAttachmentText(data)
 	case mime == "application/pdf" || ext == ".pdf":
-		text, err = attachmentCommand(ctx, "pdftotext", []string{"-layout", "-enc", "UTF-8"}, data, false)
+		text, err = extractPDFText(ctx, name, data)
 	case strings.HasPrefix(mime, "image/"):
-		text, err = attachmentCommand(ctx, "tesseract", nil, data, true)
+		text, err = attachmentCommand(ctx, data, "tesseract", "stdin", "stdout")
 	default:
 		return nil, fmt.Errorf("%w: attachment %q (%s) requires a configured extractor", ErrInvalidInput, name, mime)
 	}
@@ -162,45 +199,110 @@ func officeAttachmentText(data []byte) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// cappedOutput aborts producers before unbounded extracted text can accumulate.
-type cappedOutput struct{ bytes.Buffer }
+// Poppler terminates each page with a form feed, including textless pages.
+func extractPDFText(ctx context.Context, name string, data []byte) ([]byte, error) {
+	native, err := attachmentCommand(ctx, data, "pdftotext", "-layout", "-enc", "UTF-8", "-", "-")
+	if err != nil {
+		return nil, err
+	}
+	var merged cappedOutput
+	pages := bytes.TrimSuffix(native, []byte{'\f'})
+	pageNumber, ocrPages := 0, 0
+	offset, copiedThrough := 0, 0
+	for page := range bytes.SplitSeq(pages, []byte{'\f'}) {
+		pageNumber++
+		pageStart := offset
+		offset += len(page) + 1
+		if len(bytes.TrimSpace(page)) != 0 {
+			continue
+		}
+		ocrPages++
+		if ocrPages > 100 {
+			return nil, fmt.Errorf("PDF exceeds the 100-page OCR budget")
+		}
+		text, err := ocrPDFPage(ctx, name, data, pageNumber)
+		if err != nil {
+			return nil, err
+		}
+		// Copy the original text and page separators up to this replacement.
+		if _, err := merged.Write(native[copiedThrough:pageStart]); err != nil {
+			return nil, err
+		}
+		if _, err := merged.Write(text); err != nil {
+			return nil, err
+		}
+		copiedThrough = pageStart + len(page)
+	}
+	if ocrPages == 0 {
+		return native, nil
+	}
+	if _, err := merged.Write(native[copiedThrough:]); err != nil {
+		return nil, err
+	}
+	return merged.buf.Bytes(), nil
+}
+
+func ocrPDFPage(ctx context.Context, name string, data []byte, pageNumber int) ([]byte, error) {
+	n := strconv.Itoa(pageNumber)
+	image, err := attachmentCommand(ctx, data, "pdftoppm", "-f", n, "-l", n, "-singlefile", "-scale-to", "2100", "-png", "-")
+	if err != nil {
+		return nil, err
+	}
+	text, err := attachmentCommand(ctx, image, "tesseract", "stdin", "stdout")
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(text)) != 0 {
+		return text, nil
+	}
+	blank, err := blankPDFPage(image)
+	if err != nil {
+		return nil, err
+	}
+	if !blank {
+		reportAttachmentDiagnostic(ctx, AttachmentDiagnostic{Name: name, Page: pageNumber, Code: "pdf_page_ocr_empty"})
+	}
+	return nil, nil
+}
+
+// Poppler composites the page onto white. Only a completely white render can
+// be omitted without a warning when OCR found no text.
+func blankPDFPage(rendered []byte) (bool, error) {
+	page, err := png.Decode(bytes.NewReader(rendered))
+	if err != nil {
+		return false, fmt.Errorf("decode rendered PDF page: %w", err)
+	}
+	bounds := page.Bounds()
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			r, g, b, _ := page.At(x, y).RGBA()
+			if r != 0xffff || g != 0xffff || b != 0xffff {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+// Named buffer prevents io.Copy from bypassing Write via bytes.Buffer.ReadFrom.
+type cappedOutput struct{ buf bytes.Buffer }
 
 func (b *cappedOutput) Write(p []byte) (int, error) {
-	if len(p) > maxImportSourceObjectBytes-b.Len() {
-		return 0, fmt.Errorf("extracted text exceeds byte limit")
+	if len(p) > maxImportSourceObjectBytes-b.buf.Len() {
+		return 0, fmt.Errorf("extracted output exceeds byte limit")
 	}
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
-func attachmentCommand(ctx context.Context, executable string, args []string, data []byte, image bool) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	path, err := exec.LookPath(executable)
-	if err != nil {
-		return nil, fmt.Errorf("attachment extraction requires %s or an injected extractor", executable)
-	}
-	f, err := os.CreateTemp("", "antfly-attachment-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err != nil {
-		f.Close()
-		return nil, err
-	}
-	if err = f.Close(); err != nil {
-		return nil, err
-	}
-	args = append(args, f.Name())
-	if image {
-		args = append(args, "stdout")
-	} else {
-		args = append(args, "-")
-	}
-	command := exec.CommandContext(ctx, path, args...)
+func attachmentCommand(ctx context.Context, data []byte, executable string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, executable, args...)
+	cmd.Stdin = bytes.NewReader(data)
 	var out cappedOutput
-	command.Stdout = &out
-	if err := command.Run(); err != nil {
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("%s attachment extraction failed: %w", executable, err)
 	}
-	return out.Bytes(), nil
+	return out.buf.Bytes(), nil
 }

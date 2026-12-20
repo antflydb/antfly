@@ -99,11 +99,25 @@ Google token renewal is handled by the injected OAuth client.
 
 Set `attachments: true` on a Slack, Discord, Gmail, Calendar, or Drive source to
 extract attached/binary content. Text, HTML, DOCX and PPTX work directly; PDFs
-require `pdftotext`, and images require `tesseract`, or an injected extractor.
+use `pdftotext` for embedded text and `pdftoppm` plus `tesseract` for textless pages.
+A textless PDF page that renders completely white contributes no text. If a page
+has visible marks and OCR returns nothing, extraction keeps the other pages and
+reports a `pdf_page_ocr_empty` warning with the omitted page number. This can
+include graphics-only pages. A PDF with no searchable text still fails. Pages with any
+embedded text keep that text. The default extractor allows up to 100 pages
+requiring OCR and shares a 60-second deadline across the document.
+Images use `tesseract`. Applications can also inject an extractor.
 Unsupported formats and failed extraction stop publication explicitly. Calendar
 Drive attachments also require the connection's `drive` service. Drive links,
 mail thread headers, calendar invitation UIDs, and attachment parent identities
 are retained as relationships; linked content remains independently authorized.
+When OCR cannot recognize text on a visibly nonblank PDF page, text publication
+keeps the searchable pages. The CLI reports `pdf_page_ocr_empty` with the
+filename and one-based page number. The source service reports
+`omitted_pdf_page_count` on the completed sync job. Its private
+`runner/<source-id>.json` file records the complete list of one-based `OmittedPDFPages` on each affected
+item in `Published.Objects` for the latest committed inventory.
+
 See [collaboration source design](../../../docs/design/collaboration-sources.md)
 for the hosted onboarding flow, scale limits, and qualification requirements.
 
@@ -1349,6 +1363,7 @@ its publication mode. Existing manual grep tables can keep an explicit
 Colony marks older catalog publications stale until the source is synchronized.
 No automatic deletion of old Grepstein projection tables or buckets occurs.
 
+Install Poppler (`pdftotext` and `pdftoppm`) and Tesseract with English language data.
 Build the local server and grep in the worktree, then run:
 
 ```sh
@@ -1362,7 +1377,9 @@ with the real grep executable. It covers text synchronization/deletion, PDF page
 timed audio, image captions, a video audio route, summaries, incomplete extraction,
 transient transcription failure, bounded cursor pagination, a 1,000-document
 member batch, source-versus-artifact trigram isolation, path/type exclusions and
-retained snapshot completion. Model HTTP replies
+retained snapshot completion. The mixed-PDF checks import identical bytes through SharePoint text
+publication and Drive native publication. The Drive fixture runs Tesseract on
+the pixels sent by the database. Other model HTTP replies
 are deterministic fixtures; this validates the integration, not GPU/model quality.
 Private-IP fetching is enabled only in the isolated smoke configuration.
 
