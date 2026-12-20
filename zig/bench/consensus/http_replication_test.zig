@@ -781,17 +781,17 @@ test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly 
     }
 }
 
-test "QuePaxa HTTP batches waiting catalog reads without reusing an in-flight or completed proof" {
+test "QuePaxa HTTP batches waiting reads without reusing an in-flight or completed proof" {
     const Http = transport.http_common;
     const Gate = struct {
         inner: Http.RequestExecutor,
-        offline: bool = false,
+        offline: std.atomic.Value(bool) = .init(false),
         entered: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
 
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: Http.HttpRequest) !Http.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.offline) return error.ConnectionRefused;
+            if (self.offline.load(.acquire)) return error.ConnectionRefused;
             var response = try self.inner.execute(alloc, request);
             errdefer response.deinit(alloc);
             self.entered.set(std.testing.io);
@@ -837,12 +837,33 @@ test "QuePaxa HTTP batches waiting catalog reads without reusing an in-flight or
     try std.testing.expectEqual(0, try second.await(io));
     try std.testing.expectEqual(0, try third.await(io));
     try std.testing.expectEqual(2, peer.read_probes.rounds);
-    gate.offline = true;
+    gate.offline.store(true, .release);
     try std.testing.expectError(error.QuorumUnavailable, Gate.run(peer, &sink));
     try std.testing.expectEqual(3, peer.read_probes.rounds);
-    gate.offline = false;
+    gate.offline.store(false, .release);
     try std.testing.expectEqual(0, try Gate.run(peer, &sink));
     try std.testing.expectEqual(4, peer.read_probes.rounds);
+
+    // A quorum already answered the in-flight read. Losing both remote
+    // voters before the next probe must fail the queued reader.
+    gate.entered.reset();
+    gate.release.reset();
+    var proven = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = proven.cancel(io) catch {};
+    defer gate.release.set(io);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    gate.offline.store(true, .release);
+    var queued = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = queued.cancel(io) catch {};
+    const queued_start = std.Io.Clock.now(.awake, io);
+    while (peer.read_probes.registered.load(.seq_cst) < 7) {
+        if (queued_start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.ReadNotQueued;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    gate.release.set(io);
+    try std.testing.expectEqual(0, try proven.await(io));
+    try std.testing.expectError(error.QuorumUnavailable, queued.await(io));
+    try std.testing.expectEqual(6, peer.read_probes.rounds);
 }
 
 test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {

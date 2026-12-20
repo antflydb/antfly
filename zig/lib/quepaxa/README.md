@@ -595,8 +595,8 @@ Groups provisioned with `QuePaxaCheckpointedApply.openWithResults` sync a checks
 
 Within an epoch, `QuePaxaPeer.readBarrier` obtains fresh responses from a majority. Each recorder reports the highest slot for which it has a durable vote or decision, including slots above a gap. WAL replay reconstructs this number before the recorder answers. A probe carries a random 256-bit challenge, and the response authenticates the exact request. The largest reported index covers every pre-read decision because each decision's voting majority intersects the read majority. A local commit index alone can lag an acknowledged write when its proposer crashes before announcement.
 
-The hosted metadata catalog batches readers that are waiting when a voter
-starts its next quorum probe. The voter closes the batch before generating
+The hosted metadata catalog and data shards batch readers waiting when
+a voter starts its next quorum probe. The voter closes the batch before generating
 the nonce. Readers arriving during the exchange need a later probe, even
 if the current one succeeds. Each caller retains its own repair budget and
 snapshot capture. A failed quorum supplies no read authority. Cancellation

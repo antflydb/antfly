@@ -469,6 +469,9 @@ pub const Host = struct {
             .peer_resolver = self.endpoints.resolver(),
             .max_frame_bytes = peer_frame_bytes,
             .request_timeout_ms = 1000,
+            // Only readers queued before a fresh probe share its upper bound.
+            // Each still repairs and captures its own application snapshot.
+            .batch_read_probes = true,
             .decoder_version = table.decoder_version,
         };
     }
