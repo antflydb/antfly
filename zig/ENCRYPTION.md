@@ -10481,7 +10481,16 @@ successor roster. Ten historical copies blocked retirement, including
 the retired session directory. After rewrapping retained copies and
 replaying the sealed archives (four for the outage and five for the drain),
 both inventories reported zero remaining dependencies on the previous
-wrapping keys. The counts below
+wrapping keys.
+
+The document and indexed relational drills also replaced a voter, split
+the successor shard, then restarted a metadata quorum and a data quorum.
+Registration inherited the split's decoder 357 floor. Both ranges recovered
+and accepted reads. In separate runs, three consecutive replacements moved
+a plaintext roster to encrypted storage using full relational history or
+compacted document history. Both runs authenticated 18 live envelopes,
+replayed the original receipt and committed a fresh write without the old
+voters. These plaintext fixtures used current binaries. The counts below
 from earlier builds predate session-directory coverage.
 
 Stripped Debug CLI `50092dc24119` passed five-voter live-drain and

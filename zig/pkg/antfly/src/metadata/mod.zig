@@ -20,6 +20,7 @@ pub const runtime = @import("runtime.zig");
 pub const api = @import("api.zig");
 pub const authority = @import("authority.zig");
 pub const agent_placement = @import("agent_placement.zig");
+pub const NodeRegistration = @import("node_operations.zig").Registration;
 pub const QuePaxaPlacementGenesis = @import("initial_placement.zig").Genesis;
 pub const QuePaxaReplicaAdmissionRequest = @import("initial_placement.zig").AdmissionRequest;
 pub const QuePaxaReplicaAdmission = @import("initial_placement.zig").Admission;

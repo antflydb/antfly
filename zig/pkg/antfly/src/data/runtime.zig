@@ -18079,7 +18079,7 @@ pub const DataServer = struct {
         self.deferMetadataBootstrapRetry();
     }
 
-    fn metadataBootstrapRetryAttemptsForTest(self: *DataServer) u32 {
+    fn metadataBootstrapRetryAttempts(self: *DataServer) u32 {
         lockAtomic(&self.metadata_bootstrap_retry_mutex);
         defer self.metadata_bootstrap_retry_mutex.unlock();
         return self.metadata_bootstrap_retry_attempts;
@@ -35145,6 +35145,19 @@ pub const DataServer = struct {
         const remote_metadata = self.remote_metadata orelse return;
         const registration = self.store_registration orelse return;
         self.store_root_last_probe_at_ms.store(self.backgroundMonotonicMs(), .release);
+        var stage: RegistrationStage = .readiness;
+        self.registerConfiguredStore(remote_metadata, registration, &stage) catch |err| {
+            const retries = self.metadataBootstrapRetryAttempts();
+            if (retries == 0 or std.math.isPowerOfTwo(retries)) {
+                std.log.warn("store registration deferred store={d} stage={s} retries={d} err={s}", .{ registration.store_id, @tagName(stage), retries, @errorName(err) });
+            }
+            return err;
+        };
+    }
+
+    const RegistrationStage = enum { readiness, snapshot, identity, register, confirm };
+
+    fn registerConfiguredStore(self: *DataServer, remote_metadata: *RemoteMetadataSource, registration: StoreRegistrationConfig, stage: *RegistrationStage) !void {
         const activated_version = try remote_metadata.storeRootActivatedVersion();
         const root_ready = activated_version != 0;
         // Store identity must be able to bootstrap before a newly introduced
@@ -35155,6 +35168,7 @@ pub const DataServer = struct {
         // Key enrollment is immutable for a physical root. Read the prior
         // registration linearly, rather than trusting a cached status page:
         // an old leader may acknowledge a JSON key it does not understand.
+        stage.* = .snapshot;
         var protocol_snapshot = (try RemoteMetadataSource.remoteLinearizableSnapshot(remote_metadata, .{})) orelse
             return error.StoreRootSigningIdentityUnconfirmed;
         defer freeAdminSnapshotOwned(self.alloc, &protocol_snapshot);
@@ -35162,6 +35176,7 @@ pub const DataServer = struct {
         const previous_store = for (protocol_snapshot.stores) |store| {
             if (store.store_id == registration.store_id) break store;
         } else null;
+        stage.* = .identity;
         const reader_enrolled = if (previous_store) |store| store.schema_reader.known() else false;
         const schema_reader = try schemaReaderCapabilityForReadiness(try remote_metadata.schemaReaderReadiness(), previous_store);
         const previously_enrolled = if (previous_store) |store|
@@ -35221,6 +35236,7 @@ pub const DataServer = struct {
             .failure_domain = registration.failure_domain,
             .live = true,
         };
+        stage.* = .register;
         var registration_uncertain = false;
         while (true) {
             remote_metadata.registerNode(record) catch |err| switch (err) {
@@ -35249,6 +35265,7 @@ pub const DataServer = struct {
             };
             break;
         }
+        stage.* = .confirm;
         var snapshot = (try RemoteMetadataSource.remoteLinearizableSnapshot(remote_metadata, .{})) orelse
             return if (registration_uncertain) error.StoreRegistrationNotVisible else error.StoreRootIdentityUnconfirmed;
         defer freeAdminSnapshotOwned(self.alloc, &snapshot);
@@ -75355,7 +75372,7 @@ fn implementationTests() type {
             // A transient election failure must preserve the publication and yield,
             // even when the borrowed clock is far beyond host uptime.
             try RuntimeRound.run(&server, &vopr_io);
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             try std.testing.expect(server.store_status_dirty.load(.acquire));
             try std.testing.expect(server.embedding_activity_status_dirty.load(.acquire));
             const retry_at_ms = server.nextMetadataBootstrapRetryAtMsForTest();
@@ -75365,14 +75382,14 @@ fn implementationTests() type {
             server.setRemoteMetadataFetchErrorForTest(error.MetadataIncarnationMismatch);
             vopr_io.monotonic_ns = @as(i96, retry_at_ms - 1) * std.time.ns_per_ms;
             try RuntimeRound.run(&server, &vopr_io);
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             vopr_io.monotonic_ns += std.time.ns_per_ms;
             try std.testing.expectError(error.MetadataIncarnationMismatch, RuntimeRound.run(&server, &vopr_io));
             try std.testing.expect(server.store_status_dirty.load(.acquire));
 
             server.setRemoteMetadataFetchErrorForTest(error.NotLeader);
             try RuntimeRound.run(&server, &vopr_io);
-            try std.testing.expectEqual(@as(u32, 2), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 2), server.metadataBootstrapRetryAttempts());
             try std.testing.expectEqual(@as(usize, 0), metadata_transport.reports);
 
             // Once authority recovers, publish through the real collector and HTTP
@@ -75396,7 +75413,7 @@ fn implementationTests() type {
             metadata_transport.dirty_on_report = &server;
             try RuntimeRound.run(&server, &vopr_io);
             try std.testing.expectEqual(@as(usize, 1), metadata_transport.reports);
-            try std.testing.expectEqual(@as(u32, 0), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 0), server.metadataBootstrapRetryAttempts());
             try std.testing.expectEqual(@as(u64, 0), server.nextMetadataBootstrapRetryAtMsForTest());
             // A newer observation arrives while the report is in flight.
             // Its wake must survive acknowledgement of the captured report.
@@ -75415,7 +75432,7 @@ fn implementationTests() type {
                 const started = server.backgroundMonotonicMs();
                 const acknowledged = server.last_store_status_report_at_ms.load(.acquire);
                 try RuntimeRound.run(&server, &vopr_io);
-                try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+                try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
                 try std.testing.expect(server.nextMetadataBootstrapRetryAtMsForTest() >= started + metadata_bootstrap_retry_base_ms);
                 try std.testing.expect(server.store_status_dirty.load(.acquire));
                 try RuntimeRound.run(&server, &vopr_io);
@@ -75433,7 +75450,7 @@ fn implementationTests() type {
             // seam. Inject the failure at that actual boundary.
             metadata_transport.delayed_error = error.NotLeader;
             try RuntimeRound.run(&server, &vopr_io);
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             metadata_transport.delayed_error = error.MetadataIncarnationMismatch;
             try RuntimeRound.run(&server, &vopr_io);
             vopr_io.monotonic_ns = @as(i96, server.nextMetadataBootstrapRetryAtMsForTest()) * std.time.ns_per_ms;
@@ -75460,7 +75477,7 @@ fn implementationTests() type {
                     const failed_at_ms = server.backgroundMonotonicMs();
                     try std.testing.expectEqual(started_at_ms + 2000 * attempt_count, failed_at_ms);
                     try std.testing.expectEqual(requests_before + attempt_count, metadata_transport.requests);
-                    try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+                    try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
                     const delayed_retry_at_ms = server.nextMetadataBootstrapRetryAtMsForTest();
                     try std.testing.expect(delayed_retry_at_ms >= failed_at_ms + metadata_bootstrap_retry_base_ms);
                     try std.testing.expect(delayed_retry_at_ms <= failed_at_ms + metadata_bootstrap_retry_base_ms + metadata_bootstrap_retry_jitter_ms);
@@ -75476,7 +75493,7 @@ fn implementationTests() type {
                     vopr_io.monotonic_ns += std.time.ns_per_ms;
                     try std.testing.expectError(error.MetadataIncarnationMismatch, RuntimeRound.run(&server, &vopr_io));
                     try std.testing.expectEqual(requests_before + attempt_count + 1, metadata_transport.requests);
-                    try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+                    try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
                     try std.testing.expectEqual(delayed_retry_at_ms, server.nextMetadataBootstrapRetryAtMsForTest());
                 }
             }
@@ -75511,7 +75528,7 @@ fn implementationTests() type {
             try RuntimeRound.run(&server, &vopr_io);
             try std.testing.expectEqual(stalled_at_ns + 2 * std.time.ns_per_s, vopr_io.monotonic_ns);
             try std.testing.expect(server.store_status_dirty.load(.acquire));
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             metadata_transport.stall_report = false;
             metadata_transport.stall_uri = "http://stalled.test";
             for ([_]bool{ true, false }) |stall_head| {
@@ -80147,7 +80164,7 @@ fn implementationTests() type {
             try server.runRound();
             try std.testing.expectEqual(@as(usize, 0), metadata_transport.requests);
 
-            try std.testing.expectEqual(@as(u32, 0), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 0), server.metadataBootstrapRetryAttempts());
             try std.testing.expectEqual(@as(usize, 0), server.provision_ticks);
             try std.testing.expect(server.provisioned_root_refresh_dirty.load(.acquire));
             try std.testing.expectEqual(@as(u64, 0), server.provisioned_root_refresh_started.load(.monotonic));
@@ -80223,7 +80240,7 @@ fn implementationTests() type {
             try server.runRound();
             try std.testing.expectEqual(@as(usize, 0), metadata_transport.requests);
 
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             try std.testing.expect(server.nextMetadataBootstrapRetryAtMsForTest() != 0);
             try std.testing.expect(server.provisioned_root_refresh_dirty.load(.acquire));
             try std.testing.expectEqual(@as(usize, 0), server.provision_ticks);
@@ -80236,7 +80253,7 @@ fn implementationTests() type {
             try server.runRound();
             try std.testing.expectEqual(@as(usize, 0), metadata_transport.requests);
 
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             try std.testing.expectEqual(next_retry_at_ms, server.nextMetadataBootstrapRetryAtMsForTest());
             try std.testing.expectEqual(last_head_check_at_ms, server.last_provision_head_check_at_ms);
             try std.testing.expectEqual(@as(usize, 3), server.provision_ticks);
@@ -80310,7 +80327,7 @@ fn implementationTests() type {
             server.runProvisionedRootRefresh();
 
             try std.testing.expectEqual(@as(u64, 1), server.provisioned_root_refresh_failed.load(.monotonic));
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             try std.testing.expect(server.nextMetadataBootstrapRetryAtMsForTest() != 0);
             try std.testing.expect(server.provisioned_root_refresh_dirty.load(.acquire));
 
@@ -80324,7 +80341,7 @@ fn implementationTests() type {
             try server.runRound();
             try std.testing.expectEqual(@as(usize, 0), metadata_transport.requests);
 
-            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttemptsForTest());
+            try std.testing.expectEqual(@as(u32, 1), server.metadataBootstrapRetryAttempts());
             try std.testing.expectEqual(next_retry_at_ms, server.nextMetadataBootstrapRetryAtMsForTest());
             try std.testing.expectEqual(@as(usize, 3), server.provision_ticks);
             vopr_io.monotonic_ns = @as(i96, next_retry_at_ms - 1) * std.time.ns_per_ms;

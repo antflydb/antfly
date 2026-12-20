@@ -459,10 +459,10 @@ fn AdapterFor(comptime Group: type) type {
 
             fn ensureDecoderActivation(self: *@This(), required_version: u16) !u16 {
                 try self.request.ensureActive();
-                // Graph and hybrid enrollment may activate their own decoder.
-                // The voter checks every live member before publication.
-                if (required_version != Catalog.graph_topology_version and required_version != ProofPolicy.sql_binding.version() and
-                    required_version != ProofPolicy.native_initial_child.version() and required_version != topology_protocol.lost_initial_child_version and required_version != topology_protocol.remote_parent_loss_version and required_version != topology_protocol.parent_boot_loss_version)
+                // The registration floor can include the catalog's active
+                // proof decoder. Validate the command itself against the
+                // ordinary topology ceiling separately in registerNode.
+                if (required_version != Catalog.graph_topology_version and !Catalog.isProofDecoder(required_version))
                     _ = try self.ensureTableTopologyProtocolReadyWithContext(self.request, required_version);
                 const cut = self.cut orelse return error.MetadataSnapshotUnavailable;
                 const current = try self.group.store.topologyActivation(cut.group);

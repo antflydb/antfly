@@ -904,6 +904,29 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
     try std.testing.expectEqual(metadata.TransitionPhase.finalized, splits[0].phase);
     try std.testing.expect((try recovered.nextActiveSplitTransition(temp, group, 0)) == null);
 
+    // The split raised the durable proof floor. A fresh reporter must
+    // still be able to register on a cold quorum without the third peer.
+    const registration = metadata.quepaxa_catalog_http.nodeRegistrationBackend(&survivor);
+    for ([_]u64{ 1, 2 }) |reporter| {
+        var renewal: metadata.NodeRegistration = .{
+            .node = .{ .node_id = 777, .role = "data" },
+            .store = .{
+                .node_id = 777,
+                .store_id = 777,
+                .role = "data",
+                .reporter_incarnation = reporter,
+                .replica_root_incarnation = 123,
+                .replica_root_public_key = @splat(1),
+                .api_url = "http://data.local:10001",
+                .raft_url = "http://data.local:10000",
+                .live = true,
+            },
+        };
+        try registration.register(temp, .{}, &renewal);
+        const registered = (try recovered.readStore(temp, group, 777, false)).?;
+        try std.testing.expectEqual(reporter, registered.reporter_incarnation);
+    }
+
     const query: metadata.QuePaxaReplicaAdmissionRequest = .{
         .group_id = destination,
         .node_id = fixture.members[0],

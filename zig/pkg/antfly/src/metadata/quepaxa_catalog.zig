@@ -50,11 +50,24 @@ pub fn restoreTopologyDecoderVersion(version: u16) ?u16 {
     };
 }
 
-/// A durable SQL proof floor does not enable additional restore commands.
+/// Registration inherits the durable proof floor even when its own
+/// command needs an older decoder. These versions do not expand DDL or
+/// restore admission.
+pub fn isProofDecoder(version: u16) bool {
+    return switch (version) {
+        ProofPolicy.sql_binding.version(),
+        ProofPolicy.native_initial_child.version(),
+        topology_protocol.lost_initial_child_version,
+        topology_protocol.remote_parent_loss_version,
+        topology_protocol.parent_boot_loss_version,
+        topology_protocol.consensus_proof_version,
+        => true,
+        else => false,
+    };
+}
+
 pub fn catalogDecoderVersion(version: u16) ?u16 {
-    if (version == topology_protocol.consensus_proof_version or
-        version == ProofPolicy.sql_binding.version() or version == ProofPolicy.native_initial_child.version() or
-        version == topology_protocol.lost_initial_child_version or version == topology_protocol.remote_parent_loss_version or version == topology_protocol.parent_boot_loss_version) return version;
+    if (isProofDecoder(version)) return version;
     return restoreTopologyDecoderVersion(version);
 }
 
@@ -67,7 +80,8 @@ test "QuePaxa restore topology admits audience bindings with an explicit voter d
     try std.testing.expectEqual(@as(?u16, topology_protocol.sql_binding_pq_version), catalogDecoderVersion(topology_protocol.sql_binding_pq_version));
     try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(topology_protocol.sql_binding_pq_version));
     try std.testing.expectEqual(@as(?u16, null), catalogDecoderVersion(topology_protocol.initial_fk_retirement_pq_version));
-    for ([_]u16{ topology_protocol.native_initial_child_version, topology_protocol.lost_initial_child_version, topology_protocol.remote_parent_loss_version, topology_protocol.parent_boot_loss_version }) |version| {
+    for ([_]u16{ topology_protocol.native_initial_child_version, topology_protocol.lost_initial_child_version, topology_protocol.remote_parent_loss_version, topology_protocol.parent_boot_loss_version, topology_protocol.consensus_proof_version }) |version| {
+        try std.testing.expect(isProofDecoder(version));
         try std.testing.expectEqual(@as(?u16, version), catalogDecoderVersion(version));
         try std.testing.expectEqual(@as(?u16, null), restoreTopologyDecoderVersion(version));
     }
