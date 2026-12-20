@@ -1608,6 +1608,9 @@ pub const IndexManager = struct {
     full_text_pending_bytes_accounted: u64 = 0,
     text_indexes: std.ArrayListUnmanaged(TextIndex),
     text_merge_scheduler: TextMergeScheduler,
+    // Private rebuilds have no producer runtime. Leave room for the live
+    // owner's largest admitted publication when handing a generation over.
+    text_repair_segment_limit: usize = std.math.maxInt(usize),
     dense_indexes: std.ArrayListUnmanaged(DenseIndex),
     retired_lsm_owner_stats: std.ArrayListUnmanaged(LsmOwnerStats) = .empty,
     retired_lsm_owner_overflow_stats: [2]lsm_backend_mod.Backend.MaintenanceStats = .{ .{}, .{} },
@@ -23334,6 +23337,15 @@ pub const IndexManager = struct {
                 if (batch_last_doc_key) |old| self.alloc.free(old);
                 batch_last_doc_key = null;
             }
+            // The private owner has no background worker. Pay down fan-out
+            // between durable pages, after releasing the page's source buffers.
+            // Keep the cursor independent of merging and poll the slice budget
+            // after at most one bounded task, even when resuming an old build.
+            if (resumable and entry.persistent.snapshot().segments.len > @min(text_backfill_compact_segment_threshold, self.text_repair_segment_limit)) {
+                try checkRepairCancelled(cancel_check);
+                if (capacity_check) |admission| try admission.boundary();
+                _ = try self.mergePrivateTextPage(entry);
+            }
             if (!reached_end) if (yield_check) |check| {
                 if (check.requested()) {
                     try entry.persistent.sync(true);
@@ -23343,8 +23355,7 @@ pub const IndexManager = struct {
             };
         }
 
-        // Cooperative builds leave merging to the normal bounded text merge
-        // scheduler instead of adding a whole-index compaction to their tail.
+        // Leave ordinary tier optimization to the live merge worker.
         if (flushed_batches > 0 and !resumable) try self.compactTextIndex(&entry.persistent, activeTextMergePolicy());
         if (!saw_visible_doc or flushed_batches > 0) try rebuild_state.clearWithIo(self.checkpointIo());
         if (flushed_batches > 0) try entry.persistent.checkpointLsmWalAfterDurableBoundary();
@@ -27413,8 +27424,71 @@ pub const IndexManager = struct {
         if (self.textIndexEntry(task.index_name)) |entry| entry.detachMergeDeletionState(task.deletion_state);
     }
 
+    // Called only by the owner of an unpublished repair generation. The
+    // ordinary scheduler must keep refusing backfill_active: it cannot know
+    // whether the rebuild page and its durable cursor have committed.
+    fn mergePrivateTextPage(self: *IndexManager, entry: *TextIndex) !bool {
+        const before = entry.persistent.snapshot().segments.len;
+        std.debug.assert(before >= 2);
+        var task = (self.planTextMergeTaskForEntry(entry, true) catch |err| switch (err) {
+            error.ResourceBudgetExceeded => {
+                self.text_merge_scheduler.deferred_for_pressure += 1;
+                return false;
+            },
+            else => return err,
+        }) orelse return false;
+        defer task.deinit(self.alloc);
+        errdefer self.cancelTextMergeTask(&task);
+        var result = executeTextMergeTask(self.alloc, &task) catch |err| switch (err) {
+            error.ResourceBudgetExceeded => {
+                self.noteTextMergeResourceBudgetExceeded(&task);
+                return false;
+            },
+            else => return err,
+        };
+        defer result.deinit(self.alloc);
+        while (true) {
+            const applied = self.finishTextMergeTask(&task, &result) catch |err| switch (err) {
+                error.TextMergePublicationLookupRequired => {
+                    try prepareTextMergeTaskPublicationLookup(&task, &result);
+                    continue;
+                },
+                else => return err,
+            };
+            return applied and entry.persistent.snapshot().segments.len < before;
+        }
+    }
+
+    pub const TextRepairHandoff = enum { ready, progressed, deferred };
+
+    /// Cover pre-upgrade candidates and new segments produced by catch-up.
+    /// This runs before taking any live catalog or writer fence. A paused
+    /// candidate resumes from its last durable segment list.
+    pub fn prepareTextRepairHandoff(self: *IndexManager, name: []const u8, options: types.ArtifactRepairRunOptions) !TextRepairHandoff {
+        const entry = self.textIndexEntry(name) orelse return error.IndexNotFound;
+        const initial = entry.persistent.snapshot().segments.len;
+        if (initial <= self.text_repair_segment_limit) return .ready;
+        while (entry.persistent.snapshot().segments.len > self.text_repair_segment_limit) {
+            try checkRepairCancelled(options.cancel_check);
+            if (options.capacity_check) |admission| try admission.boundary();
+            if (!try self.mergePrivateTextPage(entry)) {
+                if (entry.persistent.snapshot().segments.len == initial) return .deferred;
+                break;
+            }
+            if (options.yield_check) |check| {
+                if (check.requested()) break;
+            }
+        }
+        try entry.persistent.sync(true);
+        return if (entry.persistent.snapshot().segments.len <= self.text_repair_segment_limit) .ready else .progressed;
+    }
+
     fn beginTextMergeTaskForEntry(self: *IndexManager, entry: *TextIndex) !?TextMergeTask {
         if (entry.backfill_active.load(.acquire) != 0) return error.IndexApplyBusy;
+        return self.planTextMergeTaskForEntry(entry, false);
+    }
+
+    fn planTextMergeTaskForEntry(self: *IndexManager, entry: *TextIndex, rebuilding: bool) !?TextMergeTask {
         // Full-text replay holds this mutex while changing the shared deletion
         // bitmap. Keep planning and cloning in one short critical section so a
         // task can never observe RoaringBitmap.add() between its key and
@@ -27429,7 +27503,7 @@ pub const IndexManager = struct {
         const snap = entry.persistent.acquireSnapshot();
         defer snap.release();
         if (snap.segments.len < 2) return null;
-        const pressure = snap.segments.len >= text_backfill_compact_segment_threshold;
+        const pressure = rebuilding or snap.segments.len >= text_backfill_compact_segment_threshold;
         // Recheck before touching deletion maps or reserving buffers.
         // Preserve the pending bit and let a producer at its cap run.
         // Even a continuously busy device must not starve consolidation.
@@ -27459,7 +27533,8 @@ pub const IndexManager = struct {
         }
         if (infos.items.len < 2) return null;
 
-        const policy = activeTextMergePolicy();
+        var policy = activeTextMergePolicy();
+        if (rebuilding) policy.max_segments_per_tier = @intCast(@min(policy.max_segments_per_tier, self.text_repair_segment_limit));
         const planned = (try policy.plan(self.alloc, infos.items)) orelse blk: {
             // The tiered policy found nothing to merge (for example every
             // eligible segment floors to the same effective size under

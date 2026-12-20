@@ -19061,6 +19061,13 @@ pub const DB = struct {
         // Repair candidates share the table's immutable source owner too.
         // Otherwise their native base build silently recreates payload copies.
         shadow_manager.source_payload_store = self.core.index_manager.source_payload_store;
+        if (cfg.kind == .full_text) if (self.text_merge_runtime) |runtime| {
+            const high = runtime.config.max_pending_segments;
+            if (high != 0) {
+                const headroom = runtime.producerSegmentReservationLimit();
+                shadow_manager.text_repair_segment_limit = @intCast(@min(shadow_manager.text_repair_segment_limit, @max(1, high -| headroom)));
+            }
+        };
         shadow_manager.setSchemaRegistry(self.core.schema_registry);
         shadow_manager.setIo(self.backend_runtime.io());
         shadow_manager.setAppliedSequenceCheckpointPath(shadow_checkpoint_path);
@@ -19503,6 +19510,19 @@ pub const DB = struct {
         )) {
             return error.RepairActivationBudgetExhausted;
         }
+        // Never publish a private backlog to the live producer gate. Existing
+        // readers and writers can continue while the candidate pays it down.
+        if (cfg.kind == .full_text) switch (try shadow_manager.prepareTextRepairHandoff(cfg.name, effective_options)) {
+            .ready => {},
+            .progressed => return .{ .checkpoint_advanced = true, .reprocessed = reprocessed_this_pass, .yielded = true },
+            .deferred => {
+                // A busy merge budget is neither a failed build nor evidence
+                // of progress. Retain the candidate without a hot retry loop.
+                if (durable_repair_id == null) return error.ResourceBudgetExceeded;
+                yield_progress.yielded = true;
+                return yield_progress.*;
+            },
+        };
         // Flatten outside the reader/apply pause. Final fenced replay below is
         // deliberately allowed to remain as a small committed WAL tail: a
         // whole-corpus rewrite inside the activation budget would make repair
@@ -19626,6 +19646,10 @@ pub const DB = struct {
         std.debug.assert(!activation_catch_up.yielded);
         const reached_target = activation_catch_up.applied_sequence;
         if (reached_target < final_target) return error.ShadowIndexCatchUpIncomplete;
+        // Final fenced replay may add segments. Re-enter preparation rather
+        // than merging under the activation barrier.
+        if (cfg.kind == .full_text and shadow_manager.textActiveSegmentCountSnapshot(cfg.name) > shadow_manager.text_repair_segment_limit)
+            return error.RepairActivationBudgetExhausted;
         // Catch-up cannot repair a write which never entered the replay log.
         // Recheck the original snapshot's persisted source guard under the
         // activation writer fence, before publishing any candidate pointer.
@@ -121180,6 +121204,136 @@ test "index repair resumes promptly only for runnable material progress" {
     for ([_]DB.IndexRepairWake{ .parked, .empty, .{ .at_realtime_ms = 2300 } }) |wake| {
         try std.testing.expect(!(Result{ .checkpoint_advanced = true, .wake = wake }).runnableContinuation());
     }
+}
+
+test "db cooperative text repair bounds publication debt before first full index update" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("cooperative-text-pressure");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    index_manager_mod.test_text_backfill_batch_size = 1;
+    defer index_manager_mod.test_text_backfill_batch_size = null;
+    var keys: [72][8]u8 = undefined;
+    var writes: [keys.len]types.BatchWrite = undefined;
+    for (&writes, &keys, 0..) |*w, *buf, i| {
+        w.* = .{ .key = try std.fmt.bufPrint(buf, "d{d:0>3}", .{i}), .value = "{\"body\":\"original\"}" };
+    }
+    try db.batch(.{ .writes = &writes, .sync_level = .write });
+    const cfg: types.IndexConfig = .{ .name = "full_text_index_v1", .kind = .full_text, .config_json = "{}" };
+    const repair_id = (try db.admitManagedFullTextIndex(cfg)).?;
+    const Yield = struct {
+        fn requested(ptr: *anyopaque) bool {
+            const pages: *usize = @ptrCast(@alignCast(ptr));
+            pages.* += 1;
+            return pages.* % 12 == 0;
+        }
+    };
+    var pages: usize = 0;
+    var opts = repair_completion_test_options;
+    opts.yield_check = .{ .ptr = &pages, .is_requested = Yield.requested };
+    for (0..32) |_| {
+        const step = try db.advanceIndexRepairIntent(alloc, repair_id, opts);
+        try std.testing.expect(!step.terminal);
+        if (step.repaired) break;
+    } else return error.TestUnexpectedResult;
+    // No worker can hide debt between activation and the first producer.
+    const config = text_merge_runtime_mod.Config{ .enabled = true };
+    const resources = db.core.batchExecutionResources();
+    const active = resources.index_manager.textActiveSegmentCountSnapshot(cfg.name);
+    try std.testing.expect(active > 0);
+    try std.testing.expectEqual(@as(u64, 0), active -| config.resume_pending_segments);
+    var runtime = try text_merge_runtime_mod.TextMergeRuntime.init(
+        alloc,
+        resources.index_manager,
+        resources.apply_mutex,
+        db.backend_runtime,
+        config,
+    );
+    defer runtime.deinit();
+    {
+        resources.apply_mutex.lockExclusive();
+        defer resources.apply_mutex.unlockExclusive();
+        var permit = try runtime.acquireProducerPermitAssumeApply(cfg.name, runtime.producerSegmentReservationLimit(), 1);
+        permit.release();
+    }
+    try db.batch(.{
+        .writes = &.{.{ .key = "d000", .value = "{\"body\":\"changed\"}" }},
+        .deletes = &.{"d001"},
+        .sync_level = .full_index,
+    });
+    var remaining = try db.search(alloc, .{ .index_name = cfg.name, .limit = keys.len, .full_text = .{ .match = .{ .field = "body", .text = "original" } } });
+    defer remaining.deinit();
+    try std.testing.expectEqual(@as(u32, 70), remaining.total_hits);
+    var hits = try db.search(alloc, .{ .index_name = cfg.name, .full_text = .{ .match = .{ .field = "body", .text = "changed" } } });
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(u32, 1), hits.total_hits);
+}
+
+test "db cooperative text repair drains a legacy candidate in cancellable steps across reopen" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("text-repair-handoff");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const opts = OpenOptions{
+        .open_mode = .writer_no_replay,
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .ttl_cleanup = .{ .enabled = false },
+    };
+    const name = "ft_legacy";
+    const Stop = struct {
+        fn requested(_: *anyopaque) bool {
+            return true;
+        }
+    };
+    var token: u8 = 0;
+    var interrupted_count: u64 = 0;
+    {
+        // A worker-free owner with the same small segments an older build
+        // can leave at its durable snapshot boundary.
+        var db = try DB.open(alloc, std.mem.span(path), opts);
+        defer db.close();
+        try db.addIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+        const manager = db.core.index_manager;
+        for (0..64) |i| {
+            var buf: [16]u8 = undefined;
+            const id = try std.fmt.bufPrint(&buf, "row{d}", .{i});
+            _ = try manager.indexTextKernelDocuments(name, &.{.{
+                .id = id,
+                .stored_data = "{\"body\":\"original\"}",
+                .text_fields = &.{.{ .field_name = "body", .text = "original" }},
+                .doc_ordinal = @intCast(i + 1),
+            }});
+        }
+        manager.text_repair_segment_limit = 4;
+        var repair = repair_completion_test_options;
+        repair.cancel_check = .{ .ptr = &token, .is_requested = Stop.requested };
+        try std.testing.expectError(error.Canceled, manager.prepareTextRepairHandoff(name, repair));
+        try std.testing.expectEqual(@as(u64, 64), manager.textActiveSegmentCountSnapshot(name));
+        repair.cancel_check = null;
+        repair.yield_check = .{ .ptr = &token, .is_requested = Stop.requested };
+        const handoff = try manager.prepareTextRepairHandoff(name, repair);
+        interrupted_count = manager.textActiveSegmentCountSnapshot(name);
+        try std.testing.expect(interrupted_count < 64);
+        try std.testing.expectEqual(interrupted_count <= 4, handoff == .ready);
+    }
+    var db = try DB.open(alloc, std.mem.span(path), opts);
+    defer db.close();
+    const manager = db.core.index_manager;
+    try std.testing.expectEqual(interrupted_count, manager.textActiveSegmentCountSnapshot(name));
+    manager.text_repair_segment_limit = 4;
+    try std.testing.expect(try manager.prepareTextRepairHandoff(name, repair_completion_test_options) == .ready);
+    try std.testing.expect(manager.textActiveSegmentCountSnapshot(name) <= 4);
+    try std.testing.expectEqual(@as(u64, 64), manager.textIndex(name).?.snapshot().liveDocCount());
 }
 
 test "db full text repair yields resumes after reopen and catches writes behind its cursor" {
