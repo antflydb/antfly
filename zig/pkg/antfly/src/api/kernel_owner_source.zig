@@ -15723,10 +15723,15 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
     mutable_descriptor.initial_child_bootstrap_json = "not a bootstrap";
     mutable_descriptor.table_storage = .{ .dense_embeddings = .primary_lsm };
     mutable_descriptor.initial_range = .{ .start = "left", .end = "right" };
-    var recovery = try next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, .{
+    // The child publication is an identity proof, unlike the mutable
+    // schema and index hints. Never adopt a malformed child as an ordinary root.
+    const adoption: ProvisionedKernelOwnerSource.ReadControls = .{
         .native_adoption = .{ .host = host, .boot = recovery_boot },
         .allow_deferred_catalog = true,
-    });
+    };
+    try std.testing.expectError(error.InvalidArgument, next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption));
+    mutable_descriptor.initial_child_bootstrap_json = "";
+    var recovery = try next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption);
     const adopted_binding = try recovery.owner().nativeRelationBinding(a, "rows");
     try std.testing.expect(adopted_binding.descriptor.eql(descriptor.sql_persistence.?));
     try std.testing.expectEqual(next_instance, adopted_binding.native_instance);
@@ -19271,11 +19276,21 @@ test "row-policy coupled Source CAPI desired descriptor preserves predecessor un
         ranges: [1]@import("../metadata/table_manager.zig").RangeRecord = .{.{ .table_id = 7, .group_id = group, .range_id = 9, .doc_identity_shard_id = 8, .doc_identity_range_id = 9, .start_key = "", .end_key = null }},
         fn admin(raw: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            return .{ .status = .{ .metadata_group_id = 1, .metrics = .{} }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
+            return .{ .status = .{ .metadata_group_id = 1, .metadata_incarnation = "61616161616161616161616161616161".*, .metrics = .{} }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
         }
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+        fn capture(ptr: *anyopaque, _: []const u8, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return table_catalog.TestAdminRoutingAdapter(admin, free).routingSnapshot(ptr, deadline);
+        }
         fn catalog(self: *@This()) table_catalog.CatalogSource {
-            return .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = free } };
+            const routing = table_catalog.TestAdminRoutingAdapter(admin, free);
+            return .{ .ptr = self, .vtable = &.{
+                .admin_snapshot = admin,
+                .free_admin_snapshot = free,
+                .table_routing_snapshot = capture,
+                .linearizable_table_routing_snapshot = capture,
+                .free_routing_snapshot = routing.freeRoutingSnapshot,
+            } };
         }
     };
     const a = std.testing.allocator;

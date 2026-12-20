@@ -2345,11 +2345,17 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
         .copy_attempt = .{},
     }, .operation = .{ .admission = .donor } };
     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 2 * std.time.ns_per_s };
+    // New admission requires a serving route. An identity-scoped
+    // inventory read still works on a prepared, empty donor before any
+    // retained history has been enrolled.
+    try std.testing.expectError(error.CatalogRoutingUnavailable, owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context));
+    request.operation = .{ .artifact_catalog = .donor };
+    const Inventory = struct { namespace: [24]u8 };
     const facts = try owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context);
     defer alloc.free(facts);
-    var parsed = try std.json.parseFromSlice(wire.AdmissionFacts, alloc, facts, .{});
+    var parsed = try std.json.parseFromSlice(Inventory, alloc, facts, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(u64, 71), parsed.value.namespace.table_id);
+    try std.testing.expectEqual(request.scope.namespace(), parsed.value.namespace);
     request.scope.fence.namespace.table_id = 72;
     request.scope.receiver_namespace.table_id = 72;
     try std.testing.expectError(error.OnlineSourceScopeChanged, owners.onlineMergeIo(alloc, 7501, "warmup_probe", request, context));
@@ -2359,9 +2365,9 @@ test "cold warmup reopens transient owners without disturbing resident siblings"
     request.scope.receiver_namespace = .{ .table_id = 71, .shard_id = 7501, .range_id = 7501 };
     const cold_facts = try owners.onlineMergeIo(alloc, 7502, "warmup_probe", request, context);
     defer alloc.free(cold_facts);
-    var cold_parsed = try std.json.parseFromSlice(wire.AdmissionFacts, alloc, cold_facts, .{});
+    var cold_parsed = try std.json.parseFromSlice(Inventory, alloc, cold_facts, .{ .ignore_unknown_fields = true });
     defer cold_parsed.deinit();
-    try std.testing.expectEqual(@as(u64, 7502), cold_parsed.value.namespace.shard_id);
+    try std.testing.expectEqual(request.scope.namespace(), cold_parsed.value.namespace);
 }
 
 test "bulk callback ABI retains exact consumer error identity" {
@@ -3110,6 +3116,9 @@ test "provisioned batch lookup scan and query share one opaque live storage owne
         catalog.iface(),
         lease_capture.barrier(),
     );
+    // This fixture publishes local writes without a consensus dispatcher.
+    // A replicated owner must submit extraction replay through ordered apply.
+    owner_source.online_source_authority = .native;
     _ = owner_source.withGroupVisibleRootGeneration(generations.iface());
     _ = owner_source.withRuntimeStatusCache(&snapshot_cache);
     var owner_source_active = true;
