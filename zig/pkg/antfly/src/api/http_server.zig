@@ -3319,11 +3319,23 @@ pub const StatusSource = struct {
     fn makeHttpServiceVTable() VTable {
         var vtable = makeServiceVTable(metadata_service.MetadataHttpService);
         vtable.system_catalog = HttpRoutedCatalog.call;
+        vtable.replace_privacy_definition = replaceRaftPrivacyDefinition;
         vtable.tracks_sql_submission = true;
         vtable.create_table = HttpRoutedTableMutations.createTable;
         vtable.drop_table = HttpRoutedTableMutations.dropTable;
         vtable.drop_table_exact = HttpRoutedTableMutations.dropTableExact;
         return vtable;
+    }
+
+    fn replaceRaftPrivacyDefinition(ptr: *anyopaque, generation: u64, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
+        const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        // Never upgrade a paused scan to the current leadership term. Carry
+        // the same assignment through preflight to the locked proposal.
+        const owner = try svc.acquireCatalogWork(.{});
+        if (owner.generation != generation) return error.NotLeader;
+        const progress_only = try validateTableDefinitionReplacementOnService(svc, expected, replacement);
+        _ = try metadata_service.replaceTableDefinitionGuardedWithContextReceipt(svc, expected, replacement, null, .{ .metadata_work = owner });
+        if (!progress_only) runPostCommitMutationRound(svc, "replace_privacy_definition");
     }
 
     const HttpRoutedCatalog = struct {
@@ -6590,9 +6602,11 @@ pub const ApiHttpServer = struct {
 
     fn signRemoteSubscriptionSnapshot(raw: *anyopaque, a: std.mem.Allocator, expected: SnapshotAttestation.Expected, input: api_operation.RequestContext) !SnapshotAttestation.Proof {
         const self: *ApiHttpServer = @ptrCast(@alignCast(raw));
-        if (!input.setting_admin or
-            (if (self.cfg.subscription_work != null) input.metadata_work == null else !self.permitPublicationCoordinator()))
-            return error.Forbidden;
+        if (!input.setting_admin or input.metadata_work == null) return error.Forbidden;
+        if (self.cfg.subscription_work == null) {
+            var checked = input;
+            if (!self.permitPublicationCoordinator() or !try self.bindPublicationWork(&checked)) return error.Forbidden;
+        }
         try expected.validate();
         if (expected.metadata_group_id != self.cfg.prepared_transaction_group_id) return error.CatalogGenerationChanged;
         const context = try input.platformDeadline();
@@ -6681,14 +6695,20 @@ pub const ApiHttpServer = struct {
         };
     }
 
+    fn bindPublicationWork(self: *ApiHttpServer, context: *api_operation.RequestContext) !bool {
+        const owner = self.cfg.prepared_transaction_leadership orelse return false;
+        return owner.bindMetadataWork(self.cfg.prepared_transaction_group_id, context);
+    }
+
     fn runPublicationCaptureOnce(self: *ApiHttpServer) !void {
         if (!self.permitPublicationCoordinator()) return;
         const driver: PublicationCaptureWorker.Driver = .{ .ptr = self, .execute = routedPublicationCapture, .collect = routedPublicationCollection };
         const io = self.embedding_provider_runtime.io;
         if (!self.publication_capture_mutex.tryLock()) return;
         defer self.publication_capture_mutex.unlock(io);
-        const context = self.publicationCoordinatorContext();
+        var context = self.publicationCoordinatorContext();
         if (self.cfg.deployment_mode != .standalone) {
+            if (!try self.bindPublicationWork(&context)) return;
             self.publication_collection_turn = !self.publication_collection_turn;
             if (self.publication_collection_turn and try PublicationCaptureWorker.stepCollection(self.alloc, self.source, driver, &self.publication_collection_after, context))
                 return;
@@ -6707,13 +6727,26 @@ pub const ApiHttpServer = struct {
         }
     }
 
-    fn subscriptionContext(self: *ApiHttpServer, work: ?api_operation.GroupWorkToken) api_operation.RequestContext {
-        const token = work orelse return self.publicationCoordinatorContext();
-        return .{
-            .setting_admin = true,
-            .metadata_work = token,
-            .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
-        };
+    // Hold publication_capture_mutex. A new term on the same node must
+    // acquire a fresh capture lease and restart discovery from durable state.
+    fn setSubscriptionWork(self: *ApiHttpServer, work: ?api_operation.GroupWorkToken) void {
+        if (std.meta.eql(self.subscription_catalog_work, work)) return;
+        if (self.subscription_capture) |capture| capture.deinit();
+        self.subscription_capture = null;
+        self.subscription_capture_worker = @splat(0);
+        self.subscription_initial_after = null;
+        self.subscription_apply_after = null;
+        self.subscription_wal_after = null;
+        self.subscription_catalog_work = work;
+    }
+
+    fn subscriptionContext(self: *ApiHttpServer, token: api_operation.GroupWorkToken) api_operation.RequestContext {
+        var context: api_operation.RequestContext = if (self.cfg.subscription_work == null)
+            self.publicationCoordinatorContext()
+        else
+            .{ .setting_admin = true, .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s };
+        context.metadata_work = token;
+        return context;
     }
 
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
@@ -6728,20 +6761,14 @@ pub const ApiHttpServer = struct {
         const protocol = @import("../metadata/topology_protocol.zig");
         if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and (self.cfg.subscription_work != null or self.permitPublicationCoordinator())) {
             const io = self.embedding_provider_runtime.io;
-            if (self.publication_capture_mutex.tryLock()) {
+            if (self.publication_capture_mutex.tryLock()) subscription: {
                 defer self.publication_capture_mutex.unlock(io);
-                const work: ?api_operation.GroupWorkToken = if (self.cfg.subscription_work) |source| try source.capture(source.ptr) else null;
-                if (self.cfg.subscription_work != null) {
-                    if (!std.meta.eql(self.subscription_catalog_work, work)) {
-                        if (self.subscription_capture) |capture| capture.deinit();
-                        self.subscription_capture = null;
-                        self.subscription_initial_after = null;
-                        self.subscription_apply_after = null;
-                        self.subscription_wal_after = null;
-                        self.subscription_catalog_work = work;
-                    }
-                    if (work == null) return;
-                }
+                const captured = if (self.cfg.subscription_work) |source| try source.capture(source.ptr) else blk: {
+                    var context = self.publicationCoordinatorContext();
+                    break :blk if (try self.bindPublicationWork(&context)) context.metadata_work else null;
+                };
+                self.setSubscriptionWork(captured);
+                const work = captured orelse break :subscription;
                 @import("replication_subscription_apply.zig").stepInitialSnapshot(self, self.alloc, &self.subscription_initial_after, self.subscriptionContext(work)) catch |err| switch (err) {
                     error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.CatalogGenerationChanged, error.ExternalTransactionDecisionChanged, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
                     else => std.log.warn("subscription initial snapshot deferred err={s}", .{@errorName(err)}),
@@ -6764,8 +6791,7 @@ pub const ApiHttpServer = struct {
             }
         } else if (self.publication_capture_mutex.tryLock()) {
             defer self.publication_capture_mutex.unlock(self.embedding_provider_runtime.io);
-            if (self.subscription_capture) |capture| capture.deinit();
-            self.subscription_capture = null;
+            self.setSubscriptionWork(null);
         }
         if (self.cfg.subscription_work != null or self.sql_command_upkeep_closing.load(.acquire)) return;
         self.runPublicationCaptureOnce() catch |err| switch (err) {
@@ -51641,6 +51667,48 @@ test "api http server enforces session adoption timeout when configured" {
     defer server.deinit();
 
     try std.testing.expect(!(try server.tryAdoptSession(session.txn_id)));
+}
+
+test "api session maintenance fences publication and resets subscription state across terms" {
+    const Owner = struct {
+        fn leader(_: *anyopaque, _: u64) bool {
+            return true;
+        }
+        fn capture(ptr: *anyopaque, _: u64, _: api_operation.RequestContext) !api_operation.GroupWorkToken {
+            const current: *api_operation.GroupWorkToken = @ptrCast(@alignCast(ptr));
+            return current.*;
+        }
+    };
+    var current = api_operation.GroupWorkToken{ .group = 7, .node = 1, .generation = 2, .incarnation = @splat(4), .engine = .raft };
+    var server = ApiHttpServer.init(std.testing.allocator, .{
+        .session_maintenance_local_only = true,
+        .prepared_transaction_group_id = 7,
+        .prepared_transaction_leadership = .{ .ptr = &current, .vtable = &.{ .is_local_leader = Owner.leader, .capture_metadata = Owner.capture } },
+    }, .{ .ptr = undefined, .vtable = &.{ .status = undefined } }, null, null);
+    defer server.deinit();
+    var pass = server.publicationCoordinatorContext();
+    try std.testing.expect(try server.bindPublicationWork(&pass));
+    server.setSubscriptionWork(pass.metadata_work);
+    server.subscription_capture_worker = @splat(8);
+    server.subscription_initial_after = 5;
+    server.subscription_apply_after = @splat(3);
+    server.subscription_wal_after = 9;
+    server.setSubscriptionWork(current);
+    try std.testing.expectEqual(@as(?u64, 9), server.subscription_wal_after);
+    var old = server.subscriptionContext(current);
+    current.generation += 2;
+    try std.testing.expect(server.permitPublicationCoordinator());
+    try std.testing.expect(!try server.bindPublicationWork(&old));
+    try std.testing.expectEqualDeep(pass.metadata_work, old.metadata_work);
+    server.setSubscriptionWork(current);
+    try std.testing.expect(server.subscription_initial_after == null and server.subscription_apply_after == null and server.subscription_wal_after == null);
+    try std.testing.expect(std.mem.allEqual(u8, &server.subscription_capture_worker, 0));
+    var resumed = server.subscriptionContext(current);
+    current.incarnation = @splat(6);
+    try std.testing.expect(!try server.bindPublicationWork(&resumed));
+    server.cfg.prepared_transaction_leadership = null;
+    var missing = server.publicationCoordinatorContext();
+    try std.testing.expect(!try server.bindPublicationWork(&missing));
 }
 
 test "api session maintenance schedules on the shared executor clock" {

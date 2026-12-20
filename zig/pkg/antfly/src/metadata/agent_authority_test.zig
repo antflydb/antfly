@@ -584,6 +584,10 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     try std.testing.expect(current.node == token.node and current.generation > token.generation);
     try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true }, cleanup));
     try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, cleanup));
+    // Reject stale scan progress before looking up the table, even though
+    // this node can once again accept ordinary table mutations.
+    const scan_table = @import("table_manager.zig").TableRecord{ .table_id = 1, .name = "paused-scan" };
+    try std.testing.expectError(error.NotLeader, public_server.source.replacePrivacyDefinition(first_term, scan_table, scan_table));
     // A lock supervisor uses ordinary catalog mutations too. Its captured
     // term must reach admission even when the operation is not journal GC.
     var close = cleanup;
