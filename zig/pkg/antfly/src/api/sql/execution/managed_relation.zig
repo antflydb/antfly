@@ -116,13 +116,32 @@ const ScalarInputs = struct {
                 selectInputKey(binding.source, binding.target, binding.names, field, binding.selected);
             },
             .binary => |pair| switch (pair.op) {
-                .eq, .neq, .lt, .lte, .gt, .gte, .@"and", .@"or", .is_distinct, .is_not_distinct => {
+                // Arithmetic can expose private comparisons through public
+                // numbers. Bind both operands before evaluating any row.
+                .add,
+                .subtract,
+                .multiply,
+                .divide,
+                .modulo,
+                .eq,
+                .neq,
+                .lt,
+                .lte,
+                .gt,
+                .gte,
+                .@"and",
+                .@"or",
+                .is_distinct,
+                .is_not_distinct,
+                => {
                     try visit(inputs, pair.left, allow_aggregate, depth - 1);
                     try visit(inputs, pair.right, allow_aggregate, depth - 1);
                 },
                 else => return error.Forbidden,
             },
             .unary => |term| switch (term.op) {
+                .positive,
+                .negative,
                 .not,
                 .is_null,
                 .is_not_null,
@@ -133,7 +152,6 @@ const ScalarInputs = struct {
                 .is_unknown,
                 .is_not_unknown,
                 => try visit(inputs, term.operand, allow_aggregate, depth - 1),
-                else => return error.Forbidden,
             },
             // Bind every branch before opening a scan. A public condition
             // or an earlier matching list entry cannot waive a decrypt grant.

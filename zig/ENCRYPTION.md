@@ -7377,6 +7377,26 @@ checks all branches and list elements before opening a scan, including
 branches that SQL evaluation would skip. A list containing NULL
 produces unknown for an unmatched non-null value, even with `NOT IN`.
 
+Managed row expressions support numeric `+`, `-`, `*`, `/`, `%` and unary
+signs. The planner checks both operands for protected inputs before
+opening a scan. For example, the following aggregate requires decrypt
+grants on both `notes` columns even though its only output is a number.
+
+```sql
+SELECT sum((CASE WHEN r.notes <> l.notes THEN l.visits ELSE 0 END * 4 - 2) / 2)
+FROM range_records r JOIN range_labels l ON r._id = l._id;
+```
+
+Arithmetic uses the existing SQL type and overflow rules. A join still
+needs a direct equality, and projected aggregates remain top-level.
+Stripped Debug CLI `eeb3eabe94c8` passed two consecutive default
+six-process Pgwire range tests on encrypted APFS. The prepared query returned 54 before
+and after leader replacement and failed without either decrypt grant.
+A previous run stopped before this aggregate at the existing
+`both_residual` join with an internal SQL error. Its cause remains
+unknown. The fixture now retains server error classes on that path
+without copying queries or row contents out of the disposable volume.
+
 Managed reads also support `COALESCE`, `NULLIF`, `GREATEST` and `LEAST`
 on row expressions. All arguments require their own grants, even when
 the first argument to `COALESCE` is a non-null public parameter. The

@@ -7228,6 +7228,14 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 prepare=True,
             ).fetchone()
 
+        def conditional_arithmetic():
+            # Only the arithmetic argument reads either protected column.
+            return reads.execute(
+                "SELECT sum((CASE WHEN r.notes <> l.notes THEN l.visits ELSE 0 END * 4 - 2) / 2) "
+                + joined,
+                prepare=True,
+            ).fetchone()
+
         def hidden_having():
             return reads.execute(
                 "SELECT visits FROM range_labels WHERE visits > 0 "
@@ -7317,7 +7325,36 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         def read_once(query):
             return query()
 
+        def diagnostic_offsets():
+            paths = (*cluster.metadata_log_paths, *cluster.data_log_paths)
+            return {path: path.stat().st_size for path in paths}
+
+        def read_diagnostics(offsets):
+            # The disposable volume is detached at teardown. Preserve
+            # only server error classes, never queries or row values.
+            failures = set()
+            for path, offset in offsets.items():
+                with path.open("rb") as log:
+                    log.seek(offset)
+                    for line in log:
+                        match = re.search(
+                            rb"(?:pgwire statement failed internally err=|managed_read_failure "
+                            rb"stage=(?:capture|confirm|native|owner|page|admission|endpoint) class=)[A-Za-z0-9_]+",
+                            line,
+                        )
+                        if match:
+                            failures.add(match.group().decode("ascii"))
+            return sorted(failures)
+
         def check_distinct(read_mixed=read_once):
+            offsets = diagnostic_offsets()
+            try:
+                check_distinct_results(read_mixed)
+            except psycopg.InternalError as exc:
+                exc.add_note(f"managed SQL diagnostics={read_diagnostics(offsets)}")
+                raise
+
+        def check_distinct_results(read_mixed):
             # With decryption authorized, both the native and managed
             # columns participate in standard SQL ambiguity checks.
             for query in (ambiguous_key, ambiguous_private):
@@ -7386,6 +7423,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             assert aggregate_filter() == (2, 42)
             assert boolean_aggregates() == (True, False, None)
             assert predicate_counts() == (2, 1, 0)
+            assert conditional_arithmetic() == (54,)
             assert hidden_having() == [(9,), (13,), (15,), (42,)]
             assert joined_having() == [("0-lower",)]
             assert hidden_aggregate_order() == [(42,), (9,), (13,), (15,)]
@@ -7571,6 +7609,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             aggregate_filter,
             boolean_aggregates,
             predicate_counts,
+            conditional_arithmetic,
             hidden_having,
             joined_having,
             hidden_aggregate_order,
@@ -7683,6 +7722,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             aggregate_filter,
             boolean_aggregates,
             predicate_counts,
+            conditional_arithmetic,
             hidden_having,
             joined_having,
             hidden_aggregate_order,
@@ -8272,8 +8312,7 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
         def read_after_election(query):
             last_error = None
             attempts = 0
-            paths = (*cluster.metadata_log_paths, *cluster.data_log_paths)
-            offsets = {path: path.stat().st_size for path in paths}
+            offsets = diagnostic_offsets()
             started = time.monotonic()
 
             def attempt():
@@ -8296,22 +8335,9 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                 timeout_s=30,
             )
             if result is None and last_error is not None:
-                # Keep raw server logs out of the exception. The debug build
-                # records only a fixed operation stage and a Zig error name.
-                failures = set()
-                for path, offset in offsets.items():
-                    with path.open("rb") as log:
-                        log.seek(offset)
-                        for line in log:
-                            match = re.search(
-                                rb"managed_read_failure stage=(capture|confirm|native|owner|page|admission|endpoint) class=([A-Za-z0-9_]+)",
-                                line,
-                            )
-                            if match:
-                                failures.add(match.group(0).decode("ascii"))
                 last_error.add_note(
                     f"{query.__name__} failed after {attempts} attempts in "
-                    f"{time.monotonic() - started:.1f}s, diagnostics={sorted(failures)}"
+                    f"{time.monotonic() - started:.1f}s, diagnostics={read_diagnostics(offsets)}"
                 )
                 raise last_error
             if attempts > 1:
@@ -8367,6 +8393,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
             boolean_aggregates()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             predicate_counts()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conditional_arithmetic()
         if wide_join:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 wide_partition()

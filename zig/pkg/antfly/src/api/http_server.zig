@@ -46387,6 +46387,9 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY l.notes = r.notes AND r.visits = 5",
                 "SELECT DISTINCT ON (l.notes = r.notes AND r.visits = 5) l._id FROM research.records l JOIN research.records r ON l._id = r._id",
                 "SELECT CASE WHEN l.visits > 0 THEN l.notes ELSE r.notes END FROM research.records l JOIN research.records r ON l._id = r._id",
+                "SELECT l.visits + CASE WHEN l.notes = r.notes THEN r.visits * 2 ELSE 0 END FROM research.records l JOIN research.records r ON l._id = r._id",
+                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id WHERE l.visits > 0 OR -(CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END) < 0",
+                "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id ORDER BY (CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END + 6) % 3",
                 "SELECT l._id FROM research.records l JOIN research.records r ON l._id = r._id AND l.notes IN (l.notes, r.notes)",
                 "SELECT count(*) FROM research.records l JOIN research.records r ON l._id = r._id GROUP BY CASE WHEN l.notes = r.notes THEN l.visits ELSE 0 END",
             }, 0..) |statement, index| {
@@ -46421,7 +46424,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
 
             // Only one right row qualifies. COUNT includes the false
             // comparison and skips the unmatched row's NULL comparison.
-            request.statement = "SELECT count(l.notes <> r.notes), count(DISTINCT l.notes = r.notes) FROM research.records l LEFT JOIN research.records r ON l._id = r._id AND r.visits = 5";
+            request.statement = "SELECT count(l.notes <> r.notes), count(DISTINCT l.notes = r.notes), sum((CASE WHEN l.notes = r.notes THEN r.visits ELSE 0 END * 4 - 2) / 2) FROM research.records l LEFT JOIN research.records r ON l._id = r._id AND r.visits = 5";
             self.route.sql_authority.?.roles = initial_roles;
             self.beginRangeStatement(.protected_join, false);
             try std.testing.expectError(error.Forbidden, backend.vtable.execute(backend.context, alloc, login, request));
@@ -46435,6 +46438,14 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 try std.testing.expectEqual(@as(usize, 1), result.rowCount());
                 try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 0)).value.integer);
                 try std.testing.expectEqual(@as(i64, 1), (try result.cell(alloc, 0, 1)).value.integer);
+                // SUM(bigint) returns numeric. The matched row contributes
+                // 9 and the unmatched row contributes -1.
+                const numeric = @import("antfly_local_sources").sql_numeric_value;
+                var ctx = request.workContext(alloc);
+                const total = (try result.cell(alloc, 0, 2)).numeric orelse return error.ExpectedNumericSum;
+                const formatted = try numeric.format(&ctx, total.*);
+                defer alloc.free(formatted);
+                try std.testing.expectEqualStrings("8", formatted);
             }
 
             self.beginRangeStatement(.protected_join, false);
