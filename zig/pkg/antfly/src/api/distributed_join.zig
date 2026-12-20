@@ -1864,8 +1864,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     if (ctx.response_label) |label| {
         if (owned_response.object.getPtr("responses")) |responses| for (responses.array.items) |*response| {
             if (response.object.getPtr("table")) |name| {
-                deinitJsonValue(alloc, name);
-                name.* = .{ .string = try alloc.dupe(u8, label) };
+                try replaceJoinedLabel(alloc, &memory, name, label);
             }
         };
     }
@@ -1992,6 +1991,30 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         try ctx.ensureExecutionDeadline();
     }
     return response_json;
+}
+
+fn replaceJoinedLabel(alloc: std.mem.Allocator, memory: *@import("antfly_local_sources").sql_memory_budget, name: *std.json.Value, label: []const u8) error{ CapacityUnavailable, OutOfMemory }!void {
+    // Parent cleanup visits every child even if the statement budget runs out.
+    const replacement = alloc.dupe(u8, label) catch {
+        if (memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+        return error.OutOfMemory;
+    };
+    deinitJsonValue(alloc, name);
+    name.* = .{ .string = replacement };
+}
+
+test "distributed join pinned shuffle preserves owned labels on budget exhaustion" {
+    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = std.testing.allocator, .limit = 65536 };
+    const alloc = memory.allocator();
+    {
+        var parent = try json_helpers.parseOwnedJsonValueAlloc(alloc, "{\"table\":\"docs\"}");
+        defer deinitJsonValue(alloc, &parent);
+        const name = parent.object.getPtr("table").?;
+        memory.limit = memory.live;
+        try std.testing.expectError(error.CapacityUnavailable, replaceJoinedLabel(alloc, &memory, name, "documents"));
+        try std.testing.expectEqualStrings("docs", name.string);
+    }
+    try std.testing.expectEqual(0, memory.live);
 }
 
 fn encodeJoinedResponse(backing: std.mem.Allocator, memory: ?*@import("antfly_local_sources").sql_memory_budget, response: std.json.Value) error{ CapacityUnavailable, OutOfMemory, InternalFailure }![]u8 {
