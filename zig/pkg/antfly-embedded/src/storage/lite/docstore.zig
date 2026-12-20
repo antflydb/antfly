@@ -2087,6 +2087,59 @@ test "lite reclamation creation checks disk before replacing an artifact" {
     try std.testing.expectError(error.FileNotFound, native.NativeFile.openWithIo(a, std.testing.io, path, .{}));
 }
 
+test "lite reclamation counts growth once through overlapping pins and replacement" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "pinned-growth.aflite");
+    defer a.free(path);
+    var manager = resource_manager_mod.ResourceManager.init(.{ .statement_retained_file_limit_bytes = 4096 });
+    defer manager.deinit(a);
+    var store = try Store.createWithOptions(a, path, .{ .resource_manager = &manager, .no_sync = true, .io = std.testing.io, .use_redo_log = false, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    var write = try store.beginWrite();
+    try write.put("doc", "old");
+    try write.commit();
+    var first = try store.beginRead();
+    var first_open = true;
+    defer if (first_open) first.abort();
+    var same = try store.beginRead();
+    var same_open = true;
+    defer if (same_open) same.abort();
+    const large: [65536]u8 = @splat('a');
+    for (0..8) |_| {
+        write = try store.beginWrite();
+        try write.put("doc", &large);
+        try write.commit();
+    }
+    const growth = &manager.statement_pinned_growth_bytes;
+    const peak = growth.load(.acquire);
+    try std.testing.expect(peak >= large.len);
+    try std.testing.expect(manager.statementRetentionPressureIsHard());
+    try std.testing.expectEqualStrings("old", try first.get("doc"));
+    var next = try store.beginRead();
+    var next_open = true;
+    defer if (next_open) next.abort();
+    same.abort();
+    same_open = false;
+    try std.testing.expectEqual(peak, growth.load(.acquire));
+    first.abort();
+    first_open = false;
+    try std.testing.expectEqual(@as(u64, 0), growth.load(.acquire));
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+    write = try store.beginWrite();
+    try write.put("doc", "latest");
+    try write.commit();
+    try std.testing.expect(growth.load(.acquire) > 0);
+    _ = try store.vacuum();
+    try std.testing.expectEqual(@as(u64, 0), growth.load(.acquire));
+    try std.testing.expect(manager.statementRetentionPressureIsHard());
+    try std.testing.expectEqualStrings(&large, try next.get("doc"));
+    next.abort();
+    next_open = false;
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+}
+
 fn reclamationCountsRetiredInodesUntilPinnedReadersReleaseImpl(alloc: Allocator, use_redo_log: bool) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3256,6 +3309,7 @@ const MutationRequest = struct {
 };
 
 const ReadPin = struct {
+    page_count: u64 = 0,
     sequence: u64,
     pinned_at: std.Io.Timestamp,
     kernel_reader: bool = false,
@@ -3266,6 +3320,7 @@ const ReadPin = struct {
 const artifact_source = @import("artifact_source.zig");
 
 const ReadGeneration = struct {
+    pinned_growth_bytes: u64 = 0,
     owner_generation: u64 = 0,
     first_pin: ?*ReadPin = null,
     last_pin: ?*ReadPin = null,
@@ -4506,12 +4561,38 @@ pub const Store = struct {
         self.read_outcome_unknown = self.file.checkpoint_publication_uncertain or self.secret_store_uncertain;
     }
 
+    // Under read_mutex, account once per file regardless of reader count.
+    // This is a pressure signal, not an estimate of reclaimable garbage.
+    // Counting page growth also catches long external values without walking
+    // their chains or allocating while publishing. On replacement the whole
+    // inode moves to the retired-file account instead.
+    fn refreshPinnedGrowth(self: *Store, generation: *ReadGeneration) void {
+        const manager = self.resource_manager orelse return;
+        const pages = if (!generation.retired and generation.first_pin != null)
+            generation.checkpoint.page_count -| generation.first_pin.?.page_count
+        else
+            0;
+        const bytes = pages *| generation.file.header.page_size;
+        const prior = generation.pinned_growth_bytes;
+        if (prior == bytes) return;
+        generation.pinned_growth_bytes = bytes;
+        if (bytes > prior) {
+            _ = manager.statement_pinned_growth_bytes.fetchAdd(bytes - prior, .release);
+        } else {
+            const was = manager.statement_pinned_growth_bytes.fetchSub(prior - bytes, .release);
+            std.debug.assert(was >= prior - bytes);
+        }
+    }
+
     fn observeReadCheckpoint(context: *anyopaque, checkpoint: native.CheckpointSlot, uncertain: bool) void {
         const self: *Store = @ptrCast(@alignCast(context));
         const io = self.file.runtime();
         self.read_mutex.lockUncancelable(io);
         defer self.read_mutex.unlock(io);
-        if (self.read_generation) |generation| generation.checkpoint = checkpoint;
+        if (self.read_generation) |generation| {
+            generation.checkpoint = checkpoint;
+            self.refreshPinnedGrowth(generation);
+        }
         self.read_outcome_unknown = uncertain or self.secret_store_uncertain;
     }
 
@@ -4519,7 +4600,10 @@ pub const Store = struct {
         const io = self.file.runtime();
         self.read_mutex.lockUncancelable(io);
         defer self.read_mutex.unlock(io);
-        if (self.read_generation) |generation| generation.checkpoint = self.file.servingCheckpoint();
+        if (self.read_generation) |generation| {
+            generation.checkpoint = self.file.servingCheckpoint();
+            self.refreshPinnedGrowth(generation);
+        }
         self.published_adoption_epoch.store(self.file.adoptionEpoch(), .release);
         self.read_outcome_unknown = self.file.checkpoint_publication_uncertain or self.secret_store_uncertain;
     }
@@ -4600,6 +4684,7 @@ pub const Store = struct {
         }
         if (generation.references == 0) generation.pinned_at = pin.pinned_at;
         generation.references += 1;
+        pin.page_count = generation.checkpoint.page_count;
         pin.previous = generation.last_pin;
         if (generation.last_pin) |last| last.next = pin else generation.first_pin = pin;
         generation.last_pin = pin;
@@ -4633,6 +4718,7 @@ pub const Store = struct {
         self.file.minimum_reader_sequence = null;
         self.file.secondary_page_cache = null;
         generation.retired = true;
+        self.refreshPinnedGrowth(generation);
         if (generation.references == 0) {
             generation.file.close();
             self.allocator.destroy(generation);
@@ -4662,6 +4748,7 @@ pub const Store = struct {
         }
         generation.references -= 1;
         if (generation.first_pin) |first| generation.pinned_at = first.pinned_at;
+        if (!generation.retired and pin.previous == null) self.refreshPinnedGrowth(generation);
         if (!generation.retired) self.reader_frontier.store(if (generation.first_pin) |first| first.sequence else std.math.maxInt(u64), .release);
         const reclaim = generation.references == 0 and generation.retired;
         self.read_mutex.unlock(io);

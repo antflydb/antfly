@@ -412,7 +412,7 @@ pub const default_dense_retained_file_bytes = 1024 * 1024 * 1024;
 
 pub const Options = struct {
     dense_retained_file_bytes: usize = default_dense_retained_file_bytes,
-    /// Shared advisory limit for retired files held by reader or directory pins.
+    /// Shared advisory limit for retired files and Lite growth since the oldest local reader pin.
     /// Zero disables this gate. Disk bytes never count against resident memory.
     statement_retained_file_limit_bytes: u64 = 1024 * 1024 * 1024,
     /// Aggregate host-memory budget for every memory slice owned by this
@@ -1608,6 +1608,9 @@ pub const ResourceManager = struct {
     capacity_domains: std.AutoHashMapUnmanaged(CapacityDomainId, MutableCapacityDomain) = .empty,
     dense_retained_files: DenseFileBudget,
     statement_retained_file_limit_bytes: u64,
+    // Non-overlapping with retired files. Counts the active Lite file's
+    // page span added since its oldest pin, including live replacements.
+    statement_pinned_growth_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
     statement_retained_file_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
     query_embedding_cache_budget: cache_budget.CacheBudget,
     query_embedding_cache_ttl_ns: u64,
@@ -4123,7 +4126,7 @@ pub const ResourceManager = struct {
         defer self.mutex.unlock();
         if (pressureFor(self.memory.budget, self.memory.used_bytes) == .hard) return true;
         if (self.statement_retained_file_limit_bytes != 0 and
-            self.statement_retained_file_bytes.load(.acquire) > self.statement_retained_file_limit_bytes) return true;
+            (self.statement_retained_file_bytes.load(.acquire) +| self.statement_pinned_growth_bytes.load(.acquire)) > self.statement_retained_file_limit_bytes) return true;
         inline for (.{ .full_text_segment_residency, .full_text_statement_visibility, .lite_docstore_snapshot_cache, .lite_native_page_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
             if (self.slicePressureLocked(slice) == .hard) return true;
         }
