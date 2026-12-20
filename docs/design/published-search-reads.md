@@ -13,8 +13,8 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate, including revocation across real owners. |
-| No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Repeat under sustained replacement and resolve the release-branch timeout. |
+| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. The authenticated metadata join currently fails before revocation. |
+| No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Resolve the separate uncertain seed write, sustained replacement and release-branch timeout. |
 | Bounded readers with writer progress | Eleven commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
@@ -229,8 +229,40 @@ replay resumed after capacity returned without a new notification, and
 the persistent ambiguous-write test still stopped at its retry limit.
 Run `zig build statement-admission-test -Dstrip=true -j1` (28 passed).
 The compiled boundary now round trips capacity denial as status 1164.
-Both `antfly-api-pk-restore-error-identity-test` cases passed. Still
-require a cluster pressure-and-recovery run on the integrated binary.
+Both `antfly-api-pk-restore-error-identity-test` cases passed. The integrated
+pressure-and-recovery result follows below.
+
+**Merged main at 524761ca59, December 19.** The migration build includes
+origin/main through a87b2b452f. All 28 cluster cases passed in 880.58 s.
+The 16-shard #2164 run executed 120 rotations over 120,000 rows with
+four readers. All 300 accelerated and 17 exact histograms matched.
+Materialized p99 was 2.624 s and scan p99 was 9.578 s. The write p99
+was 1.985 s. Nine commits overlapped a single scan. All 144 decisions
+retired. A concurrent cold build makes this unsuitable as a performance
+baseline.
+
+Separate adverse cases on that binary are tracked independently.
+
+- A single-range postings spill under an elevated reserve returned 409
+  despite the index reporting CapacityUnavailable. Require a pending
+  committed receipt and searchable original rows after freeing scratch.
+  The updated admission target passed all 28 cases without leaks. Its
+  waiter must leave before the worker exceeds 30 attempts and that worker
+  must still recover without another notification.
+  The rebuilt migration server passed the integrated pressure test in
+  24.89 s. The owner returned 202, reported a positive shortfall, indexed
+  all 5,000 rows and served both expected hits after scratch release.
+  There was no restart or second write. Run test_statement_pressure.py
+  with ANTFLY_STATEMENT_PRESSURE=1, ANTFLY_E2E_STATEFUL_RAFT=1,
+  ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 and ANTFLY_HOURLY_TIMELINE_TABLE
+  set to hourly_activation. Use a quiet local volume with over 20 GiB
+  available. The fixture raises its own reserve and uses 1 GiB scratch.
+- An authenticated metadata leader returned 500 on the primary side of
+  a ranked join. Require a joined result, deny the same request after
+  withdrawing the right grant and allow a subsequent left-only query.
+- One independent setup attempt returned transaction_outcome_unknown on
+  the seller seed. The expected rows were absent after 60 seconds.
+  Preserve the original failure. Never resubmit an ambiguous mutation.
 
 **Revised main candidate, December 19, 2026.** The binary with code
 through `269f27d360` passed all 28 local cases in 856.15 s. Repeat the

@@ -3131,6 +3131,14 @@ fn testFullTextAdmissionRetry(admission_error: anyerror, prolonged: bool) !void 
         try runtime.failIfUnhealthy();
         try std.testing.expect(runtime.capacityBlocked("text_idx"));
         try std.testing.expectEqual(0, capture.persisted_sequence.load(.acquire));
+        // Waiters leave early even when the worker must keep probing past
+        // the ordinary failure budget. Verify both sides independently.
+        try std.testing.expect(capture.apply_calls.load(.acquire) < 30);
+        while (capture.apply_calls.load(.acquire) <= 30) {
+            try std.testing.expect(platform_time.monotonicNs() < wait.deadline_ns.?);
+            try std.testing.io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try runtime.failIfUnhealthy();
         capture.hold_capacity.store(false, .release);
         // Do not notify or reopen. Background replay still owns the debt.
         const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
@@ -4389,7 +4397,10 @@ test "io threaded dense apply budget respects complete records and catches up" {
 fn setCapacityBlocked(worker: *Worker, blocked: bool) void {
     if (!blocked) worker.capacity_wait_backoff.reset();
     const previous = worker.capacity_state.load(.monotonic);
-    const state: @TypeOf(previous) = if (!blocked) .ready else if (worker.capacity_wait_backoff.exhausted()) .stalled else .waiting;
+    // Give a transient reservation conflict one retry. Rebuilding a large
+    // postings run on every probe can cost seconds. Synchronous waiters
+    // must not inherit the background worker's entire retry budget.
+    const state: @TypeOf(previous) = if (!blocked) .ready else if (previous == .ready) .waiting else .stalled;
     if (previous == state) return;
     worker.capacity_state.store(state, .release);
     if ((previous != .ready) == blocked) return;

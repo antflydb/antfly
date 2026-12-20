@@ -49762,6 +49762,16 @@ pub const DB = struct {
     }
 
     fn waitForSyncLevelWithPublicationCut(self: *DB, sync_level: types.SyncLevel, sequence: u64, sync_targets: ManagedSyncTargets, cancellation: types.CancellationToken, skip_enrichment_runtime_wait: bool, publication_cut: ?PublicationCut) !void {
+        // This barrier runs after primary commit. A denied replay reservation
+        // leaves visibility pending while the same worker retries. Keep the
+        // capacity error intact for diagnostics and pre-commit admission.
+        self.awaitPublicationCut(sync_level, sequence, sync_targets, cancellation, skip_enrichment_runtime_wait, publication_cut) catch |err| switch (err) {
+            error.CapacityUnavailable => return error.EnrichmentRetryInProgress,
+            else => return err,
+        };
+    }
+
+    fn awaitPublicationCut(self: *DB, sync_level: types.SyncLevel, sequence: u64, sync_targets: ManagedSyncTargets, cancellation: types.CancellationToken, skip_enrichment_runtime_wait: bool, publication_cut: ?PublicationCut) !void {
         const timeout_ms = if (self.enrichment_runtime) |runtime|
             runtime.syncWaitTimeoutMs()
         else
