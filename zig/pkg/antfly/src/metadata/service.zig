@@ -6049,13 +6049,16 @@ const ChangefeedExpiry = struct {
         if (monotonic < self.next_scan_ns) return;
         self.next_scan_ns = monotonic +| std.time.ns_per_s;
         if (!svc.runtime_mutex.tryLock()) return;
-        const host = if (@TypeOf(svc.*) == MetadataHttpService) svc.raft.host.http_host.host else svc.raft.host.host;
-        const local_leader = host.isLocalLeader(svc.metadata_group_id);
+        const captured = captureCatalogAssignmentLocked(svc) catch |err| {
+            svc.unlockRuntime();
+            std.log.warn("changefeed expiry authority unavailable: {s}", .{@errorName(err)});
+            return;
+        };
         svc.unlockRuntime();
-        if (!local_leader) {
+        const owner = captured orelse {
             self.after = null;
             return;
-        }
+        };
         const store = svc.projectedStore() orelse return;
         const now = platform_time.realtimeNs() / std.time.ns_per_s;
         if (now == 0) return;
@@ -6065,6 +6068,7 @@ const ChangefeedExpiry = struct {
         };
         const request: api_operation.RequestContext = .{
             .deadline_ns = monotonic +| std.time.ns_per_s / 4,
+            .metadata_work = owner,
             .principal = .{ .kind = .internal, .subject = "changefeed-maintenance" },
         };
         for (page_result.items()) |id| {
@@ -8742,6 +8746,13 @@ pub const MetadataService = struct {
 
     pub fn mutateSourceControl(self: *MetadataService, a: std.mem.Allocator, write: @import("source_control.zig").Write, request: api_operation.RequestContext) !void {
         return @import("source_control.zig").mutateOnService(self, a, write, request);
+    }
+
+    pub fn proposeChangefeedControl(self: *MetadataService, a: std.mem.Allocator, state: ChangefeedExpiry.feed.State, mutation: ChangefeedExpiry.feed.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        _ = a;
+        _ = state;
+        _ = mutation;
+        return proposeCatalogWithContext(self, request, .{ .apply_changefeed_control = command });
     }
 
     pub fn upsertReplicationSourceStatus(self: *MetadataService, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
@@ -12115,6 +12126,35 @@ pub const MetadataHttpService = struct {
         sync: metadata_table_manager.RestoreProgressSync,
     ) !void {
         try syncRestoreProgressBatch(self, sync);
+    }
+
+    pub fn proposeChangefeedControl(self: *MetadataHttpService, a: std.mem.Allocator, state: ChangefeedExpiry.feed.State, mutation: ChangefeedExpiry.feed.Mutation, command: []const u8, request: api_operation.RequestContext) !MetadataProposalReceipt {
+        var context = request;
+        // A data worker's quota report is a hint. A leader transfer, grant
+        // release or route replacement may have invalidated the observation.
+        // Enrollment errors and pgwire slot limits have separate semantics.
+        if (state.requiresPressureProof(mutation)) {
+            const pressure = @import("../api/changefeed_pressure.zig");
+            const owner = try self.acquireCatalogWork(request);
+            if (request.metadata_work) |original| if (!std.meta.eql(owner, original)) return error.NotLeader;
+            context.metadata_work = owner;
+            const now = platform_time.realtimeNs() / std.time.ns_per_s;
+            if (!state.needsPressureProbe(now)) return error.ChangefeedConflict;
+            const source = api_table_catalog.CatalogSource.fromMetadataHttpService(self);
+            var snapshot = try self.adminSnapshot();
+            defer self.freeAdminSnapshot(&snapshot);
+            var peers: pressure.PeerSource = .{
+                .snapshot = &snapshot,
+                .credentials = .{
+                    .secret = self.internal_service_secret orelse return error.Unauthorized,
+                    .issuer = self.internal_service_issuer orelse return error.Unauthorized,
+                },
+                .transport = self.raft.host.http_host.request_executor,
+            };
+            const observation = try pressure.probe(source, .{ .ptr = &peers, .read_fn = pressure.PeerSource.read }, &peers, a, state, now, context) orelse return error.ChangefeedConflict;
+            try observation.validate(source, a, state, context);
+        }
+        return proposeCatalogWithContext(self, context, .{ .apply_changefeed_control = command });
     }
 
     pub fn upsertReplicationSourceStatus(self: *MetadataHttpService, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
@@ -17713,6 +17753,10 @@ fn proposeCdcTransition(service: anytype, owner: ?api_operation.GroupWorkToken, 
 fn captureCatalogAssignment(service: anytype) !?api_operation.GroupWorkToken {
     service.lockRuntime();
     defer service.unlockRuntime();
+    return captureCatalogAssignmentLocked(service);
+}
+
+fn captureCatalogAssignmentLocked(service: anytype) !?api_operation.GroupWorkToken {
     const observed = serviceGroupRaftTopologyObservation(service, service.metadata_group_id);
     if (!std.mem.eql(u8, observed.role, "leader")) return null;
     return raftCatalogTokenLocked(service, observed.local_node_id, observed.term) catch |err| switch (err) {

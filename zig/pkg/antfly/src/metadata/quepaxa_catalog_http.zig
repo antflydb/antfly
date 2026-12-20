@@ -595,6 +595,14 @@ fn AdapterFor(comptime Group: type) type {
                 return cut;
             }
 
+            pub fn proposeChangefeedControl(self: *@This(), _: std.mem.Allocator, state: changefeed_control.State, mutation: changefeed_control.Mutation, command: []const u8, _: operation.RequestContext) !Catalog.CommittedReceipt {
+                // Only the catalog worker can turn observed pressure into a
+                // reset. An RPC reporting stale pressure carries no proof.
+                if (state.requiresPressureProof(mutation) and (self.pressure_guard == null or self.catalog_worker == null))
+                    return error.ChangefeedConflict;
+                return self.proposeTransitionCommandWithReceipt(.{ .apply_changefeed_control = command });
+            }
+
             pub fn proposeTransitionCommandWithReceipt(self: *@This(), command: storage.TransitionCommand) !Catalog.CommittedReceipt {
                 return self.proposeTransitionCommandWithReceiptObserved(command, null);
             }
@@ -1287,8 +1295,8 @@ fn AdapterFor(comptime Group: type) type {
             const source = catalogSource(session.group);
             var admin_view = try adminSnapshotAtCut(session.group, request, null);
             defer source.freeAdminSnapshot(&admin_view);
-            var peers: PressurePeerSource = .{ .snapshot = &admin_view, .credentials = credentials, .transport = session.group.peer.transport };
-            const observation = try changefeed_pressure.probe(source, .{ .ptr = &peers, .read_fn = PressurePeerSource.read }, &peers, a, state, now, request) orelse return;
+            var peers: changefeed_pressure.PeerSource = .{ .snapshot = &admin_view, .credentials = credentials, .transport = session.group.peer.transport };
+            const observation = try changefeed_pressure.probe(source, .{ .ptr = &peers, .read_fn = changefeed_pressure.PeerSource.read }, &peers, a, state, now, request) orelse return;
             session.pressure_guard = .{ .state = state, .observation = observation };
             defer session.pressure_guard = null;
             const definition = state.definition.?;
@@ -2556,53 +2564,6 @@ pub fn advanceScopeRetirement(group: anytype, owner: WorkToken, after: u64, requ
     };
     return driver.step(after, request);
 }
-
-const PressurePeerSource = struct {
-    const grant = @import("../api/history_grant_operations.zig");
-    const Observation = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantObservation;
-
-    snapshot: *const api.AdminSnapshot,
-    credentials: @import("../api/internal_service_auth.zig").Config,
-    transport: @import("../common/http/mod.zig").RequestExecutor,
-
-    pub fn probeGroup(self: *const @This(), group_id: u64) bool {
-        for (self.snapshot.placement_intents) |placement| {
-            if (servingPlacement(placement, group_id)) return true;
-        }
-        return false;
-    }
-
-    fn servingPlacement(intent: @import("../raft/reconciler.zig").PlacementIntent, group: u64) bool {
-        return intent.record.group_id == group and intent.record.bootstrap_mode == .quepaxa_genesis and
-            intent.serving_state == .serving and intent.record.metadata_version != 0;
-    }
-
-    fn read(raw: *anyopaque, a: std.mem.Allocator, fence: api.CatalogRouteFence, name: []const u8, input: grant.Request, request: operation.RequestContext) !Observation {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        var client = @import("../api/http_client.zig").ApiHttpClient.init(a, self.transport);
-        _ = client.withInternalServiceAuth(self.credentials.secret, self.credentials.issuer);
-        const group = fence.route.group_id;
-        for (self.snapshot.placement_intents) |placement| {
-            if (!servingPlacement(placement, group)) continue;
-            for (self.snapshot.stores) |store| {
-                if (store.store_id != placement.store_id or store.node_id != placement.record.local_node_id) continue;
-                if (!store.live or store.api_url.len == 0) break;
-                try request.ensureActive();
-                const attempt = try request.platformDeadline();
-                var bounded = attempt;
-                const now = @import("antfly_platform").time.monotonicNs();
-                // Leave room for the other voters and the fenced reset when
-                // one data server is busy appending or compacting history.
-                bounded.deadline_ns = @min(attempt.deadline_ns orelse std.math.maxInt(u64), now +| std.time.ns_per_s);
-                return client.fetchGroupHistoryGrant(store.api_url, group, name, input, fence, bounded) catch |err| switch (err) {
-                    error.ReadUnavailable, error.DeadlineExceeded => break,
-                    else => return err,
-                };
-            }
-        }
-        return error.NoPressureReadTarget;
-    }
-};
 
 /// Poll one page of candidates. Recheck the observed physical route at the
 /// fenced catalog prefix used to publish a pressure reset.

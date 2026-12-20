@@ -399,6 +399,10 @@ pub const State = struct {
         };
     }
 
+    pub fn requiresPressureProof(self: State, mutation: Mutation) bool {
+        return mutation == .reset and mutation.reset == .quota and self.slot == null and self.phase != .enrolling;
+    }
+
     pub fn needsPressureProbe(self: State, now: u64) bool {
         if (self.slot != null or (self.phase != .streaming and self.phase != .bootstrap) or self.expiryDue(now)) return false;
         const definition = self.definition orelse return false;
@@ -2244,7 +2248,10 @@ pub fn mutateOnService(svc: anytype, a: A, write: Write, request: anytype) !void
     if (predicted.revision == before.value.revision) return;
     const command = try encodeWrite(arena.allocator(), write);
     try request.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_changefeed_control = command });
+    const receipt = if (comptime @hasDecl(@TypeOf(svc.*), "proposeChangefeedControl"))
+        try svc.proposeChangefeedControl(a, before.value, write.mutation, command, request)
+    else
+        try svc.proposeTransitionCommandWithReceipt(.{ .apply_changefeed_control = command });
     svc.waitForTransitionAppliedWithContext(receipt, request) catch return error.MetadataMutationOutcomeUnknown;
     const observed_bytes = try store.getChangefeedControl(a, svc.metadata_group_id, write.id);
     defer a.free(observed_bytes);

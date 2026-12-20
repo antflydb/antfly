@@ -521,6 +521,76 @@ def _changefeed_state_reader(admin):
 
 
 @backups.both_replication_backends
+def test_changefeed_rejects_unconfirmed_pressure_at_current_revision(
+    distributed_feed_principal, three_by_three_backup_cluster
+):
+    cluster = three_by_three_backup_cluster
+    table = f"pressure_report_{time.time_ns()}"
+    with requests.Session() as client:
+        client.headers["X-Antfly-Trusted-Principal"] = distributed_feed_principal
+        backups._create_cluster_table_when_admitted(
+            cluster, client, table, {"num_shards": 1, "indexes": {}}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        feed = _changefeed_call(
+            client,
+            "POST",
+            f"{cluster.data_api_urls[0]}/changefeeds",
+            headers={"Idempotency-Key": table},
+            json={"tables": [table], "include": "keys_and_versions"},
+        ).json()
+
+    owner = wait_until(
+        lambda: _changefeed_expiry_worker(cluster),
+        timeout_s=30,
+        ready_when=lambda index: index is not None,
+    )
+    assert owner is not None, cluster.debug_logs()
+    admin = cluster.metadata_admin_urls[owner]
+    read = _changefeed_state_reader(admin)
+    state = wait_until(lambda: read(feed["id"]), timeout_s=10)
+    assert state["phase"] == "streaming"
+    # Model a delayed report after storage pressure cleared. The original
+    # revision, consumer identity and epoch still match the live catalog.
+    write = {
+        "id": state["id"],
+        "authority": state["authority"],
+        "owner": state["definition"]["owner"],
+        "authorization": state["definition"]["authorization"],
+        "expected_revision": state["revision"],
+        "expected_epoch": state["epoch"],
+        "mutation": {"reset": "quota"},
+    }
+    head = requests.get(
+        f"{admin}/metadata/v1/head",
+        headers={**internal_service_headers(), "X-Antfly-Routing-Remaining-Ms": "5000"},
+        timeout=5,
+    )
+    head.raise_for_status()
+    reply = requests.post(
+        f"{admin}/internal/v1/catalog/changefeed-state-v1",
+        headers={**internal_service_headers(), "X-Antfly-Routing-Remaining-Ms": "5000"},
+        json={
+            "action": "mutate",
+            "metadata_group_id": head.json()["metadata_group_id"],
+            "metadata_incarnation": head.json()["metadata_incarnation"],
+            "write": json.dumps(write),
+        },
+        timeout=10,
+    )
+    # The private transport reports delegated failures as uncertain. A
+    # linearizable read resolves the outcome without retrying the mutation.
+    assert reply.status_code == 503, reply.text
+    assert "changefeed mutation outcome unknown" in reply.text
+    observed = wait_until(lambda: read(feed["id"]), timeout_s=10)
+    assert observed["phase"] == "streaming"
+    assert observed["revision"] == state["revision"]
+
+
+@backups.both_replication_backends
 def test_distributed_changefeed_releases_history_pressure(
     distributed_feed_principal, three_by_three_backup_cluster
 ):
