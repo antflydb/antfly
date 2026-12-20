@@ -39320,6 +39320,65 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         accepted.artifact_catalog.?.binding.semantic_digest = @splat(0);
         try std.testing.expect(!onlineMergeRaftBatchHasArtifactBarrier(accepted));
     }
+
+    test "grouped source protocol negotiates coexisting graph envelope features" {
+        const protocol = @import("../common/data_raft_protocol.zig");
+        var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+            .namespace = @splat(1),
+            .catalogs = .{},
+            .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = 16 },
+        } };
+        try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.graph_endpoint_cleanup = true;
+        try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.artifact_catalog.?.binding.effect_protocol = 17;
+        try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.graph_endpoint_cleanup = false;
+        try std.testing.expectEqual(protocol.batch_execution_identity_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        // Independently added SQL and execution payloads share one batch. Even a
+        // malformed private command must not lower the decoder chosen before
+        // native validation; admission must use the newer decoder.
+        const Lock = @typeInfo(@FieldType(antfly.db.types.BatchRequest, "sql_lock")).optional.child;
+        request.sql_lock = .{ .admission = std.mem.zeroes(@FieldType(Lock, "admission")), .operation = .begin };
+        try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, @import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(request).?);
+        try std.testing.expectEqual(@max(protocol.batch_execution_identity_protocol_version, protocol.batch_sql_lock_protocol_version), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.artifact_catalog = null;
+        try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request = .{ .group_source = .{ .action = .activate, .artifact = "turns", .definition = .{ .table_incarnation = 1, .configuration = @splat(2) }, .namespace = @splat(1), .backfill = .{ .route = .{ .value = "" } } } };
+        try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        request.group_source.?.action = .activate_catalog;
+        try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        const encoded = try data_raft_batch.encode(std.testing.allocator, "docs", request);
+        defer std.testing.allocator.free(encoded);
+        var decoded = try data_raft_batch.decode(std.testing.allocator, encoded);
+        defer decoded.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@TypeOf(request.group_source.?.action).activate_catalog, decoded.batch.req.group_source.?.action);
+
+        const contract = @import("antfly_local_sources").storage_db_group_source_contract;
+        request.group_source.?.backfill = null;
+        request.group_source.?.action = .acknowledge;
+        request.group_source.?.acknowledge = .{ .document = "doc", .key_base64 = "YQ==", .observed_base64 = "Yg==" };
+        const ack = DataServer.orderedGroupSourceRequest(request);
+        try std.testing.expectEqual(contract.Action.acknowledge, request.group_source.?.action);
+        try std.testing.expectEqual(contract.Action.acknowledge_at_local_cut, ack.group_source.?.action);
+        try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredSharedBatchProtocolVersion(std.testing.allocator, ack));
+        try std.testing.expectEqual(protocol.batch_group_receiver_cut_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, ack));
+        const bytes = try data_raft_batch.encode(std.testing.allocator, "docs", ack);
+        defer std.testing.allocator.free(bytes);
+        var replay = try data_raft_batch.decode(std.testing.allocator, bytes);
+        defer replay.deinit(std.testing.allocator);
+        try std.testing.expectEqualDeep(ack.group_source, replay.batch.req.group_source);
+
+        request.group_source.?.action = .finish;
+        request.group_source.?.acknowledge = null;
+        request.group_source.?.finish = std.mem.zeroes(contract.Finish);
+        request.group_source.?.finish.?.through_sequence = 41;
+        const finish = DataServer.orderedGroupSourceRequest(request);
+        try std.testing.expectEqual(41, request.group_source.?.finish.?.through_sequence);
+        try std.testing.expectEqual(contract.Finish.receiver_local_sequence, finish.group_source.?.finish.?.through_sequence);
+        try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+        try std.testing.expectEqual(protocol.batch_group_receiver_cut_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, finish));
+    }
 } else struct {};
 
 comptime {
@@ -79052,65 +79111,6 @@ test "scalar window retirement ordered catalog requires the all-member protocol"
     try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
     try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-}
-
-test "grouped source protocol negotiates coexisting graph envelope features" {
-    const protocol = @import("../common/data_raft_protocol.zig");
-    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
-        .namespace = @splat(1),
-        .catalogs = .{},
-        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = 16 },
-    } };
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.graph_endpoint_cleanup = true;
-    try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog.?.binding.effect_protocol = 17;
-    try std.testing.expectEqual(protocol.batch_graph_cleanup_neutral_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.graph_endpoint_cleanup = false;
-    try std.testing.expectEqual(protocol.batch_execution_identity_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    // Independently added SQL and execution payloads share one batch. Even a
-    // malformed private command must not lower the decoder chosen before
-    // native validation; admission must use the newer decoder.
-    const Lock = @typeInfo(@FieldType(antfly.db.types.BatchRequest, "sql_lock")).optional.child;
-    request.sql_lock = .{ .admission = std.mem.zeroes(@FieldType(Lock, "admission")), .operation = .begin };
-    try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, @import("../api/internal_batch_forwarding.zig").externalTransactionProtocol(request).?);
-    try std.testing.expectEqual(@max(protocol.batch_execution_identity_protocol_version, protocol.batch_sql_lock_protocol_version), try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.artifact_catalog = null;
-    try std.testing.expectEqual(protocol.batch_sql_lock_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request = .{ .group_source = .{ .action = .activate, .artifact = "turns", .definition = .{ .table_incarnation = 1, .configuration = @splat(2) }, .namespace = @splat(1), .backfill = .{ .route = .{ .value = "" } } } };
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    request.group_source.?.action = .activate_catalog;
-    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    const encoded = try data_raft_batch.encode(std.testing.allocator, "docs", request);
-    defer std.testing.allocator.free(encoded);
-    var decoded = try data_raft_batch.decode(std.testing.allocator, encoded);
-    defer decoded.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@TypeOf(request.group_source.?.action).activate_catalog, decoded.batch.req.group_source.?.action);
-
-    const contract = @import("antfly_local_sources").storage_db_group_source_contract;
-    request.group_source.?.backfill = null;
-    request.group_source.?.action = .acknowledge;
-    request.group_source.?.acknowledge = .{ .document = "doc", .key_base64 = "YQ==", .observed_base64 = "Yg==" };
-    const ack = DataServer.orderedGroupSourceRequest(request);
-    try std.testing.expectEqual(contract.Action.acknowledge, request.group_source.?.action);
-    try std.testing.expectEqual(contract.Action.acknowledge_at_local_cut, ack.group_source.?.action);
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredSharedBatchProtocolVersion(std.testing.allocator, ack));
-    try std.testing.expectEqual(protocol.batch_group_receiver_cut_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, ack));
-    const bytes = try data_raft_batch.encode(std.testing.allocator, "docs", ack);
-    defer std.testing.allocator.free(bytes);
-    var replay = try data_raft_batch.decode(std.testing.allocator, bytes);
-    defer replay.deinit(std.testing.allocator);
-    try std.testing.expectEqualDeep(ack.group_source, replay.batch.req.group_source);
-
-    request.group_source.?.action = .finish;
-    request.group_source.?.acknowledge = null;
-    request.group_source.?.finish = std.mem.zeroes(contract.Finish);
-    request.group_source.?.finish.?.through_sequence = 41;
-    const finish = DataServer.orderedGroupSourceRequest(request);
-    try std.testing.expectEqual(41, request.group_source.?.finish.?.through_sequence);
-    try std.testing.expectEqual(contract.Finish.receiver_local_sequence, finish.group_source.?.finish.?.through_sequence);
-    try std.testing.expectEqual(protocol.batch_group_source_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
-    try std.testing.expectEqual(protocol.batch_group_receiver_cut_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, finish));
 }
 
 const SourcePlanHttpFixture = struct {
