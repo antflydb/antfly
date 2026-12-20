@@ -404,9 +404,10 @@ pub const Authority = struct {
     pub fn negotiate(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !UploadGrant {
         if (t.bootstrap_read or t.isCohortProbe()) return error.ManagedSnapshotPeerRejected;
         const proof = try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation);
-        var grant: UploadGrant = undefined;
-        _ = upload_codec.Encoder.encode(&grant, &(proof.signature ++ proof.publication));
-        return grant;
+        return switch (proof) {
+            .upload => |grant| grant,
+            else => error.ManagedSnapshotPeerRejected,
+        };
     }
 
     /// Prove that this exact voter can decode the cohort snapshot protocol and
@@ -414,25 +415,22 @@ pub const Authority = struct {
     /// present and the probe can never authorize reading or writing one.
     pub fn probeCohort(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !void {
         if (!t.isCohortProbe() or t.bootstrap_term != cut.leader_term) return error.ManagedSnapshotPeerRejected;
-        _ = try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation);
+        if (try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation) != .probe) return error.ManagedSnapshotPeerRejected;
     }
 
-    const Proof = struct {
-        signature: Signature,
-        receipt: ?Signature,
-        strict: ?struct {
-            token: capability.Header,
-            receipt: [pq.hybrid_size]u8,
-        } = null,
-        publication: [pq.hybrid_size]u8 = undefined,
+    const Proof = union(enum) {
+        read: ReadGrant,
+        upload: UploadGrant,
+        probe,
     };
+
     pub fn negotiateRead(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !ReadGrant {
         if (!t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
         const proof = try self.negotiateProof(a, executor, uri, t, null, timeout_ms, cancellation);
-        var grant = ReadGrant.init(t, proof.signature, proof.receipt.?);
-        const strict = proof.strict orelse return error.CheckpointProofDowngrade;
-        grant.addStrict(&strict.token, &strict.receipt, &proof.publication);
-        return grant;
+        return switch (proof) {
+            .read => |grant| grant,
+            else => error.ManagedSnapshotPeerRejected,
+        };
     }
     fn negotiateProof(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: ?CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Proof {
         try t.validate();
@@ -471,28 +469,30 @@ pub const Authority = struct {
         var current = try self.resolveAccess(a, t, t.initiator());
         defer current.deinit(a);
         if (!std.mem.eql(u8, &scope, &try current.identity(t, t.initiator()))) return error.StoreRootEnrollmentChanged;
-        const receipt: ?Signature = if (t.bootstrap_read) response.body[64..128].* else null;
-        if (receipt) |sig| try verify(current.source.public_key, "serve", scope, "", sig);
         if (!std.meta.eql(current.checkpoint.scope, access.checkpoint.scope)) return error.StoreRootEnrollmentChanged;
-        var result: Proof = .{ .signature = try current.root.sign(&digest("publish", scope, "")), .receipt = receipt };
-        {
-            const context = current.checkpoint.context();
-            if (t.bootstrap_read) {
-                const token_start = 128;
-                const grant_start = token_start + @sizeOf(capability.Header);
-                const receipt_start = grant_start + pq.hybrid_size;
-                const token = response.body[token_start..][0..@sizeOf(capability.Header)];
-                try context.verifyGrant(&challenge, token, response.body[0..64].*, response.body[grant_start..receipt_start]);
-                try context.verifyReceipt(receipt.?, response.body[receipt_start..]);
-                const donor_extension = response.body[receipt_start..][0..pq.hybrid_size];
-                result.strict = .{ .token = token.*, .receipt = donor_extension.* };
-                try current.signCheckpoint(a, context.publication(result.signature, &receipt.?, donor_extension), &result.publication);
-            } else {
-                try context.verifyProbe(context.probeResponse(&challenge, response.body[0..64].*), response.body[64..]);
-                if (!t.isCohortProbe()) try current.signCheckpoint(a, context.upload(result.signature), &result.publication);
-            }
+        const context = current.checkpoint.context();
+        var publication: [pq.hybrid_size]u8 = undefined;
+        if (t.bootstrap_read) {
+            const receipt = response.body[64..128].*;
+            try verify(current.source.public_key, "serve", scope, "", receipt);
+            const token_start = 128;
+            const grant_start = token_start + @sizeOf(capability.Header);
+            const receipt_start = grant_start + pq.hybrid_size;
+            const token = response.body[token_start..][0..@sizeOf(capability.Header)];
+            try context.verifyGrant(&challenge, token, response.body[0..64].*, response.body[grant_start..receipt_start]);
+            const donor_extension = response.body[receipt_start..][0..pq.hybrid_size];
+            try context.verifyReceipt(receipt, donor_extension);
+            const signature = try current.root.sign(&digest("publish", scope, ""));
+            try current.signCheckpoint(a, context.publication(signature, &receipt, donor_extension), &publication);
+            return .{ .read = ReadGrant.init(t, signature, receipt, token, donor_extension, &publication) };
         }
-        return result;
+        try context.verifyProbe(context.probeResponse(&challenge, response.body[0..64].*), response.body[64..]);
+        if (t.isCohortProbe()) return .probe;
+        const signature = try current.root.sign(&digest("publish", scope, ""));
+        try current.signCheckpoint(a, context.upload(signature), &publication);
+        var grant: UploadGrant = undefined;
+        _ = upload_codec.Encoder.encode(&grant, &(signature ++ publication));
+        return .{ .upload = grant };
     }
 
     pub fn admit(self: Authority, a: A, t: Transfer, encoded: []const u8) !void {
@@ -581,20 +581,11 @@ pub const ReadGrant = struct {
         return self.authorization()[proofOffset(self.transfer)..];
     }
 
-    fn addStrict(self: *ReadGrant, token: *const capability.Header, receipt: *const [pq.hybrid_size]u8, publication: *const [pq.hybrid_size]u8) void {
-        const start = proofOffset(self.transfer);
-        @memcpy(self.pq_read[0..start], self.value[0..start]);
-        self.pq_read[start..][0..@sizeOf(capability.Header)].* = token.*;
-        const extensions = self.value[start + classical_len ..];
-        extensions[0..pq.hybrid_size].* = receipt.*;
-        extensions[pq.hybrid_size..][0..pq.hybrid_size].* = publication.*;
-    }
-
     pub fn proofOffset(t: Transfer) usize {
         return if (t.cohort == null) prefix_len else cohort_prefix_len;
     }
 
-    fn init(t: Transfer, signature: Signature, receipt: Signature) ReadGrant {
+    fn init(t: Transfer, signature: Signature, receipt: Signature, token: *const capability.Header, donor: *const [pq.hybrid_size]u8, publication: *const [pq.hybrid_size]u8) ReadGrant {
         var binding: [24]u8 = undefined;
         std.mem.writeInt(u64, binding[0..8], t.group, .big);
         std.mem.writeInt(u64, binding[8..16], t.to, .big);
@@ -602,7 +593,13 @@ pub const ReadGrant = struct {
         var result: ReadGrant = .{ .transfer = t, .value = undefined };
         result.value[0..prefix_len].* = std.fmt.bytesToHex(binding, .lower);
         if (t.cohort) |commitment| result.value[prefix_len..cohort_prefix_len].* = std.fmt.bytesToHex(commitment, .lower);
-        result.value[proofOffset(t)..][0..classical_len].* = std.fmt.bytesToHex(signature, .lower) ++ std.fmt.bytesToHex(receipt, .lower);
+        const start = proofOffset(t);
+        @memcpy(result.pq_read[0..start], result.value[0..start]);
+        result.pq_read[start..][0..@sizeOf(capability.Header)].* = token.*;
+        result.value[start..][0..classical_len].* = std.fmt.bytesToHex(signature, .lower) ++ std.fmt.bytesToHex(receipt, .lower);
+        const extensions = result.value[start + classical_len ..];
+        extensions[0..pq.hybrid_size].* = donor.*;
+        extensions[pq.hybrid_size..][0..pq.hybrid_size].* = publication.*;
         return result;
     }
 

@@ -741,6 +741,17 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertEqual(ordinary.count("CheckpointCredentials.fromPins("), 2)
         snapshot = (root / "raft/transport/managed_snapshot_peer.zig").read_text()
         self.assertIn("checkpoint: CheckpointCredentials,", snapshot)
+        negotiation = function_flow(snapshot, "negotiateProof")
+        # Authenticate the peer before issuing a publication or upload proof.
+        for verifier in ("verifyGrant", "verifyReceipt"):
+            self.assertLess(
+                negotiation.index(f"context.{verifier}("),
+                negotiation.index("context.publication("),
+            )
+        self.assertLess(
+            negotiation.index("context.verifyProbe("),
+            negotiation.index("context.upload("),
+        )
         verify = function_flow(snapshot, "verifyGrantAndCheckpoint")
         for name in ("verifyUpload", "verifyReceipt", "verifyPublication"):
             self.assertIn(f"context.{name}(", verify)
