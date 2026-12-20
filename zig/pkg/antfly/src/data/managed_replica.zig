@@ -4697,6 +4697,12 @@ test "admitted encrypted native replica applies and replays ordered Raft batches
         try std.testing.expectEqual(@as(usize, 0), staged.wal.store.conf_state.voters.len);
     }
 
+    // A staged primary alone cannot authorize even a single-voter writer.
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, runtime.NativeRaftMount.open(a, io, cfg, authority, &cut, &router, undefined, 16 * 1024 * 1024, null));
+    var signer = try signing.preparePqIdentity(a, io, root);
+    defer std.crypto.secureZero(u8, &signer.seed);
+    cut.writer_pins = &.{signer.key_id};
+
     const doc_key = "private-native-account";
     const req: local.storage_db_types.BatchRequest = .{ .writes = &.{.{ .key = doc_key, .value = "{\"value\":\"encrypted-ordered-account\",\"counter\":0}" }} };
     var index: u64 = 0;

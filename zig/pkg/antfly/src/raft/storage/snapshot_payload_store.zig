@@ -666,7 +666,7 @@ pub const ManagedPayloadDigest = struct {
 test "managed checkpoint snapshot retention rejects inconsistent protection on live and cold paths" {
     const peer = @import("../transport/managed_snapshot_peer.zig");
     const encrypted = @import("antfly_local_sources").storage_encrypted_backup;
-    for ([_][]const u8{ encrypted.magic, encrypted.magic ++ "\x01", encrypted.magic ++ "\xff\xff" }) |broken| {
+    for ([_][]const u8{ encrypted.magic, encrypted.magic ++ "\x01", encrypted.magic ++ "\x01\x00", encrypted.magic ++ "\xff\xff" }) |broken| {
         var cold: ManagedPayloadDigest = .{};
         cold.update(0, broken);
         try std.testing.expect(!cold.is_portable);
@@ -674,7 +674,9 @@ test "managed checkpoint snapshot retention rejects inconsistent protection on l
         try std.testing.expect(!peer.Image.matchesProtection(broken, false));
         try std.testing.expectError(error.ManagedSnapshotPeerRejected, peer.requiresGrant(broken));
     }
-    for ([_][]const u8{ encrypted.magic ++ "\x01\x00", encrypted.magic ++ "\x02\x00" }) |header| {
+    {
+        const header = encrypted.magic ++ "\x02\x00";
+        try std.testing.expectEqual(encrypted.Cipher.aes256_gcm, try encrypted.declaredCipher(header));
         var cold: ManagedPayloadDigest = .{};
         cold.update(0, header);
         cold.update(header.len, "body");
