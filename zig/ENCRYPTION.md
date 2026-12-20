@@ -11271,6 +11271,15 @@ cause of the timeout are unknown. On future failures the fixture records
 the original job's phase and progress counters from each reachable
 metadata voter without resubmitting the restore.
 
+After the decoder 357 registration change, stripped Debug CLI
+`ecfe85c883ab` passed two targeted rolling transfers from released
+v0.3.10 Raft (`158465942293`) on encrypted APFS. The data-first run
+restored an indexed relational table to encrypted QuePaxa. The
+metadata-first run restored a document table to encrypted Raft. Both
+used encrypted portable backups, rejected incorrect recovery keys and
+verified the restored data after remount. The other upgrade orders
+retain the earlier evidence below.
+
 Stripped Debug CLI `a04e95225264` passed four metadata-first
 [rolling transfers](e2e/antfly/test_backup_restore.py) from v0.3.10
 plaintext Raft on encrypted APFS. Each three-shard document or indexed
