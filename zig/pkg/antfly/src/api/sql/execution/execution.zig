@@ -102,7 +102,7 @@ test "SQL statement read admission distinguishes availability from corruption an
     const expired: operation.RequestContext = .{ .deadline_ns = 0 };
     var canceled = std.atomic.Value(bool).init(true);
     const stopped: operation.RequestContext = .{ .cancellation = operation.CancellationToken.fromAtomic(&canceled) };
-    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.AddressUnavailable, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
         try std.testing.expectEqual(err, statementFailure(live, err));
         try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
         try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));

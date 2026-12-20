@@ -102,6 +102,13 @@ test "metadata head races remain retryable across runtime callbacks" {
     try std.testing.expect(errorHasStableDetail(error.MetadataSnapshotHeadMismatch));
 }
 
+test "local address exhaustion retains its transport identity across runtime callbacks" {
+    const value = statusFromError(error.AddressUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), value.code);
+    try std.testing.expectEqual(error.AddressUnavailable, errorFromStatus(value));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{ .code = @backingInt(Code.ok), .detail = value.detail }));
+}
+
 test "unavailable quorum remains retryable across runtime callbacks" {
     const transported = statusFromError(error.QuorumUnavailable);
     try std.testing.expectEqual(@backingInt(Code.retryable), transported.code);
@@ -1397,6 +1404,7 @@ pub const Detail = enum(c_int) {
     split_bootstrap_incomplete = 1272,
     split_replication_sequence_gap = 1273,
     row_policy_topology_unsupported = 1274,
+    address_unavailable = 1275,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2366,6 +2374,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.ConnectionTimedOut => status(.timeout, .connection_timed_out),
         error.Cancelled => status(.cancelled, .cancelled),
         error.Canceled => status(.cancelled, .canceled),
+        error.AddressUnavailable => status(.unavailable, .address_unavailable),
         error.ConnectionRefused => status(.unavailable, .connection_refused),
         error.ConnectionResetByPeer => status(.unavailable, .connection_reset_by_peer),
         error.NetworkUnreachable => status(.unavailable, .network_unreachable),
@@ -3618,6 +3627,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .connection_timed_out => "ConnectionTimedOut",
         .cancelled => "Cancelled",
         .canceled => "Canceled",
+        .address_unavailable => "AddressUnavailable",
         .connection_refused => "ConnectionRefused",
         .connection_reset_by_peer => "ConnectionResetByPeer",
         .network_unreachable => "NetworkUnreachable",

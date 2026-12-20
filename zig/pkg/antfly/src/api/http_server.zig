@@ -18060,10 +18060,9 @@ pub const ApiHttpServer = struct {
             error.DeadlineExceeded,
             error.Canceled,
             error.Cancelled,
-            // Transport shutdown is an expected lifecycle outcome, but by
-            // itself does not prove that this batch's commit never began.
-            // Preserve the conservative do-not-retry signal, not an internal
-            // server error or an assertion that nothing was written.
+            // A transport failure during commit may be on a later RPC.
+            // A failed connect alone cannot establish non-admission.
+            error.AddressUnavailable,
             error.ClientShuttingDown,
             => {
                 std.log.warn("public table batch outcome unknown table={s} err={s}", .{ table_name, @errorName(err) });
@@ -49170,7 +49169,8 @@ test "api http server routes table batches through the batch commit hook" {
     try std.testing.expectEqual(@as(usize, 0), writes.transaction_calls);
     try std.testing.expectEqual(@as(usize, 0), writes.batch_calls);
 
-    for ([_]anyerror{ error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome }) |unknown_err| {
+    const unknown_causes = [_]anyerror{ error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
+    for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
         const calls_before = writes.batch_commit_calls;
         var unknown_resp = try executeHttpxTestRequest(&server, .{
@@ -49292,7 +49292,7 @@ test "api http server routes table batches through the batch commit hook" {
     defer legacy_pending_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), legacy_pending_resp.status);
     try std.testing.expect(std.mem.indexOf(u8, legacy_pending_resp.body, "\"status\":\"committed_pending\"") != null);
-    try std.testing.expectEqual(@as(usize, 10) + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
+    try std.testing.expectEqual(@as(usize, 7) + unknown_causes.len + abort_causes.len + admission_pressures.len + descriptor_pressures.len, writes.batch_commit_calls);
     for ([_]anyerror{ error.StorageBusy, error.GenerationTransitionActive }) |unavailable| {
         writes.commit_error = unavailable;
         const calls_before = writes.batch_commit_calls;
