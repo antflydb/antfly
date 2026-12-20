@@ -5361,6 +5361,7 @@ const HotStandbyStandbyReplicationErrorCode = enum(u8) {
     PayloadCrcMismatch,
     MetadataHABindingBusy,
     Other,
+    UnknownHostName,
 };
 
 fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplicationErrorCode {
@@ -5383,6 +5384,7 @@ fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplica
         error.AddressUnavailable => .AddressUnavailable,
         error.TemporaryNameServerFailure => .TemporaryNameServerFailure,
         error.NameServerFailure => .NameServerFailure,
+        error.UnknownHostName => .UnknownHostName,
         error.InvalidInternalReplicationRequest => .InvalidInternalReplicationRequest,
         error.InternalReplicationEndpointNotFound => .InternalReplicationEndpointNotFound,
         error.UnsupportedOperation => .UnsupportedOperation,
@@ -5445,6 +5447,7 @@ fn hotStandbyStandbyReplicationErrorName(code: HotStandbyStandbyReplicationError
         .AddressUnavailable => "AddressUnavailable",
         .TemporaryNameServerFailure => "TemporaryNameServerFailure",
         .NameServerFailure => "NameServerFailure",
+        .UnknownHostName => "UnknownHostName",
         .InvalidInternalReplicationRequest => "InvalidInternalReplicationRequest",
         .InternalReplicationEndpointNotFound => "InternalReplicationEndpointNotFound",
         .UnsupportedOperation => "UnsupportedOperation",
@@ -5511,6 +5514,8 @@ fn isRetryableControlPlaneTransportError(err: anyerror) bool {
         .AddressUnavailable,
         .TemporaryNameServerFailure,
         .NameServerFailure,
+        // A headless service can lose a pod's DNS record between incarnations.
+        .UnknownHostName,
         .NotListening,
         => true,
         else => false,
@@ -28566,6 +28571,7 @@ pub const DataServer = struct {
             // remote metadata. A failed read cannot publish a partial report;
             // the worker keeps the dirty bit and retries from a fresh snapshot.
             error.ReadFailed,
+            error.StoreReportBasisDenied,
             error.StaleLocalGroupStatusGeneration,
             => {},
             error.UnknownStore => {
@@ -30844,12 +30850,22 @@ pub const DataServer = struct {
 
     fn readCanonicalStoreReportBasis(self: *DataServer, store_id: u64, budget: ?antfly.metadata_http_client.RequestBudget) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
         if (store_id == 0) return error.InvalidStoreStatusRequest;
-        const bytes = try self.status_source.systemCatalog(self.alloc, .{
+        const bytes = self.status_source.systemCatalog(self.alloc, .{
             .setting_admin = true,
             .deadline_ns = if (budget) |value| value.deadline_ns else null,
             .deadline_io = if (budget) |value| if (value.io) |*clock| runtime_io_abi.Borrow.init(clock) else null else null,
             .cancellation = if (budget) |value| if (value.cancellation) |signal| signal.token() else .none else .none,
-        }, .{ .store_report_basis = store_id });
+        }, .{ .store_report_basis = store_id }) catch |err| switch (err) {
+            // During rotation the metadata leader may still verify this
+            // body-bound read with the previous key. Keep the last confirmed
+            // cursor and let the report worker retry after its cooldown.
+            // Never infer an empty basis or acknowledge the rejected update.
+            error.Forbidden => return error.StoreReportBasisDenied,
+            // A catalog read across unavailable peers can exhaust its shared
+            // deadline before the worker's HTTP transport times out.
+            error.DeadlineExceeded => return error.Timeout,
+            else => return err,
+        };
         defer self.alloc.free(bytes);
         const parsed = try std.json.parseFromSlice(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, self.alloc, bytes, .{});
         defer parsed.deinit();
@@ -49324,6 +49340,7 @@ fn consumerTests() type {
                 error.AddressUnavailable,
                 error.TemporaryNameServerFailure,
                 error.NameServerFailure,
+                error.UnknownHostName,
                 error.NotListening,
             }) |err| {
                 try std.testing.expect(isHotStandbyStandbyUpstreamTransportError(err));
@@ -49370,6 +49387,7 @@ fn consumerTests() type {
                 error.AddressUnavailable,
                 error.TemporaryNameServerFailure,
                 error.NameServerFailure,
+                error.UnknownHostName,
                 error.NotListening,
             }) |err| {
                 try std.testing.expect(isRetryableControlPlaneTransportError(err));
@@ -66606,6 +66624,9 @@ fn implementationTests() type {
             defer alloc.free(replica_root_dir);
 
             var vopr_io = try @import("vopr").vopr_io.VoprIo.init(.{
+                // A rebase runs the signed catalog read on the report worker's
+                // stack, including the HTTP executor and grant verification.
+                .tasks = .{ .stack_size = thread_config.minimum_partitioned_stack_size },
                 .required = .of(&.{ .clock_read, .synchronization }),
                 .monotonic_ns = 100 * 365 * 24 * 60 * 60 * std.time.ns_per_s,
             });
@@ -66627,6 +66648,8 @@ fn implementationTests() type {
                 update_probes: usize = 0,
                 fallback_reports: usize = 0,
                 stall_report: bool = false,
+                reject_update: bool = false,
+                denied_basis_reads: usize = 0,
                 stall_uri: ?[]const u8 = null,
                 stall_head: bool = true,
 
@@ -66662,6 +66685,18 @@ fn implementationTests() type {
                     try std.testing.expectEqual(antfly.common.http.Method.POST, request.method);
                     const timeout_ms = request.timeout_ms orelse return error.UnboundedStoreReport;
                     try std.testing.expect(timeout_ms <= 2000);
+                    if (std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog")) {
+                        const authority = @import("../system_catalog/setting_authority.zig");
+                        try std.testing.expect(self.reject_update);
+                        try std.testing.expect(std.mem.indexOf(u8, request.body, "store_report_basis") != null);
+                        try std.testing.expect(request.header(internal_service_auth.header_name) != null);
+                        const grant = request.header(authority.header_name) orelse return error.MissingGrant;
+                        const now = @divFloor(platform_time.realtimeNs(), std.time.ns_per_s);
+                        try authority.verify("new-root", "cluster", .admin, request.body, @intCast(now), grant);
+                        try std.testing.expectError(error.Forbidden, authority.verify("old-root", "cluster", .admin, request.body, @intCast(now), grant));
+                        self.denied_basis_reads += 1;
+                        return .{ .status = 403, .body = try response_alloc.dupe(u8, "invalid setting authority grant") };
+                    }
                     if (self.stall_report) {
                         self.vopr_io.monotonic_ns += @as(i96, timeout_ms) * std.time.ns_per_ms;
                         return error.Timeout;
@@ -66674,6 +66709,7 @@ fn implementationTests() type {
                     }
                     try std.testing.expect(std.mem.endsWith(u8, request.uri, "/status/update"));
                     self.update_probes += 1;
+                    if (self.reject_update) return .{ .status = 409, .body = try response_alloc.dupe(u8, "base mismatch") };
                     if (!self.updates_supported) return .{ .status = 404, .body = try response_alloc.dupe(u8, "unsupported") };
                     var update = try std.json.parseFromSlice(store_report_update.Update, response_alloc, request.body, .{});
                     defer update.deinit();
@@ -66804,7 +66840,7 @@ fn implementationTests() type {
             metadata_transport.delayed_error = null;
             server.setRemoteMetadataFetchErrorForTest(null);
             for ([_]bool{ true, false }) |registered| {
-                for ([_]anyerror{ error.NotLeader, error.ConnectionResetByPeer, error.SocketUnconnected }) |transport_error| {
+                for ([_]anyerror{ error.NotLeader, error.ConnectionResetByPeer, error.SocketUnconnected, error.UnknownHostName }) |transport_error| {
                     server.clearMetadataBootstrapRetry();
                     server.store_registration_confirmed = registered;
                     server.store_status_dirty.store(true, .release);
@@ -66864,6 +66900,46 @@ fn implementationTests() type {
             try RuntimeRound.run(&server, &vopr_io);
             try std.testing.expectEqual(probes_before + 2, metadata_transport.update_probes);
             try std.testing.expect(server.store_report_publisher.cursor != null);
+            // A rolling change can leave the metadata leader verifying grants
+            // with the previous root during a store report rebase.
+            _ = remote_metadata.withInternalServiceAuth("internal-service-test-credential", "cluster");
+            remote_metadata.setting_authority_secret = "new-root";
+            remote_metadata.setting_authority_issuer = "cluster";
+            try std.testing.expectError(error.Timeout, server.readCanonicalStoreReportBasis(19, .{
+                .deadline_ns = remote_metadata.awakeNs(),
+                .io = vopr_io.io(),
+            }));
+            const cursor = server.store_report_publisher.cursor.?;
+            const reported_at = server.last_store_status_report_at_ms.load(.acquire);
+            const committed = metadata_transport.reports;
+            metadata_transport.reject_update = true;
+            vopr_io.monotonic_ns += std.time.ns_per_ms;
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(@as(usize, 1), metadata_transport.denied_basis_reads);
+            try std.testing.expectEqual(committed, metadata_transport.reports);
+            try std.testing.expectEqual(@as(usize, 3), metadata_transport.fallback_reports);
+            try std.testing.expectEqualDeep(cursor, server.store_report_publisher.cursor.?);
+            try std.testing.expectEqual(reported_at, server.last_store_status_report_at_ms.load(.acquire));
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            const retry_ms = server.store_report_update_retry_at_ms;
+            try std.testing.expect(retry_ms > server.backgroundMonotonicMs());
+            const before_retry = metadata_transport.requests;
+            remote_metadata.cached_snapshot_at_ms = remote_metadata.awakeMs();
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(before_retry, metadata_transport.requests);
+            metadata_transport.reject_update = false;
+            vopr_io.monotonic_ns = @as(i96, retry_ms) * std.time.ns_per_ms;
+            remote_metadata.cached_snapshot_at_ms = remote_metadata.awakeMs();
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(committed + 1, metadata_transport.reports);
+            try std.testing.expect(server.last_store_status_report_at_ms.load(.acquire) > reported_at);
+            // The early wake queued a capture and requested a fresh observation.
+            // Publishing the queued report must not erase the later wake.
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(committed + 2, metadata_transport.reports);
+            try std.testing.expect(!server.store_status_dirty.load(.acquire));
+            try std.testing.expectError(error.Forbidden, server.handleStoreStatusReportError(error.Forbidden));
             // A stalled publication consumes one transport quantum and then
             // yields to backoff, retaining a dirty observation for recovery.
             metadata_transport.stall_report = true;
