@@ -11704,6 +11704,23 @@ fn useMxbaiQ8TiledKernel(rows: usize, in_dim: usize, out_dim: usize) bool {
     return cudaQ8TiledKernelsEnabled() and rows > 0 and in_dim % 256 == 0 and (isApprovedQuantLinearShape(in_dim, out_dim) or structured_encoder_binding.ettinProjectionShape(in_dim, out_dim));
 }
 
+/// One row without a bias stays off the tensor-core kernel unless a variant is
+/// named, for the same reason as `q4TiledVariantFor`: it unpacks the whole
+/// matrix for one row. Qwen4 decode on a GB10 spent 128 us per 2048x512
+/// projection there.
+fn q8NoBiasVariant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
+    if (rows == 1 and cudaQMatmulVariantChoice() == .auto and cudaQ8_0OneRowTileEnabled()) return null;
+    return mxbaiQ8Variant(rows, in_dim, out_dim);
+}
+
+/// One-row Q8_0 projections split each output's sum across a thread block.
+/// The one-thread-per-output kernel walks the whole input serially (Qwen4
+/// decode on a GB10: 500 us per call, 7.2 against 15.0 tok/s). Summation
+/// order differs, so `=0` restores the serial kernel's bits.
+fn cudaQ8_0OneRowTileEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q8_0_ONE_ROW_TILE", true) or cudaQ4_0DecodeTile8GlobalEnabled();
+}
+
 fn mxbaiQ8Variant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
     if (!useMxbaiQ8TiledKernel(rows, in_dim, out_dim)) return null;
     const variant = cudaQMatmulKernelVariant() orelse return null;
@@ -26085,7 +26102,7 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
     } else if (weight_tensor.quant_type) |quant_type| {
         switch (quant_type) {
             .known => |known| switch (known) {
-                .Q8_0 => if (mxbaiQ8Variant(rows, in_dim, out_dim)) |variant| {
+                .Q8_0 => if (q8NoBiasVariant(rows, in_dim, out_dim)) |variant| {
                     if (try launchQ8TcHmmaNoBias(self, variant, device, input_tensor.buffer, weight_tensor, rows, in_dim, out_dim)) {
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
                     } else {
@@ -26093,7 +26110,7 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_simt, .none, tcFallbackReason(weight_tensor, variant, .q8_0_hmma), rows, in_dim, out_dim, 0);
                     }
                 } else {
-                    if (rows == 1 and cudaQ4_0DecodeTile8GlobalEnabled()) {
+                    if (rows == 1 and cudaQ8_0OneRowTileEnabled()) {
                         self.kernels.launchLinearQ8_0Tile4F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
                             error.CudaKernelUnavailable, error.InvalidCudaState => try self.kernels.launchLinearQ8_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim),
                             else => return err,
