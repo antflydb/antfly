@@ -1104,11 +1104,17 @@ test "query joins cold owner recovery while a warm shard serves and releases" {
     // It can publish completion and downgrade its pin before the other
     // shard's physical open returns. Release the inspection after querying.
     try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", a_path, warm_descriptor, .shared, .resident, .forQuery(.{})));
+    const capture = Source.ReadControls{ .statement_capture = true };
+    try std.testing.expectError(error.Backpressured, source.acquireDescriptorWithMode(1, "docs", a_path, warm_descriptor, false, .resident, capture));
     source.noteWholeCatalogReconciled(inspection.entry, null, .complete);
     inspection.retain();
     inspection.requestTransientRetirement();
     inspection.downgrade();
     try Fixture.query(&source, 1, a_path, false);
+    // B still owns a cold reservation. A can serve its statement
+    // without waiting for B or bypassing its own exclusive inspection.
+    var pin = try source.acquireDescriptorWithMode(1, "docs", a_path, warm_descriptor, false, .resident, capture);
+    pin.deinit();
     inspection.deinit();
     // A's initial attempt saw a busy cold slot. A has since become warm,
     // and B now owns the slot before the retry registers a waiter.
@@ -11105,7 +11111,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         } else .{};
 
         const exclusive = admission != .shared;
-        const shared_query = controls.recovery != .serialize and admission == .shared;
+        // A statement fence borrows the same warm entries as a query.
+        // An unrelated cold reservation must not exclude that borrow.
+        // The group/path reservation checks below still guard cold opens,
+        // and statement_capture never waits on a conflicting transition.
+        const shared_query = (controls.recovery != .serialize or controls.statement_capture) and admission == .shared;
         if (shared_query) {
             if (!self.mutex.state.tryLock()) return error.StorageKernelOwnerRegistryContended;
         } else if (!self.mutex.tryLock()) return error.StorageKernelOwnerTransitionRequired;
