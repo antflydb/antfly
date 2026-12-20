@@ -578,7 +578,14 @@ def _create_cluster_table_when_admitted(
                 timeout=remaining,
             )
             cluster.assert_processes_alive()
-            if (
+            committed = last_response.status_code == 202
+            if committed:
+                status = _check_response(last_response).get("status")
+                assert status in (
+                    "committed_visibility_pending",
+                    "committed_repair_required",
+                ), f"unexpected table create status: {status}"
+            if committed or (
                 last_response.status_code == 409
                 and last_response.headers.get("X-Antfly-Raft-Mutation-Outcome")
                 == "unknown-v1"
@@ -597,7 +604,15 @@ def _create_cluster_table_when_admitted(
                     if observed is not None:
                         if observed.status_code == 200:
                             table = _check_response(observed)
-                            verify_observed_definition(table)
+                            if committed:
+                                # This POST committed the requested definition.
+                                # Only its visibility is pending. Unknown outcomes
+                                # still need complete definition reconciliation.
+                                assert table.get("name") == table_name, (
+                                    "observed table name mismatch"
+                                )
+                            else:
+                                verify_observed_definition(table)
                             return remember_table(table)
                         if observed.status_code not in (404, 503):
                             _check_response(observed)

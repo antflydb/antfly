@@ -247,3 +247,38 @@ def test_unknown_create_unmodeled_options_fail_closed(monkeypatch):
             cluster, session, "unique", {**_definition(), "tablespace_name": "unknown"}
         )
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize(
+    "status", ["committed_visibility_pending", "committed_repair_required"]
+)
+def test_committed_indexed_create_observes_table_id_once(monkeypatch, status):
+    table = dict(_table(), table_id="47")
+    cluster, session, reads, writes, _ = _harness(
+        monkeypatch,
+        [_response(404, {}), _response(503, {}), _response(200, table)],
+        _response(202, {"status": status}),
+    )
+    cluster.table_ids = {}
+    definition = dict(_definition(), indexes={"counts": {"type": "algebraic"}})
+    assert (
+        backups._create_cluster_table_when_admitted(
+            cluster, session, "unique", definition
+        )
+        == table
+    )
+    assert cluster.table_ids == {"unique": 47}
+    assert len(writes) == 1
+    assert len(reads) == 3
+    assert reads[-1][1]["timeout"] < writes[0][1]["timeout"]
+
+
+def test_unrecognized_accepted_create_cannot_replay(monkeypatch):
+    cluster, session, reads, writes, _ = _harness(
+        monkeypatch, [_response(404, {})], _response(202, {"status": "pending"})
+    )
+    with pytest.raises(AssertionError, match="unexpected table create status"):
+        backups._create_cluster_table_when_admitted(
+            cluster, session, "unique", _definition()
+        )
+    assert len(writes) == len(reads) == 1
