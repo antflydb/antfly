@@ -77,8 +77,19 @@ pub fn statementReadAdmissionError(context: operation.RequestContext, err: anyer
 /// pre-admission failure: live requests retain their exact original error.
 fn statementFailure(context: operation.RequestContext, err: anyerror) anyerror {
     const operational = read_errors.normalizeDistributedQueryOperationalError(err);
-    if (operational == error.ReadUnavailable or operational == error.DistributedQueryUnavailable or operational == error.SqlStatementReadUnavailable)
-        context.ensureActive() catch |expired| return expired;
+    switch (operational) {
+        error.ReadUnavailable,
+        error.DistributedQueryUnavailable,
+        error.SqlStatementReadUnavailable,
+        // Lock observations authorize against metadata before reading the
+        // participant. Either barrier can consume the statement deadline.
+        error.CatalogRoutingSnapshotTimeout,
+        error.MetadataLinearizableReadTimeout,
+        error.CatalogRoutingUnavailable,
+        error.StorageOwnerAdmissionPending,
+        => context.ensureActive() catch |expired| return expired,
+        else => {},
+    }
     return err;
 }
 
@@ -102,6 +113,11 @@ test "SQL statement read admission distinguishes availability from corruption an
     const expired: operation.RequestContext = .{ .deadline_ns = 0 };
     var canceled = std.atomic.Value(bool).init(true);
     const stopped: operation.RequestContext = .{ .cancellation = operation.CancellationToken.fromAtomic(&canceled) };
+    for ([_]anyerror{ error.CatalogRoutingSnapshotTimeout, error.MetadataLinearizableReadTimeout, error.CatalogRoutingUnavailable, error.StorageOwnerAdmissionPending }) |err| {
+        try std.testing.expectEqual(err, statementFailure(live, err));
+        try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
+        try std.testing.expectEqual(error.Canceled, statementFailure(stopped, err));
+    }
     for ([_]anyerror{ error.GroupLeaderUnavailable, error.LeaderUnavailable, error.NotLeader, error.UnknownGroup, error.TopologyChanged, error.ReadIndexTimeout, error.ReadUnavailable, error.ConnectionRefused, error.AddressUnavailable, error.StorageReadTemporarilyUnavailable, error.SqlStatementReadUnavailable }) |err| {
         try std.testing.expectEqual(err, statementFailure(live, err));
         try std.testing.expectEqual(error.DeadlineExceeded, statementFailure(expired, err));
