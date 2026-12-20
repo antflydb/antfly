@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 29 combined cases passed at ebc34467e3, including 213 tagged reads, pinned joins, Lake replacement and failover. The 600-rotation run returned 1,366 correct histograms. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
-| No avoidable search failures | At ebc34467e3 nine starts and the first 1,366 reads passed. An independent repeat had seven HTTP 504s in 1,662 requests. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
-| Bounded readers with writer progress | At ebc34467e3 up to 12 commits during one exact scan. All 624 decisions retired and four metadata WAL drops observed. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
+| No mixed revisions | At experimental e1461ce010 all 1,517 returned histograms were exact. Earlier combined coverage included tagged reads, pinned joins, Lake replacement and failover. | Repeat on the final candidate and verify provider revocation separately. |
+| No avoidable search failures | At e1461ce010 three reads failed at rotation 543. Earlier 958e54407f returned all 1,568 reads. | Identify the admission failure, rerun the full suite and investigate the release-branch timeout. |
+| Bounded readers with writer progress | At e1461ce010 ten commits overlapped a scan, all 624 decisions retired and combined RSS peaked at 2,193,360 KiB. Earlier 958e54407f exceeded 3 GiB. | Repeat under cancellation and replacement and verify long-run page, compaction and disk bounds. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -51,6 +51,49 @@ abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
+- **Admission gate open at experimental e1461ce010.** In 422.739 s,
+  600 rotations on 16 shards and 120,000 rows yielded 1,438 exact
+  materialized reads, 78 forced scans and one natural fallback. A 503
+  and two 504s coincided with a 5.601 s write. All three exhausted
+  their admission budget with 32–44 fence capture errors per request.
+  No interval alignment retries were recorded. Materialized p99 was
+  1.625 s, combined read p99 5.756 s and write p99 1.222 s. Peak disk
+  was 495,208 KiB with four metadata WAL drops. Transient scan scratch
+  now uses a reclaiming allocator. The RSS comparison is observational.
+  The ranked cohort tests passed (65 plus 4).
+- **Separate seed stall.** A 9.2 s statement apply held the data Raft
+  owner during seeding. At 9ce7164914 a contended idle close yields
+  before recording a receipt. The admission suite passed, including
+  retry and duplicate delivery after contention. This does not establish
+  the cause of the later failures at batch 543.
+- **Combined rerun at 7c6798d4d6.** Signed rollback passed. Of 29
+  cases, two had local connection errors (Darwin errno 49) and passed
+  in isolation. Freeze election failed during setup when a committed
+  table creation returned 202. At 955f8bcf5c setup observes the table
+  within its original deadline without repeating the mutation. All 17
+  reconciliation tests passed. Repeat the live election case.
+
+
+- **Split gate open.** At 958e54407f, 16 combined cases passed before
+  signed rollback timed out waiting for the freeze interception. Data
+  node 6 exited its control round with DeadlineExceeded immediately
+  after the store report worker deferred the same error. The remaining
+  13 cases, including that rollback, passed separately. The deterministic
+  borrowed-clock worker test reproduced the exit. At 4c3275b711 both
+  the worker and bootstrap classification tests passed. Metadata RPC
+  expiry triggers bounded bootstrap backoff without classifying an
+  ambiguous mutation as rejected. Recheck the combined suite.
+- **Resource gate failed at experimental 958e54407f.** One 120,000-row
+  #2164 run on 16 shards completed 600 rotations and 1,568 correct
+  reads in 419.914 s. All 1,489 materialized and 79 forced scan requests
+  succeeded. Read p99 was 1.607 s materialized and 5.539 s combined.
+  Write p99 was 1.186 s. Ten commits overlapped a scan. All 624 decisions
+  retired. Peak allocated disk was 491,968 KiB with four metadata WAL
+  drops. At batch 190 data RSS was 2,869,792 KiB and metadata RSS was
+  553,168 KiB. Their sum exceeded the 3,145,728 KiB ceiling by 277,232
+  KiB. Retirement RSS fell to 1,772,000 KiB. Investigate the transient
+  high water mark and the 8.703 s owner lock hold during seed apply.
+  Keep the gate unchanged and repeat on a fresh cluster.
 
 - **Experimental WAL branch based on f4b917fc22.** The three-voter
   regression holds the second append for 12.3 simulated seconds.
