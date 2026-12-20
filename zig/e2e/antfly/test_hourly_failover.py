@@ -193,6 +193,21 @@ def test_hourly_owner_replacement(replicated_cluster):
             )
             return token
 
+        # A recovery-only replacement must serve the installed timeline even
+        # though it cannot nominate a new migration. Keep both survivors on
+        # the migration build and reuse each victim's original Raft directory.
+        recover = os.getenv("ANTFLY_HOURLY_RECOVER_BIN")
+        if recover:
+            assert os.environ["ANTFLY_HOURLY_ACTIVATION_SCAN"] == "migrate"
+            assert os.path.isabs(recover) and os.access(recover, os.X_OK)
+            for prefix in (
+                cluster.data_command_prefix,
+                cluster.metadata_command_prefix,
+            ):
+                assert not os.path.samefile(recover, prefix[0])
+            cluster.data_command_prefix = (recover, "data")
+            cluster.metadata_command_prefix = (recover, "metadata")
+
         first = "2026-12-01T08:00:00Z"
         second = "2026-12-01T09:00:00Z"
         write(0, first)
@@ -249,6 +264,14 @@ def test_hourly_owner_replacement(replicated_cluster):
         finally:
             cluster.restart_crashed_node(metadata=True, index=metadata_id - 1)
         verify((victim + 2) % 3, third, newest)
+        if recover:
+            fourth = "2026-12-01T11:00:00Z"
+            write(victim, fourth)
+            final = verify(victim, fourth, newest)
+            assert issued[final] > issued[newest]
+            for index in range(3):
+                verify(index, fourth, final)
+            print("hourly recovery-only replacements served and advanced the floor")
 
 
 @pytest.mark.skipif(
@@ -371,7 +394,7 @@ def test_hourly_catalog_activation(replicated_cluster):
                 time.sleep(0.5)
             return cluster.data_api_urls[0] + path, query
 
-        def read(table, *, activated):
+        def read(table, *, activated, enrolling=True):
             url, query = table
             deadline = time.monotonic() + 90
             while True:
@@ -387,6 +410,11 @@ def test_hourly_catalog_activation(replicated_cluster):
                         return result["revision_token"]
                     if not activated:
                         return None
+                assert enrolling, (
+                    response.status_code,
+                    result,
+                    activation_errors(cluster),
+                )
                 assert time.monotonic() < deadline, activation_errors(cluster)
                 time.sleep(0.25)
 
@@ -407,4 +435,8 @@ def test_hourly_catalog_activation(replicated_cluster):
         )
         response = session.post(url + "/query", json=wrong, timeout=15)
         assert response.status_code in (400, 409, 422), response.text[:256]
-        read(last, activated=True)
+        # Once the first table is serving, sibling activation and a rejected
+        # foreign token must not introduce a new availability window.
+        read(last, activated=True, enrolling=False)
+        read(earlier, activated=True, enrolling=False)
+        read(control, activated=migrate, enrolling=False)

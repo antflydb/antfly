@@ -318,6 +318,97 @@ def require_retirement(api, expected):
             time.sleep(0.25)
 
 
+def allocated_kib(root):
+    # Checkpoints unlink files during enumeration. A file removed before
+    # stat no longer belongs in this sample. Surface all other I/O errors.
+    def onerror(error):
+        if not isinstance(error, FileNotFoundError):
+            raise error
+
+    root.stat()
+    seen = set()
+    blocks = 0
+    for directory, _, files in os.walk(root, onerror=onerror):
+        for name in files:
+            try:
+                stat = os.lstat(os.path.join(directory, name))
+            except FileNotFoundError:
+                continue
+            identity = (stat.st_dev, stat.st_ino)
+            if identity not in seen:
+                seen.add(identity)
+                blocks += stat.st_blocks
+    return (blocks + 1) // 2
+
+
+def test_hourly_allocated_kib(tmp_path):
+    path = tmp_path / "payload"
+    path.write_bytes(b"x" * 65536)
+    os.link(path, tmp_path / "alias")
+    assert allocated_kib(tmp_path) == (path.stat().st_blocks + 1) // 2
+    with pytest.raises(FileNotFoundError):
+        allocated_kib(tmp_path / "missing")
+
+
+def hourly_resources(server, batch):
+    # Measure only the two local fixture processes. RSS includes mapped pages
+    # and code. Allocated disk blocks exclude sparse holes and test logs.
+    def rss(proc):
+        assert proc.poll() is None
+        args = ["ps", "-o", "rss=", "-p", str(proc.pid)]
+        return int(subprocess.check_output(args, timeout=10))
+
+    metadata = server.root / "metadata-replicas"
+    data = server.replica_root
+    wal = metadata / "metadata-apply-store" / "wal"
+    usage = {
+        "metadata_rss": rss(server.metadata_proc),
+        "data_rss": rss(server.data_proc),
+        "metadata_disk": allocated_kib(metadata),
+        "data_disk": allocated_kib(data),
+        "metadata_wal": allocated_kib(wal),
+    }
+    print(f"hourly sample_kib batch={batch} {usage}", flush=True)
+    return usage
+
+
+def check_hourly_resources(samples):
+    # Qualification limits for this fixed-size overwrite workload, independent
+    # of the number of rotations. Require evidence of an actual WAL checkpoint.
+    peaks = {key: max(row[key] for row in samples) for key in samples[0]}
+    drops = sum(
+        after["metadata_wal"] < before["metadata_wal"]
+        for before, after in zip(samples, samples[1:])
+    )
+    # Combine co-sampled processes. Independent peaks may be minutes apart.
+    for resource in ("rss", "disk"):
+        peaks[f"combined_{resource}"] = max(
+            row[f"metadata_{resource}"] + row[f"data_{resource}"] for row in samples
+        )
+    print(f"hourly peak_kib={peaks} wal_drops={drops}", flush=True)
+    assert peaks["combined_rss"] <= 3072 * 1024, peaks
+    assert peaks["combined_disk"] <= 1024 * 1024, peaks
+    assert peaks["metadata_wal"] <= 64 * 1024, peaks
+    assert drops > 0, peaks
+
+
+def test_hourly_resource_limits_require_checkpoint_and_bound_each_sample():
+    first = dict(
+        metadata_rss=2048 * 1024,
+        data_rss=1024 * 1024,
+        metadata_disk=256 * 1024,
+        data_disk=768 * 1024,
+        metadata_wal=64 * 1024,
+    )
+    last = dict(first, metadata_rss=1024 * 1024, data_rss=2048 * 1024, metadata_wal=1)
+    check_hourly_resources([first, last])
+    with pytest.raises(AssertionError):
+        check_hourly_resources([first, first])
+    for key in first:
+        with pytest.raises(AssertionError):
+            check_hourly_resources([{**first, key: first[key] + 1}, last])
+
+
 def histogram_errors(key, buckets, expected):
     if sum(b["doc_count"] for b in buckets) != sum(expected.values()):
         yield f"{key}_wrong_mass"
@@ -448,6 +539,21 @@ def test_torn_rotation_preserves_mass_but_changes_hours():
 @pytest.mark.parametrize(
     "mode,n,shards,rounds",
     [
+        # Query throughout owner-by-owner enrollment, without waiting
+        # between successful legacy probes or seeding a large table.
+        *[
+            pytest.param(
+                "activation",
+                0,
+                width,
+                0,
+                marks=pytest.mark.skipif(
+                    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+                    reason="requires an isolated timeline qualification cluster",
+                ),
+            )
+            for width in (16, 32, 64)
+        ],
         ("empty_ranges", 960, 4, 0),
         ("restart_indexed", 960, 4, 8),
         ("tagged", 960, 4, 10),
@@ -581,8 +687,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                     flush=True,
                 )
                 check_activation_probes(probes)
+                if mode == "activation":
+                    return
                 break
-            time.sleep(min(0.25, deadline - now))
+            if mode != "activation" or state != "legacy":
+                time.sleep(min(0.25, deadline - now))
     hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
     prefixes = ["\x07", "\x1d", "*", "7", "K", "T", "m", "y", "Ö", "ѐ", "愛", "𐌰"]
     if mode == "empty_ranges":
@@ -1042,6 +1151,12 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 if stop.is_set():
                     return counts, routes
 
+    measure = mode == "distributed" and os.getenv("ANTFLY_HOURLY_RESOURCES") == "1"
+    samples = []
+    if measure:
+        assert qualified and rounds >= 600 and n == 120000 and shards == 16
+        assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1" and force_scan
+        samples.append(hourly_resources(api._server, 0))
     epoch = time.monotonic_ns()
     with ThreadPoolExecutor(4) as pool:
         jobs = [pool.submit(reader, index) for index in range(4)]
@@ -1056,6 +1171,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 write(range(n if tagged else (24 if i % 2 == 0 else 120)), i + 1)
                 elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
                 write_latency[elapsed_ms] += 1
+                if measure and (i + 1) % 10 == 0:
+                    samples.append(hourly_resources(api._server, i + 1))
                 if elapsed_ms >= 500:
                     print(
                         f"slow batch={i + 1} start_ms={(started - epoch) // 1_000_000} "
@@ -1145,7 +1262,6 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     if distributed_indexed:
         assert results[("materialized_temporal",)] > 0, results
         assert final == ("materialized_temporal",), final
-    assert sum(results.values()) > 4 and all(map(successful, results)), results
     if tagged:
         # Every populated range has the same keys overwritten by every
         # tagged batch. Even a coherent-looking set of bins is wrong if a
@@ -1193,6 +1309,14 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             "restart_indexed",
         }
         require_retirement(api, (n + 4999) // 5000 + rounds)
+
+    if measure:
+        samples.append(hourly_resources(api._server, "retired"))
+        check_hourly_resources(samples)
+
+    # Preserve every failed request, but collect retirement and high-water
+    # evidence even when the workload missed its availability gate.
+    assert sum(results.values()) > 4 and all(map(successful, results)), results
 
     crash = os.getenv("ANTFLY_HOURLY_CRASH_DECISION")
     if qualified and tagged and crash:

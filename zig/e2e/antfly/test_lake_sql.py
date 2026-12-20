@@ -2666,8 +2666,12 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             deadline = time.monotonic() + 100
             observed_new = None
             while True:
-                page = replacement_page(allow_gap=True)
-                if page is not None and page[3] == 4:
+                # Only the invalidated manifest can lack a readable object.
+                # Once a new cut serves, rebuilding must neither regress to
+                # the invalid cut nor interrupt the replacement reader.
+                page = replacement_page(allow_gap=observed_new is None)
+                if page is not None:
+                    assert page[3] == 4 and page[0] != old_page[0], page
                     observed_new = page
                 if replacement.done():
                     replacement.result()
