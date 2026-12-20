@@ -119,6 +119,19 @@ covers three voters, two backup proposers and two draw ranks. It leaves
 unbounded agreement and liveness open.
 Run `make tla-check-quepaxa-retry-draw-later` from `zig/`.
 
+The [extended retry model](../../specs/tla/QuePaxaRetryDrawExtended.cfg)
+checks the same two cold backups through step 26. TLC generated 130,206,195
+states and visited 11,264,044 distinct states to depth 70 without finding
+an agreement violation. A control run with `CarryPrevious = FALSE`
+produced conflicting decisions after 83,217 distinct states. Run
+`make tla-check-quepaxa-retry-draw-extended` from `zig/`.
+
+A separate [WAL regression](src/contracts.zig) repeats one schedule for
+64 consecutive rounds with lost replies, cold recorder reopens and late
+duplicates. Both backups retry their exact requests. When contention ends,
+the surviving proposer recovers the original decision at step 270.
+This trace does not establish agreement for every schedule at that depth.
+
 ## Ordered log
 
 The log supports windowed command IDs composed of an issuing prefix index and

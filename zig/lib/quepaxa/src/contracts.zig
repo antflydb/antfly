@@ -785,8 +785,12 @@ test "two backups retry draws across two rounds before deciding at step twenty t
     try replaySlowRecovery(.repeated_retries);
 }
 
-fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_draw, concurrent_draws, later_retries, repeated_retries }) !void {
-    const later_retries = trace == .later_retries or trace == .repeated_retries;
+test "two cold backups retain the original decision through 64 consecutive lost draw rounds" {
+    try replaySlowRecovery(.long_retries);
+}
+
+fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_draw, concurrent_draws, later_retries, repeated_retries, long_retries }) !void {
+    const later_retries = trace == .later_retries or trace == .repeated_retries or trace == .long_retries;
     const Core = qp.Slot(u64, 3);
     const Replica = qp.WalStore(u64, 3, TestWal);
     const Schedule = struct {
@@ -967,23 +971,28 @@ fn replaySlowRecovery(comptime trace: enum { lost_reply, paired, draws, retry_dr
             if (later_retries) {
                 try other.retry(&replicas, &wals, random);
             } else try std.testing.expectEqual(.broadcast, try Schedule.send(&first, 0, 2, &replicas[2], random));
-            const decision_step = if (trace == .repeated_retries) 22 else 18;
+            const decision_step = switch (trace) {
+                .long_retries => 12 + 4 * 64 + 2,
+                .repeated_retries => 22,
+                else => 18,
+            };
             for (13..decision_step) |step| {
-                if (trace == .repeated_retries and step == 16) {
-                    // The second backup still holds its first step-thirteen
-                    // reply. It learns step sixteen from voter two while the
-                    // first backup's low draw at voter zero is in flight.
-                    try std.testing.expectEqual(16, first.step);
+                if (step % 4 == 0 and step + 2 < decision_step) {
+                    // The second backup still holds one reply from the prior
+                    // round. It catches up at voter two while the first
+                    // backup's low draw at voter zero is in flight.
+                    try std.testing.expectEqual(step - 3, second.step);
+                    try std.testing.expectEqual(step, first.step);
                     const low = try Schedule.Lost.record(&first, 0, 1, &replicas, random);
                     try std.testing.expectEqual(.wait, try Schedule.send(&first, 0, 2, &replicas[2], random));
                     try std.testing.expectEqual(.broadcast, try Schedule.send(&second, 1, 2, &replicas[2], random));
-                    try std.testing.expectEqual(16, second.step);
+                    try std.testing.expectEqual(step, second.step);
                     const high_draw = try Schedule.Lost.record(&second, 1, 2, &replicas, random);
                     try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 2, &replicas[2], random));
                     try high_draw.retry(&replicas, &wals, random);
                     try low.retry(&replicas, &wals, random);
                     // The high draw reaches the next quorum ahead of the
-                    // low one, preventing an early decision at step eighteen.
+                    // low one, forcing another round.
                     try std.testing.expectEqual(.wait, try Schedule.send(&second, 1, 0, &replicas[0], random));
                     continue;
                 }
