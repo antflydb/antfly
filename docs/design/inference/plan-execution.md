@@ -1220,8 +1220,7 @@ pipelined step is slow because its token reaches the next step as a device
 id, and the embedding gather then uploads LightOnOCR's host-side table
 (about 600 MB as F32) on every token (`embeddingLookupTensorOp` falls to
 `primGatherOp`). A recurrent model therefore takes unpipelined planned
-steps (`ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE=1` tries pipelining) until
-the table can stay on the device. The step's side weights (conv kernel,
+steps until the table can stay on the device. The step's side weights (conv kernel,
 `A_log`, `dt_bias`, norm) are cached by the model value's identity; read
 back on every step, they would also stall a pipelined frame.
 
