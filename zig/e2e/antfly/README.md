@@ -305,6 +305,28 @@ place of denial. A separate case cuts the data quorum and requires a read
 to return no rows while the gateway cannot validate its grant. Both cases
 check access again after the links heal.
 
+### Source knowledge on distributed owners
+
+Set `ANTFLY_BIN` to the absolute path of the combined server. From the
+repository root, compile the Go source publisher tests once and run them
+against disposable three-voter metadata and data groups with shared document
+artifact storage.
+
+```bash
+mkdir -p zig/zig-out/bin
+(cd go/pkg/sources && go test -c -o ../../../zig/zig-out/bin/source-knowledge.test .)
+cd zig/e2e/antfly
+ANTFLY_SOURCES_TEST_BIN="$PWD/../../zig-out/bin/source-knowledge.test" \
+  ANTFLY_E2E_QUEPAXA=1 uv run --locked --with PyYAML python -m pytest -n0 \
+  test_source_knowledge_recovery.py
+```
+
+The permissions case checks narrowed and withdrawn access to shared evidence
+through all three data gateways.
+The domain and recipe cases restart cold majorities of both groups before
+querying the original data through the public gateway. Each engine runs
+the same Go assertions. The suite skips when the probe is unset.
+
 ## Matched public route observations
 
 To check all public database routes on a single candidate, build the combined

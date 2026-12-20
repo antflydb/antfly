@@ -1502,6 +1502,16 @@ passed 12 consecutive repetitions. If admission explicitly reports an
 unknown outcome, the client repeats the same request with the same key
 and checks that the returned job ID is unchanged.
 
+The [source knowledge suite](../../e2e/antfly/README.md#source-knowledge-on-distributed-owners)
+passed all six cases in 336 seconds on December 20, 2026. Both engines
+used the same stripped Debug executable on macOS arm64 (SHA-256
+`1c7205b86f259865dd89094bb6f3c3f2d0daf622471c39c39aa8c5b519b98fb3`).
+The permission case checked the first successful response at each data
+gateway after narrowing access. The other cases checked domain isolation
+and recipe changes with cold majorities of both metadata and data voters.
+During historical graph replay, a missing producer can be reconciled
+from the serving catalog only for the same physical root and range.
+
 Rolling tenant upgrades from `6f1fe42d3f` to `66d392e69e` passed on Raft
 metadata ingress and both data gateways. One earlier Raft data gateway
 run returned SQLSTATE `XX000` with `RuntimeBoundaryFailure` during restart.

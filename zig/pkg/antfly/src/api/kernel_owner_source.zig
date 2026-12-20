@@ -2481,7 +2481,40 @@ pub const ProvisionedKernelOwnerSource = struct {
             .historical_raft_apply = true,
             .apply_open = request,
             .prepare_graph_indexes = request.prepare_graph_indexes,
-        });
+        }) catch |err| {
+            // Graph replay installs missing namespaces only. A cold replica
+            // may not yet have the asset producers for those namespaces.
+            // Reconcile through current serving admission on this executor,
+            // never install a producer catalog from an old log entry.
+            if (err != error.InvalidIndexConfig or !request.prepare_graph_indexes or
+                request.refresh_serving_catalog or request.entry == null) return err;
+            const context: request_operation.RequestContext = .{
+                .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s,
+            };
+            var budget = self.catalog.budget(null);
+            budget.deadline_ns = budget.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
+            var current = try self.loadDescriptorWithBudget(self.alloc, request.group_id, request.table_name, budget);
+            defer current.deinit(self.alloc);
+            if (!sameGraphReplayRoot(request.descriptor, current.view())) return err;
+            const result = try self.reconcileDescriptorCatalog(request.group_id, request.table_name, current.path, current.view(), null, false, true, context, current.readControls(.{}));
+            if (result.state == .busy) return error.StorageKernelOwnerTransitionRequired;
+            // Keep the ordinary bounded backoff for persistent failures.
+            // The next turn must reacquire the exact committed descriptor.
+            return err;
+        };
+    }
+
+    fn sameGraphReplayRoot(entry: descriptor_contract.Descriptor, current: descriptor_contract.Descriptor) bool {
+        return entry.identity.eql(current.identity) and entry.lsm_root_generation == current.lsm_root_generation and
+            entry.sql_persistence == null and current.sql_persistence == null and
+            entry.native_reset_source == null and current.native_reset_source == null and
+            restoreBindingMatches(current.restore, entry.restore, false) and
+            entry.restore_bootstrap_json.len == 0 and current.restore_bootstrap_json.len == 0 and
+            entry.initial_child_bootstrap_json.len == 0 and current.initial_child_bootstrap_json.len == 0 and
+            !entry.restore_cancel_recovery and !current.restore_cancel_recovery and
+            !entry.restore_ha_replay and !current.restore_ha_replay and
+            std.meta.eql(entry.table_storage, current.table_storage) and
+            descriptor_contract.initialRangesEqual(entry.initial_range, current.initial_range);
     }
 
     pub fn withGroupVisibleRootGeneration(
@@ -16423,6 +16456,25 @@ test "owner shutdown joins recovery close while raft progress remains available"
     gate.close_release.set(io);
     try shutdown.done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     if (shutdown.failure) |err| return err;
+}
+
+test "graph replay catalog recovery cannot cross a root, range or bootstrap boundary" {
+    const matches = ProvisionedKernelOwnerSource.sameGraphReplayRoot;
+    const entry: descriptor_contract.Descriptor = .{ .identity = .{ .table_id = 7, .shard_id = 8, .range_id = 9 }, .lsm_root_generation = 2 };
+    var current = entry;
+    current.indexes_json = "{}";
+    try std.testing.expect(matches(entry, current));
+    current.identity.range_id += 1;
+    try std.testing.expect(!matches(entry, current));
+    current = entry;
+    current.lsm_root_generation += 1;
+    try std.testing.expect(!matches(entry, current));
+    current = entry;
+    current.restore_bootstrap_json = "private";
+    try std.testing.expect(!matches(entry, current));
+    current = entry;
+    current.initial_child_bootstrap_json = "child";
+    try std.testing.expect(!matches(entry, current));
 }
 
 test "historical apply requires the exact restore binding" {
