@@ -1902,6 +1902,22 @@ test kills the restore coordinator, waits for a surviving voter to finish the
 same job under a higher attempt number, and compares the public job list to
 the individual job while the original coordinator remains offline.
 
+Distributed restore jobs run on metadata voters. Send restore admission
+and status requests to the metadata API even when a data gateway produced
+the backup. Keep the same idempotency key when following a worker change.
+Both engines use committed store reports, schema progress, restore progress
+and job changes to wake waiting work. An indexed owner receipt signals
+progress only when it advances the plan. Replaying that receipt leaves the
+wait unchanged. A wakeup does not grant authority or reset failure backoff.
+[QuePaxa restore worker](../../pkg/antfly/src/metadata/quepaxa_restore_runtime.zig) ·
+[Restore job scheduling](../../pkg/antfly/src/api/restore_jobs.zig)
+
+The [tenant recovery scenarios](../../e2e/antfly/test_tenant_failover.py)
+restore portable and native backups into a new cluster. They check that
+protected rows stay unavailable through a data restart until the original
+policy is installed. Reissuing selected grants must leave withdrawn tenants
+without access. These scenarios use the same engine at both ends.
+
 The distributed backup tests update, insert, and delete indexed documents
 after capturing a three-shard backup. After a cold restart, Raft and QuePaxa
 restore the checkpoint's rows and full-text results on every gateway. A

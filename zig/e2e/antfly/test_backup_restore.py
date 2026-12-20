@@ -2551,6 +2551,15 @@ class ThreeByThreeBackupCluster:
             )
         return self.metadata_public_urls[leader_id - 1]
 
+    def restore_url(self, *, timeout_s: float) -> str:
+        # Distributed restore jobs live on metadata. The data gateway can
+        # produce a backup but has no durable restore job store.
+        # Callers supply their own credentials, including for denial tests.
+        index = self.wait_for_metadata_work_owner(timeout_s=timeout_s)
+        return antfly_public_api_url(
+            self.metadata_admin_urls[index], root=ANTFLY_PUBLIC_API_ROOT
+        )
+
     def backup_url(self, *, timeout_s: float) -> str:
         if self.backend == "quepaxa":
             return self.data_api_urls[0]

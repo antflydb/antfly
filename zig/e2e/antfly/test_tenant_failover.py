@@ -60,6 +60,7 @@ from test_backup_restore import (
     ThreeByThreeBackupCluster,
     _create_cluster_table_when_admitted,
     _file_location,
+    _is_metadata_not_leader_response,
     _quepaxa_backend,
     _seed_cluster_docs_when_writable,
 )
@@ -174,6 +175,18 @@ def _stop(cluster, metadata, index):
     proc.wait(timeout=10)
 
 
+tenant_replication_backends = pytest.mark.parametrize(
+    "tenant_cluster",
+    [
+        pytest.param(None, id="raft-metadata"),
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(),
+    ],
+    indirect=True,
+)
+
+
+@tenant_replication_backends
 def test_tenant_quota_process_loss(tenant_cluster):
     c = tenant_cluster
     key = "v1/" + _encode(b"alpha") + "/" + _encode(b"trusted:tenant-e2e:reader")
@@ -206,12 +219,16 @@ def test_tenant_quota_process_loss(tenant_cluster):
         for index in range(3):
             _stop(c, metadata, index)
             c.restart_crashed_node(metadata=metadata, index=index)
-            assert c.metadata_stable_leader_id(timeout_s=30)
+            c.wait_for_metadata_work_owner()
             assert wait_until(c.all_data_nodes_registered, timeout_s=45)
-    urls = [
-        antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
-        for url in c.metadata_admin_urls
-    ]
+    urls = (
+        c.data_api_urls
+        if c.tenant_data_gateway
+        else [
+            antfly_public_api_url(url, root=ANTFLY_PUBLIC_API_ROOT)
+            for url in c.metadata_admin_urls
+        ]
+    )
 
     observed_version = None
 
@@ -245,11 +262,10 @@ def test_tenant_quota_process_loss(tenant_cluster):
         ]
 
         # Verify the reservation actually committed, and its slot was
-        # released through the elected group, independently of the SQL result.
+        # released through the replicated group, independently of the SQL result.
         ledger = requests.get(
-            c.metadata_public_urls[index]
-            + "/tables/tenant_grants/documents/q1%2F"
-            + _encode(b"alpha"),
+            urls[index] + "/tables/tenant_grants/documents/q1%2F" + _encode(b"alpha"),
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
             timeout=10,
         )
         assert ledger.status_code == 200, (ledger.status_code, ledger.text[:150])
@@ -263,40 +279,20 @@ def test_tenant_quota_process_loss(tenant_cluster):
         )
         observed_version = version
 
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == table_id
-    )
-    old = int(c.wait_for_group_leader(group)["leader_store_id"])
-    verify(leader - 1)
-    _stop(c, False, old - 4)
-
-    def successor():
-        return next(
-            (
-                int(s["leader_store_id"])
-                for s in c.metadata_snapshot(leader - 1)["merged_group_statuses"]
-                if int(s["group_id"]) == group
-                and s["leader_known"]
-                and int(s["leader_store_id"]) not in (old, 0)
-            ),
-            None,
-        )
-
-    new = wait_until(successor, timeout_s=60)
-    assert new
-    verify(leader - 1)
-    c.restart_crashed_node(metadata=False, index=old - 4)
+    catalog = c.wait_for_metadata_work_owner()
+    group, old = _tenant_shard_assignment(c, catalog, "tenant_grants")
+    verify(old if c.tenant_data_gateway else catalog)
+    _stop(c, False, old)
+    new = _grant_successor(c, catalog, group, old)
+    verify(new if c.tenant_data_gateway else catalog)
+    c.restart_crashed_node(metadata=False, index=old)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
-    _stop(c, True, leader - 1)
-    next_leader = c.metadata_leader_id(timeout_s=45)
-    assert next_leader and next_leader != leader
-    verify(next_leader - 1)
-    c.restart_crashed_node(metadata=True, index=leader - 1)
-    assert c.metadata_stable_leader_id(timeout_s=45)
+    _stop(c, True, catalog)
+    successor = c.wait_for_metadata_work_owner(timeout_s=45)
+    assert successor != catalog
+    verify(new if c.tenant_data_gateway else successor)
+    c.restart_crashed_node(metadata=True, index=catalog)
+    c.wait_for_metadata_work_owner(timeout_s=45)
     c.assert_processes_alive()
 
 
@@ -672,17 +668,6 @@ def test_tenant_pgwire_delivery(tenant_cluster):
     c.assert_processes_alive()
 
 
-tenant_replication_backends = pytest.mark.parametrize(
-    "tenant_cluster",
-    [
-        pytest.param(None, id="raft-metadata"),
-        pytest.param({"backend": "raft"}, id="raft"),
-        _quepaxa_backend(),
-    ],
-    indirect=True,
-)
-
-
 @tenant_replication_backends
 @pytest.mark.parametrize("delegated", [False, True])
 def test_tenant_document_write_delivery(tenant_cluster, delegated):
@@ -970,7 +955,9 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
             json={"statement": "SELECT label FROM tenant_copy"},
             timeout=20,
         )
-        if response.status_code in (429, 503):
+        # A concurrent replication commit can invalidate the SELECT snapshot.
+        # Only restart this complete read, never the job or an individual page.
+        if response.status_code in (429, 503) or retryable_snapshot_conflict(response):
             return False
         assert response.status_code == 200, response.text[:250]
         return sorted(response.json()["rows"]) == expected
@@ -2247,6 +2234,7 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
         c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 2)
@@ -2257,9 +2245,7 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
         "connection": BACKUP_CONNECTION,
         "location": _file_location(repository),
     }
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    base = endpoints[leader - 1]
+    base = endpoints[0 if c.tenant_data_gateway else c.wait_for_metadata_work_owner()]
     for route in ("backup", "restore"):
         denied = requests.post(
             base + "/" + route,
@@ -2312,6 +2298,11 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
     c.assert_processes_alive()
 
 
+@pytest.mark.parametrize(
+    "recovery_cluster",
+    [pytest.param(None, id="raft"), _quepaxa_backend()],
+    indirect=True,
+)
 @pytest.mark.parametrize("storage_mode,shards", [("document", 3), ("relational", 1)])
 @pytest.mark.parametrize("backup_format", ["portable", "native"])
 def test_tenant_policy_transfer(
@@ -2357,11 +2348,15 @@ def test_tenant_policy_transfer(
             source, 140, storage_mode=storage_mode, shards=shards
         )
         verify(endpoints, withdrawn=False)
-        leader = source.metadata_stable_leader_id(timeout_s=30)
-        assert leader
-        for route in ("backup", "restore"):
+        ingress = (
+            0 if source.tenant_data_gateway else source.wait_for_metadata_work_owner()
+        )
+        routes = [endpoints[ingress] + "/" + route for route in ("backup", "restore")]
+        if source.tenant_data_gateway:
+            routes.append(source.restore_url(timeout_s=30) + "/restore")
+        for route in routes:
             denied = requests.post(
-                endpoints[leader - 1] + "/" + route,
+                route,
                 headers=_headers("t0", "tenant_docs"),
                 json={**location, "format": backup_format},
                 timeout=15,
@@ -2409,34 +2404,96 @@ def test_tenant_policy_transfer(
         _create_cluster_table_when_admitted(
             destination, admin, "existing", {"num_shards": 1}
         )
-        base = destination.backup_url(timeout_s=30)
-        admitted = admin.post(
-            base + "/restore",
-            json={**location, "restore_mode": "fail_if_exists"},
-            headers={"Idempotency-Key": "tenant-recovery-1"},
-            timeout=30,
-        )
-        assert admitted.status_code == 202, admitted.text[:250]
+        base = destination.restore_url(timeout_s=30)
+
+        def admit():
+            nonlocal base
+            response = admin.post(
+                base + "/restore",
+                json={**location, "restore_mode": "fail_if_exists"},
+                headers={"Idempotency-Key": "tenant-recovery-1"},
+                timeout=30,
+            )
+            # Only an explicit pre-handler refusal permits resubmission.
+            if response.status_code == 503 and _is_metadata_not_leader_response(
+                response
+            ):
+                base = destination.restore_url(timeout_s=30)
+                return None
+            assert response.status_code == 202, response.text[:250]
+            return response
+
+        admitted = wait_until(admit, timeout_s=30)
+        assert admitted is not None, "no metadata worker admitted the restore"
         job_id = admitted.json()["job_id"]
+        last_progress = {}
+        unavailable = 0
 
         def terminal():
+            nonlocal base, unavailable, last_progress
             response = admin.get(base + "/restore/jobs/" + job_id, timeout=10)
             if response.status_code == 503:
+                unavailable += 1
+                if _is_metadata_not_leader_response(response):
+                    base = destination.restore_url(timeout_s=30)
                 return None
             assert response.status_code == 200, response.text[:200]
             job = response.json()
+            last_progress = {
+                key: job.get(key)
+                for key in ("phase", "attempt_id", "status", "completed_tables")
+                if key in job
+            }
             if job["phase"] in ("succeeded", "failed", "cancelled"):
                 return job
 
         job = wait_until(terminal, timeout_s=120)
-        assert job and job["phase"] == "succeeded", (
-            job,
-            [
+        if not job or job["phase"] != "succeeded":
+            # Probe the last attempted staging plan without retrying admission.
+            # Only include progress counters, never plan inputs or credentials.
+            progress = None
+            attempt = int(last_progress.get("attempt_id", 0))
+            if attempt:
+                plan_id = list(struct.pack("<QQ", int(job_id), attempt))
+                for voter in destination.metadata_admin_urls:
+                    try:
+                        reply = requests.post(
+                            voter + "/internal/v1/system-catalog",
+                            headers={
+                                **internal_service_headers(),
+                                "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
+                                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
+                                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
+                            },
+                            json={"restore_coordinator_progress": plan_id},
+                            timeout=4,
+                        )
+                        progress = reply.status_code
+                        if reply.ok:
+                            state = reply.json() or {}
+                            progress = {
+                                key: state.get(key)
+                                for key in (
+                                    "state",
+                                    "revision",
+                                    "completed_owners",
+                                    "published_owners",
+                                )
+                            }
+                            break
+                    except (ValueError, requests.RequestException):
+                        continue
+            details = [
                 line[:220]
-                for line in destination.debug_logs().splitlines()
-                if "err=" in line or "restore failed" in line
-            ][-8:],
-        )
+                for path in destination.metadata_log_paths + destination.data_log_paths
+                for line in path.read_text(errors="replace").splitlines()
+                if "restore" in line.lower()
+                and ("class=" in line or "err=" in line or "phase=" in line)
+            ]
+            pytest.fail(
+                f"restore {job_id} progress={last_progress} unavailable_polls={unavailable}"
+                f" staging={progress} logs={details[-8:]}"
+            )
         assert job["result"]["committed_table_count"] == 2
         for name in ("tenant_docs", "tenant_grants"):
             response = admin.get(
@@ -2446,12 +2503,8 @@ def test_tenant_policy_transfer(
             destination.table_ids[name] = int(response.json()["table_id"])
 
         def assert_quarantined():
-            leader = destination.metadata_stable_leader_id(timeout_s=30)
-            assert leader
             result = admin.post(
-                destination.metadata_admin_urls[leader - 1]
-                + ANTFLY_PUBLIC_API_ROOT
-                + "/sql",
+                destination.backup_url(timeout_s=30) + "/sql",
                 json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
                 timeout=15,
             )
@@ -2468,12 +2521,8 @@ def test_tenant_policy_transfer(
         assert_quarantined()
         # An empty policy set is valid for an ordinary table. This table
         # requires the actual source program, even after a full owner restart.
-        leader = destination.metadata_stable_leader_id(timeout_s=30)
-        assert leader
         mismatch = admin.post(
-            destination.metadata_admin_urls[leader - 1]
-            + ANTFLY_PUBLIC_API_ROOT
-            + "/sql",
+            destination.backup_url(timeout_s=30) + "/sql",
             json={"statement": "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY"},
             timeout=30,
         )
@@ -2694,6 +2743,7 @@ def test_tenant_snapshot_and_log(tenant_cluster):
     not os.environ.get("ANTFLY_WASMTIME_LIB"),
     reason="requires Wasmtime C library and Python wat2wasm",
 )
+@tenant_replication_backends
 def test_tenant_wasm_jobs(tenant_cluster):
     import base64
 
