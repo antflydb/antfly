@@ -45,9 +45,17 @@ pub fn loadWithCommand(store: *transactions.DurableSessionStore, alloc: std.mem.
             break :blk try loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginRead();
-            defer txn.abort();
-            break :blk try loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence);
+            // Reopen both records together if a renewal invalidates the read.
+            // The supplied command fence must still match on the new cut.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                break :blk loadCommandTxn(&txn, alloc, id, principal, owner_node_id, now_ms, fence) catch |err| {
+                    if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+            }
         },
     };
 }
@@ -311,14 +319,8 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
                 var txn = try backend.beginWrite();
                 errdefer txn.abort();
                 const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
-                txn.commit() catch |err| {
-                    if ((action == .begin or action == .bind) and transactions.DurableSessionStore.retrySessionCompare(err, attempt)) {
-                        txn.abort();
-                        continue;
-                    }
-                    return err;
-                };
-                break :blk result;
+                const guarded = action == .begin or action == .bind or action == .terminal;
+                if (try transactions.DurableSessionStore.commitSessionCompare(&txn, guarded, attempt)) break :blk result;
             }
         },
     };
@@ -1283,4 +1285,45 @@ test "HTTP connection recovers BEGIN count contention without replaying lost rep
     host.lose_reply = true;
     try std.testing.expectError(error.SessionWriteOutcomeUnknown, registry.stageValidated(a, guard, &.{ .tables = &.{} }, null));
     try std.testing.expectEqual(published + 1, host.proposals);
+
+    // An unrelated count publication can also reject the atomic rollback
+    // and detach. Its retry must retain the original transaction and tenure.
+    host.lose_reply = false;
+    const rollback_id: [32]u8 = @splat('e');
+    const rollback_txn = transactions.newSessionTxnId(7);
+    _ = try mutate(&store, .{ .create = .{ .id = rollback_id, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    _ = try mutate(&store, .{ .begin = .{ .id = rollback_id, .expected_revision = 1, .txn_id = rollback_txn } }, "alice", 7, 2);
+    const begun = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, rollback_id, rollback_txn);
+    _ = try mutate(&store, .{ .bind = .{ .id = rollback_id, .txn_id = rollback_txn } }, "alice", 7, 3);
+    const owner = try registry.mutation(a, rollback_txn, 7);
+    const before_rejections = host.proposals;
+    host.reject_next = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(a, owner, begun.version, false));
+    try std.testing.expectEqual(before_rejections + 4, host.proposals);
+    const prior = host.proposals;
+    try std.testing.expect(try registry.retireBeforeExecution(a, owner, begun.version, false));
+    try std.testing.expectEqual(prior + 2, host.proposals);
+    var detached = try load(&store, a, rollback_id, "alice", 7, 4);
+    defer detached.deinit();
+    try std.testing.expectEqual(record.State.idle, detached.value.state);
+    try std.testing.expect(detached.value.active_txn == null);
+
+    // Retiring an older completion can race allocation for the next
+    // statement. Only a confirmed allocation consumes the reservation.
+    const encoded_id = std.fmt.bytesToHex(txn_id, .lower);
+    try store.reserveRegistrations(1);
+    const allocating = host.proposals;
+    host.reject_next = 1;
+    const reference = try store.createLocalPreparedRegistration(@splat(3), .{ .transaction_id = &encoded_id }, txn_id);
+    try std.testing.expectEqual(allocating + 2, host.proposals);
+    try std.testing.expectEqual(@as(usize, 0), store.reserved_registrations.load(.monotonic));
+    var registration = (try store.loadRegistration(a, reference)).?;
+    defer registration.deinit();
+    try std.testing.expect(registration.value.execution_admitted);
+    try store.reserveRegistrations(1);
+    defer store.releaseRegistrations(1);
+    host.lose_reply = true;
+    const allocating_lost = host.proposals;
+    try std.testing.expectError(error.SessionWriteOutcomeUnknown, store.createLocalPreparedRegistration(@splat(4), .{ .transaction_id = &encoded_id }, txn_id));
+    try std.testing.expectEqual(allocating_lost + 1, host.proposals);
 }

@@ -530,10 +530,16 @@ fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []con
             try txn.commit();
         },
         .runtime => |backend| {
-            var txn = try backend.beginWrite();
-            errdefer txn.abort();
-            try changeTxn(store, &txn, id, principal, node, action);
-            try txn.commit();
+            // A background renewal can win the compare between reading
+            // the source and publishing its next state. Recheck the same
+            // ticket and predecessor without executing the SQL command.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginWrite();
+                errdefer txn.abort();
+                try changeTxn(store, &txn, id, principal, node, action);
+                if (try transactions.DurableSessionStore.commitSessionCompare(&txn, action != .create, attempt)) break;
+            }
         },
     }
 }

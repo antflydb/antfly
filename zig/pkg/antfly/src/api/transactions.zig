@@ -1916,8 +1916,9 @@ pub const DurableSessionStore = struct {
                 // Keep its original version, tenure and encoded candidate fixed.
                 const guarded = options.expected != null and options.guard != null and
                     options.guard.?.tenure != null and session.sql != null and
-                    !session.commit_execution_started and !session.graph_receipt and
-                    !options.external_progress and !options.creating;
+                    !session.graph_receipt and !options.creating and
+                    ((!session.commit_execution_started and !options.external_progress) or
+                        (options.external_progress and !options.expected.?.executing and session.external_preparation != null));
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
                     try options.context.ensureActive();
@@ -1982,10 +1983,14 @@ pub const DurableSessionStore = struct {
                 try txn.commit();
             },
             .runtime => |store| {
-                var txn = try store.beginWrite();
-                errdefer txn.abort();
-                try self.saveScopedSessionTxn(&txn, key, value, session, expected, plan, control, generation_fence, guard);
-                try txn.commit();
+                const guarded = expected != null and plan != null;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try store.beginWrite();
+                    errdefer txn.abort();
+                    try self.saveScopedSessionTxn(&txn, key, value, session, expected, plan, control, generation_fence, guard);
+                    if (try commitSessionCompare(&txn, guarded, attempt)) break;
+                }
             },
         }
         self.publishVolatileSession(session);
@@ -2098,6 +2103,17 @@ pub const DurableSessionStore = struct {
     // identity and recheck every fence. A lost reply is never replayable.
     pub fn retrySessionCompare(err: anyerror, attempt: usize) bool {
         return err == error.SessionLeaseLost and attempt < 3;
+    }
+
+    /// False consumes the rejected writer. Rebuild with the original
+    /// guards. On error the caller's errdefer still owns the writer.
+    pub fn commitSessionCompare(txn: *backend_erased.WriteTxn, guarded: bool, attempt: usize) !bool {
+        txn.commit() catch |err| {
+            if (!guarded or !retrySessionCompare(err, attempt)) return err;
+            txn.abort();
+            return false;
+        };
+        return true;
     }
 
     // Capacity bootstrap is the only write a rejected BEGIN can publish.
@@ -2956,12 +2972,23 @@ pub const DurableSessionStore = struct {
                 break :blk reference;
             },
             .runtime => |store| blk: {
-                var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
-                errdefer txn.abort();
-                const reference = try self.registrationMutationTxn(&txn, action, context);
-                try context.ensureActive();
-                try txn.commit();
-                break :blk reference;
+                // Completion allocation can race retirement of another
+                // reference from this issuer. No reference has escaped on
+                // a rejected compare. Keep the reservation until success.
+                const allocating = action == .create;
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    try context.ensureActive();
+                    var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
+                    errdefer txn.abort();
+                    const reference = self.registrationMutationTxn(&txn, action, context) catch |err| {
+                        if (!allocating or !retrySessionCompare(err, attempt)) return err;
+                        txn.abort();
+                        continue;
+                    };
+                    try context.ensureActive();
+                    if (try commitSessionCompare(&txn, allocating, attempt)) break :blk reference;
+                }
             },
         };
         if (action == .create and action.create.reserved and !action.create.observe_only) self.releaseRegistrations(1);
@@ -3441,10 +3468,14 @@ pub const DurableSessionStore = struct {
                 try txn.commit();
             },
             .runtime => |store| {
-                var txn = try store.beginWrite();
-                errdefer txn.abort();
-                try self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, expected, condition, guard, separate_receipt);
-                try txn.commit();
+                const guarded = guard != null and guard.?.tenure != null and (condition == .active or condition == .commit);
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try store.beginWrite();
+                    errdefer txn.abort();
+                    try self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, expected, condition, guard, separate_receipt);
+                    if (try commitSessionCompare(&txn, guarded, attempt)) break;
+                }
             },
         }
         self.volatile_payloads.forget(txn_id);
@@ -6683,12 +6714,18 @@ pub const SessionRegistry = struct {
     }
 
     pub fn sealExternalEncodedExecutionPlan(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8) !?ExecutionPlan {
+        return self.sealExternalPlanWithGuard(alloc, txn_id, seal, encoded_plan, null);
+    }
+
+    /// A foreground COMMIT or ROLLBACK must publish its initial seal
+    /// under the same transaction tenure admitted by the SQL adapter.
+    pub fn sealExternalPlanWithGuard(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, seal: ExternalPreparationSeal, encoded_plan: []const u8, guard: ?Mutation) !?ExecutionPlan {
         const session_lock = self.sessionLock(txn_id);
         session_lock.lock();
         defer session_lock.unlock();
         var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return null;
         errdefer candidate.deinit(alloc);
-        const expected = DurableSessionStore.Version.of(candidate);
+        const expected = if (guard) |owner| try owner.version(candidate) else DurableSessionStore.Version.of(candidate);
         if (!candidate.volatile_payload_available) return error.SqlRelationRecoveryIncomplete;
         if (candidate.external_preparation) |bytes| {
             var region = std.heap.ArenaAllocator.init(alloc);
@@ -6721,16 +6758,17 @@ pub const SessionRegistry = struct {
         plan_owned = false;
         seal_owned = false;
         // Candidate now owns both allocations, including failed persistence.
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, guard);
         return result;
     }
 
-    fn persistExternalCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version) !void {
+    fn persistExternalCandidate(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, candidate: *Session, expected: DurableSessionStore.Version, guard: ?Mutation) !void {
         touchSession(candidate);
         if (self.durable) |durable| try durable.saveRecord(candidate.*, self.max_record_bytes, .{
             .expected = expected,
             .ttl_ns = if (self.lease_store != null) self.owner_lease_ttl_ns else null,
             .external_progress = true,
+            .guard = guard,
         });
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -6796,7 +6834,7 @@ pub const SessionRegistry = struct {
         candidate.external_preparation_prepared = receipt.status == .prepared;
         candidate.terminal_abort = receipt.status == .aborted;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
         return {};
     }
 
@@ -6860,7 +6898,7 @@ pub const SessionRegistry = struct {
         } else candidate.terminal_abort = true;
         releaseExternalExecutionInputs(&candidate, alloc);
         try seal.validate(a, candidate, null);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
         return {};
     }
 
@@ -6882,7 +6920,7 @@ pub const SessionRegistry = struct {
         candidate.terminal_abort = true;
         candidate.external_receipt_acknowledged = true;
         releaseExternalExecutionInputs(&candidate, alloc);
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
         return {};
     }
 
@@ -6900,7 +6938,7 @@ pub const SessionRegistry = struct {
             return {};
         }
         candidate.external_receipt_acknowledged = true;
-        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected);
+        try self.persistExternalCandidate(alloc, txn_id, &candidate, expected, null);
         return {};
     }
 
@@ -15354,6 +15392,10 @@ test "distributed txn external session purpose and delivery receipts survive col
         try std.testing.expect((try writer.externalPreparationSeal(a, txn_id)) == null);
         try std.testing.expect((try writer.getExecutionPlan(a, try writer.mutation(a, txn_id, 7))) == null);
         durable.fail_writes_for_test = false;
+        var stale = try writer.mutation(a, txn_id, 7);
+        stale.tenure = 42;
+        try std.testing.expectError(error.SessionLeaseLost, writer.sealExternalPlanWithGuard(a, txn_id, seal, encoded, stale));
+        try std.testing.expect((try writer.externalPreparationSeal(a, txn_id)) == null);
         var plan = (try writer.sealExternalExecutionPlan(a, txn_id, seal, &tables)).?;
         defer plan.deinit();
         try std.testing.expectEqualStrings("exact-policy", plan.value[0].row_policy_principal_proof);

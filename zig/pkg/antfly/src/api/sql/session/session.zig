@@ -47,7 +47,8 @@ pub const Coordinator = struct {
 
     /// Rollback must cross the same durable scope/decision barrier as commit.
     /// An existing sealed decision cannot be replaced by a local abort.
-    pub fn rollback(ptr: *anyopaque, _: sql.Scope, id: sql.Id) !void {
+    pub fn rollback(ptr: *anyopaque, _: sql.Scope, guard: transactions.Mutation) !void {
+        const id = guard.id;
         const self: *Coordinator = @ptrCast(@alignCast(ptr));
         try self.context.ensureActive();
         const lease = try self.execution(id);
@@ -56,7 +57,7 @@ pub const Coordinator = struct {
         defer state.deinit(self.server.alloc);
         if (state.terminal_abort) return;
         if (state.execution_started or state.terminal != null or state.terminal_prepare) return error.SqlTransactionOutcomeUnknown;
-        const result = try @import("prepared_coordinator.zig").commitScoped(self.server, self.identity.*, self.context, id, &.{}, true);
+        const result = try @import("prepared_coordinator.zig").commitScoped(self.server, self.identity.*, self.context, guard, &.{}, true);
         if (result.outcome != .aborted or result.pending_abort_cleanup) return error.SqlTransactionOutcomeUnknown;
     }
 
@@ -289,14 +290,14 @@ pub const Coordinator = struct {
         var lake_validation: @import("../execution/execution.zig").Adapter = .{ .server = server, .identity = self.identity, .context = self.context };
         lake_validation.validateAcceptedSerializable(alloc, id) catch |err| {
             if (err != error.SqlWriteConflict) return err;
-            if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, id, &.{}, true);
+            if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, guard, &.{}, true);
             return self.retire(guard, info.version, false);
         };
         var request = (if (self.context.sql_command_fence) |fence| try server.txn_sessions.cloneScopedSqlCommitRequest(alloc, id, self.sync_level, fence) else server.txn_sessions.cloneOwnedCommitRequest(alloc, guard, null) catch |err| switch (err) {
             error.SessionWriteOutcomeUnknown => return .{ .outcome = .unknown, .reconciliation_id = id },
             else => return err,
         }) orelse {
-            if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, id, &.{}, false);
+            if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, self.context, guard, &.{}, false);
             return self.retire(guard, info.version, true);
         };
         defer request.deinit(alloc);
@@ -317,7 +318,7 @@ pub const Coordinator = struct {
         try server.validateCommitTablesAgainstSchema(self.context, tables);
         if (try server.validateCommitReadSet(request)) |conflict| {
             if (self.context.sql_command_fence != null) {
-                var outcome = try @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, id, &.{}, true);
+                var outcome = try @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, true);
                 if (outcome.outcome == .aborted and conflict.reason == .unique_constraint_violation) outcome.constraint_failure = .unique_constraint_violation;
                 return outcome;
             }
@@ -326,7 +327,7 @@ pub const Coordinator = struct {
             return outcome;
         }
         if (tables.len == 0) {
-            if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, id, &.{}, false);
+            if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, &.{}, false);
             return self.retire(guard, request.session_version.?, true);
         }
         const source = server.table_writes orelse return error.UnsupportedSqlExecution;
@@ -336,7 +337,7 @@ pub const Coordinator = struct {
         defer proof_arena.deinit();
         const participants = try server.signCurrentRowPolicyMutationParticipants(proof_arena.allocator(), prepared.tables, commit_context);
         const signed = if (self.tenant_commit) |tenant| try tenant.seal(proof_arena.allocator(), participants) else participants;
-        if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, id, signed, false);
+        if (self.context.sql_command_fence != null) return @import("prepared_coordinator.zig").commitScoped(server, self.identity.*, commit_context, guard, signed, false);
         var plan = (server.txn_sessions.sealExecutionPlan(alloc, guard, signed) catch |err| switch (err) {
             error.SessionWriteOutcomeUnknown => return .{ .outcome = .unknown, .reconciliation_id = id },
             else => return err,
@@ -403,7 +404,7 @@ pub const Adapter = struct {
     admitted: ?transactions.Mutation = null,
     commit_context: *anyopaque,
     commit_fn: *const fn (*anyopaque, sql.Scope, transactions.Mutation) anyerror!sql.CommitResult,
-    rollback_fn: ?*const fn (*anyopaque, sql.Scope, sql.Id) anyerror!void = null,
+    rollback_fn: ?*const fn (*anyopaque, sql.Scope, transactions.Mutation) anyerror!void = null,
     savepoint_fn: ?*const fn (*anyopaque, sql.Scope, sql.Id, []const u8, transactions.SessionRegistry.SqlSavepointAction) anyerror!void = null,
     failed_fn: ?*const fn (*anyopaque, sql.Scope, sql.Id) anyerror!void = null,
     supports_range_guards: bool = false,
@@ -533,7 +534,7 @@ pub const Adapter = struct {
         defer state.deinit(self.alloc);
         if (self.command_fence != null) {
             const callback = self.rollback_fn orelse return error.SqlTransactionOutcomeUnknown;
-            callback(self.commit_context, scope, id) catch |err| {
+            callback(self.commit_context, scope, self.admitted.?) catch |err| {
                 if (err == error.SqlTransactionOutcomeUnknown) if (self.connection_id) |connection|
                     self.connectionMutation(scope, .{ .uncertain = .{ .id = connection, .guard = self.admitted.? } }) catch {};
                 return err;
