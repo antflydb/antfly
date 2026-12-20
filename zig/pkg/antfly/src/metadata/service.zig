@@ -8167,6 +8167,10 @@ pub const MetadataService = struct {
             raft_status.soft.leader_id == null or
             raft_status.soft.leader_id.? != raft_status.id)
             return error.NotLeader;
+        if (request.metadata_work) |token| {
+            const current = try raftCatalogTokenLocked(self, raft_status.id, raft_status.hard.current_term);
+            if (!std.meta.eql(current, token)) return error.NotLeader;
+        }
         const encoded = try metadata_storage.encodeTransitionCommand(self.alloc, safe_command);
         defer self.alloc.free(encoded);
         if (safe_command == .apply_table_topology and
@@ -9364,22 +9368,22 @@ pub const MetadataService = struct {
         return current_status;
     }
 
-    pub fn privacyAuthorityTerm(self: *MetadataService) !?u64 {
+    pub fn privacyAuthority(self: *MetadataService) !?metadata_table_manager.PrivacyAuthority {
         self.lockRuntime();
         defer self.unlockRuntime();
         const observation = serviceGroupRaftTopologyObservation(self, self.metadata_group_id);
         if (!std.mem.eql(u8, observation.role, "leader")) return null;
-        return observation.term;
+        return .{ .replicated = try raftCatalogTokenLocked(self, observation.local_node_id, observation.term) };
     }
     pub fn nextPrivacyWork(self: *MetadataService, a: std.mem.Allocator, now: i64) !?metadata_table_manager.PrivacyWork {
-        const term = (try self.privacyAuthorityTerm()) orelse return null;
+        const authority = (try self.privacyAuthority()) orelse return null;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const table = (store.nextPrivacyTable(a, self.metadata_group_id, now) catch |err| blk: {
             if (err != error.InvalidDerivedCatalogIndex) return err;
             try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
             break :blk try store.nextPrivacyTable(a, self.metadata_group_id, now);
         }) orelse return null;
-        return .{ .table = table, .term = term };
+        return .{ .table = table, .authority = authority };
     }
     pub fn tableRecord(self: *MetadataService, a: std.mem.Allocator, name: []const u8) !?metadata_table_manager.TableRecord {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
@@ -11312,9 +11316,7 @@ pub const MetadataHttpService = struct {
     }
 
     fn catalogTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !api_operation.GroupWorkToken {
-        const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const incarnation = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.NotLeader;
-        return .{ .engine = .raft, .group = self.metadata_group_id, .node = node, .generation = term, .incarnation = incarnation };
+        return raftCatalogTokenLocked(self, node, term);
     }
 
     pub fn acquireCatalogWork(self: *MetadataHttpService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
@@ -14101,22 +14103,22 @@ pub const MetadataHttpService = struct {
         );
     }
 
-    pub fn privacyAuthorityTerm(self: *MetadataHttpService) !?u64 {
+    pub fn privacyAuthority(self: *MetadataHttpService) !?metadata_table_manager.PrivacyAuthority {
         self.lockRuntime();
         defer self.unlockRuntime();
         const observation = serviceGroupRaftTopologyObservation(self, self.metadata_group_id);
         if (!std.mem.eql(u8, observation.role, "leader")) return null;
-        return observation.term;
+        return .{ .replicated = try raftCatalogTokenLocked(self, observation.local_node_id, observation.term) };
     }
     pub fn nextPrivacyWork(self: *MetadataHttpService, a: std.mem.Allocator, now: i64) !?metadata_table_manager.PrivacyWork {
-        const term = (try self.privacyAuthorityTerm()) orelse return null;
+        const authority = (try self.privacyAuthority()) orelse return null;
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const table = (store.nextPrivacyTable(a, self.metadata_group_id, now) catch |err| blk: {
             if (err != error.InvalidDerivedCatalogIndex) return err;
             try store.rebuildDerivedCatalogIndexes(self.metadata_group_id);
             break :blk try store.nextPrivacyTable(a, self.metadata_group_id, now);
         }) orelse return null;
-        return .{ .table = table, .term = term };
+        return .{ .table = table, .authority = authority };
     }
     pub fn tableRecord(self: *MetadataHttpService, a: std.mem.Allocator, name: []const u8) !?metadata_table_manager.TableRecord {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
@@ -19127,6 +19129,12 @@ const ServiceGroupRaftObservation = struct {
     transport_served_groups: usize = 0,
     transport_pending_retries: usize = 0,
 };
+
+fn raftCatalogTokenLocked(service: anytype, node: u64, term: u64) !api_operation.GroupWorkToken {
+    const store = service.projectedStore() orelse return error.MissingMetadataStore;
+    const incarnation = try store.getMetadataIncarnation(service.metadata_group_id) orelse return error.NotLeader;
+    return .{ .engine = .raft, .group = service.metadata_group_id, .node = node, .generation = term, .incarnation = incarnation };
+}
 
 fn serviceGroupRaftTopologyObservation(service: anytype, group_id: u64) ServiceGroupRaftObservation {
     const Service = @TypeOf(service);

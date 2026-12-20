@@ -496,8 +496,8 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         if (stored == null or !std.mem.eql(u8, &stored.?.value.policy_version, &resource.policy_version)) {
             _ = try catalog.startScan(arena.allocator(), &resource, "", "", 100);
         }
-        const term = (try server.source.privacyAuthorityTerm()) orelse return error.NotLeader;
-        var checkpoint = try key_checkpoints.Context.init(server, a, before.table_id, term, if (stored) |value| value.value else resource, request);
+        const authority = (try server.source.privacyAuthority()) orelse return error.NotLeader;
+        var checkpoint = try key_checkpoints.Context.init(server, a, before.table_id, authority, if (stored) |value| value.value else resource, request);
         if (uploads) |cache| checkpoint.reuseUploads(cache);
         try checkpoint.encodeResource(&resource);
         const raw = try catalog.install(a, before.indexes_json, resource);
@@ -511,7 +511,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         try request.ensureActive();
         var replacement = before;
         replacement.indexes_json = raw;
-        server.source.replacePrivacyDefinition(term, before, replacement) catch |err| {
+        server.source.replacePrivacyDefinition(authority, before, replacement) catch |err| {
             if (err == error.TableGenerationChanged) return error.PrivacyCatalogRetry;
             return err;
         };
@@ -539,8 +539,8 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         defer arena.deinit();
         var resource = current;
         const scan = try catalog.startScan(arena.allocator(), &resource, input.value.from_key, input.value.to_key, input.value.limit);
-        const term = (try server.source.privacyAuthorityTerm()) orelse return error.NotLeader;
-        var checkpoint = try key_checkpoints.Context.init(server, a, before.table_id, term, current, request);
+        const authority = (try server.source.privacyAuthority()) orelse return error.NotLeader;
+        var checkpoint = try key_checkpoints.Context.init(server, a, before.table_id, authority, current, request);
         if (uploads) |cache| checkpoint.reuseUploads(cache);
         try checkpoint.encodeResource(&resource);
         const raw = try catalog.replaceResource(a, before.indexes_json, resource);
@@ -550,7 +550,7 @@ fn executeAttempt(server: anytype, a: A, out: A, table: []const u8, action: Acti
         var replacement = before;
         replacement.indexes_json = raw;
         try request.ensureActive();
-        server.source.replacePrivacyDefinition(term, before, replacement) catch |err| {
+        server.source.replacePrivacyDefinition(authority, before, replacement) catch |err| {
             if (err == error.TableGenerationChanged) return error.PrivacyCatalogRetry;
             return err;
         };
@@ -1101,7 +1101,7 @@ pub fn advanceOnce(server: anytype, a: A) !void {
     }) orelse return error.InvalidPrivacyCatalog;
     defer current.deinit();
     var resource = current.value;
-    var checkpoint = try key_checkpoints.Context.init(server, a, table.table_id, work.term, resource, .{});
+    var checkpoint = try key_checkpoints.Context.init(server, a, table.table_id, work.authority, resource, .{});
     var chosen = .{ .scan = nextRunnableScan(resource.scans, now) };
     if (resource.coverage.retry_after_millis <= now and
         (chosen.scan == null or resource.coverage.updated_at_millis < resource.scans[chosen.scan.?].updated_at_millis)) chosen.scan = null;
@@ -1110,7 +1110,7 @@ pub fn advanceOnce(server: anytype, a: A) !void {
         // backpressure, not terminal failure or permission to skip a page.
         // Yield this table so GC and other tables can make progress.
         const retry = checkpointCapacityBackoff(a, current.value, chosen.scan, now) catch current.value;
-        persistScan(server, a, table, retry, work.term) catch |persist_err| {
+        persistScan(server, a, table, retry, work.authority) catch |persist_err| {
             std.log.debug("privacy capacity backoff persistence failed: {s}", .{@errorName(persist_err)});
         };
     };
@@ -1122,7 +1122,7 @@ pub fn advanceOnce(server: anytype, a: A) !void {
             const completed_at: i64 = @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_ms));
             try catalog.coverage.accept(a, &resource.coverage, page, completed_at);
             try checkpoint.encodeResource(&resource);
-            try persistScan(server, a, table, resource, work.term);
+            try persistScan(server, a, table, resource, work.authority);
             return;
         }
         for (resource.scans[chosen.scan.?..][0..1], chosen.scan.?..) |stored_scan, index| {
@@ -1171,7 +1171,7 @@ pub fn advanceOnce(server: anytype, a: A) !void {
                     }
                 }
                 try checkpoint.encodeResource(&resource);
-                try persistScan(server, a, table, resource, work.term);
+                try persistScan(server, a, table, resource, work.authority);
                 return;
             } else {
                 const Resumes = []const local.storage_db_selected_root.db.types.DocumentArtifactReprocessShardResume;
@@ -1193,20 +1193,20 @@ pub fn advanceOnce(server: anytype, a: A) !void {
                             // persistScan independently fences our own term.
                             verificationUnavailable(updated, now, @errorName(err));
                             try checkpoint.encodeResource(&resource);
-                            try persistScan(server, a, table, resource, work.term);
+                            try persistScan(server, a, table, resource, work.authority);
                             return;
                         },
                         else => {},
                     }
                     scanError(updated, now, @errorName(err));
                     try checkpoint.encodeResource(&resource);
-                    try persistScan(server, a, table, resource, work.term);
+                    try persistScan(server, a, table, resource, work.authority);
                     return;
                 };
                 if (result == null) {
                     scanError(updated, now, "PrivacyReadUnavailable");
                     try checkpoint.encodeResource(&resource);
-                    try persistScan(server, a, table, resource, work.term);
+                    try persistScan(server, a, table, resource, work.authority);
                     return;
                 }
                 var pass = result.?;
@@ -1233,11 +1233,11 @@ pub fn advanceOnce(server: anytype, a: A) !void {
                 updated.failures = try catalog.coverage.appendFailures(a, updated.failures, failures.value);
                 updated.phase = if (pass.next_key != null or pass.shard_cursors.len != 0) .running else if (updated.failed != 0) .failed else .processing;
                 try checkpoint.encodeResource(&resource);
-                try persistScan(server, a, table, resource, work.term);
+                try persistScan(server, a, table, resource, work.authority);
                 return;
             }
             try checkpoint.encodeResource(&resource);
-            try persistScan(server, a, table, resource, work.term);
+            try persistScan(server, a, table, resource, work.authority);
             return;
         }
     }
@@ -1355,16 +1355,16 @@ fn acceptVerification(a: A, updated: *catalog.Scan, object: std.json.ObjectMap, 
 
 // An RPC may straddle a metadata election. Its result cannot acknowledge scan
 // progress from the previous term, even if the same node becomes leader again.
-fn persistScan(server: anytype, a: A, table: metadata.TableRecord, resource: catalog.Resource, term: u64) !void {
+fn persistScan(server: anytype, a: A, table: metadata.TableRecord, resource: catalog.Resource, authority: metadata.PrivacyAuthority) !void {
     if (!server.cfg.catalog_publication_authority_available or
         (server.cfg.deployment_mode != .standalone and !server.cfg.privacy_scan_coordinator)) return error.NotLeader;
-    const current_term = (try server.source.privacyAuthorityTerm()) orelse return error.NotLeader;
-    if (current_term != term) return error.NotLeader;
+    const current = (try server.source.privacyAuthority()) orelse return error.NotLeader;
+    if (!std.meta.eql(current, authority)) return error.NotLeader;
     const raw = try catalog.replaceResource(a, table.indexes_json, resource);
     defer a.free(raw);
     var replacement = table;
     replacement.indexes_json = raw;
-    server.source.replacePrivacyDefinition(term, table, replacement) catch |err| {
+    server.source.replacePrivacyDefinition(authority, table, replacement) catch |err| {
         std.log.warn("privacy progress persistence failed bytes={} err={s}", .{ raw.len, @errorName(err) });
         return err;
     };
@@ -1522,10 +1522,10 @@ test "privacy findings enumerate IDs and release document arenas before byte-bud
 
 test "privacy progress rejects publication authority revoked during a page" {
     const Source = struct {
-        fn privacyAuthorityTerm(_: @This()) !?u64 {
-            return 0;
+        fn privacyAuthority(_: @This()) !?metadata.PrivacyAuthority {
+            return .{ .standalone = 0 };
         }
-        fn replacePrivacyDefinition(_: @This(), _: u64, _: metadata.TableRecord, _: metadata.TableRecord) !void {
+        fn replacePrivacyDefinition(_: @This(), _: metadata.PrivacyAuthority, _: metadata.TableRecord, _: metadata.TableRecord) !void {
             unreachable;
         }
     };
@@ -1533,7 +1533,7 @@ test "privacy progress rejects publication authority revoked during a page" {
     var server = .{ .source = Source{}, .cfg = .{ .catalog_publication_authority_available = false, .deployment_mode = Mode.standalone, .privacy_scan_coordinator = false } };
     const id = contract.fingerprint("policy");
     const resource = catalog.Resource{ .policy = .{ .mode = .monitor, .fields = &.{"body"} }, .policy_version = id, .resource_version = 1, .generation = 1, .scan_id = id };
-    try std.testing.expectError(error.NotLeader, persistScan(&server, std.testing.allocator, .{ .table_id = 1, .name = "docs" }, resource, 0));
+    try std.testing.expectError(error.NotLeader, persistScan(&server, std.testing.allocator, .{ .table_id = 1, .name = "docs" }, resource, .{ .standalone = 0 }));
 }
 
 test "privacy full-table verification shares only a fresh completed census" {
@@ -1591,12 +1591,12 @@ test "privacy readiness transport failures persist backoff and release the globa
         a: A,
         table: metadata.TableRecord,
         fn nextPrivacyWork(self: *@This(), out: A, _: i64) !?metadata.PrivacyWork {
-            return .{ .table = try metadata.cloneTable(out, self.table), .term = 7 };
+            return .{ .table = try metadata.cloneTable(out, self.table), .authority = .{ .standalone = 7 } };
         }
-        fn privacyAuthorityTerm(_: *@This()) !?u64 {
-            return 7;
+        fn privacyAuthority(_: *@This()) !?metadata.PrivacyAuthority {
+            return .{ .standalone = 7 };
         }
-        fn replacePrivacyDefinition(self: *@This(), _: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !void {
+        fn replacePrivacyDefinition(self: *@This(), _: metadata.PrivacyAuthority, expected: metadata.TableRecord, replacement: metadata.TableRecord) !void {
             try std.testing.expectEqualStrings(self.table.indexes_json, expected.indexes_json);
             self.table = try metadata.cloneTable(self.a, replacement);
         }

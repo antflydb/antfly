@@ -1191,11 +1191,11 @@ const LocalStandaloneMetadata = struct {
         };
     }
 
-    fn privacyAuthorityTerm(ptr: *anyopaque) !?u64 {
+    fn privacyAuthority(ptr: *anyopaque) !?antfly.metadata.table_manager.PrivacyAuthority {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
-        return if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else @as(u64, 1);
+        return .{ .standalone = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else 1 };
     }
     fn nextPrivacyWork(ptr: *anyopaque, a: std.mem.Allocator, now: i64) !?antfly.metadata.table_manager.PrivacyWork {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
@@ -1203,7 +1203,7 @@ const LocalStandaloneMetadata = struct {
         defer self.mutex.unlock();
         const id = self.manager.privacy_work.first(now) orelse return null;
         const table = self.manager.tables.get(id) orelse return error.InvalidPrivacyCatalog;
-        return .{ .term = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else @as(u64, 1), .table = try antfly.metadata.table_manager.cloneTable(a, table) };
+        return .{ .authority = .{ .standalone = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else 1 }, .table = try antfly.metadata.table_manager.cloneTable(a, table) };
     }
     fn acknowledgeCatalogReplay(ptr: *anyopaque, context: antfly.public_api.operation.RequestContext) !void {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
@@ -1257,7 +1257,8 @@ const LocalStandaloneMetadata = struct {
             } else null,
             .vtable = &.{
                 .status = status,
-                .privacy_authority_term = privacyAuthorityTerm,
+                .privacy_authority = privacyAuthority,
+                .replace_privacy_definition = replacePrivacyDefinition,
                 .privacy_work = nextPrivacyWork,
                 .table_record = tableRecord,
                 .acknowledge_catalog_replay = acknowledgeCatalogReplay,
@@ -5318,9 +5319,22 @@ const LocalStandaloneMetadata = struct {
     }
 
     fn replaceTableDefinition(ptr: *anyopaque, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
+        return replaceDefinition(ptr, null, expected, replacement);
+    }
+
+    fn replacePrivacyDefinition(ptr: *anyopaque, authority: antfly.metadata.table_manager.PrivacyAuthority, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
+        if (authority != .standalone) return error.NotLeader;
+        return replaceDefinition(ptr, authority.standalone, expected, replacement);
+    }
+
+    fn replaceDefinition(ptr: *anyopaque, expected_epoch: ?u64, expected: antfly.metadata.TableRecord, replacement: antfly.metadata.TableRecord) !void {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked = try self.lockMutation();
         defer locked.deinit();
+        if (expected_epoch) |epoch| {
+            const current = if (self.hot_standby_mirror) |mirror| mirror.publisher.identity().epoch else @as(u64, 1);
+            if (current != epoch) return error.NotLeader;
+        }
 
         const current = self.findTableByNameLocked(replacement.name) orelse return error.TableNotFound;
         if (!antfly.metadata.table_manager.tableDefinitionsEqual(current.*, expected) or replacement.table_id != expected.table_id) return error.TableGenerationChanged;
@@ -20969,7 +20983,10 @@ test "privacy standalone compact bindings refresh on policy publication and surv
     var before = try antfly.metadata.table_manager.cloneTable(a, metadata.findTableByNameLocked("private").?.*);
     var installed = before;
     installed.indexes_json = try privacy.install(a, "{}", resource);
-    try LocalStandaloneMetadata.replaceTableDefinition(&metadata, before, installed);
+    const source = metadata.statusSource();
+    const authority = (try source.privacyAuthority()).?;
+    try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(.{ .standalone = authority.standalone + 1 }, before, installed));
+    try source.replacePrivacyDefinition(authority, before, installed);
     const protected = try LocalStandaloneMetadata.catalogPrivacyPolicyBinding(&metadata, "private", null);
     try std.testing.expectEqual(resource.policy_version, protected.policy_version);
     const epoch = metadata.privacy_binding_epoch;

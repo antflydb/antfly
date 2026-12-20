@@ -622,16 +622,25 @@ test "QuePaxa HTTP fences privacy publication when ownership returns to the orig
     try first.activate();
     const owner = try first.claimWork(0);
     const source = antfly.metadata.quepaxa_catalog_http.restoreStatusSource(&first);
-    const paused = (try source.privacyAuthorityTerm()).?;
-    try std.testing.expectEqual(owner.generation, paused);
-    const successor = try second.claimWork(paused);
-    try std.testing.expectEqual(null, try source.privacyAuthorityTerm());
+    const paused = (try source.privacyAuthority()).?;
+    try std.testing.expectEqualDeep(owner, paused.replicated);
+    const successor = try second.claimWork(paused.generation());
+    try std.testing.expectEqual(null, try source.privacyAuthority());
     const resumed = try first.claimWork(successor.generation);
-    try std.testing.expectEqual(resumed.generation, (try source.privacyAuthorityTerm()).?);
+    try std.testing.expectEqualDeep(resumed, (try source.privacyAuthority()).?.replicated);
     const cut = try first.readWorkCut(resumed);
     const table: antfly.metadata.TableRecord = .{ .table_id = 7, .name = "docs" };
     try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(paused, table, table));
+    var restored = resumed;
+    restored.incarnation[0] ^= 1;
+    try std.testing.expectError(error.NotLeader, source.replacePrivacyDefinition(.{ .replicated = restored }, table, table));
+    const binding = antfly.metadata.quepaxa_restore_jobs.Store(Catalog).persistence(&first);
+    const checkpoints = (try binding.workAuthority()).?;
+    try std.testing.expectError(error.NotLeader, binding.job_state.compareExchange("privacy/g", null, "cursor", resumed.generation));
+    try std.testing.expectError(error.NotLeader, checkpoints.publishPrivacyCheckpoint(paused.replicated, "privacy/g", null, "cursor"));
+    try std.testing.expectError(error.NotLeader, checkpoints.publishPrivacyCheckpoint(restored, "privacy/g", null, "cursor"));
     try std.testing.expectEqualDeep(cut, try first.readWorkCut(resumed));
+    try std.testing.expect(try checkpoints.publishPrivacyCheckpoint(resumed, "privacy/g", null, "cursor"));
 }
 
 test "QuePaxa HTTP fences agent job publication after a catalog owner handoff" {

@@ -48,7 +48,7 @@ pub fn digest(bytes: []const u8) [32]u8 {
 }
 pub const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
 
-/// Borrowed authority for the metadata group's agent job rows. The original
+/// Borrowed authority for agent rows or catalog-owned privacy checkpoints. The original
 /// token travels with every publication, including intermediate result chunks.
 pub const GroupWorkAuthority = struct {
     ptr: *anyopaque,
@@ -80,8 +80,18 @@ pub const GroupWorkAuthority = struct {
         return token;
     }
     pub fn publish(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
-        try validateMutation(key, expected, value);
         if (!isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+        return self.publishOwned(token, key, expected, value);
+    }
+
+    /// The caller must use the catalog binding even with independent agent voters.
+    pub fn publishPrivacyCheckpoint(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        if (!std.mem.startsWith(u8, key, "privacy/")) return error.InvalidDocumentCheckpoint;
+        return self.publishOwned(token, key, expected, value);
+    }
+
+    fn publishOwned(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        try validateMutation(key, expected, value);
         var out: u8 = 0;
         try check(self.methods.publish(self.ptr, &token, .fromSlice(key), .fromSlice(expected orelse ""), .fromSlice(value), &out));
         return out != 0;

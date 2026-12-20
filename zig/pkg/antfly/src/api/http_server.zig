@@ -2414,8 +2414,8 @@ pub const StatusSource = struct {
         system_catalog: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 = null,
 
         privacy_mutation: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, ?[]const u8, bool, api_operation.RequestContext) anyerror!@import("privacy.zig").Response = null,
-        privacy_authority_term: ?*const fn (*anyopaque) anyerror!?u64 = null,
-        replace_privacy_definition: ?*const fn (*anyopaque, u64, metadata_table_manager.TableRecord, metadata_table_manager.TableRecord) anyerror!void = null,
+        privacy_authority: ?*const fn (*anyopaque) anyerror!?metadata_table_manager.PrivacyAuthority = null,
+        replace_privacy_definition: ?*const fn (*anyopaque, metadata_table_manager.PrivacyAuthority, metadata_table_manager.TableRecord, metadata_table_manager.TableRecord) anyerror!void = null,
         privacy_work: ?*const fn (*anyopaque, std.mem.Allocator, i64) anyerror!?metadata_table_manager.PrivacyWork = null,
         table_record: ?*const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!?metadata_table_manager.TableRecord = null,
         acknowledge_catalog_replay: ?*const fn (*anyopaque, api_operation.RequestContext) anyerror!void = null,
@@ -2501,13 +2501,13 @@ pub const StatusSource = struct {
         return try BoundaryAbi.call("privacy_mutation", self.boundary_dispatch, call, .{ self.ptr, a, table, body, if_match, scan, request });
     }
 
-    pub fn replacePrivacyDefinition(self: StatusSource, generation: u64, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
-        const call = self.vtable.replace_privacy_definition orelse return self.replaceTableDefinition(expected, replacement);
-        return BoundaryAbi.call("replace_privacy_definition", self.boundary_dispatch, call, .{ self.ptr, generation, expected, replacement });
+    pub fn replacePrivacyDefinition(self: StatusSource, authority: metadata_table_manager.PrivacyAuthority, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
+        const call = self.vtable.replace_privacy_definition orelse return error.UnsupportedOperation;
+        return BoundaryAbi.call("replace_privacy_definition", self.boundary_dispatch, call, .{ self.ptr, authority, expected, replacement });
     }
-    pub fn privacyAuthorityTerm(self: StatusSource) !?u64 {
-        const call = self.vtable.privacy_authority_term orelse return null;
-        return BoundaryAbi.call("privacy_authority_term", self.boundary_dispatch, call, .{self.ptr});
+    pub fn privacyAuthority(self: StatusSource) !?metadata_table_manager.PrivacyAuthority {
+        const call = self.vtable.privacy_authority orelse return null;
+        return BoundaryAbi.call("privacy_authority", self.boundary_dispatch, call, .{self.ptr});
     }
     pub fn nextPrivacyWork(self: StatusSource, a: std.mem.Allocator, now: i64) !?metadata_table_manager.PrivacyWork {
         const call = self.vtable.privacy_work orelse return null;
@@ -3169,8 +3169,17 @@ pub const StatusSource = struct {
                 });
             }
 
-            fn privacyAuthorityTerm(ptr: *anyopaque) anyerror!?u64 {
-                return cast(ptr).privacyAuthorityTerm();
+            fn replacePrivacyDefinition(ptr: *anyopaque, authority: metadata_table_manager.PrivacyAuthority, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
+                const svc = cast(ptr);
+                const current = (try svc.privacyAuthority()) orelse return error.NotLeader;
+                if (authority != .replicated or !std.meta.eql(current, authority)) return error.NotLeader;
+                const progress_only = try validateTableDefinitionReplacementOnService(svc, expected, replacement);
+                _ = try metadata_service.replaceTableDefinitionGuardedWithContextReceipt(svc, expected, replacement, null, .{ .metadata_work = authority.replicated });
+                if (!progress_only) runPostCommitMutationRound(svc, "replace_privacy_definition");
+            }
+
+            fn privacyAuthority(ptr: *anyopaque) anyerror!?metadata_table_manager.PrivacyAuthority {
+                return cast(ptr).privacyAuthority();
             }
             fn nextPrivacyWork(ptr: *anyopaque, a: std.mem.Allocator, now: i64) anyerror!?metadata_table_manager.PrivacyWork {
                 return cast(ptr).nextPrivacyWork(a, now);
@@ -3293,7 +3302,8 @@ pub const StatusSource = struct {
             .put_artifact_enrichment = Gen.putArtifactEnrichment,
             .delete_artifact_enrichment = Gen.deleteArtifactEnrichment,
             .wait_table_lifecycle = Gen.waitTableLifecycle,
-            .privacy_authority_term = if (@hasDecl(T, "privacyAuthorityTerm")) Gen.privacyAuthorityTerm else null,
+            .replace_privacy_definition = if (T == metadata_service.MetadataService or T == metadata_service.MetadataHttpService) Gen.replacePrivacyDefinition else null,
+            .privacy_authority = if (@hasDecl(T, "privacyAuthority")) Gen.privacyAuthority else null,
             .privacy_work = if (@hasDecl(T, "nextPrivacyWork")) Gen.nextPrivacyWork else null,
             .table_record = if (@hasDecl(T, "tableRecord")) Gen.tableRecord else null,
             .acknowledge_catalog_replay = if (@hasDecl(T, "acknowledgeCatalogReplay")) Gen.acknowledgeCatalogReplay else null,
@@ -3319,23 +3329,11 @@ pub const StatusSource = struct {
     fn makeHttpServiceVTable() VTable {
         var vtable = makeServiceVTable(metadata_service.MetadataHttpService);
         vtable.system_catalog = HttpRoutedCatalog.call;
-        vtable.replace_privacy_definition = replaceRaftPrivacyDefinition;
         vtable.tracks_sql_submission = true;
         vtable.create_table = HttpRoutedTableMutations.createTable;
         vtable.drop_table = HttpRoutedTableMutations.dropTable;
         vtable.drop_table_exact = HttpRoutedTableMutations.dropTableExact;
         return vtable;
-    }
-
-    fn replaceRaftPrivacyDefinition(ptr: *anyopaque, generation: u64, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
-        const svc: *metadata_service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-        // Never upgrade a paused scan to the current leadership term. Carry
-        // the same assignment through preflight to the locked proposal.
-        const owner = try svc.acquireCatalogWork(.{});
-        if (owner.generation != generation) return error.NotLeader;
-        const progress_only = try validateTableDefinitionReplacementOnService(svc, expected, replacement);
-        _ = try metadata_service.replaceTableDefinitionGuardedWithContextReceipt(svc, expected, replacement, null, .{ .metadata_work = owner });
-        if (!progress_only) runPostCommitMutationRound(svc, "replace_privacy_definition");
     }
 
     const HttpRoutedCatalog = struct {

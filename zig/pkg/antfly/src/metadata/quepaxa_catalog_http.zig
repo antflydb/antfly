@@ -1838,17 +1838,17 @@ fn AdapterFor(comptime Group: type) type {
                 stored.receiver_group_id != queued.receiver_group_id) return error.ConflictingMergeTransition;
         }
 
-        fn privacyAuthorityTerm(raw: *anyopaque) !?u64 {
+        fn privacyAuthority(raw: *anyopaque) !?manager.PrivacyAuthority {
             const group: *Group = @ptrCast(@alignCast(raw));
             const owner = group.acquireWork() catch |err| switch (err) {
                 error.NotLeader => return null,
                 else => return err,
             };
-            return owner.generation;
+            return .{ .replicated = owner };
         }
 
         fn nextPrivacyWork(raw: *anyopaque, a: std.mem.Allocator, now: i64) !?manager.PrivacyWork {
-            const generation = (try privacyAuthorityTerm(raw)) orelse return null;
+            const authority = (try privacyAuthority(raw)) orelse return null;
             const group: *Group = @ptrCast(@alignCast(raw));
             const id = group.peer.log.config.group;
             const table = (group.store.nextPrivacyTable(a, id, now) catch |err| blk: {
@@ -1856,16 +1856,16 @@ fn AdapterFor(comptime Group: type) type {
                 try group.store.rebuildDerivedCatalogIndexes(id);
                 break :blk try group.store.nextPrivacyTable(a, id, now);
             }) orelse return null;
-            return .{ .table = table, .term = generation };
+            return .{ .table = table, .authority = authority };
         }
 
-        fn replacePrivacyDefinition(raw: *anyopaque, generation: u64, expected: manager.TableRecord, replacement: manager.TableRecord) !void {
+        fn replacePrivacyDefinition(raw: *anyopaque, authority: manager.PrivacyAuthority, expected: manager.TableRecord, replacement: manager.TableRecord) !void {
             const group: *Group = @ptrCast(@alignCast(raw));
             const owner = try group.acquireWork();
-            if (owner.generation != generation) return error.NotLeader;
+            if (authority != .replicated or !std.meta.eql(owner, authority.replicated)) return error.NotLeader;
             var session = CatalogMutation.init(group, .{});
             // Keep the original fence through cut retries and conditional publication.
-            session.catalog_worker = owner;
+            session.catalog_worker = authority.replicated;
             _ = try retryUnapplied(&session, .{}, http.AdminSource.replaceTableDefinitionOnServiceStamped, .{ expected, replacement });
         }
 
@@ -2731,7 +2731,7 @@ pub fn restoreStatusSource(group: anytype) @import("../api/http_server.zig").Sta
         .routing_snapshot = Adapter.observedRoutingSnapshot,
         .linearizable_routing_snapshot = Adapter.deadlineRoutingSnapshot,
         .free_routing_snapshot = Adapter.freeSnapshot,
-        .privacy_authority_term = Adapter.privacyAuthorityTerm,
+        .privacy_authority = Adapter.privacyAuthority,
         .privacy_work = Adapter.nextPrivacyWork,
         .replace_privacy_definition = Adapter.replacePrivacyDefinition,
         .get_restore_staging = Adapter.getRestoreStaging,

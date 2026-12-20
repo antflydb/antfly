@@ -140,7 +140,7 @@ pub fn Store(comptime Group: type) type {
         }
 
         fn compareJobState(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, generation: u64) !bool {
-            if (metadata_jobs.isAgentStateKey(key)) return error.NotLeader;
+            if (metadata_jobs.isAgentStateKey(key) or std.mem.startsWith(u8, key, "privacy/")) return error.NotLeader;
             return publishJobState(ptr, try capture(ptr, generation), key, expected, value);
         }
 

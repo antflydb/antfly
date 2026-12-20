@@ -59,7 +59,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 53 carries request body buffer allocation failures through HTTP callbacks.
 // Version 54 carries captured restore work authority in the API context and configuration.
 // Version 55 carries the producer work fence into the generated DAG source seal.
-pub const abi_version: u32 = 55;
+// Version 56 carries incarnation-scoped privacy authority through status callbacks.
+pub const abi_version: u32 = 56;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

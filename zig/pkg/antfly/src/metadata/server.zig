@@ -2564,7 +2564,7 @@ fn metadataJobStateScan(ptr: *anyopaque, a: std.mem.Allocator, after: ?[]const u
 }
 fn metadataJobStateCas(ptr: *anyopaque, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
     const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
-    if (@import("job_state.zig").isAgentStateKey(key)) return error.NotLeader;
+    if (@import("job_state.zig").isAgentStateKey(key) or std.mem.startsWith(u8, key, "privacy/")) return error.NotLeader;
     return metadataJobCas(svc, key, expected, value, term, null);
 }
 
@@ -2594,7 +2594,13 @@ fn metadataJobCas(svc: *service.MetadataHttpService, key: []const u8, expected: 
         .{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected.? } }
     else
         .{ .compare_and_set_job_state = .{ .key = key, .expected_hash = expected orelse "", .value = value } };
-    _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
+    if (std.mem.startsWith(u8, key, "privacy/")) {
+        // Privacy belongs to the catalog even if agent jobs moved elsewhere.
+        const receipt = try service.proposeCatalogWithContext(svc, .{ .metadata_work = token orelse return error.NotLeader }, command);
+        try svc.waitForTransitionApplied(receipt);
+    } else {
+        _ = if (token) |grant| try svc.publishJobCommand(command, grant) else try svc.proposeTransitionCommandAndWaitAppliedInTerm(command, term);
+    }
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
     const current = (try store.getJobState(svc.alloc, svc.metadata_group_id, key)) orelse return deletion or std.mem.startsWith(u8, key, "privacy/") and std.mem.eql(u8, value, "\x00");
     defer svc.alloc.free(current);
