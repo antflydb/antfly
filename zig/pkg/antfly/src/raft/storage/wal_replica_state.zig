@@ -873,11 +873,22 @@ pub const WalReplicaState = struct {
         task.* = .{ .owner = self, .encoded = &.{}, .checkpoint = checkpoint, .watermark = watermark, .applied = self.applied_index, .completed_applied = self.completed_applied_index, .cleanup = self.cleanup_snapshot, .wake = wake };
         errdefer AppendTask.deinit(task);
         if (checkpoint) {
-            task.encoded = try self.encodeCheckpoint(null, null, admission) orelse {
+            if (try self.encodeCheckpoint(null, null, admission)) |encoded| {
+                task.encoded = encoded;
+                return try task.start();
+            }
+            // Rewriting the retained prefix is optional while the durable
+            // delta suffix fits the budget. Keep the debt until a checkpoint
+            // or compacting snapshot succeeds. At the suffix limit preserve
+            // normal backpressure and oversized-operation reporting.
+            if (self.delta_bytes_since_checkpoint >= admission.max_bytes) {
                 AppendTask.deinit(task);
                 return null;
-            };
-        } else if (!admission.admits(@sizeOf(AppendTask))) {
+            }
+            task.checkpoint = false;
+            admission.observed_bytes = 0;
+        }
+        if ((!watermark and self.cleanup_snapshot == null) or !admission.admits(@sizeOf(AppendTask))) {
             AppendTask.deinit(task);
             return null;
         }
@@ -3274,6 +3285,82 @@ fn awaitPersistence(operation: storage_iface.PendingReadyPersistence) !void {
     while (!operation.isComplete() and WalReplicaState.nowNs() < deadline) try std.testing.io.sleep(.fromNanoseconds(std.time.ns_per_ms), .awake);
     try std.testing.expect(operation.isComplete());
     try operation.complete();
+}
+
+test "wal replica state oversized optional checkpoint preserves progress and recovers before compaction" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal-oversized-maintenance", .{tmp.sub_path});
+    defer alloc.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(alloc, root, 921, 1);
+    defer layout.deinit(alloc);
+    const cfg = WalReplicaStateConfig{ .checkpoint_replay_records_threshold = 1 };
+    var admission = storage_iface.PersistenceAdmission{ .max_bytes = @sizeOf(WalReplicaState.AppendTask) + 4096 };
+    var bytes: [16384]u8 = @splat(7);
+    const voters = @constCast(&[_]u64{1});
+    {
+        var state = try WalReplicaState.init(alloc, layout, cfg);
+        defer state.deinit();
+        const storage = state.groupStorage();
+        // An existing checkpoint can be larger than the current queue
+        // budget after a configuration change or a restart.
+        try storage.persistReady(921, .{
+            .hard_state = .{ .current_term = 1, .voted_for = 1, .commit_index = 1 },
+            .entries = &.{.{ .term = 1, .index = 1, .data = &bytes }},
+            .conf_state = .{ .voters = voters },
+        });
+        try state.flushForShutdown();
+        {
+            const append = (try storage.vtable.begin_ready.?(&state, 921, .{ .entries = &.{.{ .term = 1, .index = 2 }} }, null)).?;
+            defer append.deinit();
+            try awaitPersistence(append);
+        }
+        try state.setAppliedIndex(1);
+        try std.testing.expect(state.checkpointNeeded());
+        const maintain = storage.vtable.begin_maintenance.?;
+        {
+            const pending = try maintain(&state, 921, &admission, null);
+            try std.testing.expect(pending != null);
+            defer pending.?.deinit();
+            try awaitPersistence(pending.?);
+        }
+        try std.testing.expectEqual(@as(u64, 1), state.durable_completed_applied_index);
+        try std.testing.expect(state.checkpointNeeded());
+        try std.testing.expect(try maintain(&state, 921, &admission, null) == null);
+        // A mandatory oversized operation would quarantine the group here.
+        try std.testing.expect(admission.observed_bytes <= admission.max_bytes);
+        const append = (try storage.vtable.begin_ready.?(&state, 921, .{ .entries = &.{.{ .term = 1, .index = 3, .data = @constCast("tail") }} }, null)).?;
+        defer append.deinit();
+        try awaitPersistence(append);
+    }
+    {
+        var state = try WalReplicaState.init(alloc, layout, cfg);
+        defer state.deinit();
+        try std.testing.expectEqual(@as(u64, 1), state.completedAppliedIndex());
+        try std.testing.expectEqual(@as(u64, 3), try state.storage().lastIndex());
+        try std.testing.expect(try state.groupStorage().vtable.begin_maintenance.?(&state, 921, &admission, null) == null);
+        try std.testing.expect(admission.observed_bytes <= admission.max_bytes);
+        // Deferral must stop if the replay suffix itself fills the budget.
+        var full = storage_iface.PersistenceAdmission{ .max_bytes = state.delta_bytes_since_checkpoint };
+        try std.testing.expect(try state.groupStorage().vtable.begin_maintenance.?(&state, 921, &full, null) == null);
+        try std.testing.expect(full.observed_bytes > full.max_bytes);
+        const compact = state.groupStorage().vtable.begin_compact_snapshot.?;
+        const metadata = raft_engine.core.types.SnapshotMetadata{ .index = 1, .term = 1, .conf_state = .{ .voters = voters } };
+        const payload = storage_iface.SnapshotMaterialization{ .bytes = @constCast("snapshot") };
+        try std.testing.expect(try compact(&state, 921, metadata, payload, 0, &admission, null) == null);
+        try std.testing.expect(admission.observed_bytes > admission.max_bytes);
+        const op = (try compact(&state, 921, metadata, payload, 1, &admission, null)).?;
+        defer op.deinit();
+        try awaitPersistence(op);
+        try std.testing.expect(!state.checkpointNeeded());
+    }
+    var reopened = try WalReplicaState.init(alloc, layout, cfg);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 1), reopened.store.compactedIndex());
+    const entries = try reopened.storage().entries(alloc, 3, 4, 0);
+    defer raft_engine.core.types.freeEntries(alloc, entries);
+    try std.testing.expectEqualStrings("tail", entries[0].data);
 }
 
 test "wal replica state async maintenance bounds debt and preserves newer application across checkpoint completion" {
