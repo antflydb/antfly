@@ -1593,12 +1593,12 @@ taken while another tenant held the GPU are left out.
 | Gemma 4 E2B | decode, short / long | 129 / 118 tok/s | 127 / 114 tok/s |
 | Gemma 4 E2B | prefill, 3,465 tokens | 783-785 ms | 213-261 ms |
 | Gemma 4 E4B | decode, short | 55-60 tok/s | 54 tok/s |
-| Gemma 4 A4B | decode, short | 61.6-61.8 tok/s | 60.5-60.7 tok/s |
-| Gemma 4 A4B | decode after 3,465 tokens | 37.6-38.6 tok/s | 54.0-54.4 tok/s |
+| Gemma 4 A4B | decode, short | 82.8-83.5 tok/s | 60.5-60.7 tok/s |
+| Gemma 4 A4B | decode after 3,465 tokens | 73.2 tok/s | 54.0-54.4 tok/s |
 | Gemma 4 A4B | prefill, 3,465 tokens | 4.0 s | 1.5 s |
 | Gemma 4 E2B | audio, decode | 108-110 tok/s | 108-115 tok/s |
 | Gemma 4 E4B | audio, decode | 64-65 tok/s | 48-55 tok/s |
-| Qwen4 35B-A3B Q4_K_M | decode (`qwen4-ops`) | 20 tok/s | 44-58 tok/s |
+| Qwen4 35B-A3B Q4_K_M | decode (`qwen4-ops`) | 28.9-29.0 tok/s | 44-58 tok/s |
 
 llama.cpp has no video input on that host (no ffmpeg) and no whisper.cpp
 build, so A4B video (56-60 tok/s decode) and Whisper have no reference
@@ -1637,8 +1637,53 @@ What changed to get here:
   block count, widths, PLE arrays, tensor count), not file hash, and the
   PLE table format (IQ4_NL or Q5_0) comes from the GGUF. `qwen4-ops`
   matches llama.cpp's ids on text and its prompt-token count with an
-  image. The served graph path still requires the Q5_0 table and refuses
-  the new release.
+  image. The hand-built CUDA graph hard-codes the earlier release's
+  tensor types (Q4_K token embedding, Q5_0 table) and refuses the new
+  release; it still serves the ModelOpt NVFP4 checkpoint until the ops
+  forward loads that one too.
+- **Qwen4 hyper-connections and narrow projections.** The stream read
+  and write of each hyper-connection are one kernel each instead of a
+  chain of elementwise ops, and a one-row F32 projection with an input of
+  2,048 or more (the routers and the shared-expert gate) takes the tiled
+  kernel instead of one thread per output walking the input. Decode went
+  from 20 to 29 tok/s. Q8_0 projections use the tiled kernel at every
+  row count, which took a 223-token prefill from 4.99 s to 2.88 s. The
+  ids checked against llama.cpp are unchanged; longer greedy outputs
+  differ from the previous kernels' in summation order. A one-row BF16
+  projection on the tiled kernel was slower than the vendor GEMM (25.7
+  to 26.4 against 27.1 to 28.2 tok/s) and was not kept.
+- **A4B decode attention after a long prompt.** The value consumer of the
+  contiguous decode attention walked every visible key in one block (185
+  us a call at 3,000 keys against 11 us on a short prompt). Eight blocks
+  now each reduce one chronological share to a (max, denominator, sums)
+  triple and a second kernel folds the shares in order. Decode after a
+  3,465-token prompt went from 55.7 to 73.2 tok/s with the same ids.
+  `ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VALUE_SPLITK=0` restores the single
+  block.
+- **Int8 tensor-core products are not a prefill route.** A Q4_0 or Q4_K
+  weight against a Q8_1 activation on `m16n8k32` integer MMA reached 4.5
+  to 10 TFLOP/s on the GB10, against 56 to 87 for the BF16 vendor GEMM at
+  2,048 rows.
+- **Gemma 4 content streams token by token.** The server held all public
+  content until the end of the turn whenever the model had a reasoning
+  channel, although nothing consumed reasoning deltas. Content is now
+  deferred only when a reasoning callback is wired. E2B and E4B stream
+  48 chunks with the first at 21 to 63 ms warm on Metal and CUDA; the
+  non-streaming output is unchanged.
+- **Load-time hashing.** A Linux build targets the baseline CPU, so the
+  standard library's SHA-256 ran in software (about 0.4 GB/s on the
+  GB10). Model files are hashed twice at load: the receipt check of a
+  managed installation and, for EmbeddingGemma 2, the identity digest.
+  `util/sha256.zig` checks the running CPU for the SHA instructions, and
+  the identity digest of the weights is remembered beside the file under
+  the file's identity and change times. An EmbeddingGemma 2 cold start
+  went from 9.8 s to 3.0 s with the same model identity. A cold E2B
+  start (about 9 to 10 s) did not change; its time is elsewhere.
+- **Chat timing for resident sessions.** `chat --print-timing` divided a
+  resident session's tokens by the whole turn, prefill included, so
+  Inkling 2 and Qwen4 sessions reported a fraction of their decode rate.
+  It now uses the span after the first token. Inkling 2 on Metal decodes
+  at 23 tok/s through the session and 20 to 23 through `inkling2-ops`.
 - **Split GGUF checkpoints.** `antfly inference pull` selects a split
   checkpoint as its complete shard set, merges it, re-parses the merged
   file and only then removes the shards and writes the receipt.
