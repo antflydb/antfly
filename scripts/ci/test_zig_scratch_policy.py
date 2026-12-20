@@ -736,6 +736,26 @@ class HybridProofPolicy(unittest.TestCase):
         )
         self.assertIn("transfer.cohort!=nullandaccess.checkpoint==null", access)
 
+    def test_native_and_managed_raft_channels_require_enrolled_voters(self):
+        root = ROOT / "antfly/src"
+        metadata = (root / "metadata/storage/apply_store.zig").read_text()
+        for name in ("nativePrimaryCutJson", "nativeCanceledRestoreMountCutJson"):
+            flow = function_flow(metadata, name)
+            self.assertIn(".writerPins(a,&txn)", flow)
+            self.assertLess(
+                flow.index(".writerPins("), flow.index("Stringify.valueAlloc")
+            )
+        link = (root / "raft/transport/managed_cohort.zig").read_text()
+        native = function_flow(link, "initNative")
+        self.assertIn("cut.writer_pins.len!=plan.members.len", native)
+        self.assertIn("for(cut.writer_pins)|pin|hash.update(&pin)", native)
+        for name in ("acceptOpen", "establish", "acceptEnvelope"):
+            self.assertIn("verifyPeerProof(", function_flow(link, name))
+        for name in ("acceptRowActivation", "collectRowActivation"):
+            flow = function_flow(link, name)
+            self.assertIn("verifyContribution(", flow)
+            self.assertIn(".countersign(", flow)
+
     def test_publication_cleanup_pins_enrolled_signer_before_raft_write(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()

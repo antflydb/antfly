@@ -3893,16 +3893,21 @@ does not rewrite a classical cohort or its historical log.
 The stripped Debug recovery tests verified a cold reopen and rejection
 of mismatched stores, missing voter approvals and altered signatures.
 
-On the managed HTTP transport, each pinned sender also countersigns
-channel open, acceptance and ordinary batches. Each handshake message
-from a pinned sender adds 7,220 bytes including its public key. The
-receiver checks the fingerprint and retains the key for batch verification.
-Each pinned batch adds 4,628 bytes and requires an additional signature
-and verification. Upgrade all receivers before creating a pinned cohort.
-Unpinned senders retain the classical format. These signatures authenticate
-the messages. Confidentiality still depends on the negotiated transport.
-The stripped tests cover mixed cohorts, altered messages, replay and
-channel reopening after lost state.
+Live managed and native Raft links require ML-DSA-87 pins for every
+voter. Upgrade metadata and enroll all voters before opening a writer.
+A native writer cut includes the verifier fingerprints in the order
+of the admitted plan. Metadata reads those pins in the same transaction
+as the admission, including when reopening a canceled restore for
+cleanup. The channel commitment binds the plan digest and the entire
+ordered roster. A preparation-only cut cannot authorize a link.
+
+Both ends countersign the channel handshake. Each handshake message adds
+7,220 bytes including the public key. The receiver checks its fingerprint
+and retains the key for batch verification. Each batch adds 4,628 bytes.
+Every row activation approval also carries the voter's ML-DSA contribution.
+The negotiated TLS transport provides confidentiality. Focused tests
+cover missing and swapped pins, stripped proofs, altered messages, replay,
+and reopening a channel after the receiver loses its volatile state.
 [Managed membership](pkg/antfly/src/metadata/managed_replica_cohort.zig) ·
 [Term activation](pkg/antfly/src/raft/transport/managed_cohort.zig)
 

@@ -327,7 +327,7 @@ pub const Link = struct {
 
     const Peer = struct {
         identity: Identity,
-        activation_key_id: ?[32]u8 = null,
+        activation_key_id: [32]u8,
         endpoint: ?[]const u8,
         // Published once under recv_mutex. Retained until the router drains this link.
         inbound_public: ?*const checkpoint_proof.PublicKey = null,
@@ -345,7 +345,7 @@ pub const Link = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     signer: signing.State,
-    activation_signer: ?RowActivation.Signer = null,
+    activation_signer: RowActivation.Signer,
     group: u64,
     local_node: u64,
     commitment: [32]u8,
@@ -362,8 +362,12 @@ pub const Link = struct {
     pub fn init(a: std.mem.Allocator, io: std.Io, root: []const u8, ticket: wire.BootstrapTicket, request: wire.TicketRequest, destinations: []const Endpoint, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
         const parsed = try ticket.verifiedCohort(a, request);
         defer parsed.deinit();
+        for (parsed.value.replicas) |*replica| {
+            const pin = replica.activation_key_id orelse return error.StoreRootEnrollmentChanged;
+            if (std.mem.allEqual(u8, &pin, 0)) return error.StoreRootEnrollmentChanged;
+        }
         const peers = try a.alloc(Peer, parsed.value.replicas.len);
-        for (parsed.value.replicas, peers) |*replica, *peer| peer.* = .{ .identity = replica.identity, .activation_key_id = replica.activation_key_id, .endpoint = null };
+        for (parsed.value.replicas, peers) |*replica, *peer| peer.* = .{ .identity = replica.identity, .activation_key_id = replica.activation_key_id.?, .endpoint = null };
         errdefer freePeers(a, peers);
         return initBound(a, io, root, request.range_group, request.identity.node_id, ticket.file.entry.plan.cohort_digest.?, peers, destinations, executor, receiver, max_bytes);
     }
@@ -415,13 +419,12 @@ pub const Link = struct {
     }
 
     fn initBound(a: std.mem.Allocator, io: std.Io, root: []const u8, group: u64, node: u64, commitment: [32]u8, peers: []Peer, destinations: []const Endpoint, executor: http.RequestExecutor, receiver: Receiver, max_bytes: usize) !Link {
-        if (max_bytes <= envelope_size) return error.InvalidArgument;
+        if (max_bytes < open_classical_size + handshake_extension_size) return error.InvalidArgument;
         var signer = try signing.load(a, io, root);
         defer std.crypto.secureZero(u8, &signer.seed);
         const voter_ids = try a.alloc(u64, peers.len);
         errdefer a.free(voter_ids);
         for (peers, voter_ids) |peer, *voter| {
-            if (peer.activation_key_id != null and max_bytes < open_classical_size + handshake_extension_size) return error.InvalidArgument;
             voter.* = peer.identity.node_id;
         }
         const local_peer = peers[findPeer(voter_ids, node) orelse return error.Forbidden];
@@ -437,11 +440,11 @@ pub const Link = struct {
             .alloc = a,
             .io = io,
             .signer = signer,
-            .activation_signer = if (local_peer.activation_key_id) |pin| signer_block: {
+            .activation_signer = signer_block: {
                 var pq = (try signing.loadPqIdentity(a, io, root, own.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
                 defer std.crypto.secureZero(u8, &pq.seed);
-                break :signer_block try RowActivation.Signer.init(&pq, pin);
-            } else null,
+                break :signer_block try RowActivation.Signer.init(&pq, local_peer.activation_key_id);
+            },
             .group = group,
             .local_node = node,
             .commitment = commitment,
@@ -461,7 +464,7 @@ pub const Link = struct {
         if (config.async_send_worker_count > 1 and !config.isolated_worker_executors and
             !self.executor.supportsConcurrentRequests()) return error.ConcurrentExecutorRequired;
         var cfg = config;
-        cfg.max_batch_bytes = @min(cfg.max_batch_bytes, self.max_bytes -| self.batchOverhead());
+        cfg.max_batch_bytes = @min(cfg.max_batch_bytes, self.max_bytes -| batch_overhead);
         cfg.batch_delivery = .{ .ptr = self, .send = deliver, .discard_failed_frames = true };
         const driver = try self.alloc.create(sender_driver.HttpFrameDriver);
         errdefer self.alloc.destroy(driver);
@@ -481,7 +484,7 @@ pub const Link = struct {
         freePeers(self.alloc, self.peers);
         self.alloc.free(self.voter_ids);
         std.crypto.secureZero(u8, &self.signer.seed);
-        if (self.activation_signer) |*pq| std.crypto.secureZero(u8, &pq.root.seed);
+        std.crypto.secureZero(u8, &self.activation_signer.root.seed);
         self.* = undefined;
     }
 
@@ -528,21 +531,18 @@ pub const Link = struct {
         return &self.peers[findPeer(self.voter_ids, from) orelse return error.Forbidden];
     }
 
-    fn batchOverhead(self: *const Link) usize {
-        return if (self.activation_signer != null) envelope_size + checkpoint_proof.hybrid_size else envelope_size;
-    }
+    const batch_overhead = envelope_size + checkpoint_proof.hybrid_size;
 
     fn ownPeer(self: *const Link) !*const Peer {
         return &self.peers[findPeer(self.voter_ids, self.local_node) orelse return error.Forbidden];
     }
 
-    // Each direction follows the sender's committed enrollment. A historical
-    // voter without a PQ pin is still bound by its enrolled classical key.
+    // Both identities are pinned by the current membership.
     fn peerTranscript(self: *const Link, source: *const Peer, recipient: *const Peer, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature) !checkpoint_proof.Transcript {
         return .{
             .purpose = purpose,
-            .sender_key_id = source.activation_key_id orelse return error.Forbidden,
-            .recipient_key_id = recipient.activation_key_id orelse recipient.identity.public_key,
+            .sender_key_id = source.activation_key_id,
+            .recipient_key_id = recipient.activation_key_id,
             .route_digest = checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload }),
             .classical_signature = classical,
         };
@@ -550,8 +550,8 @@ pub const Link = struct {
 
     fn signPeerProof(self: *const Link, peer: *const Peer, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, output: []u8) !usize {
         const own = try self.ownPeer();
-        const pin = own.activation_key_id orelse return 0;
-        const signer = if (self.activation_signer) |*s| s else return error.Forbidden;
+        const pin = own.activation_key_id;
+        const signer = &self.activation_signer;
         if (!std.mem.eql(u8, &pin, &signer.root.key_id) or signer.root.root_incarnation != self.signer.root_incarnation) return error.Forbidden;
         const proof = try self.peerTranscript(own, peer, purpose, header, payload, classical);
         const signature = try signer.root.sign(&proof.digest(), purpose.context());
@@ -561,11 +561,7 @@ pub const Link = struct {
         return offset + checkpoint_proof.hybrid_size;
     }
 
-    fn verifyPeerProof(self: *Link, peer: *const Peer, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: []const u8) !?*const checkpoint_proof.PublicKey {
-        if (peer.activation_key_id == null) {
-            if (extension.len != 0) return error.Forbidden;
-            return null;
-        }
+    fn verifyPeerProof(self: *Link, peer: *const Peer, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: []const u8) !*const checkpoint_proof.PublicKey {
         const batch = purpose == .cohort_batch;
         if (extension.len != (if (batch) @as(usize, checkpoint_proof.hybrid_size) else handshake_extension_size)) return error.Forbidden;
         const public: *const checkpoint_proof.PublicKey = if (batch) cached: {
@@ -582,7 +578,7 @@ pub const Link = struct {
     }
 
     fn acceptOpen(self: *Link, bytes: []const u8, result: *[max_accept_size]u8) !usize {
-        if (bytes.len < open_classical_size) return error.Forbidden;
+        if (bytes.len != open_classical_size + handshake_extension_size) return error.Forbidden;
         const header = bytes[0..open_prefix_size];
         const peer = try self.sender(header);
         const classical = bytes[open_prefix_size..open_classical_size].*;
@@ -594,7 +590,7 @@ pub const Link = struct {
         return 96 + try self.signPeerProof(peer, .cohort_accept, header, &channel, signature, result[96..]);
     }
 
-    fn pendingChannel(self: *Link, peer: *Peer, attempt: Token, public: ?*const checkpoint_proof.PublicKey) !Token {
+    fn pendingChannel(self: *Link, peer: *Peer, attempt: Token, public: *const checkpoint_proof.PublicKey) !Token {
         try self.recv_mutex.lock(self.io);
         defer self.recv_mutex.unlock(self.io);
         if (peer.inbound.pending == null or !std.mem.eql(u8, &peer.inbound.pending.?.attempt, &attempt)) {
@@ -602,12 +598,10 @@ pub const Link = struct {
             try self.io.randomSecure(&channel);
             peer.inbound.pending = .{ .attempt = attempt, .channel = channel };
         }
-        if (public) |key| {
-            if (peer.inbound_public == null) {
-                const retained = try self.alloc.create(checkpoint_proof.PublicKey);
-                retained.* = key.*;
-                peer.inbound_public = retained;
-            }
+        if (peer.inbound_public == null) {
+            const retained = try self.alloc.create(checkpoint_proof.PublicKey);
+            retained.* = public.*;
+            peer.inbound_public = retained;
         }
         return peer.inbound.pending.?.channel;
     }
@@ -804,7 +798,7 @@ pub const Link = struct {
         if (body.len <= envelope_size) return error.Forbidden;
         const prefix_bytes = body[0..batch_prefix_size];
         const peer = try self.sender(prefix_bytes[0..open_prefix_size]);
-        const end = if (checkpoint) envelope_size + CheckpointOffer.encoded_size else if (peer.activation_key_id != null) body.len -| checkpoint_proof.hybrid_size else body.len;
+        const end = if (checkpoint) envelope_size + CheckpointOffer.encoded_size else body.len -| checkpoint_proof.hybrid_size;
         if (end <= envelope_size) return error.Forbidden;
         if (checkpoint and body.len != end and body.len != end + checkpoint_proof.hybrid_size) return error.Forbidden;
         const payload = body[envelope_size..end];
@@ -848,7 +842,7 @@ pub const Link = struct {
     const contribution_size = @sizeOf(RowActivation.Contribution);
 
     fn acceptRowActivation(self: *Link, body: []const u8, protocol: RowActivation.Protocol, output: *[@sizeOf(Signature) + contribution_size]u8) !usize {
-        if (body.len < activation_request_size) return error.Forbidden;
+        if (body.len != activation_request_size + contribution_size) return error.Forbidden;
         const header = body[0..open_prefix_size];
         const peer = try self.sender(header);
         const term_bytes = body[open_prefix_size..][0..8];
@@ -856,10 +850,7 @@ pub const Link = struct {
         const classical = body[open_prefix_size + 8 ..][0..64].*;
         signing.verify(peer.identity.public_key, &request_digest, classical) catch return error.Forbidden;
         const tail = body[activation_request_size..];
-        if (peer.activation_key_id) |pin| {
-            if (tail.len != contribution_size) return error.Forbidden;
-            try RowActivation.verifyContribution(tail[0..contribution_size], pin, .request, &request_digest, classical);
-        } else if (tail.len != 0) return error.Forbidden;
+        try RowActivation.verifyContribution(tail[0..contribution_size], peer.activation_key_id, .request, &request_digest, classical);
         const challenge: RowActivation.Challenge = .{
             .cohort_digest = self.commitment,
             .term = std.mem.readInt(u64, term_bytes, .big),
@@ -869,11 +860,8 @@ pub const Link = struct {
         const approval = try challenge.transcript();
         const signature = try self.signer.sign(&approval);
         output[0..64].* = signature;
-        if (self.activation_signer) |*signer| {
-            output[64..].* = try signer.countersign(.approval, &approval, signature);
-            return output.len;
-        }
-        return 64;
+        output[64..].* = try self.activation_signer.countersign(.approval, &approval, signature);
+        return output.len;
     }
 
     pub fn handle(self: *Link, a: std.mem.Allocator, req: http.HttpRequest) !http.HttpResponse {
@@ -944,7 +932,7 @@ pub const Link = struct {
         var proof: [open_classical_size + handshake_extension_size]u8 = undefined;
         proof[0..open_classical_size].* = header ++ signature;
         const size = open_classical_size + try self.signPeerProof(peer, .cohort_open, &header, "", signature, proof[open_classical_size..]);
-        const expected: usize = if (peer.activation_key_id != null) max_accept_size else 96;
+        const expected = max_accept_size;
         var received = try self.sendRequest(executor, timeout_ms, peer.endpoint.?, open_path, proof[0..size], expected);
         defer received.deinit(self.alloc);
         if (received.status != 200 or received.body.len != expected) return error.CohortChannelUnavailable;
@@ -971,24 +959,16 @@ pub const Link = struct {
         const signed_challenge = try challenge.transcript();
         var signatures: [RowActivation.max_voters]Signature = undefined;
         if (self.peers.len > signatures.len) return error.InvalidManagedApplyIdentity;
-        var count: usize = 0;
-        for (self.peers) |peer| if (peer.activation_key_id != null) {
-            count += 1;
-        };
-        const contributions = try a.alloc(RowActivation.Contribution, count);
+        const contributions = try a.alloc(RowActivation.Contribution, self.peers.len);
         defer a.free(contributions);
-        var next: usize = 0;
-        for (self.peers, signatures[0..self.peers.len]) |peer, *signature| {
+        for (self.peers, signatures[0..self.peers.len], contributions) |peer, *signature, *contribution| {
             const remaining_ns = deadline_ns - std.Io.Clock.awake.now(self.io).nanoseconds;
             if (remaining_ns <= 0) return error.DeadlineExceeded;
             if (peer.identity.node_id == self.local_node) {
                 signature.* = try self.signer.sign(&signed_challenge);
-                if (peer.activation_key_id) |pin| {
-                    const signer = if (self.activation_signer) |*value| value else return error.StoreRootEnrollmentChanged;
-                    if (!std.crypto.timing_safe.eql([32]u8, signer.root.key_id, pin)) return error.StoreRootEnrollmentChanged;
-                    contributions[next] = try signer.countersign(.approval, &signed_challenge, signature.*);
-                    next += 1;
-                }
+                const signer = &self.activation_signer;
+                if (!std.crypto.timing_safe.eql([32]u8, signer.root.key_id, peer.activation_key_id)) return error.StoreRootEnrollmentChanged;
+                contribution.* = try signer.countersign(.approval, &signed_challenge, signature.*);
                 continue;
             }
             const endpoint = peer.endpoint orelse return error.MissingPeerEndpoint;
@@ -999,25 +979,17 @@ pub const Link = struct {
             const proof = try self.signer.sign(&request_digest);
             var body: [activation_request_size + contribution_size]u8 = undefined;
             body[0..activation_request_size].* = header ++ term_bytes ++ proof;
-            const size: usize = if (self.activation_signer) |*signer| signed: {
-                body[activation_request_size..].* = try signer.countersign(.request, &request_digest, proof);
-                break :signed body.len;
-            } else activation_request_size;
+            body[activation_request_size..].* = try self.activation_signer.countersign(.request, &request_digest, proof);
             const timeout_ms: u32 = @intCast(@min(std.math.maxInt(u32), @divFloor(remaining_ns - 1, std.time.ns_per_ms) + 1));
-            const expected: usize = if (peer.activation_key_id != null) @sizeOf(Signature) + contribution_size else @sizeOf(Signature);
-            var received = try self.sendRequest(self.executor, timeout_ms, endpoint, path, body[0..size], expected);
+            const expected = @sizeOf(Signature) + contribution_size;
+            var received = try self.sendRequest(self.executor, timeout_ms, endpoint, path, &body, expected);
             defer received.deinit(self.alloc);
             if (received.status != 200 or received.body.len != expected) return error.TableTopologyProtocolUpgradeRequired;
             signature.* = received.body[0..64].*;
             signing.verify(peer.identity.public_key, &signed_challenge, signature.*) catch return error.Forbidden;
-            if (peer.activation_key_id) |pin| {
-                const contribution = received.body[64..][0..contribution_size];
-                try RowActivation.verifyContribution(contribution, pin, .approval, &signed_challenge, signature.*);
-                contributions[next] = contribution.*;
-                next += 1;
-            }
+            contribution.* = received.body[64..][0..contribution_size].*;
+            try RowActivation.verifyContribution(contribution, peer.activation_key_id, .approval, &signed_challenge, signature.*);
         }
-        if (next != count) return error.InvalidManagedApplyIdentity;
         return (RowActivation{ .challenge = challenge, .signatures = signatures[0..self.peers.len], .contributions = contributions }).encode(a);
     }
 
@@ -1031,7 +1003,7 @@ pub const Link = struct {
         const codec = raft.runtime.BinaryCodec.codec();
         const frame = try codec.encodePeerBatch(self.alloc, batch);
         defer codec.freeFrame(self.alloc, frame);
-        if (frame.bytes.len > self.max_bytes -| self.batchOverhead()) return error.RequestTooLarge;
+        if (frame.bytes.len > self.max_bytes -| batch_overhead) return error.RequestTooLarge;
         if (self.driver) |driver| {
             const heartbeat = for (batch.groups[0].messages) |msg| {
                 if (msg.msg_type != .heartbeat or msg.context.len != 0) break false;
@@ -1219,7 +1191,7 @@ pub const Link = struct {
         defer if (checkpoint) self.completeCheckpointDelivery(peer, attempt, delivered);
         const domain = if (checkpoint) checkpoint_domain else batch_domain;
         const base_size = envelope_size + payload.len;
-        const extension_capacity: usize = if (!checkpoint) self.batchOverhead() - envelope_size else if (self.checkpoint_authority != null) checkpoint_proof.hybrid_size else 0;
+        const extension_capacity: usize = if (!checkpoint) batch_overhead - envelope_size else if (self.checkpoint_authority != null) checkpoint_proof.hybrid_size else 0;
         if (base_size > self.max_bytes or (!checkpoint and extension_capacity > self.max_bytes - base_size)) return error.RequestTooLarge;
         const body = try self.alloc.alloc(u8, base_size + extension_capacity);
         defer self.alloc.free(body);
@@ -1434,6 +1406,14 @@ test "managed cohort router drains one registration while another stays availabl
     try std.testing.expect(router.unregister(replacement));
 }
 
+fn testChannelSigner(node: u64, byte: u8) !RowActivation.Signer {
+    const seed: [32]u8 = @splat(byte);
+    var pair = try signing.MLDSA87.KeyPair.generateDeterministic(seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+    const id = signing.pqKeyId(&pair.public_key.toBytes());
+    return RowActivation.Signer.init(&.{ .root_incarnation = node, .seed = seed, .key_id = id }, id);
+}
+
 test "managed cohort checkpoint offers bind the enrolled sender channel and message type" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -1498,7 +1478,10 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     const seed: [32]u8 = @splat(1);
     const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
     var voters = [_]u64{ 3, 5 };
+    const sender_pq = try testChannelSigner(3, 13);
+    const receiver_pq = try testChannelSigner(5, 14);
     var peers = [_]Link.Peer{ .{
+        .activation_key_id = sender_pq.root.key_id,
         .identity = .{
             .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
             .node_id = 3,
@@ -1508,6 +1491,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
         },
         .endpoint = null,
     }, .{
+        .activation_key_id = receiver_pq.root.key_id,
         .identity = .{
             .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
             .node_id = 5,
@@ -1521,6 +1505,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     var leader: Link = .{
         .alloc = a,
         .io = io,
+        .activation_signer = sender_pq,
         .signer = .{ .root_incarnation = 3, .public_key = key, .seed = seed },
         .group = 42,
         .local_node = 3,
@@ -1533,6 +1518,9 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     };
     var follower = leader;
     follower.local_node = 5;
+    follower.signer.root_incarnation = 5;
+    follower.activation_signer = receiver_pq;
+    defer if (peers[0].inbound_public) |key_bytes| a.destroy(key_bytes);
     var router = Router.init(a, io, follower.local_node);
     defer router.deinit();
     const registration = try router.register(&follower);
@@ -1541,7 +1529,10 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     const open_header = leader.prefix(follower.local_node, @splat(5));
     const open_signature = try leader.signer.sign(&leader.transcript("antfly/raft/cohort/open/v1", &open_header, ""));
     var opened: [max_accept_size]u8 = undefined;
-    _ = try follower.acceptOpen(&(open_header ++ open_signature), &opened);
+    var open_request: [open_classical_size + handshake_extension_size]u8 = undefined;
+    open_request[0..open_classical_size].* = open_header ++ open_signature;
+    _ = try leader.signPeerProof(&peers[1], .cohort_open, &open_header, "", open_signature, open_request[open_classical_size..]);
+    _ = try follower.acceptOpen(&open_request, &opened);
     const offer: CheckpointOffer = .{
         .leader_term = 8,
         .term = 7,
@@ -1747,20 +1738,19 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
         const seed: [32]u8 = @splat(@intCast(node));
         const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
         signer.* = .{ .root_incarnation = node, .public_key = key, .seed = seed };
-        peer.* = .{ .identity = std.mem.zeroes(Identity), .endpoint = "https://voter.invalid" };
+        peer.* = .{ .activation_key_id = undefined, .identity = std.mem.zeroes(Identity), .endpoint = "https://voter.invalid" };
         peer.identity.node_id = node;
         peer.identity.public_key = key;
         peer.identity.root_incarnation = node;
-        const pq_seed: [32]u8 = @splat(@intCast(44 + node));
-        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
-        const id = signing.pqKeyId(&public);
-        post_quantum.* = try RowActivation.Signer.init(&.{ .root_incarnation = node, .seed = pq_seed, .key_id = id }, id);
+        post_quantum.* = try testChannelSigner(node, @intCast(44 + node));
+        peer.activation_key_id = post_quantum.root.key_id;
     }
     defer if (peers[0].inbound_public) |key| t.allocator.destroy(key);
     var leader: Link = .{
         .alloc = t.allocator,
         .io = t.io,
         .signer = signers[0],
+        .activation_signer = pq[0],
         .group = 42,
         .local_node = 3,
         .commitment = @splat(22),
@@ -1773,6 +1763,7 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
     var follower = leader;
     follower.local_node = 5;
     follower.signer = signers[1];
+    follower.activation_signer = pq[1];
     var fixture: Fixture = .{ .follower = &follower };
     follower.receiver = .{ .ptr = &fixture, .accept = Fixture.accept };
     leader.executor = .{ .ptr = &fixture, .vtable = &.{ .execute = Fixture.execute } };
@@ -1782,20 +1773,13 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
         .to = 5,
         .term = 1,
     }} }} };
-    try leader.sendBatch(batch);
-    peers[1].outbound = .{};
-    peers[1].activation_key_id = pq[1].root.key_id;
-    follower.activation_signer = pq[1];
     fixture.fault = .corrupt_accept;
     try t.expectError(error.Forbidden, leader.sendBatch(batch));
     try t.expect(peers[1].outbound.channel == null);
-    fixture.fault = .none;
-    try leader.sendBatch(batch);
-    try t.expectEqual(2, fixture.accepted);
-
-    peers[1].outbound = .{};
-    peers[0].activation_key_id = pq[0].root.key_id;
-    leader.activation_signer = pq[0];
+    if (peers[0].inbound_public) |public| {
+        t.allocator.destroy(public);
+        peers[0].inbound_public = null;
+    }
     fixture.fault = .strip_open;
     try t.expectError(error.CohortChannelUnavailable, leader.sendBatch(batch));
     fixture.fault = .wrong_key;
@@ -1807,7 +1791,7 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
     try t.expectError(error.CohortChannelRejected, leader.sendBatch(batch));
     fixture.fault = .corrupt_batch;
     try t.expectError(error.CohortChannelRejected, leader.sendBatch(batch));
-    try t.expectEqual(3, fixture.accepted);
+    try t.expectEqual(1, fixture.accepted);
 
     // Lost volatile channel state forces a fresh authenticated handshake.
     const opens = fixture.opens;
@@ -1817,8 +1801,8 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
     fixture.fault = .none;
     try leader.sendBatch(batch);
     try t.expectEqual(opens + 1, fixture.opens);
-    try t.expectEqual(4, fixture.accepted);
-    leader.max_bytes = leader.batchOverhead();
+    try t.expectEqual(2, fixture.accepted);
+    leader.max_bytes = Link.batch_overhead;
     try t.expectError(error.RequestTooLarge, leader.sendBatch(batch));
 }
 
@@ -1856,6 +1840,8 @@ test "managed cohort activation requires a valid response from every voter" {
         }
     };
     const Ed25519 = std.crypto.sign.Ed25519;
+    const pq = [_]RowActivation.Signer{ try testChannelSigner(3, 44), try testChannelSigner(5, 45) };
+    const pins = [_]?[32]u8{ pq[0].root.key_id, pq[1].root.key_id };
     var peers: [2]Link.Peer = undefined;
     var signers: [2]signing.State = undefined;
     var voter_ids = [_]u64{ 3, 5 };
@@ -1863,7 +1849,7 @@ test "managed cohort activation requires a valid response from every voter" {
         const seed: [32]u8 = @splat(@intCast(n));
         const key = (try Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
         signer.* = .{ .root_incarnation = node, .public_key = key, .seed = seed };
-        peer.* = .{ .identity = undefined, .endpoint = "https://voter.invalid" };
+        peer.* = .{ .activation_key_id = if (node == 3) pq[0].root.key_id else pq[1].root.key_id, .identity = undefined, .endpoint = "https://voter.invalid" };
         peer.identity.node_id = node;
         peer.identity.public_key = key;
     }
@@ -1873,6 +1859,7 @@ test "managed cohort activation requires a valid response from every voter" {
         .alloc = a,
         .io = io,
         .signer = signers[0],
+        .activation_signer = pq[0],
         .group = 42,
         .local_node = 3,
         .commitment = @splat(22),
@@ -1880,11 +1867,12 @@ test "managed cohort activation requires a valid response from every voter" {
         .voter_ids = &voter_ids,
         .executor = undefined,
         .receiver = undefined,
-        .max_bytes = 1024,
+        .max_bytes = 16384,
     };
     var follower = leader;
     follower.local_node = 5;
     follower.signer = signers[1];
+    follower.activation_signer = pq[1];
     const registration = try router.register(&follower);
     defer _ = router.unregister(registration);
     var fixture: Fixture = .{ .router = &router };
@@ -1892,28 +1880,28 @@ test "managed cohort activation requires a valid response from every voter" {
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + 30 * std.time.ns_per_s;
     const proof = try leader.collectRowActivation(a, 7, deadline, .protected_wal);
     defer a.free(proof);
-    try (try RowActivation.decode(proof)).verify(leader.commitment, 7, &.{ signers[0].public_key, signers[1].public_key });
+    try (try RowActivation.decode(proof)).verifyPinned(leader.commitment, 7, &.{ signers[0].public_key, signers[1].public_key }, &pins);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline, .reaffirmed_wal));
     fixture.supports_reaffirmation = true;
     const renewed = try leader.collectRowActivation(a, 8, deadline, .reaffirmed_wal);
     defer a.free(renewed);
     const decoded = try RowActivation.decode(renewed);
     try std.testing.expectEqual(RowActivation.Protocol.reaffirmed_wal, decoded.challenge.protocol);
-    try decoded.verify(leader.commitment, 8, &.{ signers[0].public_key, signers[1].public_key });
+    try decoded.verifyPinned(leader.commitment, 8, &.{ signers[0].public_key, signers[1].public_key }, &pins);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline, .operation_wal));
     fixture.supports_operation_receipts = true;
     const enabled = try leader.collectRowActivation(a, 8, deadline, .operation_wal);
     defer a.free(enabled);
     const operation_proof = try RowActivation.decode(enabled);
     try std.testing.expectEqual(RowActivation.Protocol.operation_wal, operation_proof.challenge.protocol);
-    try operation_proof.verify(leader.commitment, 8, &.{ signers[0].public_key, signers[1].public_key });
+    try operation_proof.verifyPinned(leader.commitment, 8, &.{ signers[0].public_key, signers[1].public_key }, &pins);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 9, deadline, .no_match_wal));
     fixture.supports_no_match_receipts = true;
     const zero = try leader.collectRowActivation(a, 9, deadline, .no_match_wal);
     defer a.free(zero);
     const zero_proof = try RowActivation.decode(zero);
     try std.testing.expectEqual(RowActivation.Protocol.no_match_wal, zero_proof.challenge.protocol);
-    try zero_proof.verify(leader.commitment, 9, &.{ signers[0].public_key, signers[1].public_key });
+    try zero_proof.verifyPinned(leader.commitment, 9, &.{ signers[0].public_key, signers[1].public_key }, &pins);
     fixture.supports_activation = false;
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline, .protected_wal));
     fixture.supports_activation = true;
@@ -1921,19 +1909,8 @@ test "managed cohort activation requires a valid response from every voter" {
     try std.testing.expectError(error.Forbidden, leader.collectRowActivation(a, 8, deadline, .protected_wal));
     fixture.corrupt_signature = false;
 
-    // A legacy peer and a pinned voter can share one membership. The
-    // authenticated order determines exactly which approvals must be hybrid.
     const keys = [_][32]u8{ signers[0].public_key, signers[1].public_key };
-    var pins = [_]?[32]u8{ null, null };
-    leader.max_bytes = 16384;
-    follower.max_bytes = 16384;
-    for ([_]*Link{ &follower, &leader }, [_]usize{ 1, 0 }) |participant, index| {
-        const seed: [32]u8 = @splat(@intCast(44 + index));
-        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
-        const pq: signing.PqIdentity = .{ .root_incarnation = participant.signer.root_incarnation, .seed = seed, .key_id = signing.pqKeyId(&public) };
-        participant.activation_signer = try RowActivation.Signer.init(&pq, pq.key_id);
-        pins[index] = pq.key_id;
-        peers[index].activation_key_id = pq.key_id;
+    {
         const bytes = try leader.collectRowActivation(a, 10, deadline, .protected_wal);
         defer a.free(bytes);
         const activation = try RowActivation.decode(bytes);
@@ -1941,7 +1918,8 @@ test "managed cohort activation requires a valid response from every voter" {
         try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verify(leader.commitment, 10, &keys));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verifyPinned(leader.commitment, 11, &keys, &pins));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, RowActivation.decode(bytes[0 .. bytes.len - 1]));
-        const stripped = try RowActivation.decode(bytes[0..proof.len]);
+        var stripped = activation;
+        stripped.contributions = &.{};
         try std.testing.expectError(error.InvalidManagedApplyIdentity, stripped.verifyPinned(leader.commitment, 10, &keys, &pins));
         bytes[bytes.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verifyPinned(leader.commitment, 10, &keys, &pins));
@@ -1953,8 +1931,8 @@ test "managed cohort activation requires a valid response from every voter" {
         try activation.verifyPinned(leader.commitment, 11, &keys, &pins);
         try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verifyPinned(leader.commitment, 11, &keys, &.{ pins[1], pins[0] }));
     }
-    follower.activation_signer = null;
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 12, deadline, .protected_wal));
+    follower.activation_signer = pq[0];
+    try std.testing.expectError(error.Forbidden, leader.collectRowActivation(a, 12, deadline, .protected_wal));
 }
 
 test "managed rotation readiness requires a fresh authenticated quorum without the target" {
@@ -2038,6 +2016,7 @@ test "managed rotation readiness requires a fresh authenticated quorum without t
         const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
         signer.* = .{ .root_incarnation = node, .public_key = key, .seed = seed };
         peer.* = .{
+            .activation_key_id = (try testChannelSigner(node, @intCast(node))).root.key_id,
             .identity = .{
                 .metadata_incarnation = "0123456789abcdef0123456789abcdef".*,
                 .node_id = node,
@@ -2057,6 +2036,7 @@ test "managed rotation readiness requires a fresh authenticated quorum without t
         .alloc = a,
         .io = io,
         .signer = signer,
+        .activation_signer = try testChannelSigner(node, @intCast(node)),
         .group = 42,
         .local_node = node,
         .commitment = @splat(22),
