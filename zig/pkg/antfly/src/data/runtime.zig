@@ -523,6 +523,10 @@ pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     // accidental unbounded clone can exhaust the process.
     cfg.max_single_outbound_ready_bytes = data_raft_max_single_ready_bytes;
     cfg.max_single_apply_ready_bytes = data_raft_max_single_ready_bytes;
+    // WAL persistence accounts for the unstable batch, its owned storage
+    // messages, responses and committed entries. As on metadata, permit
+    // one bounded Ready when the normal shared queue is empty.
+    cfg.max_single_persistence_bytes = 7 * data_raft_max_regular_ready_bytes + 1024 * 1024;
     cfg.max_pending_snapshot_bytes = data_raft_max_snapshot_transfer_bytes;
     // Chunked snapshot transport is bounded and durable, but mixed-version
     // groups cannot safely compact until every member advertises protocol v2.
@@ -1068,6 +1072,7 @@ const DataPublicHttpRuntime = struct {
 };
 
 const DataDescriptorFactory = struct {
+    async_wal: bool = false,
     alloc: std.mem.Allocator,
     fallback_store: *raft_engine.core.MemoryStorage,
     retirement_root: ?[]const u8 = null,
@@ -1182,11 +1187,18 @@ const DataDescriptorFactory = struct {
         const store = try self.storageForGroup(record.group_id);
         var bootstrap = try antfly.raft.catalog.runtimeBootstrapFromRecord(self.alloc, record);
         errdefer antfly.raft.catalog.freeRuntimeBootstrap(self.alloc, &bootstrap);
+        var config = dataRaftConfig(record.group_id, record.local_node_id, peers);
+        // Keep durable acknowledgements ordered per replica. A slow WAL
+        // append must leave other groups free to submit and process reads.
+        if (self.async_wal) {
+            config.async_storage_writes = true;
+            config.max_uncommitted_entries_size = data_raft_max_regular_ready_bytes;
+        }
         return .{
             .group = .{
                 .group_id = record.group_id,
                 .local_node_id = record.local_node_id,
-                .raft_config = dataRaftConfig(record.group_id, record.local_node_id, peers),
+                .raft_config = config,
                 .storage = store.storage(),
             },
             .initial_voters = initial_voters,
@@ -37333,6 +37345,7 @@ pub const DataServer = struct {
 
                 data_raft_factory = try alloc.create(DataDescriptorFactory);
                 data_raft_factory.?.* = DataDescriptorFactory.init(alloc, data_raft_store.?);
+                data_raft_factory.?.async_wal = cfg.data_raft_state_backend == .wal;
                 data_raft_factory.?.retirement_root = cfg.replica_root_dir;
                 data_raft_factory.?.retirement_io = raft_backend_runtime.apiIo();
 
@@ -51302,6 +51315,7 @@ fn consumerTests() type {
             var fallback_store = raft_engine.core.MemoryStorage.init(std.testing.allocator);
             defer fallback_store.deinit();
             var factory = DataDescriptorFactory.init(std.testing.allocator, &fallback_store);
+            factory.async_wal = true;
             defer factory.deinit();
 
             const intents = [_]antfly.raft.PlacementIntent{
@@ -51324,6 +51338,8 @@ fn consumerTests() type {
             defer factory.iface().freeDescriptor(std.testing.allocator, &desc);
             try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, desc.group.raft_config.peers);
             try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, desc.initial_voters.?);
+            try std.testing.expect(desc.group.raft_config.async_storage_writes);
+            try std.testing.expectEqual(data_raft_max_regular_ready_bytes, desc.group.raft_config.max_uncommitted_entries_size);
             try std.testing.expectEqual(data_raft_max_regular_ready_bytes, desc.group.raft_config.max_size_per_msg);
             try std.testing.expectEqual(data_raft_max_inflight_bytes_per_peer, desc.group.raft_config.max_inflight_bytes);
             try std.testing.expectEqual(data_raft_max_regular_ready_bytes, desc.group.raft_config.max_committed_size_per_ready);
