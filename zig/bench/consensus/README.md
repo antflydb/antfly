@@ -113,7 +113,9 @@ hosted routing snapshots.
 Use `--sql-temp zig-out/bin/antfly-cli` in place of `--sql-session` to
 exercise native temporary table recovery with either backend. The fixture
 enrolls the signed data roots, creates a temporary table and verifies its row.
-It kills that data owner, restarts the metadata majority, and checks that the
+It reads the table after a savepoint, rolls back to that savepoint, and
+checks that named preparation still fails with SQLSTATE `0A000`. It then
+kills the data owner, restarts the metadata majority, and checks that the
 new native boot becomes ready after retiring the old table lifetime.
 
 Raft also passed `--sql-database-prepared-lost-reply`. QuePaxa passed

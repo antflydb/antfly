@@ -2188,7 +2188,18 @@ pub const Adapter = struct {
                 try @import("../../distributed_txn.zig").parseTxnIdHex(encoded)
             else
                 null;
-            if (transaction_id) |id| try self.server.txn_sessions.markSqlTemporaryAccess(self.server.alloc, id);
+            if (transaction_id) |id| {
+                const guard = self.admitted_mutation orelse blk: {
+                    // Describe can bind before execution admission. Authenticate
+                    // the connection and preserve its existing tenure here too.
+                    var admission = try self.server.txn_sessions.admitSql(self.server.alloc, id, http_server.transactionPrincipal(self.identity.*), self.server.localSessionNodeId(), self.connection_id, self.connection_mutation);
+                    defer admission.state.deinit(self.server.alloc);
+                    self.admitted_mutation = admission.guard;
+                    break :blk admission.guard;
+                };
+                if (!std.mem.eql(u8, &guard.id, &id)) return error.SessionLeaseLost;
+                try self.server.txn_sessions.markSqlTemporaryAccess(self.server.alloc, guard);
+            }
         };
         binding.sql_access = table.sql_access;
         binding.trigger_functions_active = table.sql_trigger_functions_active;

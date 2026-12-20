@@ -2175,6 +2175,29 @@ def assert_native_owner_recovery(
             ), (statement, status, result)
             time.sleep(0.25)
     assert result["rows"] == [["1"]], result
+    # A named prepared transaction can outlive its connection. Rolling back
+    # a savepoint must not erase the transaction's TEMP access record.
+    for statement in (
+        "BEGIN",
+        "SAVEPOINT before_temp",
+        "SELECT id FROM private_owner",
+        "ROLLBACK TO SAVEPOINT before_temp",
+        "PREPARE TRANSACTION 'private_owner_forbidden'",
+        "ROLLBACK",
+    ):
+        status, body = json_request(
+            endpoint,
+            "POST",
+            {"statement": statement, "connection_id": connection},
+            timeout=20,
+        )
+        result = json.loads(body)
+        if statement.startswith("PREPARE"):
+            assert status != 200 and result["code"] == "0A000", (status, result)
+        else:
+            assert status == 200, (statement, status, result)
+            if statement.startswith("SELECT"):
+                assert result["rows"] == [["1"]], result
     status, body = read_catalog(voter, lifetimes)
     assert status == 200 and len(json.loads(body)["entries"]) == 1, (status, body)
 

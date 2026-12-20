@@ -5775,14 +5775,15 @@ pub const SessionRegistry = struct {
     /// Called under the SQL execution lease. The first query fixes snapshot
     /// characteristics durably; later queries take an allocation-free fast path.
     pub fn lockSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation) !void {
-        return self.markSqlFlag(alloc, guard.id, guard, "characteristics_locked");
+        return self.markSqlFlag(alloc, guard, "characteristics_locked");
     }
 
-    pub fn markSqlTemporaryAccess(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !void {
-        return self.markSqlFlag(alloc, txn_id, null, "temporary_relation_access");
+    pub fn markSqlTemporaryAccess(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation) !void {
+        return self.markSqlFlag(alloc, guard, "temporary_relation_access");
     }
 
-    fn markSqlFlag(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, guard: ?Mutation, comptime field: []const u8) !void {
+    fn markSqlFlag(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, comptime field: []const u8) !void {
+        const txn_id = guard.id;
         const stripe = self.sessionLock(txn_id);
         stripe.lock();
         defer stripe.unlock();
@@ -5792,8 +5793,8 @@ pub const SessionRegistry = struct {
         if (locked) return;
         var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return error.SqlTransactionNotActive;
         errdefer candidate.deinit(alloc);
-        const expected = if (guard) |g| try g.version(candidate) else DurableSessionStore.Version.of(candidate);
-        if (guard) |g| try self.checkTenure(alloc, g);
+        const expected = try guard.version(candidate);
+        try self.checkTenure(alloc, guard);
         if (candidate.sql) |*metadata| @field(metadata, field) = true else return error.SqlTransactionNotActive;
         touchSession(&candidate);
         try self.persistMutation(candidate, expected, guard);
@@ -14103,12 +14104,14 @@ test "SQL session metadata mutation requires the admitted owner and exact tenure
     try std.testing.expectError(error.SessionLeaseLost, former.installNativeSqlCut(a, guard, cut));
     try std.testing.expectError(error.SessionLeaseLost, former.installImportedSqlCut(a, guard, cut));
     try std.testing.expectError(error.SessionLeaseLost, former.lockSqlCharacteristics(a, guard));
+    try std.testing.expectError(error.SessionLeaseLost, former.markSqlTemporaryAccess(a, guard));
     try std.testing.expectError(error.SessionLeaseLost, former.setSqlCharacteristics(a, guard, .{ .mode = .read_only }));
     try std.testing.expectError(error.SessionLeaseLost, former.setSqlFailed(a, guard, true));
     try std.testing.expectError(error.SessionLeaseLost, next.admitSql(a, begun.txn_id, "alice", 1, null, guard));
     var current = (try next.getSqlState(a, begun.txn_id)).?;
     defer current.deinit(a);
     try std.testing.expect(!current.metadata.characteristics_locked);
+    try std.testing.expect(!current.metadata.temporary_relation_access);
     try std.testing.expect(!current.metadata.failed);
     try std.testing.expectEqual(@as(usize, 0), current.savepoints);
 }
