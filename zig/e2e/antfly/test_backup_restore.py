@@ -6968,6 +6968,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                     live_stores,
                     next_primary_ring,
                     restored_group,
+                    document_sha256=hashlib.sha256(
+                        json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest(),
                     recover_archive=partial(
                         _recover_retained_native,
                         binary,
@@ -7061,33 +7064,69 @@ def _recover_retained_native(
             "120",
             timeout=150,
         )
-        assert json.loads(restored.stdout)["phase"] == "succeeded", restored.stdout
+        job = json.loads(restored.stdout)
+        assert job["phase"] == "succeeded", restored.stdout
         assert wait_until(lambda: target.refresh_table_identity(table), timeout_s=30)
         topology = wait_until(
             lambda: target.fully_replicated_topology(table, shard_count=1),
             timeout_s=90,
         )
         assert topology is not None, target.debug_logs()
+        (group,) = topology[1]
         _assert_group_local_rows(target, topology, {"retained": row})
+        before = [str(process.pid) for process in target.data_procs]
+        opened = {}
 
         def remove_sources():
-            markers = _retained_row_markers(row)
-            (group,) = topology[1]
-            for node in target.data_node_ids:
-                root = target.root / f"data-{node}-replicas"
-                assert (
-                    root / f"group-{group}" / "table-db" / "directory.key"
-                ).is_file()
-                _assert_markers_absent(root, markers)
             archive.unlink()
             shutil.rmtree(repository)
             ring.write_text(json.dumps({"active": active["id"], "keys": [active]}))
+            markers = _retained_row_markers(row)
+            for node in target.data_node_ids:
+                root = target.root / f"data-{node}-replicas"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                (primary, owner), _ = _table_directory_stores(root, group, identity)
+                opened[node] = _verify_directory_key(
+                    binary, primary, owner, ring, active["id"]
+                )
+                assert (
+                    opened[node]["sha256"]
+                    == file_sha256(primary / "directory.key").hex()
+                )
+                _assert_markers_absent(root, markers)
 
         target.restart_cold_majority(
             metadata=False, voters=(0, 1, 2), inspect_stopped=remove_sources
         )
         _assert_group_local_rows(target, topology, {"retained": row})
+        # The direct reads above compare every field of the pinned row on
+        # each voter. Commit only to those fields, excluding system metadata.
+        document_sha256 = hashlib.sha256(
+            json.dumps(row, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
         return {
+            "native_primary_restore": {
+                "job_id": job["job_id"],
+                "source_groups": sorted(
+                    item["group_id"] for item in archived["native_primary_owners"]
+                ),
+                "destination_group": group,
+                "destination_key": active["id"],
+                "document_sha256": document_sha256,
+                "voters": [
+                    {
+                        "voter": str(node),
+                        "before_process": prior,
+                        "after_process": str(process.pid),
+                        "envelope_sha256": opened[node]["sha256"],
+                        "wrapping_key_id": opened[node]["wrapping_key_id"],
+                        "document_sha256": document_sha256,
+                    }
+                    for node, prior, process in zip(
+                        target.data_node_ids, before, target.data_procs, strict=True
+                    )
+                ],
+            },
             "source": {"ref": archived["ref"]},
             "sha256": digest,
             "restored": True,
@@ -7100,7 +7139,17 @@ def _recover_retained_native(
 
 
 def _check_voter_retirement(
-    cluster, inventory, copies, report, roots, stores, ring, group, *, recover_archive
+    cluster,
+    inventory,
+    copies,
+    report,
+    roots,
+    stores,
+    ring,
+    group,
+    *,
+    recover_archive,
+    document_sha256,
 ):
     # Act as the operator after verifying a cold quorum and direct local reads.
     # Independently re-open each live envelope with only the replacement key.
@@ -7190,6 +7239,7 @@ def _check_voter_retirement(
                 sys.executable,
                 "-B",
                 REPO_ROOT.parent / "scripts" / "verify_key_retirement_evidence.py",
+                "--dependency-manifest",
                 plan,
             ],
             check=False,
@@ -7197,7 +7247,23 @@ def _check_voter_retirement(
             timeout=30,
         )
         assert result.returncode == expected_exit, (result.stdout, result.stderr)
-        fleet = json.loads(result.stdout)["fleet"]
+        output = json.loads(result.stdout)
+        fleet = output["fleet"]
+        if expected_exit == 2:
+            assert "dependency_manifest" not in output
+        elif settings["version"] == 5:
+            (scope_manifest,) = output["dependency_manifest"]["scopes"]
+            (archive_resource,) = [
+                entry
+                for entry in scope_manifest["resources"]
+                if entry["resource"]["ref"] == archived["ref"]
+            ]
+            assert archive_resource["backup_recovery"]["native_primary_restore"] == {
+                "job_id": proof["job_id"],
+                "source_groups": proof["source_groups"],
+                "destination_group": proof["destination_group"],
+                "verified_voter_count": len(cluster.data_node_ids),
+            }
         assert fleet["voter_recovery"]["status"] == "verified", fleet
         assert fleet["voter_recovery"]["store_count"] == 9
         assert fleet["voter_recovery"]["retained_directory_count"] == 1
@@ -7222,24 +7288,92 @@ def _check_voter_retirement(
     settings["version"] = 5
     receipt_path = directory / "backup-recovery.json"
     identity = "quepaxa-drill"
+    (archived,) = [entry for entry in copies if entry["format"] == "native_primary_afe"]
+    probe = {
+        "destination_key": "quepaxa-drill",
+        "document_sha256": document_sha256,
+        "voters": [str(node) for node in cluster.data_node_ids],
+    }
 
     def publish(receipts):
         receipt_path.write_text(
             json.dumps(
-                {"version": 1, "recovery_identity": identity, "copies": receipts}
+                {"version": 2, "recovery_identity": identity, "copies": receipts}
             )
         )
         settings["backup_recovery"] = {
             "path": receipt_path.name,
             "recovery_identity": identity,
+            "report_version": 2,
+            "native_primary_probes": {scope["id"]: {archived["ref"]: probe}},
             "sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
         }
 
     publish([])
     assert check(2)["backup_recovery"]["status"] == "unverified"
-    (archived,) = [entry for entry in copies if entry["format"] == "native_primary_afe"]
-    receipt = recover_archive(archived)
-    publish([dict(scope_id=scope["id"], inventory_sha256=digest, **receipt)])
+    receipt = dict(
+        scope_id=scope["id"], inventory_sha256=digest, **recover_archive(archived)
+    )
+    publish([{k: v for k, v in receipt.items() if k != "native_primary_restore"}])
+    assert check(2)["backup_recovery"]["status"] == "unverified"
+    # Replay the isolated controller's observations through the local
+    # receipt issuer before reconciling against the original fleet audit.
+    proof = receipt["native_primary_restore"]
+    observation = directory / "native-primary-observation.json"
+    observation.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "recovery_identity": identity,
+                "scope_id": scope["id"],
+                "inventory_sha256": digest,
+                "ref": archived["ref"],
+                "sha256": archived["sha256"],
+                "recovered_at": receipt["recovered_at"],
+                "native_primary_restore": proof,
+            }
+        )
+    )
+    local_plan = directory / "native-primary-local-plan.json"
+    local_plan.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "recovery_identity": identity,
+                "scopes": {
+                    scope["id"]: {
+                        "inventory": inventory.name,
+                        "inventory_sha256": digest,
+                        "probes": {
+                            archived["ref"]: {
+                                **probe,
+                                "report": observation.name,
+                                "report_sha256": file_sha256(observation).hex(),
+                            }
+                        },
+                    }
+                },
+            }
+        )
+    )
+    issued = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            REPO_ROOT.parent / "scripts" / "verify_local_backup_recovery.py",
+            local_plan,
+            "--antfly",
+            cluster.cli_binary,
+            "--scratch-dir",
+            directory,
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    summary = json.loads(issued.stdout)
+    assert summary == {"version": 2, "recovery_identity": identity, "copies": [receipt]}
+    publish(summary["copies"])
     verified = check(1)["backup_recovery"]
     assert verified["status"] == "verified" and verified["copy_count"] == 1
 

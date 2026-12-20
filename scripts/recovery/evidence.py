@@ -307,6 +307,7 @@ class RecoveryReceiptIndex:
         recovered_at,
         *,
         native_restore=None,
+        native_primary_restore=None,
         managed_restore=None,
         lite_scan=None,
     ):
@@ -318,6 +319,8 @@ class RecoveryReceiptIndex:
         }
         if native_restore is not None:
             row["backup_recovery"]["native_restore"] = native_restore
+        if native_primary_restore is not None:
+            row["backup_recovery"]["native_primary_restore"] = native_primary_restore
         # Keep temporary wrapping keys and probe contents out of the manifest.
         if managed_restore is not None:
             row["backup_recovery"]["managed_restore"] = {

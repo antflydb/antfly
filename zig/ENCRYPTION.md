@@ -103,6 +103,21 @@ version 2 binds the cold read to the [complete publication digest](../docs/refer
 A signed provider comparison for the same scope and reference must match
 the digest approved for that cold restore.
 
+For each `native_primary_afe`, the [fleet verifier](../docs/reference/s3-storage.md#native-primary-cold-restore-evidence)
+requires a version 2 backup recovery receipt, an independent voter and
+document pin, and a replacement key distinct from the archived wrapping
+keys and the fleet retirement targets. Run the cold restore on an isolated
+cluster. The local receipt issuer checks the pinned controller report
+offline. Reusing a restored envelope for a second retained copy, omitting a
+voter or supplying only success flags prevents fleet clearance.
+
+Stripped Debug CLI `eeb3eabe94c8` passed the QuePaxa document and relational
+data-key rotation drills with the local receipt issuer and fleet manifest
+in 65.20 seconds combined. Both runs checked one retained row on each
+of three destination voters before and after removing the archive,
+staging repository and historical key from the recovery cluster. The
+retained source archive continued to block retirement of its original key.
+
 The [local dual-signer drill](e2e/antfly/test_hosted_backup_signers.py)
 passed on stripped macOS arm64 CLI `24e714692540` for the data and
 metadata coordinators in 247.40 seconds combined. It computed the

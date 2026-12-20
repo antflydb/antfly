@@ -78,6 +78,7 @@ from recovery.evidence import (
 )
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.native import match_signed_publications, native_probes, replay_native
+from recovery.native_primary import native_primary_probes, verify_primary_restore
 from recovery.snapshots import (
     EBS,
     VAULTS,
@@ -545,6 +546,19 @@ def read_plan(raw, base):
             ):
                 raise ValueError("invalid backup recovery report version")
             fields.add("report_version")
+        if (
+            name == "backup_recovery"
+            and isinstance(recovery, dict)
+            and "native_primary_probes" in recovery
+        ):
+            fields.add("native_primary_probes")
+            retiring = RetirementTargets(fleet)
+            for probe in native_primary_probes(recovery).values():
+                used, unresolved = retiring.application([probe["destination_key"]])
+                if used or unresolved:
+                    raise ValueError(
+                        "native primary recovery requires a non-retiring destination key"
+                    )
         if (
             name == "backup_recovery"
             and isinstance(recovery, dict)
@@ -2469,10 +2483,16 @@ def match_backup_recovery(
     recovery, raw, reports, now, *, allow_empty=False, sources=None, rolling=False
 ):
     """Require a restore for every audited backup, even byte-identical copies."""
-    versions = (2,) if "report_version" in recovery else (1, 2)
+    versions = (
+        (2,)
+        if "report_version" in recovery or "native_primary_probes" in recovery
+        else (1, 2)
+    )
     version, copies = recovery_document(recovery, raw, versions=versions)
     scans = {}
     native = native_probes(recovery)
+    primary = native_primary_probes(recovery)
+    restored_envelopes = set()
     observed = sources if sources is not None else []
     # Derive the required set from the independently reconciled inventories.
     # A manifest represents the complete repository restore, not one blob.
@@ -2504,7 +2524,7 @@ def match_backup_recovery(
                 completed,
                 copy if entry["audit"] == LOCAL else None,
             )
-    if not required and not copies and not native and allow_empty:
+    if not required and not copies and not native and not primary and allow_empty:
         return {"status": "not_applicable", "copy_count": 0}
     if not required or len(copies) != len(required):
         raise ValueError("backup recovery coverage differs from audited inventory")
@@ -2528,8 +2548,30 @@ def match_backup_recovery(
         manifest = local if fmt == "native_repository" else None
         expected_fields = fields
         bindings = ()
+        primary_summary = None
         if manifest:
             expected_fields = fields | {"native_report_sha256"}
+        elif fmt == NATIVE_PRIMARY_AFE_FORMAT:
+            if version != 2:
+                raise ValueError("native primary recovery requires version 2 receipts")
+            expected_fields = fields | {"native_primary_restore"}
+            proof = row.get("native_primary_restore")
+            pin = primary.pop((row["scope_id"], local["ref"]), None)
+            primary_summary = verify_primary_restore(
+                proof, pin, (member["group_id"] for member in local["native_primaries"])
+            )
+            # A second retained copy needs its own isolated cold restore.
+            # Voters of one restore may share a physical envelope.
+            envelopes = {member["envelope_sha256"] for member in proof["voters"]}
+            if restored_envelopes.intersection(envelopes):
+                raise ValueError("reused native primary restore envelope")
+            restored_envelopes.update(envelopes)
+            if pin["destination_key"] == local["wrapping_key_id"] or any(
+                member["wrapping_key_id"] == pin["destination_key"]
+                or member["envelope_sha256"] in envelopes
+                for member in local["native_primaries"]
+            ):
+                raise ValueError("native primary recovery reused source protection")
         elif version == 2 and fmt == "managed_afe":
             expected_fields = fields | {"managed_restore"}
             bindings = local_managed_bindings(row.get("managed_restore"), local)
@@ -2586,6 +2628,7 @@ def match_backup_recovery(
                 recovery["sha256"],
                 row["recovered_at"],
                 native_restore=native_restore,
+                native_primary_restore=primary_summary,
                 managed_restore=row.get("managed_restore"),
                 lite_scan=row.get("lite_scan"),
             )
@@ -2597,7 +2640,7 @@ def match_backup_recovery(
             for key, value in retained_bindings(*scope):
                 if key in scans and scans[key] != value:
                     raise ValueError("local recovery differs from retained evidence")
-    if native:
+    if native or primary:
         raise ValueError("unexpected native recovery pins")
     if sources is None and not current_generations(observed):
         raise ValueError("native recovery evidence changed")

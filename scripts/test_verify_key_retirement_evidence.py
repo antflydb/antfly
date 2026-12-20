@@ -3553,6 +3553,135 @@ def backup_plan(voter_plan, tmp_path):
     return plan, reports, voters, report, path, publish, now
 
 
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "flags_only",
+        "missing_pin",
+        "extra_pin",
+        "other_group",
+        "old_envelope",
+        "reused_drill",
+        "source_key",
+        "archive_key",
+        "retiring_key",
+        "downgrade",
+    ],
+)
+def test_native_primary_receipts_bind_each_audited_mirror(backup_plan, tmp_path, fault):
+    plan, reports, voters, summary, _, publish, now = backup_plan
+    scope = next(s for s in plan["scopes"] if s["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    local = reports["local"]
+    refs = ("daily", "offline")
+    for item in document["copies"]:
+        if item["ref"] in refs:
+            item.update(
+                format="native_primary_afe",
+                native_primary_owners=[dict(group_id=7, owner="node")],
+            )
+    inventory.write_text(json.dumps(document))
+    scope["inventory_sha256"] = local["inventory_sha256"] = hashlib.sha256(
+        inventory.read_bytes()
+    ).hexdigest()
+    for voter in voters:
+        voter["inventory_sha256"] = local["inventory_sha256"]
+    for copy in local["copies"]:
+        if copy["ref"] in refs:
+            copy.update(
+                format="native_primary_afe",
+                native_primaries=[
+                    dict(
+                        group_id=7,
+                        wrapping_key_id="primary",
+                        envelope_sha256="cd34" * 16,
+                    )
+                ],
+            )
+    summary["version"] = 1 if fault == "downgrade" else 2
+    pins = {}
+    plan["backup_recovery"]["native_primary_probes"] = {"local": pins}
+    for index, row in enumerate(summary["copies"]):
+        if row["scope_id"] != "local":
+            continue
+        row["inventory_sha256"] = local["inventory_sha256"]
+        ref = row["source"]["ref"]
+        dest = {
+            "source_key": "primary",
+            "archive_key": "new",
+            "retiring_key": plan["fleet_retiring_keys"][0],
+        }.get(fault, "drill")
+        pins[ref] = dict(destination_key=dest, document_sha256="ab" * 32, voters=["a"])
+        row["native_primary_restore"] = dict(
+            **{k: v for k, v in pins[ref].items() if k != "voters"},
+            job_id="9",
+            source_groups=[7],
+            destination_group=1,
+            voters=[
+                dict(
+                    voter="a",
+                    before_process="prior",
+                    after_process="next",
+                    envelope_sha256=("dd" if not index else "ee") * 32,
+                    wrapping_key_id=dest,
+                    document_sha256="ab" * 32,
+                )
+            ],
+        )
+    first, second = summary["copies"][:2]
+    proof = second["native_primary_restore"]
+    if fault == "flags_only":
+        del second["native_primary_restore"]
+    elif fault == "missing_pin":
+        del pins["daily"]
+    elif fault == "extra_pin":
+        pins["unused"] = pins["daily"]
+    elif fault == "other_group":
+        proof["source_groups"] = [8]
+    elif fault == "old_envelope":
+        proof["voters"][0]["envelope_sha256"] = "cd34" * 16
+    elif fault == "reused_drill":
+        second["native_primary_restore"] = first["native_primary_restore"]
+    elif fault == "retiring_key":
+        with pytest.raises(ValueError, match="non-retiring destination"):
+            evidence.reconcile(publish(), lambda: now)
+        return
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    for scope_row in result["scopes"]:
+        assert scope_row["status"] != evidence.UNVERIFIED, scope_row.get("reason")
+    recovery = result["fleet"]["backup_recovery"]
+    if fault:
+        assert recovery["status"] == evidence.UNVERIFIED
+        assert "dependency_manifest" not in result
+        assert all(
+            row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"]
+        )
+        return
+    assert recovery["status"] == "verified", result
+    resources = next(
+        s for s in result["dependency_manifest"]["scopes"] if s["id"] == "local"
+    )["resources"]
+    summaries = [
+        r["backup_recovery"]["native_primary_restore"]
+        for r in resources
+        if r["resource"]["ref"] in refs
+    ]
+    assert (
+        summaries
+        == [
+            dict(
+                job_id="9",
+                source_groups=[7],
+                destination_group=1,
+                verified_voter_count=1,
+            )
+        ]
+        * 2
+    )
+
+
 @pytest.mark.parametrize("pin", [1, 3, "2", True, 2.0, None])
 def test_lite_recovery_report_version_must_pin_integer_two(backup_plan, pin):
     plan, _, _, _, _, publish, now = backup_plan
@@ -3997,7 +4126,10 @@ def test_backup_receipt_required_for_each_local_payload_format(fmt):
             pin, raw, {"local": (entry, report, None)}, now
         )
 
-    if fmt == "native_repository":
+    if fmt == "native_primary_afe":
+        with pytest.raises(ValueError, match="requires version 2"):
+            check()
+    elif fmt == "native_repository":
         # A generic success receipt cannot substitute for the native drill.
         with pytest.raises(ValueError, match="invalid backup recovery observation"):
             check()

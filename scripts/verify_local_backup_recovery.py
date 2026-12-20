@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,12 +41,15 @@ from recovery.drills import (
     recovery_cli,
     remaining_seconds,
 )
-from recovery.key_dependency import BACKUP_FORMATS
+from recovery.evidence import timestamp
+from recovery.key_dependency import BACKUP_FORMATS, NATIVE_PRIMARY_AFE_FORMAT
 from recovery.native import read_observations, verify_native
+from recovery.native_primary import verify_primary_restore
 from verify_retained_backup_keys import (
     audit_timestamp,
     current_generations,
     inventory,
+    native_primary_owner_groups,
     recovery_generation,
     unique_fields,
 )
@@ -158,6 +162,39 @@ def recover_copy(options, copy, source, probe, observed):
     return scan
 
 
+def verify_primary_observation(report, probe, *, identity, scope_id, digest, copy):
+    """Bind the controller's cold reads to this exact local archive inventory."""
+    require_fields(
+        probe,
+        {"report", "report_sha256", "destination_key", "document_sha256", "voters"},
+    )
+    expected = {
+        "version": 1,
+        "recovery_identity": identity,
+        "scope_id": scope_id,
+        "inventory_sha256": digest,
+        "ref": copy["ref"],
+        "sha256": copy["sha256"],
+    }
+    require_fields(report, expected.keys() | {"recovered_at", "native_primary_restore"})
+    if (
+        type(report["version"]) is not int
+        or any(report[field] != value for field, value in expected.items())
+        or timestamp(report["recovered_at"]) > datetime.now(UTC)
+    ):
+        raise ValueError("native primary observation differs from recovery plan")
+    proof = report["native_primary_restore"]
+    verify_primary_restore(
+        proof,
+        {
+            field: probe[field]
+            for field in ("destination_key", "document_sha256", "voters")
+        },
+        native_primary_owner_groups(copy["native_primary_owners"]),
+    )
+    return report["recovered_at"], {"native_primary_restore": proof}
+
+
 def verify(options):
     observed = []
     plan = json.loads(
@@ -190,7 +227,16 @@ def verify(options):
         for ref, copy in copies.items():
             probe = scope["probes"][ref]
             proof = {}
-            if copy["format"] == "native_repository":
+            if copy["format"] == NATIVE_PRIMARY_AFE_FORMAT:
+                recovered_at, proof = verify_primary_observation(
+                    read_observations(options.plan.absolute().parent, probe, observed),
+                    probe,
+                    identity=identity,
+                    scope_id=scope_id,
+                    digest=digest,
+                    copy=copy,
+                )
+            elif copy["format"] == "native_repository":
                 recovered_at = verify_native(
                     read_observations(options.plan.absolute().parent, probe, observed),
                     probe,

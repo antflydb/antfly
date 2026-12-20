@@ -419,6 +419,7 @@ jobs:
             scripts/test_revoke_cluster_access.py \
             scripts/test_rolling_recovery.py \
             scripts/test_local_transport.py \
+            scripts/test_native_primary.py \
             scripts/test_sdk_packages.py \
             scripts/test_transport.py \
             scripts/verify_artifact_recovery.py \
@@ -2321,6 +2322,7 @@ jobs:
           scripts/test_revoke_cluster_access.py
           scripts/test_rolling_recovery.py
           scripts/test_local_transport.py
+          scripts/test_native_primary.py
           scripts/test_sdk_packages.py
           scripts/test_transport.py
           scripts/test_verify_artifact_recovery.py

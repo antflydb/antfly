@@ -276,3 +276,117 @@ def test_unrelated_status_failure_cannot_prove_file_key_required(
         local.check_lite_document(run, "target", "ring", "record", "digest")
     assert "unexpected output" not in str(error.value)
     assert "FileNotFound" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "version",
+        "scope_id",
+        "recovery_identity",
+        "inventory_sha256",
+        "ref",
+        "sha256",
+        "future",
+        "unknown_field",
+        "report_digest",
+        "probe_field",
+        "source_groups",
+        "voters",
+        "destination_key",
+        "document_sha256",
+        "replaced",
+    ],
+)
+def test_native_primary_cold_observations(files, fault, capsys, monkeypatch):
+    scope, inventory, row, run = files
+    row.update(
+        format="native_primary_afe",
+        native_primary_owners=[dict(group_id=9, owner="source")],
+    )
+    pin = scope["inventory_sha256"] = write(inventory, {"version": 1, "copies": [row]})
+    report_path = inventory.parent / "primary.json"
+    probe = scope["probes"]["one"] = dict(
+        destination_key="successor",
+        document_sha256="aa" * 32,
+        voters=["4", "5", "6"],
+        report=report_path.name,
+    )
+    proof = dict(
+        job_id="42",
+        source_groups=[9],
+        destination_group=7,
+        destination_key=probe["destination_key"],
+        document_sha256=probe["document_sha256"],
+        voters=[
+            dict(
+                voter=voter,
+                before_process=f"old-{voter}",
+                after_process=f"new-{voter}",
+                envelope_sha256=voter * 64,
+                wrapping_key_id=probe["destination_key"],
+                document_sha256=probe["document_sha256"],
+            )
+            for voter in probe["voters"]
+        ],
+    )
+    report = dict(
+        version=1,
+        recovery_identity="drill",
+        scope_id="local",
+        inventory_sha256=pin,
+        ref=row["ref"],
+        sha256=row["sha256"],
+        recovered_at="2025-01-01T00:00:00Z",
+        native_primary_restore=proof,
+    )
+    if fault == "version":
+        report["version"] = True
+    elif fault == "future":
+        report["recovered_at"] = "2999-01-01T00:00:00Z"
+    elif fault == "source_groups":
+        proof["source_groups"] = [8]
+    elif fault == "voters":
+        proof["voters"].pop()
+    elif fault in ("destination_key", "document_sha256"):
+        probe[fault] = "ff" * 32
+    elif fault == "probe_field":
+        probe["extra"] = True
+    elif fault == "replaced":
+        verify = local.verify_primary_restore
+
+        def replace(*args):
+            result = verify(*args)
+            original = report_path.read_bytes()
+            report_path.rename(report_path.with_suffix(".old"))
+            report_path.write_bytes(original)
+            return result
+
+        monkeypatch.setattr(local, "verify_primary_restore", replace)
+    elif fault and fault != "report_digest":
+        report[fault] = "ff" * 32
+
+    probe["report_sha256"] = write(report_path, report)
+    if fault == "report_digest":
+        report_path.write_text("{}")
+
+    if fault:
+        assert run() == 2
+        assert not capsys.readouterr().out
+        return
+    assert run() == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["version"] == 2
+    (receipt,) = result["copies"]
+    assert receipt == dict(
+        scope_id="local",
+        inventory_sha256=pin,
+        source={"ref": row["ref"]},
+        sha256=row["sha256"],
+        recovered_at=report["recovered_at"],
+        native_primary_restore=proof,
+        restored=True,
+        cold_reopen=True,
+        data_verified=True,
+    )
