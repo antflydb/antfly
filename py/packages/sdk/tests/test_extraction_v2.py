@@ -362,3 +362,14 @@ def test_document_and_artifact_extraction_preserve_nonempty_v2_results(source):
 
     client = client_with_transport(handler)
     assert client.extract(request).to_dict() == payload
+
+
+def test_content_aware_ocr_round_trip():
+    from antfly.client_generated.models import DocumentExtractionOcrConfig
+    from antfly.client_generated.types import UNSET
+
+    for value in (False, True):
+        config = DocumentExtractionOcrConfig(UNSET, UNSET, UNSET, "transcribe", content_aware=value)
+        wire = {"prompt": "transcribe", "content_aware": value}
+        assert config.to_dict() == wire
+        assert DocumentExtractionOcrConfig.from_dict(wire).to_dict() == wire

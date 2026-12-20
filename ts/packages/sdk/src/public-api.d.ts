@@ -18386,6 +18386,8 @@ export interface components {
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
             /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
+            /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
+            content_aware?: boolean;
         };
         /** @description Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN. */
         CloudflareSTTConfig: {

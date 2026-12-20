@@ -13515,6 +13515,8 @@ pub const DocumentExtractionOcrConfig = struct {
     quality: ?DocumentExtractionTextQualityConfig = null,
     /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
+    /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
+    content_aware: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -13527,6 +13529,7 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "render", "render", true },
         .{ "quality", "quality", true },
         .{ "recovery_model", "recovery_model", true },
+        .{ "content_aware", "content_aware", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -13573,6 +13576,10 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.recovery_model) |value| {
             try jw.objectField("recovery_model");
+            try jw.write(value);
+        }
+        if (self.content_aware) |value| {
+            try jw.objectField("content_aware");
             try jw.write(value);
         }
         try jw.endObject();

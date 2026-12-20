@@ -43757,6 +43757,11 @@ components:
           description: Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires
             a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits
             the primary endpoint and effective request settings. Part of the extraction recipe.
+        content_aware:
+          type: boolean
+          description: Opt in to conservative PDF text detection before automatic OCR. Skip verified blank
+            or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled
+            by default.
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.

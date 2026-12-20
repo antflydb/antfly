@@ -186,7 +186,7 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
         } else {
             var tokens = std.mem.tokenizeAny(u8, text, &std.ascii.whitespace);
             conflict = true;
-            while (tokens.next()) |token| if (std.mem.eql(u8, token, id)) {
+            while (tokens.next()) |token| if (matchesStampToken(token, id)) {
                 conflict = false;
                 break;
             };
@@ -194,4 +194,14 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
     }
     if (!figure and !conflict) return null;
     return .{ .literal = try a.dupe(u8, text), .repaired = false, .figure = figure, .conflict = conflict, .unchanged_prefix = prefix };
+}
+
+// Readers may emphasize the exact identifier. Accept only a balanced
+// Markdown wrapper around the complete token, without modifying evidence.
+fn matchesStampToken(token: []const u8, id: []const u8) bool {
+    if (std.mem.eql(u8, token, id)) return true;
+    for ([_][]const u8{ "*", "**", "_", "__", "`" }) |wrapper| {
+        if (token.len == id.len + 2 * wrapper.len and std.mem.startsWith(u8, token, wrapper) and std.mem.endsWith(u8, token, wrapper) and std.mem.eql(u8, token[wrapper.len..][0..id.len], id)) return true;
+    }
+    return false;
 }

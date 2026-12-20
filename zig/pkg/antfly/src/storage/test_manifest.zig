@@ -262,6 +262,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_embedder;
     _ = @import("antfly_local_sources").storage_db_enrichment_execution_policy;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_region_recovery;
+    _ = @import("antfly_local_sources").storage_db_enrichment_ocr_routing;
     _ = @import("antfly_local_sources").storage_db_enrichment_ocr_ruled_layout;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_runtime;
@@ -488,7 +489,9 @@ comptime {
     _ = @import("antfly_local_sources").storage_benchmark_device_io;
     _ = @import("antfly_local_sources").storage_benchmark_payload_aliases;
     _ = @import("antfly_local_sources").storage_dense_perf_experiments;
+    _ = @import("antfly_local_sources").storage_posting_checkpoint_pause;
     _ = @import("antfly_local_sources").storage_posting_refresh_progress;
+    _ = @import("antfly_local_sources").storage_posting_rewrite_window;
     _ = @import("antfly_local_sources").storage_primary_ranges_bench;
     _ = @import("antfly_local_sources").storage_projection_ranges;
     _ = @import("antfly_local_sources").storage_refinement_blocks_bench;
