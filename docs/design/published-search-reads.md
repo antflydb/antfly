@@ -191,6 +191,30 @@ server. The injected reranker failure released the binding each time.
 An immediate successful query then acquired that slot, and a further
 write did not change the visible rows when resuming its cursor.
 
+**Main cleanup regressions through `269f27d360`.** A joined statement
+owns a single set of primary fences. Before any remote fence close,
+release local fences on both sides, including failed partial forks.
+The same remote cleanup budget covers both sides. Each participant
+stores its fence through validation, so retries can reuse the storage.
+A late successful snapshot fork must close its handle before returning
+cancellation. Shutdown interrupts migration, split and parent recovery.
+A replacement worker completes the original durable prepare after a
+stop races a signed install response.
+
+Run the following in `zig/` with `-Dstrip=true -j1` on every invocation.
+
+- `antfly-statement-frontier-worker-test` passed 14 tests, including
+  interruption and restart. `antfly-api-retained-snapshot-test` passed
+  54 tests including late cancellation.
+- `antfly-api-ranked-cohort-test` and `antfly-api-statement-capture-retry-test`
+  passed 66 tests after the participant storage change. The companion
+  close callback observed zero held local fences on success and failure.
+- `public-api-parity-test` with filters `native join binds the retained right reader`,
+  `distributed join pinned shuffle` and `distributed join ownership and transport`
+  passed five cases. Budget exhaustion leaves the original owned label
+  intact until parent cleanup, which returns the allocation ledger to zero.
+  The grant revocation case uses a fixture. Live remote revocation remains open.
+
 **Combined main run, December 19, 2026.** The migration binary from
 `9245a22bc6` passed 26 cases in 832.89 s with the settings above.
 This run predates the forced small fallback change and the subsequent
