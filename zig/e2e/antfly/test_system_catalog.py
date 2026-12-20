@@ -4071,8 +4071,8 @@ def _assert_concurrent_catalog_reads(api, *, cluster=None):
             api.delete(f"/databases/{database}")
 
 
-def _native_relation_boot(cluster, session, node, *, previous_generation=0):
-    body = json.dumps({"sql_relation_boot_read": {"node": node}}).encode()
+def _native_lifecycle_reads(cluster, session, query):
+    body = json.dumps({"sql_relation_boot_read": query}).encode()
     for origin in cluster.metadata_admin_urls:
         response = session.post(
             origin + "/internal/v1/system-catalog",
@@ -4090,7 +4090,11 @@ def _native_relation_boot(cluster, session, node, *, previous_generation=0):
         if response.status_code in (409, 503, 504):
             continue
         assert response.ok, (response.status_code, response.text)
-        observed = response.json()
+        yield response.json()
+
+
+def _native_relation_boot(cluster, session, node, *, previous_generation=0):
+    for observed in _native_lifecycle_reads(cluster, session, {"node": node}):
         boot = observed.get("record") or {}
         if (
             observed["registration_current"]
@@ -4242,10 +4246,23 @@ def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash
             return result
 
         def close(connection):
+            # Closing the successor also drives durable namespace retirement.
+            # Use the native lifecycle deadline without repeating the DELETE.
             response = session.delete(
-                writer + "/sql/connections/" + connection, timeout=10
+                writer + "/sql/connections/" + connection, timeout=30
             )
-            assert response.status_code in (200, 204), response.text
+            assert response.status_code in (200, 204), (
+                response.text,
+                cluster.debug_logs(),
+            )
+
+        def namespaces():
+            query = {"temporary_namespaces": {"issuer": node}}
+            page = next(_native_lifecycle_reads(cluster, session, query), None)
+            if page is None:
+                return None
+            assert page.get("next") is None, page
+            return {item["reference"]["namespace_id"] for item in page["entries"]}
 
         owner, other = connect(), connect()
         table = "private_native_session"
@@ -4256,6 +4273,8 @@ def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash
         assert execute(owner, select)["rows"] == [["17"]]
         execute(other, select, expected_errors=("42P01",))
         close(other)
+        original = wait_until(namespaces, timeout_s=20)
+        assert original and len(original) == 1, cluster.debug_logs()
 
         process = cluster.data_procs[0]
         process.kill()
@@ -4276,7 +4295,19 @@ def test_distributed_temporary_relation_is_private_and_expires_after_owner_crash
             )
             assert stale.get("transaction_id") is None
         execute(successor, select, expected_errors=("42P01",))
+        # A ready boot proves local recovery. Catalog retirement of the
+        # previous owner's private namespace can finish independently.
+        assert wait_until(lambda: namespaces() == set(), timeout_s=45), (
+            cluster.debug_logs()
+        )
         execute(successor, f"CREATE TEMP TABLE {table} (n INTEGER)")
+        replacement = wait_until(namespaces, timeout_s=20)
+        assert (
+            replacement and len(replacement) == 1 and original.isdisjoint(replacement)
+        )
         execute(successor, f"INSERT INTO {table} VALUES (23)")
         assert execute(successor, select)["rows"] == [["23"]]
         close(successor)
+        assert wait_until(lambda: namespaces() == set(), timeout_s=30), (
+            cluster.debug_logs()
+        )

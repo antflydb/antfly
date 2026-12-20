@@ -335,9 +335,11 @@ library and add `--include-recovery` to the same command. This also runs
 [additional paired workflows](replication_recovery_matrix.txt) covering PDF region
 recovery after a cold restart, grouped sources, foreign keys, row policies,
 schema publication with a lost reply or coordinator crash, SQL extension
-loading, SQL population and lock recovery, catalog lifecycle, enrichment
-worker handoff, rolling restarts and
-tenant isolation. The tenant scenarios use authenticated data gateways on
+loading, SQL population and lock recovery, catalog lifecycle, temporary
+table isolation after an owner crash, rolling restarts and tenant isolation.
+The enrichment tests hold a provider response across a worker handoff,
+including a return to the original node under a new term or assignment.
+The tenant scenarios use authenticated data gateways on
 both engines. The gateway SDK case requires Go with `GOEXPERIMENT=simd`
 support. It checks the SQL capability probe and uses the Go client to create,
 revoke and reissue a grant, checking stale revisions and scoped SQL reads.

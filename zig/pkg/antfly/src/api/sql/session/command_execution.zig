@@ -220,7 +220,16 @@ pub const Controller = struct {
                     error.SqlConnectionChanged => continue,
                     else => return err,
                 };
-            } else try self.advance(a, owned.value);
+            } else self.advance(a, owned.value) catch |err| switch (err) {
+                // The retired session still owns an exact TEMP child. A
+                // concurrent lifecycle transition can block this quantum.
+                // Reobserve the retained job after yielding to its worker.
+                error.TableTransitionActive, error.ConstraintActivationPending, error.ConstraintRetirementInProgress => {
+                    if (owned.value.phase != .retired or owned.value.temporary_retirement == null) return err;
+                    return .pending;
+                },
+                else => return err,
+            };
         }
         return .pending;
     }

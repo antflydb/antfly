@@ -3196,6 +3196,7 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
         remaining: usize = 0,
         route_timeouts: usize = 0,
         scope_changed: bool = false,
+        transition: ?anyerror = null,
         fn port(self: *@This()) producer.Port {
             return .{ .ptr = self, .call = call, .retire_temporary = retire };
         }
@@ -3209,6 +3210,10 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
             if (self.route_timeouts != 0) {
                 self.route_timeouts -= 1;
                 return error.CatalogRoutingSnapshotTimeout;
+            }
+            if (self.transition) |err| {
+                self.transition = null;
+                return err;
             }
             if (self.scope_changed) {
                 self.scope_changed = false;
@@ -3330,6 +3335,15 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     try std.testing.expectError(error.SqlConnectionBusy, controller.retireAndWait(a));
     try std.testing.expectEqual(pending_calls + 16, cleanup.calls);
     try std.testing.expectEqual(metadata_calls, native.calls);
+    for ([_]anyerror{ error.TableTransitionActive, error.ConstraintActivationPending, error.ConstraintRetirementInProgress }) |busy| {
+        cleanup.transition = busy;
+        const before = cleanup.calls;
+        try std.testing.expectEqual(producer.Phase.retired, try phase(&source));
+        try std.testing.expectEqual(.pending, try controller.retireSlice(a));
+        try std.testing.expectEqual(before + 1, cleanup.calls);
+    }
+    cleanup.transition = error.InvalidSqlTemporaryNamespace;
+    try std.testing.expectError(error.InvalidSqlTemporaryNamespace, controller.awaitRetirement(a));
     hooks.cancelled = true;
     try std.testing.expectError(error.Canceled, controller.retireAndWait(a));
     hooks.cancelled = false;
@@ -3353,11 +3367,13 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     cleanup.remaining = 33;
     cleanup.route_timeouts = 3;
     cleanup.scope_changed = true;
+    cleanup.transition = error.TableTransitionActive;
     const pauses_before = hooks.pauses;
     try controller.awaitRetirement(a);
     try std.testing.expectEqual(@as(usize, 0), cleanup.remaining);
     try std.testing.expectEqual(@as(usize, 0), cleanup.route_timeouts);
     try std.testing.expect(!cleanup.scope_changed);
+    try std.testing.expect(cleanup.transition == null);
     try std.testing.expect(hooks.pauses >= pauses_before + 6);
     const completed_calls = cleanup.calls;
     try controller.retireAndWait(a);

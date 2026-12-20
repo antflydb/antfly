@@ -1,4 +1,5 @@
 test_context_sources.py::test_hosted_enrichment_rejects_late_result_after_worker_handoff[{engine}]
+test_context_sources.py::test_hosted_enrichment_rejects_prior_generation_on_same_node[{engine}]
 test_distributed_artifact_replay.py::test_distributed_pdf_region_recovery[{engine}]
 test_grouped_sources.py::test_distributed_grouped_generation_survives_cold_data_quorum[{engine}]
 test_relational_integrity_recovery.py::test_coordinated_ttl_cascades_after_cold_quorum[{engine}]
@@ -22,6 +23,7 @@ test_system_catalog.py::test_distributed_sql_native_indexes_survive_cold_majorit
 test_system_catalog.py::test_distributed_sql_scope_retirement[{engine}]
 test_system_catalog.py::test_distributed_sql_type_catalog_survives_cold_majority[{engine}]
 test_system_catalog.py::test_distributed_sql_view_cascade_survives_cold_majority[{engine}]
+test_system_catalog.py::test_distributed_temporary_relation_is_private_and_expires_after_owner_crash[{engine}]
 test_tenant_failover.py::test_tenant_data_only_outage[{engine}]
 test_tenant_failover.py::test_tenant_document_grant_withdrawal[{engine}]
 test_tenant_failover.py::test_tenant_document_write_delivery[False-{engine}]
