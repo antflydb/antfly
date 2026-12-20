@@ -4,6 +4,7 @@ complete -c grepaf -n '__fish_seen_subcommand_from workspace; and not __fish_see
 complete -c grepaf -l after-context -r
 complete -c grepaf -l agent -r -f -a 'codex claude-code opencode'
 complete -c grepaf -l all-artifacts
+complete -c grepaf -l allow-incomplete
 complete -c grepaf -l allow-live
 complete -c grepaf -l answer
 complete -c grepaf -l artifact -r

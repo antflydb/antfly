@@ -34,6 +34,12 @@ fetch(api("collections")).then(async response => {
     option.value = collection.id;
     option.textContent = collection.label;
     collectionPicker.append(option);
+    if (collection.profile === "captions") {
+      const both = document.createElement("option");
+      both.value = "combined:" + collection.id;
+      both.textContent = "PDF text + " + collection.label + " (generated)";
+      collectionPicker.append(both);
+    }
     if (!platform && collection.reviews === "enabled") reviewQueue(collection);
   }
 }).then(() => {
@@ -70,6 +76,7 @@ function pageEvidence(match) {
   const known = q?.version === 1 && Object.hasOwn(qualityLabels, q.status);
   return {
     status: known ? q.status : "unknown",
+    partial: field("extraction_status") === "failed_ocr",
     reasons: known && Array.isArray(q.reasons) ? q.reasons.filter(v => typeof v === "string") : [],
     verified: known && q.human_verified === true,
     method: field("method"), warning: field("extraction_warning"),
@@ -119,8 +126,9 @@ function regionMap(info) {
 function qualityText(info, full) {
   if (info.generated) return [info.method === "visual_page_description" ? "AI-generated whole-page description" : "AI-generated description", info.model, info.revision].filter(Boolean).join(" · ");
   const flagged = ["needs_review", "unresolved", "failed"].includes(info.status);
-  return (full ? [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified", info.model, info.revision] :
+  const detail = (full ? [qualityLabels[info.status], ...info.reasons, info.verified ? "Human verified" : "Unverified", info.model, info.revision] :
     [...(flagged ? [qualityLabels[info.status], ...info.reasons] : []), info.verified && "Human verified"]).filter(Boolean).join(" · ");
+  return info.partial ? ["Some text could not be transcribed", detail].filter(Boolean).join(" · ") : detail;
 }
 function pageReview(card, info, url, offset, transcript, version) {
   card.append(element("strong", qualityText(info, true)));
@@ -580,13 +588,29 @@ async function search(submitted, push) {
     if (request !== current) return;
     const pdfRows = [], nodes = [];
     let total = 0;
-    const groups = data.responses || [data];
+    const groups = evidenceGroups(data);
+    const sections = new Map();
     for (const group of groups) {
       if (group.error) throw Error(group.error);
+      let section;
+      if (group.pageIndex !== undefined) {
+        section = sections.get(group.pageIndex);
+        if (!section) {
+          section = document.createElement("section");
+          const label = document.createElement("h2");
+          label.textContent = "Page " + group.page;
+          section.append(label);
+          sections.set(group.pageIndex, section);
+          nodes.push(section);
+          total++;
+        }
+      }
       const collection = group.collection || { id: "pdf", profile: "pdf", label: "PDF records" };
       for (const hit of group.hits?.hits || group.hits || []) {
-        total++;
-        nodes.push(record(hit, collection, pdfRows, groups.length > 1));
+        if (!section) total++;
+        const card = record(hit, collection, pdfRows, groups.length > 1);
+        if (section) section.append(card);
+        else nodes.push(card);
       }
       if (group.graph_results) {
         const graph = document.createElement("details");
@@ -607,6 +631,9 @@ async function search(submitted, push) {
     const count = total + (total === 1 ? " result." : " results.");
     status.textContent = platform || page > 1 ? (!total && page > 1 ? "No more results." : page > 1 ? "Page " + page + " · " + count : count) :
       count + (!total && mode !== "text" ? " Semantic and graph modes require their enrichment stages to finish." : "");
+    const coverage = (data.responses || []).map(group => group.observed_coverage);
+    if (coverage.includes("partial")) status.textContent += " Some PDF text is missing. A search can miss matches.";
+    else if (coverage.includes("unknown")) status.textContent += " PDF coverage could not be verified.";
   } catch (error) {
     if (request !== current || error.name === "AbortError") return;
     leave();
@@ -711,4 +738,17 @@ function drawGraph(container, graph) {
     svg.append(group);
   }
   container.append(svg, evidence);
+}
+
+// Keep each stream's original collection for links, provenance and review.
+function evidenceGroups(data) {
+  if (!Array.isArray(data.pages)) return data.responses || [data];
+  const groups = new Map(data.responses.map(g => [g.collection.id, g]));
+  return data.pages.flatMap((page, index) => page.evidence.map(ref => {
+    const group = groups.get(ref.collection);
+    const hit = group.hits.hits[ref.hit];
+    return {pageIndex:index, page:page.page, collection: group.collection, hits: [{...hit, hierarchy: {
+      ...hit.hierarchy, matches: [hit.hierarchy.matches[ref.match]]
+    }}]};
+  }));
 }

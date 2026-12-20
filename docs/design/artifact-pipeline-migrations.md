@@ -86,3 +86,7 @@ current operating sequence uses a sealed input and a brief write freeze instead.
 
 See the [Grepstein commands](../../examples/grepstein/README.md#versioned-pdf-migration)
 and [qualification evidence](inference/grepstein-release-qualification.md).
+
+## PDF evidence and coverage
+
+See [PDF page evidence and partial search](pdf-page-evidence.md) for independent OCR and caption results, bounded recovery, and the publication and search gates.
