@@ -1018,55 +1018,66 @@ pub const WalReplicaState = struct {
         }
     }
 
-    fn load(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
-        const entries = try self.wal.iterateFrom(self.alloc, 1);
-        defer {
-            for (entries) |entry| self.alloc.free(@constCast(entry.data));
-            self.alloc.free(entries);
-        }
-        if (entries.len == 0) {
-            if (guard != null) return error.IncompleteHandoff;
-            return;
-        }
+    // Recovery owns the replica root exclusively. Select the last complete
+    // checkpoint before decoding anything, including after a crash between
+    // append and truncate. No cursor-owned bytes escape either pass.
+    const RecoveryScan = struct {
+        state: *WalReplicaState,
+        guard: ?*const ReturnGuard,
+        replay_from: ?u64 = null,
+        requires_migration: bool = false,
 
-        var replay_from: usize = 0;
-        for (entries, 0..) |entry, i| {
-            const wrapped = if (guard) |expected| std.mem.startsWith(u8, entry.data, expected) else false;
-            if (i == 0 and guard != null and !wrapped) return error.ConflictingHandoff;
-            if (wrapped) {
-                const checkpoint = entry.data[@sizeOf(ReturnGuard)..];
-                if (checkpoint.len == 0 and i == 0) {
-                    replay_from = 1;
-                    continue;
+        fn locate(self: *@This(), entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
+            const first = self.replay_from == null;
+            if (first) self.replay_from = entry.lsn;
+            if (self.guard) |expected| {
+                if (std.mem.startsWith(u8, entry.data, expected)) {
+                    const checkpoint = entry.data[@sizeOf(ReturnGuard)..];
+                    if (first and checkpoint.len == 0) {
+                        self.replay_from = try std.math.add(u64, entry.lsn, 1);
+                        return .@"continue";
+                    }
+                    if (try peekRecordMagic(checkpoint) != magic) return error.InvalidReplicaState;
+                    self.replay_from = entry.lsn;
+                    return .@"continue";
                 }
-                if (try peekRecordMagic(checkpoint) != magic) return error.InvalidReplicaState;
-                replay_from = i;
-                continue;
+                if (first) return error.ConflictingHandoff;
             }
             if (std.mem.startsWith(u8, entry.data, handoff.Receipt.magic)) return error.RaftReplicaSealed;
-            const record_magic = peekRecordMagic(entry.data) catch continue;
+            const record_magic = peekRecordMagic(entry.data) catch return .@"continue";
             if (record_magic == magic) {
-                if (guard != null) return error.ConflictingHandoff;
-                replay_from = i;
+                if (self.guard != null) return error.ConflictingHandoff;
+                self.replay_from = entry.lsn;
             }
+            return .@"continue";
         }
 
-        var requires_migration = false;
-        for (entries[replay_from..]) |entry| {
-            const bytes = if (guard) |expected|
+        fn replay(self: *@This(), entry: wal_mod.WalEntry) !wal_mod.WAL.ScanAction {
+            const bytes = if (self.guard) |expected|
                 if (std.mem.startsWith(u8, entry.data, expected)) entry.data[@sizeOf(ReturnGuard)..] else entry.data
             else
                 entry.data;
             var header_cursor: usize = @sizeOf(u32);
             const record_magic = try peekRecordMagic(bytes);
             const record_version = try readInt(u32, bytes, &header_cursor);
-            requires_migration = requires_migration or switch (record_magic) {
+            self.requires_migration = self.requires_migration or switch (record_magic) {
                 magic => record_version != version,
                 delta_magic => record_version != delta_version,
                 else => false,
             };
-            try self.decodeWalRecord(bytes);
+            try self.state.decodeWalRecord(bytes);
+            return .@"continue";
         }
+    };
+
+    fn load(self: *WalReplicaState, guard: ?*const ReturnGuard) !void {
+        var scan = RecoveryScan{ .state = self, .guard = guard };
+        try self.wal.iterateFromStreamingWithContext(1, &scan, RecoveryScan.locate);
+        const start = scan.replay_from orelse {
+            if (guard != null) return error.IncompleteHandoff;
+            return;
+        };
+        try self.wal.iterateFromStreamingWithContext(start, &scan, RecoveryScan.replay);
         try self.loadAppliedWatermark();
         // Application completion and an installed snapshot each prove a
         // committed prefix even if the last commit-only Ready was not logged.
@@ -1080,7 +1091,7 @@ pub const WalReplicaState = struct {
         self.durable_applied_index = self.applied_index;
         self.durable_completed_applied_index = self.completed_applied_index;
         try self.refreshLastCompactedIndex();
-        if (requires_migration) {
+        if (scan.requires_migration) {
             // Validate the sidecar before retiring any self-contained legacy
             // checkpoint. Inline v1/v2 payloads have already been published by
             // the decoders; v3 records must already have a durable sidecar.
@@ -1977,6 +1988,71 @@ test "wal replica state migrates legacy checkpoints and delta tails" {
 
 test "wal replica state defaults to lsm backend" {
     try std.testing.expectEqual(wal_mod.StorageBackend.lsm, ((WalReplicaStateConfig{}).wal).resolvedBackend());
+}
+
+test "wal replica state streaming replay keeps return guards and seals authoritative" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal-return", .{tmp.sub_path});
+    defer alloc.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(alloc, root, 177, 3);
+    defer layout.deinit(alloc);
+    var state = try WalReplicaState.init(alloc, layout, .{});
+    defer state.deinit();
+    const guard: WalReplicaState.ReturnGuard = WalReplicaState.return_guard_magic.* ++ @as([32]u8, @splat(1));
+    var foreign = guard;
+    foreign[foreign.len - 1] = 2;
+
+    try std.testing.expectError(error.IncompleteHandoff, state.load(&guard));
+    _ = try state.wal.append(&guard);
+    try state.load(&guard);
+    try std.testing.expectError(error.RaftReplicaSealed, state.load(null));
+    try std.testing.expectError(error.ConflictingHandoff, state.load(&foreign));
+
+    state.return_guard = guard;
+    state.store.setHardState(.{ .current_term = 9 });
+    const image = try state.encodeCurrentState();
+    defer alloc.free(image);
+    _ = try state.wal.append(image);
+    state.store.setHardState(.{});
+    try state.load(&guard);
+    try std.testing.expectEqual(@as(u64, 9), state.store.hard_state.current_term);
+
+    // A later matching image must not hide an intervening unguarded one.
+    _ = try state.wal.append(image[guard.len..]);
+    _ = try state.wal.append(image);
+    try std.testing.expectError(error.ConflictingHandoff, state.load(&guard));
+}
+
+test "wal replica state streams past a superseded log before truncation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal-stream", .{tmp.sub_path});
+    defer alloc.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(alloc, root, 177, 3);
+    defer layout.deinit(alloc);
+    var state = try WalReplicaState.init(alloc, layout, .{});
+    defer state.deinit();
+    const obsolete = try alloc.alloc(u8, 128 * 1024);
+    defer alloc.free(obsolete);
+    @memset(obsolete, 0);
+    _ = try state.wal.append(obsolete);
+    state.store.setHardState(.{ .current_term = 13 });
+    const image = try state.encodeCurrentState();
+    defer alloc.free(image);
+    _ = try state.wal.append(image);
+    state.store.setHardState(.{});
+    // The previous full-log allocation would fail before seeing the image.
+    var scratch: [16384]u8 = undefined;
+    var small = std.heap.FixedBufferAllocator.init(&scratch);
+    const original = state.alloc;
+    state.alloc = small.allocator();
+    defer state.alloc = original;
+    try state.load(null);
+    try std.testing.expectEqual(@as(u64, 13), state.store.hard_state.current_term);
+    try std.testing.expectEqual(@as(usize, 0), state.stats.replayed_delta_records);
 }
 
 test "wal replica state admits the exact checkpoint suffix before copying payloads" {
