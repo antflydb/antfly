@@ -100,7 +100,7 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		client = *p.Client
 	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	response, err := client.Do(request)
+	response, err := sendPublication(&client, request, path)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +125,55 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		}
 	}
 	return data, nil
+}
+
+// A new shard may still be electing its first owner. Only the public batch
+// precommit response proves the server admitted no mutation. Never replay a
+// transport failure, a generic 503, or an unknown transaction decision.
+func sendPublication(client *http.Client, request *http.Request, path string) (*http.Response, error) {
+	table, batch := strings.CutPrefix(path, "/tables/")
+	table, suffix := strings.CutSuffix(table, "/batch")
+	if !batch || !suffix || table == "" || strings.Contains(table, "/") || request.Method != http.MethodPost || request.GetBody == nil {
+		return client.Do(request)
+	}
+	ctx := request.Context()
+	for attempt := 0; ; attempt++ {
+		response, err := client.Do(request)
+		if err != nil || response.StatusCode != http.StatusServiceUnavailable || attempt >= 2 {
+			return response, err
+		}
+		const limit = 4096
+		data, readErr := io.ReadAll(io.LimitReader(response.Body, limit+1))
+		response.Body.Close()
+		failure := &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+		var rejection struct {
+			Code         string `json:"code"`
+			Retryable    bool   `json:"retryable"`
+			RetryAfterMS int    `json:"retry_after_ms"`
+		}
+		if readErr != nil || len(data) > limit || json.Unmarshal(data, &rejection) != nil ||
+			rejection.Code != "transaction_precommit_read_unavailable" || !rejection.Retryable ||
+			rejection.RetryAfterMS < 0 || rejection.RetryAfterMS > 5000 {
+			return nil, failure
+		}
+		delay := max(100*time.Millisecond<<attempt, time.Until(failure.RetryAt), time.Duration(rejection.RetryAfterMS)*time.Millisecond)
+		if deadline, ok := ctx.Deadline(); delay > 5*time.Second || ok && delay >= time.Until(deadline) {
+			return nil, failure
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		next := request.Clone(ctx)
+		next.Body, err = request.GetBody()
+		if err != nil {
+			return nil, err
+		}
+		request = next
+	}
 }
 
 type PublishHTTPError struct {
