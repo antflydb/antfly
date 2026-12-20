@@ -5753,6 +5753,10 @@ fn isRetryableMetadataBootstrapError(err: anyerror) bool {
         error.ConnectionResetByPeer,
         error.ConnectionRefused,
         error.ConnectionTimedOut,
+        // A report worker can exhaust its metadata RPC deadline while a
+        // leader moves. Back off and re-evaluate registration and inventory
+        // on the next control turn. This says nothing about mutation admission.
+        error.DeadlineExceeded,
         error.Timeout,
         error.BrokenPipe,
         error.EndOfStream,
@@ -51636,6 +51640,8 @@ fn consumerTests() type {
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionRefused));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.ConnectionTimedOut));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.Timeout));
+            try std.testing.expect(isRetryableMetadataBootstrapError(error.DeadlineExceeded));
+            try std.testing.expect(!antfly.metadata.authority.isMutationNotAdmittedError(error.DeadlineExceeded));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.StoreRegistrationNotVisible));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataSnapshotHeadMismatch));
             try std.testing.expect(isRetryableMetadataBootstrapError(error.MetadataIncarnationUnavailable));
@@ -69297,7 +69303,7 @@ fn implementationTests() type {
             metadata_transport.delayed_error = null;
             server.setRemoteMetadataFetchErrorForTest(null);
             for ([_]bool{ true, false }) |registered| {
-                for ([_]anyerror{ error.NotLeader, error.ConnectionResetByPeer, error.SocketUnconnected }) |transport_error| {
+                for ([_]anyerror{ error.NotLeader, error.DeadlineExceeded, error.ConnectionResetByPeer, error.SocketUnconnected }) |transport_error| {
                     server.clearMetadataBootstrapRetry();
                     server.store_registration_confirmed = registered;
                     server.store_status_dirty.store(true, .release);
