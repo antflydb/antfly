@@ -3918,6 +3918,12 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     const reserve_restore: CatalogCall = .{ .restore_coordinator_apply = restore_command };
     const prior_floor = try survivor.store.topologyActivation(group);
     const prior_restore_cut = try survivor.readCut();
+    const definition =
+        \\{"labels":[{"name":"Receipt","table":"sql_receipt"}],"relationships":[]}
+    ;
+    const graph_create: ScopeMutation = .{ .kind = .graph, .action = .create, .name = "receipts", .source_json = definition };
+    const create_call: CatalogCall = .{ .mutate = .{ .mutation = graph_create } };
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.forwardSystemCatalog(follower_uri, create_call, forwarding, create_call.requiresAdministrativeGrant()));
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.forwardSystemCatalog(follower_uri, reserve_restore, forwarding, true));
     try std.testing.expectEqualDeep(prior_restore_cut, try survivor.readCut());
     try std.testing.expectEqualDeep(prior_floor, try survivor.store.topologyActivation(group));
@@ -3965,6 +3971,49 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
     _ = try survivor.readCut();
     const restore_floor = antfly.metadata.quepaxa_catalog.restore_topology_version;
     try std.testing.expectEqualDeep(survivor.topologyActivation(restore_floor), (try survivor.store.topologyActivation(group)).?);
+
+    // After decoder activation another voter can rename the graph while
+    // preserving both the physical table binding and definition revision.
+    const GraphRead = struct {
+        resources: []const struct {
+            kind: @FieldType(ScopeMutation, "kind"),
+            id: u64,
+            name: []const u8,
+            graph_revision: u64 = 0,
+            graph_tables: []const struct { table_id: u64, storage_name: []const u8 } = &.{},
+            source_json: []const u8 = "",
+        },
+    };
+    var graph_id: ?u64 = null;
+    for ([_]ScopeMutation{
+        graph_create,
+        .{ .kind = .graph, .action = .rename, .name = "receipts", .new_name = "ledger" },
+        .{ .kind = .graph, .action = .drop, .name = "ledger" },
+    }) |change| {
+        const call: CatalogCall = .{ .mutate = .{ .mutation = change } };
+        errdefer std.debug.print("graph catalog {s} failed\n", .{@tagName(change.action)});
+        const rename = change.action == .rename;
+        const result = try client.forwardSystemCatalog(if (rename) peer_uri else follower_uri, call, forwarding, call.requiresAdministrativeGrant());
+        defer a.free(result);
+        const observer = if (rename) follower_uri else peer_uri;
+        if (change.action != .create)
+            try std.testing.expectError(error.CatalogNotFound, client.readSystemCatalog(observer, .{ .read = .{ .kind = .graph, .name = change.name } }, 5000, null));
+        if (change.action == .drop) continue;
+        const name = change.new_name orelse change.name;
+        const read = try client.readSystemCatalog(observer, .{ .read = .{ .kind = .graph, .name = name } }, 5000, null);
+        defer read.deinit(a);
+        const view = try std.json.parseFromSliceLeaky(GraphRead, tmp, read.body, .{ .ignore_unknown_fields = true });
+        const graph = for (view.resources) |candidate| {
+            if (candidate.kind == .graph and std.mem.eql(u8, candidate.name, name)) break candidate;
+        } else return error.CatalogResourceMissing;
+        if (graph_id) |id| try std.testing.expectEqual(id, graph.id) else graph_id = graph.id;
+        try std.testing.expectEqual(@as(u64, 1), graph.graph_revision);
+        try std.testing.expectEqualStrings(definition, graph.source_json);
+        try std.testing.expectEqual(@as(usize, 1), graph.graph_tables.len);
+        try std.testing.expectEqual(mutation.table_id, graph.graph_tables[0].table_id);
+        try std.testing.expectEqualStrings(mutation.storage_name, graph.graph_tables[0].storage_name);
+    }
+
     try std.testing.expectError(error.RestoreStagingScopeChanged, client.fetchRestoreStagingAuthority(peer_uri, restore_authority, null));
     try std.testing.expectEqual(null, try survivor.reconcileInitialPlacements(null, .quepaxa));
     try std.testing.expect((try survivor.store.quepaxaPlacementGenesis(tmp, group, restore_group)) == null);

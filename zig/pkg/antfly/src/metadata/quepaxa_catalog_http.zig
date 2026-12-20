@@ -955,7 +955,7 @@ fn AdapterFor(comptime Group: type) type {
                     else => false,
                 },
                 .graph => switch (mutation.action) {
-                    .create, .set_definition, .drop => true,
+                    .create, .rename, .set_definition, .drop => true,
                     else => false,
                 },
                 .query_source => switch (mutation.action) {
