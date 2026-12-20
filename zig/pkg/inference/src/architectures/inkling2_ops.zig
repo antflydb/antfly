@@ -471,6 +471,10 @@ const Step = struct {
     page_ids: [2]?CT = .{ null, null },
     depth: usize = 0,
     prelude_depth: usize = 0,
+    /// The current visit's bank messages, two per query table (attention
+    /// and expert streams, then key and value), mixed in one call each.
+    bank_pairs: [2]?CT = .{ null, null },
+    bank_pairs_declined: bool = false,
 
     fn keep(self: *Step, tensor: CT) !CT {
         errdefer self.cb.free(tensor);
@@ -528,6 +532,37 @@ const Step = struct {
         return self.row(table, 2 * (layer - self.model.text.loop_config.core_start) + lane, self.hidden());
     }
 
+    /// The bank mix one controller of this visit reads, from a mix of both
+    /// queries of its table against the bank, which no visit writes. Null
+    /// where the backend mixes one query at a time.
+    fn bankMessage(self: *Step, layer: usize, stream: checkpoint.ControllerStream) !?CT {
+        if (self.bank_pairs_declined) return null;
+        const keyed = stream == .k or stream == .v;
+        const lane: usize = @intFromBool(stream == .v or stream == .mlp);
+        const width = self.hidden();
+        const slot = &self.bank_pairs[@intFromBool(keyed)];
+        if (slot.* == null) {
+            const table = if (keyed) self.model.cross_kv_queries else self.model.cross_queries;
+            const first = 2 * (layer - self.model.text.loop_config.core_start);
+            const queries = try self.need(try self.cb.elementView(&.{ .tensor = table, .first = first * width, .rows = 2, .cols = width }));
+            const mixed = try self.cb.residualDepthMix(&.{
+                .blocks = try self.row(self.seq.bank, 0, width),
+                .last = try self.row(self.seq.bank, 1, width),
+                .query = queries,
+                .query_count = 2,
+                .sources = 2,
+                .rows = 1,
+                .width = width,
+                .epsilon = self.model.text.rms_norm_eps,
+            }) orelse {
+                self.bank_pairs_declined = true;
+                return null;
+            };
+            slot.* = try self.keep(mixed);
+        }
+        return try self.row(slot.*.?, lane, width);
+    }
+
     /// The controller blend of a later pass: `destination` (the F32 stack
     /// mix) against the two banked blocks.
     fn controller(self: *Step, layer_index: usize, stream: checkpoint.ControllerStream, destination: CT, gamma: CT) !CT {
@@ -538,6 +573,7 @@ const Step = struct {
             .bank_first = try self.row(self.seq.bank, 0, self.hidden()),
             .bank_second = try self.row(self.seq.bank, 1, self.hidden()),
             .query = try self.controllerQuery(layer_index, stream),
+            .message = try self.bankMessage(layer_index, stream),
             .down = weights_for.down,
             .gates = weights_for.gates,
             .gamma = gamma,
@@ -808,6 +844,7 @@ const Step = struct {
         const text = self.model.text;
         const index = visit.weight_layer;
         const layer = &self.model.layers[index];
+        self.bank_pairs = .{ null, null };
         const projected = try self.attention(visit, ordinal);
         const attn = try self.tapConv(ordinal, 2, projected, layer.attn_taps);
         const boundary = index % text.n_layers_per_attn_res_block == 0;

@@ -30273,7 +30273,7 @@ fn bf16Output(self: *CudaCompute, rows: usize, width: usize, f32_values: bool) !
 fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     // The module mixes at epsilon 1e-6.
-    if (request.block_indices != 0x76543210 or request.sources == 0 or request.sources > 8 or request.epsilon != 1e-6) return null;
+    if (request.block_indices != 0x76543210 or request.sources == 0 or request.sources > 8 or request.epsilon != 1e-6 or request.query_count != 1) return null;
     const mix = @import("residual_block_mix_bf16.zig");
     const shape: mix.Shape = .{ .rows = request.rows, .width = request.width };
     const blocks: buffer_mod.DeviceBuffer = if (request.blocks) |t| tensorFromCt(t).buffer else .{};
@@ -30464,6 +30464,8 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
 fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const blas = if (self.cublaslt) |*value| value else return null;
+    // The pair kernel mixes the bank itself.
+    if (request.message != null) return null;
     const rows: usize = request.rows;
     const width: usize = request.width;
     const rank: usize = request.rank;

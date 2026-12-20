@@ -1203,6 +1203,10 @@ pub const ResidualDepthMixRequest = struct {
     last: CT,
     addend: ?CT = null,
     query: CT,
+    /// Above one, `query` is `[query_count, width]` and the F32 output holds
+    /// one `[rows, width]` mix per query, in query order, each equal to the
+    /// single-query mix. `gamma` must be null. A backend may decline it.
+    query_count: u32 = 1,
     sources: u32,
     rows: u32,
     width: u32,
@@ -1253,6 +1257,10 @@ pub const GatedResidualRequest = struct {
     bank_first: CT,
     bank_second: CT,
     query: CT,
+    /// The message when the caller already holds it (a `ResidualDepthMix`
+    /// of the two bank blocks against `query` at `epsilon`), so several
+    /// controllers over one bank share a mix. A backend may decline it.
+    message: ?CT = null,
     down: CT,
     gates: CT,
     gamma: CT,
