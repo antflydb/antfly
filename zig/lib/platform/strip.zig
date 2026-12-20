@@ -15,12 +15,11 @@
 
 const std = @import("std");
 
-pub fn option(b: *std.Build, optimize: std.lang.Optimize) bool {
-    const override = b.option(bool, "strip", "Omit debug information from binaries, benchmarks and tests (default on for all release modes)");
-    return resolve(optimize, override);
+pub fn option(b: *std.Build) ?bool {
+    return b.option(bool, "strip", "Omit debug information from binaries, benchmarks and tests (default on for native release modes)");
 }
 
-fn resolve(optimize: std.lang.Optimize, override: ?bool) bool {
+pub fn resolve(optimize: std.lang.Optimize, override: ?bool) bool {
     return override orelse (optimize != .debug);
 }
 
@@ -81,7 +80,10 @@ pub fn apply(b: *std.Build, optimize: std.lang.Optimize, strip: bool) void {
 
 fn stripStep(step: *std.Build.Step, strip: bool, steps: *std.AutoHashMap(*std.Build.Step, void), modules: *std.AutoHashMap(*std.Build.Module, void)) void {
     if ((steps.getOrPut(step) catch @panic("OOM")).found_existing) return;
-    if (step.cast(std.Build.Step.Compile)) |artifact| {
+    if (step.cast(std.Build.Step.Compile)) |artifact| native: {
+        // Browser and serverless builds own their debug profiles. Still visit
+        // step dependencies so host-side tools are handled independently.
+        if (artifact.rootModuleTarget().cpu.arch.isWasm()) break :native;
         if (strip) setStripRecursively(artifact.root_module, modules);
         // Public API and CAPI test objects exceed AArch64 branch range in a
         // single text section. The final ELF link can thunk between sections.
@@ -98,5 +100,23 @@ fn stripStep(step: *std.Build.Step, strip: bool, steps: *std.AutoHashMap(*std.Bu
                 stripStep(&link.other_step.step, strip, steps, modules);
         }
     }
-    for (step.dependencies.items) |dependency| stripStep(dependency, strip, steps, modules);
+    // Host generators own their compilation profile. Changing their binary
+    // changes generated source paths even when the output bytes are identical.
+    // Skip just the generator edge, so installed products and test runs still
+    // receive the native policy through their own steps.
+    const generator = if (step.cast(std.Build.Step.Run)) |run| hostGenerator(run) else null;
+    for (step.dependencies.items) |dependency| {
+        if (dependency != generator) stripStep(dependency, strip, steps, modules);
+    }
+}
+
+fn hostGenerator(run: *std.Build.Step.Run) ?*std.Build.Step {
+    const exe = run.producer orelse return null;
+    if (exe.kind != .exe or exe.root_module.optimize != .safe or
+        !exe.root_module.resolved_target.?.query.eql(run.step.owner.graph.host.query)) return null;
+    for (run.argv.items) |arg| switch (arg) {
+        .output_file, .output_directory, .output_file_dep => return &exe.step,
+        else => {},
+    };
+    return null;
 }

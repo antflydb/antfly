@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
     const openapi = b.step("cache-openapi", "Exercise the actual schema joins and their discovered inputs");
     const unit_tests = b.step("cache-unit-tests", "Exercise actual test imports with stable metadata");
     unit_tests.dependOn(&b.addRunArtifact(artifacts.runtime.antfly_main_tests).step);
+    var serverless_wasm: ?*std.Build.Step.Compile = null;
     var template: ?*std.Build.Step.Compile = null;
     var vopr_test_found = false;
     var pjrt_test_found = false;
@@ -85,6 +86,7 @@ pub fn build(b: *std.Build) void {
         pjrt_test_found = profiles.addPjrtQualificationProbe(b, artifact) or pjrt_test_found;
         const arch = artifact.root_module.resolved_target.?.result.cpu.arch;
         if (arch == .wasm32 or arch == .wasm64) {
+            if (std.mem.eql(u8, artifact.name, "antfly-serverless")) serverless_wasm = artifact;
             var wasm_modules = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
             inspectWasmProfile(artifact.root_module, artifact.root_module.resolved_target.?, &wasm_modules);
         }
@@ -145,6 +147,10 @@ pub fn build(b: *std.Build) void {
     profiles.addOnnxTestChecks(b);
     if (host_count != 4 or test_count == 0 or !vopr_test_found or !pjrt_test_found or openapi.dependencies.items.len != 2) @panic("cache fixture did not inspect the expected production graph");
     const wasm = artifacts.wasm;
+    const serverless = serverless_wasm orelse @panic("missing serverless WASM host");
+    _ = b.step("cache-wasm-strip", b.fmt("WASM strip: embedded={} serverless={}", .{
+        wasm.root_module.strip.?, serverless.root_module.strip.?,
+    }));
     inline for (.{ .{ "httpx_profile", "lib/httpx/src/httpx.zig" }, .{ "json_profile", "lib/json/src/mod.zig" } }) |probe| {
         var visited = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
         const module = findSourceModule(wasm.root_module, probe[1], &visited) orelse @panic("WASM runtime dependency missing");

@@ -1518,6 +1518,16 @@ class RuntimeCacheTest(unittest.TestCase):
         )
         self.assertIn("VOPR command build includes unrelated unit tests", failure)
 
+    def test_wasm_debug_options_survive_native_stripping(self):
+        for flags, expected in (
+            ((), "embedded=true serverless=true"),
+            (("-Dwasm-strip=false",), "embedded=false serverless=true"),
+            (("-Dserverless-debug=true",), "embedded=true serverless=false"),
+        ):
+            with self.subTest(flags=flags):
+                output = self.build("--help", settings=("-Doptimize=fast", *flags))
+                self.assertIn(f"WASM strip: {expected}", output)
+
     def test_wasm_profile_cache_contracts(self):
         for source in ("zig/lib/httpx/src/httpx.zig", "zig/lib/json/src/mod.zig"):
             path = self.own(source)
