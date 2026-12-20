@@ -11717,6 +11717,12 @@ fn q8NoBiasVariant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMat
 /// The one-thread-per-output kernel walks the whole input serially (Qwen4
 /// decode on a GB10: 500 us per call, 7.2 against 15.0 tok/s). Summation
 /// order differs, so `=0` restores the serial kernel's bits.
+/// One-row F32 projections with a wide input and a narrow output (routers and
+/// scalar gates) otherwise run one thread per output, serial over the input.
+fn cudaF32OneRowWideInputTiledEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F32_ONE_ROW_WIDE_INPUT_TILED", true);
+}
+
 fn cudaQ8_0OneRowTileEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_Q8_0_ONE_ROW_TILE", true) or cudaQ4_0DecodeTile8GlobalEnabled();
 }
@@ -26396,7 +26402,8 @@ fn linearF32NoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, inpu
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .dense_lt, .none, .none, rows, in_dim, out_dim, 0);
     } else if (cudaF32LinearTiledEnabled() and rows <= 16 and in_dim >= 512 and
         (out_dim >= 512 or
-            (self.gemma4.a4b_runtime != null and isA4bRouterDecodeShape(rows, in_dim, out_dim))))
+            (self.gemma4.a4b_runtime != null and isA4bRouterDecodeShape(rows, in_dim, out_dim)) or
+            (rows == 1 and in_dim >= 2048 and cudaF32OneRowWideInputTiledEnabled())))
     {
         self.kernels.launchLinearF32Tiled(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim) catch |tiled_err| switch (tiled_err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => try self.kernels.launchLinearF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim),
