@@ -1315,7 +1315,11 @@ pub fn runFromIterator(
             auth_user_store.?.iface(),
             try antfly.usermgr.initDefaultEnforcer(alloc, auth_casbin_store.?.iface()),
         );
-        antfly.usermgr.ensureDefaultAdminUser(&user_manager.?, init.environ_map.get("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD")) catch |err| {
+        auth_user_store.?.ensureClusterAdmin(&user_manager.?, init.environ_map.get("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"), init.environ_map.get("ANTFLY_BOOTSTRAP_ADMIN_INSTANCE")) catch |err| {
+            if (err == error.InvalidUserIdentity or err == error.BootstrapAdminInstanceMismatch or err == error.BootstrapAdminAlreadyProvisioned) {
+                std.log.err("bootstrap admin instance must be a nonzero 32-digit hex ID for a fresh auth store or match its existing admin", .{});
+                return err;
+            }
             std.log.err("auth bootstrap failed: set ANTFLY_BOOTSTRAP_ADMIN_PASSWORD to a unique password of 12 to 72 bytes for a new admin or to replace legacy admin:admin credentials", .{});
             return err;
         };
