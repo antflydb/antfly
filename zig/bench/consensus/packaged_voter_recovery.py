@@ -24,6 +24,67 @@ def digest(binary):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def rotation_summary(before, after):
+    """Compare both audited phases before discarding the temporary keyrings."""
+
+    def inventory(manifest):
+        (scope,) = manifest["scopes"]
+        rows = scope["resources"]
+        by_ref = {row["resource"]["ref"]: row for row in rows}
+        if not by_ref or len(by_ref) != len(rows):
+            raise ValueError("empty or duplicate rotation inventory")
+        return by_ref
+
+    original, current = inventory(before), inventory(after)
+    if original.keys() != current.keys():
+        raise ValueError("rotation inventory changed")
+    voters = set()
+    retained = journals = 0
+    for ref, first in original.items():
+        last = current[ref]
+        (old,) = first["components"]
+        (new,) = last["components"]
+        owner = old["envelope"]["member"]
+        if (
+            first["directory_use"] != last["directory_use"]
+            or owner != new["envelope"]["member"]
+            or new["matched_retiring_keys"]
+        ):
+            raise ValueError("directory owner, use or retirement mismatch")
+        if first["directory_use"] == "live_voter":
+            if (
+                first["sha256"] != last["sha256"]
+                or old != new
+                or any(
+                    first["voter_recovery"][k] != last["voter_recovery"][k]
+                    for k in ("cluster", "rollout", "voter", "store_id")
+                )
+            ):
+                raise ValueError("live store changed during retained rotation")
+            voters.add(first["voter_recovery"]["voter"])
+        elif first["directory_use"] == "retained":
+            if (
+                old["matched_retiring_keys"] != [old["key_reference"]]
+                or old["key_reference"] == new["key_reference"]
+                or first["sha256"] == last["sha256"]
+            ):
+                raise ValueError("retained directory was not rewrapped")
+            retained += 1
+            journals += owner.startswith("quepaxa-history-archive/")
+        else:
+            raise ValueError("unknown directory use")
+    if not voters or not journals:
+        raise ValueError("missing voter or archive evidence")
+    return dict(
+        voters=len(voters),
+        live_directories=len(current) - retained,
+        retained_directories=retained,
+        sealed_journals=journals,
+        dependencies_before=retained,
+        dependencies_after=0,
+    )
+
+
 def exercise(binary, mode, scenario):
     with tempfile.TemporaryDirectory(prefix="antfly-voters-") as directory:
         root = Path(directory)
@@ -50,6 +111,7 @@ def exercise(binary, mode, scenario):
             )
             env[f"ANTFLY_QUEPAXA_{role}_KEYRING"] = str(path)
         env["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"] = secrets.token_hex(16)
+        work = root / "cluster"
         command = [
             sys.executable,
             "-E",
@@ -57,6 +119,8 @@ def exercise(binary, mode, scenario):
             "-u",
             Path(__file__).with_name("hosted_catalog_recovery.py"),
             root / "metadata",
+            "--root",
+            work,
             "--data-binary",
             root / "data",
             "--metadata-backend",
@@ -69,6 +133,12 @@ def exercise(binary, mode, scenario):
         if mode == "relational":
             command.append("--relational-replacement")
         subprocess.run(command, env=env, check=True, stdout=sys.stderr)
+        return rotation_summary(
+            *(
+                json.loads((work / phase / "dependency-manifest.json").read_bytes())
+                for phase in ("rotation-evidence", "retained-rotation-evidence")
+            )
+        )
 
 
 def main():
@@ -84,21 +154,21 @@ def main():
     modes = ["document", "relational"] if args.mode == "both" else [args.mode]
     if digest(binary) != args.binary_sha256:
         parser.error("unexpected packaged binary digest")
-    if args.scenario != "split":
-        scripts = Path(__file__).resolve().parents[3] / "scripts"
-        for verifier in (
-            "verify_retained_backup_keys.py",
-            "verify_key_retirement_evidence.py",
-        ):
-            subprocess.run(
-                [sys.executable, "-E", "-B", scripts / verifier, "--help"],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                timeout=30,
-            )
+    scripts = Path(__file__).resolve().parents[3] / "scripts"
+    for verifier in (
+        "verify_retained_backup_keys.py",
+        "verify_key_retirement_evidence.py",
+    ):
+        subprocess.run(
+            [sys.executable, "-E", "-B", scripts / verifier, "--help"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            timeout=30,
+        )
+    rotations = {}
     for mode in modes:
         print(f"Verifying encrypted {mode} recovery", file=sys.stderr, flush=True)
-        exercise(binary, mode, args.scenario)
+        rotations[mode] = exercise(binary, mode, args.scenario)
         if digest(binary) != args.binary_sha256:
             raise RuntimeError("package changed during recovery")
     print(
@@ -107,6 +177,7 @@ def main():
                 audit=SCENARIOS[args.scenario][1],
                 binary_sha256=args.binary_sha256,
                 modes=modes,
+                rotations=rotations,
                 status="verified",
             )
         )

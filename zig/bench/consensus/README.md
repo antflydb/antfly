@@ -1158,15 +1158,29 @@ transaction session stores. The third voter then catches up. The drill
 stops each voter separately, rewraps its ten active envelopes, tests
 retries after a lost response, and checks both surviving voters. After
 all three restart, each must read both updated projections using only
-the new local keys. This checks live stores only.
+the new local keys.
 
-Use `--scenario five-drain` or `--scenario five-outage` to exercise
-retirement after five-voter replacement. These cases also reconcile
-offline directories and sealed history against the original keys,
-rewrap those retained copies, and replay the archives before checking
-the retirement report again. Run from a checkout with `scripts/recovery`
-and the retirement verifiers available. The container needs no cloud
-credentials or external network.
+All three scenarios reconcile live and retained directories. In the
+split case the original offline voter still has six directories, and
+two survivors hold archived journals. Those eight retained copies must
+block retirement until the drill rewraps them, replays the archives
+and cold-starts the successor roster again. The verifier checks the
+exported dependency manifest against each directory owner and recovery
+receipt. Only live voters receive cold-read receipts.
+
+Use `--scenario five-drain` or `--scenario five-outage` for a five-voter
+replacement without a split. Both cases retain ten copies across six
+data roots, including five or four sealed journals respectively.
+Run from a checkout with `scripts/recovery` and the retirement verifiers
+available. The container needs no cloud credentials or external network.
+
+The JSON field `rotations` contains one summary per mode. Counts refer
+to physical directories. `dependencies_before` counts copies still using
+retiring keys after the live rollout. `dependencies_after` covers those
+same copies after retained rotation and another cold recovery. The
+runner rejects changed owners, missing copies and changes to live
+envelopes during the retained phase. The summary covers the disposable
+fixture and cannot authorize removal of any deployment key.
 
 ### Cold handoff between engines
 

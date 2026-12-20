@@ -10263,6 +10263,13 @@ nine and repeating the inventory and cold recovery cleared the directory
 dependencies across all four disks. A retained `raft-log/state-wal`
 with a protection marker but no envelope fails the local retirement audit.
 
+The two-shard outage case passed on encrypted APFS with stripped Debug
+CLI `ecfe85c883ab` and the shared directory manifest checks. The verifier
+required native version-one dependency descriptors and matched every
+physical copy to the exported reverse index before and after retained
+rotation. Live directories had voter recovery receipts. Offline copies
+remained classified as retained.
+
 Stripped Debug CLI `425931173afa` passed all four replacement cases and
 both three- and five-voter checkpoint catch-up cases on encrypted APFS.
 The one-shard outage drill keeps the outgoing disk offline, starts a cold
@@ -10503,6 +10510,15 @@ found the new labels and excluded the old ones. After the third voter
 caught up, the drill rotated all 30 active directory envelopes one voter
 at a time. A full cold restart confirmed that both projections and
 indexes survived, and each envelope rejected its previous key.
+
+The split runs also inventoried the original offline voter and two
+sealed journals on the surviving predecessors. The six directories on
+the offline disk and both journals blocked retirement after live
+rotation. Rewrapping those eight copies, verifying the sealed cuts and
+cold-starting all three voters again cleared the local dependencies.
+The [packaged runner](bench/consensus/README.md) compares the live and
+retained entries in both manifest exports before reporting the counts
+for each table mode.
 
 The [QuePaxa directory inventory](../scripts/recovery/quepaxa.py)
 derives the active owners for both kind and the packaged drills. Each

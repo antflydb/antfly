@@ -12,6 +12,54 @@ SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
+def check_directory_manifest(manifest, copies, voters, retained, retiring):
+    """Compare the exported reverse index with independently collected owners."""
+    assert manifest["version"] == 1
+    (scope,) = manifest["scopes"]
+    assert scope["id"] == "data" and scope["audit"] == "retained-backup-keys"
+    expected = {copy["ref"]: copy for copy in copies}
+    live = {
+        ref: (member["voter"], store)
+        for member in voters
+        for ref, store in member["stores"].items()
+    }
+    assert len(expected) == len(copies)
+    assert live.keys().isdisjoint(retained)
+    assert live.keys() | retained.keys() == expected.keys()
+    uses = {}
+    for index, row in enumerate(scope["resources"]):
+        ref = row["resource"]["ref"]
+        copy = expected.pop(ref)
+        assert row["sha256"] == copy["sha256"]
+        assert row["resource"]["format"] == "directory_key"
+        if ref in live:
+            voter, store = live[ref]
+            assert row["directory_use"] == "live_voter"
+            proof = row["voter_recovery"]
+            assert proof["voter"] == voter and proof["store_id"] == store["store_id"]
+            key = store["wrapping_key_id"]
+        else:
+            assert row["directory_use"] == "retained" and "voter_recovery" not in row
+            key = retained[ref]
+        (component,) = row["components"]
+        assert component["role"] == "directory"
+        assert component["envelope"]["member"] == copy["owner"]
+        assert component["key_reference"] == key and component["key_version"] is None
+        assert component["matched_retiring_keys"] == ([key] if key in retiring else [])
+        uses.setdefault(key, []).append(
+            dict(
+                scope_id="data",
+                resource_index=index,
+                component_indices=[0],
+            )
+        )
+    assert not expected, expected.keys()
+    assert manifest["key_index"] == [
+        dict(key_reference=key, key_version=None, resources=uses[key])
+        for key in sorted(uses)
+    ]
+
+
 def audit_rotation(
     cli,
     root,
@@ -127,6 +175,7 @@ def audit_rotation(
         id="data",
         audit="retained-backup-keys",
         scope=dict(repository_roots=[], directory_envelope_roots=roots),
+        key_dependency_version=1,
         inventory=inventory.name,
         inventory_sha256=digest,
         report=report.name,
@@ -182,7 +231,13 @@ def audit_rotation(
             )
         )
         result = subprocess.run(
-            [sys.executable, "-B", SCRIPTS / "verify_key_retirement_evidence.py", plan],
+            [
+                sys.executable,
+                "-B",
+                SCRIPTS / "verify_key_retirement_evidence.py",
+                plan,
+                "--dependency-manifest",
+            ],
             capture_output=True,
             timeout=30,
         )
@@ -190,7 +245,12 @@ def audit_rotation(
         # requires a structured fleet report, not just the process status.
         if result.returncode != expected_exit or not result.stdout.strip():
             raise AssertionError((result.returncode, result.stdout, result.stderr))
-        fleet = json.loads(result.stdout)["fleet"]
+        outcome = json.loads(result.stdout)
+        fleet = outcome["fleet"]
+        manifest = outcome["dependency_manifest"]
+        assert manifest["plan_sha256"] == hashlib.sha256(plan.read_bytes()).hexdigest()
+        check_directory_manifest(manifest, copies, voters, retained_keys, retiring)
+        (directory / "dependency-manifest.json").write_text(json.dumps(manifest))
         verified = fleet["voter_recovery"]
         assert verified["status"] == "verified" and verified["voter_count"] == len(
             roster

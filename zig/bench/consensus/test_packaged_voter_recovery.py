@@ -139,3 +139,114 @@ def test_rewrap_requires_every_pinned_envelope_before_first_change(
     )
     with pytest.raises(AssertionError):
         hosted.rewrap_directories("antfly", stores, {}, {}, expected)
+
+
+def test_manifest_keeps_the_retained_copy_distinct_from_live_recovery():
+    from rotation_evidence import check_directory_manifest
+
+    copies = [
+        dict(ref="online", sha256="a", owner="root-a"),
+        dict(ref="offline", sha256="b", owner="root-b"),
+    ]
+    voters = [
+        dict(
+            voter="1",
+            stores={"online": dict(store_id="store-a", wrapping_key_id="shared")},
+        )
+    ]
+    resources = [
+        dict(
+            resource=dict(ref=copy["ref"], format="directory_key"),
+            sha256=copy["sha256"],
+            directory_use="live_voter" if i == 0 else "retained",
+            components=[
+                dict(
+                    role="directory",
+                    envelope=dict(member=copy["owner"]),
+                    key_reference="shared",
+                    key_version=None,
+                    matched_retiring_keys=[],
+                )
+            ],
+        )
+        for i, copy in enumerate(copies)
+    ]
+    proof = dict(voter="1", store_id="store-a")
+    resources[0]["voter_recovery"] = proof
+    uses = [
+        dict(scope_id="data", resource_index=i, component_indices=[0]) for i in range(2)
+    ]
+    manifest = dict(
+        version=1,
+        scopes=[dict(id="data", audit="retained-backup-keys", resources=resources)],
+        key_index=[dict(key_reference="shared", key_version=None, resources=uses)],
+    )
+
+    def check():
+        check_directory_manifest(manifest, copies, voters, {"offline": "shared"}, set())
+
+    check()
+    resources[1]["voter_recovery"] = proof
+    with pytest.raises(AssertionError):
+        check()
+    del resources[1]["voter_recovery"]
+    uses.pop()
+    with pytest.raises(AssertionError):
+        check()
+
+
+def test_summary_requires_stable_live_voters_and_rewrapped_histories():
+    from copy import deepcopy
+
+    live = dict(
+        resource=dict(ref="current"),
+        directory_use="live_voter",
+        sha256="live",
+        components=[
+            dict(
+                envelope=dict(member="root"),
+                key_reference="current",
+                matched_retiring_keys=[],
+            )
+        ],
+        voter_recovery=dict(cluster="one", rollout="split", voter="3", store_id="root"),
+    )
+    retained = dict(
+        resource=dict(ref="journal"),
+        directory_use="retained",
+        sha256="previous",
+        components=[
+            dict(
+                envelope=dict(member="quepaxa-history-archive/fixture"),
+                key_reference="old",
+                matched_retiring_keys=["old"],
+            )
+        ],
+    )
+    before = dict(scopes=[dict(resources=[live, retained])])
+    after = deepcopy(before)
+    journal, voter = after["scopes"][0]["resources"] = list(
+        reversed(after["scopes"][0]["resources"])
+    )
+    journal["sha256"] = "rewrapped"
+    journal["components"][0].update(key_reference="new", matched_retiring_keys=[])
+    assert runner.rotation_summary(before, after) == dict(
+        voters=1,
+        live_directories=1,
+        retained_directories=1,
+        sealed_journals=1,
+        dependencies_before=1,
+        dependencies_after=0,
+    )
+    with pytest.raises(ValueError, match="retirement mismatch"):
+        runner.rotation_summary(before, before)
+    journal["sha256"] = "previous"
+    with pytest.raises(ValueError, match="not rewrapped"):
+        runner.rotation_summary(before, after)
+    journal["sha256"] = "rewrapped"
+    voter["voter_recovery"]["store_id"] = "substituted"
+    with pytest.raises(ValueError, match="live store changed"):
+        runner.rotation_summary(before, after)
+    after["scopes"][0]["resources"].pop()
+    with pytest.raises(ValueError, match="inventory changed"):
+        runner.rotation_summary(before, after)

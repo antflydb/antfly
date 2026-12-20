@@ -3796,6 +3796,170 @@ def assert_initial_placement(
             tuple(sorted(cluster.processes)),
         )
 
+    def reconcile_replacement(
+        shard,
+        incarnation,
+        ready,
+        retired,
+        previous,
+        live,
+        predecessor_envelopes,
+        archived,
+        recover,
+    ):
+        """Audit both sides of retained rotation against the same stopped roots."""
+        from rotation_evidence import audit_rotation
+
+        def stop_writers():
+            for proc in processes.values():
+                proc.kill()
+                proc.wait(timeout=15)
+
+        group, application = shard.group, shard.application
+        assert shard.epoch == ready["predecessor_epoch"] == 1
+        assert ready["group"] == group
+        predecessor = set(ids)
+        assert predecessor - live.keys() == {retired}
+        assert len(live) == len(predecessor)
+        assert previous.keys() == live.keys() | {retired}
+        stop_writers()
+        retained = []
+        retired_rings = new_keyrings(retired, "retained")
+        replacement = {}
+        histories = {}
+        archive_path = f"{group}-1/archive.v1.json"
+        for voter in predecessor:
+            for manifest in (cluster.root / f"data-{voter}").rglob(archive_path):
+                journal = manifest.parent / "wal"
+                assert journal in archived
+                owner = shard.history_owner(voter, incarnation.encode().hex())
+                retained.append((journal, owner, previous[voter]["WAL"]))
+                pin = pin_history(manifest.parent, ready, voter, len(predecessor))
+                histories[journal] = dict(
+                    manifest_sha256=pin,
+                    ready=ready,
+                    node=voter,
+                    voters=len(predecessor),
+                    compacted=False,
+                )
+                rings = retired_rings if voter == retired else voter_keyrings(voter)
+                replacement[journal] = rings["WAL"]
+        assert histories.keys() == archived.keys()
+        archived_voters = {entry["node"] for entry in histories.values()}
+        assert len(archived_voters) == len(histories)
+        assert archived_voters | {retired} == predecessor
+        # A planned drain archives the WAL. An outage leaves the original WAL
+        # on the retired disk. Both retain the other five physical directories.
+        for path, owner, kind in voter_directory_owners(
+            cluster.root, retired, group, 1, application, incarnation
+        ):
+            if retired in archived_voters and kind == "WAL":
+                continue
+            assert (
+                hashlib.sha256((path / "directory.key").read_bytes()).hexdigest()
+                == predecessor_envelopes[path]["sha256"]
+            )
+            retained.append((path, owner, previous[retired][kind]))
+            replacement[path] = retired_rings[kind]
+        audit_args = (
+            verify_encrypted_replacement,
+            cluster.root,
+            incarnation,
+            group,
+            previous,
+            replacement_keyrings,
+            live,
+        )
+        reconcile = audit_rotation(*audit_args, retained, histories)
+        final = recover()
+        historical = {}
+        for voter in archived_voters:
+            historical.update(
+                verify_archive(
+                    voter,
+                    group,
+                    1,
+                    application,
+                    incarnation,
+                    ready["cut"],
+                    recovery_ring=previous[voter]["WAL"],
+                    excluded_ring=retired_rings["WAL"]
+                    if voter == retired
+                    else voter_keyrings(voter)["WAL"],
+                )
+            )
+        assert historical == archived
+        reconcile(final)
+        stop_writers()
+        # Each retained path can have a different wrapping key. Validate
+        # every sealed history against its pinned cut before the first rewrap.
+        retained_before = predecessor_envelopes | archived
+        for path, _, old in retained:
+            if path in histories:
+                assert (
+                    check_history(
+                        verify_encrypted_replacement,
+                        path.parent,
+                        old,
+                        histories[path]["manifest_sha256"],
+                        ready,
+                        cluster.credentials,
+                        controls=True,
+                    )
+                    == retained_before[path]
+                )
+        changed = rewrap_directories(
+            verify_encrypted_replacement,
+            [(path, owner, path) for path, owner, _ in retained],
+            {path: old for path, _, old in retained},
+            replacement,
+            retained_before,
+        )
+        refreshed = []
+        for path, owner, old in retained:
+            fresh = replacement[path]
+            if path in histories:
+                pin = histories[path]["manifest_sha256"]
+                check_history(
+                    verify_encrypted_replacement,
+                    path.parent,
+                    old,
+                    pin,
+                    ready,
+                    cluster.credentials,
+                    reject=True,
+                )
+                assert (
+                    check_history(
+                        verify_encrypted_replacement,
+                        path.parent,
+                        fresh,
+                        pin,
+                        ready,
+                        cluster.credentials,
+                    )
+                    == changed[path]
+                )
+            refreshed.append((path, owner, fresh))
+        cleared = audit_rotation(
+            *audit_args,
+            refreshed,
+            histories,
+            evidence_name="retained-rotation-evidence",
+        )
+        offsets = {v: logs[v].stat().st_size for v in live}
+        current = recover()
+        assert current == final
+        for voter in live:
+            with logs[voter].open("rb") as log:
+                log.seek(offsets[voter])
+                assert b"QuePaxa history archive recovery failed" not in log.read()
+        cleared(current)
+        print(
+            f"Replayed {len(archived)} sealed archives across retained key rotation.",
+            flush=True,
+        )
+
     def assert_five_voter_replacement(stores, placed):
         live_drain = voter_replacement == "automatic"
         group = placed[0]["record"]["group_id"]
@@ -4320,105 +4484,33 @@ def assert_initial_placement(
                 status,
                 body,
             )
-            from rotation_evidence import audit_rotation
-
-            for proc in processes.values():
-                proc.kill()
-                proc.wait(timeout=15)
-            retained = []
-            archive_pins = {}
-            retired_rings = new_keyrings(retired, "retained")
-            replacement = {}
-            for voter in ids:
-                for manifest in (cluster.root / f"data-{voter}").rglob(archive_path):
-                    journal = manifest.parent / "wal"
-                    assert journal in archived
-                    owner = Shard(group, application).history_owner(
-                        voter, incarnation.encode().hex()
-                    )
-                    retained.append((journal, owner, previous[voter]["WAL"]))
-                    archive_pins[journal] = pin_history(
-                        manifest.parent, ready, voter, 5
-                    )
-                    replacement[journal] = (
-                        retired_rings if voter == retired else voter_keyrings(voter)
-                    )["WAL"]
-            assert len(retained) == len(archived)
-            # Draining archives the WAL but leaves both projections,
-            # the primary, its change journal and sessions on the retired disk.
-            for path, owner, kind in voter_directory_owners(
-                cluster.root, retired, group, 1, application, incarnation
-            ):
-                if live_drain and kind == "WAL":
-                    continue
-                assert (
-                    hashlib.sha256((path / "directory.key").read_bytes()).hexdigest()
-                    == predecessor_envelopes[path]["sha256"]
-                )
-                retained.append((path, owner, previous[retired][kind]))
-                replacement[path] = retired_rings[kind]
             live = {
                 v: voter_directory_owners(
                     cluster.root, v, group, 2, application, incarnation
                 )
                 for v in successor
             }
-            audit_args = (
-                verify_encrypted_replacement,
-                cluster.root,
-                incarnation,
-                group,
-                previous,
-                replacement_keyrings,
-                live,
-            )
-            histories = {
-                path: dict(
-                    manifest_sha256=pin,
-                    ready=ready,
-                    node=voter,
-                    voters=5,
-                    compacted=False,
+
+            def recover_rotated():
+                nonlocal restarted
+                restarted = cold_open_data_majority(
+                    restarted, successor, read_path, expected_count=4
                 )
-                for voter in ids
-                for path, pin in archive_pins.items()
-                if path.is_relative_to(cluster.root / f"data-{voter}")
-            }
-            assert histories.keys() == archive_pins.keys()
-            reconcile = audit_rotation(*audit_args, retained, histories)
-            restarted = cold_open_data_majority(
-                restarted, successor, read_path, expected_count=4
-            )
-            status, body = json_request(
-                restarted[spare]["api_url"] + batch_path,
-                "POST",
-                payload,
-                headers=headers,
-                timeout=35,
-            )
-            assert status == 201 and json.loads(body) == original, (status, body)
-            final = verify_successors(successor, restarted, latest, (updated["label"],))
-            assert final == rotated_envelopes
-            assert rotated_envelopes.keys() == reopened.keys()
-            historical = {}
-            for voter in ids:
-                if any((cluster.root / f"data-{voter}").rglob(archive_path)):
-                    historical.update(
-                        verify_archive(
-                            voter,
-                            group,
-                            1,
-                            application,
-                            incarnation,
-                            ready["cut"],
-                            recovery_ring=previous[voter]["WAL"],
-                            excluded_ring=voter_keyrings(spare)["WAL"]
-                            if voter == retired
-                            else voter_keyrings(voter)["WAL"],
-                        )
-                    )
-            assert historical == archived
-            reconcile(final)
+                status, body = json_request(
+                    restarted[spare]["api_url"] + batch_path,
+                    "POST",
+                    payload,
+                    headers=headers,
+                    timeout=35,
+                )
+                assert status == 201 and json.loads(body) == original, (status, body)
+                final = verify_successors(
+                    successor, restarted, latest, (updated["label"],)
+                )
+                assert final == rotated_envelopes
+                assert rotated_envelopes.keys() == reopened.keys()
+                return final
+
             if not live_drain:
                 # A failed voter's original disk remains a key dependency.
                 # Never infer that all copies are covered by the new roster.
@@ -4436,94 +4528,26 @@ def assert_initial_placement(
                 assert offline == predecessor_envelopes
                 require_encrypted_contents(offline, first["label"], removed["label"])
             require_encrypted_contents(
-                rotated_envelopes | historical,
+                rotated_envelopes | archived,
                 first["label"],
                 updated["label"],
                 removed["label"],
                 latest["label"],
             )
-            # Stop every writer before auditing and rewrapping immutable
-            # predecessor copies. Never use the current active WAL keys as
-            # implicit fallback when checking a historical archive.
-            for proc in processes.values():
-                proc.kill()
-                proc.wait(timeout=15)
-            # Each retained path can have a different wrapping key. Validate
-            # every sealed history against its pinned cut before the first rewrap.
-            retained_before = predecessor_envelopes | archived
-            for path, _, old in retained:
-                if path in archive_pins:
-                    assert (
-                        check_history(
-                            verify_encrypted_replacement,
-                            path.parent,
-                            old,
-                            archive_pins[path],
-                            ready,
-                            cluster.credentials,
-                            controls=True,
-                        )
-                        == retained_before[path]
-                    )
-            changed = rewrap_directories(
-                verify_encrypted_replacement,
-                [(path, owner, path) for path, owner, _ in retained],
-                {path: old for path, _, old in retained},
-                replacement,
-                retained_before,
-            )
-            refreshed = []
-            for path, owner, old in retained:
-                fresh = replacement[path]
-                if path in archive_pins:
-                    pin = archive_pins[path]
-                    check_history(
-                        verify_encrypted_replacement,
-                        path.parent,
-                        old,
-                        pin,
-                        ready,
-                        cluster.credentials,
-                        reject=True,
-                    )
-                    assert (
-                        check_history(
-                            verify_encrypted_replacement,
-                            path.parent,
-                            fresh,
-                            pin,
-                            ready,
-                            cluster.credentials,
-                        )
-                        == changed[path]
-                    )
-                refreshed.append((path, owner, fresh))
-            cleared = audit_rotation(
-                *audit_args,
-                refreshed,
-                histories,
-                evidence_name="retained-rotation-evidence",
-            )
-            offsets = {v: logs[v].stat().st_size for v in successor}
-            restarted = cold_open_data_majority(
-                restarted, successor, read_path, expected_count=4
-            )
-            current = verify_successors(
-                successor, restarted, latest, (updated["label"],)
-            )
-            assert current == final
-            for voter in successor:
-                with logs[voter].open("rb") as log:
-                    log.seek(offsets[voter])
-                    assert b"QuePaxa history archive recovery failed" not in log.read()
-            cleared(current)
-            print(
-                f"Replayed {len(archived)} sealed archives across retained key rotation.",
-                flush=True,
+            reconcile_replacement(
+                Shard(group, application),
+                incarnation,
+                ready,
+                retired,
+                previous,
+                live,
+                predecessor_envelopes,
+                archived,
+                recover_rotated,
             )
             print(
                 f"Rewrapped {len(rotated_envelopes)} live envelopes and authenticated "
-                f"{len(historical)} archived journals with historical keys.",
+                f"{len(archived)} archived journals with historical keys.",
                 flush=True,
             )
             print(
@@ -6032,8 +6056,16 @@ def assert_initial_placement(
                     before[path] == key for path, key in reopened_envelopes.items()
                 )
 
+                archived = {}
+                for voter in (donor, witness):
+                    archived.update(
+                        verify_archive(
+                            voter, group, 1, application, incarnation, ready["cut"]
+                        )
+                    )
+                assert len(archived) == 2
                 rotated = {}
-                previous = {v: voter_keyrings(v) for v in successor}
+                previous = {v: voter_keyrings(v) for v in [*successor, retired]}
                 for voter in successor:
                     processes[voter].kill()
                     processes[voter].wait(timeout=15)
@@ -6052,18 +6084,33 @@ def assert_initial_placement(
                     recovered = await_data_restarts(recovered, (voter,), read_path)
                     check_split_rows(updated, probes, successor)
 
-                recovered = cold_open_data_majority(recovered, successor, read_path)
-                check_split_rows(updated, probes, successor)
-                for voter in successor:
-                    assert (
-                        verify_directories(
+                def recover_rotated_split():
+                    nonlocal recovered
+                    recovered = cold_open_data_majority(recovered, successor, read_path)
+                    check_split_rows(updated, probes, successor)
+                    final = {}
+                    for voter in successor:
+                        checked = verify_directories(
                             verify_encrypted_replacement,
                             live[voter],
                             voter_keyrings(voter),
                             previous[voter],
                         )
-                        == rotated[voter]
-                    )
+                        assert checked == rotated[voter]
+                        final.update(checked)
+                    return final
+
+                reconcile_replacement(
+                    Shard(group, application),
+                    incarnation,
+                    ready,
+                    retired,
+                    previous,
+                    live,
+                    predecessor_envelopes,
+                    archived,
+                    recover_rotated_split,
+                )
                 require_encrypted_contents(
                     before,
                     *(
