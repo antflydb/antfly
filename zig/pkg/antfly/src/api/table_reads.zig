@@ -23783,6 +23783,10 @@ fn consumerTests() type {
 
         test "distributed query transport failures become one retryable availability condition" {
             const Unavailable = struct {
+                fn policy(_: *anyopaque, _: []const u8, _: ?u64) !metadata_api.PrivacyPolicyBinding {
+                    return error.AddressUnavailable;
+                }
+
                 fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.LookupOptions, _: raft_mod.ReadConsistency) !?LookupResponse {
                     return error.AddressUnavailable;
                 }
@@ -23791,6 +23795,13 @@ fn consumerTests() type {
                     return error.AddressUnavailable;
                 }
             };
+            var ctx: u8 = 0;
+            const catalog: table_catalog.CatalogSource = .{ .ptr = &ctx, .vtable = &.{
+                .admin_snapshot = undefined,
+                .free_admin_snapshot = undefined,
+                .privacy_policy_binding = Unavailable.policy,
+            } };
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, capturePrivacyPolicyVersion(std.testing.allocator, catalog, "docs", .{}));
             const boundary = DistributedReadBoundary(Unavailable);
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, boundary.lookup(undefined, std.testing.allocator, "docs", "row", .{}, .read_index));
             try std.testing.expectError(error.DistributedQueryUnavailable, boundary.query(undefined, std.testing.allocator, "docs", .{}, .read_index));
@@ -41797,6 +41808,12 @@ test "SQL relation lifetime restore staging reads bind owner group independently
 }
 
 fn capturePrivacyPolicyVersion(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, budget: table_catalog.RoutingBudget) ![64]u8 {
+    // Keep policy lookup fail-closed across the compiled runtime boundary.
+    // Losing the metadata connection cannot imply an absent policy.
+    return capturePrivacyPolicyVersionRaw(a, catalog, table_name, budget) catch |err| return normalizeDistributedReadTransportError(err);
+}
+
+fn capturePrivacyPolicyVersionRaw(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, table_name: []const u8, budget: table_catalog.RoutingBudget) ![64]u8 {
     // Translate directly between the request and catalog clocks.
     const routing_deadline = catalog.deadlineFrom(budget);
     if (catalog.vtable.privacy_policy_binding) |capture| {

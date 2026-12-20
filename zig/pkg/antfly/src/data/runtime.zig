@@ -40645,7 +40645,9 @@ const RemoteMetadataSource = struct {
 
     fn remoteControlSnapshot(ptr: *anyopaque) !antfly.metadata_api.AdminSnapshot {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        return try self.fetchSnapshotForHead(try self.fetchHead());
+        const normalize = @import("../api/read_operational_errors.zig").normalizeDistributedReadTransportError;
+        const head = self.fetchHead() catch |err| return normalize(err);
+        return self.fetchSnapshotForHead(head) catch |err| return normalize(err);
     }
 
     fn remoteNativeOwnerDataUri(ptr: *anyopaque, alloc: std.mem.Allocator, node_id: u64, store_id: u64, context: antfly.public_api.operation.RequestContext) !?[]u8 {
