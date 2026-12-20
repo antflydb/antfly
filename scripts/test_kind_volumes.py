@@ -203,10 +203,12 @@ def test_decryption_rechecks_retained_digest(tmp_path):
         read_bytes(cipher, path, b"same", receipt)
 
 
-@pytest.mark.parametrize("changed_at", ["cold", "post-write", None])
-def test_restored_bindings_checked_across_write(monkeypatch, changed_at):
+@pytest.mark.parametrize("changed_at", ["cold", "post-write", "missing-row", None])
+@pytest.mark.parametrize("groups", [(7,), (7, 9, 11)])
+def test_restored_bindings_checked_across_write(monkeypatch, changed_at, groups):
     drill = volumes.VolumeDrill("unused", "fixture", "fixture")
-    drill.group = 7
+    drill.groups = groups
+    drill.shards = len(groups)
     drill.docs = {}
     evidence = [
         dict(voter=n, restored_uid=f"uid-{n}", restored_volume=f"pv-{n}")
@@ -225,8 +227,16 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at):
     monkeypatch.setattr(volumes.DataDrill, "exercise", lambda self: {})
     monkeypatch.setattr(drill, "replace_volumes", lambda path: evidence)
     monkeypatch.setattr(drill, "bound_volumes", bindings)
-    monkeypatch.setattr(drill, "placement", lambda: drill.group)
-    monkeypatch.setattr(drill, "write", lambda node: events.append("write"))
+    monkeypatch.setattr(drill, "placement", lambda: groups)
+
+    def write(node):
+        events.append("write")
+        prefixes = (
+            drill.prefixes[:-1] if changed_at == "missing-row" else drill.prefixes
+        )
+        drill.docs.update({prefix + "row8": "restored" for prefix in prefixes})
+
+    monkeypatch.setattr(drill, "write", write)
     monkeypatch.setattr(drill, "verify_envelopes", lambda node, targets: 1)
     for method in (
         "launch",
@@ -237,11 +247,16 @@ def test_restored_bindings_checked_across_write(monkeypatch, changed_at):
         "check_rows",
     ):
         monkeypatch.setattr(drill, method, lambda *args, **kwargs: None)
+    if changed_at == "missing-row":
+        with pytest.raises(RuntimeError, match="incomplete post-restore write"):
+            drill.exercise()
+        assert events == ["cold", "write"]
+        return
     if changed_at:
         with pytest.raises(RuntimeError, match="restored volume bindings changed"):
             drill.exercise()
     else:
-        assert drill.exercise()["post_restore_writes"] == 1
+        assert drill.exercise()["post_restore_writes"] == len(groups)
     assert events == (
         ["cold"] if changed_at == "cold" else ["cold", "write", "post-write"]
     )

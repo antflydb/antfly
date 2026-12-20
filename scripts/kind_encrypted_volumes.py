@@ -379,7 +379,11 @@ class VolumeDrill(DataDrill):
             verified += self.verify_envelopes(node, self.stores(node))
             self.check_rows(node, local=True)
         self.check_bindings(volumes, "restored")
+        before = len(self.docs)
         self.write(DATA[0])
+        restored_writes = len(self.docs) - before
+        if restored_writes != self.shards:
+            raise RuntimeError("incomplete post-restore write")
         for node in DATA:
             self.check_rows(node, local=True)
         if self.placement() != self.groups:
@@ -389,7 +393,7 @@ class VolumeDrill(DataDrill):
             audit="kind-volume-recovery",
             volumes=volumes,
             restored_envelopes=verified,
-            post_restore_writes=self.shards,
+            post_restore_writes=restored_writes,
             writes=len(self.docs),
         )
         return report
