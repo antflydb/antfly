@@ -6158,7 +6158,7 @@ and its dependency report, and reverse impact reported incomplete results.
 The graph case checked direct inputs. [Context source authorization tests](e2e/antfly/test_context_sources_auth.py)
 
 Cohort portable backups can carry output-bound artifact lineage as
-passive records. This requires AFB reader 12. Before replaying primary
+passive records. This requires AFB reader 13. Before replaying primary
 rows, managed restore checks the sources in those records against the
 archive’s recorded memberships. This bounded pass uses the artifact
 cursor and includes producers absent from both catalogs. It can restrict
@@ -6255,7 +6255,7 @@ standby readers before enabling protocol 99 on writers.
 
 A certified online merge copy also carries the donor's recorded audience
 at the pinned snapshot. This private AFB2 stream stays within the same
-table and requires reader version 10 when it contains audience records.
+table and requires reader version 11 when it contains audience records.
 The receiver adds those memberships through ordered merge pages after
 its data Raft group activates protocol 100. Standby readers need mutation
 format 30 to replay those pages. The receiving shard retains imported

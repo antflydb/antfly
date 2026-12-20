@@ -4,6 +4,7 @@ _arguments -s \
  '--after-context[after-context]:value:' \
  '--agent[agent]:value:(codex claude-code opencode)' \
  '--all-artifacts[all-artifacts]' \
+ '--allow-incomplete[allow-incomplete]' \
  '--allow-live[allow-live]' \
  '--answer[answer]' \
  '--artifact[artifact]:value:' \

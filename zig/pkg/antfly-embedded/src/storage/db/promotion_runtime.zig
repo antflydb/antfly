@@ -298,6 +298,19 @@ pub fn processResolutionArtifact(
     return processResolutionArtifactWithCatalog(gpa, store, resolution_key, sink, null);
 }
 
+// Validate the durable intent even on recovery, when the catalog or
+// resolution being replayed may already have been retired.
+fn checkEntries(a: Allocator, key: []const u8, entries: []const EntityUpsert) !void {
+    const domains = @import("resolver_domain.zig");
+    const parsed = try internal_keys.parseResolutionArtifactKeyAlloc(a, key);
+    const record = if (parsed) |k| try domains.owner(k.doc_key) else null;
+    for (entries) |entry| {
+        if (record) |r| {
+            try domains.requireOwner(r, entry.key);
+        } else if (domains.isShared(entry.key)) return error.InvalidResolverConfig;
+    }
+}
+
 fn processResolutionArtifactWithCatalog(
     gpa: Allocator,
     store: resolver_lib.ArtifactStore,
@@ -322,6 +335,7 @@ fn processResolutionArtifactWithCatalog(
             if (intent.version != 1) return error.UnsupportedPromotionIntent;
             var receipt = try parsePromotedKeysState(a, intent.pending.receipt);
             defer receipt.deinit(a);
+            try checkEntries(a, resolution_key, intent.pending.entries);
             try sink.upsertBatch(gpa, intent.pending.entries);
             try store.put(state_key, intent.pending.receipt);
             prior_raw = try a.dupe(u8, intent.pending.receipt);
@@ -352,7 +366,13 @@ fn processResolutionArtifactWithCatalog(
                 // Activation advances the revision and durably backfills them,
                 // so consuming their journal records here cannot lose work.
                 if (!cfg.promote or cfg.replacement_index.len > 0) return 0;
-                if (cfg.suppress_json.len > 0 or cfg.curation_json.len > 0) curation_config = cfg;
+                const domains = @import("resolver_domain.zig");
+                const binding = try domains.bind(a, cfg.candidate_key_prefix, cfg.key_template, key.doc_key);
+                for (parsed.entities) |entity| try domains.validateEntity(binding.prefix, cfg.table, entity);
+                if (cfg.suppress_json.len > 0 or cfg.curation_json.len > 0) {
+                    curation_config = cfg;
+                    curation_config.?.key_template = binding.template;
+                }
                 current = true;
                 break;
             }
@@ -496,6 +516,7 @@ fn processResolutionArtifactWithCatalog(
         if (!unchanged) try store.put(state_key, state_value);
         return 0;
     }
+    try checkEntries(a, resolution_key, entries.items);
     const intent = try std.json.Stringify.valueAlloc(a, PromotionIntent{ .pending = .{
         .config_generation = parsed.config_generation,
         .entries = entries.items,
@@ -946,6 +967,48 @@ fn lockMutex(mutex: *std.atomic.Mutex) void {
 }
 
 const testing = std.testing;
+
+// Share the production replay path and test transports with the DB VOPR
+// campaign. Only the artifact store and remote sink are simulated.
+pub const DomainReplayFixture = if (@import("builtin").is_test) struct {
+    data: MapStore,
+    capture: CaptureSink,
+    const runtime = @import("resolution_runtime.zig");
+    const prefix = "knowledge/v1/facts/{domain}/";
+    const cfg = ResolverConfig{ .name = "facts", .table = "entities", .source_artifact = "facts", .resolution_artifact = "resolved", .key_template = prefix ++ "{{ slug _entity.text }}", .candidate_key_prefix = prefix, .config_generation = 1, .promote = true };
+
+    pub fn init(a: Allocator) @This() {
+        return .{ .data = .{ .alloc = a }, .capture = .{ .alloc = a } };
+    }
+    pub fn deinit(self: *@This()) void {
+        self.data.deinit();
+        self.capture.deinit();
+    }
+    pub fn calls(self: *@This()) usize {
+        return self.capture.batch_calls;
+    }
+    pub fn lastKey(self: *@This()) []const u8 {
+        return self.capture.keys.items[self.capture.keys.items.len - 1];
+    }
+    pub fn step(self: *@This(), document: []const u8, lose_reply: bool, substitute: ?[]const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.data.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try cfg.validate();
+        const key = try internal_keys.artifactNamedPrefixAlloc(a, document, "asset", "facts");
+        try self.data.put(key,
+            \\{"entities":[{"id":"one","label":"person","text":"Alice"}]}
+        );
+        const outcome = (try runtime.processChangedExtraction(a, &.{cfg}, self.data.store(), null, key, null, null)).?;
+        if (substitute) |other| {
+            const foreign = try internal_keys.resolutionArtifactKeyAlloc(a, other, "resolved");
+            const bytes = (try self.data.store().get(a, foreign)) orelse return error.MissingTestArtifact;
+            try self.data.put(outcome.resolution_key, bytes);
+        }
+        self.capture.lost_replies = @intFromBool(lose_reply);
+        _ = try processResolutionArtifactWithCatalog(a, self.data.store(), outcome.resolution_key, self.capture.sink(), &.{cfg});
+    }
+} else void;
 
 /// In-memory ArtifactStore for tests (holds resolution artifacts).
 const MapStore = struct {

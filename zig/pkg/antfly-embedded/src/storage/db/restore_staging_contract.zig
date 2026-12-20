@@ -756,9 +756,13 @@ test "sealed portable bootstrap requires source proof even without mapped admiss
 pub const Progress = struct {
     pub fn nativeJsonSkipField(self: @This(), comptime name: []const u8) bool {
         return (std.mem.eql(u8, name, "population") and self.population == null) or
-            (std.mem.eql(u8, name, "lineage_cursor") and self.lineage_cursor == null);
+            (std.mem.eql(u8, name, "lineage_cursor") and self.lineage_cursor == null) or
+            (std.mem.eql(u8, name, "restored_document_version") and self.restored_document_version == 0) or
+            (std.mem.eql(u8, name, "required_row_policy") and self.required_row_policy == null);
     }
     scope: Scope,
+    required_row_policy: ?Digest = null,
+    restored_document_version: u64 = 0,
     phase: Phase = .importing,
     source_generation_proofs_complete: bool = false,
     population: ?@import("relational/schema_change/population_contract.zig").Cursor = null,
@@ -806,6 +810,8 @@ pub const Progress = struct {
                 cursor.len > 1024 * 1024 or (cursor.len != 0 and (self.phase != .importing or self.projection_cursor.len != 0)))
                 return error.InvalidRestoreStagingCommand;
         }
+        if (self.required_row_policy != null and (self.scope.population != null or self.scope.rewrite != null or
+            self.scope.empty_generation or self.phase == .reserved)) return error.InvalidRestoreStagingCommand;
         if (self.scope.population) |binding| {
             if (self.phase != .reserved and !(self.phase == .canceled and self.population == null)) {
                 const cursor = self.population orelse return error.InvalidRestoreStagingCommand;
@@ -833,6 +839,16 @@ pub const Progress = struct {
         hash.update(&self.scope.digest());
         hash.update(@tagName(self.phase));
         hash.update(&self.logical_digest);
+        if (self.restored_document_version != 0) {
+            hash.update("restored-document-version-v1");
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, self.restored_document_version, .little);
+            hash.update(&bytes);
+        }
+        if (self.required_row_policy) |required| {
+            hash.update("row-policy-v1");
+            hash.update(&required);
+        }
         if (self.population) |cursor| {
             hash.update("query-population-v1");
             hash.update(&cursor.binding);

@@ -32,6 +32,7 @@ import (
 
 func serve(args []string) error {
 	flags := flag.NewFlagSet("antfly-source serve", flag.ContinueOnError)
+	knowledgeDomains := flags.String("knowledge-domains", "", "operator-controlled domain bindings JSON for private or shared knowledge tables")
 	knowledgeAudience := flags.String("knowledge-audience", "", "operator assertion: native instance and every input/output/API share this single audience; empty disables knowledge")
 	profile := flags.String("config", "", "initial source profile JSON (persisted runtime changes take precedence)")
 	state := flags.String("state-dir", "", "private durable state directory")
@@ -45,11 +46,15 @@ func serve(args []string) error {
 	if flags.NArg() != 0 || *profile == "" || *state == "" || *publicURL == "" {
 		return fmt.Errorf("serve requires config, state-dir and public-url")
 	}
+	domains, err := loadKnowledgeDomains(*knowledgeDomains)
+	if err != nil {
+		return err
+	}
 	configuration, err := loadProfile(*profile)
 	if err != nil {
 		return err
 	}
-	service, err := sources.NewService(sources.ServiceOptions{KnowledgeAudience: *knowledgeAudience, Profile: configuration, StateDir: *state, PublicURL: *publicURL, AdminToken: os.Getenv(*adminEnv), MediaKey: []byte(os.Getenv(*mediaEnv))})
+	service, err := sources.NewService(sources.ServiceOptions{KnowledgeDomains: domains, KnowledgeAudience: *knowledgeAudience, Profile: configuration, StateDir: *state, PublicURL: *publicURL, AdminToken: os.Getenv(*adminEnv), MediaKey: []byte(os.Getenv(*mediaEnv))})
 	if err != nil {
 		return err
 	}

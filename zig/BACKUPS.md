@@ -211,9 +211,25 @@ authenticated frame ends the archive and must coincide with physical EOF.
 File size, frame lengths and the key ID are observable. Archive contents and
 the companion manifest require the archive key.
 
+The AFB2 reader version describes what the restored data requires. It
+is independent of the AFE encryption suite. Use the highest minimum
+version required by the contents of the bundle.
+
+| Contents | Minimum AFB2 reader |
+|---|---:|
+| Ordered cohort with a signed tenant row policy | 9 |
+| Portable shard bundle | 10 |
+| Source audience records in an online merge copy | 11 |
+| Source audience records for restore | 12 |
+| Artifact lineage | 13 |
+
+An archive key grants access to the bytes. The receiving owner still
+has to install the [tenant policy](../docs/design/tenant-isolation.md)
+before serving rows. A detached restore cannot import a protected cohort.
+
 For a portable server table that spans several ranges, the CLI streams one
 AFB2 file bundle into the encrypted frames. Its representation is
-`portable_shards` and its minimum AFB reader version is 9. The bundle holds
+`portable_shards` and its minimum AFB reader version is 10. The bundle holds
 the table manifest and one independently verifiable portable file per range.
 The manifest preserves range boundaries, shard IDs and artifact digests. A
 single-range portable export keeps its existing AFB payload and companion.

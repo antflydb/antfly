@@ -1095,7 +1095,357 @@ test "dense aggregate resource manager bounds callers and helpers together" {
     manager.dense_driver_admission.assertIdle();
 }
 
+/// Shared across all indexes on this manager. These are concurrent work
+/// slots, not a count of kernel requests (mmap and read-ahead can fan out).
+/// Never hold a read slot while joining helpers or waiting on publication.
+/// A dedicated builder slot cannot consume a replay or query reservation.
+pub const StorageIo = struct {
+    pub const Class = enum { interactive, replay, checkpoint };
+    pub threadlocal var current: Class = .interactive;
+
+    // Scoped to a synchronous search arm. Helpers copy the descriptor
+    // and join before the request owner returns. Never invoke a fallible
+    // publication checkpoint or task-local callback from a queue waiter.
+    pub const Request = struct {
+        cancel: ?DenseSearchCancellation = null,
+        deadline_ns: ?u64 = null,
+
+        pub fn fromSearch(req: anytype) Request {
+            var result = Request{ .deadline_ns = req.execution_deadline_ns };
+            if (req.cancellation) |token| {
+                if (token.ptr) |ptr| if (token.is_cancelled_fn) |probe| {
+                    result.cancel = .{ .ptr = ptr, .is_cancelled = probe };
+                };
+            }
+            return result;
+        }
+
+        fn expired(raw: *const anyopaque) bool {
+            const req: *const Request = @ptrCast(@alignCast(raw));
+            if (req.deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return true;
+            return if (req.cancel) |token| token.is_cancelled(token.ptr) else false;
+        }
+    };
+    pub threadlocal var request: Request = .{};
+    const Queue = admission.Fifo(u64);
+    const Lane = struct {
+        queue: Queue = .{},
+        queued: u32 = 0,
+        active: u32 = 0,
+        waits: u64 = 0,
+        wait_ns: u64 = 0,
+    };
+    pub const Lease = struct {
+        owner: ?*StorageIo = null,
+        class: Class = .interactive,
+        pub fn release(self: *@This()) void {
+            const owner = self.owner orelse return;
+            self.owner = null;
+            lockAtomic(&owner.mutex);
+            defer owner.mutex.unlock();
+            const lane = &owner.lanes[@backingInt(self.class)];
+            std.debug.assert(lane.active != 0);
+            lane.active -= 1;
+            owner.dispatch();
+        }
+    };
+    enabled: bool = false,
+    mutex: std.atomic.Mutex = .unlocked,
+    lanes: [3]Lane = .{ .{}, .{}, .{} },
+
+    // Advisory only. The text and LSM planners may hold their own
+    // admission locks, so they must never queue behind a device permit.
+    // Count only actual waiting reads, never a checkpoint waiting on itself.
+    waiting_reads: std.atomic.Value(u32) = .init(0),
+    reported_replay_pressure: bool = false,
+    query_scoped_helpers: bool = false,
+    next_query_report_ns: u64 = 0,
+    pace_cold_replay: bool = false,
+    next_pace_report_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
+
+    pub fn readPressure(self: *const StorageIo) bool {
+        return self.enabled and self.waiting_reads.load(.monotonic) != 0;
+    }
+
+    fn limit(self: *StorageIo, class: Class) u32 {
+        const queries = &self.lanes[@backingInt(Class.interactive)];
+        return switch (class) {
+            .interactive => 6,
+            .replay => if (queries.active != 0 or queries.queued != 0) 1 else 3,
+            .checkpoint => 1,
+        };
+    }
+
+    // A replay batch already has one guaranteed participant (the caller).
+    // Optional workers must never occupy the shared helper pool while queued
+    // behind it. The snapshot bounds dispatch; recheck before each claim.
+    fn replayParallelism(self: *StorageIo, query_active: bool) usize {
+        if (!self.enabled) return std.math.maxInt(usize);
+        if (!self.mutex.tryLock()) return 1;
+        const lane = &self.lanes[@backingInt(Class.replay)];
+        const capacity = self.limit(.replay);
+        const available = if (lane.queued != 0) 1 else @max(1, capacity -| lane.active);
+        const report = capacity == 1 and !self.reported_replay_pressure;
+        if (report) self.reported_replay_pressure = true;
+        // The physical queue may be empty while a reader scores one leaf
+        // before requesting the next. Suppress only speculative fan-out.
+        // No lease spans the query and the replay caller retains its lane.
+        const suppress = query_active and available > 1;
+        const now = if (suppress) platform_time.monotonicNs() else 0;
+        const observe = suppress and now >= self.next_query_report_ns;
+        if (observe) self.next_query_report_ns = now +| std.time.ns_per_s;
+        self.mutex.unlock();
+        if (observe and !builtin.is_test)
+            std.log.info("dense replay helpers query_gap_limit=1 available={} at_ns={}", .{ available, now });
+        if (suppress) return 1;
+        // One observation per resource manager, outside the admission lock.
+        if (report and !builtin.is_test)
+            std.log.info("dense replay helpers foreground_limit=1 at_ns={}", .{platform_time.monotonicNs()});
+        return available;
+    }
+
+    fn tryReplayHelper(self: *StorageIo, query_active: bool) ?Lease {
+        if (!self.enabled) return .{};
+        if (query_active) return null;
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const lane = &self.lanes[@backingInt(Class.replay)];
+        const capacity = self.limit(.replay);
+        if (capacity <= 1 or lane.queued != 0 or lane.active >= capacity) return null;
+        lane.active += 1;
+        return .{ .owner = self, .class = .replay };
+    }
+
+    // A release in one lane can change admission in another. Dispatch
+    // foreground first, then always leave at least one lane for replay.
+    fn dispatch(self: *StorageIo) void {
+        inline for (.{ Class.interactive, Class.replay, Class.checkpoint }) |class| {
+            const lane = &self.lanes[@backingInt(class)];
+            while (lane.active < self.limit(class)) {
+                const waiter = lane.queue.pop() orelse break;
+                lane.queued -= 1;
+                if (class != .checkpoint) _ = self.waiting_reads.fetchSub(1, .monotonic);
+                lane.active += 1;
+                lane.wait_ns +|= platform_time.monotonicNs() -| waiter.payload;
+                waiter.handoff.publish();
+            }
+        }
+    }
+
+    fn acquire(self: *StorageIo, class: Class, io: ?std.Io, stop: ?DenseSearchCancellation) error{Canceled}!Lease {
+        if (!self.enabled) return .{};
+        if (stop) |token| if (token.is_cancelled(token.ptr)) return error.Canceled;
+        const lane = &self.lanes[@backingInt(class)];
+        lockAtomic(&self.mutex);
+        if (lane.queue.head == null and lane.active < self.limit(class)) {
+            lane.active += 1;
+            self.mutex.unlock();
+        } else {
+            var waiter: Queue.Waiter = .{ .payload = platform_time.monotonicNs(), .handoff = .{ .io = io } };
+            lane.queue.enqueue(&waiter);
+            lane.queued += 1;
+            if (class != .checkpoint) _ = self.waiting_reads.fetchAdd(1, .monotonic);
+            lane.waits +|= 1;
+            self.mutex.unlock();
+            waiter.handoff.wait(stop) catch {
+                lockAtomic(&self.mutex);
+                defer self.mutex.unlock();
+                if (waiter.handoff.isAdmitted()) {
+                    lane.active -= 1;
+                } else {
+                    const removed = lane.queue.remove(&waiter);
+                    std.debug.assert(removed);
+                    lane.queued -= 1;
+                    if (class != .checkpoint) _ = self.waiting_reads.fetchSub(1, .monotonic);
+                }
+                self.dispatch();
+                return error.Canceled;
+            };
+        }
+        return .{ .owner = self, .class = class };
+    }
+
+    pub fn acquireFor(manager: ?*ResourceManager, class: Class, io: ?std.Io) error{Canceled}!Lease {
+        return acquireControlled(manager, class, io, request);
+    }
+
+    pub fn acquireControlled(manager: ?*ResourceManager, class: Class, io: ?std.Io, control: Request) error{Canceled}!Lease {
+        const m = manager orelse return .{};
+        if (!m.storage_io.enabled) return .{};
+        if (class == .interactive and (control.cancel != null or control.deadline_ns != null)) {
+            var lease = try m.storage_io.acquire(class, io, .{ .ptr = &control, .is_cancelled = Request.expired });
+            // The handoff and cancellation can race. Return a granted
+            // permit exactly once before reporting a late cancellation.
+            if (Request.expired(&control)) {
+                lease.release();
+                return error.Canceled;
+            }
+            return lease;
+        }
+        if (class == .checkpoint) return acquireCheckpoint(m, io, null);
+        return m.storage_io.acquire(class, io, null);
+    }
+
+    /// A single index can retire while another index still owns the
+    /// checkpoint lane. Its stop flag lives until the builder has joined.
+    pub fn acquireCheckpoint(manager: ?*ResourceManager, io: ?std.Io, local_stop: ?*const std.atomic.Value(bool)) error{Canceled}!Lease {
+        const m = manager orelse return .{};
+        if (!m.storage_io.enabled) return .{};
+        const Stop = struct {
+            manager: *const ResourceManager,
+            local: ?*const std.atomic.Value(bool),
+
+            fn stopping(raw: *const anyopaque) bool {
+                const control: *const @This() = @ptrCast(@alignCast(raw));
+                if (control.local) |stop| if (stop.load(.acquire)) return true;
+                return control.manager.physical_maintenance_stopping.load(.acquire);
+            }
+        };
+        const control = Stop{ .manager = m, .local = local_stop };
+        var lease = try m.storage_io.acquire(.checkpoint, io, .{ .ptr = &control, .is_cancelled = Stop.stopping });
+        // Admission can race the stop request. Relinquish the grant before
+        // returning so the next queued builder can proceed immediately.
+        if (Stop.stopping(&control)) {
+            lease.release();
+            return error.Canceled;
+        }
+        return lease;
+    }
+
+    pub fn ingestDelayNs(self: *const StorageIo) u64 {
+        if (!self.enabled) return 0;
+        // The caller already observed derived backlog above its watermark.
+        // A single replay worker can saturate storage without ever queuing
+        // behind another replay. Count queued searches too, excluding builders.
+        // This hint must not contend with the permit dispatch lock.
+        const queued = self.waiting_reads.load(.monotonic);
+        return @as(u64, @min(10, 1 +| queued)) * std.time.ns_per_ms;
+    }
+};
+
+test "storage io reservations pace backlogged ingestion for queued searches without replay waiters" {
+    var budget: StorageIo = .{ .enabled = true };
+    var held: [6]StorageIo.Lease = undefined;
+    for (&held) |*lease| lease.* = try budget.acquire(.interactive, null, null);
+    defer for (&held) |*lease| lease.release();
+
+    // The cancellation hook runs after enqueue without the scheduling mutex.
+    // Observe pressure while the seventh search is actually waiting, then
+    // withdraw it without requiring a timer or a second replay worker.
+    const Probe = struct {
+        budget: *StorageIo,
+        sampled: u64 = 0,
+        enqueuing: bool = true,
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.enqueuing) {
+                self.enqueuing = false;
+                return false;
+            }
+            self.sampled = self.budget.ingestDelayNs();
+            return true;
+        }
+    };
+    var probe = Probe{ .budget = &budget };
+    try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
+    try std.testing.expectError(error.Canceled, budget.acquire(.interactive, std.testing.io, .{ .ptr = &probe, .is_cancelled = Probe.stop }));
+    try std.testing.expectEqual(2 * std.time.ns_per_ms, probe.sampled);
+    try std.testing.expectEqual(std.time.ns_per_ms, budget.ingestDelayNs());
+    try std.testing.expect(!budget.readPressure());
+}
+
+test "storage io reservations cancel queued search and return racing permits" {
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    const Probe = struct {
+        calls: usize = 0,
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            return self.calls >= 2;
+        }
+    };
+    var probe = Probe{};
+    const control = StorageIo.Request{ .cancel = .{ .ptr = &probe, .is_cancelled = Probe.stop } };
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, null, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, null, control));
+    const lane = &manager.storage_io.lanes[@backingInt(StorageIo.Class.interactive)];
+    try std.testing.expectEqual(0, lane.active);
+    var held: [6]StorageIo.Lease = undefined;
+    for (&held) |*lease| lease.* = try StorageIo.acquireControlled(&manager, .interactive, null, .{});
+    defer for (&held) |*lease| lease.release();
+    probe.calls = 0;
+    try std.testing.expectError(error.Canceled, StorageIo.acquireControlled(&manager, .interactive, std.testing.io, control));
+    try std.testing.expectEqual(0, lane.queued);
+    try std.testing.expectEqual(6, lane.active);
+    try std.testing.expect(!manager.storage_io.readPressure());
+    var replay = try StorageIo.acquireControlled(&manager, .replay, null, control);
+    replay.release();
+}
+
+test "storage io reservations preserve replay and interactive progress under checkpoint pressure" {
+    var io: StorageIo = .{};
+    var off = try io.acquire(.interactive, null, null);
+    try std.testing.expect(off.owner == null);
+    off.release();
+    io.enabled = true;
+    var cp = try io.acquire(.checkpoint, null, null);
+    defer cp.release();
+    try std.testing.expectEqual(3, io.limit(.replay));
+    var readers: [6]StorageIo.Lease = undefined;
+    for (&readers) |*r| r.* = try io.acquire(.interactive, null, null);
+    try std.testing.expectEqual(1, io.limit(.replay));
+    var replay = try io.acquire(.replay, null, null);
+    defer replay.release();
+    const Probe = struct {
+        calls: usize = 0,
+        fn cancel(raw: *const anyopaque) bool {
+            const probe: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            probe.calls += 1;
+            return probe.calls == 2;
+        }
+    };
+    var probe = Probe{};
+    try std.testing.expectError(error.Canceled, io.acquire(.replay, std.testing.io, .{ .ptr = &probe, .is_cancelled = Probe.cancel }));
+    try std.testing.expectEqual(2, probe.calls);
+    try std.testing.expectEqual(0, io.lanes[@backingInt(StorageIo.Class.replay)].queued);
+    const Job = struct {
+        budget: *StorageIo,
+        done: std.Io.Event = .unset,
+        fn run(job: *@This()) void {
+            var lease = job.budget.acquire(.replay, std.testing.io, null) catch unreachable;
+            defer lease.release();
+            job.done.set(std.testing.io);
+        }
+    };
+    var job: Job = .{ .budget = &io };
+    const thread = try std.Thread.spawn(.{}, Job.run, .{&job});
+    defer {
+        replay.release();
+        thread.join();
+    }
+    const start = platform_time.monotonicNs();
+    while (io.ingestDelayNs() == std.time.ns_per_ms) {
+        if (platform_time.monotonicNs() -| start > 2 * std.time.ns_per_s) return error.MissingReplayWaiter;
+        platform_time.yieldBriefly();
+    }
+    try std.testing.expect(io.readPressure());
+    // Releasing foreground demand must wake the queued replay reader
+    // without first draining the active replay or checkpoint.
+    for (&readers) |*r| r.release();
+    try job.done.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    try std.testing.expectEqual(3, io.limit(.replay));
+    var next = try io.acquire(.replay, null, null);
+    next.release();
+    try std.testing.expectEqual(std.time.ns_per_ms, io.ingestDelayNs());
+    try std.testing.expect(!io.readPressure());
+}
+
 pub const ResourceManager = struct {
+    // Scheduling hint only. Includes finished builders until handoff or
+    // cancellation. Never consulted for visibility or WAL coverage.
+    dense_checkpoint_builders: @import("antfly_platform").atomic.Value(u64) = .init(0),
     dense_checkpoint_ready: @import("maintenance_signal.zig").Signal = .{},
     mutex: std.atomic.Mutex = .unlocked,
     reclaimer_mutex: std.atomic.Mutex = .unlocked,
@@ -1112,6 +1462,9 @@ pub const ResourceManager = struct {
     hbc_cache_benefit: [@typeInfo(HbcCacheClass).@"enum".field_names.len]HbcCacheBenefitState = @splat(HbcCacheBenefitState{}),
     pressure_change: PressureChange = .{},
     memory: MutableMemory,
+    // A deterministic owner can supply its awake clock before admitting
+    // work. Keep the origin of each quiet deadline and its checks identical.
+    quiet_window_io: ?std.Io = null,
     latency_sensitive_derived_replay_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     latency_sensitive_derived_replay_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     /// Permanent owner teardown. Optional physical staging can abandon its
@@ -1129,7 +1482,9 @@ pub const ResourceManager = struct {
     dense_search_active_queries: u64 = 0,
     dense_search_peak_active_queries: u64 = 0,
     dense_search_waiters: DenseSearchWaiters = .{},
-    dense_search_queued_queries: u64 = 0,
+    // All writers hold dense_search_admission_mutex. Pinned scans can
+    // sample contention without taking that mutex at every leaf.
+    dense_search_queued_queries: std.atomic.Value(u64) = .init(0),
     dense_search_peak_queued_queries: u64 = 0,
     dense_search_admissions: u64 = 0,
     dense_search_waits: u64 = 0,
@@ -1139,9 +1494,17 @@ pub const ResourceManager = struct {
     dense_rerank_admission: DenseWorkAdmission.Queue = .{},
     dense_driver_admission: DenseWorkAdmission.Queue = .{},
     dense_aggregate_admission: bool = false,
+    dense_scan_rotation: bool = false,
+    dense_timed_scan_rotation: bool = false,
+    dense_scan_windows: bool = false,
     dense_phase_admission: bool = false,
     dense_adjacent_leaf_reads: bool = false,
     dense_scan_prediction: bool = false,
+    dense_count_rerank_bounds: bool = false,
+    dense_compact_rerank_sort: bool = false,
+    dense_skip_stable_overflow: bool = false,
+    // Only the isolated checkpoint fixture opts in.
+    dense_refine_mask: bool = false,
     dense_fused_no_copy: bool = false,
     dense_angular_bounds: bool = false,
     dense_quantized_routing: bool = false,
@@ -1150,11 +1513,38 @@ pub const ResourceManager = struct {
     dense_global_subgroup_routing: bool = false,
     dense_compact_subgroup_routing: bool = false,
     dense_certified_subgroups: bool = false,
+    storage_io: StorageIo = .{},
+    dense_checkpoint_during_capture: bool = false,
+    dense_replay_headroom: bool = false,
+    dense_checkpoint_yield: bool = false,
+    dense_replay_slices: bool = false,
+    dense_batch_row_repack: bool = false,
+    dense_ingest_row_repack: bool = false,
+    dense_inherit_delta_scans: bool = false,
+    dense_reuse_delta_prefix: bool = false,
+    dense_delta_metadata_ranges: bool = false,
+    dense_cache_wal_nodes: bool = false,
+    dense_node_patch_budget: bool = false,
+    dense_patch_window: bool = false,
+    dense_scan_edges: bool = false,
+    dense_lease_batch_metadata: bool = false,
+    dense_repack_cache: bool = false,
+    dense_directory_cache: bool = false,
+    dense_stage_hot_rows: bool = false,
+    dense_batch_scalar_metadata: bool = false,
+    dense_trim_row_delta: bool = false,
+    dense_trim_row_wal: bool = false,
+    dense_pack_row_wal: bool = false,
+    dense_idle_row_gc: bool = false,
+    dense_defer_age_repack: bool = false,
+    dense_adaptive_row_idle: bool = false,
     dense_deferred_source_capture: bool = false,
     dense_coalesced_replay_deletes: bool = false,
     dense_reused_delete_vectors: bool = false,
     dense_stable_posting_origins: bool = false,
     dense_posting_row_deltas: bool = false,
+    dense_row_split_reuse: bool = false,
+    dense_exact_cache_enabled: bool = false,
     dense_projection_pages_enabled: bool = false,
     dense_projection_borrow_enabled: bool = false,
     dense_projection_trace_enabled: bool = false,
@@ -1162,6 +1552,9 @@ pub const ResourceManager = struct {
     dense_physical_rerank_order: bool = false,
     dense_member_bindings: bool = true,
     dense_query_snapshot: bool = false,
+    dense_append_snapshot: bool = false,
+    conservative_exact: bool = false,
+    hybrid_query_snapshot: bool = false,
     dense_scoped_query_snapshot: bool = true,
     dense_query_snapshot_native_only: bool = false,
     dense_configured_bulk_build: bool = false,
@@ -1247,15 +1640,24 @@ pub const ResourceManager = struct {
             .dense_rerank_admission = .{ .capacity = @intCast(cpu_count) },
             .dense_driver_admission = .{ .capacity = @intCast(cpu_count) },
             .dense_aggregate_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_AGGREGATE_ADMISSION"),
+            .conservative_exact = dense_perf.enabled("ANTFLY_EXPERIMENT_CONSERVATIVE_EXACT"),
+            .hybrid_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_HYBRID_SNAPSHOT"),
             .dense_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT"),
+            .dense_append_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_APPEND_SNAPSHOT"),
             .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
             .dense_query_snapshot_native_only = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY"),
             .dense_configured_bulk_build = dense_perf.enabled("ANTFLY_EXPERIMENT_CONFIGURED_BULK_BUILD"),
             .dense_unified_fetch = dense_perf.enabled("ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH"),
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
             .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
+            .dense_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_ROTATION"),
+            .dense_timed_scan_rotation = dense_perf.enabled("ANTFLY_EXPERIMENT_TIMED_SCAN_ROTATION"),
+            .dense_scan_windows = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_WINDOWS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
             .dense_scan_prediction = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_PREDICTION"),
+            .dense_count_rerank_bounds = dense_perf.enabled("ANTFLY_EXPERIMENT_COUNT_RERANK_BOUNDS"),
+            .dense_compact_rerank_sort = dense_perf.enabled("ANTFLY_EXPERIMENT_COMPACT_RERANK_SORT"),
+            .dense_skip_stable_overflow = dense_perf.enabled("ANTFLY_EXPERIMENT_SKIP_STABLE_OVERFLOW"),
             .dense_fused_no_copy = dense_perf.enabled("ANTFLY_EXPERIMENT_FUSED_NO_COPY"),
             .dense_angular_bounds = dense_perf.enabled("ANTFLY_EXPERIMENT_ANGULAR_BOUNDS"),
             .dense_quantized_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_QUANTIZED_ROUTING"),
@@ -1264,11 +1666,42 @@ pub const ResourceManager = struct {
             .dense_global_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_GLOBAL_SUBGROUP_ROUTING"),
             .dense_compact_subgroup_routing = dense_perf.enabled("ANTFLY_EXPERIMENT_COMPACT_SUBGROUP_ROUTING"),
             .dense_certified_subgroups = dense_perf.enabled("ANTFLY_EXPERIMENT_CERTIFIED_SUBGROUPS"),
+            .storage_io = .{
+                .enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_STORAGE_IO"),
+                .query_scoped_helpers = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_QUERY_SCOPE"),
+                .pace_cold_replay = dense_perf.enabled("ANTFLY_EXPERIMENT_PACE_COLD_REPLAY"),
+            },
+            .dense_checkpoint_during_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_CHECKPOINT_DURING_CAPTURE"),
+            .dense_replay_headroom = dense_perf.enabled("ANTFLY_EXPERIMENT_REPLAY_HEADROOM"),
+            .dense_batch_row_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_BATCH_ROW_REPACK"),
+            .dense_ingest_row_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_INGEST_ROW_REPACK"),
+            .dense_inherit_delta_scans = dense_perf.enabled("ANTFLY_EXPERIMENT_INHERIT_DELTA_SCANS"),
+            .dense_reuse_delta_prefix = dense_perf.enabled("ANTFLY_EXPERIMENT_REUSE_DELTA_PREFIX"),
+            .dense_delta_metadata_ranges = dense_perf.enabled("ANTFLY_EXPERIMENT_DELTA_METADATA_RANGES"),
+            .dense_cache_wal_nodes = dense_perf.enabled("ANTFLY_EXPERIMENT_CACHE_WAL_NODES"),
+            .dense_node_patch_budget = dense_perf.enabled("ANTFLY_EXPERIMENT_NODE_PATCH_BUDGET"),
+            .dense_patch_window = dense_perf.enabled("ANTFLY_EXPERIMENT_PATCH_WINDOW"),
+            .dense_scan_edges = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_EDGES"),
+            .dense_lease_batch_metadata = dense_perf.enabled("ANTFLY_EXPERIMENT_LEASE_BATCH_METADATA"),
+            .dense_repack_cache = dense_perf.enabled("ANTFLY_EXPERIMENT_REPACK_CACHE"),
+            .dense_directory_cache = dense_perf.enabled("ANTFLY_EXPERIMENT_DIRECTORY_CACHE"),
+            .dense_stage_hot_rows = dense_perf.enabled("ANTFLY_EXPERIMENT_STAGE_HOT_ROWS"),
+            .dense_batch_scalar_metadata = dense_perf.enabled("ANTFLY_EXPERIMENT_BATCH_SCALAR_METADATA"),
+            .dense_trim_row_delta = dense_perf.enabled("ANTFLY_EXPERIMENT_TRIM_ROW_DELTA"),
+            .dense_trim_row_wal = dense_perf.enabled("ANTFLY_EXPERIMENT_TRIM_ROW_WAL"),
+            .dense_pack_row_wal = dense_perf.enabled("ANTFLY_EXPERIMENT_PACK_ROW_WAL"),
+            .dense_idle_row_gc = dense_perf.enabled("ANTFLY_EXPERIMENT_IDLE_ROW_GC"),
+            .dense_defer_age_repack = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_AGE_REPACK"),
+            .dense_adaptive_row_idle = dense_perf.enabled("ANTFLY_EXPERIMENT_ADAPTIVE_ROW_IDLE"),
+            .dense_checkpoint_yield = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_CHECKPOINT_YIELD"),
+            .dense_replay_slices = dense_perf.enabled("ANTFLY_EXPERIMENT_DENSE_REPLAY_SLICES"),
             .dense_deferred_source_capture = dense_perf.enabled("ANTFLY_EXPERIMENT_DEFER_SOURCE_CAPTURE"),
             .dense_coalesced_replay_deletes = dense_perf.enabled("ANTFLY_EXPERIMENT_COALESCE_REPLAY_DELETES"),
             .dense_reused_delete_vectors = dense_perf.enabled("ANTFLY_EXPERIMENT_REUSE_DELETE_VECTORS"),
             .dense_stable_posting_origins = dense_perf.enabled("ANTFLY_EXPERIMENT_STABLE_POSTING_ORIGINS"),
             .dense_posting_row_deltas = dense_perf.enabled("ANTFLY_EXPERIMENT_POSTING_ROW_DELTAS"),
+            .dense_row_split_reuse = dense_perf.enabled("ANTFLY_EXPERIMENT_ROW_SPLIT_REUSE"),
+            .dense_exact_cache_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_EXACT_CACHE"),
             .dense_projection_pages_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_PAGES"),
             .dense_projection_borrow_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_BORROW"),
             .dense_projection_trace_enabled = dense_perf.enabled("ANTFLY_EXPERIMENT_PROJECTION_TRACE"),
@@ -1356,6 +1789,15 @@ pub const ResourceManager = struct {
 
     pub fn projectionPageCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
         if (!self.dense_projection_pages_enabled) return null;
+        return self.vectorPageCache();
+    }
+
+    pub fn exactPayloadCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
+        if (!self.dense_exact_cache_enabled) return null;
+        return self.vectorPageCache();
+    }
+
+    fn vectorPageCache(self: *ResourceManager) ?*ProjectionPageCache.Cache {
         if (self.dense_projection_pages.load(.acquire)) |cache| return cache;
         if (!self.dense_projection_pages_mutex.tryLock()) return null;
         defer self.dense_projection_pages_mutex.unlock();
@@ -1634,11 +2076,16 @@ pub const ResourceManager = struct {
         _ = self.latency_sensitive_derived_replay_sessions.fetchAdd(1, .release);
     }
 
+    fn quietWindowNowNs(self: *const ResourceManager) u64 {
+        if (self.quiet_window_io) |io| return platform_time.awakeNs(io);
+        return platform_time.monotonicNs();
+    }
+
     pub fn finishLatencySensitiveDerivedReplay(self: *ResourceManager) void {
         const previous = self.latency_sensitive_derived_replay_sessions.fetchSub(1, .acq_rel);
         std.debug.assert(previous > 0);
         if (previous == 1) {
-            const now_ns = platform_time.monotonicNs();
+            const now_ns = self.quietWindowNowNs();
             self.latency_sensitive_derived_replay_quiet_until_ns.store(
                 now_ns +| dense_replay_soft_compaction_quiet_ns,
                 .release,
@@ -1648,7 +2095,20 @@ pub const ResourceManager = struct {
 
     pub fn shouldDeferSoftCompactionForDerivedReplay(self: *const ResourceManager) bool {
         if (self.latency_sensitive_derived_replay_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.latency_sensitive_derived_replay_quiet_until_ns.load(.acquire);
+        return self.quietWindowNowNs() < self.latency_sensitive_derived_replay_quiet_until_ns.load(.acquire);
+    }
+
+    fn replayQueryActive(self: *const ResourceManager) bool {
+        return self.storage_io.enabled and self.storage_io.query_scoped_helpers and
+            self.foreground_query_sessions.load(.acquire) != 0;
+    }
+
+    pub fn replayParallelism(self: *ResourceManager) usize {
+        return self.storage_io.replayParallelism(self.replayQueryActive());
+    }
+
+    pub fn tryReplayHelper(self: *ResourceManager) ?StorageIo.Lease {
+        return self.storage_io.tryReplayHelper(self.replayQueryActive());
     }
 
     /// Foreground searches share storage bandwidth with LSM compaction and
@@ -1664,7 +2124,7 @@ pub const ResourceManager = struct {
         std.debug.assert(previous > 0);
         if (previous == 1) {
             self.foreground_query_quiet_until_ns.store(
-                platform_time.monotonicNs() +| foreground_query_maintenance_quiet_ns,
+                self.quietWindowNowNs() +| foreground_query_maintenance_quiet_ns,
                 .release,
             );
         }
@@ -1679,7 +2139,7 @@ pub const ResourceManager = struct {
             std.debug.assert(previous > 0);
             if (previous == 1) {
                 manager.foreground_write_quiet_until_ns.store(
-                    platform_time.monotonicNs() +| foreground_write_maintenance_quiet_ns,
+                    manager.quietWindowNowNs() +| foreground_write_maintenance_quiet_ns,
                     .release,
                 );
             }
@@ -1717,7 +2177,7 @@ pub const ResourceManager = struct {
         while (self.dense_search_waiters.head) |head| {
             if (!self.canGrantDenseSearchLocked(head.payload.bytes)) return;
             const waiter = self.dense_search_waiters.pop().?;
-            self.dense_search_queued_queries -|= 1;
+            self.dense_search_queued_queries.store(self.dense_search_queued_queries.load(.monotonic) - 1, .release);
             self.noteDenseSearchGrantLocked(waiter.payload.bytes);
             waiter.payload.queue_ns = platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
             self.dense_search_wait_ns +|= waiter.payload.queue_ns;
@@ -1738,7 +2198,7 @@ pub const ResourceManager = struct {
         } else {
             const removed = self.dense_search_waiters.remove(waiter);
             std.debug.assert(removed);
-            self.dense_search_queued_queries -|= 1;
+            self.dense_search_queued_queries.store(self.dense_search_queued_queries.load(.monotonic) - 1, .release);
             self.dense_search_wait_ns +|= platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
         }
         self.dense_search_cancellations +|= 1;
@@ -1774,8 +2234,9 @@ pub const ResourceManager = struct {
             .handoff = .{ .io = wait_io },
         };
         self.dense_search_waiters.enqueue(&waiter);
-        self.dense_search_queued_queries += 1;
-        self.dense_search_peak_queued_queries = @max(self.dense_search_peak_queued_queries, self.dense_search_queued_queries);
+        const queued = self.dense_search_queued_queries.load(.monotonic) + 1;
+        self.dense_search_queued_queries.store(queued, .release);
+        self.dense_search_peak_queued_queries = @max(self.dense_search_peak_queued_queries, queued);
         self.dense_search_waits +|= 1;
         self.dense_search_admission_mutex.unlock();
 
@@ -1806,7 +2267,7 @@ pub const ResourceManager = struct {
             .peak_active_bytes = self.dense_search_peak_active_bytes,
             .active_queries = self.dense_search_active_queries,
             .peak_active_queries = self.dense_search_peak_active_queries,
-            .queued_queries = self.dense_search_queued_queries,
+            .queued_queries = self.dense_search_queued_queries.load(.monotonic),
             .peak_queued_queries = self.dense_search_peak_queued_queries,
             .admissions = self.dense_search_admissions,
             .waits = self.dense_search_waits,
@@ -1816,9 +2277,19 @@ pub const ResourceManager = struct {
     }
 
     pub fn shouldDeferOptionalMaintenanceForForegroundTraffic(self: *const ResourceManager) bool {
-        if (self.foreground_query_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.foreground_query_quiet_until_ns.load(.acquire) or
-            self.shouldDeferPostingRefreshForForegroundWrites();
+        return self.maintenancePressure() != .idle;
+    }
+
+    pub const MaintenancePressure = @import("posting_checkpoint_pause.zig").Pressure;
+
+    // Report the highest priority reason. Query and write include their
+    // quiet intervals. A concurrent writer never masks a waiting read.
+    pub fn maintenancePressure(self: *const ResourceManager) MaintenancePressure {
+        if (self.storage_io.readPressure()) return .read_queue;
+        if (self.foreground_query_sessions.load(.acquire) != 0) return .query;
+        if (self.quietWindowNowNs() < self.foreground_query_quiet_until_ns.load(.acquire)) return .query_quiet;
+        if (self.shouldDeferPostingRefreshForForegroundWrites()) return .write;
+        return .idle;
     }
 
     /// A small posting refresh admitted through the DB's nonblocking apply
@@ -1826,7 +2297,7 @@ pub const ResourceManager = struct {
     /// interval that a steady serving workload might never provide.
     pub fn shouldDeferPostingRefreshForForegroundWrites(self: *const ResourceManager) bool {
         if (self.foreground_write_sessions.load(.acquire) != 0) return true;
-        return platform_time.monotonicNs() < self.foreground_write_quiet_until_ns.load(.acquire);
+        return self.quietWindowNowNs() < self.foreground_write_quiet_until_ns.load(.acquire);
     }
 
     /// Soft compaction builders call this at bounded work intervals. Each
@@ -1835,6 +2306,7 @@ pub const ResourceManager = struct {
     pub fn yieldOptionalMaintenanceForForegroundQuery(self: *const ResourceManager) void {
         const deadline_ns = platform_time.monotonicNs() +| foreground_query_compaction_yield_max_ns;
         while (self.shouldDeferOptionalMaintenanceForForegroundTraffic()) {
+            if (self.physical_maintenance_stopping.load(.acquire)) return;
             if (platform_time.monotonicNs() >= deadline_ns) return;
             platform_time.yieldBriefly();
         }
@@ -2688,12 +3160,27 @@ pub const ResourceManager = struct {
         };
     }
 
+    /// Optional cache advice must not wait behind foreground accounting,
+    /// reclaim other owners, or race another builder across a soft limit.
+    pub fn tryReserveOptional(self: *ResourceManager, slice: Slice, bytes: u64) ?Reservation {
+        if (bytes == 0 or !self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        const state = &self.slices[sliceIndex(slice)];
+        if (pressureFor(state.budget, state.used_bytes +| bytes) != .normal or
+            pressureFor(self.memory.budget, self.memory.used_bytes +| bytes) != .normal) return null;
+        return self.reserveOnceLocked(slice, bytes) catch null;
+    }
+
     fn reserveOnce(self: *ResourceManager, slice: Slice, bytes: u64) !Reservation {
         if (bytes == 0) return .{ .manager = self, .identity = 0, .slice = slice, .bytes = 0 };
 
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
 
+        return self.reserveOnceLocked(slice, bytes);
+    }
+
+    fn reserveOnceLocked(self: *ResourceManager, slice: Slice, bytes: u64) !Reservation {
         const idx = sliceIndex(slice);
         const state = &self.slices[idx];
         const next = std.math.add(u64, state.used_bytes, bytes) catch {
@@ -3344,7 +3831,9 @@ pub const ResourceManager = struct {
         self.pressure_change.advance();
     }
 
-    fn adjustUsageOnce(self: *ResourceManager, slice: Slice, current: *u64, next: u64) !void {
+    /// A speculative cache fill must not evict other users or invoke a
+    /// reclaim callback while its accounting lock is held.
+    pub fn adjustUsageOnce(self: *ResourceManager, slice: Slice, current: *u64, next: u64) !void {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         try self.reconcileUsageLocked(slice, @intFromPtr(current), current.*, next, true);
@@ -5609,6 +6098,41 @@ test "foreground traffic defers optional maintenance through bounded quiet windo
     try std.testing.expect(manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
     manager.foreground_write_quiet_until_ns.store(0, .release);
     try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+}
+
+test "resource manager quiet deadlines follow the supplied awake clock" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Clock = struct {
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            const ns: *const u64 = @ptrCast(@alignCast(context.?));
+            return .fromNanoseconds(ns.*);
+        }
+    };
+    var now_ns: u64 = 1;
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    var manager = ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.quiet_window_io = .{ .vtable = &vtable, .userdata = &now_ns };
+
+    manager.beginForegroundQuery();
+    manager.beginLatencySensitiveDerivedReplay();
+    var write = manager.beginForegroundWrite();
+    write.release();
+    manager.finishForegroundQuery();
+    manager.finishLatencySensitiveDerivedReplay();
+    now_ns = foreground_write_maintenance_quiet_ns;
+    try std.testing.expect(manager.shouldDeferPostingRefreshForForegroundWrites());
+    now_ns += 1;
+    try std.testing.expect(!manager.shouldDeferPostingRefreshForForegroundWrites());
+    try std.testing.expect(manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+    try std.testing.expectEqual(ResourceManager.MaintenancePressure.query_quiet, manager.maintenancePressure());
+    now_ns = 1 + foreground_query_maintenance_quiet_ns;
+    try std.testing.expect(!manager.shouldDeferOptionalMaintenanceForForegroundTraffic());
+    try std.testing.expect(manager.shouldDeferSoftCompactionForDerivedReplay());
+    now_ns = 1 + dense_replay_soft_compaction_quiet_ns;
+    try std.testing.expect(!manager.shouldDeferSoftCompactionForDerivedReplay());
 }
 
 test "resource manager background deferral follows slice policy" {

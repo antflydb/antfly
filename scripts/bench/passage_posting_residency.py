@@ -43,7 +43,7 @@ PHASES = ("passage_page_eviction ", "passage_page_open ", "passage_page_io ")
 LOW_BIT = bytes(i & 1 for i in range(256))
 
 
-def page_ranges(file, size, page):
+def posting_index(file, size):
     footer = os.pread(file.fileno(), FOOTER.size, size - FOOTER.size)
     start, count, checksum, version, flags, footer_crc, magic = FOOTER.unpack(footer)
     if (
@@ -57,6 +57,11 @@ def page_ranges(file, size, page):
     index = os.pread(file.fileno(), count * ENTRY.size, start)
     if len(index) != count * ENTRY.size or zlib.crc32(index) != checksum:
         raise ValueError("invalid posting index")
+    return start, index
+
+
+def page_ranges(file, size, page):
+    start, index = posting_index(file, size)
     owners = [None] * ((size + page - 1) // page)
 
     def mark(begin, end, kind):

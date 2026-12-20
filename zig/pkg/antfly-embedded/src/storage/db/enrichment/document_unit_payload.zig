@@ -313,7 +313,8 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const format: documents.tabular.TextFormat = if (unit.ocr_used) .ocr_markup else .plain;
+    const transcription = unit.ocr_used and !std.mem.startsWith(u8, unit.method, "visual_");
+    const format: documents.tabular.TextFormat = if (transcription) .ocr_markup else .plain;
     var structure = try format.structure(scratch, unit.text);
     if (unit.tables_json != null) {
         if (unit.extraction_warning) |warnings| {
@@ -328,7 +329,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
         const bytes = std.mem.trim(u8, raw, " \r\n\t");
         if (bytes.len == 0 or bytes[0] != '[' or !try std.json.validate(scratch, bytes)) return error.InvalidDocumentExtractionManifest;
         break :native .{ .native = bytes };
-    } else if (unit.ocr_used)
+    } else if (transcription)
         .{ .transcription = structure.tables }
     else
         .absent;
@@ -405,6 +406,7 @@ pub fn encodeWithTransitionAlloc(alloc: Allocator, doc_key: []const u8, artifact
             .ocr_trigger_reasons = unit.ocr_trigger_reasons,
             .ocr_embedded_quality = unit.ocr_embedded_quality,
             .quality = quality,
+            .tasks = extraction.pageTasks(unit),
             .ocr_output_quality = unit.ocr_output_quality,
             .ocr_recovery = unit.ocr_recovery,
             .ocr_confidence = unit.ocr_confidence,

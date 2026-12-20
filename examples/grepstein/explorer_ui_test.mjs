@@ -576,3 +576,45 @@ test("release partitions render a bounded page with navigable checksums", async 
   prev.onclick();
   assert.match(text(rows()[0]),/digest50/);
 });
+
+test("generated captions identify the source page and stay out of quotation workflows",async()=>{
+  const doc=hit("Photograph",[{page_number:2,method:"visual_page_description"}],{page_start:10});
+  doc._source.version="pinned";
+  let copied;
+  const f=fixture(async()=>reply({collection:{id:"visual",profile:"captions"},hits:[doc]}),
+    {grepsteinPlatform:"https://platform.grepstein.io",navigator:{clipboard:{writeText(value){copied=value;}}}});
+  await flush();
+  await f.submit();
+  assert.match(text(f.results),/AI-generated description/);
+  await named(f.results,"Copy for agent").onclick();
+  assert.match(copied,/"generated": true/);
+  assert.match(copied,/version=pinned#page=11/);
+  assert.match(copied,/visual_page_description/);
+});
+
+test("combined results group both citations without changing generated labels", async () => {
+  const literal = hit("PDF", [{page_number:2,method:"native"}], {page_start:11});
+  const visual = hit("PDF", [{page_number:2,method:"visual_description"}], {page_start:11});
+  const f = fixture(async () => reply({responses:[
+    {collection:{id:"pdf",profile:"pdf",label:"Text"},hits:{hits:[literal]}},
+    {collection:{id:"visual",profile:"captions",label:"Photos"},hits:{hits:[visual]}}
+  ],pages:[{page:12,evidence:[{collection:"pdf",hit:0,match:0},{collection:"visual",hit:0,match:0}]}]}));
+  await flush();
+  await f.submit();
+  const section = f.ids.get("#results").children.find(x => x.tagName === "section");
+  assert.equal(section.children[0].textContent, "Page 12");
+  const cards = section.children.filter(x => x.tagName === "article");
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards.map(c => descendants(c).some(x => x.textContent.includes("AI-generated"))), [false,true]);
+});
+
+test("coverage warnings survive empty results and identify retained PDF text", async () => {
+  let hits = [];
+  const f = fixture(async () => reply({responses: [{collection: collections[0], observed_coverage: "partial", hits: {hits}}]}));
+  await flush();
+  await f.submit();
+  assert.match(f.ids.get("#status").textContent, /Some PDF text is missing/);
+  hits = [hit("Photo", [{page_number: 1, extraction_status: "failed_ocr", method:"pdf_text"}])];
+  await f.submit();
+  assert.ok(descendants(f.ids.get("#results")).some(x => x.textContent.includes("Some text could not be transcribed")));
+});

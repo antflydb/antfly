@@ -7909,6 +7909,14 @@ pub const HostedProvisionedTableReadSource = struct {
         if (try self.catalog.restorePlanForGroup(table_name, group_id)) |plan| scoped_opts.restore_staging_plan_id = plan;
         const initial = lookupViaRoute(self, alloc, route, group_id, table_name, key, scoped_opts, consistency) catch |err| switch (err) {
             error.AuthoritativeLookupMissing => return null,
+            // A metadata ingress may still prefer the previous leader.
+            // Only opt-in idempotent reads can try another active replica.
+            // Keep the same catalog cut, proof, deadline and consistency.
+            error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
+                if (!opts.retry_remote_read_index or consistency != .read_index or route != .remote) return err;
+                try checkLookupOptionsActive(scoped_opts);
+                return lookupAcrossActivePlacements(self, alloc, group_id, table_name, key, scoped_opts, consistency, route);
+            },
             else => return err,
         };
         if (initial) |result| return result;
@@ -8093,6 +8101,11 @@ pub const HostedProvisionedTableReadSource = struct {
             } else |err| switch (err) {
                 error.AuthoritativeLookupMissing => return null,
                 error.UnexpectedHttpStatus => continue,
+                error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
+                    if (!opts.retry_remote_read_index or consistency != .read_index) return err;
+                    try checkLookupOptionsActive(opts);
+                    continue;
+                },
                 else => return err,
             }
         }
@@ -17848,7 +17861,7 @@ fn scanRemoteToSink(
         &request_cancellation
     else
         null;
-    const streamed = streaming_client.fetchGroupScanStream(
+    const streamed = streaming_client.fetchGroupScanStreamWithPolicy(
         base_uri,
         group_id,
         table_name,
@@ -17856,6 +17869,7 @@ fn scanRemoteToSink(
         timeout_ms,
         cancellation,
         stream_adapter.writer(),
+        opts,
     ) catch |err| switch (err) {
         error.Timeout => return error.DeadlineExceeded,
         error.Cancelled => return error.Canceled,
@@ -17865,7 +17879,7 @@ fn scanRemoteToSink(
     // Metadata workers can use an executor without response streaming. A
     // bounded value-free census is still one request over one owner snapshot;
     // never paginate ordinary document reads to emulate that snapshot.
-    if (opts.privacy_status and opts.limit > 0 and opts.limit <= 100) {
+    if (opts.row_policy_principal_proof.len == 0 and opts.privacy_status and opts.limit > 0 and opts.limit <= 100) {
         var response = try streaming_client.fetchGroupScanControlled(base_uri, group_id, table_name, stream_body, timeout_ms, cancellation);
         defer response.deinit(alloc);
         _ = try scanRemainingTimeoutMs(opts);
@@ -20082,6 +20096,7 @@ fn consumerTests() type {
                 reads: usize = 0,
                 failure: ?anyerror = null,
                 remote: bool = false,
+                unavailable: usize = 0,
                 acknowledge: bool = true,
                 absence: []const u8 = "1",
                 status: u16 = 404,
@@ -20149,6 +20164,7 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (!self.remote) return error.UnexpectedReplicaRead;
                     self.reads += 1;
+                    if (self.reads <= self.unavailable) return error.ConnectionRefused;
                     const headers = try alloc.alloc(http_common.Header, 2);
                     headers[0] = .{ .name = try alloc.dupe(u8, metadata_api.catalog_route_fence_ack_header), .value = try alloc.dupe(u8, if (self.acknowledge) "1" else "") };
                     headers[1] = .{ .name = try alloc.dupe(u8, metadata_api.read_index_absence_header), .value = try alloc.dupe(u8, self.absence) };
@@ -20265,6 +20281,24 @@ fn consumerTests() type {
             fixture.reads = 0;
             try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", .{}, .read_index)) == null);
             try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+            // A transport failure must not become absence. Only an opt-in
+            // read can reach the next voter, which still needs a valid ACK.
+            fixture.unavailable = 1;
+            fixture.reads = 0;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", .{}, .read_index));
+            try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+            const retry: db_mod.types.LookupOptions = .{ .retry_remote_read_index = true };
+            fixture.reads = 0;
+            try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            fixture.absence = "";
+            fixture.reads = 0;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+            fixture.absence = "1";
+            fixture.unavailable = 2;
+            fixture.reads = 0;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+            fixture.unavailable = 0;
             hosted.router = router;
 
             // A raw client must not accept even valid headers for a stale
@@ -22598,6 +22632,8 @@ fn consumerTests() type {
                 .route_reason = "exact_storage_work_lower",
                 .route_estimated_exact_storage_bytes = 123,
                 .route_estimated_hbc_storage_bytes = 456,
+                .hbc_native_leaf_scan_hits = 13,
+                .hbc_native_directory_reuses = 11,
                 .exact_candidate_count = 17,
                 .exact_batch_count = 2,
                 .exact_raw_batch_reads = 2,
@@ -22616,10 +22652,13 @@ fn consumerTests() type {
                 .hbc_rerank_admission_wait_ns = 91,
                 .hbc_admission_peak_reserved_bytes = 80,
                 .hbc_admission_reservations = 2,
+                .hbc_timed_scan_yields = 1,
                 .hbc_admission_fallback_leaves = 1,
                 .hbc_leaf_scan_bytes = 64,
             });
             try std.testing.expectEqualStrings("exact_native_filter", public.search_route);
+            try std.testing.expectEqual(13, public.hbc_native_leaf_scan_hits);
+            try std.testing.expectEqual(11, public.hbc_native_directory_reuses);
             try std.testing.expectEqual(@as(u64, 123), public.route_estimated_exact_storage_bytes);
             try std.testing.expectEqual(@as(u64, 456), public.route_estimated_hbc_storage_bytes);
             try std.testing.expectEqual(@as(u64, 17), public.exact_candidate_count);
@@ -22640,6 +22679,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u64, 91), public.hbc_rerank_admission_wait_ns);
             try std.testing.expectEqual(@as(u64, 80), public.hbc_admission_peak_reserved_bytes);
             try std.testing.expectEqual(@as(u64, 2), public.hbc_admission_reservations);
+            try std.testing.expectEqual(@as(u64, 1), public.hbc_timed_scan_yields);
             try std.testing.expectEqual(@as(u64, 1), public.hbc_admission_fallback_leaves);
             try std.testing.expectEqual(@as(u64, 64), public.hbc_leaf_scan_bytes);
         }

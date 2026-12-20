@@ -37,6 +37,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 /// V3 inventories too, without inventing provenance for those images. V1/V2/V4
 /// were development formats. V0.2.0 backups lack a manifest and use repair.
 pub const format_version: u32 = 6;
+const protected_format_version: u32 = 7;
 pub const manifest_file_name = "native-generation.json";
 const indexes_directory_name = "indexes";
 const applied_checkpoint_file_name = "derived_apply.checkpoint";
@@ -90,6 +91,20 @@ pub const Primary = struct {
     /// Present on new captures; released images without this evidence remain
     /// restorable but cannot authenticate physical schema-owner root adoption.
     origin: ?Origin = null,
+    /// Protected cohort images require a decoder that carries the program
+    /// commitment into restore staging. Older native readers reject v7.
+    row_policy_digest: ?[32]u8 = null,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!(comptime std.mem.eql(u8, field, "row_policy_digest")) or self.row_policy_digest != null) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 pub const ArtifactRole = enum {
@@ -856,7 +871,7 @@ fn writeManifestFromArtifacts(
         };
     }
     const manifest = Manifest{
-        .format_version = format_version,
+        .format_version = if (primary.row_policy_digest != null) protected_format_version else format_version,
         .capture_target_sequence = capture_target_sequence,
         .artifacts = manifest_artifacts,
         .projections = projections,
@@ -969,14 +984,16 @@ pub fn parseManifestBytes(alloc: Allocator, raw: []const u8) !LoadedManifest {
     var loaded = LoadedManifest{ .alloc = alloc, .parsed = parsed };
     errdefer loaded.deinit();
     const manifest = loaded.value();
-    if ((manifest.format_version != format_version and manifest.format_version != 5 and manifest.format_version != 3) or
+    const protected = manifest.format_version == protected_format_version;
+    if (protected != (manifest.primary.row_policy_digest != null) or
+        (!protected and manifest.format_version != format_version and manifest.format_version != 5 and manifest.format_version != 3) or
         manifest.artifacts.len == 0 or
         manifest.artifacts.len > max_artifacts)
     {
         return error.InvalidNativeBackupManifest;
     }
     try validateProjectionInventory(manifest.capture_target_sequence, manifest.projections);
-    if (manifest.format_version != format_version and manifest.primary.origin != null)
+    if (!protected and manifest.format_version != format_version and manifest.primary.origin != null)
         return error.InvalidNativeBackupManifest;
     try validatePrimary(manifest.primary);
 

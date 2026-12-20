@@ -2564,6 +2564,9 @@ pub const ProjectionReadRequest = struct {
 };
 
 pub const ExactReadRequest = struct {
+    // Bulk replay, split construction and checkpoint reads bypass admission.
+    serving: bool = false,
+    cached: bool = false,
     located: LocatedValue,
     scratch: []u8,
     /// Caller destination identity, carried with the request when I/O is sorted.
@@ -2703,10 +2706,17 @@ pub const Opened = struct {
     /// index pages are known to be hot. WAL successors already own this exact
     /// catalog. A checkpoint can reuse unchanged blocks without faulting them.
     pub fn prepareSourceSegmentCatalog(self: *Opened, previous: ?*const Opened) !void {
+        return self.prepareSourceCatalogWithBase(previous, false);
+    }
+
+    /// New source digests usually miss every segment. A base-only catalog
+    /// can reject these probes too. Seed it while its index is hot so delta
+    /// successors can copy the filter instead of inheriting unknown blocks.
+    pub fn prepareSourceCatalogWithBase(self: *Opened, previous: ?*const Opened, include_base: bool) !void {
         if (self.shared_catalog != null) return;
         try self.shareSegmentCatalog();
         const manifest = self.store.manifest orelse return;
-        if (self.readers.len <= manifest.shard_count) return;
+        if (self.readers.len == 0 or (!include_base and self.readers.len <= manifest.shard_count)) return;
         const Reuse = struct {
             before: ?*const Opened,
             after: *const Opened,
@@ -4463,11 +4473,43 @@ pub const Opened = struct {
         };
     }
 
+    // Share the existing reclaimed page budget. Cache only authenticated
+    // bytes, never a logical document, version, or pointer into a retired file.
+    fn mappedExact(self: *const Opened, request: *ExactReadRequest) !vector_block.Value {
+        const block = request.located.block;
+        const loc = block.location;
+        if (!request.serving or loc.residual_len != 0 or loc.vector_len > request.scratch.len or
+            loc.vector_len > resource_manager_mod.ProjectionPageCache.page_size)
+            return self.viewExact(request.located);
+        const cache = self.resource_manager.?.exactPayloadCache() orelse return self.viewExact(request.located);
+        const owner = block.owner orelse self;
+        _ = try owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id);
+        const file = owner.blocks[block.reader_index];
+        const size = file.bytes().len;
+        if (loc.vector_offset > size or loc.vector_len > size - loc.vector_offset or loc.residual_offset > size)
+            return error.CorruptedVectorBlock;
+        const out = request.scratch[0..loc.vector_len];
+        switch (cache.copyExact(file.shared.identity, loc.vector_offset, out)) {
+            .hit => {
+                const value = try loc.valueFromPayload(out, &.{});
+                request.cached = true;
+                return value;
+            },
+            .miss => return self.viewExact(request.located),
+            .admit => {
+                const value = try self.viewExact(request.located);
+                cache.putExact(file.shared.identity, loc.vector_offset, value.bytes);
+                return value;
+            },
+        }
+    }
+
     fn runExactRead(self: *const Opened, request: *ExactReadRequest) std.Io.Cancelable!void {
         request.value = null;
         request.err = null;
+        request.cached = false;
         if (self.exactMappedEnabled(request.located)) {
-            request.value = self.viewExact(request.located) catch |err| {
+            request.value = self.mappedExact(request) catch |err| {
                 request.err = err;
                 return;
             };
@@ -4517,9 +4559,8 @@ pub const Opened = struct {
 
     fn adviseMappedFloat32Reads(self: *const Opened, requests: anytype) void {
         if (comptime builtin.os.tag != .linux) return;
-        const page_size = std.heap.pageSize();
-        var pending: ?ExactAdviceExtent = null;
-        defer if (pending) |extent| extent.submit();
+        var advice: ExactPayloadAdvice = .init();
+        defer advice.flush();
         for (requests) |*request| {
             if (request.located != .block or request.located.block.location.encoding != .float32) continue;
             const block = request.located.block;
@@ -4528,13 +4569,7 @@ pub const Opened = struct {
             const retained = owner.blocks[block.reader_index];
             if (retained.shared.payload != .mapped) continue;
             const mapping = retained.shared.payload.mapped.bytes;
-            const range = exactReadAdviceRange(mapping.len, block.location.vector_offset, block.location.vector_len, page_size) orelse continue;
-            const next: ExactAdviceExtent = .{ .base = mapping.ptr, .start = range.start, .end = @min(mapping.len, std.mem.alignForward(usize, range.end, page_size)) };
-            if (pending) |*extent| {
-                if (extent.merge(next)) continue;
-                extent.submit();
-            }
-            pending = next;
+            advice.add(mapping, block.location.vector_offset, block.location.vector_len);
         }
     }
 
@@ -4579,6 +4614,10 @@ pub const Opened = struct {
             .wal => {},
             .block => |block| {
                 if (self.exactMappedEnabled(request.located)) {
+                    if (request.cached) {
+                        stats.cache_hits += 1;
+                        continue;
+                    }
                     // Mapped accesses can fault. These count requested views,
                     // not resident-cache hits or measured device I/O.
                     if (profile_reads) {
@@ -4734,7 +4773,7 @@ pub const MappedPayloadWindow = struct {
         return start + next.count;
     }
 
-    fn plan(self: *@This(), remaining: usize, now: u64) struct { count: usize, advise: bool } {
+    pub fn plan(self: *@This(), remaining: usize, now: u64) struct { count: usize, advise: bool } {
         const cold = self.advised_windows > 0 or (self.last_count != 0 and
             adaptiveReadWorkers(remaining, (now -| self.last_start_ns) / self.last_count) > 1);
         const count = @min(remaining, if (self.last_count == 0) @as(usize, 2) else 16);
@@ -4812,6 +4851,36 @@ test "retained split matrix native lookup benchmark activates advice after a war
     try std.testing.expectEqual(@as(usize, 14), state.plan(14, 164_100).count);
     try std.testing.expectEqual(@as(usize, 3), state.advised_windows);
 }
+
+/// Shared by the native loader and the cold-payload diagnostic. All
+/// mappings must stay pinned through flush. Hints never bridge a page gap.
+pub const ExactPayloadAdvice = struct {
+    pending: ?ExactAdviceExtent = null,
+    page_size: usize,
+
+    pub fn init() @This() {
+        return .{ .page_size = std.heap.pageSize() };
+    }
+
+    pub fn add(self: *@This(), mapping: []const u8, offset: usize, len: usize) void {
+        const range = exactReadAdviceRange(mapping.len, offset, len, self.page_size) orelse return;
+        const next: ExactAdviceExtent = .{
+            .base = mapping.ptr,
+            .start = range.start,
+            .end = @min(mapping.len, std.mem.alignForward(usize, range.end, self.page_size)),
+        };
+        if (self.pending) |*extent| {
+            if (extent.merge(next)) return;
+            extent.submit();
+        }
+        self.pending = next;
+    }
+
+    pub fn flush(self: *@This()) void {
+        if (self.pending) |extent| extent.submit();
+        self.pending = null;
+    }
+};
 
 const ExactAdviceExtent = struct {
     base: [*]const u8,
@@ -5241,10 +5310,15 @@ fn adaptiveReadWorkers(remaining: usize, per_read_ns: u64) usize {
 
 // Time every completed window: two resident reads can precede page faults
 // elsewhere in a physically ordered batch. Keep the hot path amortized.
-fn adaptiveReadPrefix(context: anytype, requests: anytype, comptime run: anytype, comptime now: anytype, stats: ?*ReadDispatchStats) !usize {
+fn adaptiveReadPrefix(context: anytype, requests: anytype, comptime run: anytype, comptime now: anytype, stats: ?*ReadDispatchStats, manager: ?*resource_manager_mod.ResourceManager, io: ?std.Io) !usize {
     var completed: usize = 0;
     var window: usize = 2;
     while (completed < requests.len) {
+        // Rejoin the lane between windows so warm prefixes cannot starve
+        // queued readers. Exclude admission waits from the cold-read probe.
+        const Budget = resource_manager_mod.StorageIo;
+        var permit = try Budget.acquireFor(manager, Budget.current, io);
+        defer permit.release();
         const end = @min(requests.len, completed + window);
         const start = now(context);
         for (requests[completed..end]) |*request| try run(context, request);
@@ -5265,6 +5339,51 @@ fn readWindowClock(_: anytype) u64 {
     return @import("antfly_platform").time.monotonicNs();
 }
 
+// A device can deliver a burst of cheap reads between stalls. Give
+// interactive work a short head start after a slow replay read. Never
+// carry delay across batches or charge time spent awaiting a permit.
+const ReplayPace = struct {
+    until: u64 = 0,
+    remaining: u8 = 12,
+
+    fn observe(self: *@This(), before: u64, after: u64) void {
+        if (after -| before >= 2 * std.time.ns_per_ms)
+            self.until = after +| 100 * std.time.ns_per_ms;
+    }
+
+    fn take(self: *@This(), now: u64, active: bool) bool {
+        if (!active or now >= self.until or self.remaining == 0) return false;
+        self.remaining -= 1;
+        return true;
+    }
+
+    fn yield(self: *@This(), manager: *resource_manager_mod.ResourceManager, io: std.Io) std.Io.Cancelable!void {
+        if (self.until == 0 or self.remaining == 0 or manager.physical_maintenance_stopping.load(.acquire)) return;
+        const now = readWindowClock({});
+        if (!self.take(now, manager.foreground_query_sessions.load(.acquire) != 0)) return;
+        try io.sleep(.fromMilliseconds(8), .awake);
+        const next = &manager.storage_io.next_pace_report_ns;
+        const previous = next.load(.monotonic);
+        if (now >= previous and next.cmpxchgStrong(previous, now +| std.time.ns_per_s, .monotonic, .monotonic) == null and !builtin.is_test)
+            std.log.info("dense replay paced delay_ms=8 at_ns={}", .{now});
+    }
+};
+
+test "storage.vector_block_store replay helper pace expires and caps delay under continuous pressure" {
+    var pace: ReplayPace = .{};
+    const ms = std.time.ns_per_ms;
+    pace.observe(0, ms);
+    try std.testing.expect(!pace.take(ms, true));
+    pace.observe(ms, 3 * ms);
+    try std.testing.expect(!pace.take(4 * ms, false));
+    try std.testing.expect(!pace.take(103 * ms, true));
+    for (0..20) |i| {
+        const t = (110 + 10 * i) * ms;
+        pace.observe(t, t + 3 * ms);
+        try std.testing.expectEqual(i < 12, pace.take(t + 4 * ms, true));
+    }
+}
+
 fn runPositionalReadBatchProfiled(
     comptime Request: type,
     context: anytype,
@@ -5279,13 +5398,19 @@ fn runPositionalReadBatchProfiled(
         p.batches += @intFromBool(requests.len != 0);
         p.requests += requests.len;
     }
+    const IoBudget = resource_manager_mod.StorageIo;
+    const io_class = IoBudget.current;
     const selected_io = if (resource_manager) |manager| (if (manager.dense_read_inline) null else maybe_io) else maybe_io;
     const io = selected_io orelse {
         const start = if (stats != null) time.monotonicNs() else 0;
         defer if (stats) |p| {
             p.caller_ns += time.monotonicNs() - start;
         };
-        for (requests) |*request| try run(context, request);
+        for (requests) |*request| {
+            var permit = try IoBudget.acquireFor(resource_manager, io_class, maybe_io);
+            defer permit.release();
+            try run(context, request);
+        }
         return;
     };
     if (requests.len < 2) {
@@ -5293,7 +5418,11 @@ fn runPositionalReadBatchProfiled(
         defer if (stats) |p| {
             p.caller_ns += time.monotonicNs() - start;
         };
-        for (requests) |*request| try run(context, request);
+        for (requests) |*request| {
+            var permit = try IoBudget.acquireFor(resource_manager, io_class, maybe_io);
+            defer permit.release();
+            try run(context, request);
+        }
         return;
     }
 
@@ -5301,10 +5430,7 @@ fn runPositionalReadBatchProfiled(
         m.dense_read_adaptive orelse (Request == ExactReadRequest and context.adaptiveMappedExactReads(requests))
     else
         false;
-    const completed = if (adaptive)
-        try adaptiveReadPrefix(context, requests, run, readWindowClock, stats)
-    else
-        0;
+    const completed = if (adaptive) try adaptiveReadPrefix(context, requests, run, readWindowClock, stats, resource_manager, maybe_io) else 0;
     if (adaptive) {
         if (completed == requests.len) {
             if (stats) |p| p.adaptive_inline_batches += 1;
@@ -5321,6 +5447,10 @@ fn runPositionalReadBatchProfiled(
         requests: []Request,
         next: std.atomic.Value(usize) = .init(0),
         manager: ?*resource_manager_mod.ResourceManager,
+        class: IoBudget.Class,
+        control: IoBudget.Request,
+        helper_canceled: std.atomic.Value(bool) = .init(false),
+        wait_io: std.Io,
         profiled: bool,
         cold_mapped: bool,
         worker_wall_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -5333,31 +5463,54 @@ fn runPositionalReadBatchProfiled(
             defer if (work.profiled) {
                 _ = work.worker_wall_ns.fetchAdd(time.monotonicNs() - start, .monotonic);
             };
-            try work.drain();
+            // Group workers may finish with error.Canceled independently
+            // of their parent. A claimed slot is not proof of a completed read.
+            work.drain(true) catch {
+                work.helper_canceled.store(true, .release);
+                return error.Canceled;
+            };
         }
 
-        fn drain(work: *@This()) std.Io.Cancelable!void {
+        fn drain(work: *@This(), comptime helper: bool) std.Io.Cancelable!void {
+            const paced = !helper and work.class == .replay and work.manager != null and
+                work.manager.?.storage_io.enabled and work.manager.?.storage_io.query_scoped_helpers and work.manager.?.storage_io.pace_cold_replay;
+            var pace: ReplayPace = .{};
+            const optional = helper and work.class == .replay and work.manager != null and work.manager.?.storage_io.enabled;
             while (true) {
+                // An optional replay helper may exit at any boundary. Acquire
+                // before claiming a request so the caller can drain every
+                // remaining item when a foreground search arrives.
+                var permit: IoBudget.Lease = .{};
+                if (optional) permit = work.manager.?.tryReplayHelper() orelse return;
+                defer permit.release();
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
+                if (paced) try pace.yield(work.manager.?, work.wait_io);
+                if (!optional) permit = try IoBudget.acquireControlled(work.manager, work.class, work.wait_io, work.control);
                 if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
                     // Only hint after real reads crossed the adaptive latency
                     // threshold. Hot batches finish inline without system calls.
                     if (work.cold_mapped and index % 16 == 0)
                         work.context.adviseColdExactReads(work.requests[index..][0..@min(16, work.requests.len - index)]);
                 }
+                const before = if (paced) readWindowClock({}) else 0;
                 try run(work.context, &work.requests[index]);
+                if (paced) pace.observe(before, readWindowClock({}));
             }
         }
     };
-    var work: Work = .{ .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
+    var work: Work = .{ .control = IoBudget.request, .class = io_class, .wait_io = io, .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
     var group = std.Io.Group.init;
     // Drain all tasks even if the caller is cancelled while doing its share:
     // request buffers and the stack-owned queue must never escape this call.
     defer group.cancel(io);
     const dispatch_start = if (stats != null) time.monotonicNs() else 0;
     const ceiling: usize = if (resource_manager) |m| (if (m.dense_read_single_helper and !adaptive) 2 else Opened.positional_read_wave) else Opened.positional_read_wave;
-    const workers = @min(requests.len - completed, ceiling);
+    const lane_limit = if (requests.len - completed > 1 and io_class == .replay and resource_manager != null)
+        resource_manager.?.replayParallelism()
+    else
+        std.math.maxInt(usize);
+    const workers = @min(requests.len - completed, ceiling, lane_limit);
     for (1..workers) |_| {
         if (resource_manager) |manager| if (!manager.tryAcquireDenseReadTask()) {
             if (stats) |p| p.denied += 1;
@@ -5372,10 +5525,11 @@ fn runPositionalReadBatchProfiled(
     }
     const caller_start = if (stats != null) time.monotonicNs() else 0;
     if (stats) |p| p.dispatch_ns += caller_start - dispatch_start;
-    try work.drain();
+    try work.drain(false);
     const join_start = if (stats != null) time.monotonicNs() else 0;
     if (stats) |p| p.caller_ns += join_start - caller_start;
     try group.await(io);
+    if (work.helper_canceled.load(.acquire)) return error.Canceled;
     if (stats) |p| {
         p.join_ns += time.monotonicNs() - join_start;
         p.worker_wall_ns += work.worker_wall_ns.load(.monotonic);
@@ -5427,11 +5581,236 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expect(requests[0].err == null);
     try std.testing.expect(requests[0].value != null);
+    manager.dense_exact_cache_enabled = true;
+    manager.dense_projection_pages_enabled = false;
+    try std.testing.expect(manager.projectionPageCache() == null);
+    var scratch: [8]u8 align(4) = undefined;
+    requests[0].scratch = &scratch;
+    requests[0].serving = true;
+    for (0..2) |_| try std.testing.expectEqual(0, (try opened.readExactIntoBatch(null, &requests)).cache_hits);
+    requests[0].located.block.location.revision = 7;
+    const cached = try opened.readExactIntoBatch(null, &requests);
+    try std.testing.expectEqual(1, cached.cache_hits);
+    try std.testing.expectEqual(0, cached.dispatch.mapped_requests);
+    try std.testing.expectEqual(7, requests[0].value.?.revision);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 3 }, try requests[0].value.?.decodeExactInto(&decoded));
+    requests[0].located.block.location.vector_checksum ^= 1;
+    _ = try opened.readExactIntoBatch(null, &requests);
+    try std.testing.expectEqual(error.VectorBlockPayloadChecksumMismatch, requests[0].err.?);
+    requests[0].located = located;
+    requests[0].located.block.reader_generation += 1;
+    _ = try opened.readExactIntoBatch(null, &requests);
+    try std.testing.expect(requests[0].err != null and requests[0].value == null);
+    requests[0].located = located;
+    try std.testing.expect(resource_manager_mod.ProjectionPageCache.Cache.reclaim(manager.exactPayloadCache().?, std.math.maxInt(u64)) > 0);
+    try std.testing.expectEqual(0, (try opened.readExactIntoBatch(null, &requests)).cache_hits);
+    requests[0].scratch = &.{};
     manager.dense_exact_mapped = false;
     try std.testing.expect(!opened.adaptiveMappedExactReads(&mapped_pair));
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(error.BufferTooSmall, requests[0].err.?);
     try std.testing.expect(requests[0].value == null);
+}
+
+test "storage.vector_block_store replay helper scheduled device contention" {
+    if (comptime builtin.os.tag != .linux or builtin.single_threaded) return;
+    const perf = @import("dense_perf_experiments.zig");
+    if (!perf.enabled("ANTFLY_BENCH_REPLAY_DEVICE")) return;
+    const Device = @import("benchmark_device_io.zig").Device;
+    const Budget = resource_manager_mod.StorageIo;
+    const Runner = struct {
+        const Request = struct { page: usize, ok: bool = false };
+        file: std.Io.File,
+        io: std.Io,
+        manager: *resource_manager_mod.ResourceManager,
+        start: u64,
+        replay_ns: u64 = 0,
+        helpers: u64 = 0,
+        progress: std.atomic.Value(usize) = .init(0),
+        latencies: [8]u64 = @splat(0),
+        ends: [8]u64 = @splat(0),
+
+        fn read(self: *@This(), req: *Request) std.Io.Cancelable!void {
+            var buf: [4096]u8 = undefined;
+            const size = self.file.readPositionalAll(self.io, &buf, req.page * 4096) catch return error.Canceled;
+            req.ok = !req.ok and size == buf.len and std.mem.readInt(u64, buf[0..8], .little) == req.page;
+            if (req.page >= 512) _ = self.progress.fetchAdd(1, .monotonic);
+        }
+
+        fn replay(self: *@This()) void {
+            Budget.current = .replay;
+            for (0..64) |batch| {
+                var items: [32]Request = undefined;
+                for (&items, 0..) |*item, i| item.* = .{ .page = 512 + ((batch * 32 + i) * 709) % 2048 };
+                var stats: ReadDispatchStats = .{};
+                runPositionalReadBatchProfiled(Request, self, self.io, &items, read, self.manager, &stats) catch return;
+                for (items) |item| if (!item.ok) return;
+                self.helpers += stats.helpers;
+            }
+            self.replay_ns = readWindowClock({}) - self.start;
+        }
+
+        fn query(self: *@This(), id: usize) void {
+            const due = self.start + id * 500 * std.time.ns_per_ms;
+            const delay = due -| readWindowClock({});
+            if (delay != 0) self.io.sleep(.fromNanoseconds(@intCast(delay)), .awake) catch return;
+            self.manager.beginForegroundQuery();
+            defer self.manager.finishForegroundQuery();
+            for (0..64) |i| {
+                var item: Request = .{ .page = ((id * 64 + i) * 173) % 512 };
+                {
+                    var permit = Budget.acquireFor(self.manager, .interactive, self.io) catch return;
+                    defer permit.release();
+                    read(self, &item) catch return;
+                    if (!item.ok) return;
+                }
+                // Fixed work outside the permit models inter-leaf processing.
+                if (i != 63) self.io.sleep(.fromMilliseconds(1), .awake) catch return;
+            }
+            const end = readWindowClock({});
+            self.ends[id] = end - self.start;
+            self.latencies[id] = end - due;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pool = std.Io.Threaded.init(std.heap.smp_allocator, .{ .concurrent_limit = .limited(8) });
+    defer pool.deinit();
+    const io = pool.io();
+    const file = try tmp.dir.createFile(io, "pages", .{ .read = true });
+    defer file.close(io);
+    var page: [4096]u8 = @splat(19);
+    for (0..2560) |i| {
+        std.mem.writeInt(u64, page[0..8], i, .little);
+        try file.writeStreamingAll(io, &page);
+    }
+    try file.sync(io);
+    for ([_]usize{ std.os.linux.POSIX_FADV.RANDOM, std.os.linux.POSIX_FADV.DONTNEED }) |hint|
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, @intCast(hint)));
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_read_extra_task_limit = 8 });
+    defer manager.deinit(std.heap.smp_allocator);
+    manager.dense_read_inline = false;
+    manager.dense_read_single_helper = false;
+    manager.dense_read_adaptive = false;
+    const active = perf.enabled("ANTFLY_BENCH_WITH_REPLAY");
+    const baseline = try Device.sample() orelse return error.MissingBenchmarkDevice;
+    var run: Runner = .{ .io = io, .manager = &manager, .file = file, .start = readWindowClock({}) };
+    var progress: usize = 0;
+    {
+        const worker = if (active) try std.Thread.spawn(.{}, Runner.replay, .{&run}) else null;
+        defer if (worker) |thread| thread.join();
+        var threads: [8]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, 0..) |*thread, id| {
+                thread.* = try std.Thread.spawn(.{}, Runner.query, .{ &run, id });
+                started += 1;
+            }
+        }
+        progress = run.progress.load(.monotonic);
+    }
+    const cost = try (try Device.sample() orelse return error.MissingBenchmarkDevice).difference(baseline);
+    try std.testing.expect(@reduce(.Min, @as(@Vector(8, u64), run.latencies)) > 0);
+    if (active) try std.testing.expect(run.replay_ns > 0 and run.progress.load(.monotonic) == 2048 and progress > 0);
+    try std.testing.expect(cost.bytes >= @as(u64, if (active) 2560 else 512) * 4096);
+    std.debug.print("\nreplay_wave active={} budget={} scoped={} observed={} paced={} latency_ns={any} wave_ns={} replay_ns={} pages_at_wave={} helpers={} reads={} bytes={}\n", .{
+        active,        manager.storage_io.enabled,                    manager.storage_io.query_scoped_helpers, manager.storage_io.next_query_report_ns != 0, manager.storage_io.next_pace_report_ns.load(.monotonic) != 0,
+        run.latencies, @reduce(.Max, @as(@Vector(8, u64), run.ends)), run.replay_ns,                           progress,                                     run.helpers,
+        cost.reads,    cost.bytes,
+    });
+}
+
+test "storage.vector_block_store replay helper yields after a foreground arrival" {
+    const Budget = resource_manager_mod.StorageIo;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    const lane = &manager.storage_io;
+    try std.testing.expectEqual(3, manager.replayParallelism());
+    var helper = manager.tryReplayHelper().?;
+    defer helper.release();
+    try std.testing.expectEqual(2, manager.replayParallelism());
+    var reader = try Budget.acquireFor(&manager, .interactive, null);
+    defer reader.release();
+    helper.release();
+    try std.testing.expectEqual(1, manager.replayParallelism());
+    try std.testing.expect(manager.tryReplayHelper() == null);
+    try std.testing.expect(!lane.readPressure());
+    var caller = try Budget.acquireFor(&manager, .replay, null);
+    defer caller.release();
+    reader.release();
+    var resumed = manager.tryReplayHelper().?;
+    defer resumed.release();
+    try std.testing.expectEqual(1, manager.replayParallelism());
+    try std.testing.expect(!lane.readPressure());
+}
+
+test "storage.vector_block_store replay helpers yield across physical read gaps until the final foreground exit" {
+    const Budget = resource_manager_mod.StorageIo;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    const lane = &manager.storage_io;
+    lane.enabled = true;
+    lane.query_scoped_helpers = false;
+    manager.beginForegroundQuery();
+    var reader = try Budget.acquireFor(&manager, .interactive, null);
+    try std.testing.expectEqual(1, manager.replayParallelism());
+    reader.release();
+    // Control admits both speculative workers in the gap.
+    try std.testing.expectEqual(3, manager.replayParallelism());
+    var existing = manager.tryReplayHelper().?;
+    lane.query_scoped_helpers = true;
+    manager.beginForegroundQuery();
+    existing.release();
+    try std.testing.expectEqual(1, manager.replayParallelism());
+    try std.testing.expect(lane.next_query_report_ns != 0);
+    manager.finishForegroundQuery();
+    try std.testing.expect(manager.tryReplayHelper() == null);
+    var replay = try Budget.acquireFor(&manager, .replay, null);
+    defer replay.release();
+    manager.finishForegroundQuery();
+    try std.testing.expectEqual(2, manager.replayParallelism());
+    var resumed = manager.tryReplayHelper().?;
+    defer resumed.release();
+}
+
+test "storage.vector_block_store replay helpers leave the foreground pool available while reads keep arriving" {
+    const Budget = resource_manager_mod.StorageIo;
+    const saved = Budget.current;
+    defer Budget.current = saved;
+    Budget.current = .replay;
+    var runtime = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(8) });
+    defer runtime.deinit();
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_read_extra_task_limit = 8 });
+    defer manager.deinit(std.testing.allocator);
+    manager.dense_read_inline = false;
+    manager.dense_read_single_helper = false;
+    manager.dense_read_adaptive = false;
+    const Runner = struct {
+        fn run(_: void, visits: *usize) std.Io.Cancelable!void {
+            visits.* += 1;
+        }
+    };
+    for (0..4) |phase| {
+        manager.storage_io.enabled = phase != 0;
+        manager.storage_io.query_scoped_helpers = phase == 3;
+        if (phase == 3) manager.beginForegroundQuery();
+        defer if (phase == 3) manager.finishForegroundQuery();
+        var reader = if (phase == 1) try Budget.acquireFor(&manager, .interactive, runtime.io()) else Budget.Lease{};
+        defer reader.release();
+        var requests: [257]usize = @splat(0);
+        var stats: ReadDispatchStats = .{};
+        try runPositionalReadBatchProfiled(usize, {}, runtime.io(), &requests, Runner.run, &manager, &stats);
+        for (requests) |visits| try std.testing.expectEqual(1, visits);
+        try std.testing.expectEqual(0, manager.denseReadTaskStats().active);
+        try std.testing.expectEqual(phase != 0, manager.storage_io.reported_replay_pressure);
+        switch (phase) {
+            0 => try std.testing.expect(stats.helpers > 2),
+            1, 3 => try std.testing.expectEqual(0, stats.helpers),
+            else => try std.testing.expect(stats.helpers > 0 and stats.helpers <= 2),
+        }
+    }
 }
 
 test "storage.vector_block_store read dispatch profiling preserves request ownership and inline policy" {
@@ -5460,6 +5839,44 @@ test "storage.vector_block_store read dispatch profiling preserves request owner
         if (manager.dense_read_single_helper) try std.testing.expect(stats.helpers <= 1);
         try std.testing.expectEqual(@as(u32, 0), manager.denseReadTaskStats().active);
     }
+}
+
+test "storage.vector_block_store bounded read workers process every request once or propagate helper-only cancellation" {
+    var runtime = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(1) });
+    defer runtime.deinit();
+    var manager = resource_manager_mod.ResourceManager.init(.{ .dense_read_extra_task_limit = 1 });
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    manager.dense_read_inline = false;
+    manager.dense_read_adaptive = false;
+    const Context = struct {
+        owner: std.Thread.Id,
+        canceled: std.atomic.Value(bool) = .init(false),
+        fn stop(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.owner == std.Thread.getCurrentId()) return false;
+            self.canceled.store(true, .release);
+            return true;
+        }
+        fn run(self: *@This(), value: *u8) std.Io.Cancelable!void {
+            const time = @import("antfly_platform").time;
+            const start = time.monotonicNs();
+            while (!self.canceled.load(.acquire)) {
+                if (time.monotonicNs() -| start > std.time.ns_per_s * 3) return error.Canceled;
+                time.yieldBriefly();
+            }
+            value.* = 1;
+        }
+    };
+    var ctx = Context{ .owner = std.Thread.getCurrentId() };
+    const Budget = resource_manager_mod.StorageIo;
+    const old = Budget.request;
+    defer Budget.request = old;
+    Budget.request = .{ .cancel = .{ .ptr = &ctx, .is_cancelled = Context.stop } };
+    var values: [32]u8 = @splat(0);
+    try std.testing.expectError(error.Canceled, runPositionalReadBatch(u8, &ctx, runtime.io(), &values, Context.run, &manager));
+    try std.testing.expect(ctx.canceled.load(.acquire));
+    try std.testing.expectEqual(0, manager.denseReadTaskStats().active);
 }
 
 test "storage.vector_block_store bounded read workers process every request once with unavailable lanes" {
@@ -9176,6 +9593,34 @@ test "storage.vector_block_store adaptive reads detect cold pages without evicti
     try std.testing.expectEqualSlices(u8, &bytes, serving.exclusiveMappedPages().?);
 }
 
+test "storage.vector_block_store adaptive reads detect cold pages and honor cancellation between windows" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn stop(ptr: *const anyopaque) bool {
+            const probe: *const @This() = @ptrCast(@alignCast(ptr));
+            return probe.calls >= 2;
+        }
+        fn read(probe: *@This(), _: *u8) !void {
+            probe.calls += 1;
+        }
+        fn now(_: *@This()) u64 {
+            return 0;
+        }
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    manager.storage_io.enabled = true;
+    const Budget = resource_manager_mod.StorageIo;
+    const saved = Budget.request;
+    defer Budget.request = saved;
+    var probe = Probe{};
+    Budget.request = .{ .cancel = .{ .ptr = &probe, .is_cancelled = Probe.stop } };
+    var requests: [64]u8 = undefined;
+    try std.testing.expectError(error.Canceled, adaptiveReadPrefix(&probe, requests[0..], Probe.read, Probe.now, null, &manager, std.testing.io));
+    try std.testing.expectEqual(2, probe.calls);
+    try std.testing.expectEqual(0, manager.storage_io.lanes[@backingInt(Budget.Class.interactive)].active);
+}
+
 test "storage.vector_block_store adaptive reads detect cold pages after a warm prefix" {
     const Clock = struct {
         ns: u64 = 0,
@@ -9193,12 +9638,12 @@ test "storage.vector_block_store adaptive reads detect cold pages after a warm p
     var costs: [128]u64 = @splat(100);
     costs[2] = std.time.ns_per_ms;
     var stats: ReadDispatchStats = .{};
-    const prefix = try adaptiveReadPrefix(&clock, costs[0..], Clock.read, Clock.now, &stats);
+    const prefix = try adaptiveReadPrefix(&clock, costs[0..], Clock.read, Clock.now, &stats, null, null);
     try std.testing.expectEqual(@as(usize, 18), prefix);
     for (costs[0..prefix]) |cost| try std.testing.expectEqual(@as(u64, 0), cost);
     for (costs[prefix..]) |cost| try std.testing.expectEqual(@as(u64, 100), cost);
     try std.testing.expectEqual(clock.ns, stats.caller_ns);
-    try std.testing.expectEqual(costs.len - prefix, try adaptiveReadPrefix(&clock, costs[prefix..], Clock.read, Clock.now, null));
+    try std.testing.expectEqual(costs.len - prefix, try adaptiveReadPrefix(&clock, costs[prefix..], Clock.read, Clock.now, null, null, null));
 }
 
 test "storage.vector_block_store adaptive read cost and available work gate helpers" {
@@ -10418,6 +10863,22 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
     defer first.deinit();
     try first.prepareSourceSegmentCatalog(null);
     try std.testing.expect(first.shared_catalog.?.membership == null);
+    var filtered = try Store.openWithBlocks(a, disk.storage(), root);
+    defer filtered.deinit();
+    try filtered.prepareSourceCatalogWithBase(null, true);
+    const initial = filtered.shared_catalog.?.membership.?;
+    try std.testing.expect(initial.mayContain(0, vector_block.keyHash("old")));
+    // Count negative probes rather than assuming any particular missing
+    // digest cannot collide with the live key in a single filter word.
+    var skipped: usize = 0;
+    for (0..1024) |i| {
+        var digest: [32]u8 = @splat(0);
+        std.mem.writeInt(u64, digest[0..8], i, .little);
+        const hash = vector_block.keyHash(&digest);
+        if (!initial.mayContain(0, hash)) skipped += 1;
+        try std.testing.expect((try filtered.locateHashed(&digest, hash, 1, null)) == .missing);
+    }
+    try std.testing.expect(skipped > 1000);
     try store.appendBatch(1, &.{
         .{ .kind = .tombstone, .key = "old", .source_sequence = 1, .revision = 2 },
         .{ .kind = .upsert, .key = "new", .source_sequence = 1, .revision = 1, .vector = &.{2} },
@@ -10431,6 +10892,16 @@ test "retained split matrix native lookup benchmark checks filtered catalog succ
     defer second.deinit();
     try second.prepareSourceSegmentCatalog(&first);
     try std.testing.expect(second.shared_catalog.?.membership != null);
+    var next = try Store.openWithBlocksReusing(a, disk.storage(), root, &filtered);
+    defer next.deinit();
+    try next.prepareSourceCatalogWithBase(&filtered, true);
+    const old_index = next.readerIndexForGenerationShard(1, 0).?;
+    const successor = next.shared_catalog.?.membership.?;
+    try std.testing.expectEqualSlices(u64, initial.words, successor.words[successor.offsets[old_index]..successor.offsets[old_index + 1]]);
+    try std.testing.expect((try next.locateHashed("old", vector_block.keyHash("old"), 1, null)) == .tombstone);
+    try std.testing.expect((try next.get("old", 0, 1)) == .vector);
+    try std.testing.expect((try next.get("new", 1, 1)) == .vector);
+    try std.testing.expect((try filtered.get("old", 1, 1)) == .vector);
     try std.testing.expect((try second.locateHashed("old", vector_block.keyHash("old"), 1, null)) == .tombstone);
     try std.testing.expect((try second.get("old", 0, 1)) == .vector);
     try std.testing.expect((try first.get("old", 1, null)) == .vector);

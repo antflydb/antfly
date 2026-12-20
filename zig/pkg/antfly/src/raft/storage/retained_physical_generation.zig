@@ -1012,8 +1012,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
         defer result.deinit();
         try std.testing.expectEqual(ManifestCipherEvidence{
             .sealed_manifests = 3,
-            .aes256_gcm_frames = 2,
-            .xchacha20_poly1305_frames = 1,
+            .aes256_gcm_frames = 3,
         }, result.value.manifest_ciphers);
     }
     const checkpoint_bytes = try manifest.encodeJournalFrameAlloc(a, 5, true, &.{}, &.{}, .{ .next_run_id = 1, .runs = &.{} });

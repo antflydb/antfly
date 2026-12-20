@@ -31,6 +31,7 @@ pub const ClusterApi = struct {
     };
 
     pub const ExecuteBackupError = error{
+        TenantPolicyBackupConflict,
         Canceled,
         DeadlineExceeded,
         MetadataCapabilityUnavailable,
@@ -231,6 +232,7 @@ pub fn handleClusterBackup(
         },
         error.BackupManifestTooLarge => return .{ .status = 400, .body = try alloc.dupe(u8, backups_api.manifest_too_large_message) },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
+        error.TenantPolicyBackupConflict => return .{ .status = 409, .body = try alloc.dupe(u8, backups_api.tenant_policy_backup_conflict) },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "backup failed") },
     };
     return .{ .status = 200, .body = response_body, .json = true };

@@ -155,7 +155,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
     defer parsed_schema.deinit(a);
     const native = try @import("antfly_local_sources").schema_mod.deriveRuntimeTableSchema(a, parsed_schema);
     if (bound) |objects| if (objects.schema_version) |version| if (version != native.version) return error.CatalogGenerationChanged;
-    if (native.storage_mode != .relational) return error.UnsupportedSqlShape;
+    if (native.storage_mode == .document and parsed_schema.sql_partition != null) return error.RowPolicyUnsupported;
     const layout = try @import("antfly_local_sources").storage_schema.serializeSchema(a, native);
     var schema_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(layout, &schema_digest, .{});
@@ -192,6 +192,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
             var loader: SettingLoader = .{ .server = server, .context = context };
             predicate_settings = try settings.View.capture(a, .{ .ptr = &loader, .load = SettingLoader.load }, .{ .principal = principal, .database = target.database }, &.{});
             const view = &predicate_settings.?;
+            if (prior) |record| try record.validate(table, schema_digest, view);
             using_program = if (ddl.using) |expression| try bindPredicate(a, expression, table, view) else null;
             check_program = if (ddl.with_check) |expression| try bindPredicate(a, expression, table, view) else null;
             const commands = if (prior) |record| record.commands else commandScope(ddl.command);
@@ -207,6 +208,7 @@ pub fn executeBound(server: *server_mod.ApiHttpServer, identity: ?server_mod.Aut
                 .schema_digest = schema_digest,
                 .name = ddl.name,
                 .commands = commands,
+                .document_fields = if (native.storage_mode == .document) try policies.Record.bindDocumentFields(a, table.columns) else null,
                 .roles = if (ddl.roles_specified) try bindRoles(server, context, a, ddl, state.revision) else if (prior) |value| value.roles else &.{"PUBLIC"},
                 .permissive = if (prior) |value| value.permissive else ddl.permissive,
                 .using = if (ddl.using_specified or ddl.action == .create) if (using_program) |program| .{ .instructions = program.instructions, .root = program.root } else null else prior.?.using,

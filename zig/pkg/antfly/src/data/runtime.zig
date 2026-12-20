@@ -10001,6 +10001,7 @@ pub const DataServer = struct {
     lsm_maintenance_mutex: std.atomic.Mutex = .unlocked,
     lsm_maintenance_future: ?std.Io.Future(void) = null,
     dense_publication_future: ?std.Io.Future(void) = null,
+    publication_exit_test: if (@import("builtin").is_test) std.atomic.Value(bool) else void = if (@import("builtin").is_test) .init(false) else {},
     dense_publication_rounds: std.atomic.Value(u64) = .init(0),
     lsm_maintenance_stop: std.atomic.Value(bool) = .init(false),
     lsm_maintenance_wake: std.atomic.Value(bool) = .init(false),
@@ -18493,7 +18494,12 @@ pub const DataServer = struct {
     }
 
     pub fn stopPhysicalMaintenance(self: *DataServer) void {
-        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        const manager = &self.provisioned_storage.resource_manager;
+        manager.physical_maintenance_stopping.store(true, .release);
+        // Publication can be asleep indefinitely, even after every producer
+        // has stopped. Advance the epoch after the stop flag so a concurrent
+        // wait either observes the stop or wakes to recheck it.
+        manager.dense_checkpoint_ready.notify();
         if (comptime linked_storage) {
             if (self.storage_kernel_context) |context| {
                 context.stopPhysicalMaintenance();
@@ -18504,17 +18510,24 @@ pub const DataServer = struct {
         }
     }
 
-    /// Publish every long-lived DataServer owner stop without joining it.
-    /// A deployment using one borrowed deterministic scheduler calls this,
-    /// drives the scheduler to quiescence, and only then calls `deinit`.
-    pub fn beginTeardown(self: *DataServer) void {
-        self.stopPhysicalMaintenance();
+    // Stop all producers before the first blocking join. A worker being
+    // joined may depend on a reservation currently held by another owner.
+    fn signalBackgroundShutdown(self: *DataServer) void {
         self.background_jobs_shutdown.store(true, .release);
         self.store_report_cancellation.cancel();
         self.replicated_transition_action_shutdown.store(true, .release);
         self.provisioned_index_repair_shutdown.store(true, .release);
         self.lsm_maintenance_stop.store(true, .release);
         self.lsm_maintenance_wake.store(true, .release);
+        self.provisioned_storage.resource_manager.dense_checkpoint_ready.notify();
+    }
+
+    /// Publish every long-lived DataServer owner stop without joining it.
+    /// A deployment using one borrowed deterministic scheduler calls this,
+    /// drives the scheduler to quiescence, and only then calls `deinit`.
+    pub fn beginTeardown(self: *DataServer) void {
+        self.stopPhysicalMaintenance();
+        self.signalBackgroundShutdown();
         if (self.distributed_read_http_executor) |executor| executor.beginShutdown();
         if (self.kernel_owner_source) |source| source.beginApplyControlShutdown();
         self.write_source.beginTeardown();
@@ -18558,6 +18571,14 @@ pub const DataServer = struct {
         self: *DataServer,
         deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
     ) void {
+        self.quiesceBackgroundTracked(deadline, null);
+    }
+
+    fn quiesceBackgroundTracked(
+        self: *DataServer,
+        deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
+        supervisor: ?*antfly.common.runtime_lifecycle.RuntimeSupervisor,
+    ) void {
         if (self.background_work_quiesced) return;
         self.background_work_quiesced = true;
         self.stopPhysicalMaintenance();
@@ -18565,14 +18586,21 @@ pub const DataServer = struct {
         lockAtomic(&self.background_worker_mutex);
         self.background_worker_closing = true;
         self.background_worker_mutex.unlock();
+        self.signalBackgroundShutdown();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_report);
         self.stopStoreReportWorker();
         self.unregisterMetadataLocalProviders();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_maintenance);
         self.stopLsmMaintenanceBackground();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_jobs);
         self.stopDataServerBackgroundJobs();
         if (self.maintenance_worker_lease) |*lease| lease.release();
         self.maintenance_worker_lease = null;
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_index_repair);
         self.stopProvisionedIndexRepair();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_transitions);
         self.stopReplicatedTransitionActions();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_http);
         self.clearProvisionedStartupCatchUpTarget();
         if (self.http_server) |*http_server| http_server.deinit();
         self.http_server = null;
@@ -18601,10 +18629,19 @@ pub const DataServer = struct {
         self: *DataServer,
         deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
     ) !void {
+        return self.quiesceProviderTracked(deadline, null);
+    }
+
+    pub fn quiesceProviderTracked(
+        self: *DataServer,
+        deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
+        supervisor: ?*antfly.common.runtime_lifecycle.RuntimeSupervisor,
+    ) !void {
         if (self.external_provider_users_quiesced) return;
         var native_shutdown_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer native_shutdown_arena.deinit();
-        self.quiesceBackgroundWorkWithDeadline(deadline);
+        self.quiesceBackgroundTracked(deadline, supervisor);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_relations);
         if (self.quepaxa_shards) |host| {
             host.drainCompaction();
             host.drainSnapshotRepair();
@@ -18614,14 +18651,17 @@ pub const DataServer = struct {
         // Existing live sources retire before Boot closes native admission;
         // their exact TEMP retirement jobs may still need ready-image controls.
         const native_drain = self.beginNativeRelationShutdown(native_shutdown_arena.allocator(), deadline);
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_writers);
         self.write_source.quiesce();
         if (self.data_raft_apply) |apply_sm| apply_sm.write_source.quiesce();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_kernel);
         self.provisioned_storage.detachWriteSourceRuntimeHooks();
         var native_abandoned = false;
         if (comptime linked_storage) {
             if (self.kernel_owner_source) |owner_source|
-                native_abandoned = try owner_source.quiesceWithDeadline(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), deadline) == .abandoned;
+                native_abandoned = try owner_source.quiesceTracked(self.dataRaftIo() orelse std.Io.Threaded.global_single_threaded.io(), deadline, supervisor) == .abandoned;
         }
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_relation_finish);
         if (native_abandoned or self.sql_shutdown_incomplete) {
             // Destruction joined idle owners but did not discharge their
             // durable debt. Keep metadata Boot dirty/draining across restart.
@@ -18634,7 +18674,9 @@ pub const DataServer = struct {
         // Native owner close joins transaction-recovery callbacks. They may
         // still need the Raft listener and progress driver to finish a local
         // proposal, so retire the listener only after owners are drained.
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_raft);
         if (self.data_raft) |raft| raft.stop();
+        if (supervisor) |owner| owner.enterShutdownStage(.provider_stores);
         try self.provisioned_storage.quiesceExternalProviderUsers();
         self.external_provider_users_quiesced = true;
     }
@@ -18918,15 +18960,40 @@ pub const DataServer = struct {
         try self.startLsmMaintenanceWorker();
     }
 
+    fn wakeLinkedCheckpointConsumer(ptr: *anyopaque) callconv(.c) void {
+        const manager: *resource_manager_mod.ResourceManager = @ptrCast(@alignCast(ptr));
+        manager.dense_checkpoint_ready.notify();
+    }
+
+    fn detachLinkedCheckpointConsumer(self: *DataServer) void {
+        if (comptime linked_storage) {
+            if (self.storageKernelContextHandle()) |handle| {
+                const context: StorageKernelContext = .{ .handle = handle };
+                context.detachCheckpointRelay(&self.provisioned_storage.resource_manager);
+            }
+        }
+    }
+
     fn startLsmMaintenanceWorker(self: *DataServer) !void {
         lockAtomic(&self.lsm_maintenance_mutex);
         defer self.lsm_maintenance_mutex.unlock();
+        // A request admitted before teardown may outlive the join.
+        if (self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire)) return;
         if (self.lsm_maintenance_future == null) {
             const io = try self.ensureBackgroundWorkerIo(.maintenance);
             self.lsm_maintenance_stop.store(false, .release);
             const signal = &self.provisioned_storage.resource_manager.dense_checkpoint_ready;
             try signal.bind(io);
             errdefer signal.unbind();
+            // The linked kernel produces completion edges on its own manager.
+            // Bind before starting the worker so a preexisting edge survives.
+            if (comptime linked_storage) {
+                if (self.storageKernelContextHandle()) |handle| {
+                    const context: StorageKernelContext = .{ .handle = handle };
+                    try context.attachCheckpointRelay(&self.provisioned_storage.resource_manager, wakeLinkedCheckpointConsumer);
+                }
+            }
+            errdefer self.detachLinkedCheckpointConsumer();
             self.dense_publication_future = try io.concurrent(densePublicationWorkerMain, .{self});
             errdefer {
                 self.lsm_maintenance_stop.store(true, .release);
@@ -19053,6 +19120,7 @@ pub const DataServer = struct {
             self.lsm_maintenance_future = null;
             self.dense_publication_future.?.cancel(io);
             self.dense_publication_future = null;
+            self.detachLinkedCheckpointConsumer();
             signal.unbind();
         }
         self.lsm_maintenance_active.store(false, .release);
@@ -19101,10 +19169,11 @@ pub const DataServer = struct {
     }
 
     fn densePublicationWorkerMain(self: *DataServer) void {
+        defer if (@import("builtin").is_test) self.publication_exit_test.store(true, .release);
         const signal = &self.provisioned_storage.resource_manager.dense_checkpoint_ready;
         var completion_epoch: u64 = 0;
         var completion_pending = false;
-        while (!self.lsm_maintenance_stop.load(.acquire)) {
+        while (!self.lsmMaintenanceWorkerStopping()) {
             const observed = signal.snapshot();
             if (observed != completion_epoch) {
                 completion_epoch = observed;
@@ -19114,6 +19183,8 @@ pub const DataServer = struct {
             // Do not put its ownership-checked handoff behind optional LSM
             // pressure, maintenance backoff, or the one-second vector timer.
             if (completion_pending and self.hotStandbyOwnerJobCanRun(.compaction_publish)) {
+                // The observed epoch can itself be the stop notification.
+                if (self.lsmMaintenanceWorkerStopping()) break;
                 const publication = self.liveRuntimeWriteSource().publishCompletedDensePostingCheckpointsBestEffort() catch |err| blk: {
                     std.log.warn("dense checkpoint completion publication failed: {}", .{err});
                     break :blk antfly.db.types.NativePublicationResult{ .deferred = true };
@@ -19125,7 +19196,7 @@ pub const DataServer = struct {
                     self.markStoreStatusDirtyImmediate();
                 }
             }
-            if (self.lsm_maintenance_stop.load(.acquire)) break;
+            if (self.lsmMaintenanceWorkerStopping()) break;
             const timeout: std.Io.Timeout = if (completion_pending)
                 .{ .duration = .{ .raw = .fromNanoseconds(lsm_maintenance_worker_retry_sleep_ns), .clock = .awake } }
             else
@@ -26229,6 +26300,10 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.caption_selection_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_caption_selection_protocol_version);
+        if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.visual_description_protocol))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_visual_description_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.ocr_recovery_protocol))
             required = @max(required, @import("../common/data_raft_protocol.zig").batch_ocr_recovery_protocol_version);
         if (antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.document_reader_provenance_protocol))
@@ -51232,6 +51307,10 @@ pub fn runFromIterator(
         if (secret_store_initialized) &secret_store else null,
     );
     defer if (trusted_principal_issuer) |value| alloc.free(value);
+    if (loaded_config) |cfg| {
+        if (cfg.tenant_isolation != null and (!auth_enabled or trusted_principal_secret == null or trusted_principal_secret.?.len < 32 or
+            trusted_principal_issuer == null or trusted_principal_issuer.?.len == 0 or internal_service_rollout_mode == .migration)) return error.InvalidConfig;
+    }
     var sql_preparation_authority = try antfly.common.sql_preparation_authority_config.loadRuntime(alloc, setup_io.io(), if (secret_store_initialized) &secret_store else null, false);
     defer if (sql_preparation_authority) |*authority| authority.deinit(alloc);
 
@@ -51444,7 +51523,7 @@ pub fn runFromIterator(
     // Owner close joins recovery callbacks that can still propose through
     // data-Raft. Drain them while the progress driver and its wake target are
     // alive; the earlier DataServer deinit remains the final resource owner.
-    defer data_server.quiesceExternalProviderUsersWithDeadline(supervisor.deadline()) catch |err| {
+    defer data_server.quiesceProviderTracked(supervisor.deadline(), &supervisor) catch |err| {
         std.log.err("data server provider shutdown barrier failed err={s}", .{@errorName(err)});
         @panic("data server provider shutdown barrier failed");
     };
@@ -69813,6 +69892,42 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, admin_status.body, "\"replication_failures_total\":1") != null);
         }
 
+        test "data runtime lsm maintenance shutdown signals every producer before blocking joins" {
+            const alloc = std.testing.allocator;
+            const catalog = antfly.public_api.table_catalog.emptyCatalogSource();
+            var server: DataServer = .{
+                .alloc = alloc,
+                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
+                .read_source = antfly.public_api.ProvisionedTableReadSource.init("", catalog, antfly.raft.read_gate.alreadyReadSafeBarrier()),
+                .write_source = antfly.public_api.ProvisionedTableWriteSource.init("", catalog),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.deinit();
+            // Hold the first worker join open. A serial stop-and-join loop
+            // cannot reach the repair, transition or maintenance signals.
+            const thread = blk: {
+                lockAtomic(&server.store_report_worker_mutex);
+                errdefer server.store_report_worker_mutex.unlock();
+                break :blk try std.Thread.spawn(.{ .stack_size = 16 * 1024 * 1024 }, DataServer.quiesceBackgroundWork, .{&server});
+            };
+            const deadline = platform_time.monotonicNs() + 2 * std.time.ns_per_s;
+            while (!server.lsm_maintenance_wake.load(.acquire) and platform_time.monotonicNs() < deadline)
+                platform_time.sleepNs(std.time.ns_per_ms);
+            const signalled = server.background_jobs_shutdown.load(.acquire) and
+                server.provisioned_index_repair_shutdown.load(.acquire) and
+                server.replicated_transition_action_shutdown.load(.acquire) and
+                server.store_report_cancellation.isCancelled() and
+                server.lsm_maintenance_stop.load(.acquire) and
+                server.lsm_maintenance_wake.load(.acquire);
+            server.store_report_worker_mutex.unlock();
+            thread.join();
+            try std.testing.expect(signalled);
+            try std.testing.expect(server.background_work_quiesced);
+        }
+
         test "data runtime lsm maintenance shutdown releases the reservation before posting repair" {
             const alloc = std.testing.allocator;
             const catalog = antfly.public_api.table_catalog.emptyCatalogSource();
@@ -69917,7 +70032,21 @@ fn consumerTests() type {
                 if (platform_time.monotonicNs() >= deadline) return error.TestUnexpectedResult;
                 try std.testing.io.sleep(.fromMilliseconds(1), .awake);
             }
+            // Standalone stops physical maintenance before joining HTTP
+            // and background owners. No producer needs to finish another
+            // checkpoint to let an idle publication consumer exit.
+            server.stopPhysicalMaintenance();
+            const stop_deadline = platform_time.monotonicNs() +| 2 * std.time.ns_per_s;
+            while (!server.publication_exit_test.load(.acquire)) {
+                if (platform_time.monotonicNs() >= stop_deadline) return error.PublicationStillWaitingAfterPhysicalStop;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
             server.stopLsmMaintenanceBackground();
+            try std.testing.expect(server.lsm_maintenance_future == null);
+            try std.testing.expect(server.dense_publication_future == null);
+            // A requester can pass the outer stop check and reach the
+            // worker mutex only after the previous futures were joined.
+            try server.startLsmMaintenanceWorker();
             try std.testing.expect(server.lsm_maintenance_future == null);
             try std.testing.expect(server.dense_publication_future == null);
             try std.testing.expect(server.maintenance_worker_lease != null);

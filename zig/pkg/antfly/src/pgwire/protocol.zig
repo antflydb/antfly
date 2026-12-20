@@ -2110,7 +2110,7 @@ pub const Session = struct {
                 }
                 const count = if (requested == 0) result.rowCount() - portal.offset else @min(@as(usize, @intCast(requested)), result.rowCount() - portal.offset);
                 if (result.sql_nulls) |flags| if (flags.len != result.rows.len) return error.InvalidResult;
-                if (portal.description.is_select) {
+                if (portal.description.is_select or result.cursor_authority != null) {
                     var req = self.request(portal.statement, portal.parameters, portal.types);
                     req.binding_guard = portal.description.binding_guard;
                     req.setting_epoch = portal.description.setting_epoch;

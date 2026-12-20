@@ -82,6 +82,7 @@ pub fn apply(a: Allocator, r: Review, generation: u64, unit: *extraction.Unit) !
 
 /// Caller has authenticated the prior decision against the exact PDF hash.
 pub fn replay(a: Allocator, r: Review, generation: u64, unit: *extraction.Unit) !void {
+    if (std.mem.startsWith(u8, unit.method, "visual_")) return error.InvalidDocumentExtractionState;
     const base_text = if (unit.page_review) |prior| prior.base_text_bytes else unit.text.len;
     const base_regions = if (unit.page_review) |prior| prior.base_region_count else unit.text_regions.len;
     if (base_text > unit.text.len or base_regions > unit.text_regions.len) return error.InvalidDocumentExtractionState;

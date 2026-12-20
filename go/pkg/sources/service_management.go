@@ -37,7 +37,11 @@ func (s *Service) serveManagement(w http.ResponseWriter, r *http.Request) {
 type localManagement struct{ s *Service }
 
 func (b localManagement) Capabilities(context.Context) (management.Capabilities, error) {
-	return management.Capabilities{FederatedSearch: true, KnowledgeVersions: knowledgeVersions(b.s.knowledgeAudience), KnowledgeAudience: b.s.knowledgeAudience, ProcessingPresets: true, ProcessingJobs: true, SearchVersions: []int{1, 2}, ArtifactDiscovery: true, Version: 1, Runtime: "standalone", PerSourceRuns: true, CancelRuns: true, ConfigureSources: true, PurgeSources: true, MediaProxy: true, SerializedRuns: true, ConfigurationUrl: "/v1/connections"}, nil
+	versions := knowledgeVersions(b.s.knowledgeAudience)
+	if len(b.s.knowledgeDomains) > 0 {
+		versions = []int{1}
+	}
+	return management.Capabilities{FederatedSearch: true, KnowledgeVersions: versions, KnowledgeAudience: b.s.knowledgeAudience, ProcessingPresets: true, ProcessingJobs: true, SearchVersions: []int{1, 2}, ArtifactDiscovery: true, Version: 1, Runtime: "standalone", PerSourceRuns: true, CancelRuns: true, ConfigureSources: true, PurgeSources: true, MediaProxy: true, SerializedRuns: true, ConfigurationUrl: "/v1/connections"}, nil
 }
 func managementSource(source Source) management.Source {
 	var cfg map[string]any
@@ -110,7 +114,7 @@ func (b localManagement) GetSource(ctx context.Context, id string) (management.S
 	}
 	out := managementSource(source)
 	if source.Knowledge != nil || source.SearchVersion == SearchVersion {
-		search, knowledge := ObserveSource(ctx, b.searchPublisher(), Binding{Knowledge: source.Knowledge, SearchVersion: source.SearchVersion, Table: source.Table, Streams: source.Streams, Artifacts: source.Artifacts}, b.s.knowledgeAudience)
+		search, knowledge := ObserveSource(ctx, b.searchPublisher(), Binding{ID: source.ID, Knowledge: source.Knowledge, SearchVersion: source.SearchVersion, Table: source.Table, Streams: source.Streams, Artifacts: source.Artifacts}, b.s.knowledgeDomains.audience(id, b.s.knowledgeAudience))
 		if source.Knowledge != nil {
 			out.KnowledgeStatus = &knowledge
 		}
@@ -175,17 +179,26 @@ func (b localManagement) PutSource(ctx context.Context, input management.Source)
 	b.s.mu.Unlock()
 	if source.Processing != nil {
 		publisher := b.searchPublisher()
+		approved, err := b.s.knowledgeDomains.ProcessingAudience(profile, source.ID, b.s.knowledgeAudience)
+		if err != nil {
+			return management.Source{}, err
+		}
+		if len(b.s.knowledgeDomains) > 0 {
+			if err := publisher.EnsureTable(ctx, source.Knowledge.Entities[0].Table); err != nil {
+				return management.Source{}, err
+			}
+		}
 		if err := publisher.EnsureProfileTable(ctx, source.Table, profile.Sources); err != nil {
 			return management.Source{}, err
 		}
-		if err := ReconcileSourceSearch(ctx, publisher, source, b.s.knowledgeAudience); err != nil {
+		if err := ReconcileSourceSearch(ctx, publisher, source, approved); err != nil {
 			return management.Source{}, err
 		}
 	}
 	b.s.mu.Lock()
 	profile = cloneProfile(b.s.profile)
 	b.s.mu.Unlock()
-	runner := Runner{KnowledgeAudience: b.s.knowledgeAudience, Profile: profile, StateDir: b.s.runnerPath(), Publisher: b.searchPublisher()}
+	runner := Runner{KnowledgeDomains: b.s.knowledgeDomains, KnowledgeAudience: b.s.knowledgeAudience, Profile: profile, StateDir: b.s.runnerPath(), Publisher: b.searchPublisher()}
 	if !mutation.Rekeys {
 		if err := runner.RefreshSearchDiscovery(ctx, input.Id); err != nil {
 			return management.Source{}, err

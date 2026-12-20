@@ -226,6 +226,8 @@ pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?Log
 
 pub const SearchTextQueryExecutor = struct {
     owned_range: types.ByteRange = .{ .start = "", .end = "" },
+    storage_manager: ?*@import("../../resource_manager.zig").ResourceManager = null,
+    storage_io: ?std.Io = null,
     worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
@@ -17473,6 +17475,22 @@ pub fn searchTextQuery(
     text_query: types.TextQuery,
     executor: SearchTextQueryExecutor,
 ) !types.SearchResult {
+    const Budget = @import("../../resource_manager.zig").StorageIo;
+    const previous = Budget.request;
+    Budget.request = Budget.Request.fromSearch(req);
+    defer Budget.request = previous;
+    return searchTextQueryScoped(alloc, req, text_query, executor) catch |err| {
+        if (err == error.Canceled) try checkSearchRequestDeadline(req);
+        return err;
+    };
+}
+
+fn searchTextQueryScoped(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    text_query: types.TextQuery,
+    executor: SearchTextQueryExecutor,
+) !types.SearchResult {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
     resetLastSortRejectionDiagnostic();
@@ -18046,24 +18064,35 @@ pub fn searchTextQuery(
         }
 
         const execute_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var result = if (effective_req.count_only)
-            try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
-        else
-            try search_mod.execute(alloc, snapshot, .{
-                .doc_num_predicate = doc_predicate,
-                .query = search_query,
-                .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
-                .k = if (collect_window_candidates) candidate_limit else paging.limit,
-                .offset = if (collect_window_candidates) 0 else paging.offset,
-                .include_stored = load_stored_in_search_engine,
-                .distributed_text_stats = effective_req.distributed_text_stats,
-                .minimum_competitive_score = effective_req.minimum_competitive_score,
-                .text_navigation_plan = effective_req.text_navigation_plan,
-                .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
-                .filter_doc_nums = native_constraints.filter_doc_nums,
-                .filter_doc_nums_positive = native_constraints.positive_filter,
-                .exclude_doc_nums = native_constraints.exclude_doc_nums,
-            });
+        // Only reserve the native posting scan. External predicates can
+        // re-enter storage, and hydration has separate bounded permits.
+        var result = scan: {
+            const Budget = @import("../../resource_manager.zig").StorageIo;
+            var permit = if (doc_predicate == null and effective_req.native_text_tie_rank == null and text_source.logical_tie_rank == null)
+                try Budget.acquireFor(executor.storage_manager, Budget.current, executor.storage_io)
+            else
+                Budget.Lease{};
+            defer permit.release();
+            try checkSearchRequestDeadline(effective_req);
+            break :scan if (effective_req.count_only)
+                try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
+            else
+                try search_mod.execute(alloc, snapshot, .{
+                    .doc_num_predicate = doc_predicate,
+                    .query = search_query,
+                    .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
+                    .k = if (collect_window_candidates) candidate_limit else paging.limit,
+                    .offset = if (collect_window_candidates) 0 else paging.offset,
+                    .include_stored = load_stored_in_search_engine,
+                    .distributed_text_stats = effective_req.distributed_text_stats,
+                    .minimum_competitive_score = effective_req.minimum_competitive_score,
+                    .text_navigation_plan = effective_req.text_navigation_plan,
+                    .tie_rank = effective_req.native_text_tie_rank orelse text_source.logical_tie_rank,
+                    .filter_doc_nums = native_constraints.filter_doc_nums,
+                    .filter_doc_nums_positive = native_constraints.positive_filter,
+                    .exclude_doc_nums = native_constraints.exclude_doc_nums,
+                });
+        };
         defer result.deinit();
         if (collect_score_timing) execute_ns += platform_time.monotonicNs() - execute_start_ns;
 
@@ -19459,6 +19488,24 @@ fn searchDenseInternal(
     profile: *DenseSearchProfile,
     include_hbc_profile: bool,
 ) !types.SearchResult {
+    const Budget = @import("../../resource_manager.zig").StorageIo;
+    const previous = Budget.request;
+    Budget.request = Budget.Request.fromSearch(req);
+    defer Budget.request = previous;
+    return searchDenseInternalScoped(alloc, req, dense, executor, profile, include_hbc_profile) catch |err| {
+        if (err == error.Canceled) try checkSearchRequestDeadline(req);
+        return err;
+    };
+}
+
+fn searchDenseInternalScoped(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    dense: types.DenseKnnQuery,
+    executor: DenseSearchExecutor,
+    profile: *DenseSearchProfile,
+    include_hbc_profile: bool,
+) !types.SearchResult {
     resetLastSortRejectionDiagnostic();
     try rejectApproximateSortPageOptions(req);
     const total_start = platform_time.monotonicNs();
@@ -19713,6 +19760,10 @@ fn searchDenseInternal(
             hbc_cache_pressured,
             hbc_cache_residency_permille,
         );
+        if (entry.index.resource_manager) |manager| {
+            if (manager.conservative_exact and entry.index.leann == null and entry.index.hasExternalVectorLoader())
+                guardSpeculativeExact(&route, route_costs, effective_native_filter_candidate_count);
+        }
         // Only the standalone fixture installs this thread-local control.
         if (builtin.is_test) if (passage_route) |mode| {
             if (entry.index.leann != null or entry.leann_transient or passage_verify_hbc) return error.InvalidRouteControl;
@@ -19822,6 +19873,7 @@ fn searchDenseInternal(
             profile.hbc_admission_selected_scan_bytes = profiled.profile.admission_selected_scan_bytes;
             profile.hbc_admission_peak_reserved_bytes = profiled.profile.admission_peak_reserved_bytes;
             profile.hbc_admission_reservations = profiled.profile.admission_reservations;
+            profile.hbc_timed_scan_yields = profiled.profile.timed_scan_yields;
             profile.hbc_admission_fallback_leaves = profiled.profile.admission_fallback_leaves;
             profile.hbc_leaf_scan_bytes = profiled.profile.leaf_scan_bytes;
             profile.hbc_native_leaf_lookup_ns = profiled.profile.native_leaf_lookup_ns;
@@ -19859,6 +19911,10 @@ fn searchDenseInternal(
             profile.hbc_leaf_payload_stale = profiled.profile.leaf_payload_stale;
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
+            profile.hbc_native_directory_reuses = profiled.profile.native_directory_reuses;
+            if (profiled.profile.native_row_scans != 0 and @import("../../dense_perf_experiments.zig").enabled("ANTFLY_BENCH_METRICS")) {
+                std.log.info("antfly_bench_row_scoring leaves={} resident={}", .{ profiled.profile.native_row_scans, profiled.profile.native_row_resident_hits });
+            }
             if (@import("builtin").is_test) if (vectorindex_mod.hbc_index.refinement_trace_ordinal) |ordinal| {
                 const stats = profiled.profile;
                 std.debug.print("passage_filter_total ordinal={d} eligible={d} candidates={d} rejected={d}\n", .{ ordinal, stats.traversal_eligible_vectors, stats.filter_candidates, stats.filter_rejected });
@@ -20191,10 +20247,47 @@ const DenseSearchRoute = struct {
     estimated_hbc_work_ns: u64 = 0,
 };
 
+// A cold HBC wave can inflate the moving average before any of the
+// concurrent callers completes an exact scan. Avoid multiplying the I/O
+// footprint on the strength of a slow HBC sample or a tiny exact probe.
+// Preserve initial routing and scans supported by a comparable observation.
+fn guardSpeculativeExact(route: *DenseSearchRoute, cost: hbc_mod.HBCIndex.DenseRouteCostSnapshot, candidates: u64) void {
+    if (!route.exact_native_filter or cost.hbc_observations == 0 or
+        candidates <= cost.last_exact_candidates *| 2 or
+        route.estimated_exact_storage_bytes <= route.estimated_hbc_storage_bytes *| 2) return;
+    route.exact_native_filter = false;
+    route.name = "hbc";
+    route.reason = "hbc_unproven_exact_amplification";
+}
+
+test "dense search route avoids speculative broad reads after a cold HBC pause" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .quantized_score_ns_per_candidate = 100_000,
+        .hbc_observations = 8,
+        .last_route = .hbc,
+        .last_exact_candidates = 8,
+        .exact_observations = 1,
+        .exact_artifact_read_decode_ns_per_vector = 200,
+    };
+    const control = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(control.exact_native_filter);
+    var guarded = control;
+    guardSpeculativeExact(&guarded, costs, 8192);
+    try std.testing.expect(!guarded.exact_native_filter);
+    var narrow = denseSearchRouteWithCosts(true, 8, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    guardSpeculativeExact(&narrow, costs, 8);
+    try std.testing.expect(narrow.exact_native_filter);
+    costs.last_exact_candidates = 8192;
+    var supported = control;
+    guardSpeculativeExact(&supported, costs, 8192);
+    try std.testing.expect(supported.exact_native_filter);
+}
+
 const DenseRouteResolvedCosts = struct {
     filter_scan_ns_per_candidate: u64,
     quantized_score_ns_per_candidate: u64,
     artifact_miss_read_decode_ns_per_vector: u64,
+    exact_artifact_work_ns_per_vector: u64,
     exact_distance_ns_per_vector: u64,
 };
 
@@ -20222,6 +20315,10 @@ fn resolveDenseRouteCosts(
     return .{
         .filter_scan_ns_per_candidate = denseRouteCostOrPrior(cost.filter_scan_ns_per_candidate, filter_prior_ns),
         .quantized_score_ns_per_candidate = denseRouteCostOrPrior(cost.quantized_score_ns_per_candidate, quantized_prior_ns),
+        .exact_artifact_work_ns_per_vector = denseRouteCostOrPrior(
+            cost.exact_artifact_read_decode_ns_per_vector,
+            artifact_miss_prior_ns,
+        ) *| (1000 -| @min(cost.exact_cache_hit_permille, 1000)) / 1000,
         .artifact_miss_read_decode_ns_per_vector = denseRouteCostOrPrior(
             cost.artifact_read_decode_ns_per_vector,
             artifact_miss_prior_ns,
@@ -20322,9 +20419,9 @@ fn denseSearchRouteWithCosts(
         const filter_ns = resolved_cost.filter_scan_ns_per_candidate;
         const artifact_ns = resolved_cost.artifact_miss_read_decode_ns_per_vector;
         const exact_lookup_ns = if (external_vector_storage)
-            artifact_ns
+            resolved_cost.exact_artifact_work_ns_per_vector
         else
-            denseRouteCostOrPrior(cost.exact_native_lookup_ns_per_read, artifact_ns);
+            denseRouteCostOrPrior(cost.exact_native_lookup_ns_per_read, resolved_cost.exact_artifact_work_ns_per_vector);
         const exact_work_ns = candidate_count *|
             (filter_ns +| cost.exact_residual_ns_per_candidate +| exact_lookup_ns +| resolved_cost.exact_distance_ns_per_vector);
         var hbc_work_ns = hbc_candidates *|
@@ -20460,6 +20557,30 @@ test "native exact lookup costs affect the exact route without pricing HBC reran
     try std.testing.expectEqual(measured.estimated_hbc_work_ns, residual.estimated_hbc_work_ns);
 }
 
+test "dense search route isolates warm rerank hits from broad exact scans" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{
+        .quantized_score_ns_per_candidate = 500,
+        .exact_distance_ns_per_vector = 80,
+        .artifact_read_decode_ns_per_vector = 200,
+        .rerank_cache_hit_permille = 1000,
+        .hbc_observations = 32,
+        .last_route = .hbc,
+    };
+    const cold = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(!cold.exact_native_filter);
+    // Reproduce the previous estimator by applying the rerank hit rate
+    // to the exact scan too. It erroneously treats all 8192 reads as free.
+    costs.exact_cache_hit_permille = costs.rerank_cache_hit_permille;
+    const pooled = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, false, 1000);
+    try std.testing.expect(pooled.exact_native_filter);
+    try std.testing.expectEqual(cold.estimated_hbc_work_ns, pooled.estimated_hbc_work_ns);
+    costs.exact_cache_hit_permille = 0;
+    costs.exact_artifact_read_decode_ns_per_vector = 7000;
+    const observed = denseSearchRouteWithCosts(true, 8192, 16384, 768, 10, 68, 128, true, true, costs, true, 0);
+    try std.testing.expect(!observed.exact_native_filter);
+    try std.testing.expect(denseSearchRouteWithCosts(true, 8, 16384, 768, 10, 68, 128, true, true, costs, false, 1000).exact_native_filter);
+}
+
 test "dense search route uses measured per-index costs pressure and hysteresis" {
     const cold_50k = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, .{}, false, 1000);
     try std.testing.expect(cold_50k.exact_native_filter);
@@ -20475,6 +20596,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
         .filter_scan_ns_per_candidate = 1,
         .quantized_score_ns_per_candidate = 100,
         .artifact_read_decode_ns_per_vector = 10,
+        .exact_artifact_read_decode_ns_per_vector = 10,
         .exact_distance_ns_per_vector = 10,
         .rerank_cache_hit_permille = 0,
         .exact_observations = 2,
@@ -20488,6 +20610,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
 
     costs.quantized_score_ns_per_candidate = 1;
     costs.artifact_read_decode_ns_per_vector = 1000;
+    costs.exact_artifact_read_decode_ns_per_vector = 1000;
     costs.exact_distance_ns_per_vector = 100;
     const hbc = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, costs, false, 1000);
     try std.testing.expect(!hbc.exact_native_filter);
@@ -20498,6 +20621,7 @@ test "dense search route uses measured per-index costs pressure and hysteresis" 
 
     costs.last_route = .exact;
     costs.artifact_read_decode_ns_per_vector = 50;
+    costs.exact_artifact_read_decode_ns_per_vector = 50;
     costs.exact_distance_ns_per_vector = 10;
     const sticky_exact = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, costs, false, 1000);
     try std.testing.expect(sticky_exact.exact_native_filter);
@@ -21823,11 +21947,15 @@ const SearchPolicy = struct {
 
 var search_policy: SearchPolicy = .{};
 var search_policy_loaded = std.atomic.Value(bool).init(false);
+var search_policy_init = std.atomic.Mutex.unlocked;
 
 fn ensureSearchPolicyLoaded() void {
     if (search_policy_loaded.load(.acquire)) return;
-    // Benign race: concurrent first callers recompute identical values from
-    // the environment before either publishes the flag.
+    // An identical second initializer still races with readers of the
+    // published policy. Serialize only the first environment lookup.
+    while (!search_policy_init.tryLock()) std.atomic.spinLoopHint();
+    defer search_policy_init.unlock();
+    if (search_policy_loaded.load(.acquire)) return;
     loadSearchPolicyEnv();
     search_policy_loaded.store(true, .release);
 }
@@ -28807,7 +28935,7 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
     try std.testing.expectEqual(@as(u32, 391), resolveSearchWidth(10, 1.0, testIndexStats(50_000, 879, 128)));
 
     // The ramp is geometric on both sides of the balanced anchor, monotonic,
-    // and the balanced effort lands at the calibrated mid fraction (~50% of
+    // and the balanced effort lands at the calibrated mid fraction (~70% of
     // the leaf ceiling).
     const w03 = resolveSearchWidth(10, 0.3, testIndexStats(50_000, 879, 128));
     const w05 = resolveSearchWidth(10, default_balanced_search_effort, testIndexStats(50_000, 879, 128));
@@ -28828,6 +28956,12 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
 
     try std.testing.expectEqual(@as(usize, 6), resolveRerankFactor(0.0));
     try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(default_balanced_search_effort));
+    try std.testing.expectEqual(@as(usize, 9), resolveRerankFactor(0.55));
+    try std.testing.expectEqual(@as(usize, 10), resolveRerankFactor(0.60));
+    const large = testIndexStats(2_000_000, 17_591, 128);
+    const balanced = resolveSearchWidth(100, resolvedSearchEffort(null), large);
+    const intermediate = resolveSearchWidth(100, 0.55, large);
+    try std.testing.expect(balanced < intermediate and intermediate < resolveSearchWidth(100, 0.60, large));
     try std.testing.expectEqual(@as(usize, 12), resolveRerankFactor(1.0));
 }
 

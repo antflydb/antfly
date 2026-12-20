@@ -194,6 +194,8 @@ pub fn validateImport(alloc: Allocator, txn: anytype, admission: BatchAdmission,
         return error.InvalidRestoreStagingCommand;
     };
     defer after.deinit();
+    if (before.value.required_row_policy != null and
+        !std.meta.eql(before.value.required_row_policy, after.value.required_row_policy)) return error.RestoreStagingScopeChanged;
     if (before.value.phase != .importing or (after.value.phase != .importing and after.value.phase != .imported) or
         !std.mem.eql(u8, &before.value.scope.digest(), &admission.scope) or !std.mem.eql(u8, &after.value.scope.digest(), &admission.scope) or
         after.value.rows != std.math.add(u64, before.value.rows, row_count +| delete_count) catch return error.InvalidRestoreStagingCommand)

@@ -59,7 +59,11 @@ pub const document_reader_provenance_protocol: u16 = 22;
 /// Reserve the same number across release lines. Floors 21 and 22 were
 /// assigned to seeds and reader proofs on main.
 pub const ocr_recovery_protocol: u16 = 23;
-pub const max_effect_protocol: u16 = ocr_recovery_protocol;
+/// Every applying member must understand visual recipes and attributed PDF units.
+pub const visual_description_protocol: u16 = 24;
+/// Earlier readers reject the additional page and region selection fields.
+pub const caption_selection_protocol: u16 = 25;
+pub const max_effect_protocol: u16 = caption_selection_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -87,6 +91,29 @@ pub const Catalogs = struct {
     enrichments: []const u8 = "",
     resolvers: []const u8 = "",
 
+    // Inspect the decoded mode, including escaped JSON. Only catalog changes
+    // need discovery. SemanticDigestCache retains the result for readiness.
+    fn visualProtocol(alloc: std.mem.Allocator, raw: []const u8) !u16 {
+        if (raw.len == 0) return 0;
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return 0;
+        };
+        defer parsed.deinit();
+        const root = parsed.value;
+        if (root != .object) return 0;
+        const kind = root.object.get("type") orelse return 0;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "document_extraction")) return 0;
+        const config = root.object.get("config") orelse return 0;
+        if (config != .object) return 0;
+        const ocr = config.object.get("ocr") orelse return 0;
+        if (ocr != .object) return 0;
+        const mode = ocr.object.get("mode") orelse return 0;
+        if (mode != .string or !std.mem.eql(u8, mode.string, "visual_descriptions")) return 0;
+        if (ocr.object.contains("caption_selection") or ocr.object.contains("caption_regions") or ocr.object.contains("caption_pages")) return caption_selection_protocol;
+        return visual_description_protocol;
+    }
+
     /// Select capabilities from this immutable definition cut, independently
     /// of the database's monotonic reader floor. Resolver/producer receipts
     /// need protocol 15; grouped producer ownership needs protocol 16.
@@ -101,6 +128,12 @@ pub const Catalogs = struct {
             for (producers) |*cfg| cfg.deinit(alloc);
             alloc.free(producers);
         }
+        var visual_floor: u16 = 0;
+        for (producers) |cfg| if (cfg.kind == .asset) {
+            visual_floor = @max(visual_floor, try visualProtocol(alloc, cfg.producer_json));
+            if (visual_floor == caption_selection_protocol) return visual_floor;
+        };
+        if (visual_floor != 0) return visual_floor;
         for (producers) |cfg| if (cfg.seed_json.len != 0 or enrichments.externallyMaintained(cfg)) return artifact_seed_protocol;
         var required: u16 = if (producers.len != 0) 15 else 14;
         for (producers) |cfg| if (cfg.group_source_json.len != 0 or cfg.prior_context_json.len != 0) {
@@ -150,7 +183,7 @@ pub const Catalogs = struct {
         // Ordinary readiness polling must not deserialize all index/producer
         // definitions once that floor is installed. Catalog validation remains
         // owned by admission, semantic binding and materialization.
-        if (floor >= document_reader_provenance_protocol and floor <= max_effect_protocol) return floor;
+        if (floor == max_effect_protocol) return floor;
         return @max(try self.requiredEffectProtocol(alloc), floor);
     }
 
@@ -536,7 +569,7 @@ pub const SemanticDigestCache = struct {
     /// add catalog parsing to every ordinary readiness poll.
     pub fn effectProtocolFor(self: *SemanticDigestCache, alloc: std.mem.Allocator, value: Catalogs, previous: ?Binding, minimum: u16) !u16 {
         const floor = @max(minimum, if (previous) |binding| binding.effect_protocol else 14);
-        if (floor >= document_reader_provenance_protocol and floor <= max_effect_protocol) return floor;
+        if (floor == max_effect_protocol) return floor;
         const identity = value.digest();
         {
             while (!self.mutex.tryLock()) std.atomic.spinLoopHint();

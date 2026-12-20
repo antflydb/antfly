@@ -646,6 +646,8 @@ fn admitAndLoadTreeLeafScan(
         profile.scan_admission_wait_ns += elapsed_fn_u64(start);
         self.noteSearchAdmissionProfile(admission, profile);
     }
+    const lookup_start = now_fn_u64();
+    defer profile.native_leaf_lookup_ns += elapsed_fn_u64(lookup_start);
     return loadNativeLeafScanForProbe(self, txn, probe, profile);
 }
 
@@ -665,7 +667,9 @@ fn loadNativeLeafScanReadView(
 ) !?hbc_runtime.NativeLeafScanView {
     const Index = comptime childType(@TypeOf(self));
     var reason: search_types.NativeLeafMiss = .ineligible;
-    const view = (if (comptime @hasDecl(Index, "loadNativeLeafScanViewDiagnosed"))
+    const view = (if (comptime @hasDecl(Index, "loadNativeSearchLeaf"))
+        self.loadNativeSearchLeaf(txn, node_id, &reason)
+    else if (comptime @hasDecl(Index, "loadNativeLeafScanViewDiagnosed"))
         self.loadNativeLeafScanViewDiagnosed(txn, node_id, &reason)
     else if (comptime @hasDecl(Index, "loadNativeLeafScanView"))
         self.loadNativeLeafScanView(txn, node_id)
@@ -1728,9 +1732,13 @@ pub fn updateQuantizedWithAddedVector(
 
     const previous_count = node.members.len - 1;
     if (comptime @hasDecl(childType(@TypeOf(self)), "appendNativePostingRows")) {
-        if (try self.appendNativePostingRows(txn, node, transformed_vector, 1)) {
-            self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
-            return true;
+        switch (try self.appendNativePostingRows(txn, node, transformed_vector, 1)) {
+            .legacy => {},
+            .rebuild => return false,
+            .appended => {
+                self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
+                return true;
+            },
         }
     }
     var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
@@ -1837,9 +1845,13 @@ pub fn updateQuantizedWithAddedVectors(
 
     const previous_count = node.members.len - added_count;
     if (comptime @hasDecl(childType(@TypeOf(self)), "appendNativePostingRows")) {
-        if (try self.appendNativePostingRows(txn, node, transformed_vectors, added_count)) {
-            self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
-            return true;
+        switch (try self.appendNativePostingRows(txn, node, transformed_vectors, added_count)) {
+            .legacy => {},
+            .rebuild => return false,
+            .appended => {
+                self.write_profile.refresh_quantized_ns += elapsed_fn(compute_start);
+                return true;
+            },
         }
     }
     var cached = (loadQuantizedOwned(self, txn, node.id, usesNonQuantizedPayload(node), previous_count, isNotFoundGeneric, now_fn, elapsed_fn) catch |err| switch (err) {
@@ -2887,9 +2899,13 @@ fn searchProfiledRequestAttempt(
                         search_width_usize;
                     const limit = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
                     const lookup_start = now_fn_u64();
+                    const queued = search_admission.scan_bandwidth_queue_ns;
                     try self.readAdmittedFlatPostings(&search_admission, &txn, frontier[0..limit], req);
                     ordered_lookup_ns = elapsed_fn_u64(lookup_start);
-                    profile.native_leaf_lookup_ns += ordered_lookup_ns;
+                    const wait_ns = search_admission.scan_bandwidth_queue_ns -| queued;
+                    profile.scan_admission_wait_ns +|= wait_ns;
+                    profile.native_leaf_lookup_ns += ordered_lookup_ns -| wait_ns;
+                    self.noteSearchAdmissionProfile(&search_admission, &profile);
                 }
             }
         }
@@ -2911,6 +2927,9 @@ fn searchProfiledRequestAttempt(
     else
         try search_results.ApproxSearchResults.initCapacity(self.alloc, req.k, candidate_limit, candidate_limit);
     errdefer approx_results.deinit();
+    if (comptime @hasDecl(childType(@TypeOf(self)), "nativeSkipStableOverflow")) {
+        approx_results.skip_stable_overflow = !exhaustive_coverage and self.nativeSkipStableOverflow();
+    }
     profile.setup_ns += elapsed_fn_u64(setup_start) -| ordered_lookup_ns;
 
     if (use_flat_routing) {
@@ -3028,10 +3047,18 @@ fn searchProfiledRequestAttempt(
             }
             if (i % 64 == 0) try search_types.checkCancelled(req);
             profile.nodes_visited += 1;
-            const native_lookup_start = now_fn_u64();
+            var native_lookup_start = now_fn_u64();
+            if (comptime @hasDecl(Index, "rotateScanPermit")) {
+                if (try self.rotateScanPermit(&search_admission, req)) {
+                    profile.scan_admission_wait_ns += elapsed_fn_u64(native_lookup_start);
+                    self.noteSearchAdmissionProfile(&search_admission, &profile);
+                    native_lookup_start = now_fn_u64();
+                }
+            }
             const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe, &profile);
             profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start);
             if (native_leaf) |native_scan| {
+                defer native_scan.lease.release();
                 profile.native_leaf_scan_hits += 1;
                 try coverage_tracker.observe(self, &txn, scratch, probe.posting_id, native_scan.member_ids);
                 try @This().scoreNativeLeafScan(
@@ -3079,7 +3106,7 @@ fn searchProfiledRequestAttempt(
             const leaf_has_fresh_stored_payload = leaf_posting.hasFreshStoredPayload();
             leaf_handle.deinit(self.alloc);
             leaf_handle_active = false;
-            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, null, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
             profile.fallback_leaf_score_ns += profile.leaf_score_ns - prior_leaf_score_ns;
             profile.leaves_explored += 1;
             flat_leaves_scored += 1;
@@ -3156,6 +3183,7 @@ fn searchProfiledRequestAttempt(
         const root = root_handle.ptr();
         if (root.is_leaf) {
             if (try admitAndLoadTreeLeafScan(self, &txn, &search_admission, root.id, req, &profile, now_fn_u64, elapsed_fn_u64)) |native_scan| {
+                defer native_scan.lease.release();
                 profile.native_leaf_scan_hits += 1;
                 try coverage_tracker.observe(self, &txn, scratch, root.id, native_scan.member_ids);
                 const leaf_id = root.id;
@@ -3207,7 +3235,7 @@ fn searchProfiledRequestAttempt(
             const leaf_has_fresh_stored_payload = root_posting.hasFreshStoredPayload();
             root_handle.deinit(self.alloc);
             root_handle_active = false;
-            @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64) catch |err| switch (err) {
+            @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, null, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64) catch |err| switch (err) {
                 error.NotFound => {
                     if (coverage_policy == .complete_snapshot) return error.IncompletePublishedSnapshot;
                     approx_results.deinit();
@@ -3354,6 +3382,7 @@ fn searchProfiledRequestAttempt(
                 continue;
             }
             if (try admitAndLoadTreeLeafScan(self, &txn, &search_admission, node.id, req, &profile, now_fn_u64, elapsed_fn_u64)) |native_scan| {
+                defer native_scan.lease.release();
                 profile.native_leaf_scan_hits += 1;
                 const leaf_id = node.id;
                 node_handle.deinit(self.alloc);
@@ -3391,7 +3420,7 @@ fn searchProfiledRequestAttempt(
             const leaf_has_fresh_stored_payload = leaf_posting.hasFreshStoredPayload();
             node_handle.deinit(self.alloc);
             node_handle_active = false;
-            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, null, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
             profile.fallback_leaf_score_ns += profile.leaf_score_ns - prior_leaf_score_ns;
             search_mod.noteLeafExplored(&beam_state);
             profile.leaves_explored += 1;
@@ -3856,7 +3885,7 @@ pub fn scoreLeafMembers(
 ) !void {
     const leaf_posting = try posting.PostingStore.view(leaf);
     const member_ids = try posting.PostingStore.copyMemberIds(self.alloc, scratch, leaf_posting);
-    return try @This().scoreLeafMemberIds(self, txn, leaf_posting.id, leaf_posting.usesNonQuantizedPayload(), leaf_posting.hasFreshStoredPayload(), member_ids, null, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, true, now_fn_u64, elapsed_fn_u64);
+    return try @This().scoreLeafMemberIds(self, txn, leaf_posting.id, leaf_posting.usesNonQuantizedPayload(), leaf_posting.hasFreshStoredPayload(), member_ids, null, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, null, results, scratch, profile, true, now_fn_u64, elapsed_fn_u64);
 }
 
 fn noteLeafScanBytes(
@@ -4052,8 +4081,11 @@ const ExRefine = struct {
         }
     };
 
-    /// Prepared on the first rescore: most leaves have no candidate near the
-    /// cutoff, and preparation is O(dims) per leaf.
+    // The ordinary scorer refines the entire leaf before admitting its
+    // first batch. Streaming that same leaf must observe the same cutoff.
+    leaf_cutoff: ?f32 = null,
+    /// Prepared on the first rescore. Most leaves have no candidate near
+    /// the cutoff, and preparation is O(dims) per leaf.
     est: ?quantizer_mod.ExEstimator = null,
     prepare_failed: bool = false,
     alloc: Allocator,
@@ -4083,7 +4115,26 @@ const ExRefine = struct {
     }
 
     fn apply(self: *ExRefine, results: *const search_results.ApproxSearchResults, index: usize, distance: *f32, bound: *f32) void {
-        if (!self.all and distance.* - self.margin * bound.* > results.admissionCutoff()) return;
+        if (!self.all and distance.* - self.margin * bound.* > (self.leaf_cutoff orelse results.admissionCutoff())) return;
+        self.applyEligible(index, distance, bound);
+    }
+
+    fn applyContiguous(self: *ExRefine, results: *const search_results.ApproxSearchResults, distances: []f32, bounds: []f32) void {
+        // Refinement does not mutate the heap. Visit surviving lanes in
+        // physical order and keep the scalar comparison for the tail.
+        const cutoff = self.leaf_cutoff orelse results.admissionCutoff();
+        var start: usize = 0;
+        while (start + 8 <= distances.len) : (start += 8) {
+            var lanes = @import("refine_mask.zig").eligible(distances[start..][0..8].*, bounds[start..][0..8].*, self.margin, cutoff);
+            while (lanes != 0) : (lanes &= lanes - 1) {
+                const index = start + @ctz(lanes);
+                self.applyEligible(index, &distances[index], &bounds[index]);
+            }
+        }
+        for (start..distances.len) |i| self.apply(results, i, &distances[i], &bounds[i]);
+    }
+
+    fn applyEligible(self: *ExRefine, index: usize, distance: *f32, bound: *f32) void {
         if (self.est == null) {
             // On failure keep the (valid, looser) 1-bit estimate and bound.
             if (self.prepare_failed) return;
@@ -4305,10 +4356,24 @@ fn scoreNativeLeafScan(
     now: fn () u64,
     elapsed: fn (u64) u64,
 ) !void {
+    profile.native_directory_reuses += @intFromBool(scan.directory_reused);
     if (scan.row_snapshot) |rows| {
-        // Dirty/native row manifests have no subgroup permutation or duplicate
-        // float16 plane. Preserve the global planner's fallback/order contract.
-        if (scratch.global_subgroups.active) try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now, elapsed);
+        profile.native_row_scans += 1;
+        profile.native_row_resident_hits += @intFromBool(scan.lease.ctx != null);
+        // Drain earlier subgroups before capturing the leaf cutoff, even
+        // when the manifest has already been reduced to one run.
+        if (scratch.global_subgroups.active) {
+            try search_types.checkCancelled(req);
+            try drainGlobalSubgroups(self, txn, scratch, req, approx_query, results, profile, false, now, elapsed);
+        }
+        // Consolidation has already restored a contiguous scoring plane.
+        // Reuse the ordinary native scorer, including its no-copy ID batches
+        // and extended-code refinement. A sliced run omits deleted rows.
+        // Multiple spans still share one prepared query and admission sink.
+        if (rows.runs.len == 1) {
+            const span = rows.runs[0].scan();
+            return scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results.admissionCutoff(), results, scratch, profile, use_search_cache, now, elapsed);
+        }
         if (!search_types.requiresExhaustiveCoverage(req) and filter_state.isTrivial() and req.key_predicate == null and req.filter_prefix.len == 0 and req.distance_over == null and req.distance_under == null) {
             const Sink = struct {
                 target: *search_results.ApproxSearchResults,
@@ -4319,6 +4384,9 @@ fn scoreNativeLeafScan(
                 refine: ?quantizer_mod.ExEstimator = null,
                 refine_alloc: Allocator = undefined,
                 refine_query: []const f32 = &.{},
+                // Run boundaries and eight-row flushes are physical details.
+                // Retain the cutoff from entry to the logical leaf.
+                leaf_cutoff: f32,
                 refine_enabled: bool = false,
                 refine_all: bool = false,
                 refine_margin: f32 = 2,
@@ -4328,14 +4396,14 @@ fn scoreNativeLeafScan(
                 pub fn writeRow(out: *@This(), set: *const proto.RaBitQuantizedVectorSet, row: usize, id: u64, distance: f32, bound: f32) void {
                     var d = distance;
                     var b = bound;
-                    if (out.refine_enabled and out.refine == null and set.hasEx() and (out.refine_all or d - out.refine_margin * b <= out.target.admissionCutoff())) {
+                    if (out.refine_enabled and out.refine == null and set.hasEx() and (out.refine_all or d - out.refine_margin * b <= out.leaf_cutoff)) {
                         out.refine = quantizer_mod.ExEstimator.init(out.refine_alloc, set, out.refine_query) catch blk: {
                             out.refine_enabled = false;
                             break :blk null;
                         };
                     }
                     if (out.refine) |*est| {
-                        if (set.hasEx() and set.ex_bits == est.codec.bits and (out.refine_all or d - out.refine_margin * b <= out.target.admissionCutoff())) {
+                        if (set.hasEx() and set.ex_bits == est.codec.bits and (out.refine_all or d - out.refine_margin * b <= out.leaf_cutoff)) {
                             const e = est.estimate(set, row);
                             d = e.distance;
                             b = e.bound;
@@ -4357,7 +4425,7 @@ fn scoreNativeLeafScan(
                 }
             };
             const start = now();
-            var sink = Sink{ .target = results, .refine_all = self.config.quantization_refine == .all, .refine_margin = self.config.quantization_refine_margin };
+            var sink = Sink{ .target = results, .leaf_cutoff = results.admissionCutoff(), .refine_all = self.config.quantization_refine == .all, .refine_margin = self.config.quantization_refine_margin };
             var ex_stack: ExRefine.Stack = .{};
             const ex_alloc = ex_stack.get(self.alloc, self.config.dims);
             if (self.config.quantization_bits > 1) {
@@ -4379,15 +4447,17 @@ fn scoreNativeLeafScan(
             return;
         }
         // Filtered/exact-range requests reuse the existing semantics on each
-        // borrowed span; no aggregate decode or changed authoritative scoring.
+        // borrowed span. Advance heap admission normally, but never let an
+        // earlier span change the later spans' refinement policy.
+        const entry_cutoff = results.admissionCutoff();
         for (rows.runs) |run| {
             try search_types.checkCancelled(req);
             const span = run.scan();
-            try scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now, elapsed);
+            try scoreLeafMemberIds(self, txn, leaf_id, false, true, span.member_ids, &span.quantized, null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, entry_cutoff, results, scratch, profile, use_search_cache, now, elapsed);
         }
         return;
     }
-    return scoreLeafMemberIds(self, txn, leaf_id, false, true, scan.member_ids, &scan.quantized, scan.projections, scan.subgroup_plan, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now, elapsed);
+    return scoreLeafMemberIds(self, txn, leaf_id, false, true, scan.member_ids, &scan.quantized, scan.projections, scan.subgroup_plan, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, null, results, scratch, profile, use_search_cache, now, elapsed);
 }
 
 const FilteredRaBitOutput = struct {
@@ -4453,6 +4523,76 @@ fn scoreFilteredRaBitRows(
         error.Canceled => error.Cancelled,
         else => err,
     };
+}
+
+fn streamedLeafSink(results: *search_results.ApproxSearchResults, ids: []const u64, refine: ?*ExRefine) NoCopyCandidateScoreSink {
+    if (refine) |r| r.leaf_cutoff = results.admissionCutoff();
+    return .{ .results = results, .ids = ids, .refine = refine };
+}
+
+test "four bit streamed scoring keeps the leaf cutoff after an early heap flush" {
+    const alloc = std.testing.allocator;
+    const dims = 8;
+    const count = 17;
+    var quantizer = try quantizer_mod.RaBitQuantizer.init(alloc, dims, 42, .l2_squared);
+    defer quantizer.deinit();
+    quantizer.ex_bits = 4;
+    const centroid: [dims]f32 = @splat(0);
+    const query: [dims]f32 = @splat(0.25);
+    var vectors: [count * dims]f32 = undefined;
+    var ids: [count]u64 = undefined;
+    for (&ids, 0..) |*id, i| {
+        id.* = i + 1;
+        for (vectors[i * dims ..][0..dims], 0..) |*v, j| v.* = @as(f32, @floatFromInt(i + j + 1)) / 64;
+    }
+    var set = try quantizer.quantize(&centroid, &vectors, count);
+    defer set.deinit(alloc);
+    var control = try search_results.ApproxSearchResults.initCapacity(alloc, 2, 8, 8);
+    defer control.deinit();
+    var streamed = try search_results.ApproxSearchResults.initCapacity(alloc, 2, 8, 8);
+    defer streamed.deinit();
+    var baseline = ExRefine{ .alloc = alloc, .query = &query, .set = &set, .all = false };
+    defer baseline.deinit();
+    var refined = ExRefine{ .alloc = alloc, .query = &query, .set = &set, .all = false };
+    defer refined.deinit();
+    // Include partial batches, rejected rows, exact cutoff equality and
+    // an all-rejected leaf where the estimator must stay uninitialized.
+    for (0..count + 1) |len| {
+        for ([_]f32{ -10, 0, 0.5, 1, std.math.inf(f32) }) |cutoff| {
+            var scalar = ExRefine{ .alloc = alloc, .query = &query, .set = &set, .all = false, .leaf_cutoff = cutoff };
+            defer scalar.deinit();
+            var masked = scalar;
+            defer masked.deinit();
+            var a: [count]f32 = undefined;
+            var b: [count]f32 = undefined;
+            for (0..count) |i| {
+                a[i] = @as(f32, @floatFromInt(i % 5)) * 0.5;
+                b[i] = @as(f32, @floatFromInt(i % 3)) * 0.25;
+            }
+            var d = a;
+            var e = b;
+            for (0..len) |i| scalar.apply(&control, i, &a[i], &b[i]);
+            masked.applyContiguous(&control, d[0..len], e[0..len]);
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&a), std.mem.asBytes(&d));
+            try std.testing.expectEqualSlices(u8, std.mem.asBytes(&b), std.mem.asBytes(&e));
+            try std.testing.expectEqual(scalar.refined, masked.refined);
+            try std.testing.expectEqual(scalar.est == null, masked.est == null);
+        }
+    }
+    var sink = streamedLeafSink(&streamed, &ids, &refined);
+    var distances: [count]f32 = @splat(100);
+    var bounds: [count]f32 = @splat(0);
+    for (0..count) |i| {
+        if (i == 8) try std.testing.expect(streamed.admissionCutoff() < distances[i]);
+        sink.write(i, distances[i], bounds[i]);
+        baseline.apply(&control, i, &distances[i], &bounds[i]);
+    }
+    sink.flush();
+    control.addApproxResults(&ids, &distances, &bounds);
+    try std.testing.expectEqual(@as(u64, count), refined.refined);
+    control.sort();
+    streamed.sort();
+    try std.testing.expectEqualDeep(control.items.items, streamed.items.items);
 }
 
 test "filtered RaBitQ scoring skips fragmented rows past the range limit" {
@@ -4535,6 +4675,8 @@ fn scoreLeafMemberIds(
     exact_query_measure: f32,
     req: search_types.SearchRequest,
     filter_state: *const search_types.RequestFilterState,
+    // Present only for borrowed row runs (including a consolidated single run).
+    row_leaf_cutoff: ?f32,
     results: *search_results.ApproxSearchResults,
     scratch: anytype,
     profile: *search_types.SearchProfile,
@@ -4554,7 +4696,7 @@ fn scoreLeafMemberIds(
         while (begin < member_ids.len) {
             try search_types.checkCancelled(req);
             const end = @min(member_ids.len, begin + exact_wave_size);
-            try scoreLeafMemberIds(self, txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids[begin..end], null, if (plane) |value| value.slice(begin, end) else null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, results, scratch, profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            try scoreLeafMemberIds(self, txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids[begin..end], null, if (plane) |value| value.slice(begin, end) else null, null, approx_query, approx_query_measure, exact_query, exact_query_measure, req, filter_state, null, results, scratch, profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
             begin = end;
         }
         return;
@@ -4595,11 +4737,12 @@ fn scoreLeafMemberIds(
     // approximate heap. Filter first, then reuse the batched authoritative
     // scoring path below. Scratch remains bounded by one posting and top-k.
     const approximate_scoring = coverage_policy != .complete_snapshot;
-    const direct_no_copy = approximate_scoring and fuse_no_copy and native_projections == null and
+    const borrow_ids = approximate_scoring and (fuse_no_copy or row_leaf_cutoff != null) and native_projections == null and
         !filters_active and req.distance_over == null and req.distance_under == null and
         self.config.use_quantization and leaf_has_fresh_stored_payload and native_quantized != null and
         std.meta.activeTag(native_quantized.?.*) == .rabit;
-    const direct_native_scoring = direct_no_copy or if (native_projections) |plane|
+    const direct_no_copy = borrow_ids and fuse_no_copy;
+    const direct_native_scoring = borrow_ids or if (native_projections) |plane|
         approximate_scoring and !filters_active and req.distance_over == null and req.distance_under == null and
             self.config.use_quantization and leaf_has_fresh_stored_payload and native_quantized != null and
             std.meta.activeTag(native_quantized.?.*) == .rabit and
@@ -4608,6 +4751,11 @@ fn scoreLeafMemberIds(
         false;
     if (!direct_native_scoring) {
         try scratch.ensureVectorFetchCapacity(self.alloc, member_ids.len);
+    } else if (borrow_ids and !direct_no_copy) {
+        // The row lease pins IDs in scoring order. Keep the array kernel
+        // and its whole-leaf refinement pass, but grow only the two score
+        // columns. Neither a position map nor an exact decode is needed.
+        try scratch.ensureScoreCapacity(self.alloc, member_ids.len);
     }
     // Native unfiltered scoring consumes the leased IDs and identity row
     // order directly. Do not write two scratch arrays for every routed vector
@@ -4714,7 +4862,7 @@ fn scoreLeafMemberIds(
             profile.ex_refined_vectors += r.refined;
             r.deinit();
         };
-        var sink = NoCopyCandidateScoreSink{ .results = results, .ids = member_ids, .refine = if (refine) |*r| r else null };
+        var sink = streamedLeafSink(results, member_ids, if (refine) |*r| r else null);
         try self.quantizer.estimateDistancesTo(
             &native_quantized.?.rabit,
             approx_query,
@@ -4885,9 +5033,15 @@ fn scoreLeafMemberIds(
                     // The heap does not change during this pass, so the cutoff
                     // is conservative: it can only refine more, never less.
                     var refine = refine_init;
+                    refine.leaf_cutoff = row_leaf_cutoff;
                     defer refine.deinit();
                     if (direct_native_scoring) {
-                        for (0..count) |i| refine.apply(results, i, &distances[i], &error_bounds[i]);
+                        const mask = if (comptime @hasDecl(NativeIndex, "nativeRefineMask")) self.nativeRefineMask() else false;
+                        if (mask and !refine.all and count >= 8) {
+                            refine.applyContiguous(results, distances, error_bounds);
+                        } else {
+                            for (0..count) |i| refine.apply(results, i, &distances[i], &error_bounds[i]);
+                        }
                     } else {
                         // Filtered members score at their original positions.
                         for (original_positions) |pos| refine.apply(results, pos, &distances[pos], &error_bounds[pos]);
@@ -5264,6 +5418,10 @@ fn rerankResultsWithCachePolicy(
     defer profile.rerank_ns += elapsed_fn_u64(start);
     const coverage_policy = search_types.coveragePolicy(req);
     const ranked_items = approx_results.items.items;
+    const compact_sort = if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCompactRerankSort"))
+        self.nativeCompactRerankSort()
+    else
+        false;
     const has_extra_filters = search_runtime.requestHasExtraFilters(req, filter_state);
     try scratch.ensureRerankCapacity(self.alloc, ranked_items.len);
 
@@ -5275,7 +5433,7 @@ fn rerankResultsWithCachePolicy(
     const projection_start = now_fn_u64();
     try completeDeferredProjectionScores(self.config, query, query_measure, ranked_items, req.cancellation);
     profile.projection_completion_ns += elapsed_fn_u64(projection_start);
-    search_mod.sortApproxResultsByDistance(ranked_items);
+    search_mod.sortRerankCandidates(ranked_items, scratch.vector_ids, scratch.positions, compact_sort);
 
     var rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
 
@@ -5316,6 +5474,10 @@ fn rerankResultsWithCachePolicy(
 
     var rerank_count = rerank_selection.rerank_candidate_count;
     var completing_promoted = false;
+    const count_bounds = if (comptime @hasDecl(childType(@TypeOf(self)), "nativeCountRerankBounds"))
+        self.nativeCountRerankBounds()
+    else
+        false;
     while (rerank_count > 0) {
         const select_start = now_fn_u64();
         var rerank_positions = selectedRerankCandidatePositionsInto(ranked_items, rerank_selection.flags, scratch.positions[0..rerank_count]);
@@ -5465,7 +5627,7 @@ fn rerankResultsWithCachePolicy(
                 offset = batch_end;
             }
             external_scored = true;
-            search_mod.sortApproxResultsByDistance(ranked_items);
+            search_mod.sortRerankCandidates(ranked_items, scratch.vector_ids, scratch.positions, compact_sort);
             const completion_count = markAuthoritativeCompletionCandidates(
                 rerank_selection.flags,
                 ranked_items,
@@ -5579,6 +5741,7 @@ fn rerankResultsWithCachePolicy(
                     score_count,
                     complete_scores,
                     scratch.distances,
+                    count_bounds,
                 )) {
                     profile.rerank_candidates_skipped_by_bound += rerank_positions.len - offset;
                     discardPendingRerankCandidates(ranked_items, rerank_selection.flags);
@@ -5665,7 +5828,7 @@ fn rerankResultsWithCachePolicy(
         }
 
         const resort_start = now_fn_u64();
-        search_mod.sortApproxResultsByDistance(ranked_items);
+        search_mod.sortRerankCandidates(ranked_items, scratch.vector_ids, scratch.positions, compact_sort);
         profile.rerank_resort_ns += elapsed_fn_u64(resort_start);
         if (!complete_scores) break;
         // Exact scores can promote previously unselected estimates into the
@@ -6061,6 +6224,7 @@ fn remainingRerankCandidatesCannotEnter(
     top_k: usize,
     require_source_witnesses: bool,
     upper_storage: []f32,
+    count_bounds: bool,
 ) bool {
     if (top_k == 0 or upper_storage.len < ranked_items.len) return false;
     var retained_count: usize = 0;
@@ -6079,12 +6243,40 @@ fn remainingRerankCandidatesCannotEnter(
         retained_count += 1;
     }
     if (retained_count < top_k or !std.math.isFinite(pending_lower)) return false;
+    if (count_bounds) {
+        // kth(upper) < min(pending) iff at least k retained witnesses
+        // strictly precede it. Equal distances can still change ID order.
+        // The existing scratch is contiguous and contains finite bounds only.
+        var witnesses: usize = 0;
+        for (upper_storage[0..retained_count]) |upper| witnesses += @intFromBool(upper < pending_lower);
+        return witnesses >= top_k;
+    }
     std.mem.sort(f32, upper_storage[0..retained_count], {}, struct {
         fn lessThan(_: void, lhs: f32, rhs: f32) bool {
             return lhs < rhs;
         }
     }.lessThan);
     return upper_storage[top_k - 1] < pending_lower;
+}
+
+test "progressive rerank witness counting agrees with sorted bounds at every cutoff" {
+    var items: [37]search_results.ApproxSearchResult = undefined;
+    var pending: [items.len]bool = undefined;
+    var storage: [items.len]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(593);
+    const random = prng.random();
+    for (0..48) |trial| {
+        for (&items, &pending, 0..) |*item, *flag, i| {
+            item.* = .{ .vector_id = i + 1, .distance = if (i == 0) std.math.inf(f32) else @as(f32, @floatFromInt(random.int(u4))) - 8, .error_bound = @floatFromInt(random.int(u2)), .source_scored = random.boolean() };
+            flag.* = trial == 0 or (trial > 1 and random.boolean());
+        }
+        for ([_]bool{ false, true }) |strict| {
+            for (0..items.len + 2) |k| {
+                const expected = remainingRerankCandidatesCannotEnter(&items, &pending, k, strict, &storage, false);
+                try std.testing.expectEqual(expected, remainingRerankCandidatesCannotEnter(&items, &pending, k, strict, &storage, true));
+            }
+        }
+    }
 }
 
 test "progressive rerank stops only beyond retained kth upper bound" {
@@ -6095,20 +6287,25 @@ test "progressive rerank stops only beyond retained kth upper bound" {
         .{ .vector_id = 4, .distance = 6.0, .error_bound = 0.5 },
     };
     var storage: [items.len]f32 = undefined;
-    try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, false, &storage));
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true, true, true }, 2, false, &storage));
+    try std.testing.expect(remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, false, &storage, true));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, true, true, true }, 2, false, &storage, true));
 
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, true, &storage));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&items, &.{ false, false, true, true }, 2, true, &storage, true));
     var verified = items;
     for (verified[0..2]) |*item| {
         item.source_scored = true;
         item.error_bound = 0;
     }
-    try std.testing.expect(remainingRerankCandidatesCannotEnter(&verified, &.{ false, false, true, true }, 2, true, &storage));
+    try std.testing.expect(remainingRerankCandidatesCannotEnter(&verified, &.{ false, false, true, true }, 2, true, &storage, true));
+    // An equal lower bound can still win the ID tie break.
+    verified[2].distance = 2;
+    verified[2].error_bound = 0;
+    verified[2].vector_id = 0;
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&verified, &.{ false, false, true, true }, 2, true, &storage, true));
     var overlapping = items;
     overlapping[2].distance = 2.0;
     overlapping[2].error_bound = 0.5;
-    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&overlapping, &.{ false, false, true, true }, 2, false, &storage));
+    try std.testing.expect(!remainingRerankCandidatesCannotEnter(&overlapping, &.{ false, false, true, true }, 2, false, &storage, true));
 }
 
 fn selectedRerankCandidatePositions(
@@ -8729,6 +8926,7 @@ pub fn insertWithMetadataTxnOptions(
     now_fn_u64: fn () u64,
     elapsed_fn_u64: fn (u64) u64,
 ) !void {
+    self.write_profile.insert_calls += 1;
     return insertWithMetadataTxnOptionsRouted(self, txn, vector_id, vector_data, pretransformed_vector, metadata_value, transformed_vector, options, now_fn_u64, elapsed_fn_u64, null);
 }
 
@@ -8770,7 +8968,6 @@ fn insertWithMetadataTxnOptionsRouted(
     route: ?MutationRoute,
 ) !void {
     try self.bindTxnLike(txn);
-    self.write_profile.insert_calls += 1;
     const Options = @TypeOf(options);
     const assume_absent_ids = if (@hasField(Options, "assume_absent_ids")) options.assume_absent_ids else false;
     const centroid_only_routing = if (@hasField(Options, "centroid_only_routing")) options.centroid_only_routing else false;
@@ -8801,14 +8998,14 @@ fn insertWithMetadataTxnOptionsRouted(
         .batch_vectors = batch_vectors,
     };
 
-    const transform_start = now_fn_u64();
     const effective_transformed = if (pretransformed_vector) |existing|
         existing
     else blk: {
+        const transform_start = now_fn_u64();
         _ = self.transformVector(vector_data, transformed_vector);
+        self.write_profile.insert_transform_ns += elapsed_fn_u64(transform_start);
         break :blk transformed_vector;
     };
-    self.write_profile.insert_transform_ns += elapsed_fn_u64(transform_start);
     var compare_vector_storage: ?[]f32 = null;
     defer if (compare_vector_storage) |buf| self.alloc.free(buf);
     var previous_vector_storage: ?[]f32 = null;
@@ -8935,6 +9132,18 @@ fn insertWithMetadataTxnOptionsRouted(
     const leaf_overflows = leaf.members.len > self.config.leaf_size;
     const defer_leaf_split = shouldDeferOversizedLeafSplit(self, &leaf, batch_insert_options);
     var save_options = batch_insert_options;
+    // Change the intermediate save only. The split sees the original
+    // options, verifies the pinned membership and revisions and falls back
+    // to exact vectors on any mismatch.
+    if (comptime @hasDecl(childType(@TypeOf(self)), "deferImmediateSplitPayload")) {
+        if (leaf_overflows and !defer_leaf_split and !batch_insert_options.bulk_ingest and
+            !batch_insert_options.defer_quantized_rebuild and batch_insert_options.batch_vectors != null and
+            splitReuseEligible(self, &leaf, batch_insert_options) and self.deferImmediateSplitPayload(&leaf))
+        {
+            save_options.defer_quantized_rebuild = true;
+            save_options.suppress_quantized_payload_persist = true;
+        }
+    }
     save_options.suppress_quantized_payload_persist = save_options.suppress_quantized_payload_persist or defer_leaf_split;
 
     if (metadata_value.len > 0) {
@@ -9630,17 +9839,23 @@ fn copyExactSplitSet(dims: usize, count: usize, value: *const hbc_runtime.Quanti
     }
 }
 
+fn splitReuseEligible(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions) bool {
+    // A delete/reinsert transaction can promote assume_absent_ids after
+    // applying deletes. It is never an append-only source batch.
+    return leaf.is_leaf and leaf.parent != 0 and self.config.dims >= 2 and
+        options.assume_absent_ids and !options.recompute_coalesced_centroids and
+        options.skip_vector_store and !options.suppress_quantized_payload_persist and
+        self.config.use_quantization and self.config.quantization_bits == 4 and
+        self.config.metric == .cosine and self.config.split_algo == .kmeans and
+        !self.config.experimental_emeans_leaf_splits and !self.config.prefer_key_local_leaf_splits and
+        self.quantizer.ex_bits == 4 and
+        !(options.defer_quantized_rebuild and shouldDeferQuantizedRebuildToBulkFinish(self, options));
+}
+
 // Decode only for k-means routing. Keep the original scoring origin and all
 // code planes. Never put approximate coordinates in the exact vector store.
 fn prepareSplitReuse(self: anytype, leaf: *const types.Node, options: hbc_runtime.BatchInsertOptions, matrix: []f32) !?hbc_runtime.QuantizedSet {
-    // A delete/reinsert transaction can promote assume_absent_ids after
-    // applying deletes. It is never an append-only source batch.
-    if (!leaf.is_leaf or self.config.dims < 2 or !options.assume_absent_ids or options.recompute_coalesced_centroids or
-        !options.skip_vector_store or options.suppress_quantized_payload_persist or
-        !self.config.use_quantization or self.config.quantization_bits != 4 or self.config.metric != .cosine or
-        self.config.split_algo != .kmeans or self.config.experimental_emeans_leaf_splits or self.config.prefer_key_local_leaf_splits or
-        leaf.parent == 0 or self.quantizer.ex_bits != 4 or
-        (options.defer_quantized_rebuild and shouldDeferQuantizedRebuildToBulkFinish(self, options))) return null;
+    if (!splitReuseEligible(self, leaf, options)) return null;
     var arena = std.heap.ArenaAllocator.init(self.alloc);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -10000,6 +10215,62 @@ fn splitRouteExperiment(self: anytype, txn: anytype, options: hbc_runtime.BatchI
     std.debug.print("split_route_budget members={} groups={} prefix={} requested={}\nsplit_diagnostic {s}\n", .{ ids.len, n, prefix, reads, @tagName(mode) });
 }
 
+// The tentative partition estimates which reconstructed vectors are
+// closest to its decision boundary. Fetch a bounded subset, then let the
+// ordinary splitter run with the original random stream and scoring codes.
+fn refineSplitBoundary(self: anytype, txn: anytype, options: hbc_runtime.BatchInsertOptions, ids: []const u64, matrix: []f32, percentage: usize) !void {
+    const batch = options.batch_vectors orelse return;
+    const dims: usize = self.config.dims;
+    const Candidate = struct {
+        index: usize,
+        gap: f32,
+        fn less(_: void, a: @This(), b: @This()) bool {
+            return if (a.gap == b.gap) a.index < b.index else a.gap < b.gap;
+        }
+    };
+    var eligible: usize = 0;
+    for (ids) |id| if (batch.get(id) == null) {
+        eligible += 1;
+    };
+    if (eligible == 0) return;
+    const limit = @min(eligible, (eligible * percentage + 99) / 100);
+    if (limit == eligible) return loadTransformedVectorIdsIntoMatrix(self, txn, ids, matrix, options);
+    const candidates = try self.alloc.alloc(Candidate, eligible);
+    defer self.alloc.free(candidates);
+    {
+        const prior = self.rng;
+        defer self.rng = prior;
+        const trial = try self.splitVectorSet(&.{ .dims = dims, .count = ids.len, .data = matrix }, ids);
+        defer {
+            self.alloc.free(trial.c1);
+            self.alloc.free(trial.c2);
+            self.alloc.free(trial.g1);
+            self.alloc.free(trial.g2);
+        }
+        var n: usize = 0;
+        for (ids, 0..) |id, i| {
+            if (batch.get(id) != null) continue;
+            const v = matrix[i * dims ..][0..dims];
+            const gap = @abs(vec.distance(v, trial.c1, .cosine) - vec.distance(v, trial.c2, .cosine));
+            candidates[n] = .{ .index = i, .gap = if (std.math.isFinite(gap)) gap else 0 };
+            n += 1;
+        }
+    }
+    std.mem.sortUnstable(Candidate, candidates, {}, Candidate.less);
+    // Bound simultaneous temporary exact rows even for oversized leaves.
+    var selected: [32]u64 = undefined;
+    const rows = try self.alloc.alloc(f32, @min(limit, selected.len) * dims);
+    defer self.alloc.free(rows);
+    var start: usize = 0;
+    while (start < limit) {
+        const end = @min(start + selected.len, limit);
+        for (candidates[start..end], 0..) |item, i| selected[i] = ids[item.index];
+        try loadTransformedVectorIdsIntoMatrix(self, txn, selected[0 .. end - start], rows, options);
+        for (candidates[start..end], 0..) |item, i| @memcpy(matrix[item.index * dims ..][0..dims], rows[i * dims ..][0..dims]);
+        start = end;
+    }
+}
+
 pub fn splitLeafWithOptions(
     self: anytype,
     txn: anytype,
@@ -10051,6 +10322,9 @@ pub fn splitLeafWithOptions(
         // through the same workspace and batch lookup as an exact split.
         try loadTransformedVectorIdsIntoMatrix(self, txn, leaf.members, vec_data, options);
         if (builtin.is_test) std.debug.print("split_exact_routing members={}\n", .{count});
+    } else if (can_reuse and reused != null and diagnostic == .normal and @hasDecl(childType(@TypeOf(self)), "splitRefinementPercent")) {
+        const pct = self.splitRefinementPercent();
+        if (pct > 0) try refineSplitBoundary(self, txn, options, leaf.members, vec_data, pct);
     }
     if (builtin.is_test and can_reuse and reused != null) switch (diagnostic) {
         .matching_rows => try matchingRowsExperiment(self, txn, options, leaf.members, vec_data, &reused.?.rabit),
@@ -10566,7 +10840,7 @@ pub fn batchApplyOptions(
         try batchInsertAssumeAbsentGroupedTxnOptions(self, &batch, writes, insert_options, now_fn, elapsed_fn)
     else
         false;
-    if (!grouped) try batchInsertWithMetadataTxnOptions(self, &batch, writes, insert_options);
+    if (!grouped) try batchInsertWithMetadataTxnTimed(self, &batch, writes, insert_options, now_fn, elapsed_fn);
     try finalizeWriteTxnOptions(self, &batch, insert_options, now_fn, elapsed_fn);
     const commit_start = now_fn();
     try markPublishSearchStateCommittingIfSupported(self, publishing);
@@ -10599,7 +10873,7 @@ pub fn batchInsertWithMetadataOptions(
             try batchInsertAssumeAbsentGroupedTxnOptions(self, &batch, items, options, now_fn, elapsed_fn)
         else
             false;
-        if (!grouped) try batchInsertWithMetadataTxnOptions(self, &batch, items, options);
+        if (!grouped) try batchInsertWithMetadataTxnTimed(self, &batch, items, options, now_fn, elapsed_fn);
         try finalizeWriteTxnOptions(self, &batch, options, now_fn, elapsed_fn);
         const commit_start = now_fn();
         try markPublishSearchStateCommittingIfSupported(self, publishing);
@@ -10613,7 +10887,7 @@ pub fn batchInsertWithMetadataOptions(
         var txn = try self.beginRuntimeWriteTxn();
         errdefer txn.abort();
         errdefer abortVectorCacheMutationsIfSupported(self);
-        try batchInsertWithMetadataTxnOptions(self, &txn, items, options);
+        try batchInsertWithMetadataTxnTimed(self, &txn, items, options, now_fn, elapsed_fn);
         try finalizeWriteTxnOptions(self, &txn, options, now_fn, elapsed_fn);
         const commit_start = now_fn();
         try markPublishSearchStateCommittingIfSupported(self, publishing);
@@ -12979,6 +13253,19 @@ pub fn batchInsertWithMetadataTxnOptions(
     items: []const hbc_runtime.BatchInsertItem,
     options: hbc_runtime.BatchInsertOptions,
 ) !void {
+    return batchInsertWithMetadataTxnTimed(self, txn, items, options, nowNsU64Fixed, elapsedSinceU64Fixed);
+}
+
+// Preserve the caller's clock on the ungrouped streaming path. The batch
+// loop owns the insert count even when an item bypasses the routed helper.
+fn batchInsertWithMetadataTxnTimed(
+    self: anytype,
+    txn: anytype,
+    items: []const hbc_runtime.BatchInsertItem,
+    options: hbc_runtime.BatchInsertOptions,
+    now_fn: fn () u64,
+    elapsed_fn: fn (u64) u64,
+) !void {
     try self.bindTxnLike(txn);
     var transformed_vector_storage = try self.alloc.alloc(f32, self.config.dims);
     const transformed_vector = transformed_vector_storage[0..];
@@ -13006,16 +13293,13 @@ pub fn batchInsertWithMetadataTxnOptions(
         if (comptime @hasDecl(childType(@TypeOf(self)), "checkConstruction")) try self.checkConstruction();
         var route: ?MutationRoute = null;
         self.write_profile.insert_calls += 1;
-        const effective_transformed = blk: {
-            const transform_start = nowNsU64Fixed();
-            const transformed = if (item.transformed) |existing|
-                existing
-            else blk_transformed: {
-                _ = self.transformVector(item.vector, transformed_vector);
-                break :blk_transformed transformed_vector;
-            };
-            self.write_profile.insert_transform_ns += elapsedSinceU64Fixed(transform_start);
-            break :blk transformed;
+        const effective_transformed = if (item.transformed) |existing|
+            existing
+        else blk: {
+            const transform_start = now_fn();
+            _ = self.transformVector(item.vector, transformed_vector);
+            self.write_profile.insert_transform_ns += elapsed_fn(transform_start);
+            break :blk transformed_vector;
         };
 
         if (!options.assume_absent_ids) {
@@ -13028,13 +13312,13 @@ pub fn batchInsertWithMetadataTxnOptions(
                     self.write_profile.noop_existing_skips += 1;
                     continue;
                 }
-                const find_leaf_start = nowNsU64Fixed();
+                const find_leaf_start = now_fn();
                 const allow_quantized_routing = if (@hasField(@TypeOf(options), "allow_quantized_routing"))
                     options.allow_quantized_routing
                 else
                     !options.centroid_only_routing;
                 const leaf_id = try posting.CentroidDirectory.findPosting(self, txn, self.metadata.root_node, effective_transformed, allow_quantized_routing);
-                self.write_profile.insert_find_leaf_ns += elapsedSinceU64Fixed(find_leaf_start);
+                self.write_profile.insert_find_leaf_ns += elapsed_fn(find_leaf_start);
                 self.write_profile.insert_find_leaf_calls += 1;
                 route = .{ .existing_leaf = existing_leaf_id, .target_leaf = leaf_id, .centroid_cache = if (options.skip_vector_store and options.defer_quantized_rebuild) &centroid_cache[@intCast(existing_leaf_id % centroid_cache.len)] else null };
                 if (existing_leaf_id == leaf_id) {
@@ -13075,7 +13359,7 @@ pub fn batchInsertWithMetadataTxnOptions(
         }
 
         membership_changed = true;
-        try insertWithMetadataTxnOptionsRouted(self, txn, item.vector_id, item.vector, effective_transformed, item.metadata, transformed_vector, options, nowNsU64Fixed, elapsedSinceU64Fixed, route);
+        try insertWithMetadataTxnOptionsRouted(self, txn, item.vector_id, item.vector, effective_transformed, item.metadata, transformed_vector, options, now_fn, elapsed_fn, route);
     }
 
     for (deferred_leaf_centroid_deltas.items) |entry| {
@@ -13089,7 +13373,7 @@ pub fn batchInsertWithMetadataTxnOptions(
         };
         defer leaf.deinit(self.alloc);
         if (!leaf.is_leaf) continue;
-        const mutate_start = nowNsU64Fixed();
+        const mutate_start = now_fn();
         posting.PostingStore.noteVectorsChanged(&leaf);
         if (shouldDeferPostingCentroidRefresh(self, &leaf)) {
             self.write_profile.posting_lazy_centroid_deferrals += 1;
@@ -13099,7 +13383,7 @@ pub fn batchInsertWithMetadataTxnOptions(
             try posting.PostingStore.recomputeCentroid(self, txn, &leaf);
         };
         try self.saveNodeWithOptionsMode(txn, &leaf, options, false);
-        self.write_profile.insert_mutate_leaf_ns += elapsedSinceU64Fixed(mutate_start);
+        self.write_profile.insert_mutate_leaf_ns += elapsed_fn(mutate_start);
     }
 
     for (deferred_recompute_leaf_ids.items) |leaf_id| {
@@ -13110,7 +13394,7 @@ pub fn batchInsertWithMetadataTxnOptions(
         };
         defer leaf.deinit(self.alloc);
         if (!leaf.is_leaf) continue;
-        const mutate_start = nowNsU64Fixed();
+        const mutate_start = now_fn();
         posting.PostingStore.noteVectorsChanged(&leaf);
         if (shouldDeferPostingCentroidRefresh(self, &leaf)) {
             self.write_profile.posting_lazy_centroid_deferrals += 1;
@@ -13118,7 +13402,7 @@ pub fn batchInsertWithMetadataTxnOptions(
             try posting.PostingStore.recomputeCentroid(self, txn, &leaf);
         }
         try self.saveNodeWithOptionsMode(txn, &leaf, options, false);
-        self.write_profile.insert_mutate_leaf_ns += elapsedSinceU64Fixed(mutate_start);
+        self.write_profile.insert_mutate_leaf_ns += elapsed_fn(mutate_start);
     }
 
     var refreshed_parents = std.ArrayListUnmanaged(u64).empty;
@@ -13137,9 +13421,9 @@ pub fn batchInsertWithMetadataTxnOptions(
             if (parent_id != 0) self.write_profile.posting_lazy_ancestor_deferrals += 1;
             continue;
         }
-        const mutate_start = nowNsU64Fixed();
+        const mutate_start = now_fn();
         try recomputeAncestorCentroidsWithOptions(self, txn, parent_id, options);
-        self.write_profile.insert_mutate_leaf_ns += elapsedSinceU64Fixed(mutate_start);
+        self.write_profile.insert_mutate_leaf_ns += elapsed_fn(mutate_start);
     }
 }
 

@@ -186,6 +186,9 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
                     return error.PdfExtractionUnavailable;
                 }
 
+                pub fn pageMayHaveVisuals(_: *Reader, _: usize) anyerror!bool {
+                    return error.UnsupportedFormat;
+                }
                 pub fn extractPageRotation(_: *const Reader, _: usize) anyerror!?i32 {
                     return error.PdfExtractionUnavailable;
                 }
@@ -1065,7 +1068,13 @@ pub fn transcriptSpansFromSegmentsAlloc(alloc: Allocator, text: []const u8, segm
         }
         const start = found;
         const end = start + phrase.len;
-        const segment_end_ms = @max(segment.end_ms, segment.start_ms);
+        // Consume even an untimed phrase so a later repetition cannot
+        // inherit its offsets. Keep the text, but never invent a clock.
+        if (segment.end_ms <= segment.start_ms) {
+            cursor = end;
+            continue;
+        }
+        const segment_end_ms = segment.end_ms;
         const speaker_index = speakers.indexOf(segment.speaker);
         var speaker_bits = speakerBit(speaker_index);
         for (segment.speakers) |label| speaker_bits |= speakerBit(speakers.indexOf(label));
@@ -1132,13 +1141,20 @@ fn appendWordSentenceSpans(
     var group_start_ms: u64 = 0;
     var group_end: usize = 0;
     var group_end_ms: u64 = 0;
-    var located: usize = 0;
+    var previous_start_ms = segment.start_ms;
     for (segment.words, 0..) |word, index| {
         const spelled = std.mem.trim(u8, word.text, " \t\r\n");
         if (spelled.len == 0) continue;
-        const start = std.mem.indexOfPos(u8, text, cursor, spelled) orelse break;
+        // Word timing is usable only when it covers the complete phrase.
+        // Searching ahead can silently attach a repeated word to the wrong time.
+        const remaining = std.mem.trimStart(u8, text[cursor..], &std.ascii.whitespace);
+        if (!std.mem.startsWith(u8, remaining, spelled) or word.end_ms <= word.start_ms or word.start_ms < previous_start_ms) {
+            spans.shrinkRetainingCapacity(first_len);
+            return false;
+        }
+        previous_start_ms = word.start_ms;
+        const start = text.len - remaining.len;
         const end = start + spelled.len;
-        located += 1;
         if (group_start == null) {
             group_start = start;
             group_start_ms = @min(@max(word.start_ms, segment.start_ms), segment_end_ms);
@@ -1171,7 +1187,15 @@ fn appendWordSentenceSpans(
             .extra_speakers = speaker_mask.extra(speaker_bits),
         });
     }
-    if (located == 0) {
+    // If the word clock collapsed, use the actual phrase interval
+    // for the entire phrase. Do not leave a mix of both resolutions.
+    for (spans.items[first_len..]) |span| {
+        if (span.end_ms <= span.start_ms) {
+            spans.shrinkRetainingCapacity(first_len);
+            return false;
+        }
+    }
+    if (cursor != text.len) {
         spans.shrinkRetainingCapacity(first_len);
         return false;
     }
@@ -1603,6 +1627,46 @@ test "OCR resume contact sheet placeholders are not labels" {
     try std.testing.expect(!missingContactLabels("ordinary table 001 002 003"));
 }
 
+// Derived from the published evidence. These fields never authorize reuse,
+// replace a review or change the fingerprint of a retained unit.
+pub const PageTasks = struct {
+    const Status = enum { completed, not_applicable, partial, failed, pending, unknown };
+    native_text: ?Status = null,
+    ocr: ?Status = null,
+    captioning: ?Status = null,
+};
+
+pub fn pageTasks(unit: Unit) ?PageTasks {
+    if (unit.page_number == null or !std.mem.eql(u8, unit.unit_type, "page")) return null;
+    const status = unit.extraction_status orelse "";
+    const pending = std.mem.startsWith(u8, status, "pending_");
+    const failed = std.mem.startsWith(u8, status, "failed_");
+    if (std.mem.startsWith(u8, unit.method, "visual_")) {
+        return .{ .captioning = if (pending) .pending else if (failed) .failed else if (std.mem.eql(u8, unit.method, "visual_skipped")) .not_applicable else if (std.mem.eql(u8, status, "completed") or std.mem.eql(u8, status, "completed_no_text")) .completed else .unknown };
+    }
+    const native: PageTasks.Status = if (unit.native_text_diagnostics) |d| (if (d.extraction_complete and !d.actual_text_incomplete) .completed else .partial) else .unknown;
+    const literal = std.mem.eql(u8, unit.method, "pdf_text") and hasMeaningfulOcrContent(unit.text);
+    return .{ .native_text = native, .ocr = if (pending) .pending else if (failed) (if (literal) .partial else .failed) else if (unit.ocr_attempted and std.mem.startsWith(u8, status, "completed")) .completed else if (status.len == 0 and !unit.ocr_attempted and pageQuality(unit).status == .accepted) .not_applicable else .unknown };
+}
+
+test "PDF evidence tasks preserve independent literal and generated coverage" {
+    var unit = Unit{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .method = @constCast("pdf_text"), .page_number = 1, .text = @constCast("ABCD00000012"), .ocr_attempted = true, .extraction_status = @constCast("failed_ocr") };
+    try std.testing.expect(pageTasks(unit).?.ocr == .partial);
+    unit.text = @constCast("");
+    try std.testing.expect(pageTasks(unit).?.ocr == .failed);
+    unit.method = @constCast("visual_description");
+    unit.extraction_status = @constCast("completed");
+    const tasks = pageTasks(unit).?;
+    try std.testing.expect(tasks.captioning == .completed and tasks.ocr == null and tasks.native_text == null);
+    unit.method = @constCast("visual_skipped");
+    unit.extraction_status = null;
+    try std.testing.expect(pageTasks(unit).?.captioning == .not_applicable);
+}
+
+pub fn hasReviewCrop(u: Unit) bool {
+    return std.mem.indexOf(u8, u.ocr_output_quality orelse return false, "\"review_crop\":true") != null;
+}
+
 pub fn pageQuality(u: Unit) PageQuality {
     const status = u.extraction_status orelse "";
     if (@hasField(Unit, "page_review")) {
@@ -1619,11 +1683,13 @@ pub fn pageQuality(u: Unit) PageQuality {
         return .{};
     }
     if (u.ocr_output_quality == null) return .{};
+    if (std.mem.indexOf(u8, u.ocr_output_quality.?, "\"native_stamp_conflict\":true") != null) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     if (std.mem.endsWith(u8, u.extraction_warning orelse "", ";quality_retry=identifier_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     const warning = u.extraction_warning orelse "";
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
-    if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
+    if (std.mem.indexOf(u8, u.ocr_output_quality.?, "\"generated_figure\":true") != null) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "generated_figure" } };
+    if (hasReviewCrop(u) or std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
     if (hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
@@ -1749,7 +1815,70 @@ pub const UnitSink = struct {
     on_end: *const fn (ptr: *anyopaque) anyerror!void,
 };
 
+pub const CaptionRegion = struct { page: u32, bbox: [4]u16 };
+
+const CaptionSelection = struct {
+    regions: []const CaptionRegion = &.{},
+    policy: enum { auto, all, explicit } = .auto,
+    pages: []const usize = &.{},
+
+    fn parse(a: Allocator, ocr: std.json.ObjectMap) !CaptionSelection {
+        const invalid = error.InvalidDocumentExtractionConfig;
+        var selection = CaptionSelection{};
+        if (ocr.get("caption_selection")) |v| {
+            if (v != .string) return invalid;
+            selection.policy = std.meta.stringToEnum(@TypeOf(selection.policy), v.string) orelse return invalid;
+        }
+        if (selection.policy != .explicit) {
+            if (ocr.contains("caption_pages") or ocr.contains("caption_regions")) return invalid;
+            return selection;
+        }
+        if (ocr.get("caption_regions")) |raw| {
+            if (ocr.contains("caption_pages") or raw != .array or raw.array.items.len == 0 or raw.array.items.len > 256) return invalid;
+            const regions = try a.alloc(CaptionRegion, raw.array.items.len);
+            errdefer a.free(regions);
+            for (raw.array.items, regions) |v, *r| {
+                if (v != .object or v.object.count() != 2) return invalid;
+                const page = v.object.get("page") orelse return invalid;
+                const bbox = v.object.get("bbox") orelse return invalid;
+                if (page != .integer or page.integer <= 0 or page.integer > std.math.maxInt(u32) or bbox != .array or bbox.array.items.len != 4) return invalid;
+                r.page = @intCast(page.integer);
+                for (bbox.array.items, &r.bbox) |n, *dst| {
+                    if (n != .integer or n.integer < 0 or n.integer > 1000) return invalid;
+                    dst.* = @intCast(n.integer);
+                }
+                if (r.bbox[0] >= r.bbox[2] or r.bbox[1] >= r.bbox[3]) return invalid;
+            }
+            selection.regions = regions;
+            return selection;
+        }
+        const pages = ocr.get("caption_pages") orelse return invalid;
+        if (pages != .array or pages.array.items.len == 0 or pages.array.items.len > 4096) return invalid;
+        const numbers = try a.alloc(usize, pages.array.items.len);
+        errdefer a.free(numbers);
+        var prev: usize = 0;
+        for (pages.array.items, numbers) |page, *dst| {
+            if (page != .integer or page.integer <= prev or page.integer > std.math.maxInt(u32)) return invalid;
+            dst.* = @intCast(page.integer);
+            prev = dst.*;
+        }
+        selection.pages = numbers;
+        return selection;
+    }
+
+    fn includes(self: CaptionSelection, number: usize) bool {
+        for (self.regions) |r| if (r.page == number) return true;
+        const i = std.sort.lowerBound(usize, self.pages, number, struct {
+            fn compare(key: usize, item: usize) std.math.Order {
+                return std.math.order(key, item);
+            }
+        }.compare);
+        return i < self.pages.len and self.pages[i] == number;
+    }
+};
+
 pub const NativeTextConfig = struct {
+    captions: CaptionSelection = .{},
     policy: NativeTextPolicy = .page,
     quality: TextQualityConfig = .{},
 };
@@ -1824,6 +1953,8 @@ pub const Config = struct {
         if (self.checksum_field.len > 0) alloc.free(@constCast(self.checksum_field));
         if (self.version_field.len > 0) alloc.free(@constCast(self.version_field));
         if (self.last_modified_field.len > 0) alloc.free(@constCast(self.last_modified_field));
+        alloc.free(self.native_text.captions.pages);
+        alloc.free(self.native_text.captions.regions);
         if (self.ocr_config_json.len > 0) alloc.free(@constCast(self.ocr_config_json));
         if (self.ocr_prompt.len > 0) alloc.free(@constCast(self.ocr_prompt));
         if (self.ocr_recovery_generator_json.len > 0) alloc.free(self.ocr_recovery_generator_json);
@@ -1932,6 +2063,7 @@ test "document extraction parses independent native text policy and quality" {
 }
 
 pub const OcrMode = enum {
+    visual_descriptions,
     auto,
     always,
 };
@@ -1981,6 +2113,8 @@ fn normalizedPromptTextEqual(a_raw: []const u8, b_raw: []const u8) bool {
 }
 
 pub const TextQualityConfig = struct {
+    /// Borrowed output acceptance criteria for the generated-text batch.
+    caption_regions: []const CaptionRegion = &.{},
     min_chars: usize = 50,
     garbled_min_words: usize = 20,
     garbled_sample_words: usize = 50,
@@ -2679,18 +2813,57 @@ pub fn parseConfig(alloc: Allocator, raw: []const u8) !Config {
     config.last_modified_field = try dupeSourceStringField(alloc, object, "last_modified_field");
     config.html_strip_tags = (try boolField(object, "html_strip_tags")) orelse true;
     // Removed fields fail loudly rather than being silently ignored.
-    inline for (.{ "ocr_fallback", "transcribe_audio" }) |removed| {
+    inline for (.{ "ocr_fallback", "transcribe_audio", "captioning" }) |removed| {
         if (object.get(removed) != null) return error.InvalidDocumentExtractionConfig;
     }
     try parseNativeTextOptions(object, &config);
     try parseOcrOptions(alloc, object, &config);
     if (config.ocr_enabled) switch (config.ocr_executor) {
         .reader => try validateReaderConfigJson(alloc, config.ocr_config_json, effectiveOcrPrompt(config)),
-        .generator => try validateGeneratorConfigJson(alloc, config.ocr_config_json),
+        .generator => try validateGeneratorConfigJson(alloc, config.ocr_config_json, config.ocr_mode == .visual_descriptions),
     };
+    if (config.ocr_mode == .visual_descriptions) {
+        const ocr = object.get("ocr").?.object;
+        const model = config.ocr_model;
+        if (model.len > 512 or config.ocr_max_rendered_pixels > 40_000_000) return error.InvalidDocumentExtractionConfig;
+        const visual = @import("visual_descriptions.zig");
+        const producer = (ocr.get("reader") orelse ocr.get("generator").?).object;
+        const provider = producer.get("provider").?.string;
+        if (ocr.contains("prompt") or producer.contains("prompt") or ocr.contains("quality") or config.ocr_recovery_model.len != 0 or
+            object.contains("transcription") or std.mem.eql(u8, provider, "apple")) return error.InvalidDocumentExtractionConfig;
+        if (std.mem.eql(u8, provider, "antfly")) {
+            if (ocr.contains("caption_revision") or !@import("asset_producer.zig").immutableAntflyModel(model)) return error.InvalidDocumentExtractionConfig;
+        } else {
+            // Keep provider-native names on the wire. The declared pin is
+            // operator metadata, never a claim of installation verification.
+            const rev = ocr.get("caption_revision") orelse return error.InvalidDocumentExtractionConfig;
+            if (rev != .string or (rev.string.len != 40 and rev.string.len != 64)) return error.InvalidDocumentExtractionConfig;
+            for (rev.string) |c| if (!std.ascii.isHex(c)) return error.InvalidDocumentExtractionConfig;
+            for (model) |c| if (c <= ' ' or c == 0x7f or c == '@') return error.InvalidDocumentExtractionConfig;
+            const pinned = try std.fmt.allocPrint(alloc, "{s}/{s}@{s}", .{ provider, model, rev.string });
+            if (pinned.len > 512) {
+                alloc.free(pinned);
+                return error.InvalidDocumentExtractionConfig;
+            }
+            alloc.free(model);
+            config.ocr_model = pinned;
+        }
+        if (config.ocr_executor == .generator) {
+            for ([_][]const u8{ "generator", "output_schema", "instructions", "output", "batch", "tools", "tool_choice", "tool_name", "tool_output", "response_format", "chain", "fallback", "messages", "system_prompt" }) |key| if (producer.contains(key)) return error.InvalidDocumentExtractionConfig;
+        }
+        config.native_text.captions = try CaptionSelection.parse(alloc, ocr);
+        const format = ocr.get("caption_format") orelse std.json.Value{ .string = if (config.ocr_executor == .reader) "grounding" else "regions" };
+        if (format != .string) return error.InvalidDocumentExtractionConfig;
+        const instruction: []const u8 = if (std.mem.eql(u8, format.string, "page")) visual.page_prompt else if (std.mem.eql(u8, format.string, "regions")) visual.prompt else if (config.ocr_executor == .reader and std.mem.eql(u8, format.string, "grounding")) "grounding" else return error.InvalidDocumentExtractionConfig;
+        if (config.native_text.captions.regions.len > 0 and std.mem.eql(u8, format.string, "page")) return error.InvalidDocumentExtractionConfig;
+        config.ocr_quality.caption_regions = config.native_text.captions.regions;
+        config.ocr_prompt = try alloc.dupe(u8, instruction);
+    }
     try parseTranscriptionOptions(alloc, object, &config);
     config.route_preset = try parseRoutePreset(object);
     config.routes = try parseRoutesAlloc(alloc, object);
+    if (config.ocr_mode == .visual_descriptions and
+        (config.route_preset != .explicit_only or config.routes.len != 1 or config.routes[0].extractor_type != .pdf)) return error.InvalidDocumentExtractionConfig;
     // An explicit OCR or audio route asks for a producer, so it needs one
     // configured. Presets only detect content: units they route to OCR or
     // transcription without a producer are marked *_not_configured instead.
@@ -2773,7 +2946,7 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
     const value = object.get("ocr") orelse return;
     if (value != .object) return error.InvalidDocumentExtractionConfig;
     const ocr = value.object;
-    try rejectUnknownFields(ocr, &.{ "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
+    try rejectUnknownFields(ocr, &.{ "caption_selection", "caption_pages", "caption_regions", "caption_format", "caption_revision", "reader", "generator", "mode", "render", "prompt", "quality", "recovery_model", "recovery_generator" });
     const reader = ocr.get("reader");
     const generator = ocr.get("generator");
     if (reader != null and generator != null) return error.InvalidDocumentExtractionConfig;
@@ -2809,11 +2982,14 @@ fn parseOcrOptions(alloc: Allocator, object: std.json.ObjectMap, config: *Config
         if (mode != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_mode = if (std.mem.eql(u8, mode.string, "auto"))
             .auto
+        else if (std.mem.eql(u8, mode.string, "visual_descriptions"))
+            .visual_descriptions
         else if (std.mem.eql(u8, mode.string, "always"))
             .always
         else
             return error.InvalidDocumentExtractionConfig;
     }
+    if (config.ocr_mode != .visual_descriptions and (ocr.contains("caption_selection") or ocr.contains("caption_pages") or ocr.contains("caption_regions") or ocr.contains("caption_format") or ocr.contains("caption_revision"))) return error.InvalidDocumentExtractionConfig;
     if (ocr.get("prompt")) |prompt| {
         if (prompt != .string) return error.InvalidDocumentExtractionConfig;
         config.ocr_prompt = try alloc.dupe(u8, prompt.string);
@@ -2962,7 +3138,7 @@ test "document extraction Apple OCR defaults to a plain prompt" {
     ));
 }
 
-fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8) !void {
+fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8, visual: bool) !void {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionConfig,
@@ -2979,7 +3155,13 @@ fn validateGeneratorConfigJson(alloc: Allocator, raw: []const u8) !void {
         std.mem.eql(u8, provider.string, "ollama") or
         std.mem.eql(u8, provider.string, "vertex") or
         std.mem.eql(u8, provider.string, "gemini");
-    if (!known_provider) return error.InvalidDocumentExtractionConfig;
+    // These adapters also take image parts and report a finish reason.
+    // Preserve the existing transcription contract for non-caption recipes.
+    const vision_adapter = visual and (std.mem.eql(u8, provider.string, "anthropic") or
+        std.mem.eql(u8, provider.string, "bedrock") or
+        std.mem.eql(u8, provider.string, "openrouter") or
+        std.mem.eql(u8, provider.string, "cloudflare"));
+    if (!known_provider and !vision_adapter) return error.InvalidDocumentExtractionConfig;
     if (object.get("max_tokens")) |value| {
         if (value != .integer or value.integer <= 0) return error.InvalidDocumentExtractionConfig;
     }
@@ -3387,6 +3569,14 @@ pub fn hashRenderPolicy(hasher: *std.crypto.hash.sha2.Sha256, config: Config) vo
 }
 
 fn hashNativeTextConfig(hasher: *std.crypto.hash.sha2.Sha256, native_text: NativeTextConfig) void {
+    if (native_text.captions.policy != .auto) {
+        hashField(hasher, "caption_selection", @tagName(native_text.captions.policy));
+        for (native_text.captions.regions) |r| {
+            hashU64Field(hasher, "caption_region_page", r.page);
+            for (r.bbox) |v| hashU64Field(hasher, "caption_coordinate", v);
+        }
+        for (native_text.captions.pages) |number| hashU64Field(hasher, "caption_page", number);
+    }
     hashField(hasher, "native_text_extraction_identity", native_text_extraction_identity);
     hashField(hasher, "native_text_policy", @tagName(native_text.policy));
     hashU64Field(hasher, "native_text_min_chars", @intCast(native_text.quality.min_chars));
@@ -3835,6 +4025,64 @@ fn nativeEmptyGridTables(alloc: Allocator, parsed: *pdf.reader.Reader, page_num:
     return try std.json.Stringify.valueAlloc(alloc, [_]documents.types.Table{.{ .id = 0, .rows = grid.shape.rows, .columns = grid.shape.columns, .cells = &.{} }}, .{});
 }
 
+// Caption producers never inherit native text, tables or OCR fallbacks.
+// Keep page slots stable for resumable jobs and source citations.
+/// Restrict speculative sharing to the typed unconditional PDF route.
+/// Arbitrary matching rules still belong to the ordinary dispatcher.
+pub fn captionOnlyPdf(config: Config) bool {
+    if (config.ocr_mode != .visual_descriptions or config.route_preset != .explicit_only or config.routes.len != 1 or config.routes[0].extractor_type != .pdf) return false;
+    const match = config.routes[0].match;
+    return match.content_type.len == 0 and match.content_type_prefix.len == 0 and match.extensions.len == 0 and match.magic_prefixes.len == 0;
+}
+
+/// Only share pixels from pages selected independently by the visual policy.
+/// A new unit keeps native text, warnings, OCR regions and attribution private.
+pub fn captionInput(config: Config, source: Unit) ?Unit {
+    const number = source.page_number orelse return null;
+    if (number == 0 or source.page_bbox == null or (@hasField(Unit, "page_review") and source.page_review != null)) return null;
+    const selection = config.native_text.captions;
+    switch (selection.policy) {
+        .auto => {
+            const d = source.native_text_diagnostics orelse return null;
+            if (!d.extraction_complete or !d.has_nontext_visual or d.has_unrendered_annotations) return null;
+        },
+        .explicit => if (!selection.includes(number)) return null,
+        .all => {},
+    }
+    return .{ .unit_id = source.unit_id, .unit_type = @constCast("page"), .method = @constCast("visual_pending"), .text = &.{}, .page_number = number, .page_label = source.page_label, .page_bbox = source.page_bbox, .page_rotation = source.page_rotation, .char_start = 0, .char_end = 0, .extraction_status = @constCast("pending_ocr") };
+}
+
+test "PDF evidence sharing passes geometry only to eligible captions" {
+    var cfg = Config{ .ocr_mode = .visual_descriptions };
+    var u = Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .method = @constCast("pdf_ocr_pending"), .text = @constCast("private"), .page_number = 1, .page_bbox = .{ 0, 0, 500, 700 }, .ocr_attempted = true, .extraction_warning = @constCast("private"), .reader_model = @constCast("primary") };
+    try std.testing.expect(captionInput(cfg, u) == null);
+    u.native_text_diagnostics = .{ .has_nontext_visual = true };
+    const fresh = captionInput(cfg, u).?;
+    try std.testing.expect(fresh.text.len == 0 and fresh.extraction_warning == null and fresh.reader_model == null and !fresh.ocr_attempted);
+    try std.testing.expectEqualStrings("visual_pending", fresh.method);
+    cfg.native_text.captions = .{ .policy = .explicit, .pages = &.{2} };
+    try std.testing.expect(captionInput(cfg, u) == null);
+}
+
+fn visualPage(a: Allocator, parsed: *pdf.reader.Reader, number: usize, selection: CaptionSelection) !Unit {
+    const selected = switch (selection.policy) {
+        .auto => try parsed.pageMayHaveVisuals(number),
+        .all => true,
+        .explicit => selection.includes(number),
+    };
+    const box = try parsed.extractPageBox(number);
+    const rotation = try parsed.extractPageRotation(number);
+    const id = try std.fmt.allocPrint(a, "page:{d:0>6}", .{number});
+    errdefer a.free(id);
+    const label = try std.fmt.allocPrint(a, "{d}", .{number});
+    errdefer a.free(label);
+    const kind = try a.dupe(u8, "page");
+    errdefer a.free(kind);
+    const method = try a.dupe(u8, if (selected) "visual_pending" else "visual_skipped");
+    errdefer a.free(method);
+    return .{ .unit_id = id, .unit_type = kind, .method = method, .text = &.{}, .page_number = @intCast(number), .page_label = label, .page_bbox = .{ box.min_x, box.min_y, box.max_x, box.max_y }, .page_rotation = rotation, .char_start = 0, .char_end = 0, .extraction_status = if (selected) try a.dupe(u8, "pending_ocr") else null };
+}
+
 fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, decode_limits: pdf.reader.DecodeLimits) !Result {
     var parsed = try pdf.reader.Reader.initWithDecodeLimits(alloc, bytes, decode_limits);
     defer parsed.deinit();
@@ -3850,6 +4098,11 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
     var page_num: usize = 1;
     var cursor: usize = 0;
     while (page_num <= page_count) : (page_num += 1) {
+        if (ocr_mode == .visual_descriptions) {
+            units[initialized] = try visualPage(alloc, &parsed, page_num, native_text.captions);
+            initialized += 1;
+            continue;
+        }
         const force_ocr = ocr_mode == .always;
         // `.always` forces the OCR attempt, but the merger still needs the
         // embedded candidate in order to retain whichever text is better.
@@ -4054,6 +4307,14 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         if (inspection_budget) |budget| {
             budget.inspection_page = page_num;
             budget.probe().check() catch |err| return budget.classifyError(err);
+        }
+        if (ocr_mode == .visual_descriptions) {
+            var visual = try visualPage(alloc, parsed, page_num, native_text.captions);
+            defer visual.deinit(alloc);
+            const started = if (inspection_budget) |budget| try budget.beginDownstream() else 0;
+            try sink.on_unit(sink.ptr, &visual);
+            if (inspection_budget) |budget| try budget.endDownstream(started);
+            continue;
         }
         const force_ocr = ocr_mode == .always;
         // Keep embedded text even in forced mode so OCR is not a blind
@@ -7308,11 +7569,39 @@ test "transcript spans locate provider segments inside the joined transcript" {
     };
     const spans = try transcriptSpansFromSegmentsAlloc(alloc, text, &segments);
     defer alloc.free(spans);
-    try std.testing.expectEqual(@as(usize, 3), spans.len);
+    try std.testing.expectEqual(@as(usize, 2), spans.len);
     try std.testing.expectEqual(TranscriptSpan{ .char_start = 0, .char_end = 12, .start_ms = 0, .end_ms = 900 }, spans[0]);
     try std.testing.expectEqual(TranscriptSpan{ .char_start = 13, .char_end = 25, .start_ms = 900, .end_ms = 1800 }, spans[1]);
-    // An inverted segment keeps its start and never ends before it.
-    try std.testing.expectEqual(TranscriptSpan{ .char_start = 26, .char_end = 36, .start_ms = 2000, .end_ms = 2000 }, spans[2]);
+}
+
+test "transcript spans keep repeated untimed text separate and fall back to a valid phrase clock" {
+    const alloc = std.testing.allocator;
+    const words = [_]TranscriptWordInput{
+        .{ .text = "Yes.", .start_ms = 10, .end_ms = 12 },
+        .{ .text = "No.", .start_ms = 12, .end_ms = 12 },
+    };
+    const segments = [_]TranscriptSegmentInput{
+        .{ .text = "Yes.", .start_ms = 10, .end_ms = 10 },
+        .{ .text = "Yes. No.", .start_ms = 10, .end_ms = 20, .words = &words },
+    };
+    const spans = try transcriptSpansFromSegmentsAlloc(alloc, "Yes. Yes. No.", &segments);
+    defer alloc.free(spans);
+    try std.testing.expectEqual(@as(usize, 1), spans.len);
+    try std.testing.expectEqual(TranscriptSpan{ .char_start = 5, .char_end = 13, .start_ms = 10, .end_ms = 20 }, spans[0]);
+}
+
+test "transcript spans use the phrase clock when words leave text uncovered" {
+    const a = std.testing.allocator;
+    const words = [_]TranscriptWordInput{
+        .{ .text = "One.", .start_ms = 11, .end_ms = 12 },
+        .{ .text = "Two.", .start_ms = 13, .end_ms = 14 },
+    };
+    for ([_][]const u8{ "Before One. Two.", "One. Between Two.", "One. Two. After" }) |text| {
+        const spans = try transcriptSpansFromSegmentsAlloc(a, text, &.{.{ .text = text, .start_ms = 10, .end_ms = 20, .words = &words }});
+        defer a.free(spans);
+        try std.testing.expectEqual(@as(usize, 1), spans.len);
+        try std.testing.expectEqual(TranscriptSpan{ .char_start = 0, .char_end = @intCast(text.len), .start_ms = 10, .end_ms = 20 }, spans[0]);
+    }
 }
 
 test "transcript spans split a timed phrase at sentence ends using its words" {
@@ -7825,4 +8114,65 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     const fingerprint = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", changed, other)).?;
     defer a.free(fingerprint);
     try std.testing.expect(!std.mem.eql(u8, before, fingerprint));
+}
+
+test "visual descriptions require independent pinned PDF producers" {
+    const a = std.testing.allocator;
+    const prefix = "{\"route_preset\":\"explicit_only\",\"routes\":[{\"extractor\":{\"type\":\"pdf\"}}],\"ocr\":{\"mode\":\"visual_descriptions\",";
+    const pin = "@0123456789abcdef0123456789abcdef01234567";
+    inline for (.{ "reader", "generator" }, .{ "example/new-reader", "example/new-vision" }) |field, model| {
+        const head = prefix ++ "\"" ++ field ++ "\":{\"provider\":\"antfly\",\"model\":\"" ++ model;
+        var config = try parseConfig(a, head ++ pin ++ "\"}}}");
+        defer config.deinit(a);
+        try std.testing.expectEqual(OcrMode.visual_descriptions, config.ocr_mode);
+        try std.testing.expect(config.ocr_prompt.len > 0);
+        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, head ++ "\"}}}"));
+    }
+}
+
+test "visual descriptions keep external provider model names separate from configured identity" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_format":"page","caption_revision":"0123456789abcdef0123456789abcdef01234567","generator":{"provider":"openai","model":"vision-2026"}}}
+    ;
+    var config = try parseConfig(a, raw);
+    defer config.deinit(a);
+    try std.testing.expectEqualStrings(@import("visual_descriptions.zig").page_prompt, config.ocr_prompt);
+    try std.testing.expect(std.mem.indexOf(u8, config.ocr_config_json, "vision-2026@") == null);
+    try std.testing.expect(std.mem.startsWith(u8, config.ocr_model, "openai/vision-2026@"));
+}
+
+test "visual descriptions cannot override the pinned generator or use constrained output" {
+    const prefix =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","caption_revision":"0123456789abcdef0123456789abcdef01234567","generator":{"provider":"anthropic","model":"vision"
+    ;
+    const a = std.testing.allocator;
+    var valid = try parseConfig(a, prefix ++ "}}}");
+    defer valid.deinit(a);
+    inline for (.{ ",\"generator\":{\"provider\":\"openai\",\"model\":\"other\"}", ",\"output_schema\":{\"type\":\"string\"}", ",\"tool_output\":\"arguments\"" }) |field| {
+        try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ field ++ "}}}"));
+    }
+}
+
+test "captioning explicit selection is bounded and never broadens malformed criteria" {
+    const a = std.testing.allocator;
+    const prefix =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","reader":{"provider":"antfly","model":"acme/photos@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"caption_selection":"explicit","caption_pages":
+    ;
+    var config = try parseConfig(a, prefix ++ "[1,3,99]}}");
+    defer config.deinit(a);
+    for ([_]usize{ 1, 3, 99 }) |n| try std.testing.expect(config.native_text.captions.includes(n));
+    for ([_]usize{ 2, 4, 100 }) |n| try std.testing.expect(!config.native_text.captions.includes(n));
+    inline for (.{ "[]", "[0]", "[1,1]", "[3,2]", "[1.5]", "null" }) |bad| try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, prefix ++ bad ++ "}}"));
+}
+
+test "captioning explicit regions select only their pages and require grounded output" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"route_preset":"explicit_only","routes":[{"extractor":{"type":"pdf"}}],"ocr":{"mode":"visual_descriptions","reader":{"provider":"antfly","model":"acme/photos@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"caption_selection":"explicit","caption_regions":[{"page":3,"bbox":[0,0,400,400]}],
+    ;
+    var cfg = try parseConfig(a, raw ++ "\"caption_format\":\"grounding\"}}");
+    defer cfg.deinit(a);
+    try std.testing.expect(cfg.native_text.captions.includes(3) and !cfg.native_text.captions.includes(1));
+    try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(a, raw ++ "\"caption_format\":\"page\"}}"));
 }

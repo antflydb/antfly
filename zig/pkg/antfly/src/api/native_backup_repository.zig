@@ -146,6 +146,15 @@ pub const HostedSigners = struct {
     }
 };
 
+/// Single-table exports cannot seal a tenant policy cut or coordinate
+/// recovery of the private grants table with its dependent tables.
+pub fn requiresTenantPolicyBackup(configured: ?local.common_config.TenantProfile, table_id: u64) bool {
+    const profile = configured orelse return false;
+    if (profile.grants_table_id == table_id) return true;
+    const entry = profile.lookup(table_id) catch return false;
+    return !entry.shared_reference;
+}
+
 pub const Coordinator = struct {
     source: Source,
     transfer_client: transfer.Client,
@@ -153,6 +162,7 @@ pub const Coordinator = struct {
     io: std.Io,
     staging_root: []const u8,
     catalog_keyring_path: []const u8,
+    tenant_profile: ?local.common_config.TenantProfile = null,
     signers: ?ManifestSigners = null,
     required_cipher: local.storage_encrypted_backup.Cipher = .aes256_gcm,
 
@@ -174,6 +184,8 @@ pub const Coordinator = struct {
         const original = try self.readPlan(a, table, context);
         const plan = (try std.json.parseFromSliceLeaky(?birth.BackupPlan, a, original, .{})) orelse return error.TableNotFound;
         try birth.validateTable(plan.table);
+        // Use the ID from the same plan that fences the shard captures.
+        if (requiresTenantPolicyBackup(self.tenant_profile, plan.table.table_id)) return error.TenantPolicyBackupConflict;
         try plan.publication.validate();
         if (!std.mem.eql(u8, plan.table.name, table) or plan.table.table_id != plan.publication.table_id or
             plan.ranges.len != plan.table.min_ranges) return error.IncompleteBackupInventory;

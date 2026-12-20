@@ -21,6 +21,39 @@ import math
 from pathlib import Path
 
 
+def serving_inputs(q):
+    """Use identical filters for the standalone DB and public HTTP replays."""
+    vector = q["a"]
+    if len(vector) != 768 or not all(
+        type(x) in (int, float) and math.isfinite(x) for x in vector
+    ):
+        raise ValueError("expected a finite 768-dimensional vector")
+    tenant = q["tenant"]
+    terms = [{"term": {"tenant": tenant}}]
+    if tenant != "public":
+        field = q["filter"]["field"]
+        value = q["filter"]["equals"]
+        if field not in {"retention_years", "review_band", "collection_code"}:
+            raise ValueError("unrecognized tenant filter")
+        if type(value) is int:
+            terms.append(
+                {
+                    "numeric_range": dict(
+                        field=field,
+                        min=value,
+                        max=value,
+                        inclusive_min=True,
+                        inclusive_max=True,
+                    )
+                }
+            )
+        elif isinstance(value, str):
+            terms.append({"term": {field: value}})
+        else:
+            raise ValueError("expected an integer or string equality filter")
+    return vector, {"conjuncts": terms}
+
+
 def build(questions, observations, oracle):
     queries = [q for q in questions if q["phase"] == "after-schema-change"]
     rows = {}
@@ -42,36 +75,11 @@ def build(questions, observations, oracle):
             or result["ordered_digest"] != digest
         ):
             raise ValueError("reference result differs from the scoped oracle")
-        vector = q["a"]
-        if len(vector) != 768 or not all(math.isfinite(x) for x in vector):
-            raise ValueError("expected a finite 768-dimensional vector")
-        tenant = q["tenant"]
-        terms = [{"term": {"tenant": tenant}}]
-        if tenant != "public":
-            field = q["filter"]["field"]
-            value = q["filter"]["equals"]
-            if field not in {"retention_years", "review_band", "collection_code"}:
-                raise ValueError("unrecognized tenant filter")
-            if type(value) is int:
-                terms.append(
-                    {
-                        "numeric_range": dict(
-                            field=field,
-                            min=value,
-                            max=value,
-                            inclusive_min=True,
-                            inclusive_max=True,
-                        )
-                    }
-                )
-            elif isinstance(value, str):
-                terms.append({"term": {field: value}})
-            else:
-                raise ValueError("expected an integer or string equality filter")
+        vector, predicates = serving_inputs(q)
         rows[ordinal] = dict(
             ordinal=ordinal,
             vector=vector,
-            filter=json.dumps({"conjuncts": terms}),
+            filter=json.dumps(predicates),
             expected_digest=digest,
             eligible=result["stages"]["native_filter_candidate_count"],
             candidates=result["stages"]["hbc_rerank_candidate_count"],

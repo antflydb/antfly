@@ -523,6 +523,9 @@ fn execute(server: anytype, alloc: std.mem.Allocator, op: Operation, table_name:
     }
     var query_fence: ?QueryFence = if (server.source.vtable.supports_resolver_authority and (op == .render or op == .resolve)) try QueryFence.init(a, page orelse return error.UnsupportedOperation, resolver_name, if (op == .render) .render else .resolve) else null;
     const cfg = try findConfig(all, resolver_name);
+    // No primary record backs an ad-hoc mention. Never render a marker
+    // literally or allow a request body to choose a candidate domain.
+    if ((op == .render or op == .resolve) and curation.usesSharedDomain(cfg.candidate_key_prefix)) return error.InvalidArgument;
     if (cfg.retired and (op == .render or op == .resolve or op == .reviews or op == .review)) return error.ResolverNotFound;
     switch (op) {
         .reviews, .review => return reviewsOperation(server, alloc, a, &snapshot, table, cfg, op, key, body, query, request),
@@ -1050,6 +1053,7 @@ fn proposalOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Alloc
         try discovery.finish();
         if (namespaces.count() == 0) return error.ResolverNotFound;
         try owned_templates.appendSlice(a, namespaces.keys());
+        if (input.into) |into| curation.requireSameDomain(input.key, into) catch return error.InvalidResolverCurationRequest;
         if (input.into) |into| for (namespaces.values()) |namespace| if (!curation.keyInNamespace(namespace.key_template, into)) return error.InvalidResolverCurationRequest;
         const stamp = curation.manualOrigin(.{ .action = .suppress, .actor = input.actor, .reason = input.reason }, 0);
         const plan = try resolver.curation.propose(a, state, &.{}, input, stamp);
@@ -1152,6 +1156,7 @@ fn entityOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocat
     var supersessions = try resolver.curation.SupersessionBatch.init(a, original_proposals);
     const reviewed: ?resolver.curation.Proposal = if (proposal_edit) |edit| try findProposal(.{ .proposals = original_proposals }, edit.id) else null;
     const actual_intent = if (proposal_edit) |edit| resolver.curation.decisionRequest(reviewed.?, edit.decision) else intent;
+    if (actual_intent.to) |target| curation.requireSameDomain(key, target) catch return error.InvalidResolverCurationRequest;
     var absorbed_results: std.StringHashMapUnmanaged([]const resolver.curation.AbsorbedResult) = .empty;
     var mutation_keys: std.StringArrayHashMapUnmanaged(void) = .empty;
     try mutation_keys.put(a, key, {});
@@ -1187,7 +1192,7 @@ fn entityOperation(server: anytype, alloc: std.mem.Allocator, a: std.mem.Allocat
         }
         for (plan.absorbed) |absorbed| try mutation_keys.put(a, absorbed.key, {});
         try absorbed_results.put(a, namespace.key_template, plan.absorbed);
-        const check: Config = .{ .name = "namespace", .table = entity_table.name, .source_artifact = "metadata", .resolution_artifact = "resolved", .key_template = namespace.key_template, .merges = plan.merges, .curation_json = try std.json.Stringify.valueAlloc(a, plan.state, .{}) };
+        const check: Config = .{ .name = "namespace", .table = entity_table.name, .source_artifact = "metadata", .resolution_artifact = "resolved", .key_template = namespace.key_template, .candidate_key_prefix = (try curation.templatePrefix(namespace.key_template)) orelse "", .merges = plan.merges, .curation_json = try std.json.Stringify.valueAlloc(a, plan.state, .{}) };
         try check.validate();
         if (policy_changed or !(try discovery.adoptionSet()).contains(namespace.key_template)) {
             namespace.adoption_revision = adoption_revision;

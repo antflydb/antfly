@@ -503,6 +503,21 @@ overrides. Published units can carry those ranges in
 installed revision reported by the serving backend from a configured pin.
 Older backends may omit attribution.
 
+Before attaching or promoting a candidate, Grepstein checks the literal
+page text for generated figure markup and verifies the expected EFTA stamp
+on each numbered DOJ page. The window start plus the unit offset identifies
+the original page. An ID mismatch blocks qualification. Compare the source
+page and its extraction before retrying or reviewing it. These checks
+leave the original v1 rollback path available.
+
+For a legacy photo candidate, preview an exact-key `needs_review` request
+with `reasons: ["uncovered_text_regions"]` and `dry_run: true`. Check the
+selected page count before submitting. On an eligible saved photo crop of at
+most 8192 bytes, Antfly separates the crop text without another inference
+call if the remaining stamp matches the native PDF. The receipt and review
+status remain. Other selected pages can still trigger billed OCR. Inspect
+the resulting generation and rerun qualification before promotion.
+
 For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
 on its extraction artifact to a number from 1 to 8. After a reader
 reports `ReadOutputTruncated` or `DocumentUnresolved`, Antfly can make up to that many additional
@@ -1523,7 +1538,7 @@ migrate_pdf v1 restore --idempotency-key initial-v1
 # In the existing collection list, update only the selected PDF binding.
 export GREPSTEIN_COLLECTIONS="$(jq -ce --arg table "$PDF_TABLE" '
   if any(.[]; .profile == "pdf" and .table == $table)
-  then map(if .table == $table then .text_index = "document_search" else . end)
+  then map(if .profile == "pdf" and .table == $table then .text_index = "document_search" else . end)
   else error("missing PDF binding") end' <<< "$GREPSTEIN_COLLECTIONS")"
 # Deploy this collection list to the compatible explorer and verify both
 # PDF and audio searches before continuing. An export only affects this shell.
@@ -1583,6 +1598,113 @@ migrate_pdf v1 restore --expected-index document_text_v2 --idempotency-key rollb
 
 Use fresh idempotency keys for distinct changes. Reuse a key only for the same
 request. No migration action deletes artifacts or indexes.
+
+### Search generated PDF descriptions
+
+Use `captioning` alongside `ocr` on an inline PDF asset enrichment to produce
+independently versioned literal and visual artifacts. The companion name is
+`<name>_visuals`. For a standalone caption pipeline use the declared name.
+Update each artifact separately. The legacy visual configuration still works.
+
+Choose one pinned reader or vision generator. With `granularity: auto`, a reader
+uses grounded regions and a generator gives a page description. Use `region`
+for grounded output or `page` for a single description. Selection defaults to
+`auto`. Use `all` for every eligible page or `explicit` with up to 4,096 sorted,
+unique one-based `pages` or up to 256 `regions`. Upgrade all replicas before
+using explicit selection. For example, add the following to a grounded recipe.
+
+```json
+{"granularity":"region","selection":"explicit","regions":[{"page":12,"bbox":[100,200,900,800]}]}
+```
+
+Boxes use displayed-page coordinates from 0 to 1000 with a top-left origin.
+Each selected page is read once for captioning. Only fully contained regions
+survive filtering. Text in an image can still participate in literal OCR.
+
+For a source's unit children, select the literal artifact, sort by
+`_hierarchy.position` and `_id`, and request
+`fields: ["text", "visuals:document_units_captions_v1"]`. The server checks both
+artifacts under the same read scope. It returns page identity, provenance,
+`visual_status` and generated `visuals` separately from literal text. Returned
+region boxes are in PDF page points. Missing digests, mismatched geometry or
+stale pages prevent attachment. Ordinary literal reads remain available.
+The companion lookup walks batches of up to 100 units and rejects starting
+ordinals beyond 10,000. Prefer smaller source records for deep navigation.
+
+With a caption collection named `visual`, try
+`/api/search?collection=combined:visual&q=drive` in Explorer or add
+`--with-captions captions_v1` to the literal PDF `grep` command.
+Combined search interleaves the two source rankings, keeping the first
+occurrence of each source. It expands up to 20 distinct sources per page
+against both indexes and groups evidence by version, PDF digest and original
+page. Legacy hits without digests stay separate. Rankings can change during
+writes. Candidate validation requires the published digest on each page,
+including skipped pages and abstentions.
+The public API accepts the same collection selector on `/v1/search` and
+`/v1/grep.json`.
+
+Keep literal search on its existing index. Use the `migrate_pdf` helper above
+to create a second, independently versioned pipeline. Choose one of these
+staging commands per version. The first two resolve the supplied reader pins
+at staging time. The third uses a dedicated vision generator.
+
+```bash
+migrate_pdf captions_primary stage --caption-model primary --reader-config migration-reader.example.json
+migrate_pdf captions_v1 stage --caption-model recovery \
+  --recovery-model lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a
+migrate_pdf captions_gemma stage \
+  --caption-model "google/gemma-4-E4B-it:safetensors@${GEMMA_REVISION:?set the immutable model revision}" \
+  --caption-tokens 1024
+```
+
+Primary and recovery select readers. A named model defaults to a generator.
+Use `--caption-executor reader` for another reader. Select `--caption-format
+grounding` for native reader grounding, `regions` for prompted boxes, or
+`page` for a whole-page description without localized evidence. For example,
+to use a hosted image generator with server-configured credentials, pass
+`--caption-provider openai --caption-model "$MODEL" --caption-revision "$REVISION" --caption-format page`.
+Record the deployment's immutable 40- or 64-digit lowercase hex revision.
+Use the native artifact configuration for providers that require additional
+settings such as a project ID. Keep Antfly routing options off external requests.
+
+For remote Antfly inference, supply the matching `--inference-url` and
+`--inference-secret` at stage time. Include `--source-connection` for
+private sources. Confirm that the endpoint serves the selected pin.
+Grepstein renders at 150 dpi within 1600 pixels on the longer edge and
+2 megapixels, with one image per batch. The separate output allowance
+defaults to 1024 tokens per page and accepts 1–8192.
+
+```bash
+migrate_pdf captions_v1 start --batch-size 1 --to-key "${PILOT_LAST_KEY:?set an inclusive bound}"
+migrate_pdf captions_v1 advance --job "$JOB_ID"
+migrate_pdf captions_v1 status --job "$JOB_ID"
+```
+
+Use the returned job ID and repeat advances as for OCR. Inspect descriptions
+against the original photos and mixed pages. Check blank, redacted and
+table-only controls, unsupported claims, latency and cost. After qualification
+and approval, run a full bounded job without key bounds. On the sealed corpus,
+run `migrate_pdf captions_v1 attach` and then `migrate_pdf captions_v1 validate`.
+Check the captioned, skipped and abstained counts alongside failures.
+
+Add a binding after the existing PDF entry in `GREPSTEIN_COLLECTIONS`, using
+the same table. For example, for a table named `docs` use
+
+```json
+[
+  {"id":"pdf","label":"Documents","table":"docs","profile":"pdf","text_index":"document_search"},
+  {"id":"visual","label":"Generated descriptions","table":"docs","profile":"captions","text_index":"document_text_captions_v1"}
+]
+```
+
+Select `visual` in Explorer, query `/v1/search?collection=visual&q=drive`,
+or fetch `/v1/grep.json?collection=visual` for GrepAF. The direct
+`./grepstein grep` binding accepts `--pipeline captions_v1`. Default and
+`all` searches exclude generated PDF descriptions. Treat these matches as
+leads and verify them against the cited page. To change models, qualify
+another caption version and switch only the caption binding. Restore the
+previous binding to roll back. Caption pipelines cannot promote or restore
+the literal alias.
 
 ### Inspect suspect transcriptions
 
@@ -1667,3 +1789,25 @@ Pages 1–50 share 20 results across independently ranked collections. Unused
 slots go to other collections. Follow `has_more` for the next page. Later
 multi-collection pages probe the preceding source IDs without loading their
 passages. Paging reflects current data and can shift during indexing.
+
+### Search a PDF candidate with known OCR gaps
+
+The default migration requires complete coverage. To evaluate a candidate
+with terminal OCR failures that retain verified native text, use the
+migration helper above and inspect the returned counts.
+
+~~~bash
+migrate_pdf v2 attach --coverage available
+# After both candidate indexes catch up
+migrate_pdf v2 validate --coverage available
+~~~
+
+Only repeat the flag on promotion after reviewing the gaps and comparing
+the two generations. Keep the expected index and idempotency key. A partial
+publication still reports incomplete coverage. Caption and export checks
+remain strict.
+
+The native grep client accepts --allow-incomplete for stable partial scans.
+Exit 1 then means no match in the available evidence. Keep the JSON coverage
+events with any saved search. See [PDF page evidence](../../docs/design/pdf-page-evidence.md)
+for retry eligibility, page task status and rollback.

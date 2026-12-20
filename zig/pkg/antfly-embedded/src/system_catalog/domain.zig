@@ -297,6 +297,7 @@ pub const ManagedRelationalDefinition = struct {
 };
 
 pub const ResolvedTable = struct {
+    restored_document_version: u64 = 0,
     managed_relational: ?ManagedRelationalDefinition = null,
     partition_family: ?*const ResolvedPartitionFamily = null,
     logical_relation_id: ?u64 = null,
@@ -326,6 +327,14 @@ pub const ResolvedTable = struct {
         if (self.sql_persistence) |descriptor| try descriptor.requireConnectionOwner(owner);
     }
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        if (self.restored_document_version != 0) {
+            try jw.beginObject();
+            inline for (comptime std.meta.fieldNames(@This())) |name| {
+                try jw.objectField(name);
+                try jw.write(@field(self, name));
+            }
+            return jw.endObject();
+        }
         if (self.managed_relational) |definition| return jw.write(.{
             .table_id = self.table_id,
             .name = self.name,
@@ -356,7 +365,7 @@ pub const ResolvedTable = struct {
             try value.validate(self);
             break :family try value.clone(alloc);
         } else null;
-        return .{ .managed_relational = managed, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
+        return .{ .managed_relational = managed, .restored_document_version = self.restored_document_version, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
     }
 
     pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {

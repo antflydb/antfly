@@ -256,6 +256,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteBackupError = error{
+        TenantPolicyBackupConflict,
         CoordinatedConstraintPortableBackupUnsupported,
         Canceled,
         DeadlineExceeded,
@@ -2546,6 +2547,7 @@ pub fn handleTableBackupExpectedFence(
         error.NativeBackupManifestPolicyChanged => return .{ .status = 503, .body = try alloc.dupe(u8, "encrypted backup signer policy does not match the required policy") },
         error.NativeBackupCipherPolicyMismatch => return .{ .status = 503, .body = try alloc.dupe(u8, "no eligible shard backup matched the required archive cipher") },
         error.NativeBackupRequiresPortableFormat => return .{ .status = 400, .body = try alloc.dupe(u8, "encrypted table backup requires portable format") },
+        error.TenantPolicyBackupConflict => return .{ .status = 409, .body = try alloc.dupe(u8, backups_api.tenant_policy_backup_conflict) },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "backup failed") },
     };
 

@@ -1,10 +1,9 @@
 # Antfly Authorization
 
-This document describes Antfly's data-plane authorization model: what is
-implemented today, then the design for join-aware enforcement that is still
-planned. The model is provider-neutral: Antfly can receive principal context
-from its built-in user manager, a trusted gateway, a managed control plane, or
-a self-hosted deployment.
+Antfly checks access to each table participating in a request. Credential
+filters can narrow a grant. Enabled row-level security (RLS) also requires an
+applicable table policy. See [tenant policies](#tenant-policies) for the
+experimental shared-table subset and its limits.
 
 ## Secure Deployment
 
@@ -215,6 +214,2272 @@ Missing, incompatible, or over-budget identity values deny the entire predicate.
 Queries, document scans, lookups, and retrieval-agent queries apply these
 filters. In a join, the right table's filter is applied as well.
 
+## Tenant policies
+
+The [native shared-table design](../design/tenant-isolation.md) is experimental.
+Keep traffic on separately permissioned tables or deployments until the
+required paths in
+[issue #2189](https://github.com/antflydb/antfly/issues/2189) have been qualified.
+An enabled policy set denies access when no applicable permissive policy
+grants it. Every applicable restrictive policy must pass. An applicable
+credential filter is still mandatory on each input to a join. A left join
+can therefore produce a row with a NULL right side even when a matching
+record exists in another tenant.
+
+### Installing a boundary
+
+1. Require authentication at every public listener. Keep all tenant traffic
+   off the target table during setup. Classify shared reference tables
+   separately. Restrict policy administration and metadata changes to
+   trusted operators.
+2. Set one active tenant in the account's admin-controlled
+   `metadata.tenant_id`. IDs are nonempty UTF-8 strings of at most 256 bytes
+   without NULs. An optional `metadata.tenant_ids` array can list up to
+   1,024 distinct memberships and must contain the active ID. For example,
+   `{"tenant_id":"a","tenant_ids":["a","b"]}` selects only `a`. API keys
+   inherit the owner's selection. A trusted gateway can select another
+   membership by issuing a new signed token. Request headers, SQL settings
+   and query parameters cannot switch tenants.
+3. Use a declared, top-level string field on each document table. Validate
+   ownership against a trusted source before backfilling existing rows.
+   Quarantine conflicting, missing or malformed values. Choose tenant-local
+   uniqueness and reference constraints to avoid disclosing foreign keys.
+4. As an administrator with the table offline to clients, grant an
+   application role access, restrict every grant to the signed tenant and
+   enable enforcement.
+
+```sql
+CREATE POLICY app_access ON documents AS PERMISSIVE FOR ALL TO app_user
+  USING (true) WITH CHECK (true);
+CREATE POLICY tenant_boundary ON documents AS RESTRICTIVE FOR ALL TO PUBLIC
+  USING (tenant_id = auth_attribute('tenant_id'))
+  WITH CHECK (tenant_id = auth_attribute('tenant_id'));
+ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+```
+
+5. Wait for the active generation on every owner. A pending DDL receipt
+   is insufficient. Verify reads, joins and writes as two tenants with
+   colliding local IDs and as a caller without a claim. Check the stored
+   state independently before granting application traffic.
+6. For rollback, withdraw traffic and grants first. Restore the last safe
+   policy set, wait for publication and repeat the checks. Never disable
+   RLS on a table that tenants can still access.
+
+`auth_attribute` only accepts the literal `'tenant_id'`. The storage owner
+checks a short-lived signed scope tied to the table, operation, policy
+generation and catalog epoch. Local identity and authorization are
+rechecked on issuance. Previously issued proofs have a bounded lifetime
+of up to 30 seconds. Do not assume instantaneous revocation on a disconnected
+owner. Use separate credentials for an audit account. A restrictive
+`PUBLIC` policy applies to that account too.
+
+For the last two statements, a Go administrator can call
+`admin.EnableTenantIsolation(ctx, "documents", "tenant_id")`. It creates
+`tenant_boundary` and enables RLS in two separate operations. Install
+`app_access` and role grants separately. If activation fails, inspect the
+catalog before resuming. Wait for owner publication in either case.
+To use another string field, supply its lowercase SQL identifier here and
+as `tenant_column` in the server profile. Both JSON predicates below must
+use that same field. The authenticated attribute remains `tenant_id`.
+
+The Go SDK's `TenantPolicyRequest("documents", policyJSON)` validates the
+following restricted JSON form and returns a definition request for
+`ExecuteSQL`. It uses the same SQL binder and publication steps as above.
+It does not grant access or enable RLS.
+
+```json
+{
+  "name": "tenant_boundary",
+  "mode": "restrictive",
+  "operations": ["select", "insert", "update", "delete"],
+  "using": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}},
+  "with_check": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}}
+}
+```
+
+An administrator can also send the policy directly to `POST /db/v1/sql`
+as a one-shot request. The parameterized command below accepts up to 16 KiB.
+Both names must be simple lowercase identifiers. The server validates the
+entire policy before compiling it as restrictive SQL. Use the ordinary
+policy DDL above for the grant and activation.
+
+```json
+{
+  "statement": "CREATE TENANT POLICY $1 ON $2",
+  "parameters": [
+    {
+      "name": "tenant_boundary",
+      "mode": "restrictive",
+      "operations": ["select", "insert", "update", "delete"],
+      "using": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}},
+      "with_check": {"term": {"tenant_id": {"$auth": "metadata.tenant_id"}}}
+    },
+    "documents"
+  ]
+}
+```
+
+### Restricted HTTP deployment
+
+The optional `tenant_isolation` setting in the native server configuration
+admits one-shot HTTP SQL reads and explicitly enabled document and pgwire operations.
+Providing the profile enables authentication automatically. An explicit
+`"enable_auth": false` fails startup. Deployments without the profile
+retain their authentication settings. Configure every public node
+before exposing it. Configure `antfly.trusted_principal.secret` with at
+least 32 bytes and set `antfly.trusted_principal.issuer`. Distributed
+deployments also need a separate `antfly.internal_service.secret` and
+`antfly.internal_service.issuer` in enforce mode. Leave pgwire disabled unless using the restricted listener below. Keep
+administrative listeners private and restrict signing material to trusted
+processes. The server cannot enforce the profile
+on an older node or a listener that lacks this configuration.
+
+```json
+{
+  "enable_auth": true,
+  "tenant_isolation": {
+    "max_concurrent_requests": 8,
+    "tables": [
+      {"table_id": 17, "policy_generation": 2, "catalog_epoch": 9, "tenant_keys": true},
+      {"table_id": 18, "shared_reference": true}
+    ]
+  }
+}
+```
+
+Replace the example values with the table IDs and active publication
+generation and epoch from the serving catalog. Tenant tables require the
+canonical restrictive `PUBLIC` equality policy on the configured string
+column for all four operations. The default column is `tenant_id`. A
+reference table permits every tenant with the appropriate read grant to
+read its contents. Only classify deliberately public data as a reference.
+Unknown tables, stale approvals and mismatched policy state deny access.
+An empty table list allows no table access.
+
+Exact generation and epoch pins are the default. Drain traffic before a
+replacement and update the pins on all nodes. With `follow_policy: true`,
+both values become minimums. A successor must be active on the same table
+and must still enforce the same boundary. The API records the generation
+and epoch for each tenant table during execution and validates them again
+before releasing a response. Retry a read after the new policy is active.
+Review every successor before publishing it. Other policies can still
+change who may read or write within the tenant.
+
+The limit counts concurrent requests per active tenant on each API
+server. A saturated tenant receives HTTP 429. Set `cluster_quota` to
+also limit concurrent requests and admission rate across servers.
+HTTP transaction handles, prepared resources, writes outside the enabled
+table modes and unlisted public APIs stay closed to tenants. Health and readiness remain available.
+Use a separate local account with global admin permission and no tenant for
+operator routes. Operators remain subject to ordinary authorization and
+installed row policies.
+
+### Tenant pgwire reads
+
+Set `"pgwire_reads": true` inside `tenant_isolation`, configure
+`grants_table_id` and enable a loopback listener at the top level with
+`"pgwire": {"enabled":true,"bind_host":"127.0.0.1","bind_port":15432}`.
+Keep the transport protected. Omit replication publication and spool
+options. Authenticate as a tenant user or via the trusted gateway. Use
+the `default` database, `public` schema and autocommit SELECT statements.
+A prepared SELECT checks the current grant again at execution and before
+resuming a buffered result.
+
+To permit read-only transactions and buffered SELECT cursors, also set
+`"pgwire_sessions":true`. Use `BEGIN` or `BEGIN READ ONLY` with the
+default READ COMMITTED isolation. Finish with COMMIT or ROLLBACK.
+
+```sql
+BEGIN READ ONLY;
+DECLARE docs CURSOR FOR SELECT label FROM documents ORDER BY label;
+FETCH 10 FROM docs;
+COMMIT;
+```
+
+A changed grant invalidates the block even when the audience and public
+revision stay the same. Roll back before starting another transaction.
+Revocation also blocks delivery of buffered rows. Keep COPY, physical
+replication, advisory locks and sequences off this listener.
+
+### Tenant pgwire writes
+
+Set `"pgwire_writes": true` alongside `"pgwire_reads": true` and the
+pinned `grants_table_id`. Enable `sql_set_writes` on the target document
+stream or `native_sql_writes` on the target permanent table. The client
+needs read and write permissions and an active grant. Autocommit supports
+prepared statements and `RETURNING`. Plain `BEGIN` remains read-only. The server rejects writes with credential row filters.
+Provision local accounts on each listener that authenticates the client.
+For example, a data listener and a separate metadata HTTP ingress can have
+independent user stores. A single shared live grant still governs the same
+tenant and credential principal across those ingresses.
+
+```sql
+UPDATE documents SET label = $1 WHERE _id = $2 RETURNING label;
+```
+
+### Tenant pgwire transactions
+
+For a writable block, enable `pgwire_reads`, `pgwire_sessions`,
+`pgwire_writes` and `pgwire_transactions` in `tenant_isolation`. Set
+`sql_transactions` on the live grant and on each target. Each target
+needs `tenant_keys` and either `native_sql_writes` or managed document
+`sql_set_writes` with a durable change stream. Only READ COMMITTED is
+supported. Open the block explicitly on an autocommit connection.
+
+```sql
+BEGIN READ WRITE;
+UPDATE documents SET label = 'approved' WHERE _id = $1;
+SELECT label FROM documents WHERE _id = $1;
+COMMIT;
+```
+
+Send the statements separately and bind the scoped key in each command.
+Staged writes are visible on that connection. A replaced grant, changed
+policy or conflicting stream head blocks publication. Roll back an
+interrupted block. On SQLSTATE `40003`, reconcile the transaction ID
+before issuing any new write. See the [commit protocol](../design/tenant-isolation.md#explicit-tenant-write-transactions)
+for limits and recovery.
+
+### Tenant MCP tools
+
+Enable `tenant_tools` in the profile and on the caller's live grant,
+pin `grants_table_id` and enable the document API on the intended tables.
+Use POST on `/mcp/v1/tenant` on a data or standalone listener with the
+caller's credential, TLS and MCP protocol version `2025-06-18`. Each request is stateless.
+Initialize, send `notifications/initialized` and discover capabilities
+using `tools/list`. For example, a document query uses this call.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "tenant_query",
+    "arguments": {"table": "documents", "data": {"fields": ["label"]}}
+  }
+}
+```
+
+`tenant_lookup` takes `table` and the scoped `key`. `tenant_query` and
+`tenant_batch` take `table` and the corresponding HTTP request object
+under `data`. Batches need `tenant_tool_writes` on the grant, table write
+permission and `document_writes` on the table. Use a local credential for
+batch writes. The result's first text item contains JSON on success.
+Check HTTP status, JSON-RPC errors and `result.isError` before consuming
+it. Tool calls cannot select a tenant, execute SQL or open a session.
+Do not automatically retry a write after losing its response.
+
+For a serverless caller bind the [Worker](../../examples/cloudflare-serverless/tenant-tools.mjs)
+to the native service as `ANTFLY`. The Worker forwards only the individual
+caller's authorization and fixes the upstream path. A server-side agent
+can use `tenantAgentTools(request, env, "documents")` for lookup and query.
+Pass `{allowWrites: true}` as the fourth argument to expose batch as well.
+Construct these functions for each request and discard them afterward.
+Use a server-side client. Browser origins, redirects, session IDs and
+operator credentials are excluded from this endpoint.
+
+### Gateway SQL writes
+
+Grant this capability separately on each side of the trust boundary.
+
+1. Enable `"gateway_sql_writes": true` under `tenant_isolation`. Pin the
+   grants table and opt in the destination as above. PostgreSQL clients
+   also need both pgwire switches.
+2. Set `gateway_sql_writes` on the live grant for the tenant and trusted
+   principal. Rotate the grant when withdrawing access.
+3. Have the issuer sign a user assertion with `read` and `write` on the
+   logical table and a `tenant_sql_write_table_id` claim containing the
+   physical ID as a decimal string. Issue a fresh assertion after a
+   table replacement. Never take this ID from an untrusted request.
+
+The gateway can execute single-statement INSERT, UPDATE and DELETE over
+HTTP SQL and pgwire. The server checks the target ID and both permissions
+for each phase of the mutation, including old-row reads, normalization and
+relational integrity checks. Direct document mutations, delegated view proofs and
+administrative jobs remain unavailable to that credential.
+
+### SQL writes on existing tables
+
+For a permanent relational or document table, configure `grants_table_id`
+and add a table entry like this to `tenant_isolation.tables`. Use the
+actual table ID, owner column, policy generation and catalog epoch.
+
+```json
+{"table_id":18,"tenant_column":"account","policy_generation":2,"catalog_epoch":9,"tenant_keys":true,"native_sql_writes":true}
+```
+
+Use a local credential with an active private grant, no credential filter,
+native read and write access, and SQL permission for SELECT and the
+requested mutation. Submit one INSERT, UPDATE or DELETE per request to
+`POST /db/v1/sql`. Each mutation checks the tenant policy and conditions
+commit on the grant and affected row versions. The same statement and row
+limits as [document set operations](#tenant-document-access) apply.
+Additional source tables must support managed document writes.
+
+Use [tenant-prefixed keys](#key-layout-and-source-knowledge) for every
+row. Each relational unique constraint or unique index must include the
+owner as a plain key column, for example `UNIQUE (account, label)`.
+An included payload, expression or collated key alone cannot establish
+this boundary. An unsafe constraint blocks writes for the entire table.
+
+**Upgrade existing configurations before restarting.** For legacy tables
+with global keys, migrate to tenant prefixes and owner-qualified constraints
+or explicitly configure `"tenant_keys":false,"allow_global_conflicts":true`.
+In this compatibility mode a conflict can reveal occupancy to another
+tenant. Use it only where this disclosure is acceptable.
+
+Native SQL writes have no document stream, jobs or replica tracking.
+Do not combine them with `document_api`, `shared_reference` or
+`audience_scoped`. Triggers, foreign keys and sequence defaults are
+ineligible.
+
+### Tenant document access
+
+Enable `document_api` only on an ordinary document table in
+`default.public` with verified tenant keys. It cannot be combined with
+`audience_scoped` or `shared_reference`. The example also enables writes,
+which require the [private grant table](#revoking-a-tenant-grant). Provision
+that table and the required credentials first. Apply these settings on
+every public node.
+
+```json
+{
+  "enable_auth": true,
+  "tenant_isolation": {
+    "grants_table_id": 23,
+    "tables": [{
+      "table_id": 17, "policy_generation": 2, "catalog_epoch": 9,
+      "tenant_column": "tenant_id", "tenant_keys": true,
+      "follow_policy": true, "document_api": true, "document_writes": true
+    }]
+  }
+}
+```
+
+Use `sdk.NewTenantPartition` to encode keys. For tenant `alpha` and
+local key `a` the resulting key is `t/YWxwaGE/YQ`. URL-encode the slashes
+in a lookup path. Prefix bounds supplement the mandatory owner check.
+All document routes use the prefix `/db/v1/tables/{table}`.
+
+| Method and suffix | Supported operation |
+| --- | --- |
+| `GET /documents/t%2FYWxwaGE%2FYQ` | Look up the current authorized image. An invisible row within the prefix returns 404. |
+| `POST /documents` | Scan up to 4,096 keys per request as NDJSON. Use the previous key for pagination. Caller bounds must stay within the tenant range. |
+| `POST /query` | Filter, score and aggregate fewer than 4,096 admitted rows. A larger result set fails the request before ranking. |
+| `POST /batch` | With `document_writes`, apply up to 128 unique inserts and deletes. Only `sync_level: "write"` is supported. |
+
+For `/query`, use `query` or `filter_query` for a scan filter. The example
+scores `label` by term coverage and `embedding` by cosine similarity.
+Specify `fields` for projection. Without it, hits omit the source. Counts
+and aggregates cover all matches before pagination. Numeric metrics include
+`sum`, `avg`, `min` and `max`. Cardinality counts distinct strings.
+Use a single key in `search_after` or `search_before` for unranked pages
+without offsets. Every page uses current permissions and can observe changes.
+
+```json
+{
+  "text": "green", "vector": [1, 0], "fields": ["label"], "limit": 20,
+  "aggregations": {"items": {"type": "count"}, "cost": {"type": "sum", "field": "price"}}
+}
+```
+
+To maintain persistent postings, also enable `search_index` on a table
+with `document_writes`. Every dispatcher write then updates the index.
+For existing data, use a local credential with read and write access
+and send the following to `POST /db/v1/sql` for each page of up to 128
+keys before enabling indexed queries.
+
+```json
+{"statement":"INDEX TENANT DOCUMENTS $1 ON $2","parameters":[{"keys":["t/YWxwaGE/YQ"]},"documents"]}
+```
+
+Check `rows_affected` or use `IndexTenantDocuments(ctx, "documents", keys)`
+and check its mutation outcome. Reindexing issues a change event and leaves
+the primary unchanged. Keep direct writers off this table. The server
+cannot infer completeness of a partial backfill.
+
+Add `"indexed":true` to a query with `text`, `vector` or both. Omit
+`query` and `filter_query`. The index uses at most 256 unique label terms
+per document and four angular buckets for up to 1,024 dimensions. Limit
+each batch to 512 distinct posting lists touched. Each list holds at most
+16,384 keys and 2 MiB. A query admits up to 16,384 distinct private
+candidates and fewer than 4,096 visible documents. Narrow the query or
+split the batch if it exceeds a bound. Vector and hybrid retrieval are
+approximate. Counts and aggregates describe the authorized candidates.
+Omit `indexed` for exhaustive scoring within the scan limit.
+
+For graph traversal call `SearchTenantDocuments` or send this body to
+`POST /db/v1/sql`. Each document supplies a `label`, an `embedding` and
+optional `neighbors` containing document keys. Only admitted nodes
+participate in traversal. Graph keys may contain up to 256 bytes after
+encoding. This builds a request-local index. It requires
+no issuer or published collection. Use `exact: true` for exhaustive ranking.
+
+```json
+{"statement":"SEARCH TENANT DOCUMENTS $1 ON $2","parameters":[{"vector":[1,0],"anchor":"t/YWxwaGE/YQ","max_depth":2},"documents"]}
+```
+
+For `/batch` use a local credential with read and write access and no
+credential row filter. The owner checks the old and new images. Each insert
+must carry the selected tenant and use no top-level fields beginning with
+`_`. The batch, grant condition and change record share one transaction.
+A 201 confirms commit. A 202 indicates pending propagation, visibility or
+repair. A lost response or a failed release check can follow a commit.
+Reconcile the stored state before retrying. Replay keys are unsupported.
+
+```json
+{"inserts":{"t/YWxwaGE/YQ":{"tenant_id":"alpha","label":"green","embedding":[1,0],"price":7}},"sync_level":"write"}
+```
+
+Enable `sql_writes` in addition to `document_writes` to use single-row
+document DML at `POST /db/v1/sql` with the same local credentials.
+Use a single request for each statement and pass parameters as a JSON
+array. Leave the database, namespace, session, limit and read requirements
+unset. The following statements illustrate the accepted shapes.
+
+```sql
+INSERT INTO documents (_id, tenant_id, label, embedding) VALUES ($1,$2,$3,$4)
+UPDATE documents SET label = $1 WHERE _id = $2
+DELETE FROM documents WHERE _id = $1
+```
+
+INSERT requires an unused key. UPDATE preserves unspecified fields.
+Missing or invisible rows affect zero rows on UPDATE and DELETE.
+Concurrent changes can return HTTP 409. A commit includes `mutation_outcome`.
+HTTP 202 with `committed_pending` or `committed_repair_required` confirms
+commit. Go `ExecuteSQL` returns the SQL result for either of these 202
+outcomes. Inspect `MutationOutcome` and reconcile visibility or repair
+before continuing. Never replay a confirmed commit.
+
+**Atomic writes to multiple tables.** Set `sql_transactions: true` on
+every participating managed document table and in the private grant.
+Also enable `sql_writes` and `durable_changes` on each table. Use a local
+unfiltered read/write account. Send one SQL request, with the first
+target table as the second parameter.
+
+```json
+{
+  "statement": "COMMIT TENANT TRANSACTION $1 ON $2",
+  "parameters": [
+    {
+      "id": "move-42",
+      "statements": [
+        {"statement": "UPDATE documents SET label=$1 WHERE _id=$2", "parameters": ["archived", "t/YWxwaGE/YQ"]},
+        {"statement": "INSERT INTO archive (_id,tenant_id,label) VALUES ($1,$2,$3)", "parameters": ["t/YWxwaGE/YQ", "alpha", "copy"]}
+      ]
+    },
+    "documents"
+  ]
+}
+```
+
+In Go call `CommitTenantTransaction(ctx, "documents", id, statements)`
+with `[]sdk.TenantStatement`. Use a unique ID of 1–64 ASCII letters,
+digits, underscores or hyphens. By default a request admits 1–128
+statements across at most eight tables in the default namespace. Submit
+one operation per table/key pair. The envelope limit is 2 MiB and each
+SQL string can use 16 KiB.
+Use single-row inserts or exact `_id` updates and deletes with literals
+or parameters. Omit expressions, RETURNING and conflict clauses. Every
+update or delete must match one visible row. A denial or conflict aborts
+the complete request.
+
+After upgrading every peer, set `transaction_limits` inside
+`tenant_isolation` on every ingress to change these defaults. For example,
+this fragment admits 512 statements across 12 tables.
+
+```json
+{"transaction_limits":{"statements":512,"tables":12}}
+```
+
+The permitted ranges are 1–4,096 statements in total and 1–64 distinct
+managed tables. Either field can be omitted to keep its default. Changing
+these limits grants no permissions. Keep the same configuration on retry
+ingresses. Larger requests still have to fit the byte, deadline and
+storage budgets. Each affected table can advance by several 128-key log
+entries in one atomic commit. Use the raw log's `first` and `last` fields
+to group that table's entries. Avoid splitting an atomic operation into
+separate requests to get around admission limits.
+
+The JSON result in the `transaction` column reports `id`, `rows_affected`
+and `status`. Treat `committed`, `committed_pending` and
+`committed_repair_required` as committed decisions. After a lost reply,
+retry the same request with the same ID, credential and grant. A matching
+receipt returns `recorded`. Confirm visibility separately. Changed input
+or a replaced grant can return 409. Keep the private receipt records
+through the retry window and use new IDs for new work.
+
+Enable `sql_set_writes` alongside `sql_writes` for set operations. This
+allows multi-row VALUES, INSERT SELECT, UPDATE FROM, DELETE USING,
+expressions and RETURNING under the same tenant checks. A missing WHERE
+can change every visible row. Each statement can change up to 4,096 rows,
+return up to 4,096 rows and scan up to 65,536 rows within its memory budget.
+The target and up to eight additional document inputs must be configured
+for managed writes. Each input needs separate read permission. Concurrent
+managed changes to an input in this tenant can cause HTTP 409. Use
+single-statement HTTP requests. Conflict clauses, triggers, sequences and
+multi-target mutations are unavailable.
+
+```sql
+UPDATE documents SET label = upper(label) WHERE label = $1 RETURNING _id, label
+UPDATE documents AS d SET label = s.label FROM staging AS s WHERE d._id = s._id
+```
+
+Call `PollTenantChanges(ctx, "documents", nil, 16)` before the initial
+scan to get the current head. Pass the last cursor on subsequent polls,
+or send the equivalent SQL command with a limit from 1 to 32.
+
+```json
+{"statement":"POLL TENANT CHANGES $1 ON $2","parameters":[{"after":42,"limit":16},"documents"]}
+```
+
+Polls require read access and an active grant on a table configured for
+document writes. Keep each cursor with its tenant, table and credential.
+Events contain currently readable keys. Fetch their new images. On
+`invalidate: true` or HTTP 409, restart from a fresh head and rescan.
+By default the stream retains the last 256 events per tenant and table.
+One SQL commit can produce several consecutive events of up to 128 keys
+each. Apply all events through the new head before considering a mirror
+current.
+Add `durable_changes` to the table configuration alongside `document_writes`
+to retain subsequent records by sequence. Upgrade every node first and
+keep this enabled once activated. Budget for ongoing storage growth.
+Call `PollTenantImages` or add `"images":true` to the polling options
+to receive current permitted
+documents keyed by ID with each event. The stream
+reveals batch activity within the tenant. It excludes administrative
+writes, maintenance outside this dispatcher and policy changes. Refresh separately when
+permissions change. See [delivery and recovery](../design/tenant-isolation.md#document-mutations-and-invalidations).
+
+For a background consumer use the Go SDK's
+`RunTenantJob(ctx, "documents", 0, 16, time.Second, handle)` or call
+`ProcessTenantJob` for one page. A handler takes `context.Context` and
+`sdk.TenantChangePage` and returns an error. Each slot from 0 through 15
+has its own durable checkpoint for this table, tenant and exact credential
+grant. The first poll begins at the first durable sequence. Seed any
+earlier state separately. Returning an error leaves the page unacknowledged.
+Make processing idempotent, supervise the worker, and handle invalidations
+by refreshing your local view. Grant replacement starts a new checkpoint.
+
+### Exporting a tenant snapshot
+
+Enable `export_rows` on a managed table with `document_writes` and set
+`"export_rows":true` in the reader's private grant. Send this request to
+`POST /db/v1/sql` with read permission.
+
+```json
+{"statement":"EXPORT TENANT DOCUMENTS $1 ON $2","parameters":[{"limit":64},"documents"]}
+```
+
+Decode the first cell as JSON. It contains `rows` keyed by physical key,
+`tenant_id`, `tenant_column`, `whole_tenant`, `scope`, `head` and `next`.
+Pass the same `scope` and `head` with
+`"after":"<next>"` and a limit from 1 to 128. Stop on an empty page.
+Each page rechecks access. A signed gateway reader can change ingress
+servers when each recognizes the same identity and grant. A local Basic
+account belongs to the server that provisioned it. Another account with
+the same username has a different user instance and cannot take over a
+cursor. In Go, use `ExportTenantPage` for one request
+or `ExportTenantDocuments` for the complete scan. Stage output privately
+until the scan succeeds. Discard partial output on an error. A changed
+head, policy or grant can return HTTP 409. Restart from the beginning
+during a quiet interval. Keep direct writers, TTL expiry, DDL and restores
+off the table throughout the scan.
+
+### Following a tenant's logical log
+
+Upgrade all writers first. Enable `raw_changes` on a managed table with
+`durable_changes`. Once a tenant has a captured commit, keep capture on.
+Writes fail if capture is disabled or a 128-key fragment exceeds 4 MiB.
+Plan storage for the exact after-images and deleted keys retained in the
+private grants table. Earlier images cannot be reconstructed.
+
+Reserve `"raw_changes":true` in the private grant for a local replication
+account. It also needs native table `read` and `replicate` permissions,
+no credential filter, and visibility of the entire tenant under the
+mandatory boundary and a PUBLIC SELECT policy with `USING (true)`.
+The private `replicate` flag used for server-side copies grants no log
+access. Log access includes historical values of deleted documents.
+
+```json
+{"statement":"READ TENANT LOG $1 ON $2","parameters":[{},"documents"]}
+```
+
+An empty parameter object returns `scope`, `available_from`, `cursor` at
+the current `head` and no entry. For an initial copy, grant `export_rows`
+to this same account and export a complete snapshot. Resume from its
+`scope` and numeric `head` using `{"scope":"<scope>","after":42}`.
+Each call returns the next position or a null `entry` at the head.
+Group entries with the same `first` and `last`, including empty maintenance
+positions. Apply all their `inserts` and `deletes` and save the last
+cursor in one destination transaction. After a gap or a scope change,
+bootstrap again. Ordinary change polls continue to redact delete keys.
+
+In Go, pass the cursor from `ExportTenantDocuments` to `ReadTenantLog`
+or `FollowTenantLog`. The latter groups entries by commit for the callback.
+Save the callback's checkpoint together with the changes before returning
+success. Resume from the last saved checkpoint after an interruption.
+Retain access to the original local credential and user instance across
+restarts. If you replace the account, start with a new snapshot.
+
+### Backing up and restoring one tenant
+
+Use the Go SDK to back up a complete managed document table for the
+current tenant. Use a full-visibility export account. For incremental
+updates, use the same account with [log access](#following-a-tenants-logical-log).
+
+```go
+archive, err := client.BackupTenantDocuments(ctx, "documents", 64)
+if err != nil { return err }
+// Optional. Keep the previous archive until this call succeeds.
+updated, err := client.AdvanceTenantBackup(ctx, archive)
+if err != nil { return err }
+_, err = client.RestoreTenantDocuments(ctx, "recovery", updated)
+return err
+```
+
+Store each successful archive privately with authenticated provenance.
+Its SHA-256 checksum detects corruption. An archive holds document data
+and a logical position. Recreate schema, permissions, policies and grants
+separately. The in-memory APIs `BackupTenantDocuments`,
+`AdvanceTenantBackup` and `ApplyTenantLogSegment` need room for the
+entire archive. For larger tenants use the page format below.
+
+Use a dedicated random 32-byte key per tenant for encrypted files.
+Keep keys separate from the data. Rotate before 2³² encrypted messages
+per key, counting headers and frames. Keep a separate trusted record of
+the latest successful position to detect rollback. Publish files only
+after the SDK succeeds and the output is durably flushed and closed.
+
+- `sdk.SealTenantBackup(archive, key)` encrypts the in-memory archive.
+  `sdk.OpenTenantBackup(sealed, key, tenantID, source)` validates the
+  expected tenant and table before returning decoded bytes.
+- `client.WriteTenantLogSegment(ctx, writer, archive, key)` streams the
+  complete next increment through the first observed head. Keep its
+  exact base. `sdk.ApplyTenantLogSegment(ctx, reader, archive, key)`
+  applies that file offline. Use the returned bytes as the next base.
+- For bounded memory, call `client.WriteTenantSnapshot(ctx, writer,
+  source, limit, key)` with 1–128 rows per page. Reduce the page size
+  if the serialized images exceed 1 MiB. Save the returned log cursor.
+  Provide the complete immutable seekable file to
+  `client.RestoreTenantSnapshot(ctx, file, tenantID, source, target, key)`.
+  Verification completes before the first database request. Retry with
+  exactly the same file after an interruption. Use `FollowTenantLog`
+  with the saved cursor for subsequent replication.
+
+**Incremental recovery with bounded memory.** Start with a file from
+`WriteTenantSnapshot`. With source replication permission and
+`raw_changes` enabled on the table and grant, call
+`client.WriteTenantSnapshotSegment(ctx, writer, base, tenantID, source, key)`.
+Read the base from its beginning. Save the encrypted segment and the
+returned cursor together. This operation checks the entire base, then
+reads changes through the first observed head. Take a fresh snapshot if
+the scope changes or the required history is unavailable.
+
+To recover offline, open the immutable base as an `io.ReadSeeker` and
+the segment as an `io.Reader`. Write to a separate private file.
+
+```go
+end, err := sdk.ApplyTenantSnapshotSegment(
+    ctx, next, base, segment, tenantID, source, key, scratchDir,
+)
+if err == nil && end != expectedCursor {
+    err = errors.New("unexpected recovery position")
+}
+if err == nil { err = next.Sync() }
+return errors.Join(err, next.Close())
+```
+
+Use a private scratch directory with space for encrypted changes and
+intermediate merges. An empty `scratchDir` selects the system temporary
+directory. Files named `tenant-delta-*` left by a crash contain encrypted
+records with process-local keys. Retire them after the worker stops.
+Discard the output on any error and keep the previous base. A successful
+file can be restored directly or used as the base for the next increment.
+Keep an independently recorded cursor for every generation. Replaying
+the chain generates fresh ciphertext. Resume a partially committed restore
+with the exact file used to start it.
+
+For restore, set `restore_rows` on the destination table and in its
+writer's private grant. Enable `document_api`, `document_writes`,
+`tenant_keys` and `durable_changes`. Use a fresh destination for this
+tenant, with a compatible schema and the same owner column. Keep it
+private and quiescent until verification. The writer must be local and
+unfiltered with read and write permissions and whole-tenant visibility.
+A replica target cannot accept restores.
+
+The SDK checks progress with `RESTORE TENANT DOCUMENTS $1 ON $2`,
+then inserts sorted pages of at most 128 documents and 1 MiB of image
+and key data each. Pages commit individually. Run the same restore again
+after losing a response. A different archive, changed grant or policy,
+or intervening write prevents resumption. In that case start on another
+clean destination. Verify the resulting data before redirecting readers.
+
+### Recovering the cluster with private grants
+
+Only a cluster operator should restore shared tables and private control
+state. Restoring a previously enabled grant can undo a later withdrawal.
+
+For online recovery to a fresh cluster, use an operator account with
+the coordinated table or cluster backup endpoint. Use the default
+portable format or set `"format": "native"`. Upgrade every coordinator,
+owner and reader first. Protected portable archives require AFB2 reader 9
+and protected native images require manifest version 7. The server checks
+the full selection before creating an attempt marker. A protected table
+needs an active policy matching the profile and a logged storage generation. A backup
+of the private grant table alone is incomplete for tenant recovery.
+
+1. Store the backup repository privately. It contains data for all
+   tenants in each selected table. Keep the exact policy definitions,
+   settings and current permission records separately.
+2. Keep the destination closed to clients. Restore into fresh tables
+   with `restore_mode` set to `fail_if_exists`. Wait for job success and
+   look up the destination table IDs. Protected tables still deny reads
+   and writes, including raw administrator reads.
+3. Recreate the original policies and settings and enable row security
+   on each protected table. A program mismatch blocks activation.
+   Wait for the new policy publications to become active.
+4. Rotate credentials and configure the new grants table ID and policy
+   pins. A grant present at the coordinated restore boundary cannot
+   authorize a request. Only a newer grant version can. Keep grant
+   writers and publication jobs stopped. Set a fresh `grant_epoch` on
+   every ingress, then [reissue current grants](#reissuing-current-grants).
+   Verify both allowed and denied access before reopening ingress.
+
+For a single tenant use the snapshot and incremental log procedure above.
+For a whole stopped deployment, the local Raft test exercises
+the following procedure with unchanged node identities and storage paths.
+
+1. Close client access and pause all writers and background jobs.
+   Stop the data processes and then the metadata processes. Verify all
+   have exited before copying any files.
+2. Capture one generation of **every** node's data directories, replica
+   roots, catalogs, snapshots and configuration. Protect this image as
+   cluster-wide data. Keep independently verified credentials, keys and
+   the current authorization state outside the image.
+3. Isolate the destination from clients and the previous deployment.
+   Restore a complete matching generation to clean paths. Preserve node
+   and store identities. Keep the old deployment fenced. Rotate gateway
+   signing credentials and reconcile local credentials before reuse.
+   Before startup, change `tenant_isolation.grant_epoch` on every node
+   to a fresh positive unsigned 64-bit value kept outside the image.
+   A cold image restores the old version history as well as its grants.
+   Reusing the old configuration could therefore revive old permissions.
+4. Start metadata first, then data processes. Check leadership and replica
+   convergence. Compare restored permissions with an independent, current
+   authority. Reissue only confirmed grants in the new epoch, including
+   current credential revisions, withdrawals and contribution ACLs.
+   Leave uncertain grants out of the reissue list.
+5. Check table IDs and policy publications against profile pins. Through
+   each ingress, verify an allowed tenant, a revoked tenant and an ungranted
+   principal. Confirm the permitted result contains only its own rows.
+   Reconcile stream checkpoints and worker receipts before resuming traffic.
+
+This test uses the same executable and paths for both boots. It covers
+neither changes in cluster membership nor copying a running database.
+
+#### Reissuing current grants
+
+Each grant must match `tenant_isolation.grant_epoch`. Both default to
+zero for existing deployments. A new value invalidates every older grant,
+including a grant whose credential and revision still match. Allocate a
+never-reused epoch per recovery. Keep ingress private until every node
+uses the new configuration. Supply the same value on future grants,
+including grants created by new provisioning. The Go SDK exposes
+`TenantGrant.GrantEpoch` and retains it when rotating publications.
+
+Ask the current permission issuer to sign the exact UTF-8 bytes of a
+JSON manifest like the one below with its Ed25519 key. Pin its public
+key independently. Supply the recovered table ID and the
+`X-Antfly-Version` of each existing grant to the issuer. The issuer
+chooses the full current grant from its own records, including any
+withdrawals. Never copy permissions from the archive. Use Unix seconds
+for `expires`, a short validity window and exact integers for IDs,
+versions and epochs. The tool adds `grant_epoch` to each grant.
+
+```json
+{
+  "format": "antfly-grant-recovery-v1",
+  "api_root": "https://recovery.example.com/db/v1",
+  "table_id": 37,
+  "grant_epoch": 91,
+  "expires": 1800000000,
+  "grants": [{
+    "tenant": "t1",
+    "principal": "basic:reader",
+    "version": 98237192,
+    "grant": {"enabled": true, "revision": 3, "audience_id": "red", "withdrawn": ["a"]}
+  }]
+}
+```
+
+On the private recovery host, supply the operator password through
+`ANTFLY_RECOVERY_PASSWORD`. Use the envelope above for `candidates.json`
+and include only `tenant` and `principal` in each entry. List existing
+identities whose versions the issuer may need, including any whose
+current permissions are unknown. The read-only command below collects
+stored versions in a new private file. Run it from the repository root.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py candidates.json \
+  --api-root https://recovery.example.com/db/v1 --user admin \
+  --table-id 37 --grant-epoch 91 --collect-versions proposal.json
+```
+
+Transfer `proposal.json` to the issuer. There, export `decisions.json`
+from the current authority using the same envelope. Each entry must
+contain `tenant`, `principal` and the full current `grant` without
+`grant_epoch`. Omit revoked identities and include any contribution
+withdrawals in continuing grants. Supply the target URL, ID and epoch
+independently. Keep the Ed25519 private key on the issuer.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py proposal.json \
+  --api-root https://recovery.example.com/db/v1 --table-id 37 --grant-epoch 91 \
+  --issue current.json --decisions decisions.json --signing-key issuer-private.pem
+```
+
+Issuance runs offline with an unencrypted PEM key. It takes versions
+only from the proposal, grants only from the decisions and the earlier
+of the two expirations. An approved identity without a version stops
+issuance. The command creates `current.json` and `current.json.sig`.
+Transfer both to the recovery host. Apply with the independently pinned
+issuer public key and the raw detached signature.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py current.json \
+  --api-root https://recovery.example.com/db/v1 --user admin \
+  --table-id 37 --grant-epoch 91 \
+  --issuer-key issuer.pem --signature current.json.sig
+```
+
+The command verifies the signature, target and expiry and conditionally
+replaces up to 100 grants per transaction. It verifies the stored result
+and checks for changed manifest, signature or public key files before
+each write and after the last readback. It cannot observe changes that
+the issuer has yet to deliver. Confirm that the decisions are still
+current before reopening ingress.
+
+A failed run can leave committed batches. Keep clients and other writers
+stopped. Retry an unchanged, valid list to confirm identical newer records.
+If approvals have changed, select another fresh epoch and repeat collection
+and issuance. Omitting an identity leaves the stored row unchanged, so an
+earlier batch in the same epoch could otherwise keep that grant active.
+After reopening, revoke later withdrawals explicitly. Provision new
+identities through the normal issuer path.
+
+#### Keeping recovery permissions current
+
+For recoveries that must observe changes during reissue, run
+`zig/scripts/tenant_grant_authority.py` on a separate issuer. Keep its
+SQLite database, its directory and its Ed25519 private key private to
+the permission administrator. Use one database and key per grant domain.
+Maintain this database independently of cluster backups. Rolling it
+back could revive old decisions and permit reuse of an epoch.
+
+Initialize once with the highest epoch ever assigned in this domain.
+Supply a complete `approved.json` from your permission system. It has
+exactly `expires` and `grants` from the decision envelope above. Include
+only current enabled grants, without destination versions or grant
+epochs. For example, the following input grants access to one reader
+and keeps one evidence ID withdrawn. Replace the example expiry with
+a short future deadline in Unix seconds.
+
+```json
+{
+  "expires": 1800000000,
+  "grants": [{
+    "tenant": "t1", "principal": "basic:reader",
+    "grant": {"enabled": true, "revision": 3, "audience_id": "red", "withdrawn": ["a"]}
+  }]
+}
+```
+
+Run these commands on the issuer from the repository root. The
+`replace` command atomically replaces the entire set. It returns the
+new decision revision. Use `status` to inspect that revision and the
+last issued epoch. The decision revision applies to this database.
+Each individual grant keeps its own credential revision.
+
+```sh
+tenant_recovery_authority() {
+  uv run zig/scripts/tenant_grant_authority.py --database grants.sqlite "$@"
+}
+tenant_recovery_authority init --last-epoch 90
+tenant_recovery_authority replace --expected-revision 0 approved.json
+tenant_recovery_authority status
+tenant_recovery_authority candidates --expected-revision 1 candidates.json \
+  --api-root https://recovery.example.com/db/v1 --table-id 37 --grant-epoch 91
+```
+
+The export contains the target, expiry and only the tenant and
+principal of each approved identity. Transfer it privately to the
+destination and run `--collect-versions` as shown above. Transfer
+`proposal.json` back to the issuer. Check the target and decision
+revision again before signing.
+
+```sh
+tenant_recovery_authority issue --expected-revision 1 proposal.json current.json \
+  --api-root https://recovery.example.com/db/v1 --table-id 37 --grant-epoch 91 \
+  --signing-key issuer-private.pem
+tenant_recovery_authority serve --signing-key issuer-private.pem --port 8108
+```
+
+The issuer persists the new epoch and manifest digest before publishing
+the files. An identical retry can use new output paths. Any changed
+list requires a higher epoch. The earlier expiry of the proposal and approvals wins.
+
+The confirmation service listens on `127.0.0.1`. Use a private HTTPS
+reverse proxy on the issuer to forward `POST /current` to it. Preserve
+the 64-byte request and response bodies and their content lengths.
+Transfer the signed list and detached signature to the recovery
+host. There, set `ANTFLY_RECOVERY_PASSWORD` and use the pinned public key.
+
+```sh
+uv run zig/scripts/tenant_grant_recovery.py current.json \
+  --api-root https://recovery.example.com/db/v1 --user admin \
+  --table-id 37 --grant-epoch 91 \
+  --issuer-key issuer.pem --signature current.json.sig \
+  --authority-url https://issuer.example.com/current
+```
+
+Live manifests require the confirmation URL. The client sends a digest
+and fresh random challenge over a separate connection without database
+credentials. It verifies the signed answer at startup, immediately
+before each commit and after the last readback. An unreachable issuer,
+a changed decision, a stale answer or an expired list stops recovery.
+Keep the target private if any check fails.
+
+On the issuer, use `revoke` to remove one principal or supply
+`--evidence` to append one ID to that grant's `withdrawn` list.
+For example, after the preceding issuance, these two changes revoke
+one evidence ID and then remove the whole grant.
+
+```sh
+tenant_recovery_authority revoke --expected-revision 1 --tenant t1 --principal basic:reader --evidence b
+tenant_recovery_authority revoke --expected-revision 2 --tenant t1 --principal basic:reader
+```
+
+Every change invalidates the last live list, even if a later change
+restores the same permissions. If any batch could have committed,
+start again with a higher epoch on every node. Coordinate the final
+check and reopening with the issuer. Changes after the last check can
+race reopening. The issuer stores recovery decisions only. Apply
+withdrawals to the serving cluster through normal grant management as
+well. Maintain the current publication receipts, access objects and
+ACLs separately when using bitmap grants.
+
+### Running a native transform in a worker
+
+Set `native_jobs` on both a managed document table with `document_writes`
+and the local writer's private grant. Use an unfiltered read/write account.
+Call `TransformTenantDocuments(ctx, table, keys, run)` with 1 to 16 tenant
+keys. The Go callback receives authorized documents in order and returns
+one nonempty object of scalar replacements per document. The server
+prevents owner and reserved-field changes. Read back the target after
+a pending result or an ambiguous submission before repeating a transform.
+
+To let tenants select a named function, add `"transforms":["normalize"]`
+to the worker's private grant. Use up to 16 distinct names with the same
+syntax as transaction IDs. Both prepare and publish require an allowed
+name. An omitted or empty list permits only unnamed callbacks.
+
+```go
+registry, err := client.NewTenantTransformRegistry("alpha", "documents",
+    map[string]sdk.TenantTransform{"normalize": normalize})
+if err != nil { return err }
+result, err := registry.Run(ctx, "normalize", []string{"a"})
+```
+
+Pass local document IDs to `Run`. The registry adds the tenant prefix.
+Keep credentials on the worker. The server checks the name and patch
+permissions and cannot verify which program the worker ran.
+
+For a trusted operator-installed program, obtain the callback from
+`sdk.TenantExecutable("/opt/worker/normalize", 5*time.Second)`. Choose
+the absolute path independently of tenant input. The helper sets an
+empty environment, passes `{"documents":[...]}` on stdin and accepts
+`{"patches":[...]}` on stdout with a 1 MiB output cap. Isolate the
+worker at the OS level. The program runs with the worker's file and
+network access. Use [Wasm](#writing-a-webassembly-transform) for
+tenant-supplied code.
+
+### Running a tenant SQL job
+
+Set `server_jobs`, `durable_changes`, `document_writes` and `document_api`
+on the target. Use an unfiltered local writer with a private grant.
+SQL jobs also require `sql_set_writes` and `sql_writes`. Submit one
+mutation and keep its ID. The statement can use up to 32 KiB and the
+whole HTTP request up to 64 KiB. Use 1–64 letters, digits, underscores or
+hyphens for the ID. Declare up to eight additional managed inputs in
+`read_tables`. Each needs read permission at submission and execution.
+An omitted task defaults to `sql`.
+
+```json
+{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"labels_7","statement":"UPDATE documents AS d SET label=s.label FROM staging AS s WHERE d._id=s._id","read_tables":["staging"]},"documents"]}
+```
+
+Use the same command with these arguments for other tasks.
+
+| Task | First parameter | Target and effect |
+| --- | --- | --- |
+| Index | `{"id":"backfill_7","task":"index","keys":["t/YWxwaGE/YQ"]}` | Reindex 1–128 current documents on a table configured with `search_index`. |
+| WebAssembly | `{"id":"patch_7","task":"wasm","keys":["t/YWxwaGE/YQ"],"module":"<base64>"}` | Transform 1–16 authorized documents under `wasm_jobs`. |
+| Sync | `{"id":"copy_7","task":"sync","source":"documents"}` | Copy and replay to the observed source head on the configured replica. |
+| Replicate | `{"id":"follow_7","task":"replicate","source":"documents"}` | Keep following the source until cancellation or handoff. |
+| Cutover | `{"id":"switch_7","task":"cutover","source":"documents"}` | Catch up and permanently transfer tenant writes to the replica. |
+
+Use `TENANT JOB STATUS $1 ON $2` or `CANCEL TENANT JOB $1 ON $2` with
+`[{"id":"labels_7"},"documents"]`. The first SQL cell contains JSON with
+`id`, `task`, `status` and `rows_affected`. In Go use `SubmitTenantJob`
+with `sdk.TenantJobRequest`, `TenantSQLJobStatus` and `CancelTenantSQLJob`.
+`SubmitTenantSQLJob` is a shortcut for single-table statements.
+
+Threaded servers rediscover pending work after restart. Status can also
+request another attempt, including for jobs created before queue support.
+Upgrade all ingresses before enabling new job types. SQL, WebAssembly and index jobs
+commit changes and completion together. For replica tasks each step
+persists its checkpoint and cumulative count. Canceling stops future work
+and leaves earlier steps intact. Cancellation can lose to completion.
+Reusing the ID under the same grant returns HTTP 409. A failed job needs
+a new ID. Only the original credential and grant incarnation can check the
+job. Jobs retain their input in the private grants table. Avoid embedding
+secrets. Operators own cleanup after the retry window.
+
+### Writing a WebAssembly transform
+
+Set `ANTFLY_WASMTIME_LIB` to a trusted Wasmtime C library on every worker.
+Enable `wasm_jobs` alongside `server_jobs` on the managed table and set
+`"wasm_jobs":true` in the writer's private grant. Provide a core Wasm
+module up to 32 KiB as standard base64, or set `TenantJobRequest.Module`
+to the raw bytes in Go. The module must have no imports. Each attempt
+uses a fresh store with 5,000,000 fuel and an 8 MiB guest memory limit.
+These limits exclude compiler allocations. No WASI or host calls are
+available.
+
+Export linear `memory`, `antfly_extension_alloc(i32) -> i32`,
+`antfly_extension_free_buffer(i32, i32)` and
+`antfly_transform(i32, i32, i32, i32) -> i64`. The four arguments are
+pointer and byte length pairs for `transform` and UTF-8 JSON. Return the
+output pointer in the low 32 bits and its byte length in the high 32 bits.
+The JSON limit is 1 MiB in each direction. Input `{"documents":[...]}`
+contains current documents in request key order. Return one nonempty
+patch per document in the same order, for example
+`{"patches":[{"label":"green"}]}`. Use only top-level scalar fields.
+The tenant column and names starting with `_` are reserved. A trap or
+invalid patch fails the job without applying any patches.
+
+### Replicating one tenant
+
+Use two compatible managed document tables with `durable_changes`,
+identical tenant columns and key encoding. Set `replica_source` on the
+destination to the source's numeric table ID. Install the same configuration
+on every ingress before allowing writes. Keep the target private during
+copy. Both tables need the restrictive tenant boundary and a permissive
+PUBLIC SELECT policy with `USING (true)`. Additional restrictive read
+policies prevent replication. Use a dedicated, unfiltered local credential
+with read and write access to both tables. Give only that credential
+`"replicate":true` in its private grant. Alternatively, pin its exact
+`replica_principal` on the destination, for example `"basic:copy-worker"`
+or `"api-key:<key-id>"`. With this setting only that credential can advance
+or cut over the replica. Its ordinary tenant grant must still be active.
+Prevent DDL, restores and
+out-of-band writes while the replica is active.
+
+```json
+{"statement":"SYNC TENANT REPLICA $1 ON $2","parameters":[{"source":"documents","limit":64},"documents_copy"]}
+```
+
+Each request copies one page of up to 128 keys or replays one durable
+event. Read `status`, `sequence`, `head` and `rows_affected` from the
+first SQL cell. Continue through `copying` and `replaying` until
+`caught_up`. Repeat to follow subsequent changes. In Go use
+`SyncTenantReplica(ctx, "documents", "documents_copy")` for one step
+or `RunTenantReplica(ctx, "documents", "documents_copy", time.Second)`
+for continuous replication. A restarted worker resumes the checkpoint.
+A policy or schema change can require a fresh replica.
+
+To transfer writes permanently, stop the sync worker and call
+`CutoverTenantReplica(ctx, "documents", "documents_copy")` or repeat
+`CUTOVER TENANT REPLICA $1 ON $2` with the same arguments until status
+is `cutover`. Retry with the same source and destination after an uncertain
+reply. Redirect application traffic only after confirmation. Before
+cutover direct target writes are denied. Afterward source writes are
+denied for this tenant and source reads still use the original policy.
+The handoff only covers upgraded tenant dispatchers. Keep administrative
+writers off both tables. See the [replication protocol](../design/tenant-isolation.md#tenant-replication-and-write-handoff).
+
+### Revoking a tenant grant
+
+For a shared revocation point, provision a private document table named
+`default.public.tenant_grants`. Allow only trusted operators to change it.
+Pin its numeric ID on every public node and leave it out of the tenant
+table list. For example, the following profile allows ordinary SQL on
+table 17 and only scoped retrieval on table 19.
+
+```json
+{
+  "tenant_isolation": {
+    "grants_table_id": 23,
+    "tables": [
+      {"table_id": 17, "policy_generation": 2, "catalog_epoch": 9, "tenant_keys": true},
+      {"table_id": 19, "policy_generation": 3, "catalog_epoch": 10, "audience_scoped": true}
+    ]
+  }
+}
+```
+
+Keep the authentication and internal RPC settings described above. This
+option requires a grant on **every** tenant statement, including ordinary
+SELECTs. Use `sdk.TenantGrantKey(tenantID, credentialPrincipal)` for the
+primary key. The encoding is `v1/<tenant>/<principal>` with each variable
+component encoded separately as unpadded base64url. The principal is
+`basic:<username>`, `api-key:<key-id>` or `trusted:<issuer>:<subject>`.
+Create a document with the following fields. The last field is optional.
+
+```json
+{"enabled":true,"revision":7,"audience_id":"legal","withdrawn":["memo-12"]}
+```
+
+Use a positive `revision` matching the gateway token's `auth_revision` or
+the local account's `metadata.auth_revision`. The audience ID must be a
+nonempty UTF-8 string up to 256 bytes without NULs. Keep the document
+within 2,048 bytes. Use at most 128 withdrawn evidence IDs. These IDs
+apply to all scoped tables for this grant, so use unique IDs across them.
+Change the revision when changing audience or restoring access. Never
+reuse revisions or recycle a principal while its old grant is active.
+
+The API reads the primary grant with ReadIndex before execution and
+again before releasing a successful result. If a preferred remote voter
+is unavailable, a grant, quota or index page lookup can try another
+active replica with the same ReadIndex and authorization checks. A
+failed lookup cannot establish that a grant or reservation is absent.
+The API rejects missing, disabled, malformed, stale or changed grants.
+An unavailable read fails the statement.
+To revoke access, delete the grant or set `enabled` to false and wait for
+the write to commit. A revocation visible to the final read blocks the
+entire result, even for an earlier data snapshot. A response that already
+passed this check can still arrive. The check covers admitted SQL and
+document requests. It cannot recall issued owner proofs or previously returned data.
+A local authorization change during the request can also invalidate a
+local user's result. Without `grants_table_id`, gateway assertions remain
+valid until expiry and audience-scoped tables are unavailable.
+
+### Searching mixed-audience evidence
+
+Use a tenant-protected document table with `audience_scoped: true`. Give
+the caller ordinary read permission and install the restrictive boundary.
+Only the fixed search commands can read it through the tenant profile.
+Direct SQL, including projections that appear to filter the audience,
+is denied. The client cannot choose its audience.
+
+Ingest one record per independent contribution with
+`sdk.NewTenantPartition(tenantID)` and `EvidenceDocument(audience, evidence)`.
+Derive both IDs from trusted source ownership. Declare seven string
+columns named `tenant_id`, `audience_id`, `evidence_id`, `entity_id`,
+`label`, `embedding` and `neighbors`. The last two contain JSON arrays of
+numbers and entity IDs respectively. An evidence ID is unique within its
+tenant and audience. Contributions may share an entity ID only if their
+sources refer to the same entity in that audience. Stable document keys
+allow replay of the same contribution. Rebuild from primary evidence
+before activation. A label or embedding previously computed from sources
+with different permissions can leak information even after row filtering.
+
+Call `AntflyClient.SearchTenant` in Go or send this one-shot HTTP SQL body.
+
+```json
+{
+  "statement": "SEARCH TENANT $1 ON $2",
+  "parameters": [
+    {"vector":[1,0],"text":"contract","k":5,"anchor":"account-7","max_depth":2},
+    "evidence"
+  ]
+}
+```
+
+The server checks the tenant policy and binds the audience before
+building the search index. Withdrawn records contribute no labels,
+vectors or edges. Remove an ID from the grant's withdrawal list only
+after the source is safe to expose again. To revoke a source globally,
+update all affected grants and retire or rebuild the source. A single
+grant's withdrawals affect only that credential.
+
+An optional anchor limits results to reachable entities, excluding the
+anchor. Hidden and absent nodes both stop traversal. The search constructs
+four angular hash tables from eligible evidence for this request. It
+combines vector candidates with every matching label when `text` is
+present. Scores add cosine similarity and the fraction of distinct query
+terms found in the label. Use `exact: true` to score every eligible
+contribution. Search falls back to exact scoring if it finds too few
+entities. One `retrieval` column contains JSON with `hits`, `eligible`,
+`candidates` and `exact`. Each hit has an entity ID, score, depth, the
+best matching label and all its visible evidence IDs.
+
+The body limit is 64 KiB. Use at most 4,095 matching rows before
+withdrawals, 1,024 vector dimensions, 32 distinct query terms, 100 hits,
+eight hops, 128 neighbors per contribution and 32,768 edges in total.
+SQL and memory budgets also apply. The search reads the authorized input
+on each call. This bounds the feature to small audiences. Use the
+published collection path below for larger, independently scoped inputs.
+
+### Cluster-wide admission
+
+Set `cluster_quota` in the same profile on every API server. Keep the
+local `max_concurrent_requests` limit as an inexpensive first check.
+
+```json
+{
+  "tenant_isolation": {
+    "grants_table_id": 23,
+    "max_concurrent_requests": 8,
+    "cluster_quota": {"concurrent":4,"requests_per_minute":120,"lease_ms":60000},
+    "tables": [
+      {"table_id":19,"policy_generation":3,"catalog_epoch":10,"audience_scoped":true}
+    ]
+  }
+}
+```
+
+The shared limits apply across credentials and audiences of a tenant.
+`concurrent` accepts 1 through 256. The optional request rate uses fixed
+UTC minute windows. Zero disables the rate limit. A reservation consumes
+a request even if execution later fails. A full quota returns HTTP 429.
+The server retries transient quota reads during leader changes within the
+request deadline. An unavailable or ambiguous quota operation fails closed
+with HTTP 503. The server does not replay a write with an unknown outcome.
+If a single-key commit is confirmed but its visibility acknowledgement
+was lost, the API uses ReadIndex to verify a newer ledger version and the
+reservation's expected state before allowing the request to proceed.
+
+When using both features, allow three document shapes in the private grants table. Grant keys
+start with `v1/`, quota rows with `q1/` and immutable index objects with
+`p1/`. Use an open document schema without required grant fields on the
+other records. Keep all three prefixes outside tenant read and write
+access. Never edit the quota ledger manually. Set the same quotas on
+all ingress nodes, synchronize clocks and provision the control table
+with enough replicas to survive the intended failures.
+
+Every admitted request reserves a random identifier in a version-checked
+transaction and releases only its own slot. The API bounds query time by
+the lease and checks ownership on release. A crashed process can consume
+a slot until the next admission after expiry. Choose `lease_ms` from
+1,000 through 300,000. The default is 60,000. This is a request quota.
+It does not meter CPU, disk, or the work of unrelated background jobs.
+
+### Published collection indexes
+
+Use `SEARCH TENANT INDEX $1 ON $2` to read a durable collection produced
+from **independently authorized source records**. Versions 1 and 2 grant
+the whole tenant and audience collection minus individual withdrawals.
+Use [contribution access](#contribution-access) for different readers of
+the same collection. Treat the pages and the issuer as privileged.
+
+1. Provision a protected `audience_scoped` document table with string
+   columns `tenant_id`, `audience_id` and `collection_id`. Install the
+   tenant boundary as above. Insert one membership row per permitted
+   collection. A request requires exactly one matching row visible under
+   SQL permissions, row policies and credential filters.
+2. From the trusted source owner, assemble a complete snapshot for a
+   single tenant, audience and collection. Give each contribution a stable
+   ID and increasing positive revision. Include deletions as tombstones.
+   The latest revision wins. Conflicting copies of a revision and
+   misrouted contributions reject the entire job. Redirects and suppression
+   are scoped to the job. Rebuild with a new generation to change them.
+3. Stage the snapshot with `AntflyClient.StageTenantIndex` or run the
+   background worker below. Keep its input queue, receipts and credential
+   under operator control. Acknowledge a job only after its receipt.
+4. Verify the receipt against the trusted owner and current generation.
+   Set the grant's `publication` to the returned publication object.
+   Update the matching credential revision when changing access.
+   By default the worker only stages data. Serialize promotions at the
+   issuer, or use the issuer policy below for automatic publication.
+5. For immediate removal, withdraw an evidence ID from all affected
+   grants, or disable the grants before rebuilding. Retain tombstones
+   when replaying older events. Retire unreferenced pages only after
+   draining previous readers and checking retained grants and backups.
+
+Run from `go/pkg/sdk` with `ANTFLY_INDEXER_TOKEN` set to a trusted
+operator bearer credential. On a native server use the encoded API key
+of a local operator with global admin permission and no selected tenant.
+This credential can change grants. Restrict it to the trusted worker.
+The command reads one JSON snapshot per line, up to 64 MiB per line.
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com < jobs.ndjson > receipts.ndjson
+```
+
+A minimal job looks like this, shown expanded for readability.
+
+```json
+{
+  "scope":{"tenant_id":"alpha","audience_id":"red","collection":"handbook","generation":7,"table_id":19,"dimensions":2},
+  "events":[{
+    "tenant_id":"alpha","audience_id":"red","collection":"handbook","revision":1,
+    "evidence":{"id":"memo-1","entity_id":"contract","label":"Contract","embedding":[1,0],"neighbors":[]}
+  }]
+}
+```
+
+#### Contribution access
+
+Upgrade all readers first. Set `"contribution_acl":true` on the snapshot
+job, or `TenantIndexJob.ContributionACL` in Go. Stage once per generation.
+This selects version 3 even for a small input. The initial grant must
+already exist and be enabled for the reviewed audience and credential
+revision. Use a dedicated principal and a membership-only relation.
+Keep credentials out of circulation until the restricted grant is active.
+
+For each credential, read the version of its `tenant_grants` record with
+`LookupKeyWithVersion`. Approve the exact publication receipt, expiration
+(Unix seconds) and a map from evidence ID to allowed evidence revision.
+The document version in `expected_version` is distinct from the
+credential's `revision`. Substitute real receipt and grant values in
+these examples.
+
+```json
+{
+  "tenant_id":"alpha","audience_id":"red","principal":"basic:tenant-reader",
+  "revision":1,"expected_version":73,"expires":1900000000,
+  "publication":{"table_id":19,"collection":"handbook","generation":7,"digest":"<receipt digest>"},
+  "allow":{"first-source":3,"second-source":1,"root":1}
+}
+```
+
+Use `SetTenantContributionAccess` or run the issuer command below.
+Missing IDs have no access. An empty map denies all contributions.
+An unknown ID or stale revision rejects the change. Replacing a positive
+list is an explicit grant decision. Never retry it against a newer
+document version without rechecking permissions.
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com -access-policy access.json
+```
+
+To withdraw an owner's contribution, call `RevokeTenantContributions`
+or supply the exact active receipt and IDs in `withdraw.json`.
+
+```json
+{
+  "tenant_id":"alpha","principal":"basic:tenant-reader",
+  "publication":{"table_id":19,"collection":"handbook","generation":7,"digest":"<receipt digest>"},
+  "ids":["first-source"]
+}
+```
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com -revoke withdraw.json
+```
+
+Both commands operate on one credential and return its grant version.
+Repeat for every affected credential. A conflict, timeout or uncertain
+acknowledgement requires rereading the current grant and reconciling
+before reporting success. Disable a grant if its authority is uncertain.
+A withdrawal only clears bits. It preserves independent `withdrawn` IDs
+and the existing expiry. A newer generation needs new approvals.
+
+The issuer stores a content-addressed bitmap bound to the credential
+key, revision, publication digest and deadline. Bit zero of byte zero
+is the first evidence ID in sorted order. At the 65,536-row limit, the
+bitmap uses 8 KiB before base64 encoding. The grant holds its digest and
+expiry. A conditional transaction switches the grant after readback of
+the immutable object. Keep all referenced access objects during cleanup.
+
+After upgrading all readers and issuers, pass
+`sdk.WithTenantBitmapCompression(ctx)` to grant and withdrawal calls.
+The SDK writes version 2 access objects when byte runs save space.
+Otherwise it retains the version 1 bitmap. The version applies only to
+the access object. The reader checks the expanded length and padding,
+skips fully denied pages and intersects the allowed ordinals with text
+and vector postings before scoring.
+
+The server checks the grant at admission and again before releasing
+results. Hidden rows cannot supply a label, a score, support, a graph
+hop or a candidate count. Removing one owner keeps surviving evidence.
+Removing the last owner removes the entity.
+A missing, expired or mismatched access object fails closed. The plain
+`SEARCH TENANT` command is disabled for a contribution grant.
+
+#### Live source authorization
+
+Use the [standalone source projection](../design/source-knowledge.md#contribution-access-on-shared-entities)
+and `StageTenantKnowledge` for versions 4 through 6. These add immutable table IDs,
+source and record bindings, lease deadlines and local mention IDs to
+the protected publication. Only a trusted operator can select the
+projection. Clients use the same `SearchTenantIndex` call. After upgrading
+all readers, stage a new generation and activate it for each credential.
+Existing version 3 grants retain their issuer-managed semantics.
+
+On top of the credential bitmap, the server checks each distinct source
+and primary record with ReadIndex. Missing, expired or superseded evidence
+cannot participate. Before release, a predicate-only transaction checks
+the primary versions and content digests of the observed records, source
+catalog entries and credential grant together. This requires a transaction
+coordinator even on read requests. A conflict, unavailable participant or
+unconfirmed visibility blocks the result. Each request has its own lookup
+cache. Budget for one lookup per distinct record and source plus validation
+across all participating shards.
+Version 4 covers changes committed to Antfly. Version 5 adds a configurable
+edit radius and optional direct upstream checks. Version 6 also supports
+[reader-specific semantic resolution and curation](../design/source-knowledge.md#reader-specific-resolution).
+Version 7 adds [custom matching scores](../design/source-knowledge.md#custom-matching-scores)
+over visible names, vectors and support counts. Versions 5 through 7
+support the upstream check described below.
+
+Optional fuzzy matching and alias promotion run after these checks.
+Only visible evidence can select a representative name, support a score
+or provide the target of a relationship. The winning entity ID may change
+when its spelling loses support. Use the contribution IDs for withdrawals.
+
+#### Upstream authorization
+
+Use this option when upstream permission withdrawals must take effect
+before the next sync. The provider can only narrow existing access. An
+upstream approval cannot overrule a cleared grant bit, an expired lease,
+a missing primary record or a local denial. An upstream permission that
+returns within a still-valid grant can restore the evidence. Clear its
+grant bit for a permanent withdrawal.
+
+1. Assign a positive 32-bit ID to the authority. Configure the same
+   `external_acl` block inside `tenant_isolation` on every serving node.
+   This example uses ID `17` and an existing private grants table.
+   Retain the protected membership and table pins from your deployment.
+
+   ```json
+   {"external_acl":{"authority_id":17,"port":9187,"timeout_ms":2000,"encrypted":true}}
+   ```
+
+2. Provide a dedicated random secret of at least 32 bytes through
+   `ANTFLY_TENANT_ACL_SECRET` to Antfly and the local adapter. Use a
+   separate credential in `ANTFLY_TENANT_ACL_TOKEN` for the adapter to
+   authenticate to the upstream service. For encrypted mode, set
+   `ANTFLY_TENANT_ACL_ENCRYPTION_KEY` on both processes to an independent
+   32-byte random key encoded as 64 hexadecimal characters. Keep all
+   credentials out of request data and logs. Run this command from
+   `go/pkg/sdk` on each serving host.
+
+   ```sh
+   GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-authorizer \
+     -authority-id 17 -port 9187 -timeout 1500ms \
+     -url https://permissions.example.com/antfly/authorize
+   ```
+
+3. Set `KnowledgeDomain.AuthorityID` to `17` before deriving keys and
+   pinning the source. Stage and grant the new version 5 publication.
+   This setting is part of the immutable manifest. An absent service,
+   unknown ID or older reader blocks these reads. An existing version 4
+   grant continues to use its original policy until rotated.
+
+The adapter listens on IPv4 loopback and verifies HMAC-SHA256 on each
+request. A fresh nonce binds each signed reply to the request.
+With the encryption key set, the adapter serves only `/v2/authorize`.
+Enable `encrypted` on the node before issuing encrypted requests.
+Both directions use AES-256-GCM. Provision a dedicated key per node,
+rotating before 2³² messages per key. For an embedded provider, call
+`sdk.NewEncryptedTenantACLHandler` with the decoded key. A missing key
+in encrypted mode or a protocol mismatch fails closed. The default
+`encrypted: false` uses the original signed plaintext loopback protocol.
+Keep local credentials and the host private in both modes.
+The adapter posts JSON to the configured HTTPS endpoint with bearer
+authentication and refuses redirects. The request includes `scope` and
+`items`. Each batch contains at most 256 entries and 1 MiB. The following
+example abbreviates the digests and record key.
+
+```json
+{
+  "scope": {
+    "authority_id":17, "tenant_id":"alpha", "audience_id":"red",
+    "principal":"basic:alice", "collection":"people", "digest":"<publication digest>"
+  },
+  "items":[{
+    "evidence_id":"<evidence ID>", "source_id":"11111111-1111-4111-8111-111111111111",
+    "record_key":"source://job/.../records/k1/...", "revision":"r1",
+    "local_id":"a", "acquisition_id":"<acquisition digest>", "publication":"pub1"
+  }]
+}
+```
+
+Return HTTP 200 with `{"revision":42,"allow":["<evidence ID>"]}`.
+Use an empty array to deny every entry. Resolve the complete scope and
+owner binding against current upstream policy. A revision is a positive
+integer shared by all batches for this scope. Change it on every relevant
+mutation, including a restoration of earlier permissions. Never reuse a
+revision. Unknown or duplicate IDs, incomplete responses, service errors
+and timeouts block the result. The server repeats all batches before
+release and requires the same revision and decisions. It caches nothing
+between searches. This is a final validation point, without a distributed
+transaction spanning the upstream store and Antfly.
+
+For an embedded adapter, serve `sdk.NewTenantACLHandler` on loopback
+with a `TenantACLCheck` callback that reads the upstream policy directly.
+Use the same ID, revision and secret rules.
+
+#### Automatic publication
+
+For a single preapproved grant, store a separate issuer policy outside the
+job queue. Substitute the actual table ID, grant revision and the numeric
+`X-Antfly-Version` from the operator's lookup of the grant before its
+first publication. Omit `initial_version` to allow rotations only.
+
+```json
+{
+  "tenant_id":"alpha","audience_id":"red","collection":"handbook",
+  "table_id":19,"principal":"basic:tenant-reader","revision":1,
+  "first_generation":7,"initial_version":72
+}
+```
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go run ./cmd/tenant-indexer -url https://db.example.com -promotion-policy issuer.json < jobs.ndjson > receipts.ndjson
+```
+
+This calls `AntflyClient.PublishTenantIndex` for versions 1 and 2 only.
+It rejects restricted jobs and grants. The grant must already be
+enabled. The worker checks the target before staging, preserves withdrawals
+and commits the new publication only if the grant version is unchanged.
+It confirms the result with a fresh read before issuing a receipt.
+Replaying the same generation requires the same digest. Later jobs must
+advance by one generation. A conflict or uncertain outcome requires
+checking the current grant before retrying. Never take the policy or
+principal from an input job.
+
+#### Searching a publication
+
+A search uses the same parameters as the bounded path. The table is
+the membership relation, and the grant pins its ID. The caller has no
+generation, audience or index key parameter.
+
+```json
+{"statement":"SEARCH TENANT INDEX $1 ON $2","parameters":[{"vector":[1,0],"text":"contract","k":5},"members"]}
+```
+
+The reader verifies the SHA-256 digest and scope of every object it reads.
+Uniform snapshots with up to 256 contributions use the original inline
+format. Larger uniform snapshots use version 2. Restricted snapshots
+use version 3, 4 or 5. Older readers reject unsupported manifests.
+
+Versions 3 through 5 skip directory pages with no allowed rows. Within a selected
+page the reader retains only allowed rows and preserves their original
+vector positions. Directory pages contain evidence, graph edges,
+angular and term postings, and quantized vector directions. After filtering
+withdrawals and graph reachability, the reader bounds the cosine score of
+each candidate. It fetches full vectors only for blocks that can still
+affect the result, including ties. Exact search and exhaustive fallback
+read all eligible vectors. There is no cross-request cache.
+
+Limits are 65,536 contributions, 262,144 edges, 512 directory pages of up
+to 2,048 contributions, 1,024 vector blocks of up to 128 vectors, 512 KiB
+per object, 24 MiB of publisher payload and 128 MiB of reader scratch.
+Dense or high-dimensional collections can hit memory limits first. The
+original `SEARCH TENANT` command retains its 4,095-row limit.
+
+Use `sdk.NewTenantReader` with distinct trusted HTTPS origins in the
+same cluster, one bearer credential and a per-host timeout. Its two
+search methods retry a failed connection or retryable service error
+on the next endpoint. They do not replay writes, authorization denials
+or quota errors. Redirects are disabled. Failover can observe newer data
+or a newer grant. Each host independently authorizes the new attempt.
+An interrupted request may already have consumed quota. Call
+`reader.Close()` when done.
+
+### Exact ranking over visible rows
+
+For small authorized result sets, SQL can score text and vectors after
+owner filtering. For example, a document can store its embedding as a
+string containing a JSON array.
+
+```sql
+SELECT tenant_id, label FROM documents
+ORDER BY cosine_similarity(embedding::jsonb, '[1,0]')
+       + term_coverage(label, 'release notes') DESC
+LIMIT 10;
+```
+
+Cosine similarity accepts equal-length, nonzero vectors of up to 16,384
+finite components in the supported float32 range. Text coverage measures
+the fraction of up to 32 distinct query terms present, with ASCII case
+folding. Scores use only the row and query. This scans the authorized
+input and can be expensive. Use SQL grouping for counts over visible rows.
+Shared index statistics and timing isolation remain unqualified.
+
+### Coverage and limits
+
+| Path | Scope and current qualification |
+| --- | --- |
+| Native SQL over HTTP | Local Basic and API-key proofs use the owner evaluator. Each base relation needs its own grant. The join regression covers independent credential filters, outer join NULLs and restart. |
+| Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
+| Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. A [gateway SQL write](#gateway-sql-writes) also requires a signed physical table ID and separate deployment and grant permissions. Strip untrusted principal and internal headers at ingress. |
+| Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, scoped document postings, per-request retrieval or verified collection indexes with bounded traversal. The opt-in document query uses authorized primary images. General persistent search and graph routes stay closed. |
+| Remote and forwarded requests | Participating owners need the signed proof and current generation. Forwarded document reads also require internal service authentication and a policy acknowledgement before consuming a successful response. The quota test transfers leadership and stops a data leader among three local voters. Local tests cover one rolling upgrade and fresh-cluster recovery. Qualify your upgrade path, remote fallbacks, recovery procedure and independent host failure on the intended deployment. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
+| pgwire | Opt-in SELECT, buffered cursors, [autocommit DML](#tenant-pgwire-writes) and [explicit transactions](#tenant-pgwire-transactions) with grant and policy rechecks. Use a protected listener. |
+| MCP, agents and serverless | Use the stateless [tenant document tools](#tenant-mcp-tools) and the request-scoped Worker adapter. General MCP, agent memory and the standalone object-backed engine are outside this scope. |
+| Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
+| Cursor and change delivery | Document pages, change polls and the private logical log recheck permission per request. General CDC and unrestricted retained cursors remain closed. |
+| Exports, backup and jobs | Opt in to tenant snapshots, incremental backups, staged restores, worker transforms and SQL, index, Wasm or replica jobs. Keep cluster backups, physical replication and executable selection operator-only. |
+
+### Key layout and source knowledge
+
+For document locality, use `sdk.NewTenantPartition(tenantID)`, then
+`Key(localID)` on every mutation and `Scan(request)` to restrict a
+`ScanKeys` request to the same range. Tenant and local IDs use separate
+base64url components. The full key, including the prefix and separators,
+must fit in 1,024 bytes. The SDK and offline backfill reject longer keys.
+Existing pagination bounds must stay within the
+range. Set `tenant_keys: true` only after every existing key follows that
+layout. The server narrows SQL document scans to the authenticated prefix
+and rejects foreign point keys and continuations. Rows with older keys may
+become unreachable. The owner still evaluates RLS. Changing layouts
+requires rekeying existing documents and dependent references.
+For automatic splits of a table marked `tenant_keys`, metadata prefers
+the beginning of the median tenant's key range. If that prefix falls
+outside the open split interval, the planner uses the original median.
+Large tenants can still span shards. Existing transitions retain their
+recorded keys. This preference gives no guarantee of a dedicated node or
+balanced storage. On relational tables, consider a composite primary key
+starting with `tenant_id`.
+
+Standalone source extraction and entity resolution support
+[private tables per source](../design/source-knowledge.md#private-source-tables)
+and [shared domain tables](../design/source-knowledge.md#shared-domain-tables).
+For shared tables the operator pins each source to one tenant and audience.
+The writer encodes that domain in each record key. Resolution, graph edges,
+promotion and curation use the same domain. Uniform sources that share
+canonical entities must have equivalent permissions across their complete
+inputs. For mixed permissions use [live source authorization](#live-source-authorization)
+with a separate contribution recipe and record-local vectors.
+Keep raw tables and native APIs private to the operator. Expose approved
+evidence through tenant search. Rebuild affected projections before changing
+ownership or audience. The original `instance_one_audience` mode still
+requires a separate audience boundary.
+
+### Validating and rekeying a document export
+
+Run the offline `tenant-backfill` command from `go/pkg/sdk`. Prepare a
+trusted `owners.json` from the source of record, independently of document
+contents. Each key identifies one original document. A tenant-local ID
+may repeat under a different tenant. For evidence add `audience_id` to
+the assignment and use the evidence ID as `local_id`.
+
+```json
+{"legacy-1":{"tenant_id":"alpha","local_id":"42"},"legacy-2":{"tenant_id":"beta","local_id":"42"}}
+```
+
+Supply one JSON object per line on standard input, for example
+`{"key":"legacy-1","document":{"label":"invoice"}}`. Include every key
+in the manifest exactly once. Keep each line below 16 MiB. The command
+holds the ownership map and destination keys in memory.
+
+```sh
+go run ./cmd/tenant-backfill -owners owners.json < export.ndjson
+go run ./cmd/tenant-backfill -owners owners.json -out batches.ndjson < export.ndjson
+```
+
+The first run validates the snapshot and reports per-tenant row counts
+and encoded key and document bytes. Storage overhead, replicas and
+indexes are excluded. The second writes a new file of batch request
+bodies, one per line, only after checking the whole export. Existing
+ownership conflicts, repeated source IDs and target collisions fail the
+run. Treat exports, reports and plans as private operator data.
+
+Apply the batches to a fresh offline table using trusted ingestion.
+Rebuild dependent references and derived data separately, compare
+counts and contents with the source, then publish and verify the policies
+before switching traffic. Preserve the old isolated copy for rollback.
+For a single tenant, use `-only alpha` with a complete current export.
+For offboarding revoke all grants first. Adding `-deletes` to `-only`
+writes a deletion plan for the **rekeyed** rows. Verify the destination
+and current ownership before applying it. Follow retention rules for
+derived data, backups and any older copies. The tool never contacts a
+server or changes a live table.
+
+### Copying while application writes continue
+
+Use the Go SDK migration API for plain documents when the operator can
+supply every key, including any reserved for future inserts. For the
+cooperative example below, drain legacy writers first. Prohibit direct
+writes and DDL throughout this example. Use a
+fresh private target, a private `tenant_grants` table, and an operator
+credential with full access to all three tables. Confirm physical IDs from
+the serving catalog. The SDK verifies these IDs on each operation.
+
+```go
+plan := sdk.TenantMigrationPlan{
+    Source: "old_docs", SourceID: 16, Target: "documents", TargetID: 17,
+    GrantsTableID: 23, Column: "tenant_id",
+    Owners: map[string]sdk.TenantMigrationOwner{
+        "legacy-1": {TenantID: "alpha", LocalID: "42"},
+        "legacy-2": {TenantID: "beta", LocalID: "42"},
+    },
+}
+migration, err := admin.TenantMigration(plan)
+if err != nil { return err }
+progress, err := migration.Begin(ctx)
+if err != nil { return err }
+for progress.Next < len(plan.Owners) {
+    progress, err = migration.Copy(ctx, 32)
+    if err != nil { return err }
+}
+_, err = migration.Seal(ctx)
+return err
+```
+
+After `Begin`, trusted writers may use `migration.Write(ctx, legacyKey, rawJSON)`
+for complete replacement images and `migration.Delete(ctx, legacyKey)`.
+Every operation updates the same checkpoint. Concurrent attempts can
+conflict. Inspect `migration.Progress(ctx)` after an error or restart,
+reconcile pending outcomes and resume the same plan from `Next`. For a
+known commit with recovery or visibility pending, the SDK checks the
+changed primary images and deletes between two matching checkpoint
+reads for up to five seconds. If this fails, inspect the current state
+before proceeding. Never remove the checkpoint to start over. Copy batches accept 1–128 assignments,
+subject to transaction size limits. Keys and local IDs must be nonempty
+UTF-8 strings of up to 256 bytes without NULs. Documents must fit in 2 MiB.
+Audience projections, artifacts and reserved fields require separate handling.
+
+`Seal` succeeds only after all assignments have been processed. It prevents
+further writes through the migration API. Compare the new table with the
+trusted manifest, rebuild references, install and verify the target policies,
+then switch application traffic. No tenant should have access during
+verification. Keep the isolated source for rollback. Reconcile later writes
+before switching back.
+
+If direct writers must remain online during copying, keep DDL frozen and
+restrict source changes to assigned keys. Optionally run
+`migration.Reconcile(ctx, start, limit)` on copied ranges of up to 128
+assignments to catch up.
+
+For a private document source, `migration.FenceAndSeal(ctx)` makes the
+**entire source table** read-only, including unassigned keys.
+
+- On a plain table the SDK stages `antfly_migration_read_only` for SELECT
+  and enables row security.
+- On a table with active RLS it adds restrictive PUBLIC policies named
+  `antfly_migration_stop_changes` and `antfly_migration_stop_delete`. It
+  preserves existing read restrictions. Use `Begin` then `FenceAndSeal`
+  directly when the source already has RLS. If any assignment is missing
+  and unrestricted reads cannot be proven, the pass stops without sealing.
+  Check the manifest and the migration principal's visibility before retrying.
+
+The SDK waits for owner publication before reconciliation. A local global
+administrator without a tenant can inspect `migration.SourceFence(ctx)`
+or run `SHOW TENANT MIGRATION FENCE $1 ON $2` with the decimal table ID
+as a string and the table name. States include `unprotected`, `staged`,
+`protected`, `changes_blocked`, `installing`, `fenced` and `filtered_fenced`.
+Only the final two establish a complete write fence. Deletes can still
+succeed at `changes_blocked`. The SDK checks the next publication state
+after each policy change, including after a lost response. Resolve any
+catalog recovery receipt before retrying an interrupted pass with the
+same plan.
+Published policies remain in force even when the final pass fails.
+Keep restores, TTL expiry, background mutations and concurrent DDL off
+this source. The SDK verifies the fence before and after each page. The
+target and checkpoint keep their transaction guards.
+
+If using an external write fence and the full source accepts transaction
+predicates, drain writers and use `ReconcileAndSeal(ctx)`. Keep
+the source fenced while it rechecks the entire manifest and through the
+traffic switch. An interrupted pass can restart from the beginning.
+Check `Progress` after any uncertain commit. Use offline backfill when
+the ownership manifest or write fence cannot be guaranteed.
+
+### Reproducing the isolation checks
+
+From `zig/`, run `zig build antfly-api-sql-join-read-test` to exercise
+HTTP SQL, owner enforcement and cold restart. Add
+`ANTFLY_TENANT_HTTP_BENCHMARK=1` to seed 10,000 synthetic tenants alongside
+the two control tenants. The optional run issues 100 signed queries per
+sample, using uniform and skewed access patterns over four tenant ID
+ranges. Each query must return exactly one row for its selected tenant.
+The test fails on a different identity, missing row or extra result.
+
+The benchmark runs one client and then four concurrent clients against
+one metadata server and one data server on the same host. The concurrent
+test sends requests to both nodes and reports HTTP 429 retries and the
+fourth client's p95. During skewed samples the other three clients select
+the same tenant. Latency includes verification and read retries.
+These measurements do not establish multi-host recovery behavior or a
+supported tenant count.
+
+Run `zig test pkg/antfly-embedded/src/sql/tenant_retrieval_recall_test.zig`
+from `zig/` to compare 100 approximate searches with exhaustive scoring
+over 512 synthetic 16-dimensional vectors. This separate test measures
+recall, candidate counts and search arena capacity.
+
+To run the Go publisher and search client against the mounted servers,
+start in the repository root. This optional check publishes 10,000
+16-dimensional contributions, withdraws two and compares ten approximate
+top-ten searches with exhaustive scoring over the remaining 9,998. It
+also checks that a text posting finds a document missed by all vector
+probes. Separate runs in the same fixture exercise 10,000 contributions
+with version 3 withdrawals and 10,000 spellings in 100 live records with
+version 4. The latter checks the effects of changing a mention ACL and
+replacing a record revision without changing the credential grant.
+
+```sh
+(cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
+cd zig
+ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" \
+  ANTFLY_TENANT_ACL_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+  ANTFLY_TENANT_ACL_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+  ANTFLY_TENANT_ACL_TEST_PORT=19187 \
+  zig build antfly-api-sql-join-read-test -Dstrip=true -j2 -fno-incremental
+```
+
+Choose an unused loopback port for `ANTFLY_TENANT_ACL_TEST_PORT`.
+Setting it enables the version 5 SDK probe with two batches, a live
+upstream denial, a policy change during release, a local withdrawal while
+the upstream reply is pending and a service outage. The SDK probe also
+copies a manifest across two private tables, reopens the checkpoint,
+repairs direct source updates and tombstones, and checks that a stale
+writer cannot commit after sealing.
+
+Run `zig test pkg/antfly-embedded/src/sql/tenant_resolution.zig` from
+`zig/` for the spelling and permission tests. The `db-index-race-vopr-test`
+target replays all six orderings of a read and a revoke/restore sequence
+and all six orderings of a worker acknowledgment, retry and grant replacement.
+The write handoff model replays all 120 orderings of two competing job
+attempts, cancellation, replacement of a joined input and cutover,
+followed by recovery. The restore model uses the server's checkpoint
+rules across 120 orderings of an insert page, duplicate delivery, grant
+replacement, a competing write and a different archive.
+
+To test failover locally, build `antfly` and run the following from `zig/`.
+
+```sh
+zig build antfly
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --with wasmtime --with "psycopg[binary]>=3.2" pytest -q e2e/antfly/test_tenant_failover.py
+```
+
+Set `ANTFLY_WASMTIME_LIB` before running to include the WebAssembly test.
+It uses Python's `wasmtime` package to assemble test modules. Export
+`ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test"` after
+building the Go probe above to check that the SDK can resume from a
+Python client's checkpoint after an API restart and apply two complete
+129-row transactions. The gateway case resumes on a live peer while the
+original process is offline. The suite
+also exercises existing SQL key layouts, snapshot restarts, logical log
+delivery and private grant replacement. The Go restore probe checks a
+native transform, incremental backup, multiple insert pages, lost client
+progress, duplicate resumption and a complete readback. The streaming
+test saves an encrypted base and a two-fragment increment, shuts down
+the source and restores to a fresh cluster with a new local credential.
+Run `-k "operator_cluster_restore or online_backup_admission or tenant_policy_transfer"` for
+[operator recovery](#recovering-the-cluster-with-private-grants) and
+the backup admission checks.
+
+The transaction test defaults to nine managed tables. Set
+`ANTFLY_TENANT_TRANSACTION_TABLES` to 2–64 to vary the participant count.
+To exercise both configuration maxima, run from `zig/` with a native build.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_TRANSACTION_TABLES=64 \
+  uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k transaction_admission_and_fragments
+```
+
+The test rejects an extra table, an extra statement and a foreign final key.
+It checks every stream before the valid commit, retries the same request
+and verifies the change log for the largest participant plus the other
+tables' row counts and stream heads across the 4,096 inserts.
+
+Two loopback tests interrupt Raft connections while keeping API sockets
+open. One isolates the metadata leader during grant withdrawal. The
+other cuts all data voters off from each other. Each requires successful
+authorized reads and explicit denials after recovery. Run capacity tests
+separately from fault injection to avoid competing for loopback sockets.
+
+The fixture starts three metadata and three data processes with separate
+storage. It kills the grants shard leader, checks the surviving quorum,
+restarts the process, then repeats with the metadata leader. At each
+stage a signed request must succeed for the granted tenant, the other
+tenant must receive HTTP 403 without rows, and the quota ledger must show
+a new committed version with no outstanding lease. The test runs on
+loopback and covers process loss on one host. A separate case checks a
+document query and point lookup on a custom `account` column, rejects a
+cursor from another tenant and a gateway mutation, then stops the metadata
+and grants shard leaders together. It withdraws a grant while both leaders
+are down and checks reads and change polls before and after they rejoin.
+Another tenant retains its authorized results.
+
+The outage case stops the metadata and document leaders simultaneously
+and checks the surviving ingress endpoints with the deployment observer.
+The rotating outage case requires all 24 tenants on every surviving
+ingress for each pair of stopped processes. The data-only case stops
+the grants leader, keeps all three SQL ingresses live and waits for
+full coverage on each. From `zig/`, use the following command to
+increase the number of tenants for that case.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_OUTAGE_SCALE=1000 \
+  uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k tenant_data_only_outage
+```
+
+The pgwire case checks read-only transactions, prepared SELECTs and
+buffered cursor delivery across grant replacement and revocation. The
+write case uses one API server for SQL mutations, another for job delivery
+and a third for acknowledgment. It checks image freshness, delete redaction
+and remote indexed queries over both new and backfilled documents.
+It also exercises joined jobs with and without declared inputs, index
+jobs, multi-event SQL commits and replica progress without client status
+requests. The pinned credential case restarts the submitting metadata
+process and checks continued replication before canceling it. Both
+authorization modes check write access on each side of a repeated cutover.
+
+For mixed-version testing set `ANTFLY_TENANT_PREVIOUS_BIN` to the earlier
+executable and `ANTFLY_BIN` to the candidate. Run `test_tenant_rolling_upgrade`
+in the same module. It replaces data processes first, then metadata, one
+at a time. It verifies reads and denials through every ingress after each
+restart and resumes a pre-upgrade log cursor. Keep new profile fields
+and grant capabilities disabled until all participants support them.
+
+#### Replicated tenant capacity
+
+For a local sweep, run the following from `zig/` with the native binary
+built. The fixture creates a disposable cluster with three metadata and
+three data processes. It seeds the protected rows and grant keys, waits
+for the published policy, then restarts each process with the approved
+table IDs and policy generation.
+
+```sh
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_TENANT_CLUSTER_SCALE=10000 \
+  uv run --project e2e/antfly pytest -q -s e2e/antfly/test_tenant_failover.py -k cluster_capacity
+```
+
+The local driver accepts up to 100,000 tenants. Set
+`ANTFLY_TENANT_CLUSTER_ROWS` to 1–128 rows per tenant (default 1).
+Set `ANTFLY_TENANT_CLUSTER_DURATION_SECONDS` for a longer local run.
+The driver measures time spent in the paired load passes. Setup and
+separate denial checks between passes do not count toward the minimum
+duration. It always completes both passes in the final round.
+
+For a multi-host test, prepare an isolated benchmark deployment using
+the same schema and policy as `test_tenant_cluster_capacity`. Give
+`tenant_docs` string columns `tenant_id`, `label` and `embedding`.
+For tenant `t0` through `t9999` insert one row each, using the tenant ID
+as both the owner and label, `"[1,0]"` as the embedding and `a` as the
+local document key under the tenant prefix. For `--rows-per-tenant 8`
+also seed keys `a1` through `a7` with labels `t0/001` through `t0/007`
+for the first tenant, and similarly for each other tenant. Use the same
+owner and embedding throughout a partition. Enable RLS and pin the active
+tenant policy with `tenant_keys`. For each tenant provision revision 1
+for `trusted:tenant-e2e:reader` with read-only access to `tenant_docs`
+and an enabled grant for audience `red`. Leave `ungranted` without a grant.
+
+Supply the benchmark issuer's separate signing secret as
+`ANTFLY_TENANT_CAPACITY_SECRET` in the driver's environment. Use only
+trusted nodes in the same benchmark deployment. The read-only driver
+requires distinct HTTPS hostnames, verifies server certificates and
+refuses redirects. Verify physical placement independently. Run from
+`zig/`, substituting the deployed API roots.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_capacity.py \
+  --endpoint https://node1.example.com/db/v1 \
+  --endpoint https://node2.example.com/db/v1 \
+  --endpoint https://node3.example.com/db/v1 \
+  --issuer tenant-e2e --clients 6 --tenants 10000 --rounds 3
+```
+
+To check a deployment inventory before generating load, provide
+`--placement inventory.json`. Use physical host IDs from your deployment
+system, one per ingress and one per replica in every relevant data group.
+The runner rejects missing endpoints, single-host groups and repeated
+host IDs within a group. It reports the supplied placement separately.
+It cannot verify that traffic reaches those machines. Without the file,
+placement is marked `unverified`.
+
+```json
+{
+  "ingress": {
+    "https://node1.example.com/db/v1": "host-a",
+    "https://node2.example.com/db/v1": "host-b",
+    "https://node3.example.com/db/v1": "host-c"
+  },
+  "replicas": {
+    "documents-1": ["host-d", "host-e", "host-f"],
+    "grants-1": ["host-d", "host-e", "host-f"]
+  },
+  "zones": {
+    "host-a": "west", "host-b": "central", "host-c": "east",
+    "host-d": "west", "host-e": "central", "host-f": "east"
+  },
+  "data_probes": {
+    "host-d": "https://store1.example.com/db/v1",
+    "host-e": "https://store2.example.com/db/v1",
+    "host-f": "https://store3.example.com/db/v1"
+  }
+}
+```
+
+The optional `zones` map needs one entry for each physical host, using
+lowercase host IDs. Supplying it checks that losing any one zone leaves
+a majority of ingress voters and of every data group. To require a
+particular topology, include the entire expected placement object under
+`inventory` in the independent release policy. The verifier rejects
+a different mapping, a missing group and local process evidence. This
+check evaluates placement and does not measure a zone-wide outage.
+
+For a monitored outage, supply at least three endpoints, the placement
+file and `--observe-outage https://node1.example.com/db/v1`. Set
+`--min-offline-seconds` (default 5), `--max-peer-gap-seconds` (30)
+and `--outage-timeout-seconds` (300) as needed. After `tenant_outage_ready`
+an operator can take the selected benchmark host offline. Bring it back
+after `tenant_outage_confirmed`. Use an independent recovery deadline
+in case the driver exits early. The driver has no host controls. It
+requires observed transport loss on that ingress, two successful pairs
+of authorized reads and ungranted denials at each surviving ingress
+during the outage, and complete recovery before measuring capacity.
+All clients keep probing throughout the interruption, alternating hot
+and rotating tenants. Only complete read and denial pairs between loss
+observations count. Set `--min-outage-pairs-per-second` to gate aggregate
+surviving throughput. Set `--min-outage-tenants-per-ingress` to require
+a distinct tenant count at each surviving endpoint within the same
+uninterrupted loss window. The `verified_tenants` array reports these
+counts in endpoint order. Signed qualification requires this objective
+to be between two and the configured tenant count. Repeat
+`--observe-outage` to check several hosts in sequence. The runner checks the surviving majority for every planned
+interruption before emitting the first ready signal. Verify that the
+previous host has rejoined all its groups before inducing the next fault.
+
+For a data-only host, add its direct HTTPS API root to `data_probes` and
+use `--observe-data-outage host-d`. The driver sends a credential-free
+`GET /status` under that root. HTTP 200 or 401 establishes listener
+reachability. Every SQL ingress must continue to serve authorized reads
+and reject the ungranted principal. HTTP 429 or 503 interrupts a loss
+sample. A listener response cannot establish replica health. Verify
+placement, quorum and recovery independently.
+
+To correlate independent fault records, provide `--host-events events.json`.
+Populate the file from the deployment controller before the load test
+ends. Use synchronized Unix timestamps and lowercase placement host IDs.
+
+```json
+[{"host":"host-a","event_id":"maintenance-42","down_unix":1790000000,"up_unix":1790000090}]
+```
+
+Each observed interval must overlap a unique operator event for at least
+`--min-offline-seconds`. This mode takes unsigned records on trust.
+Supply `--report result.json` to create a new file with the requested
+objectives, placement summary, outages and load passes only after all
+checks pass.
+
+Every endpoint first has to return the expected rows and reject an
+ungranted tenant with HTTP 403. Each round queries every tenant in
+order and then again in reverse order, interleaving one extra hot read
+per tenant on the second pass. Every result must contain exactly its own
+ordered rows. The JSON reports list endpoint counts, throughput, p50, p95, p99
+and retry counts. Latency includes retries on HTTP 429, 503 and explicit
+retryable HTTP 409 snapshot conflicts (SQLSTATE `40001`) without rows.
+Only complete read-only statements are retried.
+Use `--duration-seconds` to repeat complete rounds until both the minimum
+duration and `--rounds` are satisfied. To assess contention, `other_p99_ms`
+excludes every read of the hot tenant `t0` from both passes. The skewed
+pass reports `other_p99_ratio` relative to its own round's uniform baseline.
+Use `--max-other-p99-ratio` to bound the slowdown. A value of 1.25 allows
+up to a 25% increase in p99 for the other tenants.
+Supply `--min-qps` and `--max-retries` to set a minimum total throughput
+and a retry budget for each pass. Set `--max-p99-ms` to check every
+endpoint independently in each pass. A missed target fails the run
+after all measurements print. No targets are assumed by default. A local
+run measures process and routing behavior on one machine. Use the
+target deployment's results for provisioning decisions.
+
+##### Checking signed deployment records
+
+Use `--qualify-deployment controller.pem` for a run that requires an
+independent controller's signed inventory and fault records. Obtain the
+controller's Ed25519 public key over a trusted channel. The private key
+stays with the controller. Sign the exact bytes of each JSON file and
+place the raw 64-byte detached signature beside it, for example
+`inventory.json.sig` and `events.json.sig`. Keep the signed files with
+the report. For an independently verifiable report, also include
+`revision` in the signed inventory envelope. Use the deployed commit or
+immutable build digest. Supply `--report-signing-key` as shown below with
+a separate Ed25519 private key on the measurement host. Omit this option
+for unsigned local output. From `zig/`, run
+`uv run --project e2e/antfly pytest -q e2e/antfly/test_tenant_capacity.py`
+to exercise the verifier with synthetic records without contacting a cluster.
+
+Wrap the inventory shown above in a JSON object. Use
+`"kind": "antfly-tenant-placement-v1"`, a unique `deployment` string,
+numeric `valid_from_unix` and `valid_until_unix` timestamps in seconds
+covering the entire run, and the original object under `inventory`.
+Include every voting group and direct listener for each data-only host.
+With this option the driver selects every ingress host followed by every
+remaining replica host once. Omit the individual outage selectors.
+
+From `zig/` on the controller, save the verified inventory under
+`hosts.json`. Use the following command to validate the endpoint
+mapping, check the surviving quorum for each host and sign the
+placement. Set `REVISION` to the measured build and `VALID_UNTIL` to
+a future Unix timestamp covering the run. Transfer `inventory.json`
+and `inventory.json.sig` to the measurement host.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_controller.py \
+  --signing-key controller-private.pem placement hosts.json inventory.json \
+  --deployment staging --revision "$REVISION" --valid-until-unix "$VALID_UNTIL"
+```
+
+Supply at least one tenant per client. Choose objectives for the
+intended deployment. The values below illustrate the syntax.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_capacity.py \
+  --endpoint https://node1.example.com/db/v1 \
+  --endpoint https://node2.example.com/db/v1 \
+  --endpoint https://node3.example.com/db/v1 \
+  --qualify-deployment controller.pem --placement inventory.json \
+  --challenge-output challenge.json \
+  --host-events events.json --report result.json \
+  --report-signing-key measurement-private.pem \
+  --tenants 10000 --rows-per-tenant 8 --clients 6 --duration-seconds 600 \
+  --min-qps 75 --max-p99-ms 250 --max-retries 0 \
+  --max-other-p99-ratio 1.25 --min-outage-pairs-per-second 5 \
+  --min-outage-tenants-per-ingress 100
+```
+
+The driver prints `tenant_controller_challenge` with a fresh `run_id`,
+the `deployment`, the lowercase hexadecimal `placement_sha256` of
+the signed inventory file and its `revision` when supplied.
+For each `tenant_outage_target`, wait for
+`tenant_outage_ready` before the outage and `tenant_outage_confirmed`
+before recovery. Have the independent controller publish a signed
+object with `"kind": "antfly-tenant-outages-v1"`, all challenge
+fields and the event array above under `events` before load testing
+finishes. Each event needs a unique ID and host. The controller's
+downtime must cover the full observed loss interval and fall between
+the ready and recovered samples. Synchronize clocks before testing.
+The driver records SHA-256 digests of both signed files and of the
+raw public key. Signatures identify the controller's assertions. They
+cannot establish that its inventory or host telemetry is accurate.
+
+With `--challenge-output` the driver also writes the exact challenge
+to a new file. Deliver it to the controller before inducing any outage.
+Record the challenge fields alongside the event array in the
+controller's own `export.json`. Use the signed object shape above
+without `kind`. The controller checks those fields against the
+original challenge and its pinned inventory, rejects duplicate,
+missing, overlapping or future events, and signs the complete log.
+Use only the controller's verified lifecycle records for the export.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_controller.py \
+  --signing-key controller-private.pem events export.json events.json \
+  --controller-key controller.pem --placement inventory.json \
+  --challenge challenge.json
+```
+
+Send `events.json` and `events.json.sig` to the measurement host
+before the load phase ends. The controller helper has no host lifecycle
+privileges. A deployment operator schedules and observes the actual
+outages.
+
+##### Verifying a completed deployment run
+
+The measurement host signs the completed report with its own unencrypted
+PEM key and writes `result.json.sig`. Keep the three JSON files and their
+detached signatures together. Pin the two public keys independently and
+choose a release policy before testing. For example, save the following
+as `release.json` after replacing the deployment, revision and objectives.
+
+```json
+{
+  "deployment": "staging",
+  "revision": "replace-with-the-deployed-build-digest",
+  "max_age_seconds": 86400,
+  "rounds": 1,
+  "duration_seconds": 600,
+  "tenants": 10000,
+  "rows_per_tenant": 8,
+  "clients": 6,
+  "min_qps": 75,
+  "max_p99_ms": 250,
+  "max_retries": 0,
+  "max_other_p99_ratio": 1.25,
+  "min_offline_seconds": 5,
+  "max_peer_gap_seconds": 30,
+  "min_outage_pairs_per_second": 5,
+  "min_outage_tenants_per_ingress": 100
+}
+```
+
+From `zig/`, verify the run offline.
+
+```sh
+uv run --project e2e/antfly python e2e/antfly/tenant_qualification.py \
+  --report result.json --measurement-key measurement.pem \
+  --controller-key controller.pem --placement inventory.json \
+  --host-events events.json --policy release.json
+```
+
+The verifier matches the exact deployment, revision, clients, tenants
+and rows per tenant. Rounds and total load duration are minima. The
+inventory must have been valid throughout the run. The report must be
+within the policy's age limit at verification time. The verifier checks
+every host, the surviving ingresses, paired uniform and skewed loads,
+latency and retry limits using the trusted policy. Success prints the
+run ID and report digest for the release record. A failed check exits
+with a nonzero status. Keep the policy and pinned keys separate from
+the evidence submitted for review.
+
+##### Reproducing signed process failures locally
+
+From `zig/` with a built binary, choose a new output directory. The
+test runs three metadata and three data processes on loopback, stops
+each pair in turn and checks every tenant at both surviving ingresses.
+It then runs paired uniform and skewed reads. The default is 24 tenants.
+Use 6 to 10,000 with the environment variable below.
+
+```sh
+out="$PWD/.zig-cache/tenant-process-run"
+ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
+ANTFLY_TENANT_QUALIFICATION_TENANTS=1000 \
+ANTFLY_TENANT_QUALIFICATION_OUTPUT="$out" \
+  uv run --project e2e/antfly pytest -s \
+  e2e/antfly/test_tenant_failover.py::test_tenant_rotating_outages_under_load
+
+uv run --project e2e/antfly python e2e/antfly/tenant_qualification.py \
+  --local-processes --report "$out/result.json" --policy "$out/policy.json" \
+  --measurement-key "$out/measurement.pem" --controller-key "$out/controller.pem" \
+  --placement "$out/inventory.json" --host-events "$out/events.json"
+```
+
+The fixture hashes the binary, generates two ephemeral signing keys
+and saves the public keys and evidence. This exercises the verification
+path on one machine. Local records carry distinct signed types and
+require `--local-processes`. They cannot satisfy deployment qualification.
+The local thresholds check completion and coverage. Measure your
+deployment separately to establish capacity and host fault tolerance.
+
+#### Checking deployed search endpoints
+
+To check two deployed HTTPS origins, set `ANTFLY_TENANT_PROBE_TOKEN`
+to a test reader's bearer credential. Only supply trusted endpoints of
+the same cluster. Save a reference from an isolated dataset as
+`reference.json`. For the single-contribution example above, use
+
+```json
+{
+  "table":"members",
+  "search":{"vector":[1,0],"k":1,"exact":true},
+  "expected":{"eligible":1,"candidates":1,"exact":true,"hits":[
+    {"entity_id":"contract","label":"Contract","score":1,"depth":0,"evidence":["memo-1"]}
+  ]}
+}
+```
+
+Run from `go/pkg/sdk` using the absolute path to the reference file.
+
+```sh
+GOEXPERIMENT=simd GOWORK=off go test . -count=1 -run '^TestTenantDeployedFailover$' -args tenant-failover https://api-a.example.com https://api-b.example.com "$PWD/reference.json"
+```
+
+This makes three successful searches and consumes quota. It blocks one
+origin at a time in the client, verifies both failover directions, and
+compares each complete response with the reference. It leaves the
+servers running. Test loss of a storage host separately in a disposable
+cluster with independent failure domains.
+
 ## Goals
 
 Antfly should enforce authorization at the data-plane boundary where queries are
@@ -233,12 +2498,10 @@ The authorization system should support:
   retrieval workflows.
 - Fail-closed behavior when policy context is missing or invalid.
 
-## Planned: Join-Aware Enforcement
+## Join-aware enforcement design
 
-The rest of this document is the design for enforcing authorization inside the
-query planner, for cross-table queries such as SQL joins, subqueries, and views.
-It is not implemented yet. Where it differs from the current behavior above,
-the current behavior is what Antfly does today.
+The following proposals describe the broader target for joins, subqueries
+and views. The coverage table above identifies the currently tested subset.
 
 ### Principal Context
 

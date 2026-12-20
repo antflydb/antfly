@@ -122,6 +122,37 @@ class TestRelease(unittest.TestCase):
         with self.assertRaises(ValueError):
             build(self.config, self.root)
 
+    def test_generated_description_export(self):
+        item = self.config["collections"][0]
+        spool, key = item["spool"], item["publication"]
+        path = spool / "complete.json"
+        meta = json.loads(path.read_text())
+        meta.update(profile="captions", artifact="document_units_captions_v1")
+        write(path, meta)
+        path = spool / (key + ".jsonl")
+        row = json.loads(path.read_text())
+        row.update(
+            generated=True,
+            caption_method="visual_page_description",
+            correction="",
+            regions=[{"bbox": [1, 2, 3, 4], "span": [0, 5]}],
+        )
+        path.write_text(json.dumps(row) + "\n")
+        receipt = spool / (key + ".json")
+        rec = json.loads(receipt.read_text())
+        rec["digest"] = sha(path)
+        rec["qualification"]["captioned_pages"] = 1
+        write(receipt, rec)
+        build(self.config, self.root)
+        files = self.root / self.config["release"] / "files"
+        result = pq.read_table(next(files.glob("pdf-units-*.parquet"))).to_pylist()[0]
+        schemas = json.loads((files / "schema.json").read_text())
+        self.assertIn("regions_json", schemas["caption_units"])
+        self.assertNotIn("regions_json", schemas["units"])
+        self.assertTrue(result["generated"])
+        self.assertEqual(result["caption_method"], "visual_page_description")
+        self.assertEqual(json.loads(result["regions_json"]), row["regions"])
+
     def test_interrupted_catalog_commit_and_resume(self):
         digest = build(self.config, self.root)
         release = self.config["release"]

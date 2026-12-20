@@ -129,6 +129,9 @@ pub const ManagedTable = struct {
 pub const Scope = struct {
     /// Immutable managed enrollment. Bound as authenticated data in m1 proofs.
     managed_table: ?ManagedTable = null,
+    // Admission-only fences. Never serialized as authority by the signer.
+    admitted_instance: ?[16]u8 = null,
+    admitted_metadata: ?[]const u8 = null,
     partition: ?@import("../system_catalog/table_partitions.zig").Route = null,
     table_id: u64,
     table: []const u8,
@@ -139,12 +142,27 @@ pub const Scope = struct {
     purpose: Purpose = .ordinary,
 };
 
+/// Only carry the tenant identifier. Arbitrary user metadata may include
+/// secrets and is never copied into a storage proof. Invalid values yield
+/// no claim, so policies requiring the attribute deny admission.
+pub fn tenantFromMetadata(a: std.mem.Allocator, metadata: []const u8) !?[]const u8 {
+    return tenant_scope.selected(a, metadata) catch |err| switch (err) {
+        error.InvalidTenantClaim => null,
+        else => return err,
+    };
+}
+
+pub const tenant_scope = @import("tenant_scope.zig");
+
 pub const PinnedRoles = struct {
     principal: []const u8,
     /// Read-only view delegation selects policies as this principal while SQL
     /// expressions/settings continue to observe the authenticated caller.
     policy_principal: ?[]const u8 = null,
     setting_principal: ?[]const u8 = null,
+    tenant_id: ?[]const u8 = null,
+    /// Exclusive expiration of a verified upstream credential, if any.
+    expires_before: ?i64 = null,
     roles: []const []const u8,
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
@@ -161,6 +179,7 @@ pub const Payload = struct {
     principal: []const u8,
     policy_principal: ?[]const u8 = null,
     setting_principal: ?[]const u8 = null,
+    tenant_id: ?[]const u8 = null,
     roles: []const []const u8,
     /// Canonical UUID hex authenticated by SQL catalog admission. Native
     /// Casbin role strings cannot manufacture these typed claims.
@@ -207,6 +226,36 @@ pub const Payload = struct {
     }
 
     pub fn jsonStringify(self: Payload, writer: anytype) !void {
+        // A managed grant must bind both its tenant and its projection.
+        // Never let a narrower wire layout discard either claim.
+        if (self.tenant_id != null and (self.document_projection.len != 0 or self.sql_projection != null or self.managed_principal_instance != null)) {
+            try writer.beginObject();
+            inline for (comptime std.meta.fieldNames(Payload)) |name| {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+            return writer.endObject();
+        }
+        // Preserve the canonical wire shape of existing proofs without
+        // attributes. Older readers reject unknown claims.
+        if (self.tenant_id != null) return writer.write(.{
+            .partition = self.partition,
+            .principal = self.principal,
+            .policy_principal = self.policy_principal,
+            .setting_principal = self.setting_principal,
+            .tenant_id = self.tenant_id,
+            .roles = self.roles,
+            .sql_roles = self.sql_roles,
+            .auth_revision = self.auth_revision,
+            .table_id = self.table_id,
+            .table = self.table,
+            .database = self.database,
+            .policy_generation = self.policy_generation,
+            .catalog_epoch = self.catalog_epoch,
+            .access = self.access,
+            .expires = self.expires,
+            .purpose = self.purpose,
+        });
         // Strict older readers reject projected grants. Keep all ordinary
         // proofs byte-compatible and never retry a projected read without it.
         if (self.document_projection.len != 0) return writer.write(.{
@@ -345,12 +394,18 @@ pub fn sign(
     if (pinned.policy_principal) |principal| {
         if (!validName(principal) or scope.access != .read) return error.InvalidRowPolicyPrincipal;
     }
+    if (pinned.tenant_id) |tenant| if (!validName(tenant)) return error.InvalidRowPolicyPrincipal;
     if (pinned.setting_principal) |principal| if (!validName(principal)) return error.InvalidRowPolicyPrincipal;
-    const expires = try std.math.add(i64, now_seconds, ttl_seconds);
+    const deadline = try std.math.add(i64, now_seconds, ttl_seconds);
+    const expires = if (pinned.expires_before) |end| blk: {
+        if (end <= now_seconds) return error.RowPolicyAuthenticationRequired;
+        break :blk @min(deadline, end - 1);
+    } else deadline;
     const payload = try std.json.Stringify.valueAlloc(alloc, Payload{
         .principal = pinned.principal,
         .policy_principal = pinned.policy_principal,
         .setting_principal = pinned.setting_principal,
+        .tenant_id = pinned.tenant_id,
         .roles = pinned.roles,
         .document_projection = pinned.document_projection,
         .sql_projection = pinned.sql_projection,
@@ -461,6 +516,7 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
     if (value.policy_principal) |principal| {
         if (!validName(principal) or value.access != .read) return error.Forbidden;
     }
+    if (value.tenant_id) |tenant| if (!validName(tenant)) return error.Forbidden;
     if (value.setting_principal) |principal| if (!validName(principal)) return error.Forbidden;
 }
 
@@ -552,6 +608,7 @@ test "role proof binds principal, table, policy epoch, signer and expiry" {
     try std.testing.expectEqual(@as(usize, 2), verified.value.roles.len);
     const legacy = try std.json.Stringify.valueAlloc(alloc, verified.value, .{});
     defer alloc.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "tenant_id") == null);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "policy_principal") == null);
     try std.testing.expect(std.mem.indexOf(u8, legacy, "setting_principal") == null);
     try std.testing.expectError(error.Forbidden, verify(alloc, key, "cluster-a", .{ .table_id = 41, .table = "other", .database = "main", .policy_generation = 8, .catalog_epoch = 31 }, 100, token));
@@ -695,4 +752,45 @@ test "partition scoped role proof binds child owner and immutable routing genera
     changed = scope;
     changed.table_id += 1;
     try std.testing.expectError(error.InvalidRowPolicyPrincipal, sign(a, key, "cluster-a", .{ .principal = "alice", .roles = &.{}, .auth_revision = 1 }, changed, 100));
+}
+
+test "SQL privileges signed tenant is a single validated metadata string" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "", "{}", "null", "{\"tenant_id\":false}", "{\"tenant_id\":[\"a\"]}", "{\"tenant_id\":\"\"}", "{\"tenant_id\":\"A\",\"tenant_id\":\"B\"}" }) |bad| {
+        try std.testing.expect(try tenantFromMetadata(a, bad) == null);
+    }
+    const tenant = (try tenantFromMetadata(a, "{\"tenant_id\":\"A\",\"unrelated_secret\":\"hidden\"}")).?;
+    defer a.free(tenant);
+    const scope: Scope = .{ .table_id = 41, .table = "orders", .database = "main", .policy_generation = 8, .catalog_epoch = 31 };
+    const key = "1234567890abcdef1234567890abcdef";
+    const token = try sign(a, key, "cluster-a", .{ .principal = "alice", .roles = &.{}, .auth_revision = 5, .tenant_id = tenant }, scope, 100);
+    defer a.free(token);
+    var verified = try verify(a, key, "cluster-a", scope, 100, token);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("A", verified.value.tenant_id.?);
+}
+
+test "managed grants retain signed tenant and document or SQL projection together" {
+    const a = std.testing.allocator;
+    const graph = @import("../system_catalog/privileges.zig");
+    const alias = try graph.roleAlias(a, .{ .id = 3, .name = "reader", .instance = @splat(7), .creator = .bootstrap });
+    defer a.free(alias);
+    const instance = alias[graph.role_alias_prefix.len..];
+    const key = "1234567890abcdef1234567890abcdef";
+    var scope: Scope = .{ .table_id = 7, .table = "records", .database = "main", .policy_generation = 1, .catalog_epoch = 4, .managed_table = .{ .policy_id = @splat(1), .namespace = "public", .physical_name = "table:7" } };
+    for ([_]PinnedRoles{
+        .{ .principal = "alice", .tenant_id = "north", .roles = &.{"reader"}, .auth_revision = 1, .document_projection = &.{ "profile.*", "-profile.private" } },
+        .{ .principal = "alice", .tenant_id = "north", .roles = &.{alias}, .sql_roles = &.{instance}, .auth_revision = 1, .sql_projection = 1 },
+        .{ .principal = "alice", .tenant_id = "north", .roles = &.{alias}, .sql_roles = &.{instance}, .auth_revision = 1, .managed_principal_instance = @splat(4) },
+    }) |claims| {
+        scope.access = if (claims.managed_principal_instance != null) .write else .read;
+        const token = try sign(a, key, "cluster", claims, scope, 100);
+        defer a.free(token);
+        var verified = try verify(a, key, "cluster", scope, 100, token);
+        defer verified.deinit();
+        try std.testing.expectEqualStrings("north", verified.value.tenant_id.?);
+        try std.testing.expectEqualDeep(claims.document_projection, verified.value.document_projection);
+        try std.testing.expectEqual(claims.sql_projection, verified.value.sql_projection);
+        try std.testing.expectEqualDeep(claims.managed_principal_instance, verified.value.managed_principal_instance);
+    }
 }

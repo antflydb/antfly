@@ -43547,7 +43547,7 @@ fn implementationTests() type {
             var cache = ProvisionedTableWriteCache.init(alloc);
             defer cache.deinit();
             var source = ProvisionedTableWriteSource.init(root, Catalog.source());
-            defer source.deinit();
+            defer deinitManagedSourceForTest(&source, &cache);
             source.write_cache = &cache;
             const namespace = doc_identity.Namespace{ .table_id = 7, .shard_id = 1, .range_id = 1 };
             var writer = (try source.leaseCachedGroupWriterWithMetadata(alloc, 1, "docs", .{

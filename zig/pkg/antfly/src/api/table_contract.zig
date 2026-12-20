@@ -571,6 +571,7 @@ pub fn parseArtifactEnrichmentRequest(alloc: std.mem.Allocator, artifact_name: [
         }
     }
 
+    if (try expandCaptioning(alloc, parsed.value, artifact_name, null)) |single| return single;
     return normalizeArtifactEnrichmentConfigJson(alloc, root, artifact_name) catch |err| switch (err) {
         error.InvalidArtifactEnrichmentRequest => error.InvalidArtifactEnrichmentRequest,
         else => err,
@@ -733,6 +734,122 @@ fn validateGraphScorerJson(alloc: std.mem.Allocator, raw: []const u8) !void {
     scorer.deinit();
 }
 
+/// Expand before persisting so scheduling, review and invalidation still use
+/// ordinary, independently versioned artifacts. Never fan out a single PUT.
+fn expandCaptioning(alloc: std.mem.Allocator, item: std.json.Value, name: []const u8, siblings: ?[]const std.json.Value) !?[]u8 {
+    const V = std.json.Value;
+    const invalid = error.InvalidArtifactEnrichmentRequest;
+    const producer = item.object.get("producer") orelse return null;
+    if (producer != .object) return null;
+    const config = producer.object.get("config") orelse return null;
+    if (config != .object) return null;
+    const cap = config.object.get("captioning") orelse return null;
+    const kind = item.object.get("kind") orelse return invalid;
+    const typ = producer.object.get("type") orelse return invalid;
+    if (cap != .object or kind != .string or !std.mem.eql(u8, kind.string, "asset") or typ != .string or !std.mem.eql(u8, typ.string, "document_extraction")) return invalid;
+    const pair = config.object.contains("ocr");
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var visual_name = name;
+    if (pair) {
+        const literal = config.object.get("ocr").?;
+        if (literal != .object) return invalid;
+        if (literal.object.get("mode")) |m| if (m == .string and std.mem.eql(u8, m.string, "visual_descriptions")) return invalid;
+        visual_name = try std.fmt.allocPrint(a, "{s}_visuals", .{name});
+        for (siblings orelse return invalid) |sibling| {
+            if (sibling != .object) return invalid;
+            const other = sibling.object.get("name") orelse return invalid;
+            if (other == .string and std.mem.eql(u8, other.string, visual_name)) return invalid;
+        }
+    }
+    const reader = cap.object.contains("reader");
+    if (reader == cap.object.contains("generator")) return invalid;
+    var opts = V{ .object = .{} };
+    try opts.object.put(a, "mode", .{ .string = "visual_descriptions" });
+    const granularity = cap.object.get("granularity") orelse V{ .string = "auto" };
+    if (granularity != .string) return invalid;
+    const g = std.meta.stringToEnum(enum { auto, region, page }, granularity.string) orelse return invalid;
+    const format: []const u8 = if (g == .page or (g == .auto and !reader and !cap.object.contains("regions"))) "page" else if (reader) "grounding" else "regions";
+    try opts.object.put(a, "caption_format", .{ .string = format });
+    var it = cap.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        const field = std.meta.stringToEnum(enum { reader, generator, granularity, selection, pages, regions, revision, render, execution }, key) orelse return invalid;
+        const target: []const u8 = switch (field) {
+            .granularity, .execution => continue,
+            .selection => "caption_selection",
+            .pages => "caption_pages",
+            .regions => "caption_regions",
+            .revision => "caption_revision",
+            else => key,
+        };
+        try opts.object.put(a, target, entry.value_ptr.*);
+    }
+    // Clone once. Mutating the request tree would invalidate caller-owned
+    // object maps and could leak the visual settings into the literal recipe.
+    var copy = try std.json.parseFromSliceLeaky(V, a, try stringifyJsonAlloc(a, item), .{});
+    var cfg = copy.object.getPtr("producer").?.object.getPtr("config").?;
+    _ = cfg.object.orderedRemove("captioning");
+    var literal_json: []const u8 = "";
+    if (pair) {
+        literal_json = try normalizeArtifactEnrichmentConfigJson(a, copy.object, name);
+        _ = copy.object.orderedRemove("execution");
+        _ = copy.object.orderedRemove("full_text_index");
+        try copy.object.put(a, "name", .{ .string = visual_name });
+    } else if (config.object.contains("transcription")) return invalid;
+    if (cap.object.get("execution")) |budget| {
+        if (copy.object.contains("execution")) return invalid;
+        try copy.object.put(a, "execution", budget);
+    }
+    cfg = copy.object.getPtr("producer").?.object.getPtr("config").?;
+    _ = cfg.object.orderedRemove("native_text");
+    _ = cfg.object.orderedRemove("transcription");
+    try cfg.object.put(a, "ocr", opts);
+    try cfg.object.put(a, "route_preset", .{ .string = "explicit_only" });
+    try cfg.object.put(a, "routes", try std.json.parseFromSliceLeaky(V, a,
+        \\[{"extractor":{"type":"pdf","unit":"page"}}]
+    , .{}));
+    const visual_json = try normalizeArtifactEnrichmentConfigJson(a, copy.object, visual_name);
+    if (!pair) return try alloc.dupe(u8, visual_json);
+    return try std.mem.concat(alloc, u8, &.{ literal_json, ",", visual_json });
+}
+
+test "enrichment shorthand captioning expands independent producers and rejects ambiguous PUT" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"name":"units","kind":"asset","field":"url","content_type":"application/json","producer":{"type":"document_extraction","config":{"ocr":{"reader":{"provider":"antfly","model":"acme/literal@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},"captioning":{"reader":{"provider":"antfly","model":"acme/visual@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"selection":"explicit","pages":[2],"execution":{"max_output_tokens_per_item":40}}}}}
+    ;
+    try std.testing.expectError(error.InvalidArtifactEnrichmentRequest, parseArtifactEnrichmentRequest(a, "units", raw));
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    const index_body = try std.mem.concat(a, u8, &.{ "{\"type\":\"full_text\",\"field\":\"text\",\"enrichments\":[", raw, "]}" });
+    defer a.free(index_body);
+    const index = try parseCreateIndexRequest(a, "literal", index_body);
+    defer a.free(index);
+    try std.testing.expect(std.mem.indexOf(u8, index, "units_visuals") != null);
+    const expanded = (try expandCaptioning(a, parsed.value, "units", &.{})).?;
+    defer a.free(expanded);
+    const list = try std.mem.concat(a, u8, &.{ "[", expanded, "]" });
+    defer a.free(list);
+    var pair = try std.json.parseFromSlice(std.json.Value, a, list, .{});
+    defer pair.deinit();
+    const items = pair.value.array.items;
+    try std.testing.expectEqual(2, items.len);
+    try std.testing.expectError(error.InvalidArtifactEnrichmentRequest, expandCaptioning(a, parsed.value, "units", items));
+    try std.testing.expectEqualStrings("units_visuals", items[1].object.get("name").?.string);
+    try std.testing.expect(!items[0].object.contains("execution") and items[1].object.contains("execution"));
+    try std.testing.expect(std.mem.indexOf(u8, items[0].object.get("producer_json").?.string, "caption") == null);
+    const visual = items[1].object.get("producer_json").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, visual, "literal") == null);
+    try std.testing.expect(std.mem.indexOf(u8, visual, "caption_pages") != null);
+    const single = try parseArtifactEnrichmentRequest(a, "photos",
+        \\{"kind":"asset","field":"url","producer":{"type":"document_extraction","config":{"captioning":{"generator":{"provider":"openai","model":"vision"}}}}}
+    );
+    defer a.free(single);
+    try std.testing.expect(std.mem.indexOf(u8, single, "visual_descriptions") != null);
+}
+
 fn appendNormalizedInlineEnrichmentsField(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
@@ -752,7 +869,11 @@ fn appendNormalizedInlineEnrichmentsField(
         const name = item.object.get("name") orelse return error.InvalidCreateIndexRequest;
         if (name != .string or name.string.len == 0) return error.InvalidCreateIndexRequest;
         try rejectInlineContextSources(item.object);
-        const normalized = normalizeArtifactEnrichmentConfigJson(alloc, item.object, name.string) catch |err| switch (err) {
+        const expanded = expandCaptioning(alloc, item, name.string, value.array.items) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidCreateIndexRequest,
+        };
+        const normalized = expanded orelse normalizeArtifactEnrichmentConfigJson(alloc, item.object, name.string) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidCreateIndexRequest,
         };
@@ -2866,4 +2987,8 @@ test "new typed OCR producers persist the model input resolution default" {
     defer parsed.deinit();
     const producer = parsed.value.object.get("producer_json").?.string;
     try std.testing.expect(std.mem.indexOf(u8, producer, "model_input") != null);
+}
+
+test "enrichment shorthand captioning joins only matching page identities" {
+    try @import("antfly_local_sources").api_table_read_source.testVisualHierarchy();
 }

@@ -148,6 +148,7 @@ pub const Methods = struct {
     analysis: *const fn (doc: *Document, page: usize, limit: usize) anyerror!pdf.reader.PageTextAnalysis,
     runs: *const fn (doc: *Document, page: usize) anyerror![]pdf.reader.TextRun,
     box: *const fn (doc: *Document, page: usize) anyerror!Box,
+    visuals: *const fn (doc: *Document, page: usize) anyerror!bool,
     rotation: *const fn (doc: *Document, page: usize) anyerror!?i32,
     forkOpen: *const fn (doc: *Document, a: A, probe: Probe) anyerror!*Fork,
     forkClose: *const fn (fork: *Fork) anyerror!void,

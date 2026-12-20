@@ -630,13 +630,7 @@ const WasmtimeLib = struct {
             self.wasm_trap_delete(value);
             return error.WasmtimeTrap;
         }
-        const packed_buffer = @as(u64, @bitCast(args_and_results[0].i64));
-        const response_ptr: usize = @intCast(packed_buffer & 0xffff_ffff);
-        const response_len: usize = @intCast(packed_buffer >> 32);
-        defer self.callVoid2(context, free_func, @intCast(response_ptr), @intCast(response_len)) catch {};
-
-        const response = try self.readGuestBytesAlloc(alloc, context, memory, response_ptr, response_len);
-        return response;
+        return self.copyGuestResult(alloc, context, memory, free_func, @bitCast(args_and_results[0].i64), std.math.maxInt(u32));
     }
 
     fn invokeExtensionComponent(self: WasmtimeLib, alloc: std.mem.Allocator, wasm: []const u8, entrypoint: []const u8, tool_name: []const u8, request_json: []const u8, options: InvokeOptions) InvokeError![]u8 {
@@ -781,11 +775,17 @@ const WasmtimeLib = struct {
         return ptr;
     }
 
-    fn readGuestBytesAlloc(self: WasmtimeLib, alloc: std.mem.Allocator, context: ?*wasmtime_context_t, memory: WasmtimeMemory, ptr: usize, len: usize) InvokeError![]u8 {
-        const memory_data = self.wasmtime_memory_data(context, &memory);
+    fn copyGuestResult(self: WasmtimeLib, alloc: std.mem.Allocator, context: ?*wasmtime_context_t, memory: WasmtimeMemory, free: WasmtimeFunc, buffer: u64, limit: usize) InvokeError![]u8 {
+        const ptr: u32 = @truncate(buffer);
+        const len: u32 = @intCast(buffer >> 32);
         const memory_len = self.wasmtime_memory_data_size(context, &memory);
         if (ptr > memory_len or len > memory_len - ptr) return error.WasmtimeInvalidMemoryAccess;
-        return try alloc.dupe(u8, memory_data[ptr..][0..len]);
+        // Only return validated ranges to the guest. Preserve the wasm32
+        // address bits and release even when the host rejects the copy.
+        defer self.callVoid2(context, free, @bitCast(ptr), @bitCast(len)) catch {};
+        if (len > limit) return error.SqlProgramLimitExceeded;
+        const memory_data = self.wasmtime_memory_data(context, &memory);
+        return alloc.dupe(u8, memory_data[ptr..][0..len]);
     }
 
     fn callI32_1(self: WasmtimeLib, context: ?*wasmtime_context_t, func: WasmtimeFunc, arg0: i32) InvokeError!i32 {
@@ -1066,6 +1066,17 @@ pub const PreparedSql = struct {
         };
         defer a.free(bytes);
         try verifyArtifact(bytes, binding.artifact_digest);
+        return compilePure(a, bytes, binding.entrypoint, binding.export_name, options);
+    }
+
+    /// Tenant jobs can submit only core Wasm bytes, never an artifact path,
+    /// precompiled image, import, custom entrypoint or host capability.
+    pub fn prepareTransform(a: std.mem.Allocator, io: std.Io, bytes: []const u8) !PreparedSql {
+        if (bytes.len > 32768 or !std.mem.startsWith(u8, bytes, &core_magic)) return error.WasmtimeUnsupportedArtifact;
+        return compilePure(a, bytes, "antfly_transform", "transform", .{ .io = io, .fuel = sql_fuel, .max_memory_bytes = sql_memory_bytes });
+    }
+
+    fn compilePure(a: std.mem.Allocator, bytes: []const u8, entrypoint: []const u8, export_name: []const u8, options: InvokeOptions) !PreparedSql {
         var lib = try WasmtimeLib.open();
         errdefer lib.close();
         const config = lib.wasm_config_new() orelse return error.WasmtimeUnavailable;
@@ -1112,7 +1123,7 @@ pub const PreparedSql = struct {
             return error.WasmtimeTrap;
         }
         const allocate = try lib.exportFunc(context, &instance, "antfly_extension_alloc");
-        const call = try lib.exportFunc(context, &instance, binding.entrypoint);
+        const call = try lib.exportFunc(context, &instance, entrypoint);
         const free = try lib.exportFunc(context, &instance, "antfly_extension_free_buffer");
         try requireSignature(&lib, context, allocate, &.{
             0,
@@ -1120,7 +1131,7 @@ pub const PreparedSql = struct {
         try requireSignature(&lib, context, call, &.{ 0, 0, 0, 0 }, &.{1});
         try requireSignature(&lib, context, free, &.{ 0, 0 }, &.{});
         const memory = try lib.exportMemory(context, &instance, "memory");
-        const tool = try a.dupe(u8, binding.export_name);
+        const tool = try a.dupe(u8, export_name);
         return .{ .lib = lib, .engine = engine, .module = module.?, .artifact_bytes = @intCast(bytes.len), .compiled_image_bytes = @intCast(image_bytes), .store = store, .context = context, .memory = memory, .allocate = allocate, .call = call, .free = free, .tool = tool, .allocator = a, .options = options };
     }
     pub fn deinit(self: *PreparedSql) void {
@@ -1158,12 +1169,7 @@ pub const PreparedSql = struct {
             self.lib.wasm_trap_delete(value);
             return error.WasmtimeTrap;
         }
-        const packed_buffer: u64 = @bitCast(args[0].i64);
-        const ptr: usize = @intCast(packed_buffer & 0xffffffff);
-        const len: usize = @intCast(packed_buffer >> 32);
-        defer self.lib.callVoid2(self.context, self.free, @intCast(ptr), @intCast(len)) catch {};
-        if (len > max_json_bytes) return error.SqlProgramLimitExceeded;
-        return self.lib.readGuestBytesAlloc(a, self.context, self.memory, ptr, len);
+        return self.lib.copyGuestResult(a, self.context, self.memory, self.free, @bitCast(args[0].i64), max_json_bytes);
     }
     fn verifyArtifact(bytes: []const u8, expected: [32]u8) !void {
         var actual: [32]u8 = undefined;
@@ -1204,6 +1210,33 @@ fn sqlTestWasm(a: std.mem.Allocator, wat: []const u8) ![]u8 {
     }
     defer release(&bytes);
     return a.dupe(u8, bytes.data[0..bytes.size]);
+}
+
+test "wasmtime SQL statement releases valid result buffers on copy failure" {
+    const a = std.testing.allocator;
+    // The output (address zero) counts releases of previous outputs. Tool
+    // and request buffers use a separate region and never increment it.
+    const bytes = try sqlTestWasm(a,
+        \\(module
+        \\  (memory (export "memory") 17 128)
+        \\  (func (export "antfly_extension_alloc") (param i32) (result i32) i32.const 4096)
+        \\  (func (export "antfly_extension_free_buffer") (param i32 i32)
+        \\    (if (i32.eqz (local.get 0)) (then
+        \\      (i32.store8 (i32.const 0) (i32.add (i32.load8_u (i32.const 0)) (i32.const 1))))))
+        \\  (func (export "antfly_transform") (param i32 i32 i32 i32) (result i64)
+        \\    (if (result i64) (i32.eqz (local.get 3))
+        \\      (then (i64.const 0x10000100000000))
+        \\      (else (i64.const 0x100000000)))))
+    );
+    defer a.free(bytes);
+    var prepared = try PreparedSql.prepareTransform(a, std.testing.io, bytes);
+    defer prepared.deinit();
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, prepared.invoke(failing.allocator(), "{}"));
+    try std.testing.expectError(error.SqlProgramLimitExceeded, prepared.invoke(a, ""));
+    const reply = try prepared.invoke(a, "{}");
+    defer a.free(reply);
+    try std.testing.expectEqualSlices(u8, &.{2}, reply);
 }
 
 const sql_test_wat =

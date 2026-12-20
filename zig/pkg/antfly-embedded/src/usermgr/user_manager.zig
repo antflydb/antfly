@@ -1359,6 +1359,20 @@ pub const UserManager = struct {
             !std.mem.eql(u8, scope.table, target.table)) return error.Forbidden;
     }
 
+    fn checkAdmittedIdentity(self: *UserManager, username: []const u8, scope: @import("row_policy_authority.zig").Scope) !void {
+        // Under mutation_mutex, compare the original credential with the
+        // current account before issuing any principal or delegated proof.
+        if (scope.admitted_instance) |instance| {
+            if (!std.meta.eql(instance, self.user_instances.get(username) orelse return error.Forbidden)) return error.Forbidden;
+        }
+        if (scope.admitted_metadata) |metadata| {
+            // Authenticated identities without metadata use an empty slice.
+            // Compare this as an empty object, never as an absent fence.
+            const admitted = if (metadata.len == 0) "{}" else metadata;
+            if (!std.mem.eql(u8, admitted, self.user_metadata.get(username) orelse "{}")) return error.Forbidden;
+        }
+    }
+
     fn signRowPolicyRolesImpl(
         self: *UserManager,
         alloc: Allocator,
@@ -1381,6 +1395,7 @@ pub const UserManager = struct {
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         if (!self.users.contains(authenticated_username)) return error.Forbidden;
+        try self.checkAdmittedIdentity(authenticated_username, scope);
         if (managed) |grant| {
             const instance = self.user_instances.get(authenticated_username) orelse return error.Forbidden;
             if (std.mem.allEqual(u8, &grant.user_instance, 0) or !std.mem.eql(u8, &instance, &grant.user_instance))
@@ -1527,7 +1542,10 @@ pub const UserManager = struct {
             }
             if (!has_required or (requested.len != 0 and !has_decrypt)) return error.Forbidden;
         }
+        const tenant = try authority.tenantFromMetadata(alloc, self.user_metadata.get(authenticated_username) orelse "");
+        defer if (tenant) |value| alloc.free(value);
         return authority.sign(alloc, secret, issuer, .{
+            .tenant_id = tenant,
             .principal = authenticated_username,
             .policy_principal = if (delegation) |value| (if (value.invoker) null else value.owner) else null,
             .setting_principal = if (delegation != null and std.mem.startsWith(u8, credential_principal, "api-key:")) credential_principal else null,
@@ -2049,8 +2067,12 @@ pub const UserManager = struct {
             const record = self.api_keys.get(credential["api-key:".len..]) orelse return error.Forbidden;
             if (hasRowFilters(record.key.row_filter)) return error.Forbidden;
         }
+        try self.checkAdmittedIdentity(username, scope);
+        const tenant = try authority.tenantFromMetadata(alloc, self.user_metadata.get(username) orelse "");
+        defer if (tenant) |value| alloc.free(value);
         return authority.sign(alloc, secret, issuer, .{
             .principal = username,
+            .tenant_id = tenant,
             .roles = aliases[0..count],
             .sql_roles = role_ids[0..count],
             .sql_projection = managed.sql_projection,
@@ -2070,18 +2092,20 @@ pub const UserManager = struct {
         if (delegation.required == 0 or delegation.roles.len > authority.maximum_roles) return error.RowPolicyAuthenticationRequired;
         if ((scope.purpose.requiresWritePermission() or scope.access == .write) and delegation.required & mutation_mask == 0) return error.Forbidden;
         if ((scope.purpose == .ordinary and scope.access == .read or scope.purpose.requiresSelectPermission()) and delegation.required & sql.Access.bit(.select) == 0) return error.Forbidden;
+        var region = std.heap.ArenaAllocator.init(alloc);
+        defer region.deinit();
+        const a = region.allocator();
         const snapshot = blk: {
             var receiver = try self.io_borrow.receive();
             const io = receiver.io();
             self.mutation_mutex.lockUncancelable(io);
             defer self.mutation_mutex.unlock(io);
             if (!self.sqlCredentialPermitsUnlocked(io, username, delegation.principal_instance, credential, logical_table, delegation.required)) return error.Forbidden;
-            break :blk .{ .roles = try self.getRolesForUser(username), .revision = self.role_revision };
+            try self.checkAdmittedIdentity(username, scope);
+            const tenant = try authority.tenantFromMetadata(a, self.user_metadata.get(username) orelse "");
+            break :blk .{ .roles = try self.getRolesForUser(username), .revision = self.role_revision, .tenant = tenant };
         };
         defer freeOwnedStrings(self.alloc, snapshot.roles);
-        var region = std.heap.ArenaAllocator.init(alloc);
-        defer region.deinit();
-        const a = region.allocator();
         var roles: std.ArrayList([]const u8) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         for (snapshot.roles) |role| {
@@ -2107,7 +2131,7 @@ pub const UserManager = struct {
                 return std.mem.order(u8, left, right) == .lt;
             }
         }.less);
-        return authority.sign(alloc, secret, issuer, .{ .principal = username, .roles = roles.items, .sql_roles = sql_roles.items, .auth_revision = snapshot.revision }, scope, now_seconds);
+        return authority.sign(alloc, secret, issuer, .{ .principal = username, .tenant_id = snapshot.tenant, .roles = roles.items, .sql_roles = sql_roles.items, .auth_revision = snapshot.revision }, scope, now_seconds);
     }
 
     /// Recheck the restrictions attached to an already authenticated durable
@@ -2967,7 +2991,15 @@ test "usermgr roles inherit permissions and row filters" {
     const scope: row_authority.Scope = .{ .table_id = 7, .table = "docs", .database = "main", .policy_generation = 2, .catalog_epoch = 9 };
     try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:bob", "docs", .read, role_key, "cluster-a", scope, 100));
     try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "other", .read, role_key, "cluster-a", scope, 100));
-    const before_revocation = try manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", scope, 100);
+    var admitted = scope;
+    admitted.admitted_instance = user.instance_id;
+    admitted.admitted_metadata = "{\"tenant_id\":\"previous\"}";
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", admitted, 100));
+    admitted.admitted_metadata = user.metadata_json;
+    admitted.admitted_instance.?[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", admitted, 100));
+    admitted.admitted_instance = user.instance_id;
+    const before_revocation = try manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", admitted, 100);
     defer alloc.free(before_revocation);
     var pinned = try row_authority.verify(alloc, role_key, "cluster-a", scope, 100, before_revocation);
     const first_revision = pinned.value.auth_revision;
