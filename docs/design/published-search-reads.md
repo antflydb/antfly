@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 29 combined cases passed at bbb602c8af, including 213 tagged reads, pinned joins, Lake replacement and failover. A separate 600-rotation run returned 1,571 exact histograms. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
-| No avoidable search failures | 1,571 successful reads during 600 rotations on 16 shards after retained-prefix validation. Legacy enrollment still timed out on 32 and 64 shards. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
-| Bounded readers with writer progress | Seventeen commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
+| No mixed revisions | 29 combined cases passed at ebc34467e3, including 213 tagged reads, pinned joins, Lake replacement and failover. The 600-rotation run returned 1,366 correct histograms. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
+| No avoidable search failures | At ebc34467e3 all nine activation cases and 1,366 sustained reads passed. Previous timeouts remain open. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
+| Bounded readers with writer progress | At ebc34467e3 up to 12 commits during one exact scan. All 624 decisions retired and four metadata WAL drops observed. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -51,6 +51,144 @@ abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
+
+- **Candidate `ebc34467e3`.** On main, 69 cohort and query checks
+  passed with no leaks, including leadership loss after recapture.
+  All 13 Python harness checks passed. The stripped migration build
+  completed 86 steps. Three rounds on fresh local clusters passed
+  all nine activation probes. The 64-shard range remains wide.
+
+  | Shards | Round 1 (s) | Round 2 (s) | Round 3 (s) |
+  |---|---:|---:|---:|
+  | 16 | 5.102 | 6.125 | 4.114 |
+  | 32 | 6.209 | 10.357 | 4.398 |
+  | 64 | 18.889 | 26.200 | 33.178 |
+
+  Use `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`
+  followed by `zig build antfly -Dstatement-timeline=migrate
+  -Dstatement-terminal-trace=true -Dstrip=true -j1` from `zig/`.
+  Run the hourly suite with `-k 'activation-0-'` on isolated Raft
+  processes. Keep activation disabled by default until qualification.
+
+  The same binary passed 29 integration cases in 659.23 s. The tagged
+  workloads checked 57 reads on 16 shards and 156 on four, with no
+  mixed batches. Another 47 reads exercised the fallback workload.
+  Coverage includes reachable predicates, failed rerank cleanup, joins,
+  pinned joins, Lake replacement, split rollback and reply loss, leader
+  replacement, restore, participant loss and indexed restart.
+
+  The 120k-row distributed run on 16 shards completed 600 rotations
+  in 413.984 s with four readers and no failed requests or incorrect
+  histograms. Of 1,366 reads, 1,288 used materialization (p99 1.873 s),
+  one fell back on stale temporal coverage (1.893 s) and 77 were forced
+  scans (p99 7.831 s). Combined read throughput was 3.30/s, p99 5.805 s.
+  Batch p99 was 1.180 s. Up to 12 commits overlapped a single scan.
+  All 624 decisions retired. Co-sampled RSS and disk peaked at 2,288,752
+  and 494,380 KiB. Metadata WAL peaked at 32,804 KiB with four drops.
+  During seeding a data Raft turn held the mutex for 7.695 s in the
+  apply flush including maintenance. This timing does not establish the
+  cause of earlier timeouts. Repeat under contention before activation.
+
+  ```sh
+  export ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_STATEFUL_RAFT=1
+  export ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 ANTFLY_STATEMENT_PHASES=1
+  export ANTFLY_HOURLY_ACTIVATION_SCAN=migrate ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation
+  export ANTFLY_HOURLY_BATCHES=600 ANTFLY_HOURLY_RESOURCES=1
+  export ANTFLY_HOURLY_FORCE_SCAN=1 ANTFLY_HOURLY_RETIREMENT=1
+  python -m pytest -qs 'e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[distributed-120000-16-20]'
+  ```
+
+- **Availability remains open.** With the placement and idle-worker
+  changes, 16 and 32 shards started in 3.072 and 5.540 seconds. On
+  64 shards a read timed out during admission after 5.319 seconds.
+  Metadata recorded a 4.979 second append. These are separate processes.
+  A busy Raft mutex at expiry samples only the last attempt. A registered
+  waiter can still be awaiting its first submission.
+  In the 120k run all 600 writes completed. The three ordinary readers
+  reported 1,696 requests with nine timeouts. A tenth timeout stopped
+  the forced scan reader at rotation 463. Its early assertion skipped
+  retirement checks, so this run cannot establish reclamation. Keep all
+  four readers running after request failures, count only successful
+  scans toward writer progress and fail the workload after retirement.
+- **Retry boundary.** A local owner that rechecks routing and certifies
+  the frozen prefix can retry a missed fence under its original admission.
+  It must still validate leadership and the pin. Pin or validation failure
+  requires readmission. Remote preparation is consumable. Reuse no remote
+  preparation across attempts. Check both successful recapture and loss
+  of leadership after a miss, including release of all previous pins.
+
+- **Sustained failure on `63212d220e`.** On a fresh cluster seeding
+  reached 120k rows. The test reported 29 HTTP 504 reads and completed
+  303 rotations before a prepare failed with `ReadUnavailable` (HTTP
+  500). No final convergence or reclamation result is available. The
+  failing traces include disjoint logical intervals with zero index lag,
+  busy Raft locks during read-index waits and a 5.289 s metadata append
+  of 84 bytes. These observations alone do not identify a common cause.
+  Preserve this failure when comparing subsequent attempts.
+- **Readiness and recovery (bb274ac7df plus worker changes).** Use one placement
+  predicate across data and metadata servers. Require a current leader
+  for Raft and voter reports for QuePaxa. Preserve the ten-second HTTP
+  create observation budget. Do not silently skip unplaced ranges.
+  Check all remote receipts before attempting placement repair. Bound
+  per-range idle closes independently of the shared catalog capture.
+  A transient prepare refusal requires a proven abort before signaling
+  safe retry. The following focused checks passed (1, 5 and 14 tests).
+
+  ```sh
+  zig build public-api-parity-test -Dstrip=true -j1 \
+    -Dtest-filter='api http server table create waits for every placed leader'
+  zig build antfly-api-aborted-prepare-unavailability-test \
+    antfly-statement-frontier-worker-test -Dstrip=true -j1
+  ```
+
+- **Cold activation at `63212d220e`.** A first matrix passed at 16 and
+  32 shards. The 64-shard request expired after 12 route misses and one
+  capture failure. An isolated 64-shard start also timed out during
+  initial placement. In both cases logs showed that create had reported
+  visibility while structural reconciliation was still running. Load
+  averages exceeded 30 during this investigation. No test ignored a
+  failed request. Three subsequent isolated 64-shard starts passed in
+  15.149, 31.393 and 21.268 seconds. Three full rounds then passed.
+
+  | Shards | Round 1 (s) | Round 2 (s) | Round 3 (s) |
+  |---|---:|---:|---:|
+  | 16 | 4.170 | 4.178 | 4.180 |
+  | 32 | 9.465 | 5.427 | 5.453 |
+  | 64 | 18.579 | 20.295 | 10.245 |
+
+  Qualification still requires a ready leader on every placed range
+  and confirmation under load. The first sustained attempt stopped at
+  85k rows before measurement. The client reported Darwin errno 49 and
+  servers recorded AddressUnavailable. Port exhaustion remains unproven.
+
+- **Physical cut during migration.** On local Raft owners that can certify
+  their position, pin under each short primary fence. After the final pin
+  require an unchanged applied position under the original leadership
+  and mount, plus a quiet unchanged primary mutation epoch on every owner.
+  These intervals overlap at the final capture. An advancing prefix alone
+  cannot prove a physical cut. Replace only a moving pin and invalidate
+  every earlier validation. Charge each failed pass against a
+  budget of N extra validations. At most 2N validations and one spare
+  reader are required per attempt. Keep the original deadline. Continuous
+  movement allows one simultaneous fence attempt before a fresh round. Logical timeline admission,
+  graph readers, joins and remote participants retain their existing rules.
+  A first experiment that abandoned all pins on the first change passed
+  16 and 32 shards but still returned 504 at 64. Require repeatable cold
+  starts at all three widths before accepting this change.
+- **Focused checks passed.** The 69 ranked cohort tests passed with
+  zero reported leaks under `zig build antfly-api-ranked-cohort-test
+  -Dstrip=true -j1`. The new cases require a full recheck after a
+  replacement, reject a changed sequence domain and release all owners
+  on cancellation, loss of leadership and failed simultaneous capture.
+  The 13 Python workload checks passed independently.
+- **Enrollment still failed with serial delivery.** After limiting the
+  simultaneous fallback to one turn, 16 and 32 shards activated in
+  6.181 and 12.014 seconds. At 64 shards, all 43 observed changes were
+  Raft position advances. Three attempts rejected partial installation
+  before a 504. No proof established a common logical cut. The next
+  candidate batches remote installation in groups of four, keeping the
+  same plan, ordered acknowledgments and single metadata transition.
+  Do not publish after a missing receipt or a leadership change.
 
 - **Activated #2164 pass at `bbb602c8af`.** Four readers ran alongside
   600 overwrites on 120k rows across 16 shards. All 1,571 histograms
