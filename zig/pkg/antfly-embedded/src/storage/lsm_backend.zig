@@ -4625,6 +4625,25 @@ pub const Backend = struct {
         return try self.enforceInMemoryWriteAdmission(estimateStateBytes(incoming));
     }
 
+    // A Raft apply can hold the progress lock for unrelated groups.
+    // Under soft pressure let the existing worker publish durable windows
+    // instead of building an SST synchronously under that lock. A bounded
+    // queue, hard admission and foreground-only stores keep their backstops.
+    fn deferSoftFlush(self: *Backend) !bool {
+        if (!self.shouldDeferCommitFlush() or self.options.maintenance_waker == null or
+            self.closing.load(.acquire) or
+            (self.options.max_deferred_immutable_memtables == 0 and self.options.max_deferred_immutable_bytes == 0)) return false;
+        if (self.activeImmutableMemtableCount() == 0 and self.options.immutable_flush_window_bytes == 0) {
+            try self.rotateMutableToImmutable();
+            // Rotation changes the allocation layout. Apply the same
+            // retained-byte measurement as ordinary commit backpressure.
+            if (self.options.max_deferred_immutable_bytes > 0 and
+                self.activeImmutableMemtableBytes() > self.options.max_deferred_immutable_bytes) return false;
+        }
+        self.scheduleImmutableFlushJob();
+        return true;
+    }
+
     fn enforceInMemoryWriteAdmission(self: *Backend, incoming_bytes: u64) !void {
         const manager = self.options.resource_manager orelse return;
         while (true) {
@@ -4651,6 +4670,7 @@ pub const Backend = struct {
             // usage. Publish at most one complete window, or one ordinary
             // mutable generation when windowing is disabled, then admit.
             if (decision.pressure == .soft) {
+                if (try self.deferSoftFlush()) return;
                 if (self.activeImmutableMemtableCount() > 0) {
                     _ = try self.flushImmutableMemtableWindow(false);
                 } else if (self.mutable.entryCount() > 0 and
@@ -4714,6 +4734,7 @@ pub const Backend = struct {
             // their strict behavior. This avoids turning every status-scan
             // rotation into a tiny file during sustained ingestion.
             if (!local_pressure and resource_decision.pressure == .soft) {
+                if (try self.deferSoftFlush()) return;
                 _ = try self.flushImmutableMemtableWindow(false);
                 return;
             }
@@ -6178,14 +6199,18 @@ pub const Backend = struct {
         const wal_enabled = self.options.wal_enabled and self.root_dir != null and !self.options.backend.read_only and state.entryCount() != 0;
 
         const encoded_bytes: u64 = @intCast(wal_mod.encodedStateRecordLen(state));
+        const trace = @import("db/write_stall_trace.zig");
+        trace.sourcePhase("lsm_wal_pressure");
         if (wal_enabled) try self.prepareWalAppendForPressureLocked(encoded_bytes);
         if (self.manifest_recovery_required) return error.RecoveryRequired;
         // Pressure relief can flush and unlock the backend. Pin/build the
         // successor only after that work, at the final serialized boundary.
         if (comptime @TypeOf(state.*) == ActiveMemTable) {
             if (prepared) |candidate| {
+                trace.sourcePhase("lsm_candidate");
                 candidate.* = try self.mutable.preparePublication(self.allocator, state);
                 if (self.options.resource_manager) |manager| {
+                    trace.sourcePhase("lsm_candidate_budget");
                     const actual = self.estimateInMemoryStateBytesWithCandidateLocked(candidate);
                     const decision = manager.admissionDecision(.lsm_in_memory_state, actual -| self.tracked_in_memory_state_bytes);
                     if (decision.action == .reject_work or (decision.action == .throttle_writes and decision.pressure == .hard)) return error.ResourceBudgetExceeded;
@@ -6193,8 +6218,10 @@ pub const Backend = struct {
             }
         } else std.debug.assert(prepared == null);
         if (!wal_enabled) return;
+        trace.sourcePhase("lsm_parent_sync");
         if (self.options.wal_sync_on_commit) try self.syncRootParents();
 
+        trace.sourcePhase("lsm_record");
         const start_ns = self.writeStatsNowNs();
         var wal_write_bytes: u64 = 0;
         if (self.options.resource_manager) |manager| {
@@ -10911,6 +10938,60 @@ fn implementationTests() type {
             const builder_stats = manager.sliceStats(.lsm_table_builder_working_set);
             try std.testing.expectEqual(@as(u64, 0), builder_stats.used_bytes);
             try std.testing.expectEqual(@as(u64, 0), builder_stats.hard_limit_rejections);
+        }
+
+        test "lsm backend aggregate soft pressure delegates complete windows without bypassing local caps" {
+            var sample: ActiveMemTable = .{};
+            defer sample.deinit(std.testing.allocator);
+            try sample.upsert(std.testing.allocator, .{}, "key:a", "a", false);
+            const one_memtable_bytes = Backend.estimateStateBytes(&sample);
+            try std.testing.expect(one_memtable_bytes > 0);
+
+            var budgets = resource_manager_mod.Options.defaultBudgets();
+            budgets[@backingInt(resource_manager_mod.Slice.lsm_in_memory_state)] = .{
+                .soft_limit_bytes = 1,
+                .hard_limit_bytes = one_memtable_bytes * 10,
+            };
+            var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+            var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+            defer storage.deinit();
+
+            var backend = try Backend.open(std.testing.allocator, "/lsm-resource-window-throttle-test", .{
+                .storage = storage.storage(),
+                .resource_manager = &manager,
+                .flush_threshold = 1,
+                .defer_flush_on_commit = true,
+                .max_deferred_immutable_memtables = 1,
+                .immutable_flush_window_bytes = 1,
+                .immutable_flush_window_max_memtables = 8,
+            });
+            defer backend.close();
+
+            const Worker = struct {
+                fn wake(ptr: *anyopaque) void {
+                    const calls: *usize = @ptrCast(@alignCast(ptr));
+                    calls.* += 1;
+                }
+            };
+            var calls: usize = 0;
+            backend.options.maintenance_waker = .{ .ptr = &calls, .wake_fn = Worker.wake };
+            defer backend.options.maintenance_waker = null;
+
+            var first = try backend.beginWrite();
+            try first.put(.{}, "key:a", "a");
+            try first.commit();
+            try std.testing.expect(calls > 0);
+            try std.testing.expectEqual(@as(usize, 1), backend.activeImmutableMemtableCount());
+            try std.testing.expectEqual(@as(u64, 0), backend.write_stats.immutable_flushes);
+            // Simulate a worker that has not run. The first generation
+            // stays visible and a second rotation must enforce the cap.
+            var second = try backend.beginWrite();
+            try second.put(.{}, "key:b", "b");
+            try second.commit();
+            try std.testing.expect(backend.activeImmutableMemtableCount() <= 1);
+            try std.testing.expect(backend.write_stats.immutable_flushes > 0);
+            try std.testing.expectEqualStrings("a", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:a"));
+            try std.testing.expectEqualStrings("b", try backend.getMergedWithMutable(&backend.mutable, .{}, "key:b"));
         }
 
         test "lsm backend aggregate soft pressure preserves a partial immutable window" {

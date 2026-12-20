@@ -4867,9 +4867,13 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 self.bulk_index.deinit(self.allocator);
                 self.prefix_index.deinit(self.allocator);
             };
+            const trace = @import("../db/write_stall_trace.zig");
+            trace.sourcePhase("lsm_manifest_estimate");
             const wire_credit = if (comptime @hasDecl(BackendType, "prepareManifestCredit")) try self.backend.prepareManifestCredit(&self.mutable, &self.bulk_appends) else 0;
+            trace.sourcePhase("lsm_commit_lock");
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
+            trace.sourcePhase("lsm_commit_admission");
             // Pressure relief inside the append can unlock the backend, so a
             // concurrent commit may also move this counter. That only makes
             // an early failure read as unknown, never the reverse.
@@ -4905,10 +4909,13 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 const mutated = self.mutable.entryCount() > 0;
                 committed_write = committed_write or mutated;
                 if (mutated) {
+                    trace.sourcePhase("lsm_mutable_admission");
                     try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_prepare");
                     try prepareMutableForWrite(self.backend);
                 }
                 if (@hasDecl(BackendType, "appendWalForMutable")) {
+                    trace.sourcePhase("lsm_mutable_publish");
                     try publishMutableWithWal(self.backend, self.allocator, &self.mutable);
                 } else if (@hasDecl(BackendType, "appendWalForState")) {
                     var sorted = try self.mutable.toStateMove(self.allocator);
@@ -9457,9 +9464,13 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 self.batch_scratch.deinit(self.metadata_allocator);
                 self.probe_scratch.deinit(self.metadata_allocator);
             };
+            const trace = @import("../db/write_stall_trace.zig");
+            trace.sourcePhase("lsm_manifest_estimate");
             const wire_credit = if (comptime @hasDecl(BackendType, "prepareManifestCredit")) try self.backend.prepareManifestCredit(&self.mutable, &self.bulk_appends) else 0;
+            trace.sourcePhase("lsm_commit_lock");
             const locked = lockBackend(BackendType, self.backend);
             defer unlockBackend(BackendType, self.backend, locked);
+            trace.sourcePhase("lsm_commit_admission");
             // Pressure relief inside the append can unlock the backend, so a
             // concurrent commit may also move this counter. That only makes
             // an early failure read as unknown, never the reverse.
@@ -9496,10 +9507,13 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 const mutated = self.mutable.entryCount() > 0;
                 committed_write = committed_write or mutated;
                 if (mutated) {
+                    trace.sourcePhase("lsm_mutable_admission");
                     try enforceMutableWriteAdmission(self.backend, &self.mutable);
+                    trace.sourcePhase("lsm_mutable_prepare");
                     try prepareMutableForWrite(self.backend);
                 }
                 if (@hasDecl(BackendType, "appendWalForMutable")) {
+                    trace.sourcePhase("lsm_mutable_publish");
                     try publishMutableWithWal(self.backend, self.allocator, &self.mutable);
                 } else if (@hasDecl(BackendType, "appendWalForState")) {
                     var sorted = try self.mutable.toStateMove(self.allocator);
