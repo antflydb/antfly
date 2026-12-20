@@ -6192,8 +6192,80 @@ pub const ApiHttpServer = struct {
         resolver: *CatalogQueryResolver,
         identity: ?AuthenticatedIdentity,
 
+        request: api_operation.RequestContext = .{},
+        policies: std.StringHashMapUnmanaged(Admission) = .empty,
+
+        const Admission = struct {
+            table_id: u64,
+            schema_version: u32,
+            database: []const u8,
+            proof: ?[]const u8,
+        };
+
+        fn rightPolicy(ptr: *anyopaque, table: []const u8, id: ?u64, version: u32) anyerror!distributed_join.JoinContext.ReadPolicy {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.request.ensureActive();
+            if (!try tablePermissionCurrentlyAllowed(self.identity, table, .read)) return error.Forbidden;
+            if (self.server.source.vtable.system_catalog == null) {
+                const a = self.resolver.arena;
+                if (!self.policies.contains(table))
+                    try self.policies.put(a, try a.dupe(u8, table), .{ .table_id = id orelse 0, .schema_version = version, .database = "", .proof = null });
+                return .{};
+            }
+            const table_id = id orelse return error.RowPolicyCatalogChanged;
+            if (self.policies.get(table)) |prior| {
+                if (prior.table_id != table_id or prior.schema_version != version) return error.RowPolicyCatalogChanged;
+                return .{ .proof = prior.proof orelse "", .database = if (prior.proof != null) prior.database else "" };
+            }
+
+            // Resolve the database from the catalog key, never from the public
+            // label. A replacement under the same name must fail admission.
+            var tables = self.resolver.tables.iterator();
+            const database = while (tables.next()) |entry| {
+                const bound = entry.value_ptr.* orelse continue;
+                if (!std.mem.eql(u8, table, bound.name)) continue;
+                if (bound.table_id != table_id) return error.RowPolicyCatalogChanged;
+                break (try system_catalog.Target.parse(entry.key_ptr.*)).database;
+            } else return error.RowPolicyCatalogChanged;
+            const a = self.resolver.arena;
+            const proof = try self.server.rowPolicyReadProof(a, if (self.identity) |*identity| identity else null, self.request, table_id, table, database, version);
+            try self.policies.put(a, try a.dupe(u8, table), .{ .table_id = table_id, .schema_version = version, .database = database, .proof = proof });
+            return .{ .proof = proof orelse "", .database = if (proof != null) database else "" };
+        }
+
+        fn validateDelivery(self: *@This()) !void {
+            // Renewing a retained reader validates only its lease. Re-admit
+            // against current grants and policy publication before delivery.
+            const a = self.server.alloc;
+            var entries = self.policies.iterator();
+            while (entries.next()) |entry| {
+                try self.request.ensureActive();
+                const table = entry.key_ptr.*;
+                const prior = entry.value_ptr.*;
+                var guard = PublicReadHandoff{ .identity = self.identity, .table = table, .request = self.request };
+                try PublicReadHandoff.check(&guard);
+                if (self.server.source.vtable.system_catalog == null) continue;
+                var scope: usermgr.row_policy_authority.Scope = undefined;
+                const current = try self.server.rowPolicyProof(a, if (self.identity) |*identity| identity else null, self.request, prior.table_id, table, prior.database, prior.schema_version, .read, null, .ordinary, null, &scope);
+                defer if (current) |proof| a.free(proof);
+                if ((prior.proof == null) != (current == null)) return error.RowPolicyCatalogChanged;
+                const admitted = prior.proof orelse continue;
+                const secret = self.server.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired;
+                const issuer = self.server.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired;
+                const now: i64 = @intCast(@divFloor(self.server.internalAuthRealtimeNs(), std.time.ns_per_s));
+                var original = try usermgr.row_policy_authority.verify(a, secret, issuer, scope, now, admitted);
+                defer original.deinit();
+                var fresh = try usermgr.row_policy_authority.verify(a, secret, issuer, scope, now, current.?);
+                defer fresh.deinit();
+                if (original.value.auth_revision != fresh.value.auth_revision or
+                    !std.mem.eql(u8, original.value.principal, fresh.value.principal) or
+                    !std.mem.eql(u8, original.value.tenant_id orelse "", fresh.value.tenant_id orelse "")) return error.Forbidden;
+            }
+            try self.request.ensureActive();
+        }
+
         fn context(self: *@This()) distributed_join.JoinContext.QueryExecution {
-            return .{ .ptr = self, .plain = plain, .dispatch = dispatch, .build = build };
+            return .{ .ptr = self, .plain = plain, .dispatch = dispatch, .build = build, .right_policy = rightPolicy };
         }
         fn plain(ptr: *anyopaque, alloc: std.mem.Allocator, source: table_reads.TableReadSource, table: []const u8, body: []const u8, filter: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) anyerror!query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -10214,12 +10286,12 @@ pub const ApiHttpServer = struct {
         database: []const u8,
         schema_version: ?u32,
     ) !?[]u8 {
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, null, .ordinary, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, null, .ordinary, null, null);
     }
 
     pub fn rowPolicyMutationReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: ?*const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose) !?[]u8 {
         if (purpose == .ordinary or purpose == .sql_write) return error.RowPolicyAuthenticationRequired;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null, null);
     }
 
     pub const ViewPolicyDelegation = struct {
@@ -10228,7 +10300,7 @@ pub const ApiHttpServer = struct {
     };
     pub fn rowPolicyViewReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, delegation: ViewPolicyDelegation) !?[]u8 {
         if (!try tablePermissionCurrentlyAllowed(identity.*, delegation.grant.logical_view, .read)) return error.Forbidden;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, delegation, .ordinary, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, delegation, .ordinary, null, null);
     }
 
     pub const SqlPolicyDelegation = struct {
@@ -10236,7 +10308,7 @@ pub const ApiHttpServer = struct {
         grant: usermgr.UserManager.SqlDelegation,
     };
     pub fn rowPolicySqlProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose, delegation: SqlPolicyDelegation) !?[]u8 {
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, if (purpose == .ordinary) .read else .write, null, purpose, delegation);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, if (purpose == .ordinary) .read else .write, null, purpose, delegation, null);
     }
 
     fn rowPolicyProof(
@@ -10252,6 +10324,7 @@ pub const ApiHttpServer = struct {
         delegation: ?ViewPolicyDelegation,
         purpose: usermgr.row_policy_authority.Purpose,
         sql_delegation: ?SqlPolicyDelegation,
+        scope_out: ?*usermgr.row_policy_authority.Scope,
     ) !?[]u8 {
         if (table_id == 0 or physical_table.len == 0 or database.len == 0) return error.RowPolicyCatalogChanged;
         var internal_context = context;
@@ -10294,6 +10367,7 @@ pub const ApiHttpServer = struct {
             .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose == .sql_write)) or
                 (authenticated.gateway_policy != null and purpose == .sql_write))) .write else .read,
         };
+        if (scope_out) |out| out.* = scope;
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;
             const manager = authenticated.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
@@ -10338,7 +10412,7 @@ pub const ApiHttpServer = struct {
             const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(credential));
             break :blk if (admitted.*) |*value| value else null;
         } else null;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null, null);
     }
 
     pub fn rowPolicyIntegrityReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8) !?[]u8 {
@@ -18507,10 +18581,18 @@ pub const ApiHttpServer = struct {
             if (bound_join == null) if (authenticated_identity) |identity| {
                 try applyAuthenticatedIdentityToJoinRequest(alloc, identity, &parsed_join.join);
             };
-            var execution = CatalogJoinExecution{ .server = self, .resolver = resolver, .identity = authenticated_identity };
+            var execution = CatalogJoinExecution{
+                .server = self,
+                .resolver = resolver,
+                .identity = authenticated_identity,
+                .request = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none, .request_id = resolver.request_id },
+            };
             var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation).withResponseLabel(response_label);
             join_ctx.query_execution = execution.context();
-            return .{ .json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources) };
+            const response = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources);
+            errdefer alloc.free(response);
+            try execution.validateDelivery();
+            return .{ .json = response };
         }
 
         const result = self.executePlainPublicTableQueryWithDelivery(
@@ -43159,6 +43241,69 @@ test "ordinary reads and writes distinguish absent policy from unavailable autho
         try std.testing.expectError(failure, server.rowPolicyReadProof(std.testing.allocator, null, .{}, 7, "docs", "main", 1));
         try std.testing.expectError(failure, server.rowPolicyWriteProof(std.testing.allocator, .{}, 7, "docs", "main", 1));
     }
+}
+
+test "native join binds the retained right reader to its database and denies delivery after revocation" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        active: bool = true,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 77, .metrics = .{} };
+        }
+
+        fn catalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(call == .policy_publication_status and call.policy_publication_status == 7);
+            try std.testing.expect(context.row_policy_install_authority);
+            if (!self.active) return alloc.dupe(u8, "null");
+            return std.json.Stringify.valueAlloc(alloc, @import("antfly_local_sources").system_catalog_policies.PublicationStamp{
+                .table_id = 7,
+                .schema_version = 1,
+                .generation = 2,
+                .catalog_epoch = 3,
+                .phase = .active,
+            }, .{});
+        }
+    };
+    const secret = "0123456789abcdef0123456789abcdef";
+    var fixture = Fixture{};
+    var server = ApiHttpServer.init(a, .{ .trusted_principal_secret = secret, .trusted_principal_issuer = "test" }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var grant = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer grant.deinit(a);
+    var user = try auth.manager.createUser("reader", "secret", &.{grant});
+    defer user.deinit(a);
+    var permissions = [_]usermgr.Permission{grant};
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var resolver = ApiHttpServer.CatalogQueryResolver{ .arena = arena.allocator() };
+    const target = system_catalog.Target{ .database = "tenant", .table = "docs" };
+    try resolver.tables.put(resolver.arena, try target.resourceNameAlloc(resolver.arena), .{ .table_id = 7, .name = "docs" });
+    var execution = ApiHttpServer.CatalogJoinExecution{
+        .server = &server,
+        .resolver = &resolver,
+        .identity = .{ .username = @constCast("reader"), .credential_principal = @constCast("basic:reader"), .permissions = &permissions, .user_instance_id = user.instance_id, .metadata_json = user.metadata_json, .live_user_manager = &auth.manager },
+    };
+    const bound = execution.context();
+    const policy = try bound.right_policy.?(bound.ptr, "docs", 7, 1);
+    try std.testing.expectEqualStrings("tenant", policy.database);
+    try std.testing.expect(policy.proof.len > 0);
+    try std.testing.expectError(error.RowPolicyCatalogChanged, bound.right_policy.?(bound.ptr, "docs", 8, 1));
+    try execution.validateDelivery();
+    fixture.active = false;
+    try std.testing.expectError(error.RowPolicyCatalogChanged, execution.validateDelivery());
+    fixture.active = true;
+    try auth.manager.setRowFilter("reader", "docs", "{\"term\":{\"region\":\"west\"}}");
+    try std.testing.expectError(error.Forbidden, execution.validateDelivery());
+    try auth.manager.removeRowFilter("reader", "docs");
+    try auth.manager.removePermissionFromUser("reader", "docs", .table);
+    try std.testing.expectError(error.Forbidden, execution.validateDelivery());
 }
 
 test "distributed txn public commit preparation signs physical participants and rechecks revoked grants" {

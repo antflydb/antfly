@@ -583,12 +583,12 @@ pub const Client = struct {
     /// a replacement cut. As with other retained operations, ambiguous delivery
     /// poisons the client; recovery must not silently recapture newer data.
     pub fn renewSnapshot(self: *Client, lease_ms: u32) !void {
-        return self.renewUntil(lease_ms, self.deadline_ns);
+        return self.renewUntil(lease_ms, self.deadline_ns, null);
     }
 
-    fn renewUntil(self: *Client, lease_ms: u32, deadline: u64) !void {
+    fn renewUntil(self: *Client, lease_ms: u32, deadline: u64, cancellation: ?@import("antfly_cancellation").CancellationToken) !void {
         if (lease_ms == 0 or lease_ms > rpc.max_lease_ms) return error.InvalidRetainedReadLease;
-        var response = try self.callUntil(self.alloc, .{ .operation = .renew_snapshot, .schema_version = self.schema_version, .token = self.token, .connection = self.connection, .lease_ms = lease_ms }, null, deadline, null);
+        var response = try self.callUntil(self.alloc, .{ .operation = .renew_snapshot, .schema_version = self.schema_version, .token = self.token, .connection = self.connection, .lease_ms = lease_ms }, cancellation, deadline, null);
         defer response.deinit(self.alloc);
         if (self.poisoned.load(.acquire)) return error.RetainedReadRestartRequired;
         // Resource retention is not execution admission. Heartbeats must never
@@ -613,7 +613,28 @@ pub const Client = struct {
         const route = try alloc.dupe(u8, self.route);
         errdefer alloc.free(route);
         snapshot.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = self.deadline_ns, .token = token, .connection = self.connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
-        return .{ .ptr = snapshot, .vtable = &.{ .renew = renewRetainedSnapshot, .open = openSnapshot, .graph_page = graphPage, .release = close } };
+        return localSnapshot(snapshot);
+    }
+
+    const RetainedSnapshot = @import("antfly_local_sources").storage_statement_read_fence.Snapshot;
+    const snapshot_vtable: RetainedSnapshot.VTable = .{ .renew = renewRetainedSnapshot, .open = openSnapshot, .graph_page = graphPage, .release = close };
+
+    fn localSnapshot(ptr: *anyopaque) RetainedSnapshot {
+        return .{ .ptr = ptr, .vtable = &snapshot_vtable };
+    }
+
+    /// Only the local RPC adapter accepts a per-call transport token. Other
+    /// storage engines keep their native ABI, deadline and renewal semantics.
+    pub fn renewJoinSnapshot(snapshot: RetainedSnapshot, deadline: u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        try cancellation.check();
+        if (time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+        if (snapshot.vtable == &snapshot_vtable and snapshot.boundary_dispatch == localSnapshot(snapshot.ptr).boundary_dispatch) {
+            const self: *Client = @ptrCast(@alignCast(snapshot.ptr));
+            errdefer self.poisoned.store(true, .release);
+            try self.renewUntil(rpc.max_lease_ms, deadline, cancellation);
+        } else try snapshot.renew(deadline);
+        try cancellation.check();
+        if (time.monotonicNs() >= deadline) return error.DeadlineExceeded;
     }
 
     fn captureGraph(ptr: *anyopaque, alloc: std.mem.Allocator, input: @import("antfly_local_sources").storage_statement_read_fence.GraphInput) !@import("antfly_local_sources").storage_statement_read_fence.GraphRead {
@@ -658,7 +679,7 @@ pub const Client = struct {
     fn renewRetainedSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !void {
         const self: *Client = @ptrCast(@alignCast(ptr));
         errdefer self.poisoned.store(true, .release);
-        try self.renewUntil(rpc.max_lease_ms, deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s);
+        try self.renewUntil(rpc.max_lease_ms, deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s, null);
     }
 
     fn graphPage(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Request) !@import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Page {
@@ -880,6 +901,7 @@ fn consumerTests() type {
                 calls: usize = 0,
                 closed: usize = 0,
                 lose_renewal: bool = false,
+                cancel_renewal: ?*std.atomic.Value(bool) = null,
                 const scope = registry.Scope{ .principal = @splat(1), .authorization_revision = 1, .table_id = 2, .group_id = 3, .topology_revision = 4, .schema_version = 5 };
                 const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } };
                 fn release(raw: *anyopaque) void {
@@ -894,6 +916,11 @@ fn consumerTests() type {
                     const body = try rpc.execute(alloc, .{ .registry = self.registry_owner, .source = .{ .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } } }, scope, "rows", input.value);
                     errdefer alloc.free(body);
                     if (self.lose_renewal and input.value.operation == .renew_snapshot) return error.ConnectionResetByPeer;
+                    if (self.cancel_renewal) |signal| {
+                        const cancellation = request.cancellation orelse return error.MissingCancellation;
+                        signal.store(true, .release);
+                        try std.testing.expect(cancellation.isCancelled());
+                    } else try std.testing.expect(request.cancellation == null);
                     const headers = try alloc.alloc(http.Header, 1);
                     errdefer alloc.free(headers);
                     const name = try alloc.dupe(u8, metadata.catalog_route_fence_ack_header);
@@ -933,6 +960,19 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidRetainedReadLease, client.renewSnapshot(0));
             try std.testing.expectError(error.InvalidRetainedReadLease, client.renewSnapshot(rpc.max_lease_ms + 1));
             try std.testing.expectEqual(0, fixture.calls);
+            // A cancelled request never dispatches. A late successful ACK
+            // must not permit further join work or leak the request signal
+            // into the next ordinary renewal or final cleanup.
+            var signal = std.atomic.Value(bool).init(true);
+            const cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&signal);
+            const snapshot = Client.localSnapshot(client);
+            try std.testing.expectError(error.Canceled, Client.renewJoinSnapshot(snapshot, request_deadline, cancellation));
+            try std.testing.expectEqual(0, fixture.calls);
+            signal.store(false, .release);
+            fixture.cancel_renewal = &signal;
+            try std.testing.expectError(error.Canceled, Client.renewJoinSnapshot(snapshot, request_deadline, cancellation));
+            fixture.cancel_renewal = null;
+            try std.testing.expectEqual(1, fixture.calls);
             try client.renewSnapshot(rpc.max_lease_ms);
             try std.testing.expectEqual(request_deadline, client.deadline_ns);
             try std.testing.expectEqual(original, client.token);

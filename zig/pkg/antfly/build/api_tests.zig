@@ -282,7 +282,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "reranker admission precedes candidate rendering",
         "reranker component paging includes the post-rerank offset",
         "reranker paging preserves the underlying retrieval total",
-        "distributed join pinned shuffle carries empty right input without a legacy lookup target",
+        "native join binds the retained right reader",
+        "distributed join pinned shuffle",
         "distributed join context forwards one absolute deadline to every query callback",
         "distributed join ownership and transport failures remain retryable and fail closed",
         "distributed join search hit JSON normalizes non-finite scores",
@@ -1742,7 +1743,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&api_internal_batch_outcome_tests.run(b).step);
     const api_aborted_prepare_unavailability_tests = b.addTest(.{
         .root_module = api_table_writes_docid_test_mod,
-        .filters = &.{ "distributed txn coordinator aborts only participants that may have begun", "distributed txn coordinator never aborts after durable commit decision" },
+        .filters = &.{
+            "distributed txn coordinator aborts only participants that may have begun",
+            "distributed txn coordinator never aborts after durable commit decision",
+            "distributed txn retries an ambiguous coordinator decision under the same id",
+            "distributed txn bounds unresolved coordinator decision retries",
+            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-aborted-prepare-unavailability-test", "Run durable-abort retryability classification regression")

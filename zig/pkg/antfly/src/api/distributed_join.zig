@@ -148,7 +148,14 @@ pub const JoinContext = struct {
     cancellation: ?CancellationToken = null,
     lifecycle_hook: ?LifecycleHook = null,
 
+    pub const ReadPolicy = struct {
+        proof: []const u8 = "",
+        database: []const u8 = "",
+    };
+
     pub const QueryExecution = struct {
+        // Request-owned authority, never serialized with a shuffle job.
+        right_policy: ?*const fn (*anyopaque, []const u8, ?u64, u32) anyerror!ReadPolicy = null,
         ptr: *anyopaque,
         plain: @FieldType(VTable, "execute_plain_query"),
         dispatch: @FieldType(VTable, "execute_query_dispatch"),
@@ -1748,7 +1755,7 @@ pub const JoinJobStore = struct {
 pub fn executeSupportedJoinedPublicTableQueryRequest(
     unbound_ctx: JoinContext,
     job_store: *JoinJobStore,
-    alloc: std.mem.Allocator,
+    backing: std.mem.Allocator,
     unbound_source: table_reads.TableReadSource,
     table_name: []const u8,
     body: []const u8,
@@ -1758,7 +1765,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
 ) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled })![]u8 {
     var scope: JoinContext.PlanningScope = .{};
     defer scope.deinit();
-    var binding = JoinReadBinding.init(unbound_ctx, alloc, unbound_source) catch |err| {
+    var binding = JoinReadBinding.init(unbound_ctx, backing, unbound_source) catch |err| {
         std.log.warn("join routing admission failed err={s}", .{@errorName(err)});
         return normalizeDistributedJoinBindingError(err);
     };
@@ -1778,7 +1785,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     // owns the right snapshot through final validation, even on failure.
     const native = if (!uses_foreign) binding.view else null;
     var targets: std.ArrayList(table_reads.RelationalSnapshotTarget) = .empty;
-    defer targets.deinit(alloc);
+    defer targets.deinit(backing);
     defer if (native) |view| {
         view.join_targets = &.{};
     };
@@ -1791,31 +1798,31 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             depth += 1;
             for (targets.items) |target| {
                 if (std.mem.eql(u8, target.table, current.right_table)) break;
-            } else try targets.append(alloc, .{ .table = current.right_table, .schema_version = 0 });
+            } else try targets.append(backing, .{ .table = current.right_table, .schema_version = 0 });
         }
         view.join_targets = targets.items;
     }
-    var contract_request = metadata_server_openapi.server.parseQueryTableBody(alloc, body) catch return error.InvalidQueryRequest;
+    var contract_request = metadata_server_openapi.server.parseQueryTableBody(backing, body) catch return error.InvalidQueryRequest;
     defer contract_request.deinit();
     try ctx.ensureExecutionDeadline();
     const requested_left_field_strings = contract_request.value.fields orelse &.{};
-    const requested_left_fields = alloc.alloc(std.json.Value, requested_left_field_strings.len) catch return error.InternalFailure;
-    defer alloc.free(requested_left_fields);
+    const requested_left_fields = backing.alloc(std.json.Value, requested_left_field_strings.len) catch return error.InternalFailure;
+    defer backing.free(requested_left_fields);
     for (requested_left_field_strings, 0..) |field, i| {
         requested_left_fields[i] = .{ .string = field };
     }
     if (contract_request.value.count == true) return error.InvalidQueryRequest;
-    const rewrite = rewriteJoinedBaseQueryBodyAlloc(alloc, body, join.left_field) catch {
+    const rewrite = rewriteJoinedBaseQueryBodyAlloc(backing, body, join.left_field) catch {
         return error.InternalFailure;
     };
     const appended_left_field = rewrite.appended_left_field;
     const primary_body = rewrite.body;
-    defer alloc.free(primary_body);
+    defer backing.free(primary_body);
     try ctx.ensureExecutionDeadline();
 
     var primary_source = source;
     primary_source.joined_statement = native != null;
-    var primary_result = ctx.executePlainQuery(alloc, primary_source, table_name, primary_body, row_filter_json) catch |err| switch (err) {
+    var primary_result = ctx.executePlainQuery(backing, primary_source, table_name, primary_body, row_filter_json) catch |err| switch (err) {
         error.InvalidQueryRequest => return error.InvalidQueryRequest,
         error.TableNotFound => return error.NotFound,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
@@ -1830,10 +1837,17 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             return error.InternalFailure;
         },
     };
-    defer primary_result.deinit(alloc);
+    defer primary_result.deinit(backing);
     try ctx.ensureExecutionDeadline();
 
-    var owned_response = json_helpers.parseOwnedJsonValueAlloc(alloc, primary_result.json) catch return error.InternalFailure;
+    // Charge the scan, repeated projections and final encoding together.
+    // Nothing retaining this stack allocator may outlive the statement.
+    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = backing, .limit = 64 * 1024 * 1024 };
+    const alloc = if (native != null) memory.allocator() else backing;
+    var owned_response = json_helpers.parseOwnedJsonValueAlloc(alloc, primary_result.json) catch |err| {
+        if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+        return error.InternalFailure;
+    };
     defer deinitJsonValue(alloc, &owned_response);
     if (ctx.response_label) |label| {
         if (owned_response.object.getPtr("responses")) |responses| for (responses.array.items) |*response| {
@@ -1852,8 +1866,8 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
                 return normalizeDistributedJoinBindingError(err);
             };
         }
-        const empty_response = std.json.Stringify.valueAlloc(alloc, owned_response, .{}) catch return error.InternalFailure;
-        errdefer alloc.free(empty_response);
+        const empty_response = try encodeJoinedResponse(backing, if (native != null) &memory else null, owned_response);
+        errdefer backing.free(empty_response);
         try ctx.ensureExecutionDeadline();
         return empty_response;
     }
@@ -1900,14 +1914,13 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         }
     }
 
-    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = 64 * 1024 * 1024 };
     var arena = std.heap.ArenaAllocator.init(memory.allocator());
     defer arena.deinit();
     var right_result = if (native) |view|
         readJoinedSnapshot(ctx, memory.allocator(), arena.allocator(), view, join, hits_ptr.items) catch |err| {
             std.log.warn("join statement scan failed captured={} err={s}", .{ view.joined_snapshot != null, @errorName(err) });
             if (err == error.InvalidQueryRequest or err == error.UnsupportedQueryRequest) return error.InvalidQueryRequest;
-            if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.DistributedQueryUnavailable;
+            if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
             return normalizeDistributedJoinBindingError(err);
         }
     else
@@ -1926,7 +1939,10 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         };
     defer right_result.deinit(alloc);
     if (native != null and join.operator == .eq and std.mem.eql(u8, join.strategy_hint orelse "", "shuffle")) {
-        applyStatementShuffle(ctx, job_store, alloc, memory.allocator(), source, &owned_response, join, hits_ptr.items, right_result.hits, requested_left_fields, appended_left_field) catch |err| return normalizeDistributedJoinBindingError(err);
+        applyStatementShuffle(ctx, job_store, alloc, memory.allocator(), source, &owned_response, join, hits_ptr.items, right_result.hits, requested_left_fields, appended_left_field) catch |err| {
+            if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
+            return normalizeDistributedJoinBindingError(err);
+        };
     } else {
         const stats = applyJoinedRightHitsToResponseWithContext(
             ctx,
@@ -1942,6 +1958,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             error.Cancelled => return error.Cancelled,
             error.Timeout => return error.Timeout,
             else => {
+                if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.CapacityUnavailable;
                 std.log.err("distributed join response merge failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
                 return error.InternalFailure;
             },
@@ -1949,8 +1966,8 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         try maybeAttachJoinProfile(alloc, &owned_response, stats, plan, right_result.strategy_used, right_result.distributed_execution, right_result.groups_queried);
     }
     try ctx.ensureExecutionDeadline();
-    const response_json = stringifyJsonValueAlloc(alloc, owned_response) catch return error.InternalFailure;
-    errdefer alloc.free(response_json);
+    const response_json = try encodeJoinedResponse(backing, if (native != null) &memory else null, owned_response);
+    errdefer backing.free(response_json);
     try ctx.ensureExecutionDeadline();
     if (native) |view| {
         const snapshot = view.joined_snapshot orelse return error.DistributedQueryUnavailable;
@@ -1961,6 +1978,28 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         try ctx.ensureExecutionDeadline();
     }
     return response_json;
+}
+
+fn encodeJoinedResponse(backing: std.mem.Allocator, memory: ?*@import("antfly_local_sources").sql_memory_budget, response: std.json.Value) error{ CapacityUnavailable, OutOfMemory, InternalFailure }![]u8 {
+    const budget = memory orelse return stringifyJsonValueAlloc(backing, response) catch return error.InternalFailure;
+    const bytes = stringifyJsonValueAlloc(budget.allocator(), response) catch |err| {
+        if (err == error.OutOfMemory and budget.allocationFailureIsLocal()) return error.CapacityUnavailable;
+        return error.InternalFailure;
+    };
+    defer budget.allocator().free(bytes);
+    return backing.dupe(u8, bytes);
+}
+
+test "distributed join pinned shuffle charges response encoding to the statement budget" {
+    const a = std.testing.allocator;
+    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = a, .limit = 16 };
+    try std.testing.expectError(error.CapacityUnavailable, encodeJoinedResponse(a, &memory, .{ .string = "more than sixteen bytes" }));
+    try std.testing.expectEqual(0, memory.live);
+    memory.limit = 4096;
+    const bytes = try encodeJoinedResponse(a, &memory, .{ .string = "ok" });
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("\"ok\"", bytes);
+    try std.testing.expectEqual(0, memory.live);
 }
 
 /// The native document view preserves numeric lexemes. Match the ordinary
@@ -2024,12 +2063,20 @@ fn readJoinedSnapshot(
         else => return error.InvalidQueryRequest,
     } else null;
     defer if (predicate) |*filter| filter.deinit();
+    var policy: JoinContext.ReadPolicy = .{};
+    if (ctx.query_execution) |execution| {
+        if (execution.right_policy) |authorize| {
+            policy = try authorize(execution.ptr, join.right_table, target.table_id, version);
+        }
+    }
     const cursor = try snapshot.open(scratch, .{
         .table = join.right_table,
         .table_id = target.table_id,
         .opts = .{
             .execution_deadline_ns = deadline,
             .cancellation = ctx.cancellation,
+            .row_policy_principal_proof = policy.proof,
+            .row_policy_database = policy.database,
             .include_documents = true,
             .filter_query_json = filter_json,
             .relational_query = .{ .fields = &.{"_doc"}, .schema_version = version },
@@ -2534,6 +2581,10 @@ const DistributedJoinPartitionDispatch = struct {
 
 fn normalizeDistributedJoinBindingError(err: anyerror) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled }) {
     return switch (err) {
+        error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => error.RowPolicyAuthenticationRequired,
+        error.RowPolicyCatalogChanged => error.RowPolicyCatalogChanged,
+        error.RowPolicyUnsupported => error.RowPolicyUnsupported,
+        error.RowPolicyAuthorityUnavailable => error.RowPolicyAuthorityUnavailable,
         error.OutOfMemory => error.OutOfMemory,
         error.Timeout, error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded => error.Timeout,
         error.Canceled, error.Cancelled => error.Cancelled,

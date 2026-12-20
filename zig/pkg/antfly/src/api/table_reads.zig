@@ -133,6 +133,9 @@ fn catalogRouteFenceForGroup(
     };
 }
 const JoinStatement = struct {
+    // Owned by JoinReadBinding until after the right cohort is destroyed.
+    // The ranked request's cancellation scope can end before the right scan.
+    cancellation: ?db_mod.types.CancellationToken,
     alloc: std.mem.Allocator,
     view: *table_read_source.JoinReadView,
     session: *table_catalog.RoutingSession,
@@ -170,7 +173,7 @@ fn JoinReadBinding(comptime Source: type) type {
             errdefer self.session.deinit();
             try budget.check();
             self.routed.catalog = self.session.catalog();
-            self.statement = .{ .alloc = alloc, .view = &self.view, .session = &self.session };
+            self.statement = .{ .alloc = alloc, .view = &self.view, .session = &self.session, .cancellation = budget.cancellation };
             self.routed.join_statement = &self.statement;
             self.view.source = self.routed.source();
             return &self.view;
@@ -4029,7 +4032,7 @@ pub const ProvisionedTableReadSource = struct {
             if (shared) for (groups) |*g| {
                 g.needs_primary = true;
             };
-            var joined = JoinedAcquisition{ .allocator = a, .groups = groups, .participants = participants, .prepared = prepared, .options = options, .shared = shared };
+            var joined = JoinedAcquisition{ .cancellation = binding.cancellation, .allocator = a, .groups = groups, .participants = participants, .prepared = prepared, .options = options, .shared = shared };
             binding.coordinator = self.*;
             binding.coordinator.catalog = binding.session.catalog();
             binding.coordinator.join_statement = null;
@@ -4718,6 +4721,8 @@ pub const ProvisionedTableReadSource = struct {
     }
 
     const SnapshotCohort = struct {
+        // Never retain a request token for reusable snapshots.
+        join_cancellation: ?db_mod.types.CancellationToken,
         alloc: std.mem.Allocator,
         cuts: []BoundTableReadSource.CoordinatedStatementSnapshot,
         io: ?std.Io,
@@ -4725,6 +4730,17 @@ pub const ProvisionedTableReadSource = struct {
         fn renew(ptr: *anyopaque, requested_deadline_ns: ?u64) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const deadline = requested_deadline_ns orelse platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+            if (self.join_cancellation) |token| {
+                // Serialized by design. All clients share the join arena and
+                // the caller's token is valid only for this synchronous call.
+                std.debug.assert(self.io == null);
+                for (self.cuts) |cut| {
+                    for (cut.snapshots) |snapshot| {
+                        try @import("retained_read_client.zig").Client.renewJoinSnapshot(snapshot, deadline, token);
+                    }
+                }
+                return token.check();
+            }
             const Snapshot = @import("antfly_local_sources").storage_statement_read_fence.Snapshot;
             const Job = struct {
                 snapshot: Snapshot,
@@ -4807,6 +4823,7 @@ pub const ProvisionedTableReadSource = struct {
 
     const JoinedAcquisition = struct {
         const sc = @import("search_cohort.zig");
+        cancellation: ?db_mod.types.CancellationToken,
         allocator: std.mem.Allocator,
         groups: []RankedGroup,
         participants: []sc.Participant(RoutedRankedPin),
@@ -5007,7 +5024,12 @@ pub const ProvisionedTableReadSource = struct {
         // retained clients. Their renewals allocate request bodies and
         // response buffers, so never run these against that arena in
         // parallel. All renewals share the original absolute deadline.
-        owned.* = .{ .alloc = alloc, .cuts = cuts, .io = if (joined != null) null else if (self.io_impl) |io| io.io() else null };
+        owned.* = .{
+            .alloc = alloc,
+            .cuts = cuts,
+            .io = if (joined != null) null else if (self.io_impl) |io| io.io() else null,
+            .join_cancellation = if (joined) |input| input.cancellation else null,
+        };
         return .{ .ptr = owned, .vtable = &.{ .renew = SnapshotCohort.renew, .contains_table = SnapshotCohort.containsTable, .open = SnapshotCohort.open, .open_guarded = SnapshotCohort.openGuarded, .graph_page = SnapshotCohort.graphPage, .close = SnapshotCohort.close } };
     }
 
