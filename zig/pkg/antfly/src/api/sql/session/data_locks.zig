@@ -275,7 +275,10 @@ pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: 
             // effect allocation. Owner publication can briefly fence a read
             // immediately after the preceding lock effect was committed.
             const operational = @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
-            if ((!retryOwnerAdmission(err) and operational != error.DistributedQueryUnavailable) or attempt == 8) return err;
+            // A transport timeout can precede the owning deadline. Only a
+            // bounded observation can use the remaining time to read again.
+            const timed_out = err == error.Timeout and context.deadline_ns != null;
+            if ((!timed_out and !retryOwnerAdmission(err) and operational != error.DistributedQueryUnavailable) or attempt == 8) return err;
             try pauseAdmission(server, context, attempt);
             attempt += 1;
             continue;

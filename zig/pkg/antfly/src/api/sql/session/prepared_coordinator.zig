@@ -1023,7 +1023,9 @@ pub fn drainSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, conte
 /// that persisted purpose; never rebuild its cohort or evaluate the SQL again.
 fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, context: local.api_operation.RequestContext) !void {
     var bounded = try context.platformDeadline();
-    const deadline = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_s;
+    // A single recovery pass is bounded separately. The same sealed
+    // transaction can require several passes to retire its lock directory.
+    const deadline = @import("antfly_platform").time.monotonicNs() +| @import("session.zig").cleanup_timeout_ns;
     bounded.deadline_ns = @min(bounded.deadline_ns orelse deadline, deadline);
     const Driver = struct {
         server: *http.ApiHttpServer,

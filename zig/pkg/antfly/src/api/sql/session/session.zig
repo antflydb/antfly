@@ -24,6 +24,19 @@ const operation = @import("antfly_local_sources").api_operation;
 const connections = @import("connections.zig");
 const platform_time = @import("antfly_platform").time;
 
+// A timed-out statement may still need a quorum publication, a native
+// lock observation and release, and a durable acknowledgement. Give the
+// entire cleanup one budget, independent of the expired statement clock.
+pub const cleanup_timeout_ns = 10 * std.time.ns_per_s;
+
+pub fn cleanupContext(original: operation.RequestContext) operation.RequestContext {
+    var result = original;
+    result.cancellation = .none;
+    result.deadline_io = null;
+    result.deadline_ns = platform_time.monotonicNs() +| cleanup_timeout_ns;
+    return result;
+}
+
 pub const Coordinator = struct {
     tenant_commit: ?*@import("../execution/tenant_block.zig").Commit = null,
     server: *http.ApiHttpServer,
@@ -143,9 +156,7 @@ pub const Coordinator = struct {
         const id = guard.id;
         const old = self.context;
         defer self.context = old;
-        self.context.cancellation = .none;
-        self.context.deadline_io = null;
-        self.context.deadline_ns = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+        self.context = cleanupContext(old);
         const fence = self.context.sql_command_fence orelse return error.SqlConnectionBusy;
         const store = self.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
         var state = (try self.server.txn_sessions.getSqlState(self.server.alloc, id)) orelse return error.SqlTransactionNotActive;

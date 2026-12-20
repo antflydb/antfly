@@ -427,11 +427,7 @@ const ImplicitTransaction = struct {
         // fence; the accepting writer still rejects lost/expired authority.
         const previous = self.coordinator.context;
         defer self.coordinator.context = previous;
-        self.coordinator.context.cancellation = .none;
-        self.coordinator.context.deadline_io = null;
-        // An abort may have to refresh the route cut, persist the terminal
-        // decision, and release and acknowledge multiple Raft participants.
-        self.coordinator.context.deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
+        self.coordinator.context = @import("../session/session.zig").cleanupContext(previous);
         const previous_root_context = self.root.context;
         defer self.root.context = previous_root_context;
         self.root.context = self.coordinator.context;
