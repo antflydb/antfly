@@ -12163,8 +12163,12 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
         }
         alloc.free(maps);
     }
+    // Request arenas retain out-of-order frees until delivery. Give each
+    // temporary page and the cross-shard duplicate guard reclaimable storage.
+    // Only owned projection and bucket data escape into the response.
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
     var owners: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
-    defer owners.deinit(alloc);
+    defer owners.deinit(scratch);
     var meta = query_api.QueryResponseMeta{ .aggregation_execution = reason };
     errdefer meta.deinit(alloc);
     const observations = try alloc.alloc(query_api.QueryResponseMeta.ShardRead, ids.len);
@@ -12201,7 +12205,7 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
             const scan_start = if (comptime qualify_statement) platform_time.monotonicNs() else 0;
             statementPhase(platform_time, scan_start, "scan", i);
             defer statementPhase(platform_time, scan_start, "scanned", i);
-            var page = try pin.searchShard(alloc, &.{});
+            var page = try pin.searchShard(scratch, &.{});
             statementPhase(platform_time, scan_start, "rows", i);
             defer page.result.deinit();
             const rows = page.result;
@@ -12221,7 +12225,7 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
                 // A collision rejects the statement, never coalesces two keys.
                 var digest: [16]u8 = undefined;
                 std.crypto.hash.Blake3.hash(hit.id, &digest, .{});
-                if ((try owners.getOrPut(alloc, digest)).found_existing) return error.CatalogGenerationChanged;
+                if ((try owners.getOrPut(scratch, digest)).found_existing) return error.CatalogGenerationChanged;
             }
             try applyAggregationResults(alloc, req, rows, .{}, &partial);
             break :scan rows.hits.len;
@@ -16895,19 +16899,20 @@ fn computeAggregationResultsThroughKernel(
     result: db_mod.types.SearchResult,
     ctx: db_mod.aggregations.Context,
 ) ![]db_mod.aggregations.SearchAggregationResult {
-    const hits = try alloc.alloc(kernel_owner_client.AggregationHit, result.hits.len);
-    defer if (hits.len > 0) alloc.free(hits);
+    const scratch = @import("antfly_platform").allocator.reclaimingScratch(alloc);
+    const hits = try scratch.alloc(kernel_owner_client.AggregationHit, result.hits.len);
+    defer if (hits.len > 0) scratch.free(hits);
     for (result.hits, 0..) |hit, i| hits[i] = .{
         .stored_data = .fromSlice(hit.stored_data orelse ""),
     };
 
-    const context_json = try std.json.Stringify.valueAlloc(alloc, aggregation_contract.ComputeContextWire{
+    const context_json = try std.json.Stringify.valueAlloc(scratch, aggregation_contract.ComputeContextWire{
         .text_analysis = if (ctx.text_analysis) |value| value.* else null,
         .distributed_text_stats = ctx.distributed_text_stats,
         .statement_background = ctx.statement_background,
         .distributed_background_text_stats = ctx.distributed_background_text_stats,
     }, .{});
-    defer alloc.free(context_json);
+    defer scratch.free(context_json);
 
     var response = try kernel_owner_client.aggregate(.{
         .total_hits = result.total_hits,
