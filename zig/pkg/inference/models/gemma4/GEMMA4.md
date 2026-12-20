@@ -265,10 +265,11 @@ path instead of silently losing MTP eligibility.
 
 ## Prompt lookup
 
-On CUDA, E2B and E4B keep ordinary decoding when
+On native CPU and CUDA, Gemma 4 keeps ordinary decoding when
 [prompt lookup](../../CUDA.md#prompt-lookup-decoding) is requested.
-Multi-row verification changed greedy output on prose even at K=2 with
-graph replay disabled. Timing JSON reports `target_verification_unavailable`
+Multi-row verification changed greedy output on prose on both backends.
+See the [parity regressions](../../CUDA.md#gemma-4-parity-regressions)
+for reproduction steps. Timing JSON reports `target_verification_unavailable`
 for eligible greedy requests on these layouts. The guard leaves MTP
 eligibility unchanged. Metal still requires separate verification testing.
 

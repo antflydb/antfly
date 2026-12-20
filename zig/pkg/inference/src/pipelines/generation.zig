@@ -2216,6 +2216,21 @@ test "prompt lookup admission covers index and verification even with a one-row 
     try std.testing.expectEqualDeep(base, try component.estimate(32, 32, 1));
 }
 
+test "prompt lookup force declines divergent Gemma layouts before reserving verification rows" {
+    const models = [_]gpt_mod.Config{
+        .{ .family = .gemma, .hidden_size = 1536, .num_hidden_layers = 35, .num_kv_shared_layers = 20 },
+        .{ .family = .gemma, .hidden_size = 2560, .num_hidden_layers = 42, .num_kv_shared_layers = 18, .num_attention_heads = 8, .num_key_value_heads = 2, .attention_head_dim = 256, .global_head_dim = 512 },
+        .{ .family = .gemma, .hidden_size = 3840, .num_hidden_layers = 48 },
+    };
+    for (models, [_]u32{ 16, 4, 2 }) |model, width| {
+        const config: GenerationConfig = .{ .prompt_lookup = true, .speculation_policy = .force, .temperature = 0, .speculative_k = width, .max_tokens = 256 };
+        inline for (.{ .native, .cuda }) |backend| {
+            try std.testing.expectEqualStrings("target_verification_unavailable", promptLookupConfigFallback(backend, model, config, false).?);
+            try std.testing.expectEqualDeep(runtime.tier.memory.VerificationWorkspace{}, promptLookupWorkspace(backend, model, config, false));
+        }
+    }
+}
+
 fn gemma4DefaultReplayConfigEligible(config: GenerationConfig, fit_probe: bool) bool {
     return isPureGreedyConfig(config) and config.grammar == null and
         config.cache_compaction_ratio == null and config.token_observer == null and !fit_probe;
@@ -3174,7 +3189,8 @@ pub const NativeGenerationPipeline = struct {
             if (compiled_prefix) |*prefix| prefix.deinit(self.allocator);
         }
         defer if (self.native_prefix_binding) |*binding| binding.deinit();
-        if (config.prompt_lookup and (config.draft_model != null or self.draft_cb != null)) return error.ConflictingDraftSources;
+        if (config.prompt_lookup and (config.draft_model != null or config.speculation_requested or self.draft_cb != null))
+            return error.ConflictingDraftSources;
         try validateKvCachePolicy(config);
         const native_checkpoint = self.checkpoint_prepare != null or self.checkpoint_resume != null;
         if (native_checkpoint) try decoder_checkpoint.validateAdmission(self.checkpointRuntime().context, .{
@@ -3691,7 +3707,7 @@ pub const NativeGenerationPipeline = struct {
             .backend = self.cb.kind(),
             .pure_greedy = isPureGreedyConfig(config),
             .grammar = has_any_grammar,
-            .speculation = draft_requested or use_speculative,
+            .speculation = draft_requested or use_speculative or use_lookup,
             .compiled = self.graph_cache != null or self.compiled_partition_backend != null,
             .checkpoint = native_checkpoint,
             .selected_kv = config.kv_cache_mode == .select_v1,
@@ -16524,6 +16540,69 @@ test "prompt lookup matches greedy IDs, stream and finish across KV pages" {
             }
         }
     }
+}
+
+test "prompt lookup preserves causal attention across rejected drafts and page reuse" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Fixture = @import("../execution/native_decoder_program.zig").Testing;
+    var model = try Fixture.init(a);
+    defer model.data.deinitOwned();
+    var compute = PreparedEmbeddingsTestModel.native_compute.NativeCompute.init(a, &model.data, null);
+    defer compute.deinit();
+    const tokenizer_json =
+        \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","vocab":{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"m":12,"n":13,"o":14,"p":15,"[UNK]":16,"[PAD]":17}},"pre_tokenizer":{"type":"Whitespace"},"decoder":{"type":"WordPiece","prefix":"##","cleanup":false},"added_tokens":[{"id":16,"content":"[UNK]","special":true},{"id":17,"content":"[PAD]","special":true}]}
+    ;
+    var tokenizer = try hf_tokenizer.HfTokenizer.loadFromBytes(a, tokenizer_json);
+    defer tokenizer.deinitSelf();
+    var reference: ?GenerationResult = null;
+    defer if (reference) |*value| value.deinit();
+    for ([_]u32{ 0, 1, 4, 16 }) |width| {
+        var manager = runtime.kv.manager.KvManager.init(a);
+        defer manager.deinit();
+        const pool = try manager.addPool(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 4, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 4 });
+        var state = NativeDecodeState.initPaged(a, &manager, pool, null);
+        defer state.deinit();
+        var pipeline: NativeGenerationPipeline = .{
+            .allocator = a,
+            .cb = compute.computeBackend(),
+            .gpt_config = Fixture.config(),
+            .kv_dtype = .f32,
+            .decode_state = &state,
+            .tokenizer = tokenizer.tokenizer(),
+            .prompt_override = "a b c d e f g h i j k l m n o p a b",
+            .return_raw_token_ids = true,
+        };
+        defer pipeline.deinit();
+        var result = try pipeline.generate(&.{.{ .role = "user", .content = "test" }}, .{
+            .temperature = 0,
+            .ignore_eos = true,
+            .max_tokens = 48,
+            .prompt_lookup = width != 0,
+            .speculation_policy = .force,
+            .speculative_k = width,
+        });
+        if (width == 0) {
+            reference = result;
+            continue;
+        }
+        defer result.deinit();
+        try std.testing.expectEqualSlices(i32, reference.?.token_ids.?, result.token_ids.?);
+        try std.testing.expectEqual(result.prompt_tokens + 48, manager.tokenCount(state.sequence_id.?).?);
+        const stats = result.speculative.?;
+        try std.testing.expect(stats.correction_tokens > 0 and stats.rounds > 1);
+    }
+}
+
+test "prompt lookup rejects a model draft request even when no assistant was loaded" {
+    if (comptime !build_options.enable_native) return;
+    const a = std.testing.allocator;
+    var model: PreparedEmbeddingsTestModel = undefined;
+    model.init(a);
+    defer model.deinit(a);
+    var pipeline = model.pipeline(a, .{});
+    defer pipeline.deinit();
+    try std.testing.expectError(error.ConflictingDraftSources, pipeline.generate(&.{}, .{ .prompt_lookup = true, .speculation_requested = true }));
 }
 
 test "prompt lookup and model verification errors restore the exact entry pages" {

@@ -47,7 +47,7 @@ PROMPTS = {
         "    return None\n"
     ),
     "tools": (
-        'Repeat this JSON tool call on ten separate lines. No other text.\n'
+        "Repeat this JSON tool call on ten separate lines. No other text.\n"
         '{"name":"get_weather","arguments":{"city":"Oslo","units":"metric","days":3}}'
     ),
     "prose": "Write an original short story about a clockmaker who discovers an unusual bird.",
@@ -69,9 +69,14 @@ def measure(cmd, env, log, cuda):
     with subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
         if cuda:
             monitor = subprocess.Popen(
-                ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory",
-                 "--format=csv,noheader,nounits", "--loop-ms=100"],
-                stdout=subprocess.PIPE, text=True,
+                [
+                    "nvidia-smi",
+                    "--query-compute-apps=pid,used_gpu_memory",
+                    "--format=csv,noheader,nounits",
+                    "--loop-ms=100",
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
             )
             reader = threading.Thread(target=sample_gpu, args=(monitor, child.pid))
             reader.start()
@@ -93,10 +98,23 @@ def run(args, case, mode, trial):
     stem = args.output / f"{case}-{mode}-{trial}"
     timing = stem.with_suffix(".json")
     cmd = [
-        args.binary.resolve(), "generate", args.model, PROMPTS[case],
-        "--backend", args.backend, "--mode", "eager", "--temperature", "0",
-        "--disable-thinking", "--max-tokens", str(args.tokens), "--print-token-ids", "--stream",
-        "--json-timing", timing,
+        args.binary.resolve(),
+        "generate",
+        args.model,
+        PROMPTS[case],
+        "--backend",
+        args.backend,
+        "--mode",
+        "eager",
+        "--temperature",
+        "0",
+        "--disable-thinking",
+        "--max-tokens",
+        str(args.tokens),
+        "--print-token-ids",
+        "--stream",
+        "--json-timing",
+        timing,
     ]
     for name in ("backend", "combined", "host"):
         budget = getattr(args, f"{name}_budget_mb")
@@ -106,8 +124,15 @@ def run(args, case, mode, trial):
         cmd.extend(["--cache-dtype", args.cache_dtype])
     if mode != "greedy":
         width = args.auto_k if mode == "auto" else MODES[mode]
-        cmd.extend(["--prompt-lookup", "--speculative-k", str(width),
-                    "--speculation-policy", "auto" if mode == "auto" else "force"])
+        cmd.extend(
+            [
+                "--prompt-lookup",
+                "--speculative-k",
+                str(width),
+                "--speculation-policy",
+                "auto" if mode == "auto" else "force",
+            ]
+        )
     env = os.environ.copy()
     if args.backend == "cuda":
         # Both arms need the same numerical route. Automatic Gemma replay
@@ -115,29 +140,49 @@ def run(args, case, mode, trial):
         env["ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY"] = "off"
     env["ANTFLY_INFERENCE_JSON_TOKEN_IDS"] = "1"
     env.pop("ANTFLY_INFERENCE_SERVER_URL", None)
+    # A successful process that fails to write timing must not reuse a prior trial.
+    timing.unlink(missing_ok=True)
     with stem.with_suffix(".log").open("wb") as log:
         rss, gpu_mib = measure(cmd, env, log, args.backend == "cuda")
     data = json.loads(timing.read_text())
     stats = data["speculative"] or {}
     if not data["token_ids"] or data["backend"] != args.backend:
         raise ValueError(f"{stem} missing token IDs or wrong backend")
-    if mode != "greedy" and (stats.get("draft_source") != "prompt_lookup" or stats.get("mtp_enabled") or data["draft_cuda"]):
+    if len(data["token_ids"]) != data["tokens"] or data["tokens"] > args.tokens:
+        raise ValueError(f"{stem} inconsistent output token count")
+    if mode == "greedy" and (stats or data["draft_cuda"]):
+        raise ValueError(f"{stem} unexpected speculative baseline")
+    if mode != "greedy" and (
+        stats.get("draft_source") != "prompt_lookup"
+        or stats.get("mtp_enabled")
+        or data["draft_cuda"]
+    ):
         raise ValueError(f"{stem} unexpected draft source")
-    if args.backend == "cuda" and (data["cuda_generate"] or {}).get("graph_capture_replays"):
+    if args.backend == "cuda" and (data["cuda_generate"] or {}).get(
+        "graph_capture_replays"
+    ):
         raise ValueError(f"{stem} unexpectedly used graph replay")
     times = data["timing_ms"]
     return (data["token_ids"], data["finish_reason"]), {
-        "case": case, "mode": mode, "trial": trial, "tokens": data["tokens"],
-        "request_ms": times["generate"], "total_ms": times["total"],
-        "first_visible_ms": times["first_delta_inner"], "decode_tok_s": data["decode_tok_per_s"],
-        "peak_rss_kib": rss, "sampled_gpu_mib": gpu_mib,
+        "case": case,
+        "mode": mode,
+        "trial": trial,
+        "tokens": data["tokens"],
+        "request_ms": times["generate"],
+        "total_ms": times["total"],
+        "first_visible_ms": times["first_delta_inner"],
+        "decode_tok_s": data["decode_tok_per_s"],
+        "peak_rss_kib": rss,
+        "sampled_gpu_mib": gpu_mib,
         "lookup_attempts": stats.get("lookup_attempts", 0),
         "lookup_hits": stats.get("lookup_hits", 0),
         "passes": stats.get("verification_passes", 0),
         "device_passes": stats.get("device_verification_passes", 0),
-        "proposed": stats.get("drafted", 0), "lookup_ns": stats.get("lookup_ns", 0),
+        "proposed": stats.get("drafted", 0),
+        "lookup_ns": stats.get("lookup_ns", 0),
         "verification_ns": stats.get("verification_ns", 0),
-        "matched": stats.get("matched", 0), "accepted": stats.get("accepted", 0),
+        "matched": stats.get("matched", 0),
+        "accepted": stats.get("accepted", 0),
         "fallback": stats.get("fallback_reason"),
     }
 
@@ -148,21 +193,38 @@ def summarize(rows):
         latency = sorted(r["request_ms"] for r in group)
         passes = sum(r["passes"] for r in group)
         summary = {
-            "case": case, "mode": mode, "n": len(group),
+            "case": case,
+            "mode": mode,
+            "n": len(group),
             "parity": all(r["parity"] for r in group),
-            "p50_ms": statistics.median(latency), "p95_ms": latency[math.ceil(0.95 * len(group)) - 1],
+            "p50_ms": statistics.median(latency),
+            "p95_ms": latency[math.ceil(0.95 * len(group)) - 1],
             "peak_rss_kib": max(r["peak_rss_kib"] for r in group),
             "peak_rss_delta_kib": max(r["peak_rss_kib"] for r in group)
-            - max(r["peak_rss_kib"] for r in rows if r["case"] == case and r["mode"] == "greedy"),
-            "passes": passes, "device_passes": sum(r["device_passes"] for r in group),
-            "accepted_per_pass": sum(r["accepted"] for r in group) / passes if passes else None,
+            - max(
+                r["peak_rss_kib"]
+                for r in rows
+                if r["case"] == case and r["mode"] == "greedy"
+            ),
+            "passes": passes,
+            "device_passes": sum(r["device_passes"] for r in group),
+            "accepted_per_pass": sum(r["accepted"] for r in group) / passes
+            if passes
+            else None,
             "fallbacks": sorted({r["fallback"] for r in group if r["fallback"]}),
         }
         gpu = [r["sampled_gpu_mib"] for r in group if r["sampled_gpu_mib"] is not None]
-        base = [r["sampled_gpu_mib"] for r in rows if r["case"] == case
-                and r["mode"] == "greedy" and r["sampled_gpu_mib"] is not None]
+        base = [
+            r["sampled_gpu_mib"]
+            for r in rows
+            if r["case"] == case
+            and r["mode"] == "greedy"
+            and r["sampled_gpu_mib"] is not None
+        ]
         summary["sampled_gpu_mib"] = max(gpu, default=None)
-        summary["sampled_gpu_delta_mib"] = max(gpu) - max(base) if gpu and base else None
+        summary["sampled_gpu_delta_mib"] = (
+            max(gpu) - max(base) if gpu and base else None
+        )
         for key in ("decode_tok_s", "first_visible_ms", "total_ms"):
             values = [r[key] for r in group if r[key] is not None]
             summary[key] = statistics.median(values) if values else None
@@ -176,16 +238,38 @@ def validate(rows, expected_fallback=None):
             raise SystemExit(f"{label} token IDs or finish reason differ from greedy")
         if row["mode"] == "greedy":
             continue
+        if not (
+            0
+            <= row["device_passes"]
+            <= row["passes"]
+            == row["lookup_hits"]
+            <= row["lookup_attempts"]
+        ):
+            raise SystemExit(f"{label} inconsistent lookup and verification counters")
         if expected_fallback is not None:
-            if (row["fallback"] != expected_fallback or row["lookup_attempts"]
-                    or row["passes"] or row["device_passes"]):
+            if (
+                row["fallback"] != expected_fallback
+                or row["lookup_attempts"]
+                or row["passes"]
+                or row["device_passes"]
+            ):
                 raise SystemExit(f"{label} expected {expected_fallback} before lookup")
         elif not row["passes"]:
             # Auto may stop after misses or reach EOS before the miss limit.
-            if (row["mode"] == "auto" and row["lookup_attempts"] and not row["lookup_hits"]
-                    and row["fallback"] in (None, "no_recent_matches")):
+            if (
+                row["mode"] == "auto"
+                and row["lookup_attempts"]
+                and not row["lookup_hits"]
+                and row["fallback"] in (None, "no_recent_matches")
+            ):
                 continue
-            raise SystemExit(f"{label} no verification executed (fallback={row['fallback']})")
+            raise SystemExit(
+                f"{label} no verification executed (fallback={row['fallback']})"
+            )
+        elif row["mode"] != "auto" and row["fallback"] is not None:
+            raise SystemExit(
+                f"{label} forced lookup unexpectedly fell back ({row['fallback']})"
+            )
 
 
 def main():
@@ -194,20 +278,29 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--backend", choices=("cuda", "native"), default="cuda")
-    parser.add_argument("--cache-dtype", choices=("default", "f16", "fp8"), default="f16")
+    parser.add_argument(
+        "--cache-dtype", choices=("default", "f16", "fp8"), default="f16"
+    )
     for name in ("backend", "combined", "host"):
         parser.add_argument(f"--{name}-budget-mb", type=int)
     parser.add_argument("--auto-k", type=int, choices=range(1, 17), default=4)
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--tokens", type=int, default=64)
     parser.add_argument("--cases", nargs="+", choices=PROMPTS, default=list(PROMPTS))
-    parser.add_argument("--modes", nargs="+", choices=list(MODES)[1:], default=DEFAULT_MODES)
-    parser.add_argument("--expect-fallback", help="require this reason and zero attempts in every lookup run")
+    parser.add_argument(
+        "--modes", nargs="+", choices=list(MODES)[1:], default=DEFAULT_MODES
+    )
+    parser.add_argument(
+        "--expect-fallback",
+        help="require this reason and zero attempts in every lookup run",
+    )
     args = parser.parse_args()
     if args.trials < 1 or args.tokens < 2:
         parser.error("need at least one trial and two output tokens")
     args.output.mkdir(parents=True, exist_ok=True)
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True).strip()
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, text=True
+    ).strip()
     metadata = {
         "revision": revision,
         "binary_sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
@@ -226,22 +319,31 @@ def main():
     if args.backend == "cuda":
         metadata["cuda_decode_graph_replay"] = "off"
         metadata["gpu"] = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"], text=True
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"],
+            text=True,
         ).strip()
     (args.output / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
     rows = []
     for trial in range(args.trials):
         for case in args.cases:
             reference = None
-            for mode in ["greedy", *(args.modes if trial % 2 == 0 else reversed(args.modes))]:
+            for mode in [
+                "greedy",
+                *(args.modes if trial % 2 == 0 else reversed(args.modes)),
+            ]:
                 output, row = run(args, case, mode, trial)
                 if mode == "greedy":
                     reference = output
                 row["parity"] = output == reference
                 print(json.dumps(row), flush=True)
                 rows.append(row)
-                (args.output / "summary.json").write_text(json.dumps(list(summarize(rows)), indent=2) + "\n")
-    if hashlib.sha256(args.binary.read_bytes()).hexdigest() != metadata["binary_sha256"]:
+                (args.output / "summary.json").write_text(
+                    json.dumps(list(summarize(rows)), indent=2) + "\n"
+                )
+    if (
+        hashlib.sha256(args.binary.read_bytes()).hexdigest()
+        != metadata["binary_sha256"]
+    ):
         raise SystemExit("Benchmark binary changed during the run")
     validate(rows, args.expect_fallback)
 

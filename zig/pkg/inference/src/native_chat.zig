@@ -845,9 +845,8 @@ fn printTurnFooter(
     total_ms: u64,
     interrupted: bool,
 ) void {
-    // Resident sessions (Qwen4, Inkling 2) report no stage timing. Without
-    // it the decode span is the turn after the first token, not the whole
-    // turn, which would count prefill as decode time.
+    // When a session omits stage timings, exclude prefill using the first
+    // visible token as the start of the decode span.
     const decode_ms = if (result.timing_ms) |timing| timing.decode else if (ttft_ms) |ttft| total_ms -| ttft else total_ms;
     const reason = if (interrupted) "interrupted" else result.finish_reason;
     if (ttft_ms) |ttft| {

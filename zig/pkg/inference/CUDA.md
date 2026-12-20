@@ -71,8 +71,8 @@ The shared native pipeline supports exclusive eager CUDA and CPU text
 requests with greedy selection and full retained paged KV. Sampling,
 penalties, grammar, media, shared execution, prefix caching, checkpoints,
 trimming, and recurrent or compressed target state use ordinary decoding.
-Gemma 4 E2B and E4B on CUDA report `target_verification_unavailable`. Metal
-including Gemma 4 A4B remains outside this route. Lookup is mutually
+Gemma 4 on CPU and CUDA reports `target_verification_unavailable`.
+Metal including Gemma 4 A4B remains outside this route. Lookup is mutually
 exclusive with `--draft-model`. Server requests and block diffusion are
 outside this route.
 
@@ -178,16 +178,49 @@ automatic lookup and 18,920 ms with forced K8. The automatic policy
 stopped looking after repeated misses. Use the per-request counters to
 check whether lookup helps on a particular workload.
 
-### Gemma 4 CUDA parity regression
+### Checking rejection and rollback on GB10
+
+Run the resident comparison with both `extract` and `prose` from
+`scripts/benchmark_prompt_lookup.py`. Extraction checks long accepted
+prefixes. Prose exercises corrections followed by more decoding, where
+discarded KV or recurrent state can change later tokens. Set `KIND` to
+`qwen4` or `inkling2-mini` and `MODEL_DIR` to its local checkpoint.
+
+```sh
+mkdir -p "$RESULTS_DIR"
+for case in extract prose; do
+  python3 -c 'import sys; from scripts.benchmark_prompt_lookup import PROMPTS; sys.stdout.write(PROMPTS[sys.argv[1]])' "$case" > "$RESULTS_DIR/$case.txt"
+  zig-out/bin/qualify-resident-decode lookup "$KIND" "$MODEL_DIR" "$RESULTS_DIR/$case.txt" 64 1
+done
+```
+
+With upstream `28202b86a4`, all four lookup modes matched greedy IDs,
+finish reason, final text and streamed bytes on both inputs for Qwen4
+NVFP4 and Inkling 2 Mini. Each forced width on prose matched one draft
+token across nine verification passes on Qwen4 and twenty on Inkling.
+Both automatic runs stopped after misses. The extraction runs at K=8
+matched 47 tokens in 16 passes on Qwen4 and 55 in eight passes on Inkling.
+These single runs checked correctness on a shared device.
+
+### Gemma 4 parity regressions
 
 On GB10 with eager CUDA, F16 paged KV and graph replay disabled, Gemma 4
 E2B IT QAT Q4_0 matched greedy for 64 tokens on the prose case. At a
 256-token limit, forced K=2, K=4 and K=8 changed token 105. E4B IT QAT
-Q4_0 also diverged on prose at all three widths. Both layouts now keep
-ordinary decoding even with `force`. Model-based speculation has its own
-eligibility checks.
+Q4_0 also diverged on prose at all three widths. The 12B IT QAT Q4_0
+checkpoint matched greedy on both extraction and prose at 64 tokens
+with K=2 and K=8. Extending prose to 256 tokens changed token 122 from
+43188 to 50921 at K=2, K=4 and K=8. The automatic run stopped after
+16 misses without verifying a proposal.
 
-Run this regression with either model. Each lookup request must match
+With the same checkpoints on the native CPU backend and a 24-token limit,
+E2B changed token seven at K=16 in two trials. E4B changed token ten at
+K=4. The shared pipeline now keeps Gemma 4 on ordinary decoding on CPU
+and CUDA even with `force`. This includes layouts without separate
+parity results. Model-based speculation has its own eligibility checks.
+
+Run the CUDA regression with E2B, E4B or 12B and the CPU regression
+with E2B or E4B. Each lookup request must match
 greedy token IDs and finish reason, report the expected fallback and
 record zero lookup attempts and verification passes.
 
@@ -195,6 +228,10 @@ record zero lookup attempts and verification passes.
 python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
   "$MODEL_DIR" "$RESULTS_DIR" --cases prose --tokens 256 --trials 1 \
   --modes k2 k4 k8 auto --expect-fallback target_verification_unavailable
+
+python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR/native" --backend native --cases prose --tokens 24 \
+  --trials 1 --modes k4 k16 auto --expect-fallback target_verification_unavailable
 ```
 
 ## Research Basis

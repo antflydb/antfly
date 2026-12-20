@@ -8646,7 +8646,7 @@ const DiffusionPromptEncoding = @import("pipelines/diffusion_media.zig").PromptE
 fn runDiffusionText(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const pipeline = @import("pipelines/block_diffusion.zig");
     if (opts.audio_count != 0 or (opts.image_count != 0 and opts.video_path != null)) return error.UnsupportedDiffusionModality;
-    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or
+    if (opts.mode == .compiled or opts.raw_decode_bench or opts.pipeline_stage != null or opts.draft_model != null or opts.prompt_lookup or
         opts.cache_dtype != null or opts.a4b_options_explicit or opts.kernel_jit_options_explicit or
         opts.temperature != 0 or opts.top_p != 0 or opts.top_k != 0 or opts.repetition_penalty != 1) return error.UnsupportedDiffusionOption;
     const backend: backends.BackendType = switch (opts.backend) {
@@ -10549,5 +10549,7 @@ test "prompt lookup CLI is local and never loads a draft model" {
     const opts = try parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--speculative-k", "8", "--speculation-policy", "force" });
     try std.testing.expect(opts.prompt_lookup and opts.draft_model == null and opts.speculative_k == 8);
     try std.testing.expect(!serverGenerateSupportsOptions(opts));
+    try std.testing.expect(selectedServerUrl(opts, "http://localhost:8080") == null);
+    try std.testing.expectError(error.UnsupportedDiffusionOption, runDiffusionText(std.testing.allocator, std.testing.io, opts));
     try std.testing.expectError(error.ConflictingDraftSources, parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--draft-model", "draft" }));
 }

@@ -13,15 +13,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import tempfile
 import unittest
+from argparse import Namespace
+from pathlib import Path
+from unittest.mock import patch
 
-from benchmark_prompt_lookup import validate
+from benchmark_prompt_lookup import run, validate
 
 
 class QualificationTest(unittest.TestCase):
     def setUp(self):
-        self.row = dict(case="extract", mode="k2", trial=0, parity=True,
-                        passes=1, device_passes=1, lookup_attempts=1, lookup_hits=1, fallback=None)
+        self.row = dict(
+            case="extract",
+            mode="k2",
+            trial=0,
+            parity=True,
+            passes=1,
+            device_passes=1,
+            lookup_attempts=1,
+            lookup_hits=1,
+            fallback=None,
+        )
 
     def test_each_forced_width_and_trial_must_verify(self):
         skipped = dict(self.row, mode="k8", trial=1, passes=0, device_passes=0)
@@ -29,18 +43,91 @@ class QualificationTest(unittest.TestCase):
             validate([self.row, skipped])
 
     def test_auto_can_miss(self):
-        missed = dict(self.row, mode="auto", passes=0, device_passes=0,
-                      lookup_hits=0, lookup_attempts=16, fallback="no_recent_matches")
+        missed = dict(
+            self.row,
+            mode="auto",
+            passes=0,
+            device_passes=0,
+            lookup_hits=0,
+            lookup_attempts=16,
+            fallback="no_recent_matches",
+        )
         validate([missed])
         with self.assertRaises(SystemExit):
             validate([dict(missed, mode="k4")])
 
+    def test_inconsistent_verification_evidence_fails(self):
+        for change in (
+            dict(lookup_attempts=0),
+            dict(lookup_hits=0),
+            dict(device_passes=2),
+            dict(fallback="verification_cost"),
+        ):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                validate([dict(self.row, **change)])
+        validate([dict(self.row, mode="auto", fallback="verification_cost")])
+        validate([dict(self.row, device_passes=0)])  # Host logit reduction.
+
+    def test_baseline_requires_fresh_complete_greedy_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            args = Namespace(
+                output=output,
+                binary=Path("generate"),
+                model="model",
+                tokens=2,
+                backend="native",
+                cache_dtype="default",
+                backend_budget_mb=None,
+                combined_budget_mb=None,
+                host_budget_mb=None,
+            )
+            timing = output / "extract-greedy-0.json"
+            timing.write_text("{}")
+            with patch("benchmark_prompt_lookup.measure", return_value=(0, None)):
+                with self.assertRaises(FileNotFoundError):
+                    run(args, "extract", "greedy", 0)
+            for tokens, stats, reason in [
+                (2, None, "token count"),
+                (1, {"rounds": 1}, "baseline"),
+            ]:
+
+                def measure(*_, tokens=tokens, stats=stats):
+                    timing.write_text(
+                        json.dumps(
+                            dict(
+                                token_ids=[1],
+                                tokens=tokens,
+                                backend="native",
+                                speculative=stats,
+                                draft_cuda=None,
+                            )
+                        )
+                    )
+                    return 0, None
+
+                with (
+                    patch("benchmark_prompt_lookup.measure", measure),
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    run(args, "extract", "greedy", 0)
+
     def test_fallback_requires_exact_reason_no_attempts_and_parity(self):
         reason = "target_verification_unavailable"
-        skipped = dict(self.row, passes=0, device_passes=0, lookup_attempts=0,
-                       lookup_hits=0, fallback=reason)
+        skipped = dict(
+            self.row,
+            passes=0,
+            device_passes=0,
+            lookup_attempts=0,
+            lookup_hits=0,
+            fallback=reason,
+        )
         validate([skipped], reason)
-        for change in (dict(fallback=None), dict(lookup_attempts=1), dict(parity=False)):
+        for change in (
+            dict(fallback=None),
+            dict(lookup_attempts=1),
+            dict(parity=False),
+        ):
             with self.assertRaises(SystemExit):
                 validate([skipped, dict(skipped, **change)], reason)
 
