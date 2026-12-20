@@ -718,8 +718,12 @@ fn a4bRequestReplayEligible(self: *const CudaCompute, prompt: usize, output: usi
     if (!a4bRequestReplayShape(prompt, output) or self.ctx.info.compute_major != 12 or
         self.ctx.info.compute_minor != 1) return false;
     const runtime = if (self.gemma4.a4b_runtime) |*resident| resident else return false;
-    const budget: u64 = 16 * 1024 * 1024 * 1024;
-    return runtime.config.residency_mode == .resident and runtime.config.memory_budget_bytes == budget and
+    // The geometry's qualified envelope or a larger one: the device-sized
+    // envelope grows only the KV cache, with the same resident weights.
+    const qualified_mb = runtime.config.geometry.cuda_resident_budget_mb;
+    if (qualified_mb == 0) return false;
+    const budget: u64 = @as(u64, qualified_mb) * 1024 * 1024;
+    return runtime.config.residency_mode == .resident and runtime.config.memory_budget_bytes >= budget and
         runtime.config.kv_budget_bytes >= backend_contracts.A4bInferenceConfig.kvBudgetBytesForBudget(budget) and
         self.kernels.value_contiguous_f16_cols4_prefetch32_warp_prefix != null;
 }
@@ -1311,7 +1315,11 @@ pub fn loadA4bResidentFromHostStore(
     const projected_weight_bytes = try checkedAdd(self.stats.resident_weight_bytes, try checkedAdd(source_bytes, auxiliary_bytes));
     const weight_limit: usize = @intCast(config.memory_budget_bytes -| config.kv_budget_bytes -| config.safety_reserve_bytes);
     if (projected_weight_bytes > weight_limit) {
-        std.log.err("cuda_a4b: resident budget exceeded weights_bytes={d} weight_limit_bytes={d} dense_bytes={d} expert_source_bytes={d} routed_plane_bytes={d} workspace_bytes={d} kv_reserve_bytes={d} safety_reserve_bytes={d} memory_budget_bytes={d}", .{
+        std.log.err("resident experts: weights exceed the configured budget ({d} layers x {d} experts, top {d}, hidden {d}) weights_bytes={d} weight_limit_bytes={d} dense_bytes={d} expert_source_bytes={d} routed_plane_bytes={d} workspace_bytes={d} kv_reserve_bytes={d} safety_reserve_bytes={d} memory_budget_bytes={d}", .{
+            config.geometry.moe_layer_count,
+            config.geometry.expert_count,
+            config.geometry.top_k,
+            config.geometry.hidden_size,
             projected_weight_bytes,
             weight_limit,
             self.stats.resident_weight_bytes,
@@ -1322,7 +1330,7 @@ pub fn loadA4bResidentFromHostStore(
             config.safety_reserve_bytes,
             config.memory_budget_bytes,
         });
-        return error.A4bCudaResidentBudgetExceeded;
+        return error.ResidentExpertBudgetExceeded;
     }
 
     const packed_gate_up_min_rows = if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_ROUTED_Q4_GATE_UP_MIN_ROWS")) |value| rows: {
@@ -1413,6 +1421,11 @@ pub fn loadA4bResidentFromHostStore(
     });
     self.gemma4.a4b_runtime = runtime;
     runtime_live = false;
+    // Prompt rows of the resident model take the vendor GEMM on a
+    // dequantized BF16 copy of each Q4_0 projection (GB10, 3,617 tokens:
+    // 5.1 against 2.9 s; a 291-token image prompt: 393 against 187 ms).
+    if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
+        self.tuned_route_gates.q4_0_cublas_prefill = true;
 }
 
 fn cudaMtpVerifyDeviceResultEnabled() bool {
@@ -1821,7 +1834,7 @@ pub fn gemma4VisionNormRope(ctx: *anyopaque, input: CT, weight: CT, params: ops.
         72 => params.hidden == 1152 and sm121 and self.kernels.spatial_rms_rope_f32_hd72 != null and
             platform.env.getenvBoolDefault(
                 "ANTFLY_INFERENCE_CUDA_SPATIAL_RMS_ROPE_HD72",
-                params.rows == 4 * 567 and @as(u64, params.grid_x) * params.grid_y == 567 and residentA4bHd72VisionDefaults(self),
+                residentA4bHd72VisionDefaults(self),
             ),
         else => false,
     };
@@ -1882,19 +1895,11 @@ fn launchA4bTopK(self: *CudaCompute, ids: buffer_mod.DeviceBuffer, weights: buff
     const router_logits = tensorFromCt(router_logits_ct);
     try ensureF32(router_logits);
     try ensureCount(router_logits, try checkedMul(total, num_experts));
-    try self.kernels.launchGemma4A4BTopKRowsF32(&self.ctx, ids, weights, router_logits.buffer, try expertScaleBuffer(expert_scale_ct, num_experts), total, num_experts, top_k, logit_scale);
+    try self.kernels.launchMoeTopKRowsF32(&self.ctx, ids, weights, router_logits.buffer, try expertScaleBuffer(expert_scale_ct, num_experts), total, num_experts, top_k, logit_scale);
 }
 
-pub fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) anyerror!?CT {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const shape: A4bRequestShape = .{ .layer_index = request.layer_index, .total = request.total, .hidden_size = request.hidden_size, .inter_size = request.inter_size, .num_experts = request.num_experts, .top_k = request.top_k, .activation = request.activation };
-    const runtime = (try a4bRuntimeFor(self, shape)) orelse return null;
-    try launchA4bTopK(self, runtime.scratch.ids, runtime.scratch.weights, request.router_logits, request.expert_scale, request.total, request.num_experts, request.top_k, request.router_logit_scale);
-    return try a4bRoutedExperts(self, runtime, shape, request.input, runtime.scratch.ids, runtime.scratch.weights);
-}
-
-/// Device-only route selection for plans: the routes as their own tensors.
-pub fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+/// Device route selection under the qualified A4B schedule, or null.
+pub fn a4bScheduleSelectRoutes(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const runtime = self.gemma4.a4b_runtime orelse return null;
     const config = runtime.config;
@@ -1914,8 +1919,8 @@ pub fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRou
     return .{ .ids = ids_ct, .weights = try createTensor(self, weights, weights_shape, routes) };
 }
 
-/// The routed experts reading routes from `moeSelectRoutesTensor`.
-pub fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+/// The routed experts under the qualified A4B schedule, or null.
+pub fn a4bScheduleRoutedExperts(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const shape: A4bRequestShape = .{ .layer_index = request.layer_index, .total = request.total, .hidden_size = request.hidden_size, .inter_size = request.inter_size, .num_experts = request.num_experts, .top_k = request.top_k, .activation = request.activation };
     const runtime = (a4bRuntimeFor(self, shape) catch return null) orelse return null;
@@ -2013,7 +2018,7 @@ fn a4bRoutedExperts(self: *CudaCompute, runtime: *CudaA4bRuntime, request: A4bRe
         );
     }
 
-    try self.kernels.launchGemma4A4BCombineRowsF32(
+    try self.kernels.launchMoeCombineRowsF32(
         &self.ctx,
         output_buffer,
         runtime.scratch.dense,

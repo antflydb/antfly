@@ -3835,7 +3835,7 @@ fn recurrentStateProduct(values: []const usize) EstimateError!usize {
 /// Persistent CUDA recurrent histories are page-owned, not shared decoder
 /// workspace. Serial generation and reader cohorts use this same envelope.
 pub fn gptRecurrentBackendStateBytes(backend: kv_pool.BackendKind, config: gpt_mod.Config) EstimateError!usize {
-    if (backend != .cuda or !config.qwen35_device_only_state or !config.isQwen35()) return 0;
+    if (backend != .cuda or !config.recurrent_device_only_state or !config.isQwen35()) return 0;
     const key_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_key_heads, config.qwen35_linear_key_head_dim });
     const value_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_value_heads, config.qwen35_linear_value_head_dim });
     const conv_dim = std.math.add(usize, try recurrentStateProduct(&.{ key_dim, 2 }), value_dim) catch return error.ResourceLimitExceeded;
@@ -6027,7 +6027,7 @@ test "physical memory clamping bounds unspecified unlimited domains" {
 test "LightOnOCR3 automatic CUDA recurrent state has serial admission and rollback" {
     var cfg = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../../models/testdata/lightonocr3/config-4b.json"));
     const host_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
-    cfg.qwen35_device_only_state = true;
+    cfg.recurrent_device_only_state = true;
     const device_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
     const retained = try gptRecurrentBackendStateBytes(.cuda, cfg);
     try std.testing.expect(retained > 0);

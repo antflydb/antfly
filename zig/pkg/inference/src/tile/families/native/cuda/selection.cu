@@ -272,8 +272,11 @@ extern "C" __global__ void antfly_gemma4_mtp_verify_commit_u32(
     result[10] = bonus_token;
     result[11] = invalid_model_output;
 }
-// native-program:entry antfly_gemma4_a4b_topk_rows_f32
-extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
+// native-program:entry antfly_moe_topk_rows_f32
+// Top `top_k` experts of each logits row (up to 1024 experts, ties to the
+// lower id), weighted by the softmax over the selected logits and folded
+// with the optional per-expert scale.
+extern "C" __global__ void antfly_moe_topk_rows_f32(
     unsigned int* route_ids,
     float* route_weights,
     const float* logits,
@@ -285,24 +288,29 @@ extern "C" __global__ void antfly_gemma4_a4b_topk_rows_f32(
 ) {
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
-    if (row >= rows || num_experts == 0u || num_experts > 128u ||
+    if (row >= rows || num_experts == 0u || num_experts > 1024u ||
         top_k == 0u || top_k > 8u || top_k > num_experts || blockDim.x != 128u) return;
     __shared__ float values[128];
     __shared__ unsigned int ids[128];
     __shared__ unsigned int selected_ids[8];
     __shared__ float selected_logits[8];
-    const bool valid = tid < num_experts;
-    values[tid] = valid ? __fmul_rn(logits[(size_t)row * num_experts + tid], logit_scale) : -3.402823466e+38f;
-    ids[tid] = valid ? tid : 0xffffffffu;
-    __syncthreads();
 
     for (unsigned int slot = 0u; slot < top_k; ++slot) {
-        bool already_selected = false;
-        for (unsigned int prior = 0u; prior < slot; ++prior) already_selected |= selected_ids[prior] == tid;
-        float candidate = valid && !already_selected ?
-            __fmul_rn(logits[(size_t)row * num_experts + tid], logit_scale) : -3.402823466e+38f;
+        // Each thread's best unselected expert among tid, tid + 128, ...
+        float candidate = -3.402823466e+38f;
+        unsigned int candidate_id = 0xffffffffu;
+        for (unsigned int expert = tid; expert < num_experts; expert += 128u) {
+            bool already_selected = false;
+            for (unsigned int prior = 0u; prior < slot; ++prior) already_selected |= selected_ids[prior] == expert;
+            if (already_selected) continue;
+            const float value = __fmul_rn(logits[(size_t)row * num_experts + expert], logit_scale);
+            if (antfly_a4b_route_better(value, expert, candidate, candidate_id)) {
+                candidate = value;
+                candidate_id = expert;
+            }
+        }
         values[tid] = candidate;
-        ids[tid] = valid && !already_selected ? tid : 0xffffffffu;
+        ids[tid] = candidate_id;
         __syncthreads();
         for (unsigned int stride = 64u; stride != 0u; stride >>= 1u) {
             if (tid < stride && antfly_a4b_route_better(values[tid + stride], ids[tid + stride], values[tid], ids[tid])) {

@@ -29,6 +29,7 @@ const gpt_mod = @import("../models/gpt.zig");
 const plan_mod = @import("../plan/root.zig");
 const runtime = @import("../runtime/root.zig");
 const decode_batch = @import("decode_batch.zig");
+const decode_state_runtime = @import("decode_state_runtime.zig");
 const ComputeBackend = ops.ComputeBackend;
 
 /// Above this many rows a step takes the backend's batched attention.
@@ -39,8 +40,13 @@ pub const PlannedBatch = struct {
     cb: ComputeBackend,
     plan: *plan_mod.PlanCompute,
     caches: std.AutoHashMapUnmanaged(Key, *gpt_arch.PlainKvCache) = .empty,
+    /// Steps run; with plan stats requested they are logged every 64, since
+    /// a server's batch lives until shutdown.
+    steps: u64 = 0,
 
-    const Key = struct { manager: usize, sequence: runtime.kv.manager.SequenceId };
+    /// A decode state's process-unique identity: manager addresses and
+    /// sequence ids recur across requests.
+    const Key = u64;
 
     pub fn create(allocator: std.mem.Allocator, cb: ComputeBackend) !*PlannedBatch {
         const self = try allocator.create(PlannedBatch);
@@ -79,7 +85,7 @@ pub const PlannedBatch = struct {
 
     fn cacheFor(self: *PlannedBatch, config: *const gpt_mod.Config, state: anytype) !*gpt_arch.PlainKvCache {
         const manager = state.kv_manager.?;
-        const key: Key = .{ .manager = @intFromPtr(manager), .sequence = state.sequence_id.? };
+        const key: Key = decode_state_runtime.batchIdentity(state);
         if (self.caches.get(key)) |cache| return cache;
         const cache = try self.allocator.create(gpt_arch.PlainKvCache);
         errdefer self.allocator.destroy(cache);
@@ -108,15 +114,58 @@ pub const PlannedBatch = struct {
         for (stale[0..count]) |key| if (self.caches.fetchRemove(key)) |removed| self.dropCache(removed.value);
     }
 
+    /// Sorts `perm` (initially identity) by each row's sequence's stable
+    /// batch identity. The scheduler's round-robin leader rotates which
+    /// sequence is `items[0]` from step to step, so without this a batch of
+    /// the same sequences still hands the plan a call sequence whose row
+    /// order keeps changing: every recorded op over `plain_kv_batch` reads
+    /// as a fresh, never-seen call, the plan never replays
+    /// (`guided_forwards` stays 0) and every step pays a full record
+    /// instead of the cheap guided path single-row decode gets. Sorting by
+    /// identity gives the same set of sequences the same row every step.
+    fn sortRowsByIdentity(items: []const decode_batch.Item, perm: []usize) void {
+        for (perm, 0..) |*p, i| p.* = i;
+        const Context = struct {
+            items: []const decode_batch.Item,
+            fn less(self: @This(), a: usize, b: usize) bool {
+                return decode_state_runtime.batchIdentity(self.items[a].state) < decode_state_runtime.batchIdentity(self.items[b].state);
+            }
+        };
+        std.mem.sort(usize, perm, Context{ .items = items }, Context.less);
+    }
+
+    /// Row `perm[row]` of `items` became row `row` of `rows_out`; undo that
+    /// so the result keeps the caller's item order. A stable (unpermuted)
+    /// step returns `rows` unchanged, with no extra allocation or copy.
+    fn unpermuteRows(allocator: std.mem.Allocator, rows: []f32, perm: []const usize) ![]f32 {
+        var identity = true;
+        for (perm, 0..) |orig, row| if (orig != row) {
+            identity = false;
+            break;
+        };
+        if (identity) return rows;
+        const width = rows.len / perm.len;
+        const result = try allocator.alloc(f32, rows.len);
+        errdefer allocator.free(result);
+        for (perm, 0..) |orig, row| @memcpy(result[orig * width ..][0..width], rows[row * width ..][0..width]);
+        allocator.free(rows);
+        return result;
+    }
+
     /// The logits of each item's newest token, one row per item.
     pub fn forward(self: *PlannedBatch, allocator: std.mem.Allocator, config: *const gpt_mod.Config, items: []const decode_batch.Item, ids: []const i64) ![]f32 {
         if (ids.len != items.len) return error.InvalidBatchDecodeState;
+        var perm: [max_rows]usize = undefined;
+        sortRowsByIdentity(items, perm[0..items.len]);
         var caches: [max_rows]*gpt_arch.PlainKvCache = undefined;
         var positions: [max_rows]usize = undefined;
-        for (items, 0..) |item, row| {
+        var sorted_ids: [max_rows]i64 = undefined;
+        for (perm[0..items.len], 0..) |orig, row| {
+            const item = items[orig];
             caches[row] = try self.cacheFor(config, item.state);
             positions[row] = item.total_sequence_len - 1;
             caches[row].positions = positions[row];
+            sorted_ids[row] = ids[orig];
         }
         self.prune(caches[0..items.len]);
         const views: []const *const gpt_arch.PlainKvCache = @ptrCast(caches[0..items.len]);
@@ -126,13 +175,18 @@ pub const PlannedBatch = struct {
         while (true) : (attempt += 1) {
             self.plan.beginDynamic(plan_mod.key("gpt-plain-batch", &.{items.len}), positions[0..items.len]);
             const failure: anyerror = blk: {
-                const out = gpt_arch.forward(&backend, allocator, config.*, ids, items.len, 1, &ctx) catch |err| break :blk err;
+                const out = gpt_arch.forward(&backend, allocator, config.*, sorted_ids[0..items.len], items.len, 1, &ctx) catch |err| break :blk err;
                 self.plan.end() catch |err| {
                     allocator.free(out);
                     break :blk err;
                 };
                 for (caches[0..items.len], positions[0..items.len]) |cache, position| cache.positions = position + 1;
-                return out;
+                self.steps += 1;
+                if (self.steps % 64 == 0 and plan_mod.stats_requested()) plan_mod.logStats(self.plan);
+                return unpermuteRows(allocator, out, perm[0..items.len]) catch |err| {
+                    allocator.free(out);
+                    return err;
+                };
             };
             self.plan.abandon();
             if (self.plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
@@ -141,3 +195,70 @@ pub const PlannedBatch = struct {
         }
     }
 };
+
+const NativeDecodeState = @import("decode_state_runtime.zig").NativeDecodeState;
+
+fn testItem(state: *NativeDecodeState, total_sequence_len: usize) decode_batch.Item {
+    return .{
+        .state = state,
+        .total_sequence_len = total_sequence_len,
+        .query_sequence_len = 1,
+        .kv_sequence_len = total_sequence_len,
+        .kv_position_offset = 0,
+        .attention_mode = .full_recompute,
+    };
+}
+
+test "PlannedBatch row order survives the scheduler's round-robin leader rotation" {
+    const a = std.testing.allocator;
+    var states: [4]NativeDecodeState = undefined;
+    for (&states) |*state| state.* = NativeDecodeState.initContiguous(a);
+    defer for (&states) |*state| state.deinit();
+
+    // Step 1: the scheduler's leader (items[0]) is sequence 0.
+    const step1 = [_]decode_batch.Item{
+        testItem(&states[0], 10),
+        testItem(&states[1], 10),
+        testItem(&states[2], 10),
+        testItem(&states[3], 10),
+    };
+    var perm1: [4]usize = undefined;
+    PlannedBatch.sortRowsByIdentity(&step1, &perm1);
+
+    // Step 2: round-robin moved the leader to sequence 1, so the same four
+    // sequences now arrive in a different `items` order. The chosen rows
+    // must still land each state in the same slot as step 1, or the plan
+    // sees a new call sequence every step and never replays.
+    const step2 = [_]decode_batch.Item{
+        testItem(&states[1], 11),
+        testItem(&states[2], 11),
+        testItem(&states[3], 11),
+        testItem(&states[0], 11),
+    };
+    var perm2: [4]usize = undefined;
+    PlannedBatch.sortRowsByIdentity(&step2, &perm2);
+
+    for (0..4) |row| {
+        try std.testing.expectEqual(step1[perm1[row]].state, step2[perm2[row]].state);
+    }
+}
+
+test "PlannedBatch unpermuteRows restores caller order and skips the copy when already stable" {
+    const a = std.testing.allocator;
+
+    // A stable (identity) permutation returns the same buffer, unchanged.
+    const stable = try a.dupe(f32, &.{ 1, 2, 3, 4 });
+    const stable_perm = [_]usize{ 0, 1 };
+    const stable_result = try PlannedBatch.unpermuteRows(a, stable, &stable_perm);
+    try std.testing.expectEqual(stable.ptr, stable_result.ptr);
+    a.free(stable_result);
+
+    // Row `perm[row]` of the caller's items became row `row` of the plan's
+    // output; restoring the caller's order undoes that. A non-identity
+    // permutation frees its input buffer itself and returns a fresh one.
+    const rows = try a.dupe(f32, &.{ 10, 20, 30 });
+    const perm = [_]usize{ 2, 0, 1 };
+    const restored = try PlannedBatch.unpermuteRows(a, rows, &perm);
+    defer a.free(restored);
+    try std.testing.expectEqualSlices(f32, &.{ 20, 30, 10 }, restored);
+}

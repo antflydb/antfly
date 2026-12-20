@@ -466,6 +466,19 @@ pub const PlanCompute = struct {
     static_keys: std.AutoHashMapUnmanaged(u64, StaticKey) = .empty,
     /// The call that last kept a segment from being offered for relaunch.
     relaunch_blocked: ?Op = null,
+    /// How many `ANTFLY_INFERENCE_PLAN_STATS=1` diagnostics `segmentStatic`
+    /// has printed for a segment declined before its node loop (no guide,
+    /// an unguided/diverged forward, or too few live nodes): capped so a
+    /// long decode does not flood the log.
+    relaunch_diag_logged: u8 = 0,
+    /// Set by `guard` the instant a guide stops matching, under
+    /// `ANTFLY_INFERENCE_PLAN_STATS=1`; the call site logs the op and args
+    /// and clears it. False (and untouched) whenever that env var is unset,
+    /// so a normal run pays only the one bool check per call.
+    diverge_pending: bool = false,
+    diverge_at: usize = 0,
+    diverge_sig_expected: u64 = 0,
+    diverge_sig_got: u64 = 0,
     /// A frame was declined since `takeFrameDeclined` last asked.
     frame_declined: bool = false,
     /// The call and error behind the last declined frame, for the stats line.
@@ -490,6 +503,12 @@ pub const PlanCompute = struct {
     /// Host slices are the forward's input (`beginDynamic`): they enter
     /// signatures by length.
     host_inputs: bool = false,
+    /// `ANTFLY_INFERENCE_PLAN_STEP_MATCH=any`: any integer operand equal to
+    /// a dynamic scalar takes its slot, declared or not, and each
+    /// undeclared one that did is logged once. A diagnostic for finding the
+    /// operands a new entry must declare; not a supported mode.
+    match_undeclared: bool = false,
+    undeclared_seen: [32]u64 = @splat(0),
     /// Wrapped-backend tensors taken as operands (`adopt_foreign`), by
     /// address; never freed by the plan.
     foreign: std.AutoHashMapUnmanaged(usize, *Handle) = .empty,
@@ -625,6 +644,7 @@ pub const PlanCompute = struct {
     /// happened to equal a dynamic value is recorded again by the next.
     pub fn beginDynamic(self: *PlanCompute, key: u64, dynamic: []const u64) void {
         self.begin(key);
+        self.match_undeclared = stepMatchAny();
         const count = @min(dynamic.len, self.dynamic.len);
         @memcpy(self.dynamic[0..count], dynamic[0..count]);
         self.dynamic_len = @intCast(count);
@@ -636,16 +656,63 @@ pub const PlanCompute = struct {
     /// device (`PlanSegmentRegion.step_ops`) runs every step by relaunching
     /// one recording.
     pub fn beginStep(self: *PlanCompute, key: u64, position: usize, length: usize) void {
-        self.beginDynamic(key, &.{ position, length });
+        self.beginStepShifted(key, position, length, 0);
+    }
+
+    /// A step whose rotary position runs `delta` ahead of its cache row
+    /// (M-RoPE text after an image): that position is a third dynamic.
+    pub fn beginStepShifted(self: *PlanCompute, key: u64, position: usize, length: usize, delta: i64) void {
+        const shifted: i64 = @as(i64, @intCast(position)) + delta;
+        if (delta == 0 or shifted < 0) {
+            self.beginDynamic(key, &.{ position, length });
+        } else self.beginDynamic(key, &.{ position, length, @intCast(shifted) });
         self.step = .{ .position = position, .length = length };
     }
 
-    fn hashScalar(self: *PlanCompute, hasher: *std.hash.Wyhash, value: anytype) void {
+    /// `beginStep` plus extra per-step dynamic scalars a model's calls
+    /// derive from the cache position besides `position` and `length`
+    /// themselves, such as a sliding window's visible start
+    /// (`position -| window`). Each equals a fixed function of `position`
+    /// for the life of the key, so once a call's argument matches one, it
+    /// keeps matching: unlike `position` or `length`, such a derived value
+    /// can equal `position` by coincidence at a low position (0, before a
+    /// window's offset takes hold), which binds the wrong slot on the very
+    /// first recording; the next forward's call then mismatches, is
+    /// re-recorded unguided, and binds the right slot from then on, since
+    /// after that the values no longer coincide. Extra values past the
+    /// dynamic array's remaining room are dropped (and so hashed as plain
+    /// values, which still works as long as they are constant once a step
+    /// stops changing them, e.g. a saturated tap-history count).
+    pub fn beginStepWithExtra(self: *PlanCompute, key: u64, position: usize, length: usize, extra: []const u64) void {
+        var buf: [4]u64 = undefined;
+        buf[0] = position;
+        buf[1] = length;
+        var n: usize = 2;
+        for (extra) |value| {
+            if (n >= buf.len) break;
+            buf[n] = value;
+            n += 1;
+        }
+        self.beginDynamic(key, buf[0..n]);
+        self.step = .{ .position = position, .length = length };
+    }
+
+    /// One plain scalar of a call's signature. Only an operand its entry
+    /// declares as changing per step (`traits.stepOperand`) can stand for
+    /// one of the forward's dynamic scalars; every other scalar is hashed
+    /// by value, however it compares to a step's position or length.
+    fn hashScalar(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, comptime path: []const u8, value: anytype) void {
         const index = self.sig_scalars;
         self.sig_scalars +|= 1;
         if (self.dynamic_len != 0 and comptime @typeInfo(@TypeOf(value)) == .int) {
+            const declared = comptime traits.stepOperand(op, path);
+            if (!declared and !self.match_undeclared) {
+                hashPlain(hasher, value);
+                return;
+            }
             if (std.math.cast(u64, value)) |unsigned| {
                 if (self.dynamicSlot(index, unsigned)) |slot| {
+                    if (!declared) self.noteUndeclared(@tagName(op), path);
                     self.sig_steps = true;
                     if (index < max_slot_scalars) self.sig_slots |= @as(u64, slot + 1) << @intCast(@as(u32, index) * 3);
                     hasher.update(&.{ 0xd7, slot });
@@ -654,6 +721,18 @@ pub const PlanCompute = struct {
             }
         }
         hashPlain(hasher, value);
+    }
+
+    fn noteUndeclared(self: *PlanCompute, comptime op: []const u8, comptime path: []const u8) void {
+        const id = comptime std.hash.Wyhash.hash(0x756e6465636c, op ++ "/" ++ path) | 1;
+        for (&self.undeclared_seen) |*seen| {
+            if (seen.* == id) return;
+            if (seen.* == 0) {
+                seen.* = id;
+                std.log.info("plan: undeclared step operand: op={s} operand={s}", .{ op, path });
+                return;
+            }
+        }
     }
 
     /// The dynamic slot the call's plain scalar `index` stands for. A
@@ -1236,6 +1315,10 @@ pub const PlanCompute = struct {
                     return err;
                 };
                 if (relaunched) return;
+                if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+                    self.relaunch_diag_logged += 1;
+                    std.log.info("plan: static segment at place={x} key={x} did not relaunch; falls to the regular framed path", .{ place, key });
+                }
             }
         }
         const framed = may_frame and self.beginFrame(nodes, &frame);
@@ -1348,13 +1431,24 @@ pub const PlanCompute = struct {
         return !std.mem.eql(u8, value, "0");
     }
 
+    fn relaunchDiagEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+        return std.mem.eql(u8, value, "1");
+    }
+
     /// A guided segment whose calls are the same in every run under its
     /// frame key (`staticKey`). A call that took one of the forward's
     /// dynamic scalars must be one the backend runs from device scalars in
     /// a decode step; uploads, which run before the frame, may take
     /// anything. A rewrite runs the same way each time its calls do.
     fn segmentStatic(self: *PlanCompute, nodes: []*Node) bool {
-        if (self.guide == null or !self.guide_ok or !relaunchEnabled()) return false;
+        if (self.guide == null or !self.guide_ok or !relaunchEnabled()) {
+            if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+                self.relaunch_diag_logged += 1;
+                std.log.info("plan: segment not offered for relaunch: guide={s} guide_ok={} relaunch_enabled={}", .{ if (self.guide == null) "none" else "present", self.guide_ok, relaunchEnabled() });
+            }
+            return false;
+        }
         var live: usize = 0;
         for (nodes) |node| {
             if (node.done) continue;
@@ -1363,6 +1457,10 @@ pub const PlanCompute = struct {
                 return false;
             }
             live += 1;
+        }
+        if (live < 2 and relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+            self.relaunch_diag_logged += 1;
+            std.log.info("plan: segment not offered for relaunch: only {d} live node(s) of {d}", .{ live, nodes.len });
         }
         return live >= 2;
     }
@@ -1388,6 +1486,10 @@ pub const PlanCompute = struct {
         const known = entry.value_ptr;
         if (known.changes > max_static_key_changes) return null;
         if (known.last != key) {
+            if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
+                self.relaunch_diag_logged += 1;
+                std.log.info("plan: static key changed at place={x} change={d} old={x} new={x}", .{ place, known.changes + 1, known.last, key });
+            }
             known.last = key;
             known.changes += 1;
             if (known.changes > max_static_key_changes) {
@@ -1853,7 +1955,12 @@ pub const PlanCompute = struct {
         while (i > 0) {
             i -= 1;
             const node = matched[i] orelse return false;
-            if (node.op != pattern[i].op or node.extra.len != 0 or node.done or node.absorbed) return false;
+            // Only the pattern's output node may carry further results
+            // (`Node.extra`): a rewrite's apply can fill them in alongside
+            // the primary result it returns. An intermediate node's further
+            // results are not tracked by the pattern's read counts below, so
+            // it still may not have any.
+            if (node.op != pattern[i].op or (i != pattern.len - 1 and node.extra.len != 0) or node.done or node.absorbed) return false;
             if (i + 1 != pattern.len and node.rewrite != null) return false;
             for (pattern[i].inputs) |edge| {
                 if (edge.from >= i or edge.operand >= node.inputs.len) return false;
@@ -1928,6 +2035,9 @@ pub const PlanCompute = struct {
         // Never materialized.
         for (intermediates) |node| self.destroyHandle(node.out);
         self.produced(root.out, more);
+        // A rewrite of a multi-output root (e.g. `linearTriple`) fills in
+        // `root.extra` itself, alongside the primary result it returns.
+        for (root.extra) |other| self.produced(other, more);
     }
 
     fn tryFuse(self: *PlanCompute, nodes: []*Node, index: usize) !bool {
@@ -2066,7 +2176,87 @@ pub const PlanCompute = struct {
         if (at < guide.len and guide[at].sig == sig) return guide[at].null_result;
         self.guide_ok = false;
         self.stats.divergences += 1;
+        if (diagEnabled()) {
+            self.diverge_pending = true;
+            self.diverge_at = at;
+            self.diverge_sig_expected = if (at < guide.len) guide[at].sig else 0;
+            self.diverge_sig_got = sig;
+        }
         return null;
+    }
+
+    fn stepMatchAny() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STEP_MATCH") orelse return false;
+        return std.mem.eql(u8, value, "any");
+    }
+
+    /// `ANTFLY_INFERENCE_PLAN_STATS=1` also turns on the divergence dump
+    /// below; mirrors `root.zig`'s `stats_requested` without importing it
+    /// (`root.zig` wraps this module, not the reverse).
+    fn diagEnabled() bool {
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
+        return std.mem.eql(u8, value, "1");
+    }
+
+    /// A fixed, allocation-free line buffer for the divergence dump below;
+    /// this codebase's `std` has no `std.io.fixedBufferStream`.
+    const LineBuf = struct {
+        buf: [512]u8 = undefined,
+        len: usize = 0,
+
+        fn writeAll(self: *LineBuf, s: []const u8) void {
+            const n = @min(s.len, self.buf.len -| self.len);
+            @memcpy(self.buf[self.len..][0..n], s[0..n]);
+            self.len += n;
+        }
+
+        fn print(self: *LineBuf, comptime fmt: []const u8, args: anytype) void {
+            const written = std.fmt.bufPrint(self.buf[self.len..], fmt, args) catch return;
+            self.len += written.len;
+        }
+
+        fn slice(self: *const LineBuf) []const u8 {
+            return self.buf[0..self.len];
+        }
+    };
+
+    /// Diagnostic-only: a human-readable dump of one operand, for the
+    /// divergence log below. Never built unless a guide just diverged.
+    fn describeOperand(self: *PlanCompute, w: *LineBuf, comptime T: type, value: T) void {
+        switch (comptime paramKind(T)) {
+            .tensor => {
+                const handle = self.operandHandle(value) catch {
+                    w.writeAll("?");
+                    return;
+                };
+                w.print("#{d}", .{self.localId(handle)});
+            },
+            .opt_tensor => if (value) |t| describeOperand(self, w, CT, t) else w.writeAll("null"),
+            .tensors => w.print("[{d}t]", .{value.len}),
+            .opt_tensors => w.print("[{d}t]", .{value.len}),
+            .plain => if (comptime isPlainStruct(T)) {
+                w.writeAll("{");
+                inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, 0..) |field_name, field_type, i| {
+                    if (i > 0) w.writeAll(" ");
+                    w.print("{s}=", .{field_name});
+                    describeOperand(self, w, field_type, @field(value, field_name));
+                }
+                w.writeAll("}");
+            } else w.print("{any}", .{value}),
+            .slice => w.print("[{d}]", .{value.len}),
+            .opt_slice => if (value) |s| w.print("[{d}]", .{s.len}) else w.writeAll("null"),
+            .request => {
+                const S = @typeInfo(T).pointer.child;
+                w.writeAll("{");
+                inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types, 0..) |field_name, field_type, i| {
+                    if (i > 0) w.writeAll(" ");
+                    w.print("{s}=", .{field_name});
+                    describeOperand(self, w, field_type, @field(value.*, field_name));
+                }
+                w.writeAll("}");
+            },
+            .passthrough, .hidden => {},
+        }
     }
 
     fn measure(self: *PlanCompute, tensor: CT) u64 {
@@ -2212,6 +2402,14 @@ fn SliceChild(comptime T: type) type {
 /// The helpers below walk one operand: a parameter, or a field of a request.
 const Outcome = enum { declined, answered, mixed };
 
+/// A plain (pointer-free) struct whose own fields can each carry a dynamic
+/// scalar (a decode step's position embedded in a query or range struct
+/// nested inside a request), rather than being hashed as one opaque value.
+/// Enums and other plain leaves stay opaque: only aggregates recurse.
+fn isPlainStruct(comptime T: type) bool {
+    return @typeInfo(T) == .@"struct";
+}
+
 /// `hashOperand` without tensor identities: what a call looks like before
 /// its operands exist.
 fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
@@ -2220,7 +2418,9 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
         .opt_tensor => hasher.update(&.{@intFromBool(value != null)}),
         .tensors => hasher.update(std.mem.asBytes(&value.len)),
         .opt_tensors => for (value) |maybe| hasher.update(&.{@intFromBool(maybe != null)}),
-        .plain => hashPlain(hasher, value),
+        .plain => if (comptime isPlainStruct(T)) {
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| hashShapeOperand(hasher, field_type, @field(value, field_name));
+        } else hashPlain(hasher, value),
         .slice => hashSlice(hasher, value),
         .opt_slice => if (value) |slice| hashSlice(hasher, slice) else hasher.update(&.{0}),
         .request => {
@@ -2230,13 +2430,18 @@ fn hashShapeOperand(hasher: *std.hash.Wyhash, comptime T: type, value: T) void {
     }
 }
 
-fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, value: T) Error!void {
+/// `path` names the operand for `traits.stepOperand`: a request's field
+/// (`start`, or `range.start` inside a nested plain struct), or `#n` for
+/// the entry's nth parameter after the backend pointer.
+fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime op: Op, comptime path: []const u8, comptime T: type, value: T) Error!void {
     switch (comptime paramKind(T)) {
         .tensor => hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(value)))),
         .opt_tensor => if (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
         .tensors => for (value) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))),
         .opt_tensors => for (value) |maybe| if (maybe) |tensor| hasher.update(std.mem.asBytes(&self.localId(try self.operandHandle(tensor)))) else hasher.update(&.{0}),
-        .plain => self.hashScalar(hasher, value),
+        .plain => if (comptime isPlainStruct(T)) {
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, path ++ "." ++ field_name, field_type, @field(value, field_name));
+        } else self.hashScalar(hasher, op, path, value),
         // In a forward with dynamic inputs, host data (a step's token and
         // position ids) is input too: only its length must match.
         .slice => {
@@ -2249,7 +2454,7 @@ fn hashOperand(self: *PlanCompute, hasher: *std.hash.Wyhash, comptime T: type, v
         } else hasher.update(&.{0}),
         .request => {
             const S = @typeInfo(T).pointer.child;
-            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, field_type, @field(value.*, field_name));
+            inline for (@typeInfo(S).@"struct".field_names, @typeInfo(S).@"struct".field_types) |field_name, field_type| try hashOperand(self, hasher, op, field_name, field_type, @field(value.*, field_name));
         },
         .passthrough, .hidden => {},
     }
@@ -2425,9 +2630,10 @@ fn classify(comptime op: Op) Class {
         else => {},
     };
     const R = info.return_type.?;
-    if (deferrable and R == anyerror!void and behavior == .write) return .effect;
+    if (deferrable and (R == anyerror!void or R == anyerror!bool) and behavior == .write) return .effect;
     if (!resultSupported(Payload(R))) return .unsupported;
-    if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and !traits.borrowsOperands(name)) return .lazy;
+    const exempt_view = comptime traits.entry(op).device_view;
+    if (deferrable and (R == anyerror!CT or R == anyerror!?CT or isTensorStruct(Results(R))) and (!traits.borrowsOperands(name) or exempt_view)) return .lazy;
     return .eager;
 }
 
@@ -2784,7 +2990,7 @@ fn Wrapper(comptime op: Op) type {
             self.sig_scalars = 0;
             self.sig_slots = @as(u64, self.dynamic_len) << 60;
             var hasher = std.hash.Wyhash.init(@backingInt(op));
-            inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, P(i), args[i]);
+            inline for (1..info.param_types.len) |i| try hashOperand(self, &hasher, op, std.fmt.comptimePrint("#{d}", .{i}), P(i), args[i]);
             return hasher.final();
         }
 
@@ -2863,7 +3069,14 @@ fn Wrapper(comptime op: Op) type {
             const stored: *const Args = @ptrCast(@alignCast(node.args));
             const call_args = try translate(self, stored);
             const result = try @call(.auto, innerFn(self), call_args);
-            if (comptime Payload(R) == void) return;
+            // An effect node has no tensor result to route. A bool write was
+            // answered `true` when it deferred, so a backend decline here
+            // would be a lost write: the forward diverges instead.
+            if (comptime class == .effect and Payload(R) == bool) {
+                if (!result) return error.PlanDiverged;
+                return;
+            }
+            if (comptime Payload(R) == void or class == .effect) return;
             const value = if (comptime @typeInfo(Payload(R)) == .optional) result orelse {
                 // Synchronous borrowed calls may decline on any invocation.
                 if (comptime op == .segmentAttention or op == .segmentAttentionGrouped) return;
@@ -2944,6 +3157,22 @@ fn Wrapper(comptime op: Op) type {
             break :blk false;
         };
 
+        /// `ANTFLY_INFERENCE_PLAN_STATS=1`: the op and args of the call that
+        /// just broke a guide, with the call-site's index and the recorded
+        /// vs. seen signature hash. Run two forwards and compare this line
+        /// at the same `trace[]` index across them to spot which argument
+        /// changed (a step's position, a cache length, a host-read route).
+        fn logDivergeIfPending(self: *PlanCompute, args: *const Args) void {
+            if (!self.diverge_pending) return;
+            self.diverge_pending = false;
+            var line: PlanCompute.LineBuf = .{};
+            inline for (1..info.param_types.len) |i| {
+                if (i > 1) line.writeAll(", ");
+                PlanCompute.describeOperand(self, &line, P(i), args[i]);
+            }
+            std.log.info("plan: diverged at trace[{d}]: op={s} recorded_sig=0x{x} got_sig=0x{x} args=({s})", .{ self.diverge_at, name, self.diverge_sig_expected, self.diverge_sig_got, line.slice() });
+        }
+
         /// A write into an operand: a node with no result, kept in order and
         /// never dead. Its placeholder result is released once it runs.
         fn effect(self: *PlanCompute, args: *const Args) R {
@@ -2953,6 +3182,7 @@ fn Wrapper(comptime op: Op) type {
             }
             const sig = try signature(self, args);
             _ = self.guard(sig);
+            logDivergeIfPending(self, args);
             const arena = self.arena.allocator();
             const stored = try arena.create(Args);
             stored.* = args.*;
@@ -2972,6 +3202,11 @@ fn Wrapper(comptime op: Op) type {
             self.nodes.appendAssumeCapacity(node);
             for (inputs) |input| input.pending_uses += 1;
             self.stats.nodes += 1;
+            // A write whose signature still answers the host something
+            // (`copyElements`' success flag, unlike `cacheWrite`'s `void`):
+            // deferred like any other effect, so the host sees success now
+            // and the real backend's answer lands only when the node runs.
+            if (comptime Payload(R) == bool) return true;
         }
 
         fn lazy(self: *PlanCompute, args: *const Args) R {
@@ -2981,9 +3216,14 @@ fn Wrapper(comptime op: Op) type {
             }
             const sig = try signature(self, args);
             const nullable = comptime @typeInfo(Payload(R)) == .optional;
-            if (!nullable) _ = self.guard(sig);
+            if (!nullable) {
+                _ = self.guard(sig);
+                logDivergeIfPending(self, args);
+            }
             if (nullable) {
-                const null_result = self.expectNull(sig, shapeKey(args)) orelse return ask(self, args, sig);
+                const predicted = self.expectNull(sig, shapeKey(args));
+                logDivergeIfPending(self, args);
+                const null_result = predicted orelse return ask(self, args, sig);
                 if (null_result) {
                     self.stats.predicted_null += 1;
                     try self.trace.append(self.allocator, .{ .sig = sig, .null_result = true, .slots = self.sig_slots });
@@ -3145,9 +3385,213 @@ fn Wrapper(comptime op: Op) type {
     };
 }
 
+test "row-batched cache-attention classifies the same as its single-row counterpart" {
+    // `cacheAttentionRows`/`cacheAppendAttentionRows` take the same kinds of
+    // operands (tensors, tensor arrays, plain slices of scalars) as
+    // `cacheAttention`/`cacheAppendAttention`, so they must stay `.lazy`
+    // too: a guided batched decode step only stays one segment if these
+    // calls defer like their single-row counterparts rather than forcing an
+    // eager call (which would flush the segment) on every row-batch step.
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAttention));
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAppendAttention));
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAttentionRows));
+    try std.testing.expectEqual(Class.lazy, comptime classify(.cacheAppendAttentionRows));
+}
+
 test "device-only MoE routing records as plan nodes" {
     // Route selection returns its routes as tensors and the routed experts
     // take them as tensors, so a planned step defers both without a readback.
     try std.testing.expectEqual(Class.lazy, comptime classify(.moeSelectRoutesTensor));
     try std.testing.expectEqual(Class.lazy, comptime classify(.moeRoutedExperts));
+}
+
+test "a write op that still answers bool defers like a void write" {
+    // copyElements (Inkling 2's residual-stack bookkeeping, called dozens of
+    // times per decode step) answers `anyerror!bool`, not `anyerror!void`
+    // like cacheWrite. Before widening the write-effect check to accept a
+    // bool payload, its signature fell outside `.effect`'s eligibility and
+    // it classified as `.eager`, ending the plan's segment on every call.
+    try std.testing.expectEqual(Class.effect, comptime classify(.copyElements));
+}
+
+fn testNativePlan(a: std.mem.Allocator) !struct { plan: *PlanCompute, cb: ComputeBackend, store: *@import("../ops/native_compute.zig").WeightStore } {
+    const native = @import("../ops/native_compute.zig");
+    const store = try a.create(native.WeightStore);
+    errdefer a.destroy(store);
+    store.* = .{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    const cb = try @import("../backends/compute_factory.zig").createNative(a, store, null, null, .{ .prepare_native_weight_matrices = false });
+    errdefer cb.deinit();
+    return .{ .plan = try PlanCompute.create(a, cb, .{}), .cb = cb, .store = store };
+}
+
+/// One operand's signature bytes under the forward `plan` has begun, the
+/// way `signature()` resets and hashes each call.
+fn testOperandHash(plan: *PlanCompute, comptime op: Op, comptime path: []const u8, comptime T: type, value: T) !u64 {
+    plan.sig_scalars = 0;
+    plan.sig_slots = @as(u64, plan.dynamic_len) << 60;
+    var hasher = std.hash.Wyhash.init(0);
+    try hashOperand(plan, &hasher, op, path, T, value);
+    return hasher.final();
+}
+
+test "a declared step operand nested in a plain struct takes the step's slot" {
+    // The paged-attention request carries the step's position inside a
+    // nested query struct and its visible range inside another; both are
+    // declared (`traits.stepOperands`), so a plan recorded at one step
+    // guides the next, including a sliding window's start once past it.
+    const a = std.testing.allocator;
+    const t = try testNativePlan(a);
+    defer {
+        t.plan.destroy();
+        t.cb.deinit();
+        t.store.deinitOwned();
+        a.destroy(t.store);
+    }
+    const window: usize = 1024;
+    var query: [2]u64 = undefined;
+    var range: [2]u64 = undefined;
+    for ([_]usize{ 2000, 2050 }, &query, &range) |position, *q, *r| {
+        const start = position -| window;
+        t.plan.beginStepWithExtra(0, position, position + 1, &.{start});
+        q.* = try testOperandHash(t.plan, .pagedRelativeAttention, "attention", ops.PagedRelativeQuery, .{ .rows = 1, .start = @intCast(position), .q_heads = 8, .kv_heads = 2, .relative_extent = 64, .score_scale = 1 });
+        r.* = try testOperandHash(t.plan, .pagedRelativeAttention, "range", ops.PagedKvRange, .{ .first_page = 0, .page_count = 9, .physical_pages = 16, .page_tokens = 256, .visible_start = start, .visible_end = position + 1 });
+    }
+    try std.testing.expectEqual(query[0], query[1]);
+    try std.testing.expectEqual(range[0], range[1]);
+}
+
+test "an undeclared scalar that equals the step's position is hashed by value" {
+    // A layer index, a head count or a row count can equal the cache
+    // position at some step. None is a per-step operand, so none may take
+    // the position's slot: the call would match a guide at that step and
+    // diverge at the next.
+    const a = std.testing.allocator;
+    const t = try testNativePlan(a);
+    defer {
+        t.plan.destroy();
+        t.cb.deinit();
+        t.store.deinitOwned();
+        a.destroy(t.store);
+    }
+    // `rope`'s third parameter is its row count, its seventh the position.
+    t.plan.beginStep(0, 7, 8);
+    const rows_at_7 = try testOperandHash(t.plan, .rope, "#2", usize, 7);
+    const position_at_7 = try testOperandHash(t.plan, .rope, "#7", usize, 7);
+    t.plan.beginStep(0, 9, 10);
+    const rows_at_9 = try testOperandHash(t.plan, .rope, "#2", usize, 7);
+    const position_at_9 = try testOperandHash(t.plan, .rope, "#7", usize, 9);
+    try std.testing.expectEqual(rows_at_7, rows_at_9);
+    try std.testing.expectEqual(position_at_7, position_at_9);
+    try std.testing.expect(rows_at_7 != position_at_7);
+    // A declared operand holding some other value keeps that value.
+    try std.testing.expect(position_at_9 != try testOperandHash(t.plan, .rope, "#7", usize, 4));
+}
+
+test "elementView is exempt from the borrowed-operand check and defers like any device op" {
+    // ElementViewRequest holds a tensor and three scalars, nothing
+    // host-borrowed; its `device_view` trait exempts it from
+    // `borrowsOperands`'s name match on "View" without loosening that
+    // check for anything else.
+    try std.testing.expectEqual(Class.lazy, comptime classify(.elementView));
+}
+
+/// Metal's `fromFloat32Shape` keeps a host array off the device unless
+/// asked, so `elementView` would have nothing to view. The environment
+/// switch is cached per process, so set the backend's own flag.
+fn forceMetalFloat32Upload(cb: ops.ComputeBackend) void {
+    if (comptime !@import("build_options").enable_metal) return;
+    if (cb.kind() != .metal) return;
+    const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    compute.upload_f32_inputs = true;
+}
+
+fn checkElementViewSurvivesParentFree(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+    forceMetalFloat32Upload(cb);
+    const a = std.testing.allocator;
+    const plan = try PlanCompute.create(a, cb, .{});
+    defer plan.destroy();
+    const forward = plan.backend();
+    const forward_key: u64 = 0x454c454d454e5456; // "ELEMENTV", an arbitrary fixed key.
+
+    // First forward: make the parent through the plan itself (a Handle the
+    // plan owns, same as Inkling 2's own plan-local temporaries), view row
+    // 1, free the parent while the view is still the plan's only handle on
+    // that row, then read the view back. The view's node runs deferred at
+    // `plan.end()`, after the free above was only recorded (not yet asked
+    // of the backend) - so the parent's real tensor must still be
+    // materialized when the view's node actually runs.
+    plan.begin(forward_key);
+    const tensor = try forward.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    const view = (try forward.elementView(&.{ .tensor = tensor, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    forward.free(tensor);
+    const first = try forward.toFloat32(view, a);
+    defer a.free(first);
+    forward.free(view);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, first);
+
+    // Second forward, same key and the same host data: `fromFloat32Shape`
+    // hashes its host bytes into the signature (it is genuinely new data
+    // every call, not a dynamic scalar slot), so only a byte-identical
+    // repeat can match the first recording's guide. A guided replay must
+    // answer the same values as the first, unguided, recording did.
+    plan.begin(forward_key);
+    const second_tensor = try forward.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    const second_view = (try forward.elementView(&.{ .tensor = second_tensor, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    forward.free(second_tensor);
+    const second = try forward.toFloat32(second_view, a);
+    defer a.free(second);
+    forward.free(second_view);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, second);
+    try std.testing.expect(plan.stats.guided_forwards >= 1);
+}
+
+// Native has no `elementView` (only Metal and CUDA implement it; see
+// `traits.zig`'s `device_view` comment), so only those two run here.
+
+test "elementView survives its parent being freed within the same plan forward, on Metal" {
+    try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkElementViewSurvivesParentFree);
+}
+
+test "elementView survives its parent being freed within the same plan forward, on CUDA" {
+    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkElementViewSurvivesParentFree);
+}
+
+fn checkElementViewOrdersAroundCopyElements(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+    forceMetalFloat32Upload(cb);
+    const a = std.testing.allocator;
+    const parent = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 2, 4 });
+    defer cb.free(parent);
+    const plan = try PlanCompute.create(a, cb, .{ .adopt_foreign = true });
+    defer plan.destroy();
+    const forward = plan.backend();
+
+    // Both elementView and copyElements are deferred (`.lazy`/`.effect`):
+    // neither is a fusion or rewrite candidate (traits.fusion_rules and
+    // rewrites.zig name neither), so they keep the order they were called
+    // in. Read row 1 before the write, write row 0 from row 1's source
+    // data, then read row 0 - the second read must see the write, not
+    // whatever ran first inside the deferred segment.
+    plan.begin(0x454c454d454e5456);
+    const before_write = (try forward.elementView(&.{ .tensor = parent, .first = 4, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    const before = try forward.toFloat32(before_write, a);
+    defer a.free(before);
+    forward.free(before_write);
+    if (!try forward.copyElements(&.{ .dst = parent, .dst_first = 0, .src = parent, .src_first = 4, .count = 4 })) return error.UnsupportedOperation;
+    const after_write = (try forward.elementView(&.{ .tensor = parent, .first = 0, .rows = 1, .cols = 4 })) orelse return error.UnsupportedOperation;
+    const after = try forward.toFloat32(after_write, a);
+    defer a.free(after);
+    forward.free(after_write);
+    try plan.end();
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, before);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, after);
+}
+
+test "elementView keeps eager order around a copyElements write to the same parent, on Metal" {
+    try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkElementViewOrdersAroundCopyElements);
+}
+
+test "elementView keeps eager order around a copyElements write to the same parent, on CUDA" {
+    try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkElementViewOrdersAroundCopyElements);
 }

@@ -31,7 +31,6 @@ const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
 const ParameterIdentity = metal_compute_mod.ParameterIdentity;
 const a4bConfigAllowsPreparedResidentMoe = metal_compute_mod.a4bConfigAllowsPreparedResidentMoe;
-const a4bExplicitCandidateEnabled = metal_compute_mod.a4bExplicitCandidateEnabled;
 const disableRuntimeElementwise = metal_compute_mod.disableRuntimeElementwise;
 const getenvBool = metal_compute_mod.getenvBool;
 const sameMetalRuntime = metal_compute_mod.sameMetalRuntime;
@@ -322,8 +321,7 @@ pub fn prepareA4bMoeLayer(
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (!metal_compute_mod.residentExpertsFeatureEnabled(
         self,
-        "ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE",
-        "ANTFLY_METAL_DISABLE_A4B_PREPARED_DECODE",
+        "prepared_decode",
     )) return false;
     const config = self.data.a4b_inference orelse return false;
     if (!a4bConfigAllowsPreparedResidentMoe(config)) return false;
@@ -985,10 +983,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
     defer self.retireTemporaryWorkspaceValue(&ffn_region);
     // The scoped concurrent encoder requires sole ownership of the current frame.
     // Pipelined decode can already have the previous frame in flight.
-    const use_a4b_ffn_interleave = a4bExplicitCandidateEnabled(
-        "ANTFLY_METAL_ENABLE_A4B_FFN_INTERLEAVE",
-        "ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE",
-    ) and metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and
+    const use_a4b_ffn_interleave = false and metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and
         !metal_runtime.hasSubmittedFrame(self.provider_impl.raw_decode_runtime);
     var a4b_ffn_scope_active = false;
     defer if (a4b_ffn_scope_active) {
@@ -999,7 +994,7 @@ pub fn finishA4bMoeLayerFromAttentionOutputMt(
         a4b_ffn_scope_active = true;
         if (!self.a4b_ffn_interleave_reported) {
             std.debug.print(
-                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A rollback=ANTFLY_METAL_DISABLE_A4B_FFN_INTERLEAVE\n",
+                "metal_a4b_ffn_interleave: enabled=1 dispatch=concurrent class=A off=ANTFLY_A4B_SCHEDULE_OFF:ffn_interleave\n",
                 .{},
             );
             self.a4b_ffn_interleave_reported = true;

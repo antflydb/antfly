@@ -74,6 +74,15 @@ const SelectionQueryEntry = struct {
     }
 };
 
+var next_batch_identity = std.atomic.Value(u64).init(1);
+
+/// A decode state's process-unique identity, assigned on first use.
+pub fn batchIdentity(state: *const NativeDecodeState) u64 {
+    const mutable = @constCast(state);
+    if (mutable.batch_identity == 0) mutable.batch_identity = next_batch_identity.fetchAdd(1, .monotonic);
+    return mutable.batch_identity;
+}
+
 pub const NativeDecodeState = struct {
     /// Synchronous borrow from this PAGE's primary host admission.
     packed_host_credit: ?@import("packed_host_loan.zig").PageCredit = null,
@@ -106,7 +115,7 @@ pub const NativeDecodeState = struct {
     retired_kv_block_ids: view_metadata.History = .empty,
     moe_runtime: runtime.moe.runtime.MoeRuntime,
     shared_moe_cache: ?*runtime.moe.shared.SharedExpertCache = null,
-    qwen35_linear_cache: ?gpt_arch.Qwen35LinearCache = null,
+    recurrent_state_cache: ?gpt_arch.RecurrentStateCache = null,
     batched_decode_steps: usize = 0,
     /// Largest successfully executed decoder step for this sequence.
     max_native_step_items: usize = 0,
@@ -119,6 +128,9 @@ pub const NativeDecodeState = struct {
     qwen3vl_decode_positions: [3]u32 = .{ 0, 0, 0 },
     qwen3vl_text_only: bool = false,
     selection_capture_enabled: bool = false,
+    /// Process-unique identity for caches that outlive one request (the
+    /// shared planned batch); assigned on first use, never reused.
+    batch_identity: u64 = 0,
     selection_queries: std.ArrayListUnmanaged(SelectionQueryEntry) = .empty,
     selection_protected_spans: []const runtime.kv.selection.ProtectedSpan = &.{},
 
@@ -745,7 +757,7 @@ pub const NativeDecodeState = struct {
     pub fn deinitWithCleanup(self: *NativeDecodeState, current: Cleanup) !void {
         if (current.outside_execution) {
             var typed_cuda_owner = if (self.kv_storage) |storage| if (storage.device_write_hook) |hook| hook.vtable.prepareMutationWithCleanup != null else false else false;
-            if (comptime @import("build_options").enable_cuda) if (self.qwen35_linear_cache) |cache| for (cache.layers) |layer| {
+            if (comptime @import("build_options").enable_cuda) if (self.recurrent_state_cache) |cache| for (cache.layers) |layer| {
                 typed_cuda_owner = typed_cuda_owner or layer.cuda_device.prepare_release_with_cleanup != null;
             };
             if (typed_cuda_owner) {
@@ -764,7 +776,7 @@ pub const NativeDecodeState = struct {
         return self.deinitUsing(current, current);
     }
     fn deinitUsing(self: *NativeDecodeState, kv_current: Cleanup, resource_current: Cleanup) !void {
-        if (self.qwen35_linear_cache) |*cache| try cache.validateCleanup(resource_current);
+        if (self.recurrent_state_cache) |*cache| try cache.validateCleanup(resource_current);
         {
             const lock = self.lockPagedKv();
             defer if (lock) |mutex| mutex.unlock();
@@ -781,9 +793,9 @@ pub const NativeDecodeState = struct {
         }
         // Recurrent quota callbacks on an explicit outside path must not run
         // while this request's KV mutex remains held.
-        if (self.qwen35_linear_cache) |*cache| {
+        if (self.recurrent_state_cache) |*cache| {
             try cache.deinitWithCleanup(resource_current);
-            self.qwen35_linear_cache = null;
+            self.recurrent_state_cache = null;
         }
         // No irreversible host metadata is destroyed until every fallible SDK
         // root has died or transferred its independently funded cache custody.
@@ -800,7 +812,7 @@ pub const NativeDecodeState = struct {
         self.sequence_id = null;
         self.kv_view = null;
         self.kv_compacted = false;
-        self.qwen35_linear_cache = null;
+        self.recurrent_state_cache = null;
         self.dense_ffn_program = null;
         self.deepseek_v4_compressed_cache = null;
         self.kv_storage = null;
@@ -820,7 +832,7 @@ pub const NativeDecodeState = struct {
             }
         }
         self.moe_runtime.deinit();
-        if (self.qwen35_linear_cache) |*cache| cache.deinit();
+        if (self.recurrent_state_cache) |*cache| cache.deinit();
         self.gemma4_layer_spec_cache.deinit(self.allocator);
         if (self.deepseek_v4_compressed_cache) |*cache| cache.deinit();
         self.clearSelectionQueries();
@@ -831,20 +843,20 @@ pub const NativeDecodeState = struct {
         self.sequence_id = null;
         self.kv_view = null;
         self.kv_compacted = false;
-        self.qwen35_linear_cache = null;
+        self.recurrent_state_cache = null;
         self.dense_ffn_program = null;
         self.deepseek_v4_compressed_cache = null;
     }
 
-    pub fn ensureQwen35LinearCache(self: *NativeDecodeState, config: gpt_mod.Config) !void {
+    pub fn ensureRecurrentStateCache(self: *NativeDecodeState, config: gpt_mod.Config) !void {
         if (!config.isQwen35() or !config.qwen35_has_linear_attention) return;
-        if (self.qwen35_linear_cache == null) {
-            self.qwen35_linear_cache = try gpt_arch.Qwen35LinearCache.init(self.allocator, config);
+        if (self.recurrent_state_cache == null) {
+            self.recurrent_state_cache = try gpt_arch.RecurrentStateCache.init(self.allocator, config);
         }
     }
 
-    pub fn resetQwen35LinearCache(self: *NativeDecodeState) void {
-        if (self.qwen35_linear_cache) |*cache| cache.reset();
+    pub fn resetRecurrentStateCache(self: *NativeDecodeState) void {
+        if (self.recurrent_state_cache) |*cache| cache.reset();
     }
 
     /// Prepare a normal full/chunk prefill without publishing a fresh paired
@@ -1263,7 +1275,7 @@ pub const NativeDecodeState = struct {
                 .kv_position_offset = 0,
                 .moe_runtime = &self.moe_runtime,
                 .dense_ffn_program = self.dense_ffn_program,
-                .qwen35_linear_cache = if (self.qwen35_linear_cache) |*cache| cache else null,
+                .recurrent_state_cache = if (self.recurrent_state_cache) |*cache| cache else null,
                 .gemma4_layer_spec_cache = &self.gemma4_layer_spec_cache,
                 .deepseek_v4_compressed_cache = if (self.deepseek_v4_compressed_cache) |*cache| cache else null,
                 .mrope_positions = decode_positions,
@@ -1283,7 +1295,7 @@ pub const NativeDecodeState = struct {
             .kv_storage = self.kv_storage,
             .moe_runtime = &self.moe_runtime,
             .dense_ffn_program = self.dense_ffn_program,
-            .qwen35_linear_cache = if (self.qwen35_linear_cache) |*cache| cache else null,
+            .recurrent_state_cache = if (self.recurrent_state_cache) |*cache| cache else null,
             .gemma4_layer_spec_cache = &self.gemma4_layer_spec_cache,
             .deepseek_v4_compressed_cache = if (self.deepseek_v4_compressed_cache) |*cache| cache else null,
             .mrope_positions = decode_positions,

@@ -37,6 +37,12 @@ pub const Entry = struct {
     } = .ordinary,
     trace: ?[]const u8 = null,
     tensor: ?@import("ml").graph.calls.Instruction = null,
+    /// Exempts an entry `borrowsOperands` would otherwise catch by name
+    /// (its signature holds no host memory the segment arena would need to
+    /// copy; it returns a retained device view, refcounted the same as any
+    /// other tensor). Checked once by name instead of loosening the marker
+    /// list itself.
+    device_view: bool = false,
 };
 
 pub fn entry(comptime op: Op) Entry {
@@ -145,6 +151,16 @@ pub fn entry(comptime op: Op) Entry {
         .concatPrimOp => .{ .trace = "primitiveConcat" },
         .backendTraits => .{ .behavior = .query },
         .cacheWrite => .{ .behavior = .write },
+        .copyElements => .{ .behavior = .write },
+        // `ElementViewRequest` holds a tensor and three scalars, nothing
+        // host-borrowed; Metal and CUDA both answer a device view that
+        // retains its own reference to the parent's backing (metal_tensor's
+        // `ref_count`, cuda_compute's `resident_references`/leases), so a
+        // parent freed later keeps the view's bytes alive and every
+        // existing "is this buffer uniquely owned" check before an in-place
+        // reuse already sees the extra reference and declines to reuse it.
+        .elementView => .{ .device_view = true },
+        .gatedDeltaStep => .{ .behavior = .write },
         .kvCacheWrite => .{ .behavior = .write },
         .residentStage => .{ .behavior = .write },
         .ensureDeviceResident => .{ .behavior = .stateful },
@@ -158,6 +174,47 @@ pub fn entry(comptime op: Op) Entry {
         .addLayerNorm => .{ .behavior = .pure },
         else => .{},
     };
+}
+
+/// The integer operands of an entry that change from one decode step to the
+/// next under one plan key: a cache position, a live length, a window
+/// start. In a forward begun with dynamic scalars (`PlanCompute.beginDynamic`)
+/// only these can stand for one, so a plan recorded at one step guides the
+/// next; every other scalar is part of the call's identity by value. Named
+/// as the request's field (`range.start` inside a nested struct) or `#n` for
+/// the entry's nth parameter after the backend pointer. An entry whose
+/// per-step operand is missing here re-records every step:
+/// `ANTFLY_INFERENCE_PLAN_STEP_MATCH=any` with plan stats on lists them.
+pub fn stepOperands(comptime op: Op) []const []const u8 {
+    return switch (op) {
+        // position_offset
+        .rope => &.{"#7"},
+        .ropeScaled => &.{"#8"},
+        .rmsNormHeadsRope => &.{"#10"},
+        // row
+        .cacheWrite => &.{"#3"},
+        .kvCacheWrite => &.{"#5"},
+        .cacheAppendAttention => &.{"#6"},
+        // length
+        .cacheAttention => &.{"#4"},
+        // A view or copy of a cache's live rows: first row, row count.
+        .sliceRows2D => &.{ "#2", "#3" },
+        .copyRows2D => &.{ "#2", "#4" },
+        // rows_a: the rows already cached
+        .concatRows2D => &.{"#3"},
+        // enc_seq: the live key rows of a cached prefix
+        .crossAttention => &.{"#7"},
+        // The step's cache row and the visible key range; the range's page
+        // fields move once a page, by value.
+        .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end" },
+        .logScaledHeadNorm => &.{"position"},
+        else => &.{},
+    };
+}
+
+pub fn stepOperand(comptime op: Op, comptime path: []const u8) bool {
+    for (stepOperands(op)) |name| if (std.mem.eql(u8, name, path)) return true;
+    return false;
 }
 
 /// These signatures can keep caller memory after return. Never defer a

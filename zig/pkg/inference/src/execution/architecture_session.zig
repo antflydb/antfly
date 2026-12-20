@@ -2988,6 +2988,12 @@ const ArchSession = struct {
     generation_workspace: ?runtime.tier.memory.ReservedGenerationWorkspace = null,
     shared_cache_budget_floor: runtime.tier.cache.Budget = .{},
     backend_data: BackendData,
+    /// One Metal compute shared by cooperative (planned-batch) requests: a
+    /// request-built compute holds the shared provider for its life, so
+    /// concurrent requests borrow this one. The model's step lane serializes
+    /// acquisition, release and every operation on it.
+    cooperative_metal: ?ops.ComputeBackend = null,
+    cooperative_metal_users: usize = 0,
     /// Optional Io for parallel GEMM dispatch via lib/linalg's Io variants.
     /// Set by `attachIo` (called from SessionManager when its `io` field is
     /// non-null).  Threaded through `makeComputeBackend` to NativeCompute
@@ -5302,6 +5308,7 @@ fn acquireComputeBackendForRequest(session: Session, allocator: std.mem.Allocato
     if (session.compute_backend_provider != null) return session.acquireComputeBackend(allocator, options);
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (comptime build_options.enable_metal) try retireIdleCooperativeMetal(self);
     var cb = try makeComputeBackend(self, allocator, options.run_budget);
     cb.session_projector = getSessionProjector(session);
     const scoped_cleanup = options.cleanup.boundary != null or options.cleanup.operation != null or options.cleanup.outside_execution;
@@ -7394,6 +7401,40 @@ pub fn getCoordinatedCudaComputeBackend(session: Session, budget: *runtime.tier.
     } else return error.CudaNotEnabled;
 }
 
+/// The cooperative requests' shared Metal compute. Callers hold the model's
+/// step lane and pair this with `releaseCoordinatedMetalComputeBackend`.
+pub fn getCoordinatedMetalComputeBackend(session: Session) !ops.ComputeBackend {
+    if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+    if (session.vtable != &arch_vtable) return error.NotArchSession;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.backend_type != .metal) return error.MetalNotEnabled;
+    if (self.cooperative_metal == null) self.cooperative_metal = try makeMetalHostedComputeBackend(self, self.allocator, null);
+    const compute: *metal_compute_mod.MetalCompute = @ptrCast(@alignCast(self.cooperative_metal.?.ptr));
+    var cb = compute.computeBackend();
+    cb.session_projector = getSessionProjector(session);
+    try @import("../backends/compute_factory.zig").beginRequest(session, &cb);
+    self.cooperative_metal_users += 1;
+    return cb;
+}
+
+/// The shared compute outlives its requests (building one costs seconds of
+/// weight preparation); an ordinary request retires it while idle.
+pub fn releaseCoordinatedMetalComputeBackend(session: Session) void {
+    if (comptime !build_options.enable_metal) return;
+    if (session.vtable != &arch_vtable) return;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.cooperative_metal_users != 0) self.cooperative_metal_users -= 1;
+}
+
+/// A request-built compute needs the shared provider the cooperative compute
+/// holds: retire it when no cooperative request uses it.
+fn retireIdleCooperativeMetal(self: *ArchSession) !void {
+    if (self.cooperative_metal == null) return;
+    if (self.cooperative_metal_users != 0) return error.QueueFull;
+    self.cooperative_metal.?.deinit();
+    self.cooperative_metal = null;
+}
+
 pub fn getGenericEncoderArchConfig(session: Session) !GenericEncoderArchConfig {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -8791,7 +8832,7 @@ fn eagerHostRecurrentLayout(raw: *anyopaque) !?@import("recurrent_state_admissio
     const self: *ArchSession = @ptrCast(@alignCast(raw));
     if (self.backend_type != .cuda or self.arch_config != .gpt or self.task != .generic) return null;
     const cfg = self.arch_config.gpt;
-    if (!cfg.isQwen35() or !cfg.qwen35_has_linear_attention or !cfg.qwen35_device_only_state or cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or cfg.qwen35_linear_conv_kernel_dim != 4) return null;
+    if (!cfg.isQwen35() or !cfg.qwen35_has_linear_attention or !cfg.recurrent_device_only_state or cfg.qwen35_linear_key_head_dim != 128 or cfg.qwen35_linear_value_head_dim != 128 or cfg.qwen35_linear_conv_kernel_dim != 4) return null;
     const layout = @import("recurrent_state_admission.zig").Layout{ .key_heads = @intCast(cfg.qwen35_linear_num_key_heads), .value_heads = @intCast(cfg.qwen35_linear_num_value_heads) };
     _ = try layout.bytes();
     return layout;
@@ -11017,6 +11058,8 @@ fn cudaCloseRequiresOwnerEmpty(lifetime: *const Session.ModelLifetime, current: 
 
 fn archCloseWithCleanup(ptr: *anyopaque, current: @import("cleanup_context.zig").Context) void {
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
+    if (self.cooperative_metal) |*owned| owned.deinit();
+    self.cooperative_metal = null;
     if (self.backend_type == .metal) {
         if (comptime build_options.enable_metal)
             metal_compute_mod.validateSharedNativeProviderWorkspaceRetirement(gpuBackendData(self), current) catch platform.inference_process_supervisor.restartWorker();

@@ -88,6 +88,9 @@ pub fn idleChunkCeiling(
     {
         return @min(ceiling, 512);
     }
+    // Resident A4B on Metal: chunks within the grouped device routes (896
+    // rows); a 2048-row chunk selects its routes on the host instead.
+    if (backend == .metal and @import("../architectures/gemma4_runtime.zig").hasQualifiedA4bDecoder(config)) return @min(ceiling, 896);
     return ceiling;
 }
 
@@ -1419,8 +1422,8 @@ pub const Runtime = struct {
     pub fn resetRecurrentPrompt(self: *Runtime) !void {
         const config = self.forward.context.gpt_config.*;
         if (config.isQwen35() and self.state.isPaged()) {
-            try self.state.ensureQwen35LinearCache(config);
-            self.state.resetQwen35LinearCache();
+            try self.state.ensureRecurrentStateCache(config);
+            self.state.resetRecurrentStateCache();
         }
     }
 

@@ -60,6 +60,10 @@ pub const LazyTensorRef = struct {
     quantized: bool = false,
     packed_expert_index: ?u32 = null,
     packed_expert_count: u32 = 0,
+    /// With `packed_expert_index`: load that expert as a standalone 2D
+    /// quantized tensor (its own contiguous bytes, no packed view), for a
+    /// backend whose linears take only plain matrices.
+    expert_slice: bool = false,
     fused_gate_up: bool = false,
     /// For fused gate+up tensors: 0 = first half (w1/gate), 1 = second half (w3/up).
     fused_gate_up_index: u8 = 0,
@@ -791,7 +795,7 @@ pub const GgufStore = struct {
         if (self.mmap_region) |*region| region.preserveFileCacheOnDeinit();
     }
 
-    fn rawData(self: *const GgufStore) []const u8 {
+    pub fn rawData(self: *const GgufStore) []const u8 {
         if (self.owned_bytes) |owned| return owned;
         return self.mmap_region.?.data;
     }
@@ -1065,6 +1069,28 @@ fn ggufGetPackedExpertQuantizedStorage(
     const byte_len: usize = @intCast(byte_len_u64);
     const data_off: usize = @intCast(tensor.data_offset);
     const raw_bytes = self.rawData()[data_off .. data_off + byte_len];
+
+    // An outermost expert axis keeps each expert's rows contiguous.
+    if (tensor_ref.expert_slice and expert_axis == 0 and full_shape.len == 3 and !tensor_ref.fused_gate_up) {
+        const experts: usize = @intCast(full_shape[0]);
+        const expert_bytes = byte_len / experts;
+        const shape = try self.allocator.alloc(i64, 2);
+        errdefer self.allocator.free(shape);
+        shape[0] = full_shape[1];
+        shape[1] = full_shape[2];
+        self.allocator.free(full_shape);
+        const start = @as(usize, expert_index) * expert_bytes;
+        return weight_source_mod.QuantizedStorage{
+            .tensor_type = tensor.tensor_type,
+            .raw_bytes = @constCast(raw_bytes[start..][0..expert_bytes]),
+            .shape = shape,
+            .source_name = try self.allocator.dupe(u8, source_name),
+            .raw_owned = false,
+            .raw_mmap_backed = self.mmap_region != null,
+            .raw_mmap_source_bytes = if (self.mmap_region != null) self.rawData() else null,
+            .allocator = self.allocator,
+        };
+    }
 
     // For fused gate+up tensors, set row_offset so w1 (gate) uses the first
     // half of the out_dim axis and w3 (up) uses the second half.

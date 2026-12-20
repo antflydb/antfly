@@ -28,7 +28,7 @@ const metal_compute_mod = @import("../../../metal_compute.zig");
 const MetalCompute = metal_compute_mod.MetalCompute;
 const CT = metal_compute_mod.CT;
 const MetalTensor = metal_compute_mod.MetalTensor;
-const Qwen35LinearState = metal_compute_mod.Qwen35LinearState;
+const MetalRecurrentState = metal_compute_mod.MetalRecurrentState;
 const getenvBool = metal_compute_mod.getenvBool;
 const testMetalWeightStoreInit = metal_compute_mod.testMetalWeightStoreInit;
 const Buf = MetalCompute.Buf;
@@ -92,7 +92,7 @@ pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled
 /// The reader admits eight MiB backend and one MiB host scratch per page
 /// before enabling this plan. Slots alias model-owned immutable weights;
 /// only small adjusted norm vectors and fifteen activation carriers persist.
-pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype, hidden: CT, states: []const *Qwen35LinearState, layer: usize, source: anytype) !?CT {
+pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype, hidden: CT, states: []const *MetalRecurrentState, layer: usize, source: anytype) !?CT {
     if (!cb.isDirect(.metal) or states.len == 0 or states.len > 64 or layer >= 32 or
         !lightOnPreparedConfigEligible(config)) return null;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -211,7 +211,7 @@ pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype
 /// Warm decode pages share projection matrices and one temporary workspace.
 /// Their histories remain page-owned. Decline before recording or changing
 /// any state when a page is cold or a required resident buffer is missing.
-pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *Qwen35LinearState, request: anytype) !?CT {
+pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *MetalRecurrentState, request: anytype) !?CT {
     if (!cb.isDirect(.metal)) return null;
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (states.len < 2 or states.len > lightOnRecurrentGroupRows(cb) or

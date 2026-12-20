@@ -54,16 +54,33 @@ pub fn fastPathFor(resident: bool) bool {
     );
 }
 
-pub fn featureFor(
-    resident: bool,
-    comptime enable_name: [*:0]const u8,
-    comptime disable_name: [*:0]const u8,
-) bool {
-    return featureForValues(
-        fastPathFor(resident),
-        cachedEnvBool(enable_name),
-        cachedEnvBool(disable_name),
-    );
+/// A named property of the resident expert schedule: on for the model with
+/// every expert resident, unless `ANTFLY_A4B_SCHEDULE_OFF` (a comma-separated
+/// list, read once) names it. The Metal C runtime reads the same list.
+pub fn featureFor(resident: bool, comptime property: []const u8) bool {
+    return fastPathFor(resident) and !scheduleOff(property);
+}
+
+pub fn scheduleOff(comptime property: []const u8) bool {
+    const Cache = struct {
+        var value: ?bool = null;
+    };
+    if (Cache.value) |value| return value;
+    const value = listNames(platform.env.getenv("ANTFLY_A4B_SCHEDULE_OFF") orelse "", property);
+    Cache.value = value;
+    return value;
+}
+
+fn listNames(list: []const u8, property: []const u8) bool {
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |name| if (std.mem.eql(u8, std.mem.trim(u8, name, " "), property)) return true;
+    return false;
+}
+
+test "schedule-off list matches whole property names" {
+    try std.testing.expect(listNames("fused_gate_up,shared_ffn_fusion", "shared_ffn_fusion"));
+    try std.testing.expect(!listNames("fused_gate_up_x", "fused_gate_up"));
+    try std.testing.expect(!listNames("", "fused_gate_up"));
 }
 
 test "A4B high-memory feature flags preserve disable precedence" {

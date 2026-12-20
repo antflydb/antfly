@@ -903,11 +903,11 @@ envelope fails model load instead of selecting host MoE execution.
 The default CUDA A4B load policy is full residency loaded through a bounded
 pinned-host pipeline; an explicit A4B budget flag is unnecessary for the
 qualified model, although the global backend/combined budgets must still
-admit the allocation. `--a4b-load-strategy legacy` is the rollback to the
+admit the allocation. `ANTFLY_A4B_LOAD_STRATEGY=legacy` is the rollback to the
 prior loader. `pipeline` fails closed on pinned-staging/worker/host-allocation
 problems, while `auto` falls back to `legacy` only in those same cases.
 
-`--a4b-prepared-pack` controls whether an offline-built balanced expert pack
+`ANTFLY_A4B_PREPARED_PACK` (auto, off, required) controls whether an offline-built balanced expert pack
 (`antfly-inference-dev a4b-pack`) is used instead of the canonical GGUF. The
 default `auto` policy uses `$MODEL/a4b-cuda-pack-v2` when present; an absent
 pack uses the canonical GGUF normally, and a stale, malformed, or
@@ -919,7 +919,7 @@ per-shard SHA-256 digests for offline verification.
 
 For rolling workers, clean checkpoint pages remain in the reclaimable kernel
 page cache after a successful full-residency upload. Use
-`--a4b-drop-host-cache-after-load` when host-memory pressure matters more
+`ANTFLY_A4B_DROP_HOST_CACHE_AFTER_LOAD=1` when host-memory pressure matters more
 than replacement-worker admission. Server `startup_strategy: "prefetch"` can
 warm the canonical GGUF or an installed prepared pack without creating a CUDA
 session; this is an operator-controlled cache-warming mechanism, not a

@@ -1,5 +1,18 @@
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """onnxruntime reference for the native TransNet V2 parity test.
 
 Builds the synthetic three-shot window used by `native_transnetv2.zig`
@@ -26,7 +39,11 @@ def frames(n=100, cuts=(30, 64)):
         for y in range(27):
             for x in range(48):
                 v = (x * (3 + s) + y * (5 - s) + t * 2) & 63
-                out[t, y, x] = (min(255, br + v), min(255, bg + (v >> 1)), min(255, bb + ((x + y + s * 7) & 31)))
+                out[t, y, x] = (
+                    min(255, br + v),
+                    min(255, bg + (v >> 1)),
+                    min(255, bb + ((x + y + s * 7) & 31)),
+                )
     return out
 
 

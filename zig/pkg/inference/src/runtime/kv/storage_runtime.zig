@@ -1105,6 +1105,13 @@ pub const KvStorageRuntime = struct {
         }
     }
 
+    /// Logical page `index` of a sequence: appended pages, then its reserved
+    /// tail pages in the order they will be appended.
+    fn sequenceBlock(state: *const SequenceState, index: usize) block.KvBlockId {
+        const appended = state.block_table.blocks.items;
+        return if (index < appended.len) appended[index] else state.reserved_tail_blocks.items[index - appended.len];
+    }
+
     pub fn writeLayerKvSuffix(
         self: *KvStorageRuntime,
         sequence_id: SequenceId,
@@ -1123,7 +1130,11 @@ pub const KvStorageRuntime = struct {
         const actual_value_width = v_rows.len / suffix_token_count;
         if (k_rows.len != suffix_token_count * actual_key_width or v_rows.len != suffix_token_count * actual_value_width) return error.InvalidKvShape;
         if (actual_key_width > key_width or actual_value_width > value_width) return error.InvalidKvShape;
-        if (total_token_count > sequence_state.block_table.tokenCount(self.storage.config.page_size_tokens)) return error.KvCapacityTooSmall;
+        // A run-ahead step writes rows the sequence reserved but has not yet
+        // appended, as the device write path does.
+        const page_tokens: usize = self.storage.config.page_size_tokens;
+        const reserved_tokens = (sequence_state.block_table.blocks.items.len + sequence_state.reserved_tail_blocks.items.len) * page_tokens;
+        if (total_token_count > @max(sequence_state.block_table.tokenCount(self.storage.config.page_size_tokens), reserved_tokens)) return error.KvCapacityTooSmall;
 
         const start_token = total_token_count - suffix_token_count;
         try self.ensureWritableRange(sequence_state, start_token, suffix_token_count);
@@ -1132,7 +1143,7 @@ pub const KvStorageRuntime = struct {
                 const token_idx = start_token + suffix_idx;
                 const block_idx = token_idx / self.storage.config.page_size_tokens;
                 const token_offset = token_idx % self.storage.config.page_size_tokens;
-                const block_id = sequence_state.block_table.blocks.items[block_idx];
+                const block_id = sequenceBlock(sequence_state, block_idx);
                 const key_start = suffix_idx * key_width;
                 const value_start = suffix_idx * value_width;
                 try self.storage.writeToken(block_id, layer_index, token_offset, k_rows[key_start .. key_start + key_width], v_rows[value_start .. value_start + value_width]);
@@ -1150,7 +1161,7 @@ pub const KvStorageRuntime = struct {
                 const token_idx = start_token + suffix_idx;
                 const block_idx = token_idx / self.storage.config.page_size_tokens;
                 const token_offset = token_idx % self.storage.config.page_size_tokens;
-                const block_id = sequence_state.block_table.blocks.items[block_idx];
+                const block_id = sequenceBlock(sequence_state, block_idx);
                 const key_start = suffix_idx * actual_key_width;
                 const value_start = suffix_idx * actual_value_width;
                 @memcpy(k_padded[0..actual_key_width], k_rows[key_start .. key_start + actual_key_width]);
@@ -1417,6 +1428,34 @@ test "storage runtime reserves future token capacity without advancing token cou
 
     const logical_blocks_after_append = try runtime.logicalBlocksWithReservations(sequence_id);
     try std.testing.expectEqual(@as(usize, 3), logical_blocks_after_append.len);
+}
+
+test "storage runtime writes a run-ahead row into reserved pages before it is appended" {
+    const allocator = std.testing.allocator;
+    var runtime = try KvStorageRuntime.init(allocator, .{
+        .backend = .native,
+        .dtype = .f32,
+        .page_size_tokens = 4,
+        .num_layers_packed = 1,
+        .num_kv_heads = 1,
+        .head_dim = 4,
+    });
+    defer runtime.deinit();
+
+    const sequence_id = try runtime.attachSequence(runtime.poolId());
+    // Four rows fill the first page; the run-ahead row 4 lands in a reserved
+    // page and row 3 in the appended page.
+    try runtime.appendTokens(sequence_id, 4);
+    try runtime.reserveTokenCapacity(sequence_id, 8);
+    const row = [_]f32{ 1, 2, 3, 4 };
+    try runtime.writeLayerKvSuffix(sequence_id, 0, 5, 1, &row, &row);
+    try std.testing.expectEqual(@as(?usize, 4), runtime.tokenCount(sequence_id));
+    try std.testing.expectError(error.KvCapacityTooSmall, runtime.writeLayerKvSuffix(sequence_id, 0, 9, 1, &row, &row));
+    try runtime.appendTokens(sequence_id, 1);
+    const gathered = try runtime.gatherLayerKv(allocator, sequence_id, 0, 5);
+    defer allocator.free(gathered.k);
+    defer allocator.free(gathered.v);
+    try std.testing.expectEqualSlices(f32, &row, gathered.k[gathered.k.len - 4 ..]);
 }
 
 test "storage runtime can attach sequence with retained blocks" {

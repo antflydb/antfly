@@ -272,6 +272,7 @@ extern fn antfly_metal_provider_linear_q6_k_bias_gelu(
     output: [*c]f32,
 ) c_int;
 extern fn antfly_metal_decode_runtime_create() ?*RawMetalDecodeRuntime;
+extern fn antfly_metal_decode_runtime_set_resident_experts(runtime: ?*RawMetalDecodeRuntime, enabled: bool) void;
 extern fn antfly_metal_decode_runtime_destroy(runtime: ?*RawMetalDecodeRuntime) void;
 extern fn antfly_metal_decode_runtime_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 extern fn antfly_metal_decode_runtime_begin_frame(runtime: ?*RawMetalDecodeRuntime) c_int;
@@ -2280,6 +2281,7 @@ fn runSplitGqaConcreteVariantChecks(
     variant: SplitGqaVariant,
 ) !void {
     const runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
+    antfly_metal_decode_runtime_set_resident_experts(runtime, true);
     defer antfly_metal_decode_runtime_destroy(runtime);
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.MetalRuntimeUnavailable;
     for (split_gqa_checks) |check| {
@@ -2297,7 +2299,6 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
     const swa_variant_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT";
     const global_variant_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT";
     const min_kv_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV";
-    const a4b_enable_env = "ANTFLY_METAL_ENABLE_A4B_DECODE_GQA_SPLIT";
     const old_enable = if (std.c.getenv(enable_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer if (old_enable) |value| allocator.free(value);
     const old_disable = if (std.c.getenv(disable_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
@@ -2308,8 +2309,6 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
     defer if (old_global_variant) |value| allocator.free(value);
     const old_min_kv = if (std.c.getenv(min_kv_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
     defer if (old_min_kv) |value| allocator.free(value);
-    const old_a4b_enable = if (std.c.getenv(a4b_enable_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_a4b_enable) |value| allocator.free(value);
     defer if (old_enable) |value| {
         _ = setenv(enable_env, value.ptr, 1);
     } else {
@@ -2335,15 +2334,9 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
     } else {
         _ = unsetenv(min_kv_env);
     };
-    defer if (old_a4b_enable) |value| {
-        _ = setenv(a4b_enable_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(a4b_enable_env);
-    };
 
     try runSplitGqaPolicyProbeChecks();
-    if (setenv(enable_env, "1", 1) != 0 or unsetenv(disable_env) != 0 or
-        setenv(a4b_enable_env, "1", 1) != 0) return error.MetalRuntimeUnavailable;
+    if (setenv(enable_env, "1", 1) != 0 or unsetenv(disable_env) != 0) return error.MetalRuntimeUnavailable;
     for (split_gqa_concrete_variants) |variant| {
         const env_value = splitGqaVariantEnvValue(variant);
         if (setenv(swa_variant_env, env_value, 1) != 0 or
@@ -2357,6 +2350,7 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
         setenv(global_variant_env, "auto", 1) != 0) return error.MetalRuntimeUnavailable;
     {
         const invalid_override_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
+        antfly_metal_decode_runtime_set_resident_experts(invalid_override_runtime, true);
         defer antfly_metal_decode_runtime_destroy(invalid_override_runtime);
         if (antfly_metal_decode_runtime_ready(invalid_override_runtime) == 0) return error.MetalRuntimeUnavailable;
         const before = try splitGqaScheduleSnapshot(invalid_override_runtime);
@@ -2396,6 +2390,7 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
     for ([_][*:0]const u8{ "-1", "0", "not-a-kv-floor" }) |invalid_min_kv| {
         if (setenv(min_kv_env, invalid_min_kv, 1) != 0) return error.MetalRuntimeUnavailable;
         const invalid_min_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
+        antfly_metal_decode_runtime_set_resident_experts(invalid_min_runtime, true);
         defer antfly_metal_decode_runtime_destroy(invalid_min_runtime);
         if (antfly_metal_decode_runtime_ready(invalid_min_runtime) == 0) return error.MetalRuntimeUnavailable;
         const result = try runSplitGqaCheck(
@@ -2418,6 +2413,7 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
     }
     {
         const short_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
+        antfly_metal_decode_runtime_set_resident_experts(short_runtime, true);
         defer antfly_metal_decode_runtime_destroy(short_runtime);
         if (antfly_metal_decode_runtime_ready(short_runtime) == 0) return error.MetalRuntimeUnavailable;
         for (split_gqa_short_checks) |check| {
@@ -2430,8 +2426,7 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
     }
 
     if (unsetenv(enable_env) != 0 or unsetenv(disable_env) != 0 or
-        unsetenv(swa_variant_env) != 0 or unsetenv(global_variant_env) != 0 or unsetenv(min_kv_env) != 0 or
-        unsetenv(a4b_enable_env) != 0)
+        unsetenv(swa_variant_env) != 0 or unsetenv(global_variant_env) != 0 or unsetenv(min_kv_env) != 0)
     {
         return error.MetalRuntimeUnavailable;
     }

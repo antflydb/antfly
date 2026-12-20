@@ -25,6 +25,12 @@ pub const entries = [_]row_gemv.RowGemv{
     .{ .name = "antfly_q4_0_row_gemv_rows2", .format = .q4_0 },
     .{ .name = "antfly_q4_0_row_gemv_rows4", .format = .q4_0, .rows = 4 },
     .{ .name = "antfly_q4_k_pair_row_gemv_rows2", .format = .q4_k, .pair = true },
+    .{ .name = "antfly_q4_k_routed_row_gemv_rows2", .format = .q4_k, .routed = true },
+    .{ .name = "antfly_q6_k_routed_row_gemv_rows2", .format = .q6_k, .routed = true },
+    .{ .name = "antfly_q4_k_routed_shared_row_gemv_rows2", .format = .q4_k, .routed = true, .shared_input = true },
+    .{ .name = "antfly_q6_k_routed_shared_row_gemv_rows2", .format = .q6_k, .routed = true, .shared_input = true },
+    .{ .name = "antfly_q4_0_routed_row_gemv_rows2", .format = .q4_0, .routed = true },
+    .{ .name = "antfly_q4_0_routed_shared_row_gemv_rows2", .format = .q4_0, .routed = true, .shared_input = true },
 };
 
 pub const source_0 = program.metal(row_gemv.renderFamily(&entries, .metal));

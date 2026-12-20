@@ -255,6 +255,13 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
+import sys as _sys
+from pathlib import Path as _Path
+
+_sys.path.insert(0, str(_Path(__file__).resolve().parent))
+import a4b_env  # noqa: E402
+
+
 def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -2153,6 +2160,7 @@ def _run_invocation(
         )
     )
     log_path = root / f"{invocation['label']}.log"
+    command, environment = a4b_env.split(command, environment)
     with log_path.open("w") as log_file:
         completed = subprocess.run(
             command,

@@ -330,10 +330,22 @@ test {
     _ = @import("native_math.zig");
     _ = @import("decode_attention.zig");
     _ = @import("row_gemv.zig");
+    _ = @import("kquant_q8_1_gemv.zig");
+    _ = @import("route_select.zig");
+    _ = @import("q8_1_quantize.zig");
+    _ = @import("quant_matmul.zig");
+    _ = @import("prefill_attention.zig");
     _ = @import("qkv_heads.zig");
     _ = @import("routed_gemv.zig");
     _ = @import("q4_q8_projection.zig");
     _ = @import("q6_q8_head.zig");
+    _ = @import("gated_delta_step.zig");
+    _ = @import("head_norm.zig");
+    _ = @import("causal_conv.zig");
+    _ = @import("decode_attention_online.zig");
+    _ = @import("block_scaled.zig");
+    _ = @import("residual.zig");
+    _ = @import("rms_q8_1.zig");
 }
 
 test "normalization profiles preserve affine association, explicit FMA and algorithm ownership" {

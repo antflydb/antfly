@@ -102,6 +102,14 @@ pub const metal_executor = if (build_options.enable_metal) @import("metal_execut
     pub fn supportsSession(_: backends.Session) bool {
         return false;
     }
+
+    pub fn servesFamily(_: gpt_mod.ModelFamily) bool {
+        return false;
+    }
+
+    pub fn liveExecutorServes(_: backends.Session) bool {
+        return false;
+    }
     pub fn prewarmSharedDecoderRuntime(
         _: std.mem.Allocator,
         _: backends.Session,

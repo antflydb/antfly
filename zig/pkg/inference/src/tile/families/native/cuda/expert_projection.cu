@@ -142,8 +142,8 @@ extern "C" __global__ void antfly_gemma4_a4b_q4_0_down_rows_q8_1_f32_compact(ANT
         warp
     );
 }
-// native-program:entry antfly_gemma4_a4b_combine_rows_f32
-extern "C" __global__ void antfly_gemma4_a4b_combine_rows_f32(
+// native-program:entry antfly_moe_combine_rows_f32
+extern "C" __global__ void antfly_moe_combine_rows_f32(
     float* dst,
     const float* expert_output,
     const float* route_weights,
