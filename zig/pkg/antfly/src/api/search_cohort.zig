@@ -1045,6 +1045,15 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     const versioned = for (readers) |entry| {
         if (entry.proof.visibility_window != null) break true;
     } else false;
+    // Legacy routes acquire overlapping fences. While the install is
+    // rolling across ranges, only a subset can report logical windows.
+    // Neither a physical witness nor a partial intersection is valid.
+    // Drop the whole cohort before waiting. Once metadata binds a lineage,
+    // Proof.check rejects a missing window as a broken proof instead.
+    if (versioned and opts.required_lineage == null) {
+        for (readers) |entry| if (entry.proof.visibility_window == null)
+            return error.GenerationTransitionActive;
+    }
     var selected = if (versioned) try commonInstant(alloc, readers, opts) else null;
     const domain = sequenceDomain(opts, readers);
     if (opts.minimums.len != 0 and (domain == null or !std.meta.eql(domain, opts.floor_domain)))
@@ -1611,12 +1620,19 @@ test "retained read client search cohort selects a cold logical cut across unrel
     // logical cut across an unresolved prepare or a missing owner proof.
     for (0..2) |i| {
         state = .{ .windows = original, .omit_window = i, .fault = .stale };
-        try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
+        try std.testing.expectError(error.GenerationTransitionActive, state.run(a));
         try std.testing.expectEqual(0, state.pinned);
         try std.testing.expectEqual(0, state.held);
         state = .{ .windows = original, .omit_window = i };
-        try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
+        try std.testing.expectError(error.GenerationTransitionActive, state.run(a));
         try std.testing.expectEqual(0, state.pinned);
+        try std.testing.expectEqual(0, state.held);
+        state = .{ .windows = original, .omit_window = i, .independent = true };
+        var bound = Fixture.options;
+        bound.required_lineage = original.?[0].lineage;
+        try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, bound));
+        try std.testing.expectEqual(0, state.pinned);
+        try std.testing.expectEqual(0, state.held);
         state = .{ .windows = original };
         state.windows.?[i].since = @splat(0);
         state.windows.?[i].upper = @splat(0);

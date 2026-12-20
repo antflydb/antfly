@@ -3878,7 +3878,12 @@ pub const ProvisionedTableReadSource = struct {
                         .fence, .pin, .validate => true,
                         else => false,
                     }));
-                if (!displaced and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) return err;
+                const installing = err == error.GenerationTransitionActive and prepared.statement_timeline == null and turn.phase == .visibility;
+                if (!displaced and !installing and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) {
+                    if (err == error.CatalogGenerationChanged) std.log.debug("statement admission generation changed phase={s} timeline={} shards={d}", .{ @tagName(turn.phase), prepared.statement_timeline != null, prepared.group_ids.len });
+                    return err;
+                }
+                if (installing and (last_retry == null or last_retry.? != error.GenerationTransitionActive)) std.log.debug("statement admission awaiting range timeline installation shards={d}", .{prepared.group_ids.len});
                 // Failed capture has unwound every owner. Drop structural
                 // admission before waiting so the next attempt can align
                 // replay and revalidate the pinned topology independently.
