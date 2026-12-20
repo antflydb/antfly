@@ -50,7 +50,7 @@ func CopyStableSnapshotFile(srcPath, destPath string, replace bool) (*StableSnap
 // crash durability could not be confirmed; inspect it and do not retry
 // automatically.
 func Restore(path string, backup []byte, opts RestoreOptions) error {
-	if len(backup) == 0 || (opts.Storage == StorageLite && !strings.HasSuffix(path, ".aflite")) {
+	if len(backup) == 0 || !validRestorePath(path, opts.Storage) {
 		return InvalidArgument
 	}
 	return restoreBackupBytes(path, backup, opts)
@@ -63,8 +63,12 @@ func Restore(path string, backup []byte, opts RestoreOptions) error {
 // means the source filesystem lacks required advisory locking; copy the
 // archive to a supported local filesystem.
 func RestoreFile(path, backupPath string, opts RestoreOptions) error {
-	if !strings.HasSuffix(backupPath, ".afb") || (opts.Storage == StorageLite && !strings.HasSuffix(path, ".aflite")) {
+	if strings.IndexByte(backupPath, 0) >= 0 || !strings.HasSuffix(backupPath, ".afb") || !validRestorePath(path, opts.Storage) {
 		return InvalidArgument
 	}
 	return restoreBackupFile(path, backupPath, opts)
+}
+
+func validRestorePath(path string, storage Storage) bool {
+	return path != "" && strings.IndexByte(path, 0) < 0 && (storage != StorageLite || strings.HasSuffix(path, ".aflite"))
 }

@@ -522,6 +522,13 @@ def _restore_c_options(storage: Storage) -> _ffi.AntflyOpenOptions:
     return c_opts
 
 
+def _restore_path(path: str | os.PathLike[str], suffix: bytes) -> bytes:
+    encoded = _ffi.path_to_bytes(path)
+    if not encoded or b"\0" in encoded or not encoded.endswith(suffix):
+        raise errors.InvalidArgumentError()
+    return encoded
+
+
 def restore(
     path: str | os.PathLike[str],
     backup: bytes,
@@ -534,14 +541,15 @@ def restore(
     kind; `storage` selects the destination kind (the default, Storage.LITE,
     still requires a `.aflite` path client-side; Storage.DIRECTORY has no
     suffix requirement)."""
-    if not backup or (storage == Storage.LITE and not str(path).endswith(".aflite")):
+    destination = _restore_path(path, b".aflite" if storage == Storage.LITE else b"")
+    if not backup:
         raise errors.InvalidArgumentError()
     lib = _ffi.get_lib()
     c_opts = _restore_c_options(storage)
     sl = _ffi.borrow_slice(bytes(backup))
     out = _ffi.AntflyBuffer()
     code = lib.antfly_restore_backup_json(
-        _ffi.path_to_bytes(path), _ctypes.byref(c_opts), sl, _ctypes.c_bool(replace), _ctypes.byref(out)
+        destination, _ctypes.byref(c_opts), sl, _ctypes.c_bool(replace), _ctypes.byref(out)
     )
     errors.raise_for_code(code)
     _ffi.take_buffer(out)
@@ -558,15 +566,15 @@ def restore_file(
     archive file with bounded memory use. `storage` selects the destination
     kind (the default, Storage.LITE, still requires a `.aflite` path
     client-side; Storage.DIRECTORY has no suffix requirement)."""
-    if not str(backup_path).endswith(".afb") or (storage == Storage.LITE and not str(path).endswith(".aflite")):
-        raise errors.InvalidArgumentError()
+    destination = _restore_path(path, b".aflite" if storage == Storage.LITE else b"")
+    source = _restore_path(backup_path, b".afb")
     lib = _ffi.get_lib()
     c_opts = _restore_c_options(storage)
     out = _ffi.AntflyBuffer()
     code = lib.antfly_restore_backup_file_json(
-        _ffi.path_to_bytes(path),
+        destination,
         _ctypes.byref(c_opts),
-        _ffi.path_to_bytes(backup_path),
+        source,
         _ctypes.c_bool(replace),
         _ctypes.byref(out),
     )

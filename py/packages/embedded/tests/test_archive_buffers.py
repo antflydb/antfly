@@ -131,3 +131,14 @@ def test_legacy_plain_file_fallback(require_native, tmp_path, monkeypatch):
         path = tmp_path / "fallback.afb"
         source.backup_to_file(path)
         assert path.read_bytes() == source.backup()
+
+
+def test_restore_validates_native_paths_before_opening(monkeypatch):
+    monkeypatch.setattr(_ffi, "get_lib", lambda: pytest.fail("unexpected native call"))
+    with pytest.raises(af.InvalidArgumentError):
+        af.restore_file("target.aflite", "input.afb\0other.afb")
+    for storage in (af.Storage.LITE, af.Storage.DIRECTORY):
+        with pytest.raises(af.InvalidArgumentError):
+            af.restore_file("target.aflite\0other.aflite", "input.afb", storage=storage)
+        with pytest.raises(af.InvalidArgumentError):
+            af.restore("target.aflite\0other.aflite", b"data", storage=storage)

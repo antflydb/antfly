@@ -28,7 +28,7 @@ import { join } from "node:path";
 import koffi from "koffi";
 import { expect, it, vi } from "vitest";
 import { createWithOptions, openWithOptions } from "../src/database.js";
-import { restore } from "../src/files.js";
+import { restore, restoreFile } from "../src/files.js";
 import { withArchive } from "../src/marshal.js";
 import { loadNative } from "../src/native.js";
 import { OpenMode, Storage } from "../src/types.js";
@@ -179,6 +179,18 @@ describeWithLibrary("encrypted Lite storage", () => {
         await source.backupToFile(file, selected);
         await expect(source.backupToFile(file, { tables: ["missing"] })).rejects.toThrow();
         await expect(source.backupToFile(`${file}\0suffix.afb`)).rejects.toThrow();
+        const restored = join(dir, "recovered.aflite");
+        await expect(restoreFile(restored, `${file}\0suffix.afb`)).rejects.toThrow();
+        await expect(restoreFile(`${restored}\0suffix.aflite`, file)).rejects.toThrow();
+        await expect(restore(`${restored}\0suffix.aflite`, readFileSync(file))).rejects.toThrow();
+        await restoreFile(restored, file);
+        const reader = await openWithOptions(restored, { mode: OpenMode.Readonly });
+        try {
+          expect(await reader.lookup("default-key")).toEqual({ n: 1 });
+          expect(await reader.listTables()).not.toContain("private");
+        } finally {
+          await reader.close();
+        }
         const blocked = join(dir, "blocked.afb");
         mkdirSync(blocked);
         await expect(source.backupToFile(blocked, selected)).rejects.toThrow();

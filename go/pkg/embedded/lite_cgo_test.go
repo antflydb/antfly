@@ -2923,7 +2923,17 @@ func TestPortableArchiveBuffers(t *testing.T) {
 	if err := db.BackupToFile(file + "\x00suffix.afb"); err == nil {
 		t.Fatal("accepted embedded NUL in backup path")
 	}
-	if err := RestoreFile(filepath.Join(dir, "file.aflite"), file, RestoreOptions{}); err != nil {
+	target := filepath.Join(dir, "file.aflite")
+	if err := RestoreFile(target, file+"\x00suffix.afb", RestoreOptions{}); err != InvalidArgument {
+		t.Fatalf("restore source with NUL: %v", err)
+	}
+	if err := RestoreFile(target+"\x00suffix.aflite", file, RestoreOptions{}); err != InvalidArgument {
+		t.Fatalf("restore destination with NUL: %v", err)
+	}
+	if err := Restore(target+"\x00suffix.aflite", []byte{1}, RestoreOptions{}); err != InvalidArgument {
+		t.Fatalf("memory restore destination with NUL: %v", err)
+	}
+	if err := RestoreFile(target, file, RestoreOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, scoped := range []bool{false, true} {

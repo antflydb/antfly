@@ -295,6 +295,24 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(portable.metadata().unwrap().permissions().mode() & 0o077, 0);
         }
+        let restored = dir.join("portable-copy.aflite");
+        let opts = antfly_embedded::RestoreOptions::default();
+        assert!(
+            antfly_embedded::restore_file(&restored, dir.join("portable.afb\0suffix.afb"), &opts)
+                .is_err()
+        );
+        assert!(
+            antfly_embedded::restore_file(
+                dir.join("portable-copy.aflite\0suffix.aflite"),
+                &portable,
+                &opts
+            )
+            .is_err()
+        );
+        antfly_embedded::restore_file(&restored, &portable, &opts).unwrap();
+        let reopened = Database::open(&restored, &OpenOptions::new()).unwrap();
+        assert!(reopened.lookup_json("record").is_ok());
+        drop(reopened);
         let from_file = Database::create(dir.join("file.aflite"), &keyed).unwrap();
         from_file
             .import_backup(std::fs::read(portable).unwrap())
