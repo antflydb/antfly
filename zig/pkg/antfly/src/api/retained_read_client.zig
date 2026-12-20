@@ -600,12 +600,17 @@ pub const Client = struct {
     }
     fn captureSnapshotWithGraphs(ptr: *anyopaque, alloc: std.mem.Allocator, indexes: []const []const u8) !@import("antfly_local_sources").storage_statement_read_fence.Snapshot {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        var response = try self.call(.{ .operation = .snapshot, .graph_indexes = indexes, .schema_version = self.schema_version, .token = self.token, .connection = self.connection, .lease_ms = rpc.max_lease_ms });
+        try self.fence_cancellation.check();
+        var response = try self.callWithCancellation(.{ .operation = .snapshot, .graph_indexes = indexes, .schema_version = self.schema_version, .token = self.token, .connection = self.connection, .lease_ms = rpc.max_lease_ms }, self.fence_cancellation);
         defer response.deinit(self.alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
         const token = parsed.value.token orelse return error.InvalidRetainedReadResponse;
         errdefer self.releaseRemote(.{ .operation = .close, .schema_version = self.schema_version, .token = token });
+        // A successful late reply owns a new handle even after cancellation.
+        // Install cleanup before checking the signal. Never retain that
+        // request-scoped signal on the reusable snapshot.
+        try self.fence_cancellation.check();
         const snapshot = try alloc.create(Client);
         errdefer alloc.destroy(snapshot);
         const uri = try alloc.dupe(u8, self.uri);
@@ -1015,7 +1020,7 @@ fn consumerTests() type {
                     var parsed = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
                     defer parsed.deinit();
                     switch (parsed.value.operation) {
-                        .open_snapshot => {
+                        .snapshot, .open_snapshot => {
                             self.opens += 1;
                             const cancellation = request.cancellation orelse return error.MissingCancellation;
                             if (self.cancel) {
@@ -1055,6 +1060,26 @@ fn consumerTests() type {
             };
             const a = std.testing.allocator;
             const route = metadata.CatalogRouteFence{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } };
+            // Exercise the fence-to-snapshot fork before the cursor cases.
+            // The remote returns a token despite observing cancellation.
+            {
+                var fixture: Fixture = .{ .cancel = true };
+                {
+                    const executor = http.RequestExecutor{ .ptr = &fixture, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } };
+                    const client = try Client.create(a, executor, "http://peer", "rows", route, 5, null);
+                    defer Client.close(client);
+                    fixture.client = client;
+                    client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+                    client.fence_cancellation = .fromAtomic(&fixture.signal);
+                    try std.testing.expectError(error.Canceled, Client.captureSnapshot(client, a));
+                    try std.testing.expectError(error.Canceled, Client.captureSnapshotWithGraphs(client, a, &.{"links"}));
+                    try std.testing.expectEqual(1, fixture.opens);
+                    try std.testing.expectEqual(1, fixture.cursor_closes);
+                    try std.testing.expectEqual(0, fixture.snapshot_closes);
+                }
+                try std.testing.expectEqual(1, fixture.snapshot_closes);
+                try std.testing.expectEqual(1, fixture.cursor_closes);
+            }
             for ([_]bool{ false, true }) |cancel| {
                 var fixture: Fixture = .{ .cancel = cancel };
                 {

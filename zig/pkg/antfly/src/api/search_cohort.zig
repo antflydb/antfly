@@ -568,7 +568,8 @@ test "retained read client search cohort queues busy captures until release or c
 
 pub const Companion = struct {
     ptr: *anyopaque,
-    capture: *const fn (*anyopaque) anyerror!void,
+    fence_count: usize = 0,
+    capture: *const fn (*anyopaque, *FenceBatch) anyerror!void,
 };
 
 pub const Options = struct {
@@ -857,6 +858,21 @@ pub fn acquireRouted(comptime Pin: type, alloc: std.mem.Allocator, participants:
     return acquireChecked(Pin, alloc, participants, opts);
 }
 
+/// One cleanup order and one remote timeout budget across all relations.
+pub const FenceBatch = struct {
+    slots: []Fence,
+    held: usize = 0,
+
+    pub fn append(self: *@This(), fence: Fence) void {
+        self.slots[self.held] = fence;
+        self.held += 1;
+    }
+
+    pub fn release(self: *@This()) void {
+        releaseFences(self.slots, &self.held);
+    }
+};
+
 fn releaseFences(fences: []Fence, held: *usize) void {
     // Never hold a local apply fence across a remote cleanup RPC.
     const count = held.*;
@@ -976,15 +992,17 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         }
     } else {
         // Physical positions and independent table clocks require an overlapping cut.
-        const fences = try alloc.alloc(Fence, participants.len);
-        defer alloc.free(fences);
-        var held: usize = 0;
-        defer releaseFences(fences, &held);
+        const extra = if (opts.companion) |secondary| secondary.fence_count else 0;
+        const slots = try alloc.alloc(Fence, participants.len + extra);
+        defer alloc.free(slots);
+        var batch = FenceBatch{ .slots = slots };
+        defer batch.release();
+        const fences = slots[0..participants.len];
         for (participants, fences) |part, *fence| {
             try opts.check();
             if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
             fence.* = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
-            held += 1;
+            batch.held += 1;
         }
         for (participants, fences, readers) |part, fence, *entry| {
             try opts.check();
@@ -1001,7 +1019,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
             try opts.check();
             for (readers) |entry| if (entry.proof.read_revision != entry.proof.target_revision)
                 return error.IndexRebuilding;
-            try secondary.capture(secondary.ptr);
+            try secondary.capture(secondary.ptr, &batch);
         }
         for (participants, fences) |part, fence| {
             try opts.check();
@@ -1015,7 +1033,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
                 .identity = try entry.proof.fencedIdentity(),
             };
         }
-        releaseFences(fences, &held);
+        batch.release();
     }
     // Replay, durable proof lookup and query execution are independent.
     if (opts.capture_turn) |turn| {
@@ -2282,12 +2300,25 @@ test "retained read client search cohort join forks inside overlap and unwinds f
         state: *Fixture,
         calls: usize = 0,
         reject: bool,
-        fn fork(ptr: *anyopaque) !void {
+        closes: usize = 0,
+        blocked_local: bool = false,
+        cleanup_ms: u32 = 0,
+
+        fn validate(_: *anyopaque) !void {}
+
+        fn close(ptr: *anyopaque) void {
+            const p: *@This() = @ptrCast(@alignCast(ptr));
+            p.closes += 1;
+            p.blocked_local = p.state.held != 0;
+        }
+
+        fn fork(ptr: *anyopaque, batch: *FenceBatch) !void {
             const p: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(p.state.width, p.state.held);
             try std.testing.expectEqual(p.state.width, p.state.pinned);
             try std.testing.expectEqual(0, p.state.validated);
             p.calls += 1;
+            batch.append(.{ .ptr = ptr, .remote = true, .cleanup_timeout_ms = &p.cleanup_ms, .validate_fn = validate, .release_fn = close });
             if (p.reject) return error.Backpressured;
         }
     };
@@ -2300,7 +2331,7 @@ test "retained read client search cohort join forks inside overlap and unwinds f
         var second = Fixture.Owner{ .state = &state, .id = 4 };
         const parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
         var opts = Fixture.options;
-        opts.companion = .{ .ptr = &probe, .capture = Probe.fork };
+        opts.companion = .{ .ptr = &probe, .fence_count = 1, .capture = Probe.fork };
         const result = acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
         switch (scenario) {
             0 => {
@@ -2316,5 +2347,8 @@ test "retained read client search cohort join forks inside overlap and unwinds f
         try std.testing.expectEqual(@as(usize, if (scenario == 2) 0 else 1), probe.calls);
         try std.testing.expectEqual(0, state.held);
         try std.testing.expectEqual(0, state.pinned);
+        try std.testing.expectEqual(probe.calls, probe.closes);
+        try std.testing.expect(!probe.blocked_local);
+        if (probe.calls != 0) try std.testing.expect(probe.cleanup_ms > 0 and probe.cleanup_ms <= 100);
     }
 }

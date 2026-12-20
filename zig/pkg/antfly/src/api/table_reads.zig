@@ -4824,7 +4824,14 @@ pub const ProvisionedTableReadSource = struct {
         }
     };
 
-    const SnapshotParticipant = struct { cut: usize, group: usize, route: table_router.GroupRoute };
+    const SnapshotParticipant = struct {
+        cut: usize,
+        group: usize,
+        route: table_router.GroupRoute,
+        // The participant array is finalized before capture. Its slots stay
+        // stable through validation of both sides and are reused on retry.
+        fence: @import("antfly_local_sources").api_table_read_source.StatementReadFence = undefined,
+    };
 
     const JoinedAcquisition = struct {
         const sc = @import("search_cohort.zig");
@@ -4840,16 +4847,15 @@ pub const ProvisionedTableReadSource = struct {
         const Capture = struct {
             source: *ProvisionedTableReadSource,
             alloc: std.mem.Allocator,
-            temp: std.mem.Allocator,
             cuts: []BoundTableReadSource.CoordinatedStatementSnapshot,
-            routes: []const SnapshotParticipant,
+            routes: []SnapshotParticipant,
             opts: db_mod.types.ScanOptions,
             joined: *JoinedAcquisition,
 
-            fn fork(raw: *anyopaque) !void {
+            fn fork(raw: *anyopaque, batch: *sc.FenceBatch) !void {
                 const c: *@This() = @ptrCast(@alignCast(raw));
                 const separate = c.cuts.len - @as(usize, @intFromBool(c.joined.shared));
-                if (separate != 0 and !try c.source.tryCaptureSnapshotCohort(c.alloc, c.temp, c.cuts[0..separate], c.routes, c.opts))
+                if (separate != 0 and !try c.source.tryCaptureSnapshotCohort(c.alloc, c.cuts[0..separate], c.routes, c.opts, batch))
                     return error.Backpressured;
                 if (!c.joined.shared) return;
                 // Self joins fork the exact already-held primary fences.
@@ -4861,6 +4867,7 @@ pub const ProvisionedTableReadSource = struct {
                 errdefer c.alloc.free(snapshots);
                 var initialized: usize = 0;
                 errdefer for (snapshots[0..initialized]) |snap| snap.deinit();
+                errdefer batch.release();
                 for (groups, snapshots, 0..) |*group, *dst, i| {
                     try checkQueryDeadline(group.request.*);
                     const route = group.catalog_fence;
@@ -4873,19 +4880,28 @@ pub const ProvisionedTableReadSource = struct {
         };
     };
 
-    fn tryCaptureSnapshotCohort(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, temporary: std.mem.Allocator, cuts: []BoundTableReadSource.CoordinatedStatementSnapshot, participants: []const SnapshotParticipant, opts: db_mod.types.ScanOptions) !bool {
+    fn tryCaptureSnapshotCohort(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, cuts: []BoundTableReadSource.CoordinatedStatementSnapshot, participants: []SnapshotParticipant, opts: db_mod.types.ScanOptions, batch: *JoinedAcquisition.sc.FenceBatch) !bool {
         const Fence = @import("antfly_local_sources").api_table_read_source.StatementReadFence;
-        const fences = try temporary.alloc(Fence, participants.len);
-        defer temporary.free(fences);
-        var held: usize = 0;
-        defer for (fences[0..held]) |fence| fence.deinit();
+        const Adapter = struct {
+            fn validate(raw: *anyopaque) !void {
+                const slot: *Fence = @ptrCast(@alignCast(raw));
+                try slot.validate();
+            }
+            fn release(raw: *anyopaque) void {
+                const slot: *Fence = @ptrCast(@alignCast(raw));
+                slot.deinit();
+            }
+        };
         var published = false;
         defer if (!published) for (cuts) |*cut| {
             for (cut.snapshots) |snapshot| snapshot.deinit();
             alloc.free(cut.snapshots);
             cut.snapshots = &.{};
         };
-        for (participants) |participant| {
+        defer if (!published) batch.release();
+        for (participants) |*participant| {
+            const slot = &participant.fence;
+            if (opts.cancellation) |token| try token.check();
             const cut = &cuts[participant.cut];
             const group = cut.prepared.group_ids[participant.group];
             const route_fence = cut.prepared.fenceAt(participant.group, opts.execution_deadline_ns, opts.cancellation);
@@ -4896,8 +4912,15 @@ pub const ProvisionedTableReadSource = struct {
                 if (err == error.ReadUnavailable) return false;
                 return err;
             }) orelse return false;
-            fences[held] = fence;
-            held += 1;
+            slot.* = fence;
+            const remote_owner = participant.route == .remote;
+            batch.append(.{
+                .ptr = slot,
+                .remote = remote_owner,
+                .cleanup_timeout_ms = if (remote_owner) @import("retained_read_client.zig").Client.fenceCleanupTimeout(fence) else null,
+                .validate_fn = Adapter.validate,
+                .release_fn = Adapter.release,
+            });
         }
         var fence_index: usize = 0;
         for (cuts) |*cut| {
@@ -4907,11 +4930,14 @@ pub const ProvisionedTableReadSource = struct {
                 for (snapshots[0..captured]) |snapshot| snapshot.deinit();
                 alloc.free(snapshots);
             }
+            errdefer batch.release();
             for (snapshots) |*snapshot| {
-                snapshot.* = fences[fence_index].captureSnapshotWithGraphs(alloc, cut.graph_indexes) catch |err| {
+                if (opts.cancellation) |token| try token.check();
+                snapshot.* = participants[fence_index].fence.captureSnapshotWithGraphs(alloc, cut.graph_indexes) catch |err| {
                     // Returning false is success in Zig error-unwinding terms.
                     // Release the partially forked vector explicitly first.
                     if (err == error.ReadUnavailable) {
+                        batch.release();
                         for (snapshots[0..captured]) |prior| prior.deinit();
                         alloc.free(snapshots);
                         return false;
@@ -4923,7 +4949,7 @@ pub const ProvisionedTableReadSource = struct {
             }
             cut.snapshots = snapshots;
         }
-        for (fences) |fence| fence.validate() catch |err| {
+        for (participants) |*participant| participant.fence.validate() catch |err| {
             if (err == error.ReadUnavailable) return false;
             return err;
         };
@@ -5003,9 +5029,9 @@ pub const ProvisionedTableReadSource = struct {
             }
         }
         if (joined) |join| {
-            var capture = JoinedAcquisition.Capture{ .source = self, .alloc = alloc, .temp = temp, .cuts = cuts, .routes = participants.items, .opts = opts, .joined = join };
+            var capture = JoinedAcquisition.Capture{ .source = self, .alloc = alloc, .cuts = cuts, .routes = participants.items, .opts = opts, .joined = join };
             var options = join.options;
-            options.companion = .{ .ptr = &capture, .capture = JoinedAcquisition.Capture.fork };
+            options.companion = .{ .ptr = &capture, .fence_count = participants.items.len, .capture = JoinedAcquisition.Capture.fork };
             options.replay_budget = null;
             options.frontier = null;
             options.recovery = null;
@@ -5015,13 +5041,16 @@ pub const ProvisionedTableReadSource = struct {
             wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
             if (wait_budget.deadlineFrom(.{ .deadline_ns = deadline_ns })) |deadline|
                 wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, deadline);
+            const slots = try temp.alloc(JoinedAcquisition.sc.Fence, participants.items.len);
             while (true) {
                 try wait_budget.checkpoint();
                 if (cancellation) |token| try token.check();
                 // Only certified unpublished ReadUnavailable/busy results retry.
                 // Every attempt closes all partial roots and releases all fences
                 // before waiting; ambiguous transport failures never replay.
-                if (try self.tryCaptureSnapshotCohort(alloc, temp, cuts, participants.items, opts)) break;
+                var batch = JoinedAcquisition.sc.FenceBatch{ .slots = slots };
+                defer batch.release();
+                if (try self.tryCaptureSnapshotCohort(alloc, cuts, participants.items, opts, &batch)) break;
                 try wait_budget.sleepNs(std.time.ns_per_ms);
             }
         }
