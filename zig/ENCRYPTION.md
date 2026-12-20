@@ -951,6 +951,25 @@ RSS was 115.8 and 116.0 MiB for streaming, and 181.2 and 182.9 MiB for the
 buffered fallback. These diagnostic runs include opening the source and
 do not establish a general memory bound or production throughput.
 
+To measure file export and recovery, run the following from the worktree
+root with a stripped ReleaseFast C library and Python 3.11 or newer. Set
+`ANTFLY_LIBRARY` to its absolute path. Use a protected local work directory
+because the benchmark creates synthetic plaintext archives and databases.
+
+```sh
+PYTHONPATH=py/packages/embedded/src python3 scripts/bench/embedded_archive_export.py \
+  --work-dir zig/zig-out --rows 128 --value-bytes 524288 --rounds 2
+```
+
+Each round uses the same encrypted, unindexed Lite source. The runner
+reverses the order on alternate rounds, compares every AFB byte digest,
+checks each AFE header, and removes the archive before reopening and
+checking all rows. Export and recovery run in separate fresh processes.
+The JSON includes the library digest, individual samples, and medians.
+Recovery includes creating the destination. AFB restores to plaintext
+Lite, while AFE imports into a new Lite file with an independent key.
+The OS file cache can stay warm across trials.
+
 The Go and Python import and restore bindings borrow the input for the
 synchronous call. In a local
 CPython 3.12 check, creating a borrowed slice of an existing 64 MiB
