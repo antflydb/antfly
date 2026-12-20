@@ -73,9 +73,21 @@
           const recovered = pages ? ((data.counts.recovered||0)*100/pages).toFixed(1)+"% recovered" : "No page data";
           node(result,"p",data.records+" records in this batch · "+pages+" pages · "+recovered);
           node(result,"p",Object.entries(data.counts).map(([k,n])=>n+" "+k).join(" · "));
+          const filters = new Map();
+          const filter = node(result,"select");
+          filter.setAttribute("aria-label","Filter this batch by reason");
+          node(filter,"option","All flagged pages");
+          filter.onchange = () => {
+            for (const [card,reasons] of filters) card.hidden = filter.selectedIndex > 0 && !reasons.includes(filter.value);
+          };
+          const seen = new Set();
           for (const entry of data.items) {
             const card = node(result,"article");
+            const reasons = [...new Set([entry.status,...(entry.reasons || [])])];
+            filters.set(card,reasons);
+            for (const reason of reasons) if (!seen.has(reason)) { seen.add(reason); node(filter,"option",reason); }
             node(card,"strong",entry.id);
+            if (entry.tasks) node(card,"p",Object.entries(entry.tasks).filter(([,status])=>status).map(([name,status])=>name.replaceAll("_"," ")+" · "+status).join(" / "));
             const open = node(card,"button","Select for comparison");
             open.onclick=()=>{id.value=entry.id;pipeline.value=cmd.pipeline;};
             if (!entry.page) { node(card,"p",entry.status==="partial_inventory"?"Only the first 100 pages were checked. Run full qualification before promotion.":entry.status==="publication_failed"?"Publication failed. Check repair issues before retrying.":"No units available"); continue; }
@@ -84,6 +96,7 @@
               const r = entry.recovery;
               node(card,"p",r.route+" · "+r.calls+" calls · "+r.outcome+" · configured model SHA-256 "+r.configured_model_sha256);
             }
+            if (entry.review_crop) node(card,"pre","Unverified crop · compare with the original before publishing\n"+entry.review_crop);
             const original = "/original?"+new URLSearchParams({id:entry.id,collection:data.collection});
             pageReview(card,{...entry,pipeline:cmd.pipeline,reasons:entry.reasons||[],reviewsEnabled:true},original,0,"Inspect the source before publishing",entry.version);
           }

@@ -51,6 +51,8 @@ fn header(line: []const u8, offset: usize) !Block {
 }
 
 const Captions = struct {
+    selected: []const document.CaptionRegion,
+    page_number: u32,
     text: std.ArrayList(u8) = .empty,
     regions: std.ArrayList(document.OcrReaderRegion) = .empty,
 
@@ -78,6 +80,13 @@ const Captions = struct {
             if (repeats >= 4 or numbered > 12) return error.InvalidVisualDescription;
             previous = word;
         }
+        if (self.selected.len != 0) {
+            const b = block.box;
+            for (self.selected) |r| {
+                const window = r.bbox;
+                if (r.page == self.page_number and b[0] >= window[0] and b[1] >= window[1] and b[2] <= window[2] and b[3] <= window[3]) break;
+            } else return;
+        }
         var box: [4]f64 = undefined;
         for (&box, 0..) |*n, i| n.* = @as(f64, @floatFromInt(block.box[i])) * @as(f64, @floatFromInt(if (i % 2 == 0) w else h)) / 1000;
         for (self.regions.items) |r| if (std.meta.eql(r.bbox.?, box) and std.mem.eql(u8, r.text, value)) return;
@@ -92,12 +101,12 @@ const Captions = struct {
 
 // Replace the entire response atomically. Spans from the unfiltered reader
 // response cannot be reused after removing text and printed captions.
-pub fn filter(a: std.mem.Allocator, parsed: anytype, unit: document.Unit, page: bool) !void {
+pub fn filter(a: std.mem.Allocator, parsed: anytype, unit: document.Unit, page: bool, selected: []const document.CaptionRegion) !void {
     const text = parsed.text;
     if (text.len > 256 * 1024 or !std.unicode.utf8ValidateSlice(text)) return error.InvalidVisualDescription;
     const w = unit.ocr_rendered_width orelse return error.InvalidVisualDescription;
     const h = unit.ocr_rendered_height orelse return error.InvalidVisualDescription;
-    var out: Captions = .{};
+    var out: Captions = .{ .selected = selected, .page_number = unit.page_number orelse return error.InvalidVisualDescription };
     defer out.text.deinit(a);
     defer {
         for (out.regions.items) |r| a.free(r.text);

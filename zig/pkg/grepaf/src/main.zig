@@ -82,6 +82,7 @@ const help =
     \\      --table NAME         Select a configured table (repeatable)
     \\      --table-filter JSON  Server-side structured filter
     \\      --require-complete  Reject incomplete artifact coverage before searching
+    \\      --allow-incomplete  Use match exit status for stable partial coverage
     \\      --max-index-documents N  Exact scan document budget (default 100000)
     \\      --decision-batch-wait-ms N  Cross-file gather window (default 1ms; 0 disables)
     \\      --max-spill-bytes N     Ranked/inventory scratch cap (default 1GiB)
