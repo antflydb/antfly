@@ -5724,9 +5724,21 @@ pub const SessionRegistry = struct {
                 return try readLeaseTenure(alloc, &read_txn, txn_id, owner);
             },
             .runtime => |db| {
-                var read_txn = if (self.hasColocatedLease()) try self.durable.?.beginRoutingRead(db, context) else try db.beginRead();
-                defer read_txn.abort();
-                return try readLeaseTenure(alloc, &read_txn, txn_id, owner);
+                // Renewal can change the lease bytes between opening the
+                // remote cut and reading the lease or reader generation. Retry
+                // only a storage conflict, before returning a tenure. Callers
+                // validating a mutation still compare the original guard.
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    try context.ensureActive();
+                    var read_txn = if (self.hasColocatedLease()) try self.durable.?.beginRoutingRead(db, context) else try db.beginRead();
+                    defer read_txn.abort();
+                    var read = AdmissionRead{ .txn = &read_txn };
+                    return readLeaseTenure(alloc, &read, txn_id, owner) catch |err| {
+                        if (read.changed and self.durableMissIsAuthoritative() and DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
             },
         }
     }

@@ -298,6 +298,7 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         proposals: usize = 0,
         lag_once: bool = false,
         interrupt_scans: usize = 0,
+        interrupt_gets: usize = 0,
         quorum_gets: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
 
@@ -313,6 +314,12 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                         return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = advanced }, .{});
                     }
                     if (query.selection == .get) {
+                        if (query.cut != null and self.interrupt_gets != 0) {
+                            self.interrupt_gets -= 1;
+                            var advanced = query.cut.?;
+                            advanced.epoch += 1;
+                            return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = advanced }, .{});
+                        }
                         if (query.cut == null) self.quorum_gets += 1;
                         if (self.lag_once) {
                             self.lag_once = false;
@@ -422,6 +429,17 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, id);
     const guard = try registry.mutation(a, id, 7);
     registry.durable_scope = .cluster_shared;
+    const before_renewal = fixture.proposals;
+    fixture.competitor = &second.store;
+    try std.testing.expectEqualDeep(guard, try registry.mutation(a, id, 7));
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqual(before_renewal + 1, fixture.proposals);
+    fixture.interrupt_gets = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.mutation(a, id, 7));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    fixture.interrupt_gets = 0;
+    try std.testing.expectError(error.SessionLeaseLost, registry.mutation(a, id, 8));
+    try std.testing.expectEqual(before_renewal + 1, fixture.proposals);
     const before_admission = fixture.proposals;
     fixture.interrupt_scans = 1;
     var cached = try registry.admitSql(a, id, "alice", 7, null, guard);
