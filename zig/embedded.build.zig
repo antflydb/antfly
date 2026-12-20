@@ -29,10 +29,11 @@ pub fn buildDependency(b: *std.Build, comptime asking_build_zig: type) void {
     defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     defer {
         source_owner.finalize(b);
+        // The macOS final link adds runtime archives that need the same strip policy.
+        @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
         // Shared providers and their callers must use the same debug/tracing
         // profile, including the independent embedded packaging composition.
         @import("antfly_platform").strip_policy.apply(b, shared.optimize, shared.strip);
-        @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     }
     b.modules.put(b.allocator, "antfly-inference", shared.inference_graph.inference_mod) catch @panic("OOM");
     const local_module = b.createModule(.{

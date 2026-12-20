@@ -80,6 +80,9 @@ pub fn build(b: *std.Build) void {
                 artifact.root_module.root_source_file = sources.add(b.fmt("{s}-cache-body.zig", .{artifact.name}), "comptime {}\n");
             artifact.step.max_rss = 0;
         }
+        if (std.mem.eql(u8, artifact.name, "antfly-native-executable-runtime") and
+            (artifact.root_module.strip orelse false) != (artifacts.runtime.antfly_main_tests.root_module.strip orelse false))
+            @panic("native linker runtime and test object disagree on stripping");
         profiles.check(artifact);
         profiles.addInferenceWasmProbe(b, artifact);
         profiles.addBenchmarkProbe(b, artifact);
