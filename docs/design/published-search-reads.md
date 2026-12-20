@@ -215,6 +215,16 @@ build explicitly. The default is still off.
   Fixture disk usage peaked at 468,448 KiB. Use storage ledger assertions
   to qualify long-lived retention independently of process RSS.
 
+**Storage admission on the same main candidate.** In `zig/`, run
+`zig build statement-admission-test -Dstrip=true -j1`. All 25 filtered
+cases passed. The same compiled local suite with its exact suite filters
+and `--require-no-skips` passed 50 further serial runs (1,250 cases,
+zero skips, failures or reported leaks). This covers Lite and LSM
+multi-vector readers, replacement between ranking and hydration,
+cancellation, and repayment of the obsolete-file charge after the
+last LSM pin. Each run starts a new process. Keep sustained retention
+in one process and release-branch qualification open.
+
 **Main cleanup regressions through `269f27d360`.** A joined statement
 owns a single set of primary fences. Before any remote fence close,
 release local fences on both sides, including failed partial forks.
