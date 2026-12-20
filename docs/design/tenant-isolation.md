@@ -402,6 +402,13 @@ the same immutable file, verifies the header and authenticates each page
 again before submission. Earlier committed pages must end on the saved
 checkpoint. Memory use scales with page size.
 
+The export RPC limits the number of rows. The Go SDK also limits the
+encoded row data in each snapshot frame to 1 MiB. When a response
+exceeds that size, the SDK validates all owners and physical keys before
+splitting rows in key order across frames. It advances the source cursor
+once per response. A single oversized row fails the export. Discard all
+partial output on failure.
+
 ### Bounded-memory incremental recovery
 
 The Go SDK can produce an encrypted increment from a verified page

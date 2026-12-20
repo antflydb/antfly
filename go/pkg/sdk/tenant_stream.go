@@ -24,12 +24,16 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
+	"slices"
 )
 
 const streamDomain = "antfly/tenant/stream/1/"
 const maxStreamFrame = 2 << 20
 const maxSnapshotPageBytes = 1 << 20
 const maxSnapshotPageRows = 128
+
+var errTenantPageSize = errors.New("tenant snapshot page exceeds 1 MiB")
 
 // Each input byte needs at most six JSON bytes (a Unicode escape).
 // Include the quoted key, colon and a comma. Use the actual encoding
@@ -79,8 +83,11 @@ func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
 	}
 	if upper > maxSnapshotPageBytes {
 		data, err := json.Marshal(page.Rows)
-		if err != nil || len(data) > maxSnapshotPageBytes {
-			return errors.New("tenant snapshot page exceeds 1 MiB, reduce page size")
+		if err != nil {
+			return errTenantBackup
+		}
+		if len(data) > maxSnapshotPageBytes {
+			return errTenantPageSize
 		}
 	}
 	s.rows += len(page.Rows)
@@ -90,6 +97,35 @@ func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
 func newTenantStreamWriter(w io.Writer, aead cipher.AEAD, table string) (*tenantSegmentWriter, error) {
 	writer := &tenantSegmentWriter{w: w, aead: aead, header: aead.Seal(nil, nil, nil, []byte(streamDomain+table))}
 	return writer, writer.write(writer.header)
+}
+
+// Export RPCs limit the number of rows, while the archive also limits
+// encoded bytes. Split only after validating the entire response. The RPC
+// cursor advances once, even when the response fills multiple frames.
+func (w *tenantSnapshotPageWriter) writeExport(ctx context.Context, s *tenantStreamInfo, page *TenantExportPage, last string) error {
+	switch err := s.check(page, last); err {
+	case nil:
+		if err := w.writer.frame(page, w.ordinal); err != nil {
+			return err
+		}
+		w.ordinal++
+		return nil
+	case errTenantPageSize:
+		w.page = *page
+		w.page.Rows = make(map[string]json.RawMessage)
+		for _, key := range slices.Sorted(maps.Keys(page.Rows)) {
+			if err := w.put(ctx, key, page.Rows[key]); err != nil {
+				return err
+			}
+		}
+		if err := w.flush(ctx); err != nil {
+			return err
+		}
+		s.rows += len(page.Rows)
+		return nil
+	default:
+		return err
+	}
 }
 
 // WriteTenantSnapshot writes a bounded-memory encrypted snapshot, including
@@ -110,7 +146,8 @@ func (c *AntflyClient) WriteTenantSnapshot(ctx context.Context, w io.Writer, tab
 	var pos *TenantExportCursor
 	var s tenantStreamInfo
 	var last string
-	for ordinal := uint64(0); ; ordinal++ {
+	out := tenantSnapshotPageWriter{writer: writer}
+	for {
 		if err := ctx.Err(); err != nil {
 			return TenantLogCursor{}, err
 		}
@@ -121,10 +158,7 @@ func (c *AntflyClient) WriteTenantSnapshot(ctx context.Context, w io.Writer, tab
 		if pos == nil {
 			s.tenant = page.TenantID
 		}
-		if err := s.check(page, last); err != nil {
-			return TenantLogCursor{}, err
-		}
-		if err := writer.frame(page, ordinal); err != nil {
+		if err := out.writeExport(ctx, &s, page, last); err != nil {
 			return TenantLogCursor{}, err
 		}
 		if page.Next == "" {

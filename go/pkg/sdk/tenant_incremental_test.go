@@ -490,3 +490,73 @@ func TestTenantFrameBufferReuse(t *testing.T) {
 		t.Fatal("retained oversized record")
 	}
 }
+
+func TestTenantSnapshotExportSplitsByEncodedBytes(t *testing.T) {
+	aead, err := tenantBackupCipher(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	frames, err := newTenantStreamWriter(&buf, aead, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := tenantSnapshotPageWriter{writer: frames}
+	s := tenantStreamInfo{tenant: "t0"}
+	page := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "grant", Head: 11, WholeTenant: true, Rows: make(map[string]json.RawMessage)}
+	doc := json.RawMessage(`{"owner":"t0","value":"` + strings.Repeat("<", 100000) + `"}`)
+	page.Rows["t/dDA/b"] = doc
+	page.Rows["t/dDA/a"] = doc
+	page.Next = "t/dDA/b"
+	if err := out.writeExport(t.Context(), &s, &page, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Rows) != 2 || s.rows != 2 || out.ordinal != 2 {
+		t.Fatal("wrong export boundaries")
+	}
+	page.Rows = map[string]json.RawMessage{"t/dDA/c": json.RawMessage(`{"owner":"t0"}`)}
+	page.Next = "t/dDA/c"
+	if err := out.writeExport(t.Context(), &s, &page, "t/dDA/b"); err != nil {
+		t.Fatal(err)
+	}
+	clear(page.Rows)
+	page.Next = ""
+	if err := out.writeExport(t.Context(), &s, &page, "t/dDA/c"); err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	info, err := readTenantSnapshot(t.Context(), &buf, aead, "t0", "docs", nil, func(_ int, p *TenantExportPage) error {
+		keys = append(keys, p.Next)
+		return nil
+	})
+	if err != nil || info.rows != 3 || info.cursor != s.cursor || strings.Join(keys, ",") != "t/dDA/a,t/dDA/b,t/dDA/c" {
+		t.Fatal(keys, info, err)
+	}
+}
+
+func TestTenantSnapshotRejectsInvalidWidePageBeforeWriting(t *testing.T) {
+	aead, err := tenantBackupCipher(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []json.RawMessage{
+		json.RawMessage(`{"owner":"other"}`),
+		json.RawMessage(`{"owner":"t0","value":"` + strings.Repeat("x", maxSnapshotPageBytes) + `"}`),
+	} {
+		var buf bytes.Buffer
+		frames, err := newTenantStreamWriter(&buf, aead, "docs")
+		if err != nil {
+			t.Fatal(err)
+		}
+		headerSize := buf.Len()
+		out := tenantSnapshotPageWriter{writer: frames}
+		s := tenantStreamInfo{tenant: "t0"}
+		page := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "grant", WholeTenant: true, Next: "t/dDA/b", Rows: map[string]json.RawMessage{
+			"t/dDA/a": json.RawMessage(`{"owner":"t0","value":"` + strings.Repeat("<", 170000) + `"}`),
+			"t/dDA/b": bad,
+		}}
+		if err := out.writeExport(t.Context(), &s, &page, ""); err == nil || buf.Len() != headerSize || s.rows != 0 {
+			t.Fatal("invalid export wrote a page", err, buf.Len())
+		}
+	}
+}
