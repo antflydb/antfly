@@ -829,7 +829,10 @@ fn printTurnFooter(
     total_ms: u64,
     interrupted: bool,
 ) void {
-    const decode_ms = if (result.timing_ms) |timing| timing.decode else total_ms;
+    // Resident sessions (Qwen4, Inkling 2) report no stage timing. Without
+    // it the decode span is the turn after the first token, not the whole
+    // turn, which would count prefill as decode time.
+    const decode_ms = if (result.timing_ms) |timing| timing.decode else if (ttft_ms) |ttft| total_ms -| ttft else total_ms;
     const reason = if (interrupted) "interrupted" else result.finish_reason;
     if (ttft_ms) |ttft| {
         printDim(ansi, "({d} tok \u{b7} {d:.1} tok/s \u{b7} ttft {d}ms \u{b7} {d} prompt / {d} cached \u{b7} {s})\n", .{
