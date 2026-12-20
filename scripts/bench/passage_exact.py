@@ -107,15 +107,26 @@ def build(rows, questions, judgments, count, dimension=768, block=4096):
     }
 
 
-def recall(distance, eligible, returned, k):
+def recall_at_cutoffs(distance, eligible, ranked, cutoffs):
     """Credit equivalent ties, without replacing strictly closer neighbors."""
-    cutoff = np.partition(distance[eligible], k - 1)[k - 1]
-    strict = np.count_nonzero(distance[eligible] < cutoff)
-    selected = distance[returned[:k]]
-    return (
-        np.count_nonzero(selected < cutoff)
-        + min(k - strict, np.count_nonzero(selected == cutoff))
-    ) / k
+    # Boolean indexing makes a copy. Partition it once, then sort only the
+    # largest requested prefix so every smaller cutoff shares the same work.
+    candidates = distance[eligible]
+    limit = max(cutoffs)
+    candidates.partition(limit - 1)
+    top = np.sort(candidates[:limit])
+    scores = {}
+    for k in cutoffs:
+        cutoff = top[k - 1]
+        # All strictly closer neighbors are in the prefix, even for a tie
+        # that extends beyond the largest cutoff.
+        strict = np.count_nonzero(top[:k] < cutoff)
+        selected = ranked[:k]
+        scores[k] = (
+            np.count_nonzero(selected < cutoff)
+            + min(k - strict, np.count_nonzero(selected == cutoff))
+        ) / k
+    return scores
 
 
 def audit(reference, questions, results, cutoffs=(10, 100)):
@@ -150,8 +161,8 @@ def audit(reference, questions, results, cutoffs=(10, 100)):
         if not np.isfinite(ranked).all():
             raise ValueError("invalid reference distance")
         inversions += int(np.any(np.maximum.accumulate(ranked) - ranked > 1e-6))
-        for k in cutoffs:
-            scores[k].append(recall(distances, eligible, indices, k))
+        for k, score in recall_at_cutoffs(distances, eligible, ranked, cutoffs).items():
+            scores[k].append(score)
     return {
         "queries": len(questions),
         "inverted_lists": inversions,
