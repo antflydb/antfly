@@ -5621,14 +5621,33 @@ pub const SessionRegistry = struct {
         try requireReaderLease(record, owner);
     }
 
+    fn applySqlCharacteristics(metadata: *SqlMetadata, changes: @import("antfly_local_sources").sql_session.Characteristics, locked: bool) !void {
+        if (changes.snapshot != null or (changes.deferrable orelse false)) return error.UnsupportedSqlShape;
+        const deferrable = changes.deferrable orelse metadata.deferrable;
+        const effective_isolation = changes.isolation orelse metadata.isolation;
+        const effective_mode = changes.mode orelse metadata.mode;
+        // DEFERRABLE is inert in read-write transactions, but it remains a
+        // characteristic. A later mode change must not silently claim a safe
+        // read-only snapshot that this owner cannot admit.
+        if (deferrable and effective_isolation == .serializable and effective_mode == .read_only) return error.UnsupportedSqlShape;
+        if (changes.isolation) |isolation| {
+            if (locked) return error.SqlTransactionCharacteristicsLocked;
+            metadata.isolation = isolation;
+        }
+        if (changes.mode) |mode| {
+            if (mode == .read_write and metadata.mode == .read_only and locked) return error.SqlTransactionCharacteristicsLocked;
+            metadata.mode = mode;
+        }
+        metadata.deferrable = deferrable;
+    }
+
     pub fn setSqlTransactionOptions(
         self: *SessionRegistry,
         alloc: std.mem.Allocator,
         guard: Mutation,
         connection_id: ?[32]u8,
         scope: @import("antfly_local_sources").sql_session.Scope,
-        isolation: ?@import("antfly_local_sources").sql_session.Isolation,
-        mode: ?@import("antfly_local_sources").sql_session.ReadMode,
+        options: @import("antfly_local_sources").sql_session.Characteristics,
     ) !void {
         const session_lock = self.sessionLock(guard.id);
         session_lock.lock();
@@ -5647,14 +5666,16 @@ pub const SessionRegistry = struct {
         if (candidate.commit_execution_started or candidate.commit_body_digest != null or candidate.staged != null or
             candidate.next_savepoint_id != 1 or candidate.read_snapshots.count() != 0 or candidate.lake_cuts.count() != 0)
             return error.ActiveSqlTransaction;
-        const next_isolation = isolation orelse metadata.isolation;
-        const next_mode = mode orelse metadata.mode;
-        if (next_isolation == metadata.isolation and next_mode == metadata.mode) {
+        // Recheck durable admission even if the frontend still permits SET.
+        if (metadata.characteristics_locked or candidate.native_sql_cut != null) return error.ActiveSqlTransaction;
+        const unchanged = (options.isolation orelse metadata.isolation) == metadata.isolation and
+            (options.mode orelse metadata.mode) == metadata.mode and
+            (options.deferrable orelse metadata.deferrable) == metadata.deferrable;
+        try applySqlCharacteristics(metadata, options, false);
+        if (unchanged) {
             candidate.deinit(alloc);
             return;
         }
-        metadata.isolation = next_isolation;
-        metadata.mode = next_mode;
         touchSession(&candidate);
         try self.persistMutation(candidate, expected, guard);
         self.mutex.lock();
@@ -5864,23 +5885,7 @@ pub const SessionRegistry = struct {
         const metadata = if (candidate.sql) |*value| value else return error.SqlTransactionNotActive;
         if (metadata.failed) return error.SqlTransactionAborted;
         if (candidate.commit_body_digest != null or candidate.commit_execution_started or candidate.terminal_abort or candidate.terminal_commit != null) return error.TransactionCommitSealed;
-        if (changes.deferrable orelse false) return error.UnsupportedSqlShape;
-        const deferrable = changes.deferrable orelse metadata.deferrable;
-        const effective_isolation = changes.isolation orelse metadata.isolation;
-        const effective_mode = changes.mode orelse metadata.mode;
-        // DEFERRABLE is inert in read-write transactions, but it remains a
-        // characteristic. A later mode change must not silently claim a safe
-        // read-only snapshot that this owner cannot admit.
-        if (deferrable and effective_isolation == .serializable and effective_mode == .read_only) return error.UnsupportedSqlShape;
-        if (changes.isolation) |isolation| {
-            if (metadata.characteristics_locked or candidate.savepoints.count() != 0) return error.SqlTransactionCharacteristicsLocked;
-            metadata.isolation = isolation;
-        }
-        if (changes.mode) |mode| {
-            if (mode == .read_write and metadata.mode == .read_only and (metadata.characteristics_locked or candidate.savepoints.count() != 0)) return error.SqlTransactionCharacteristicsLocked;
-            metadata.mode = mode;
-        }
-        metadata.deferrable = deferrable;
+        try applySqlCharacteristics(metadata, changes, metadata.characteristics_locked or candidate.savepoints.count() != 0);
         touchSession(&candidate);
         try self.persistMutation(candidate, expected, guard);
         self.mutex.lock();
@@ -14576,6 +14581,7 @@ test "SQL transaction options update only the untouched owner session" {
         .namespace = "public",
         .isolation = .read_committed,
         .mode = .read_write,
+        .deferrable = true,
     } }, 9, "alice", &.{}, connection, txn_id);
     const scope: @import("antfly_local_sources").sql_session.Scope = .{ .database = "app", .principal = "alice" };
     const guard = try registry.mutation(alloc, session.txn_id, 9);
@@ -14583,17 +14589,22 @@ test "SQL transaction options update only the untouched owner session" {
     invalid_guard.owner = 10;
     var wrong_scope = scope;
     wrong_scope.principal = "bob";
-    try std.testing.expectError(error.SqlTransactionNotActive, registry.setSqlTransactionOptions(alloc, guard, connection, wrong_scope, .repeatable_read, .read_only));
-    try std.testing.expectError(error.SessionLeaseLost, registry.setSqlTransactionOptions(alloc, invalid_guard, connection, scope, .repeatable_read, .read_only));
-    try std.testing.expectError(error.SqlTransactionNotActive, registry.setSqlTransactionOptions(alloc, guard, null, scope, .repeatable_read, .read_only));
-    try registry.setSqlTransactionOptions(alloc, guard, connection, scope, .repeatable_read, .read_only);
-    try registry.setSqlTransactionOptions(alloc, guard, connection, scope, null, .read_only);
+    try std.testing.expectError(error.SqlTransactionNotActive, registry.setSqlTransactionOptions(alloc, guard, connection, wrong_scope, .{ .isolation = .repeatable_read, .mode = .read_only }));
+    try std.testing.expectError(error.SessionLeaseLost, registry.setSqlTransactionOptions(alloc, invalid_guard, connection, scope, .{ .isolation = .repeatable_read, .mode = .read_only }));
+    try std.testing.expectError(error.SqlTransactionNotActive, registry.setSqlTransactionOptions(alloc, guard, null, scope, .{ .isolation = .repeatable_read, .mode = .read_only }));
+    try registry.setSqlTransactionOptions(alloc, guard, connection, scope, .{ .isolation = .repeatable_read, .mode = .read_only });
+    try std.testing.expectError(error.UnsupportedSqlShape, registry.setSqlTransactionOptions(alloc, guard, connection, scope, .{ .isolation = .serializable }));
+    try registry.setSqlTransactionOptions(alloc, guard, connection, scope, .{ .deferrable = false });
+    try registry.setSqlTransactionOptions(alloc, guard, connection, scope, .{ .mode = .read_only });
     var state = (try registry.getSqlState(alloc, session.txn_id)).?;
     defer state.deinit(alloc);
     try std.testing.expect(state.metadata.isolation == .repeatable_read);
     try std.testing.expect(state.metadata.mode == .read_only);
+    try std.testing.expect(!state.metadata.deferrable);
+    try registry.lockSqlCharacteristics(alloc, guard);
+    try std.testing.expectError(error.ActiveSqlTransaction, registry.setSqlTransactionOptions(alloc, guard, connection, scope, .{ .isolation = .serializable }));
     _ = (try registry.createNamedSavepoint(alloc, guard, "started")).?;
-    try std.testing.expectError(error.ActiveSqlTransaction, registry.setSqlTransactionOptions(alloc, guard, connection, scope, null, .read_write));
+    try std.testing.expectError(error.ActiveSqlTransaction, registry.setSqlTransactionOptions(alloc, guard, connection, scope, .{ .mode = .read_write }));
 }
 
 test "durable SQL session rejects duplicate savepoint ids without double freeing overlays" {

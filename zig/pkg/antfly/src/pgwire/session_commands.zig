@@ -154,6 +154,9 @@ fn transactionOptions(alloc: std.mem.Allocator, input: []const u8) !?@import("ba
             if (options.mode != null) return error.InvalidSqlSyntax;
             const mode = try p.word();
             options.mode = if (std.ascii.eqlIgnoreCase(mode, "only")) .read_only else if (std.ascii.eqlIgnoreCase(mode, "write")) .read_write else return error.InvalidSqlSyntax;
+        } else if (std.ascii.eqlIgnoreCase(word, "not")) {
+            if (options.deferrable != null or !std.ascii.eqlIgnoreCase(try p.word(), "deferrable")) return error.InvalidSqlSyntax;
+            options.deferrable = false;
         } else return error.UnsupportedSqlShape;
         // Commas are optional between modes. A consumed comma still
         // requires another mode, including before a semicolon.
@@ -1125,7 +1128,10 @@ test "pgwire transaction snapshot setting accepts one quoted name and rejects tr
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION READ ONLY,;"));
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION READ ONLY READ WRITE"));
     try std.testing.expect(try httpSettingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY, NOT DEFERRABLE") == null);
-    const options = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")).?.transaction_options;
+    const options = (try settingCommand(a, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY NOT DEFERRABLE;")).?.transaction_options;
+    try std.testing.expect(options.deferrable == false);
+    try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION NOT DEFERRABLE, NOT DEFERRABLE"));
+    try std.testing.expectError(error.UnsupportedSqlShape, settingCommand(a, "SET TRANSACTION DEFERRABLE"));
     try std.testing.expect(options.isolation == .repeatable_read);
     try std.testing.expect(options.mode == .read_only);
     try std.testing.expectError(error.InvalidSqlSyntax, settingCommand(a, "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SELECT 1"));

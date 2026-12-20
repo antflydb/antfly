@@ -1752,7 +1752,7 @@ pub const Adapter = struct {
             .principal = credential.sessionPrincipal(),
             .database = request.database orelse "default",
             .namespace = request.session_namespace orelse request.namespace orelse "public",
-        }, options.isolation, options.mode);
+        }, .{ .isolation = options.isolation, .mode = options.mode, .deferrable = options.deferrable });
     }
 
     fn importSnapshot(raw: *anyopaque, a: std.mem.Allocator, identity: wire.Identity, request: wire.Request, name: []const u8) !void {
