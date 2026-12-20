@@ -11762,7 +11762,7 @@ pub const ProvisionedTableWriteSource = struct {
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
     ) !RoutedWriteAdmission {
-        return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, false);
+        return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, .ordinary);
     }
 
     pub fn acquireProposalAdmission(
@@ -11772,8 +11772,9 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        decision: bool,
+        phase: enum { ordinary, begin, decision },
     ) !RoutedWriteAdmission {
+        const decision = phase == .decision;
         try fence.validate();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
             @min(deadline_ns, fence_deadline)
@@ -11819,13 +11820,13 @@ pub const ProvisionedTableWriteSource = struct {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,
             };
-        } else try table_catalog.validateCatalogRouteFenceUntil(
+        } else table_catalog.validateCatalogRouteFenceUntil(
             alloc,
             self.catalog,
             table_name,
             fence,
             admission_deadline_ns,
-        );
+        ) catch |err| return catalogAdmissionFailure(phase == .begin, err);
         try cancellation.check();
         try fence.admission_cancellation.check();
         return admission;

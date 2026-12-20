@@ -43370,7 +43370,7 @@ test "distributed txn public commit preparation signs physical participants and 
     var user = try auth.manager.createUser("writer", "secret", &.{grant});
     defer user.deinit(a);
     var permissions = [_]usermgr.Permission{grant};
-    const identity: ?AuthenticatedIdentity = .{ .username = @constCast("writer"), .credential_principal = @constCast("basic:writer"), .permissions = &permissions, .live_user_manager = &auth.manager };
+    const identity: ?AuthenticatedIdentity = .{ .username = @constCast("writer"), .credential_principal = @constCast("basic:writer"), .permissions = &permissions, .user_instance_id = user.instance_id, .metadata_json = user.metadata_json, .live_user_manager = &auth.manager };
     const context: api_operation.RequestContext = .{ .row_policy_credential = &identity };
     const tables = [_]distributed_txn.TableCommitRequest{
         .{ .table_name = "docs", .writes = &.{.{ .key = "row", .value = "{}" }} },

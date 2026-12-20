@@ -20518,7 +20518,7 @@ pub const DataServer = struct {
         {
             const catalog_now = self.write_source.catalog.budget(null).nowNs();
             const admission_deadline = catalog_now +| (deadline -| clock.nowNs());
-            var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, false);
+            var admission = try self.write_source.acquireProposalAdmission(alloc, table_name, fence, admission_deadline, cancellation, .ordinary);
             defer admission.deinit();
 
             while (!self.data_raft_mutex.tryLock()) {
@@ -23543,7 +23543,13 @@ pub const DataServer = struct {
                         fence,
                         admission_deadline_ns,
                         route.visibility_cancellation,
-                        req.transaction != null and req.transaction.? == .resolve,
+                        // Only catalog validation before Raft submission can
+                        // certify that this BEGIN never reached the log.
+                        if (req.transaction) |mutation| switch (mutation) {
+                            .resolve => .decision,
+                            .begin => .begin,
+                            else => .ordinary,
+                        } else .ordinary,
                     );
                 }
                 // A split destination is admitted by its exact transition,

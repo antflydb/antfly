@@ -4454,6 +4454,16 @@ fn consumerTests() type {
                 fn snapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
                     return @as(*metadata_api.AdminSnapshot, @ptrCast(@alignCast(ptr))).*;
                 }
+                fn validateRoute(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, query: RouteQuery, deadline: ?u64) !RouteResult {
+                    const cut = try snapshot(ptr);
+                    const plan = try routePlanFromSnapshotUntil(a, .{
+                        .metadata_group_id = cut.status.metadata_group_id,
+                        .metadata_incarnation = cut.status.metadata_incarnation,
+                        .tables = cut.tables,
+                        .ranges = cut.ranges,
+                    }, table, query, deadline);
+                    return if (plan) |found| .{ .found = found } else .not_found;
+                }
                 fn acquire(ptr: *anyopaque, budget: RoutingBudget, _: bool) !*RoutingGeneration {
                     const cut = try snapshot(ptr);
                     return RoutingGeneration.create(std.testing.allocator, .{ .metadata_group_id = cut.status.metadata_group_id, .metadata_incarnation = cut.status.metadata_incarnation, .tables = cut.tables, .ranges = cut.ranges }, budget);
@@ -4500,7 +4510,7 @@ fn consumerTests() type {
                 .split_transitions = &.{},
                 .merge_transitions = &merges,
             };
-            const source: CatalogSource = .{ .ptr = &snapshot, .vtable = &.{ .decision_admission = Source.admit, .acquire_routing_generation = Source.acquire, .admin_snapshot = Source.snapshot, .free_admin_snapshot = Source.free } };
+            const source: CatalogSource = .{ .ptr = &snapshot, .vtable = &.{ .decision_admission = Source.admit, .validate_route = Source.validateRoute, .acquire_routing_generation = Source.acquire, .admin_snapshot = Source.snapshot, .free_admin_snapshot = Source.free } };
             const epoch = try transactionTopologyEpoch(std.testing.allocator, source, "rows");
             const decision = transactionDecisionEpoch(&snapshot, epoch);
             const fence = (try checkedTransactionRoute(std.testing.allocator, source, "rows", decision, true, 2)).?;
@@ -4531,7 +4541,7 @@ fn consumerTests() type {
                     defer wire.deinit();
                     try std.testing.expect(wire.value.protocol != metadata_api.catalog_route_fence_protocol_current);
                     if (self.replace) self.catalog.status.metadata_incarnation = @splat(7);
-                    var admitted = try self.source.acquireProposalAdmission(a, table, route, std.math.maxInt(u64), cancel, true);
+                    var admitted = try self.source.acquireProposalAdmission(a, table, route, std.math.maxInt(u64), cancel, .decision);
                     defer admitted.deinit();
                     self.accepted += 1;
                 }
@@ -4544,6 +4554,10 @@ fn consumerTests() type {
             probe.replace = true;
             try std.testing.expectError(error.DecisionNotProposed, owner.source().txnResolveGroupLocalWithCancellation(std.testing.allocator, 2, "rows", @splat(1), .committed, 1, decision, .write, .none));
             try std.testing.expectEqual(@as(usize, 1), probe.accepted);
+            // The stale route can be retried for a fresh BEGIN. Ordinary
+            // mutations must retain the original topology error.
+            try std.testing.expectError(error.GroupLeaderUnavailable, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .begin));
+            try std.testing.expectError(error.TopologyChanged, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .ordinary));
             // The kernel owner validates under its writer lease. The changed
             // outer catalog catches a redundant check before this handoff.
             const Local = struct {
