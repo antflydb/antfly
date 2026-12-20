@@ -772,6 +772,7 @@ fn writeRestoreResponse(
     if (terminal.data == null) try cli.writeJson(allocator, io, initial);
     cli.expectHttpSuccess(terminal);
     const job = if (terminal.data) |*data| data.value else return error.InvalidRestoreResponse;
+    try antfly_client.AntflyClient.verifyDestinationPolicy(initial.destination_primary_key_policy_id, job);
     try cli.writeJson(allocator, io, job);
     return restorePhaseResult(job.phase);
 }

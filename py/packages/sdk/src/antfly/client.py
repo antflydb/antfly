@@ -3,6 +3,7 @@
 import base64
 import json
 import math
+import re
 import threading
 import time
 from collections.abc import Iterator, Mapping
@@ -1012,13 +1013,31 @@ class AntflyClient:
 
     @contextmanager
     def _stream(self, method: str, path: str, **kwargs: Any) -> Iterator[Response]:
+        # A shared HTTPX client can carry cookies and redirect defaults from
+        # unrelated calls. Apply recovery policy after merging client headers.
+        recovery = path.startswith("/db/v1/") and re.fullmatch(
+            r"/db/v1/(?:backups?|restore(?:/jobs(?:/[^/]+)?)?|(?:databases/[^/]+/namespaces/[^/]+/)?tables/[^/]+/(?:backup|restore))",
+            path,
+        )
+        if recovery:
+            kwargs["follow_redirects"] = False
         if not self._bounded:
             if encode_content := kwargs.pop("_encode_content", None):
                 kwargs["content"] = encode_content()
             with self._transport_lock:
                 transport = self._client.get_httpx_client()
-            with transport.stream(method, path, **kwargs) as response:
-                yield response
+            if recovery:
+                send_options = {key: kwargs.pop(key) for key in ("auth", "follow_redirects") if key in kwargs}
+                request = transport.build_request(method, path, **kwargs)
+                request.headers.pop("cookie", None)
+                response = transport.send(request, stream=True, **send_options)
+                try:
+                    yield response
+                finally:
+                    response.close()
+            else:
+                with transport.stream(method, path, **kwargs) as response:
+                    yield response
             return
         limits = Timeout(kwargs.pop("timeout", self._request_timeout))
         phases = (limits.connect, limits.read, limits.write, limits.pool)
@@ -1036,6 +1055,8 @@ class AntflyClient:
             # remaining budget after that work, immediately before transmission.
             send_options = {key: kwargs.pop(key) for key in ("auth", "follow_redirects") if key in kwargs}
             request = transport.build_request(method, path, **kwargs)
+            if recovery:
+                request.headers.pop("cookie", None)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ClientCapacityError("deadline_exceeded")
@@ -1514,9 +1535,12 @@ class AntflyClient:
         """Inspect the overall status and each table outcome even on HTTP 200."""
         body = self._request("POST", "/db/v1/backup", json=request.to_dict(), _expected_status=200, _backup=True)
         try:
-            return ClusterBackupResponse.from_dict(body)
+            result = ClusterBackupResponse.from_dict(body)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise AntflyResponseError("invalid cluster backup response", 200) from exc
+        if result.backup_id != request.backup_id:
+            raise AntflyResponseError("cluster backup ID mismatch. Reconcile the original backup before retrying", 200)
+        return result
 
     def restore_table(self, table: str, request: RestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:
         """For encrypted document restores, supply the destination policy ID in the request."""
@@ -1547,7 +1571,10 @@ class AntflyClient:
     def get_restore_job(self, job_id: str) -> RestoreJob:
         """Observe a durable restore job without resubmitting the restore."""
         body = self._request("GET", f"/db/v1/restore/jobs/{quote(job_id, safe='')}", _expected_status=200)
-        return self._restore_job(body, 200)
+        job = self._restore_job(body, 200)
+        if job.job_id != job_id:
+            raise AntflyResponseError("restore job ID mismatch", 200)
+        return job
 
     @staticmethod
     def _restore_job(body: object, status: int) -> RestoreJob:

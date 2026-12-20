@@ -3,6 +3,9 @@ import pytest
 
 from antfly.client_generated.api.cluster_management.backup import _parse_response as parse_cluster_backup_response
 from antfly.client_generated.api.cluster_management.get_restore_job import _parse_response as parse_restore_job_response
+from antfly.client_generated.api.data_operations.backup_namespace_table import (
+    _parse_response as parse_namespace_backup_response,
+)
 from antfly.client_generated.api.data_operations.backup_table import _parse_response as parse_table_backup_response
 from antfly.client_generated.client import Client
 from antfly.client_generated.models.backup_decoder_unavailable_error import BackupDecoderUnavailableError
@@ -59,7 +62,7 @@ from antfly.client_generated.models.table_backup_status_status import TableBacku
 )
 def test_generated_backup_503_is_typed(body: dict[str, object], expected_type: type[object]) -> None:
     client = Client(base_url="http://antfly.invalid", raise_on_unexpected_status=True)
-    for parse_response in (parse_cluster_backup_response, parse_table_backup_response):
+    for parse_response in (parse_cluster_backup_response, parse_table_backup_response, parse_namespace_backup_response):
         parsed = parse_response(client=client, response=httpx.Response(503, json=body))
 
         assert isinstance(parsed, expected_type)
@@ -69,9 +72,10 @@ def test_generated_backup_503_is_typed(body: dict[str, object], expected_type: t
             )
 
 
-def test_generated_table_backup_409_exposes_ambiguous_outcome() -> None:
+@pytest.mark.parametrize("parse_response", [parse_table_backup_response, parse_namespace_backup_response])
+def test_generated_table_backup_409_exposes_ambiguous_outcome(parse_response) -> None:
     client = Client(base_url="http://antfly.invalid", raise_on_unexpected_status=True)
-    parsed = parse_table_backup_response(
+    parsed = parse_response(
         client=client,
         response=httpx.Response(
             409,

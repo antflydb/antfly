@@ -104,7 +104,8 @@ A deadline after transmission does not prove that a mutation had no effect.
 The HTTP client created for bounded admission returns redirects without following them for all operations,
 including table creation and deletion. A redirect does not establish whether
 the original mutation had an effect. Supplied HTTP clients retain their redirect
-policy; SQL continues to enforce its separate no-replay contract. A returned
+policy for unrelated operations. SQL, graph, backup and restore requests
+enforce separate replay protections. A returned
 redirect is a response from a sent operation, not an unsent capacity refusal.
 
 A response holds its slot until EOF, a read failure, or explicit close retires its body. Typed SDK methods own
@@ -224,6 +225,13 @@ Reuse the same idempotency key and request after a lost restore response.
 For cluster backups use `ClusterBackupWithOptions` and inspect the overall
 status and each table result, including any retained artifact IDs. A successful
 HTTP response can report a partial, failed or ambiguous attempt.
+
+Backup and restore requests, including listings and job operations, return
+redirects without following them and ignore the supplied HTTP client's cookie
+jar. Other requests can still use the original client settings. Custom HTTP
+doers must implement `oapi.BackupNoReplayDoer` (`DoBackupNoReplay`) to enforce
+the same restrictions and prevent replay after possible delivery. The SDK
+refuses these requests before sending if that contract is missing.
 
 ## Internal cluster administration
 

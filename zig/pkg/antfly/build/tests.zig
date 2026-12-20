@@ -2565,6 +2565,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = antfly_client_pkg_mod,
         .filters = &.{
             "antfly client pkg compiles",
+            "backup and restore client",
             "personal connections",
             "query builder transport",
             "get index response timeout bounds the complete HTTP request",

@@ -4102,6 +4102,10 @@ paths:
 
         ```
       operationId: backup
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       requestBody:
         required: true
         content:
@@ -4179,6 +4183,10 @@ paths:
 
         direct-path generation.
       operationId: restore
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       x-antfly-credential-note: Durable CDC and graph destinations require Basic or API-key authentication.
       parameters:
         - name: Idempotency-Key
@@ -4245,6 +4253,10 @@ paths:
       description: Returns a newest-first, authorization-filtered page of retained restore jobs from the
         metadata leader.
       operationId: listRestoreJobs
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       tags:
         - cluster_management
       parameters:
@@ -4316,6 +4328,10 @@ paths:
 
         as job absence.
       operationId: getRestoreJob
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       tags:
         - cluster_management
       responses:
@@ -4344,6 +4360,10 @@ paths:
 
         `succeeded` with `cancel_requested: true`.
       operationId: cancelRestoreJob
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       tags:
         - cluster_management
       responses:
@@ -4373,6 +4393,10 @@ paths:
 
         returned `next_cursor` unchanged to retrieve the next page.
       operationId: listBackups
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       parameters:
         - name: location
           in: query
@@ -6354,6 +6378,10 @@ paths:
       tags:
         - data_operations
       operationId: backupTable
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       requestBody:
         required: true
         content:
@@ -6398,6 +6426,10 @@ paths:
       tags:
         - data_operations
       operationId: restoreTable
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       x-antfly-credential-note: Durable CDC and graph destinations require Basic or API-key authentication.
       parameters:
         - name: Idempotency-Key
@@ -10097,6 +10129,10 @@ paths:
       tags:
         - data_operations
       operationId: backupNamespaceTable
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       requestBody:
         required: true
         content:
@@ -10118,6 +10154,10 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/TableBackupConflict'
+        '503':
+          $ref: '#/components/responses/BackupMetadataUnavailable'
         '500':
           $ref: '#/components/responses/InternalServerError'
       security:
@@ -10152,6 +10192,10 @@ paths:
       tags:
         - data_operations
       operationId: restoreNamespaceTable
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
       parameters:
         - name: Idempotency-Key
           in: header

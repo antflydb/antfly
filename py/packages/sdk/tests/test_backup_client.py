@@ -6,6 +6,7 @@ import pytest
 
 from antfly import (
     AntflyClient,
+    AntflyHTTPError,
     AntflyResponseError,
     BackupError,
     BackupRequest,
@@ -135,6 +136,56 @@ def test_restore_uses_idempotency_key_and_observes_job(scope):
     with responding(200, job) as (client, calls):
         assert client.get_restore_job(result.job_id).to_dict() == job
         assert [(r.method, r.url.path) for r in calls] == [("GET", "/db/v1/restore/jobs/29")]
+
+    with responding(200, job) as (client, calls):
+        with pytest.raises(AntflyResponseError, match="restore job ID mismatch"):
+            client.get_restore_job("30")
+        assert len(calls) == 1
+
+
+def test_cluster_backup_requires_matching_backup_id():
+    with responding(200, {"backup_id": "other", "status": "completed", "tables": []}) as (client, calls):
+        with pytest.raises(AntflyResponseError, match="cluster backup ID mismatch"):
+            client.backup_cluster(ClusterBackupRequest(**ARCHIVE))
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("limit", [None, 1])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        lambda c: c.backup_table("docs", BackupRequest(**ARCHIVE)),
+        lambda c: c.backup_cluster(ClusterBackupRequest(**ARCHIVE)),
+        lambda c: c.restore_table("docs", RestoreRequest(**ARCHIVE), idempotency_key="recover"),
+        lambda c: c.restore_cluster(ClusterRestoreRequest(**ARCHIVE), idempotency_key="recover"),
+        lambda c: c.get_restore_job("29"),
+    ],
+    ids=["backup_table", "backup_cluster", "restore_table", "restore_cluster", "get_restore_job"],
+)
+def test_backup_and_restore_do_not_follow_redirects(status, limit, operation):
+    calls = []
+
+    def redirect(request):
+        calls.append(request)
+        assert len(calls) == 1, "redirect replayed request"
+        assert "cookie" not in request.headers
+        assert request.headers["authorization"] == "Bearer selected"
+        return httpx.Response(status, headers={"Location": "/unexpected"})
+
+    with AntflyClient(base_url="https://antfly.invalid", max_concurrent_requests=limit) as client:
+        with httpx.Client(
+            base_url=client.base_url,
+            transport=httpx.MockTransport(redirect),
+            follow_redirects=True,
+            cookies={"other": "ambient"},
+            headers={"Authorization": "Bearer selected"},
+        ) as transport:
+            client._client.set_httpx_client(transport)
+            with pytest.raises(AntflyHTTPError) as exc:
+                operation(client)
+            assert exc.value.status_code == status
+            assert len(calls) == 1
 
 
 def test_invalid_policy_does_not_fall_back_to_ordinary_restore():

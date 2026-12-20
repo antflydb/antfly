@@ -26,6 +26,58 @@ function fixture(body: unknown, status: number, headers?: HeadersInit) {
 }
 
 describe("backup and restore admission", () => {
+  it.each([
+    307, 308,
+  ])("blocks redirect replay on backup and restore routes (%i)", async (status) => {
+    const send = vi.fn(async (request: Request) => {
+      expect(request.redirect).toBe("error");
+      expect(request.credentials).toBe("omit");
+      expect(request.headers.get("Authorization")).toBe("Bearer operator");
+      return Response.json({ error: "redirect" }, { status, headers: { Location: "/redirected" } });
+    });
+    const client = new AntflyClient({
+      baseUrl: "https://example.test",
+      auth: { type: "token", token: "operator" },
+      fetch: send as typeof fetch,
+    });
+    const restore = {
+      backup_id: archive.backup_id,
+      location: archive.location,
+      connection: "reader",
+    };
+    const params = {
+      path: { databaseName: "default", namespaceName: "public", tableName: "docs" },
+    };
+    for (const submit of [
+      () => client.tables.backup("docs", archive),
+      () => client.clusterBackup(archive),
+      () => client.tables.restore("docs", restore),
+      () => client.restoreJobs.startCluster(restore),
+      () => client.restoreJobs.get("123"),
+      () => client.restoreJobs.list(),
+      () => client.restoreJobs.cancel("123"),
+    ]) {
+      await expect(submit()).rejects.toThrow(/failed/i);
+    }
+    await client.api.POST(
+      "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/backup",
+      { params, body: archive }
+    );
+    await client.api.POST(
+      "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/restore",
+      { params, body: restore }
+    );
+    await client.api.GET("/db/v1/backups", {
+      params: { query: { location: archive.location, connection: "reader" } },
+    });
+    expect(send).toHaveBeenCalledTimes(10);
+  });
+
+  it.each(["get", "cancel"] as const)("checks job identity on %s", async (method) => {
+    const { client } = fixture({ job_id: "other" }, 200);
+    await expect(client.restoreJobs[method]("123")).rejects.toThrow("Restore job ID mismatch");
+  });
+
   it("keeps a retained generation available for reconciliation after a cluster backup", async () => {
     const outcome = {
       backup_id: "nightly",

@@ -220,6 +220,93 @@ def test_backup_cli_explicit_deadline_extends_response_wait():
     assert calls == [("/db/v1/tables/docs/backup", "40000")]
 
 
+@pytest.mark.parametrize("mismatch", ["admission", "completion", "none"])
+def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    policy = "a" * 32
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def send_job(self, step, status, phase):
+            job = {
+                "scope": "table",
+                "table_name": "docs",
+                "job_id": "123",
+                "attempt_id": 1,
+                "backup_id": "nightly",
+                "phase": phase,
+                "destination_primary_key_policy_id": "b" * 32
+                if step == mismatch
+                else policy,
+                "cancel_requested": False,
+                "durability_pending_table_count": 0,
+                "published_table_count": int(phase == "succeeded"),
+                "completed_table_count": int(phase == "succeeded"),
+                "created_at_ms": 1,
+                "updated_at_ms": 2,
+            }
+            body = json.dumps(job).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append((self.path, body.get("destination_primary_key_policy_id")))
+            self.send_job("admission", 202, "running")
+
+        def do_GET(self):
+            calls.append((self.path, None))
+            self.send_job("completion", 200, "succeeded")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            result = subprocess.run(
+                [
+                    binary,
+                    "--no-agent",
+                    "--output",
+                    "json",
+                    "restore",
+                    "--url",
+                    f"http://127.0.0.1:{server.server_address[1]}",
+                    "--table",
+                    "docs",
+                    "--backup-id",
+                    "nightly",
+                    "--connection",
+                    "reader",
+                    "--location",
+                    "file:///backups",
+                    "--destination-primary-key-policy-id",
+                    policy,
+                    "--wait",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+    expected = [("/db/v1/tables/docs/restore", policy)]
+    if mismatch != "admission":
+        expected.append(("/db/v1/restore/jobs/123", None))
+    assert calls == expected, result.stderr
+    if mismatch == "none":
+        assert result.returncode == 0, result.stderr
+        assert parse_json(result.stdout)["phase"] == "succeeded"
+    else:
+        assert result.returncode != 0
+        assert "RestoreDestinationKeyPolicyMismatch" in result.stderr
+        assert "succeeded" not in result.stdout
+
+
 def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     job_id = "9007199254740993"

@@ -967,6 +967,11 @@ export class AntflyClient {
     // including catalog mutations, without changing unrelated read requests.
     client.use({
       onRequest({ schemaPath, request }) {
+        // A redirect can replay a backup or restore under a different authority.
+        // Apply this to typed namespace operations and convenience methods alike.
+        if (schemaPath.startsWith("/db/v1/") && /\/(?:backups?|restore)(?:\/|$)/.test(schemaPath)) {
+          return new Request(request, { redirect: "error", credentials: "omit" });
+        }
         if (
           schemaPath === "/db/v1/graphs/{graphName}/query" ||
           (schemaPath === "/db/v1/graphs/{graphName}" &&
@@ -3928,6 +3933,7 @@ export class AntflyClient {
       });
       if (error) throw new Error(`Get restore job failed: ${error.error}`);
       if (!data) throw new Error("Get restore job failed: unexpected empty response");
+      if (data.job_id !== jobId) throw new AntflyResponseError("Restore job ID mismatch");
       return data;
     },
 
@@ -3963,6 +3969,7 @@ export class AntflyClient {
       });
       if (error) throw new Error(`Cancel restore job failed: ${error.error}`);
       if (!data) throw new Error("Cancel restore job failed: unexpected empty response");
+      if (data.job_id !== jobId) throw new AntflyResponseError("Restore job ID mismatch");
       return data;
     },
   };

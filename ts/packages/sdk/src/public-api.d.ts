@@ -41955,7 +41955,9 @@ export interface operations {
             };
             400: components["responses"]["BadRequest"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["TableBackupConflict"];
             500: components["responses"]["InternalServerError"];
+            503: components["responses"]["BackupMetadataUnavailable"];
         };
     };
     restoreNamespaceTable: {
