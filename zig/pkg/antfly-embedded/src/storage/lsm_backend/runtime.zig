@@ -635,6 +635,15 @@ pub fn lockBackend(comptime BackendType: type, backend: *BackendType) bool {
     return false;
 }
 
+// The Raft driver can yield only before the batch has acquired resources
+// or submitted work. Keep the normal lock and durability rules after open.
+fn lockForBatchOpen(comptime BackendType: type, backend: *BackendType, options: backend_types.BatchOptions) error{WriterLocked}!bool {
+    if (!options.try_write_gate) return lockBackend(BackendType, backend);
+    if (!@hasField(BackendType, "mu")) return false;
+    if (!backend.mu.tryLock()) return error.WriterLocked;
+    return true;
+}
+
 pub fn unlockBackend(comptime BackendType: type, backend: *BackendType, locked: bool) void {
     if (locked) {
         if (@hasDecl(BackendType, "unlockWithReclamation")) backend.unlockWithReclamation() else backend.mu.unlock();
@@ -4810,7 +4819,7 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
         }
 
         pub fn openWithOptions(backend: *BackendType, namespace: backend_types.Namespace, options: backend_types.BatchOptions) !@This() {
-            const locked = lockBackend(BackendType, backend);
+            const locked = try lockForBatchOpen(BackendType, backend, options);
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
             errdefer releaseWriteReader(BackendType, backend, .write_txn);
@@ -9403,7 +9412,7 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
         }
 
         pub fn openWithOptions(backend: *BackendType, options: backend_types.BatchOptions) !@This() {
-            const locked = lockBackend(BackendType, backend);
+            const locked = try lockForBatchOpen(BackendType, backend, options);
             defer unlockBackend(BackendType, backend, locked);
             try retainReadReader(BackendType, backend, .write_txn);
             errdefer releaseWriteReader(BackendType, backend, .write_txn);

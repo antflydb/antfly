@@ -1228,11 +1228,13 @@ const ApplyTiming = struct {
     total: u64 = 0,
     projection: u64 = 0,
     statement: u64 = 0,
+    owner: u64 = 0,
+    invalidation: u64 = 0,
     phase: []const u8 = "other",
 };
 
 threadlocal var slowest_apply: ApplyTiming = .{};
-threadlocal var timing_phase: []const u8 = "other";
+threadlocal var current_apply: ApplyTiming = .{};
 
 pub const RaftTableApplyStateMachine = struct {
     const RetryApplyCheckpoint = struct {
@@ -2231,6 +2233,7 @@ pub const RaftTableApplyStateMachine = struct {
             return owner.installStatementAtRaftEntry(self.alloc, &install, member);
         }
         const target = record.value.target();
+        const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
         var decoded = owner.applyReturningStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, entry.data, struct {
             fn isTerminal(err: anyerror, batch: antfly.db.types.BatchRequest) bool {
                 return ExpectedApplyFailure.forRequest(err, batch) != null;
@@ -2245,15 +2248,18 @@ pub const RaftTableApplyStateMachine = struct {
             self.recordApplyFailure(group_id, entry.index, entry.term, ExpectedApplyFailure.fromError(err) orelse return err);
             return;
         }
+        const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
+        if (DataServer.trace_statement_rounds) current_apply.owner = invalidation_start -| owner_start;
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(target.table, rows.req);
+        if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(target.table, .{});
+        if (DataServer.trace_statement_rounds) current_apply.invalidation = platform_time.monotonicNs() -| invalidation_start;
         if (DataServer.trace_statement_rounds) {
             // The storage owner runs in a separately compiled module.
             // Observe its successful return before any enrichment barrier
             // or response failure can hide a committed entry.
             if (decoded.coordinator_event) |event| event.trace(target.table);
-            timing_phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
+            current_apply.phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
         }
-        if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(target.table, .{});
     }
 
     fn applyDocumentBatchForEntry(
@@ -2998,7 +3004,7 @@ pub const RaftTableApplyStateMachine = struct {
             }
             const trace = DataServer.trace_statement_rounds;
             const started = if (trace) platform_time.monotonicNs() else 0;
-            if (trace) timing_phase = "other";
+            if (trace) current_apply = .{};
             var projected: u64 = started;
             var statement_ns: u64 = 0;
             defer if (trace) {
@@ -3009,7 +3015,9 @@ pub const RaftTableApplyStateMachine = struct {
                     .total = elapsed,
                     .projection = projected -| started,
                     .statement = statement_ns,
-                    .phase = timing_phase,
+                    .owner = current_apply.owner,
+                    .invalidation = current_apply.invalidation,
+                    .phase = current_apply.phase,
                 };
             };
             if (own_projection) try self.projectOrdinaryEntry(group_id, entry);
@@ -13407,8 +13415,8 @@ pub const DataServer = struct {
             if (round) |r| {
                 const ready = r.slowest_ready_group;
                 const entry = slowest_apply;
-                if (entry.total >= 100 * ms) std.log.warn("slow data apply group={d} bytes={d} total_ms={d} projection_ms={d} statement_ms={d} phase={s}", .{
-                    entry.group, entry.bytes, entry.total / ms, entry.projection / ms, entry.statement / ms, entry.phase,
+                if (entry.total >= 100 * ms) std.log.warn("slow data apply group={d} bytes={d} total_ms={d} projection_ms={d} statement_ms={d} phase={s} owner_ms={d} invalidation_ms={d}", .{
+                    entry.group, entry.bytes, entry.total / ms, entry.projection / ms, entry.statement / ms, entry.phase, entry.owner / ms, entry.invalidation / ms,
                 });
                 std.log.warn("slow data raft turn progress={} wait_ms={d} hold_ms={d} round_ms={d} steps={d} drain_ms={d} apply_ms={d} slow_group={d} group_ms={d} persist_ms={d} inline_apply_ms={d} batch_flush_ms={d} scan_ms={d} transport_ms={d} inbound_ms={d}", .{
                     progress_only,                            waited / ms,                            held / ms,                          r.elapsed_ns / ms,                 r.processed_ready_steps,

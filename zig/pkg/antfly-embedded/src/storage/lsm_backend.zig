@@ -13287,6 +13287,28 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("recreated", try backend.getMergedWithMutable(&backend.mutable, .{}, "a"));
         }
 
+        test "ordered batch admission yields before retaining a bound or namespace writer" {
+            const alloc = std.testing.allocator;
+            var backend = Backend.init(alloc, .{});
+            defer backend.close();
+            var bound = try backend.runtimeStore(alloc, .{ .name = "docs" });
+            defer bound.deinit();
+            const options = backend_types.BatchOptions{ .try_write_gate = true };
+            {
+                try std.testing.expect(backend.mu.tryLock());
+                defer backend.mu.unlock();
+                try std.testing.expectError(error.WriterLocked, backend.beginBatchWithOptions(options));
+                try std.testing.expectError(error.WriterLocked, bound.beginBatchWithOptions(options));
+                try std.testing.expectEqual(@as(usize, 0), backend.active_readers);
+            }
+            // Re-entry after contention must not inherit a gate or pin.
+            var direct = try backend.beginBatchWithOptions(options);
+            direct.abort();
+            var retry = try bound.beginBatchWithOptions(options);
+            retry.abort();
+            try std.testing.expectEqual(@as(usize, 0), backend.active_readers);
+        }
+
         test "bulk append index native bound overlay preserves latest values across drain" {
             const alloc = std.testing.allocator;
             var backend = Backend.init(alloc, .{ .flush_threshold = 1, .bulk_ingest_flush_threshold_multiplier = 2 });
