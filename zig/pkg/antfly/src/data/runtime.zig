@@ -7694,9 +7694,9 @@ pub const DataServer = struct {
             .ptr = self,
             .node = registration.node_id,
             .deliver = receiveStatementParent,
-        }, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect, .copy_local = LocalInstallation.inspectCopy, .barrier_local = LocalInstallation.inspectBarrier }) else {};
-        const split_result = svc.resumeStatementSplit(&self.statement_split_after, .{ .ptr = self, .deliver = LocalInstallation.deliverSplit });
-        try svc.resumePreparedStatement(&self.statement_activation_after, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect });
+        }, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect, .copy_local = LocalInstallation.inspectCopy, .barrier_local = LocalInstallation.inspectBarrier }, .fromAtomic(&self.background_jobs_shutdown)) else {};
+        const split_result = svc.resumeStatementSplit(&self.statement_split_after, .{ .ptr = self, .deliver = LocalInstallation.deliverSplit }, .fromAtomic(&self.background_jobs_shutdown));
+        try svc.resumePreparedStatement(&self.statement_activation_after, .{ .ptr = self, .deliver = LocalInstallation.deliver, .inspect_local = LocalInstallation.inspect }, .fromAtomic(&self.background_jobs_shutdown));
         try split_result;
         try parent_result;
     }

@@ -11543,9 +11543,10 @@ pub const MetadataHttpService = struct {
 
     /// Scan only the existing active transition index. The cursor controls
     /// fairness and is safe to discard after any failure or election.
-    pub fn resumeStatementParents(self: *MetadataHttpService, after: *u64, parents: ?ParentInstaller, inspector: StatementInstaller) !void {
+    pub fn resumeStatementParents(self: *MetadataHttpService, after: *u64, parents: ?ParentInstaller, inspector: StatementInstaller, cancellation: api_operation.CancellationToken) !void {
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-        var request = api_operation.RequestContext{ .deadline_ns = deadline };
+        var request = api_operation.RequestContext{ .deadline_ns = deadline, .cancellation = cancellation };
+        try request.ensureActive();
         const term = self.statementLeaderTerm(request) catch |err| switch (err) {
             error.NotLeader => return,
             else => return err,
@@ -11686,9 +11687,10 @@ pub const MetadataHttpService = struct {
     /// Rebuild an interrupted delivery solely from the in-flight decision.
     /// Never retain partial replies across elections. Already installed
     /// groups can regenerate the exact acknowledgment from their owners.
-    pub fn resumeStatementSplit(self: *MetadataHttpService, after: *u64, installer: ?SplitInstaller) !void {
+    pub fn resumeStatementSplit(self: *MetadataHttpService, after: *u64, installer: ?SplitInstaller, cancellation: api_operation.CancellationToken) !void {
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-        var request = api_operation.RequestContext{ .deadline_ns = deadline };
+        var request = api_operation.RequestContext{ .deadline_ns = deadline, .cancellation = cancellation };
+        try request.ensureActive();
         const term = self.statementLeaderTerm(request) catch |err| switch (err) {
             error.NotLeader => return,
             else => return err,
@@ -11784,9 +11786,10 @@ pub const MetadataHttpService = struct {
 
     /// The scan is a hint. Re-read the plan under current authority before
     /// proposing anything, including on a metadata-only replacement node.
-    pub fn resumePreparedStatement(self: *MetadataHttpService, cursor: *ActivationCursor, installer: StatementInstaller) !void {
+    pub fn resumePreparedStatement(self: *MetadataHttpService, cursor: *ActivationCursor, installer: StatementInstaller, cancellation: api_operation.CancellationToken) !void {
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
-        const request = api_operation.RequestContext{ .deadline_ns = deadline };
+        const request = api_operation.RequestContext{ .deadline_ns = deadline, .cancellation = cancellation };
+        try request.ensureActive();
         _ = self.statementLeaderTerm(request) catch |err| switch (err) {
             error.NotLeader => return,
             else => return err,
@@ -11800,7 +11803,7 @@ pub const MetadataHttpService = struct {
         const a = scratch.allocator();
         const work = try cursor.next(a, store, self.metadata_group_id, deadline, migrate, name) orelse return;
         const table = switch (work) {
-            .start => |candidate| return self.startStatementMigration(candidate.target, candidate.id, installer, deadline),
+            .start => |candidate| return self.startStatementMigration(candidate.target, candidate.id, installer, deadline, cancellation),
             .recover_pending => |id| id,
         };
         // Bound scanning independently of delivery.
@@ -11808,10 +11811,10 @@ pub const MetadataHttpService = struct {
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
         if (plan.ranges.len == 0 or plan.ranges.len > 4096) return error.InvalidTableTransitionFence;
         const allowance = @as(u64, @intCast(plan.ranges.len)) * 2 * std.time.ns_per_s;
-        try self.runStatementActivation(table, null, installer, .{ .deadline_ns = deadline +| allowance });
+        try self.runStatementActivation(table, null, installer, .{ .deadline_ns = deadline +| allowance, .cancellation = cancellation });
     }
 
-    fn startStatementMigration(self: *MetadataHttpService, target: @import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64) !void {
+    fn startStatementMigration(self: *MetadataHttpService, target: @import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64, cancellation: api_operation.CancellationToken) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
@@ -11845,7 +11848,7 @@ pub const MetadataHttpService = struct {
             .incarnation = incarnation,
             .generation = fence.generation,
             .definition = metadata_table_manager.tableDefinitionFingerprint(record),
-        }, installer, .{ .deadline_ns = deadline +| @as(u64, @intCast(view.ranges.len)) * 2 * std.time.ns_per_s });
+        }, installer, .{ .deadline_ns = deadline +| @as(u64, @intCast(view.ranges.len)) * 2 * std.time.ns_per_s, .cancellation = cancellation });
     }
 
     const StatementActivationDriver = struct {
@@ -24087,6 +24090,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
             const activation = @import("storage/statement_activation.zig");
             const visibility = local.storage_db_apply_receipts.visibility;
             signer: local.storage_db_root_signing_identity.State,
+            stop: std.atomic.Value(bool) = .init(false),
             attempts: usize = 0,
 
             active: [32]u8 = @splat(0),
@@ -24111,6 +24115,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
                 const ack = try activation.Ack.sign(alloc, intent, 0, .{ .binding = binding, .progress = progress }, self.signer);
                 self.attempts += 1;
                 if (self.attempts == 1) return error.Timeout;
+                if (self.attempts == 2) self.stop.store(true, .release);
                 return ack;
             }
         };
@@ -24133,11 +24138,18 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
             fn unexpected(_: *anyopaque, _: u64, _: u64, _: []const u8, _: u64, _: u64, _: [32]u8, _: api_operation.RequestContext) anyerror!?Receiver.activation.Split.Installed {
                 return error.UnexpectedSplitDelivery;
             }
-        }.unexpected });
-        try svc.resumePreparedStatement(&activation_cursor, transport);
+        }.unexpected }, .none);
+        // Shutdown races the signed installation response. Keep the durable
+        // prepare for the replacement worker and never publish from this round.
+        try std.testing.expectError(error.Canceled, svc.resumePreparedStatement(&activation_cursor, transport, .fromAtomic(&receiver.stop)));
         try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
+        const pending_after_stop = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
+        try std.testing.expectEqualSlices(u8, migration_bytes, pending_after_stop);
+        var replacement_cursor: MetadataHttpService.ActivationCursor = .{};
+        try svc.resumePreparedStatement(&replacement_cursor, transport, .none);
+        try std.testing.expectEqual(@as(usize, 3), receiver.attempts);
         try svc.runStatementActivation(99, expected, transport, request);
-        try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
+        try std.testing.expectEqual(@as(usize, 3), receiver.attempts);
         // A correctly signed request without a matching pending transition
         // can be ordered but must never authorize successor installation.
         const migration = Receiver.activation;
@@ -24345,11 +24357,11 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         var parent = Parent{ .service = &svc, .term = decision_term, .expected = retirement_digest, .ack = retired };
         const parents = MetadataHttpService.ParentInstaller{ .ptr = &parent, .node = 1, .deliver = Parent.deliver };
         var after: u64 = 0;
-        try std.testing.expectError(error.Timeout, svc.resumeStatementParents(&after, parents, transport));
+        try std.testing.expectError(error.Timeout, svc.resumeStatementParents(&after, parents, transport, .none));
         try std.testing.expect(svc.early_parent == null);
         try std.testing.expect(!(try svc.decisionAdmission(admission, .{})).stable);
         after = 0;
-        try svc.resumeStatementParents(&after, parents, transport);
+        try svc.resumeStatementParents(&after, parents, transport, .none);
         try std.testing.expect(svc.early_parent == null);
         try std.testing.expectEqual(@as(usize, 2), parent.attempts);
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.statementRetirementChallenge(decision_term, prior_cover, step.generation, rolling, request));

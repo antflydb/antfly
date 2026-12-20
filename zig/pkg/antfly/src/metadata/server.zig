@@ -880,14 +880,14 @@ pub const MetadataServer = struct {
         // same recovery scans as co-located owners with remote delivery.
         const remote = service.MetadataHttpService.StatementInstaller{ .ptr = self.svc, .deliver = service.MetadataHttpService.deliverRemoteStatement };
         if (@import("api.zig").statement_split_decoder_ready) {
-            self.svc.resumeStatementParents(&self.statement_parent_after, null, remote) catch |err|
+            self.svc.resumeStatementParents(&self.statement_parent_after, null, remote, .fromAtomic(&self.restore_supervisor_stop)) catch |err|
                 std.log.warn("statement parent recovery deferred err={s}", .{@errorName(err)});
             if (self.restore_supervisor_stop.load(.acquire)) return;
-            self.svc.resumeStatementSplit(&self.statement_split_after, null) catch |err|
+            self.svc.resumeStatementSplit(&self.statement_split_after, null, .fromAtomic(&self.restore_supervisor_stop)) catch |err|
                 std.log.warn("statement split delivery deferred err={s}", .{@errorName(err)});
             if (self.restore_supervisor_stop.load(.acquire)) return;
         }
-        self.svc.resumePreparedStatement(&self.statement_pending_after, remote) catch |err| {
+        self.svc.resumePreparedStatement(&self.statement_pending_after, remote, .fromAtomic(&self.restore_supervisor_stop)) catch |err| {
             if (!self.restore_supervisor_stop.load(.acquire))
                 std.log.warn("statement activation deferred err={s}", .{@errorName(err)});
             return err;
