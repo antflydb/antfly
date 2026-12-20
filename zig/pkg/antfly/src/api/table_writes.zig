@@ -7088,6 +7088,7 @@ pub const ProvisionedTableWriteSource = struct {
     startup_write_cache: ?*ProvisionedTableWriteCache = null,
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime = null,
     routed_backup_source: ?TableWriteSource = null,
+    backup_local_node_id: u64 = 0,
     routed_index_activation_source: ?TableWriteSource = null,
     hosted_transaction_worker: ?distributed_txn.HostedParticipantWorker = null,
     // Hosted storage shares a process-wide cache whose mutex must fence both
@@ -22686,6 +22687,16 @@ pub const ProvisionedTableWriteSource = struct {
     fn backupPinControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, request: @import("antfly_local_sources").storage_db_native_backup_seal.Request, control: backups_api.BackupOperationControl) !?[]u8 {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try control.ensureActive();
+        // The coordinator may not host this range. Seal and release on the
+        // same voter that will export the pin. Internal requests terminate here.
+        if (!control.owner_local_only) {
+            if (control.capture_node_id) |node| {
+                if (self.routed_backup_source) |routed| {
+                    if (node != self.backup_local_node_id)
+                        return routed.backupPinControl(alloc, table_name, group_id, request, control);
+                }
+            }
+        }
         if (comptime control_only_storage_sources) {
             const owner_source = self.groupLocalWriteSource() orelse return error.StorageKernelOwnerUnavailable;
             return owner_source.backupPinControl(alloc, table_name, group_id, request, control);

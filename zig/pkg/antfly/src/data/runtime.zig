@@ -14890,6 +14890,7 @@ pub const DataServer = struct {
             _ = activation.withInternalServiceAuth(api_server_cfg.internal_service_secret, api_server_cfg.internal_service_issuer);
             _ = backup.withIndexActivationAdapter(activation.adapter());
             const routed_source = backup.source();
+            self.write_source.backup_local_node_id = router.localNodeId();
             self.write_source.routed_backup_source = routed_source;
             self.write_source.routed_index_activation_source = routed_source;
             self.liveRuntimeWriteSource().index_activation_ownership = .{

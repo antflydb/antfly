@@ -121,8 +121,17 @@ The suite also exercised three-shard restore after metadata quorum loss
 and a five-voter overwrite restore. It scanned every shard on every
 data voter before and after cold restart, comparing the key and all
 fixture fields. The four cases passed in 104.41 seconds. These clusters
-used full replication. Different per-range rosters have verifier unit
-coverage only.
+used full replication.
+
+Stripped Debug CLI `fa8d91d9b557` also passed an encrypted QuePaxa
+overwrite restore with six data nodes and three replicas per shard.
+At least one source shard excluded the backup coordinator. The coordinator
+routes snapshot seal, release and cancellation to the selected capture
+voter, which also exports the snapshot. The test checked each restored
+shard on its assigned voters, verified protected stores while stopped,
+then checked the same placements and complete rows after cold restart.
+The separate fleet receipt verifier has unit coverage for differing
+rosters. This cluster drill did not issue a multi-roster retirement receipt.
 
 The [local dual-signer drill](e2e/antfly/test_hosted_backup_signers.py)
 passed on stripped macOS arm64 CLI `24e714692540` for the data and

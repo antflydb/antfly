@@ -2091,18 +2091,7 @@ class ThreeByThreeBackupCluster:
             if len(group_ids) != shard_count:
                 return None
 
-            placed_nodes_by_group = {group_id: set() for group_id in group_ids}
-            for intent in snapshot.get("placement_intents", []):
-                if not isinstance(intent, dict) or not isinstance(
-                    intent.get("record"), dict
-                ):
-                    continue
-                record = intent["record"]
-                group_id = int(record.get("group_id", 0))
-                if group_id in placed_nodes_by_group:
-                    placed_nodes_by_group[group_id].add(
-                        int(record.get("local_node_id", 0))
-                    )
+            placed_nodes_by_group = _placement_rosters(snapshot, group_ids)
             if any(
                 len(placed_nodes) != expected_count
                 or not placed_nodes.issubset(expected_node_ids)
@@ -3574,12 +3563,7 @@ def test_quepaxa_initial_placement_spreads_shards(three_by_three_backup_cluster)
         for shard in snapshot["ranges"]
         if int(shard["table_id"]) == cluster.table_ids[table]
     }
-    rosters = {group: set() for group in groups}
-    for intent in snapshot["placement_intents"]:
-        record = intent["record"]
-        nodes = rosters.get(int(record["group_id"]))
-        if nodes is not None:
-            nodes.add(int(record["local_node_id"]))
+    rosters = _placement_rosters(snapshot, groups)
     assert sorted(map(len, rosters.values())) == [3, 3], rosters
     assert set().union(*rosters.values()) == set(cluster.data_node_ids), rosters
 
@@ -3707,7 +3691,14 @@ def _assert_table_protection(
 
 
 def _assert_quepaxa_table_protection(
-    cluster, groups, markers, *, full_text=False, selected_nodes=None, inventory=None
+    cluster,
+    groups,
+    markers,
+    *,
+    full_text=False,
+    selected_nodes=None,
+    inventory=None,
+    rosters=None,
 ):
     keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     key_id = json.loads(keyring.read_text())["active"]
@@ -3745,6 +3736,8 @@ def _assert_quepaxa_table_protection(
             expected_id=projection_key_id,
         )
         for group in groups:
+            if rosters is not None and node not in rosters[group]:
+                continue
             table_stores = _table_directory_stores(root, group, identity)
             for path, owner in table_stores:
                 verify_store(path, owner, keyring, key_id)
@@ -4073,7 +4066,7 @@ def _exercise_encrypted_document_merge(cluster):
 
 
 def _assert_group_local_rows(
-    cluster, topology, documents, *, voters=None, consistency="stale"
+    cluster, topology, documents, *, voters=None, consistency="stale", rosters=None
 ):
     _assert_local_rows_at(
         cluster,
@@ -4082,12 +4075,21 @@ def _assert_group_local_rows(
         topology,
         documents,
         voters=voters,
+        rosters=rosters,
         consistency=consistency,
     )
 
 
 def _assert_local_rows_at(
-    cluster, snapshot, urls, topology, documents, *, voters=None, consistency="stale"
+    cluster,
+    snapshot,
+    urls,
+    topology,
+    documents,
+    *,
+    voters=None,
+    consistency="stale",
+    rosters=None,
 ):
     table_id, groups = topology
     assert snapshot is not None
@@ -4112,6 +4114,11 @@ def _assert_local_rows_at(
                 continue
             for key, expected in documents.items():
                 group = group_by_key[key]
+                if (
+                    rosters is not None
+                    and cluster.data_node_ids[index] not in rosters[group]
+                ):
+                    continue
                 url = (
                     f"{data_url}/internal/v1/groups/{group}/tables/"
                     f"{quote(physical_name, safe='')}/documents/{quote(key, safe='')}"
@@ -7008,7 +7015,9 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
         cluster.stop()
 
 
-def _scan_restored_rows(cluster, topology, documents, expected, *, group=None):
+def _scan_restored_rows(
+    cluster, topology, documents, expected, *, group=None, voters=None
+):
     """Stream the entire primary keyspace from each voter, without a result limit."""
     from recovery.native_primary import group_inventory
 
@@ -7029,6 +7038,8 @@ def _scan_restored_rows(cluster, topology, documents, expected, *, group=None):
     with requests.Session() as session:
         session.headers.update(internal_service_headers())
         for node, url in zip(cluster.data_node_ids, cluster.data_urls, strict=True):
+            if voters is not None and node not in voters:
+                continue
             endpoint = f"{url}/internal/v1/groups/{group}/tables/{quote(physical, safe='')}/documents"
 
             def scan(endpoint=endpoint):
@@ -7049,11 +7060,35 @@ def _scan_restored_rows(cluster, topology, documents, expected, *, group=None):
 
             observed[node] = wait_until(scan, timeout_s=30)
             assert observed[node] == expected, (node, group, observed[node], expected)
+    if voters is not None:
+        assert observed.keys() == voters
     return observed
 
 
-def _verify_restored_ranges(cluster, topology, documents):
-    """Verify every range on a full-roster replicated table, including empty ranges."""
+def _placement_rosters(snapshot, group_ids):
+    placed_nodes_by_group = {group_id: set() for group_id in group_ids}
+    for intent in snapshot.get("placement_intents", []):
+        if not isinstance(intent, dict) or not isinstance(intent.get("record"), dict):
+            continue
+        record = intent["record"]
+        group_id = int(record.get("group_id", 0))
+        if group_id in placed_nodes_by_group:
+            placed_nodes_by_group[group_id].add(int(record.get("local_node_id", 0)))
+    return placed_nodes_by_group
+
+
+def _restore_rosters(cluster, groups, replica_count):
+    rosters = _placement_rosters(cluster.last_metadata_snapshots[0], groups)
+    nodes = set(cluster.data_node_ids)
+    for voters in rosters.values():
+        assert len(voters) == replica_count and voters <= nodes
+    if replica_count < len(nodes):
+        assert len({frozenset(voters) for voters in rosters.values()}) > 1, rosters
+    return rosters
+
+
+def _verify_restored_ranges(cluster, topology, documents, rosters):
+    """Verify every range on its assigned voters, including empty ranges."""
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
         from recovery.native_primary import group_inventory, rows_digest
@@ -7078,7 +7113,9 @@ def _verify_restored_ranges(cluster, topology, documents):
             if part["start_key"] <= key
             and (part["end_key"] is None or key < part["end_key"])
         )
-        _scan_restored_rows(cluster, topology, documents, inventory, group=group)
+        _scan_restored_rows(
+            cluster, topology, documents, inventory, group=group, voters=rosters[group]
+        )
         expected.append(inventory)
     assert sum(g["row_count"] for g in expected) == len(documents)
     return rows_digest(expected)
@@ -7668,6 +7705,22 @@ def test_encrypted_five_voter_cluster_restore_reopens_every_replica(
     )
 
 
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(data_voters=6, protect_quepaxa_replica=True)],
+    indirect=True,
+)
+def test_encrypted_quepaxa_restore_verifies_each_shard_roster(
+    three_by_three_backup_cluster,
+):
+    _three_by_three_cluster_backup_restore(
+        three_by_three_backup_cluster,
+        overwrite=True,
+        verify_protection=True,
+        spread=True,
+    )
+
+
 def _three_by_three_cluster_backup_restore(
     three_by_three_backup_cluster: ThreeByThreeBackupCluster,
     *,
@@ -7676,6 +7729,7 @@ def _three_by_three_cluster_backup_restore(
     interrupt_metadata_quorum: bool = False,
     overwrite: bool = False,
     verify_protection: bool = False,
+    spread: bool = False,
 ) -> None:
     cluster = three_by_three_backup_cluster
     table_name = f"metadata_leader_backup_{time.time_ns()}"
@@ -7685,7 +7739,13 @@ def _three_by_three_cluster_backup_restore(
     session.headers["Connection"] = "close"
 
     data_api_url = cluster.data_api_urls[0]
-    _create_full_roster_table(
+    if spread:
+        cluster._enroll_store_roots()
+    create = (
+        _create_cluster_table_when_admitted if spread else _create_full_roster_table
+    )
+    replicas = 3 if spread else len(cluster.data_node_ids)
+    create(
         cluster,
         session,
         table_name,
@@ -7693,7 +7753,7 @@ def _three_by_three_cluster_backup_restore(
     )
 
     original_topology = wait_until(
-        lambda: cluster.fully_replicated_topology(table_name),
+        lambda: cluster.fully_replicated_topology(table_name, replica_count=replicas),
         timeout_s=90.0,
         interval_s=0.5,
     )
@@ -7701,6 +7761,13 @@ def _three_by_three_cluster_backup_restore(
         f"table did not reach full replication before backup\n{cluster.debug_logs()}"
     )
     original_table_id, original_group_ids = original_topology
+    if spread:
+        source_rosters = _restore_rosters(cluster, original_group_ids, replicas)
+        # QuePaxa sends the backup to the first data node. Exercise the
+        # remote pin path even when it hosts another shard of the same table.
+        assert any(
+            cluster.data_node_ids[0] not in nodes for nodes in source_rosters.values()
+        ), source_rosters
 
     source_docs = {
         "0:backup": {
@@ -8110,7 +8177,7 @@ def _three_by_three_cluster_backup_restore(
 
     assert wait_until(lambda: cluster.refresh_table_identity(table_name), timeout_s=30)
     restored_topology = wait_until(
-        lambda: cluster.fully_replicated_topology(table_name),
+        lambda: cluster.fully_replicated_topology(table_name, replica_count=replicas),
         timeout_s=90.0,
         interval_s=0.5,
     )
@@ -8128,8 +8195,9 @@ def _three_by_three_cluster_backup_restore(
     )
 
     if verify_protection:
+        rosters = _restore_rosters(cluster, restored_group_ids, replicas)
         before_restart = _verify_restored_ranges(
-            cluster, restored_topology, source_docs
+            cluster, restored_topology, source_docs, rosters
         )
         for process in cluster.data_procs:
             process.kill()
@@ -8139,17 +8207,24 @@ def _three_by_three_cluster_backup_restore(
             cluster,
             restored_group_ids,
             tuple(doc["content"].encode() for doc in source_docs.values()),
+            rosters=rosters,
         )
         cluster.restart_crashed_nodes(
             metadata=False, indices=range(len(cluster.data_procs))
         )
         assert wait_until(
-            lambda: cluster.fully_replicated_topology(table_name) == restored_topology,
+            lambda: (
+                cluster.fully_replicated_topology(table_name, replica_count=replicas)
+                == restored_topology
+            ),
             timeout_s=90,
         ), cluster.debug_logs()
-        _assert_group_local_rows(cluster, restored_topology, source_docs)
+        assert _restore_rosters(cluster, restored_group_ids, replicas) == rosters
+        _assert_group_local_rows(
+            cluster, restored_topology, source_docs, rosters=rosters
+        )
         assert (
-            _verify_restored_ranges(cluster, restored_topology, source_docs)
+            _verify_restored_ranges(cluster, restored_topology, source_docs, rosters)
             == before_restart
         )
 
