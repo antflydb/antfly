@@ -17832,6 +17832,17 @@ pub const ApiHttpServer = struct {
         if ((req.source_producer != .unlabelled and req.source_producer != .ordinary) or req.transaction != null or req.online_source != null) return error.InvalidBatchRequest;
         try ensureTableOperationActive(request);
         const source = self.table_writes orelse return error.NotFound;
+        // Charge the public transaction plan before entering the coordinator.
+        // Once a participant has prepared, memory pressure can leave the
+        // outcome unknown and cannot justify retrying a stateless batch.
+        var plan_reservation: ?resource_manager_mod.Reservation = if (self.shared_resource_manager) |manager|
+            manager.reserveImmediate(.relational_preparation_working_set, @sizeOf(distributed_txn.TableCommitRequest)) catch |err| switch (err) {
+                error.ResourceBudgetExceeded => return error.Backpressured,
+                else => return error.InternalFailure,
+            }
+        else
+            null;
+        defer if (plan_reservation) |*reservation| reservation.release();
         const stall_batch = db_mod.types.write_stall_trace.batch(req.writes);
         db_mod.types.write_stall_trace.phase(stall_batch, "public_schema");
         defer db_mod.types.write_stall_trace.phase(stall_batch, "public_return");
@@ -49157,7 +49168,13 @@ test "api http server routes table batches through the batch commit hook" {
 
     var status = FakeStatus{};
     var writes = FakeWrites{};
-    var server = ApiHttpServer.init(std.testing.allocator, .{}, status.iface(), null, writes.source());
+    const plan_size = @sizeOf(distributed_txn.TableCommitRequest);
+    var manager = resource_manager_mod.ResourceManager.init(.{
+        .memory_budget = .{ .hard_limit_bytes = plan_size * 2 },
+        .identity_allocator = std.testing.allocator,
+    });
+    defer manager.deinit(std.testing.allocator);
+    var server = ApiHttpServer.init(std.testing.allocator, .{ .resource_manager = &manager }, status.iface(), null, writes.source());
     defer server.deinit();
     const batch_body = try test_contract_helpers.normalizeBatchRequest(
         std.testing.allocator,
@@ -49165,6 +49182,24 @@ test "api http server routes table batches through the batch commit hook" {
     );
     defer std.testing.allocator.free(batch_body);
 
+    const baseline = manager.snapshot().memory.used_bytes;
+    {
+        var occupied = try manager.reserveImmediate(.inference_model_residency, plan_size * 2 - baseline);
+        defer occupied.release();
+        var denied = try executeHttpxTestRequest(&server, .{
+            .method = .POST,
+            .uri = "/tables/docs/batch",
+            .content_type = "application/json",
+            .body = batch_body,
+        });
+        defer denied.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u16, 429), denied.status);
+        try std.testing.expectEqualStrings("1", denied.header("Retry-After").?);
+        try std.testing.expect(std.mem.indexOf(u8, denied.body, "table_backpressured") != null);
+        try std.testing.expectEqual(@as(usize, 0), writes.batch_commit_calls);
+        try std.testing.expectEqual(@as(usize, 0), writes.transaction_calls);
+        try std.testing.expectEqual(@as(usize, 0), writes.batch_calls);
+    }
     var resp = try executeHttpxTestRequest(&server, .{
         .method = .POST,
         .uri = "/tables/docs/batch",
@@ -49173,6 +49208,7 @@ test "api http server routes table batches through the batch commit hook" {
     });
     defer resp.deinit(std.testing.allocator);
 
+    try std.testing.expectEqual(baseline, manager.snapshot().memory.used_bytes);
     try std.testing.expectEqual(@as(u16, 201), resp.status);
     var parsed = try std.json.parseFromSlice(metadata_openapi.BatchResponse, std.testing.allocator, resp.body, .{});
     defer parsed.deinit();
