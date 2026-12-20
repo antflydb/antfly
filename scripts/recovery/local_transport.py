@@ -59,6 +59,7 @@ MANAGED_CHECKPOINTS = managed_cases(
 )
 FOCUSED = {
     "managed-checkpoints": MANAGED_CHECKPOINTS,
+    "managed-encrypted-checkpoints": MANAGED_CHECKPOINTS,
     "managed-grants": managed_cases(
         "document", "document-multiple-fields", "document-field-roles", columns=True
     ),
@@ -196,7 +197,7 @@ def recovery_timings(case, name):
     return timings
 
 
-def verify_results(path, matrix):
+def verify_results(path, matrix, *, require_volume=False):
     expected = expected_cases(matrix)
     seen = set()
     timings = {}
@@ -206,6 +207,16 @@ def verify_results(path, matrix):
             raise ValueError(f"unexpected or repeated test: {name}")
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required test did not pass: {name}")
+        if require_volume:
+            markers = [
+                prop.get("value")
+                for prop in case.findall("./properties/property")
+                if prop.get("name") == "encrypted_checkpoint_volume"
+            ]
+            if markers != ["verified"]:
+                raise ValueError(
+                    f"missing or invalid encrypted volume evidence: {name}"
+                )
         timings.update(recovery_timings(case, name))
         seen.add(name)
     if missing := expected - seen:
@@ -248,7 +259,11 @@ def run_suite(directory, matrix, env):
             stdout=sys.stderr,
             check=True,
         )
-        return verify_results(report, matrix)
+        return verify_results(
+            report,
+            matrix,
+            require_volume=env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1",
+        )
 
 
 def local_environment(tools, required):
@@ -302,7 +317,14 @@ def report_run(scope, tools, builds, started, cases, timings):
 def qualify_focused(binary, focus):
     matrix = FOCUSED[focus]
     tools = {"antfly": binary.resolve(strict=True)}
-    env = local_environment(tools, TLS_TOOLS if focus == "managed-checkpoints" else ())
+    env = local_environment(
+        tools,
+        TLS_TOOLS
+        if focus in ("managed-checkpoints", "managed-encrypted-checkpoints")
+        else (),
+    )
+    if focus == "managed-encrypted-checkpoints":
+        env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
     started = datetime.now(UTC)
     cases, timings = run_suite(E2E, matrix, env)

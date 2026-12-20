@@ -722,27 +722,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             "data_group": str(group),
             "nonce": secrets.token_hex(32),
         }
-        last = None
-
-        def readiness_denial():
-            nonlocal last
-            last = self.request_checkpoint_rollout(request)
-            return last if last is not None and last.status_code != 503 else None
-
-        denied = wait_until(
-            readiness_denial,
-            timeout_s=30,
-            ready_when=lambda response: response is not None,
-        )
-        assert denied is not None, (
-            last.text if last is not None else None,
-            self.debug_logs(),
-        )
-        assert denied.status_code == 400, denied.text
-        assert denied.text == "InvalidCheckpointVerifier", denied.text
-
-        # The physical table and its original classical roster already exist.
-        self._enroll_store_roots(prepare_pq=True)
+        # Managed publication already requires enrolled voters. Activation
+        # now verifies those same roots at the current cohort revision.
         active = self.wait_for_checkpoint_policy(request)
         assert active["status"] == "active"
         assert active["data_group"] == str(group)
@@ -1963,12 +1944,6 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     )
     if callspec is not None and callspec.params.get("independent_roles"):
         previous_package = os.environ.get("ANTFLY_PRE_FIELD_ROLES_BIN")
-    elif (
-        callspec is not None
-        and callspec.params.get("file_cipher") is not None
-        and not callspec.params.get("strict_pq")
-    ):
-        previous_package = os.environ.get("ANTFLY_PRE_MANAGED_FILE_CIPHER_BIN")
     elif mixed_relational:
         previous_package = os.environ.get("ANTFLY_PRE_RELATIONAL_COLUMNS_BIN")
     if previous_package:
@@ -1981,15 +1956,18 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
     )
     with ExitStack() as resources:
         volume = os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == "1"
-        if volume and (
-            range_reads
-            or request.node.name == "test_live_replica_rotation_waits_for_quorum"
-        ):
+        rotation = request.node.name == "test_live_replica_rotation_waits_for_quorum"
+        mounted = volume and (range_reads or rotation or strict_pq)
+        if mounted:
             from encrypted_volumes import encrypted_image
 
-            name = "managed-range" if range_reads else "managed-rotation"
+            name = (
+                "managed-checkpoint"
+                if strict_pq
+                else ("managed-range" if range_reads else "managed-rotation")
+            )
             tmp_path = resources.enter_context(encrypted_image(name))
-            if range_reads:
+            if range_reads or strict_pq:
                 monkeypatch.setenv("TMPDIR", str(tmp_path))
         if wide_join:
             spill_root = tmp_path / "managed-sql-spill"
@@ -2021,10 +1999,23 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
             ),
         )
         try:
-            if volume and range_reads:
-                assert cluster.root.stat().st_dev == tmp_path.stat().st_dev
+            if mounted:
+                device = tmp_path.stat().st_dev
+                assert cluster.root.stat().st_dev == device
+                assert all(
+                    path.stat().st_dev == device for path in cluster.data_volumes
+                )
+                assert cluster.primary_keyrings.stat().st_dev == device
+                if strict_pq:
+                    assert cluster.snapshot_keyrings.stat().st_dev == device
+                    request.node.user_properties.append(
+                        ("encrypted_checkpoint_volume", "verified")
+                    )
                 if wide_join:
                     assert spill_root.stat().st_dev == tmp_path.stat().st_dev
+            # Managed publications and SQL range grants require enrolled PQ
+            # voters before the first reservation, even without checkpoint TLS.
+            cluster._enroll_store_roots(prepare_pq=True)
             yield cluster
         finally:
             report = getattr(request.node, "rep_call", None)
@@ -2113,7 +2104,6 @@ def _install_native_archive_signatures(
 def test_native_point_write_after_leader_replacement(managed_enrollment_cluster):
     """Exercise the packaged API/data callback boundary with a stale leader hint."""
     cluster = managed_enrollment_cluster
-    cluster._enroll_store_roots(prepare_pq=True)
     policy = secrets.token_hex(16)
     _write_keyring(cluster.primary_keyrings / f"{policy}.json")
     name = "encrypted_leader_replacement"
@@ -2231,7 +2221,6 @@ def test_native_encrypted_document_lifecycle(
     managed_enrollment_cluster, signed_manifest
 ):
     cluster = managed_enrollment_cluster
-    cluster._enroll_store_roots(prepare_pq=True)
     policy = secrets.token_hex(16)
     _write_keyring(cluster.primary_keyrings / f"{policy}.json")
     name = "native_encrypted_documents"
@@ -4362,18 +4351,17 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
         primary_files = list(replica_root.glob("managed-tables/group-*/primary.aflite"))
         assert len(primary_files) == ranges, cluster.debug_logs()
         assert all(path.stat().st_size > 0 for path in primary_files)
-        if file_cipher == "aes256-gcm":
-            recovered = list(
-                replica_root.glob("group-*/node-*/cohort-recovery/cut-*/primary.aflite")
-            )
-            recovered_primaries.extend(recovered)
-            for path in primary_files + recovered:
-                with path.open("rb") as primary:
-                    assert b"antfly/lite-file-key/aes256-gcm/v1" in primary.read(
-                        65536
-                    ), path
+        recovered = list(
+            replica_root.glob("group-*/node-*/cohort-recovery/cut-*/primary.aflite")
+        )
+        recovered_primaries.extend(recovered)
+        for path in primary_files + recovered:
+            with path.open("rb") as primary:
+                assert b"antfly/lite-file-key/aes256-gcm/v1" in primary.read(65536), (
+                    path
+                )
         assert_no_cleartext(replica_root, tuple(secrets_to_scan))
-    if file_cipher == "aes256-gcm" and checkpoint_compaction == "transfer":
+    if checkpoint_compaction == "transfer":
         assert recovered_primaries, cluster.debug_logs()
     if strict_pq:
 
@@ -5105,7 +5093,6 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
     managed_enrollment_cluster,
 ):
     cluster = managed_enrollment_cluster
-    cluster._enroll_store_roots(prepare_pq=True)
     cluster.cold_restart_metadata_voters()
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
     api = cluster.data_api_urls[0]
@@ -5230,7 +5217,6 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
 def test_live_replica_rotation_waits_for_quorum(managed_enrollment_cluster):
     psycopg = pytest.importorskip("psycopg")
     cluster = managed_enrollment_cluster
-    cluster._enroll_store_roots(prepare_pq=True)
     policy = secrets.token_hex(16)
     enrollment = secrets.token_hex(16)
     _write_keyring(

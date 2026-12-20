@@ -32,11 +32,18 @@ TIMINGS = {
 }
 
 
-def results(path, names):
+def results(path, names, *, volume=False):
     suite = ET.Element("testsuite")
     for name in names:
         module, test = name.split(".py::")
         case = ET.SubElement(suite, "testcase", classname=module, name=test)
+        if volume:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="encrypted_checkpoint_volume",
+                value="verified",
+            )
         if name == local.CUTOVER_CASE:
             properties = ET.SubElement(case, "properties")
             for key, value in TIMINGS.items():
@@ -285,6 +292,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
     [
         ("managed-grants", 5, {"antfly"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
+        ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )
 def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
@@ -294,7 +302,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
     matrix = local.FOCUSED[focus]
     expected = local.expected_cases(matrix)
     assert len(expected) == count
-    if focus == "managed-checkpoints":
+    if focus.endswith("checkpoints"):
         assert expected <= local.expected_cases(local.SERVER)
     calls = []
 
@@ -318,7 +326,9 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         path = next(
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
-        results(path, expected)
+        mounted = focus == "managed-encrypted-checkpoints"
+        assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
+        results(path, expected, volume=mounted)
         calls.append(command)
 
     monkeypatch.setattr(local.subprocess, "run", run)
@@ -344,3 +354,13 @@ def test_reject_incomplete_or_ambiguous_scope(monkeypatch, args):
     with pytest.raises(SystemExit) as error:
         local.main()
     assert error.value.code == 2
+
+
+def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path):
+    path = tmp_path / "results.xml"
+    matrix = local.MANAGED_CHECKPOINTS
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    suite[0].remove(suite[0].find("properties"))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, require_volume=True)

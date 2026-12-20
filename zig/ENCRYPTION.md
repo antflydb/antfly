@@ -3988,8 +3988,7 @@ audit attestations and externally issued signatures with their owners.
 
 For a deployment that requires post-quantum Raft authentication, use
 `require_mlkem1024_mldsa87` for the TLS server identity and require the
-enrolled ML-DSA-87 root identity for peer grants and checkpoint authorization
-once those protocols support it. Record the two results separately. A strict
+enrolled ML-DSA-87 root identity for managed cohort checkpoint authorization. Record the two results separately. A strict
 TLS connection provides evidence about the TLS server certificate and key
 exchange. It does not establish that a checkpoint is authorized by a
 post-quantum cohort identity. The current Ed25519-only application protocols
@@ -4040,16 +4039,38 @@ receipt with its enrolled ML-DSA-87 key. This adds 4,628 bytes to local
 staging evidence. Cutover verifies both signatures against the current
 enrolled roots. The focused tests reject a missing or altered recipient
 proof, a changed verifier and a classical grant under strict policy.
-Historical policy retains the classical grant format. Non-cohort
+A live managed cohort cannot negotiate a classical grant. Non-cohort
 transfers without verifier pins still use Ed25519.
 [Checkpoint read capability](pkg/antfly/src/raft/transport/managed_checkpoint_read_capability.zig)
 
-The stripped Debug CLI `95ec08ab3359` passed the local strict-PQ
-relational checkpoint transfer test with HAProxy 3.2.9, encrypted APFS
-and AES-256-GCM primaries. After 4,160 writes, a lagging voter caught up
-from a compacted checkpoint. The drill checked the reopened checkpoint,
-the retained policy and recovery of the encrypted primary. It observed
-peer setup, batches and snapshot capability requests through the proxy.
+To exercise both managed document and relational checkpoint recovery on
+disposable encrypted volumes, use the E2E Python environment and a stripped
+CLI. From the repository root, put HAProxy and OpenSSL with
+`SecP384r1MLKEM1024` and `mldsa87` support on PATH or set
+`ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL`. Run
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus managed-encrypted-checkpoints --binary zig/zig-out/bin/antfly
+```
+
+This scope mounts disposable encrypted APFS or LUKS2 images. Each case
+checks that the cluster root, data voters and primary and snapshot keyrings
+reside on the mounted device. Missing volume evidence or a skipped test
+fails qualification. The report records the exact cases and executable
+digests. The narrower `managed-checkpoints` scope runs without requesting
+a mount and provides no volume evidence.
+
+The stripped Debug CLI from `02afc94063` (SHA-256 prefix
+`b34892a9344e`) passed both local cases on encrypted APFS. Each wrote
+4,160 rows, transferred a compacted checkpoint to a lagging voter and
+cold-restarted the data voters. Both checked AES-256-GCM headers on
+the live and recovered primaries, scanned replicas for plaintext and
+verified the retained checkpoint policy. Document reads exercised
+field-specific grants. Relational reads checked protected columns and
+retried tracked operations. HAProxy observed cohort setup, batches,
+activation and capability requests over the strict hybrid TLS path.
+The run preceded the coordinator voter hint in `2566acf838`.
 Deployed proxy and provider connections require separate verification.
 [Cluster checkpoint test](e2e/antfly/test_managed_enrollment.py)
 
