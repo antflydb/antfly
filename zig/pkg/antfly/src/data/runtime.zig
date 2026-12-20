@@ -7723,7 +7723,9 @@ pub const DataServer = struct {
         // Dispatch cadence limits how many ranges we start. An admitted
         // lookup and close each get a bounded operation budget, even if a
         // prior lookup used the remainder of the dispatch window.
-        const operationDeadline = @import("statement_recovery.zig").operationDeadline;
+        // Idle closes are independent. A single slow owner must not consume
+        // an entire foreground statement deadline before its peers get a turn.
+        const operation_ns = 250 * std.time.ns_per_ms;
         const deadline = self.dataRaftMonotonicNs() +| 100 * std.time.ns_per_ms;
         self.statement_retry_ns.store(deadline, .release);
         // One authoritative table projection per contiguous batch. This
@@ -7737,7 +7739,10 @@ pub const DataServer = struct {
         var attempted: usize = 0;
         for (0..1024) |_| {
             if (attempted == 8 or self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
-            const visit = try self.statement_sweep.next(self.alloc, catalog, operationDeadline(budget.nowNs())) orelse {
+            // Capturing the shared catalog is prerequisite to every visit.
+            // Preserve its independent budget even on a cold directory.
+            const lookup_deadline = @import("statement_recovery.zig").operationDeadline(budget.nowNs());
+            const visit = try self.statement_sweep.next(self.alloc, catalog, lookup_deadline) orelse {
                 // Skip the long idle pause if a range lost its append
                 // window. Finish visiting peers first so a busy range
                 // cannot starve the rest of the table.
@@ -7753,12 +7758,16 @@ pub const DataServer = struct {
             // an entire catalog sweep. Reacquire all evidence after releasing
             // the failed attempt. Bound retries per visit so a busy shard
             // cannot monopolize the worker or reset the operation deadline.
-            const until = operationDeadline(budget.nowNs());
-            const close_deadline = operationDeadline(self.dataRaftMonotonicNs());
+            const until = budget.nowNs() +| operation_ns;
+            const close_deadline = self.dataRaftMonotonicNs() +| operation_ns;
             for (0..3) |attempt| {
                 if (self.background_jobs_shutdown.load(.acquire)) return;
                 self.tryCloseStatementRange(&batch, table.table_id, table.name, visit.range.group_id, until, close_deadline) catch |err| switch (err) {
                     error.NotLeader, error.TopologyChanged => break,
+                    error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => {
+                        self.statement_close_deferred = true;
+                        break;
+                    },
                     error.ReadUnavailable, error.StorageBusy, error.RaftApplyWriterUnavailable => {
                         if (attempt == 2 or self.dataRaftMonotonicNs() >= deadline) {
                             self.statement_close_deferred = true;
@@ -8182,7 +8191,22 @@ pub const DataServer = struct {
 
     fn tryCloseStatementRange(self: *DataServer, batch: *?antfly.public_api.table_catalog.AuthoritativeTableRoutingSnapshot, table_id: u64, table: []const u8, group: u64, until: u64, deadline: u64) !void {
         const owner = self.kernel_owner_source orelse return;
-        const before = try captureFrozenReadProof(self, group);
+        // No apply fence, write admission or owner lease is held yet. Join
+        // a nearby Raft turn rather than repeatedly losing the same try-lock.
+        // The final lock under admission must remain nonblocking.
+        const close_start = self.dataRaftMonotonicNs();
+        const slice = @min(10 * std.time.ns_per_ms, deadline -| close_start);
+        if (slice == 0) return error.ReadUnavailable;
+        var phase: enum { capture, catalog, observe, admission, append, accepted } = .capture;
+        defer if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
+            const elapsed = (self.dataRaftMonotonicNs() -| close_start) / std.time.ns_per_ms;
+            if (elapsed >= 100) std.log.warn("slow statement close group={d} phase={s} elapsed_ms={d}", .{ group, @tagName(phase), elapsed });
+        };
+        const before = self.captureStatementProof(group, platform_time.monotonicNs() +| slice) catch |err| switch (err) {
+            error.Timeout => return error.ReadUnavailable,
+            else => return err,
+        };
+        phase = .catalog;
         const catalog = self.write_source.catalog;
         const routes = antfly.public_api.table_catalog;
         if (batch.*) |*prior| {
@@ -8217,16 +8241,19 @@ pub const DataServer = struct {
         const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
         const digest = try target.admissionDigest(self.alloc);
         const remaining = deadline -| self.dataRaftMonotonicNs();
+        phase = .observe;
         const probe = (try owner.observeStatement(group, table, desc, timeline.lineage, null, platform_time.monotonicNs() +| remaining)).progress;
         // Encode and revalidate the catalog outside the Raft critical section.
         const through = probe.progress.idleClose(self.dataRaftRealtimeNs()) orelse return;
         const encoded = try commands.encode(self.alloc, target, .{ .close = through }, null);
         defer self.alloc.free(encoded);
+        phase = .admission;
         const admission_source = &(self.data_raft_apply orelse return).write_source;
         const admission_deadline = admission_source.catalog.budget(null).nowNs() +| (deadline -| self.dataRaftMonotonicNs());
         var guard = try admission_source.acquireRoutedWriteAdmission(self.alloc, table, fence, admission_deadline, .none);
         defer guard.deinit();
         try routes.validateCatalogRouteFenceUntil(self.alloc, catalog, table, fence, until);
+        phase = .append;
         if (!self.data_raft_mutex.tryLock()) return error.ReadUnavailable;
         defer self.data_raft_mutex.unlock();
         const proof = try self.statementBarrierLocked(group, before);
@@ -8248,7 +8275,8 @@ pub const DataServer = struct {
             .maintenance_allowed = true,
             .outstanding_index = null,
         }, status.last_index)) return error.ReadUnavailable;
-        if (self.background_jobs_shutdown.load(.acquire) or self.dataRaftMonotonicNs() >= deadline) return;
+        if (self.background_jobs_shutdown.load(.acquire)) return;
+        if (self.dataRaftMonotonicNs() >= deadline) return error.ReadUnavailable;
         apply.statement_permit = .{ .group = group, .completed = proof.applied_index, .bytes = encoded, .target = digest };
         defer apply.statement_permit = null;
         var accepted: ?u64 = null;
@@ -8256,6 +8284,7 @@ pub const DataServer = struct {
             if (accepted != null) return;
             return err;
         };
+        phase = .accepted;
     }
 
     fn runGraphEndpointCleanupRound(self: *DataServer) !void {
@@ -13316,15 +13345,45 @@ pub const DataServer = struct {
         try self.runControlRoundOnly();
     }
 
+    const trace_statement_rounds = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
+
+    // Copy diagnostics under the owner mutex and emit them only after unlock.
+    // A failed turn has no current HostRound, so never report the last success.
+    fn runDataRaftTurn(self: *DataServer, raft: *antfly.raft.ManagedHttpHostService, comptime progress_only: bool) !void {
+        const queued = if (trace_statement_rounds) platform_time.monotonicNs() else 0;
+        lockAtomic(&self.data_raft_mutex);
+        const acquired = if (trace_statement_rounds) platform_time.monotonicNs() else 0;
+        const result = if (progress_only) raft.runRaftProgressOnly() else raft.runRound();
+        if (!trace_statement_rounds) {
+            self.data_raft_mutex.unlock();
+            return result;
+        }
+        const held = platform_time.monotonicNs() -| acquired;
+        const waited = acquired -| queued;
+        const ms = std.time.ns_per_ms;
+        const slow = held +| waited >= 250 * ms;
+        const round = if (result) |_| (if (slow) raft.lastRuntimeRound() else null) else |_| null;
+        self.data_raft_mutex.unlock();
+        if (slow) {
+            if (round) |r| {
+                const ready = r.slowest_ready_group;
+                std.log.warn("slow data raft turn progress={} wait_ms={d} hold_ms={d} round_ms={d} steps={d} drain_ms={d} apply_ms={d} slow_group={d} group_ms={d} persist_ms={d} inline_apply_ms={d} batch_flush_ms={d} scan_ms={d} transport_ms={d} inbound_ms={d}", .{
+                    progress_only,                            waited / ms,                            held / ms,                          r.elapsed_ns / ms,                 r.processed_ready_steps,
+                    r.drain_ready_elapsed_ns / ms,            r.apply_flush_elapsed_ns / ms,          ready.group_id,                     ready.elapsed_ns / ms,             ready.persist_ready_elapsed_ns / ms,
+                    ready.inline_apply_flush_elapsed_ns / ms, r.persist_batch_finish_elapsed_ns / ms, r.drain_ready_scan_elapsed_ns / ms, r.transport_flush_elapsed_ns / ms, r.inbound_drain_elapsed_ns / ms,
+                });
+            } else std.log.warn("slow data raft turn progress={} wait_ms={d} hold_ms={d} no_round=true", .{ progress_only, waited / ms, held / ms });
+        }
+        return result;
+    }
+
     /// Advances only the latency-sensitive data Raft runtime. Production
     /// runtimes drive this from a dedicated ticker so metadata and storage I/O
     /// in the control round cannot starve elections, heartbeats, or apply.
     pub fn runRaftRoundOnly(self: *DataServer) !void {
         if (self.data_raft) |raft| {
             if (self.work_cost_port) |port| try port.charge(.raft_round, 1);
-            lockAtomic(&self.data_raft_mutex);
-            defer self.data_raft_mutex.unlock();
-            try raft.runRound();
+            try self.runDataRaftTurn(raft, false);
         }
     }
 
@@ -13429,9 +13488,7 @@ pub const DataServer = struct {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const raft = self.data_raft orelse return;
         if (self.work_cost_port) |port| try port.charge(.raft_round, 1);
-        lockAtomic(&self.data_raft_mutex);
-        defer self.data_raft_mutex.unlock();
-        raft.runRaftProgressOnly() catch |err| try handleRaftProgressError(err);
+        self.runDataRaftTurn(raft, true) catch |err| try handleRaftProgressError(err);
     }
 
     fn raftQuarantineAdminSource(self: *DataServer) antfly.public_api.http_server.RaftQuarantineAdminSource {
@@ -16095,6 +16152,7 @@ pub const DataServer = struct {
             const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
             try proof.requireMount(raft.host.http_host.host.runtime_host.group_incarnations.get(group_id));
             try proof.validate(apply_sm.read_barriers.incarnation, status.hard.current_term, raft.host.http_host.host.isLocalLeader(group_id), status.hard.commit_index);
+            if (self.dataRaftMonotonicNs() >= deadline) return error.ReadUnavailable;
             try raft.requestReadIndex(group_id, registration.request_ctx);
         }
         while (self.dataRaftMonotonicNs() < deadline) {
@@ -16140,13 +16198,16 @@ pub const DataServer = struct {
             const status = raft.host.http_host.host.raftStatus(group_id) orelse return error.UnknownGroup;
             prefix.replica_epoch = raft.host.http_host.host.runtime_host.group_incarnations.get(group_id) orelse return error.UnknownGroup;
             _ = try prefix.qualify(apply_sm.read_barriers.incarnation, prefix.replica_epoch, status.hard.current_term, raft.host.http_host.host.isLocalLeader(group_id), null, 0);
+            if (self.dataRaftMonotonicNs() >= deadline) return error.ReadUnavailable;
             try raft.requestReadIndex(group_id, registration.request_ctx);
         }
         var quorum: ?u64 = null;
         while (self.dataRaftMonotonicNs() < deadline) {
             if (cancellation.isCancelled()) return error.Cancelled;
+            // The tracker observes quorum independently of local apply.
+            // Leave the owner available to process the response until then.
             if (quorum == null) quorum = apply_sm.read_barriers.takeObservedIndex(registration.token);
-            if (!self.data_raft_mutex.tryLock()) {
+            if (quorum == null or !self.data_raft_mutex.tryLock()) {
                 try io.sleep(.fromMilliseconds(1), .awake);
                 continue;
             }
@@ -16316,7 +16377,10 @@ pub const DataServer = struct {
             break :zig017_failure error.BackendRuntimeUnavailable;
         };
         const timeout_ns = @as(u64, @min(timeout_ms orelse 5_000, 5_000)) * std.time.ns_per_ms;
-        const deadline_ns = self.dataRaftMonotonicNs() +| timeout_ns;
+        const started_ns = self.dataRaftMonotonicNs();
+        const deadline_ns = started_ns +| timeout_ns;
+        var submissions: usize = 0;
+        var first_submission_ms: ?u64 = null;
         if (cancellation.isCancelled()) return zig017_failure: {
             zig017_return_error = error.Cancelled;
             break :zig017_failure error.Cancelled;
@@ -16332,15 +16396,19 @@ pub const DataServer = struct {
         errdefer if (zig017_return_error) |err| if (err == error.ReadIndexTimeout or (err == error.Cancelled and self.dataRaftMonotonicNs() +| (500 * std.time.ns_per_ms) >= deadline_ns)) {
             const needs_quorum = apply_sm.read_barriers.needsReadIndex(registration.token);
             const installed = apply_sm.read_barriers.appliedIndex(group_id);
-            if (self.data_raft_mutex.tryLock()) {
+            // Registration precedes mutex admission. A waiter with no
+            // submissions is still waiting for local access, not quorum.
+            const busy = !self.data_raft_mutex.tryLock();
+            const observed = if (busy) null else blk: {
                 defer self.data_raft_mutex.unlock();
-                if (raft.host.http_host.host.runtime_host.group(group_id)) |group| {
-                    const status = group.status();
-                    std.log.warn("data read-index wait failed error={s} group_id={d} needs_quorum={} installed={d} leader={?} term={d} commit={d} applied={d}", .{
-                        @errorName(err), group_id, needs_quorum, installed, status.soft.leader_id, status.hard.current_term, status.hard.commit_index, status.applied_index,
-                    });
-                }
-            } else std.log.warn("data read-index wait failed error={s} group_id={d} needs_quorum={} installed={d} raft_lock_busy=true", .{ @errorName(err), group_id, needs_quorum, installed });
+                const group = raft.host.http_host.host.runtime_host.group(group_id) orelse break :blk null;
+                const status = group.status();
+                break :blk .{ .leader = status.soft.leader_id, .term = status.hard.current_term, .commit = status.hard.commit_index, .applied = status.applied_index };
+            };
+            std.log.warn("data read-index wait failed error={s} group_id={d} needs_quorum={} installed={d} raft_lock_busy={} budget_ms={d} submissions={d} first_submission_ms={?} leader={?} term={?} commit={?} applied={?}", .{
+                @errorName(err),                      group_id,                           needs_quorum,                         installed,                             busy, timeout_ns / std.time.ns_per_ms, submissions, first_submission_ms,
+                if (observed) |o| o.leader else null, if (observed) |o| o.term else null, if (observed) |o| o.commit else null, if (observed) |o| o.applied else null,
+            });
         };
 
         // Admission is part of the same read budget as quorum/apply. A
@@ -16387,7 +16455,10 @@ pub const DataServer = struct {
         // backoff under the original deadline; quorum and local apply remain
         // mandatory. Stop retransmitting once its first proof is observed.
         var retry_delay_ns: u64 = 100 * std.time.ns_per_ms;
-        var next_request_ns = self.dataRaftMonotonicNs() +| retry_delay_ns;
+        const submitted_ns = self.dataRaftMonotonicNs();
+        first_submission_ms = (submitted_ns -| started_ns) / std.time.ns_per_ms;
+        submissions = 1;
+        var next_request_ns = submitted_ns +| retry_delay_ns;
         while (self.dataRaftMonotonicNs() < deadline_ns) {
             if (cancellation.isCancelled()) return zig017_failure: {
                 zig017_return_error = error.Cancelled;
@@ -16413,6 +16484,7 @@ pub const DataServer = struct {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });
+                submissions += 1;
                 retry_delay_ns = @min(retry_delay_ns * 2, std.time.ns_per_s);
                 next_request_ns = self.dataRaftMonotonicNs() +| retry_delay_ns;
             }
@@ -42945,7 +43017,7 @@ fn remoteTableLifecycleMatches(
         .present => {
             const record = table orelse return false;
             // Object tables commit catalog definitions without native placement.
-            return record.storage.engine == .object or remoteTableRangesReady(snapshot, record.table_id);
+            return snapshot.tableReady(&record, .all);
         },
         .absent => table == null,
     };
@@ -42990,61 +43062,6 @@ fn remoteFindProjectedTableByName(
         if (std.mem.eql(u8, table.name, table_name)) return table;
     }
     return null;
-}
-
-fn remoteTableRangesReady(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    table_id: u64,
-) bool {
-    var range_count: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table_id) continue;
-        range_count += 1;
-        if (!remoteGroupReadyForTableLifecycle(snapshot, range.group_id)) return false;
-    }
-    return range_count > 0;
-}
-
-fn remoteGroupReadyForTableLifecycle(
-    snapshot: *const antfly.metadata_api.AdminSnapshot,
-    group_id: u64,
-) bool {
-    const status = blk: {
-        for (snapshot.merged_group_statuses) |candidate| {
-            if (candidate.group_id == group_id) break :blk candidate;
-        }
-        return false;
-    };
-
-    if (status.updated_at_millis == 0) return false;
-    if (!status.leader_known) return false;
-    if (status.joint_consensus) return false;
-    if (status.transition_pending) return false;
-    if (status.replay_required and !status.replay_caught_up) return false;
-
-    var expected: u16 = 0;
-    for (snapshot.placement_intents) |intent| {
-        if (intent.record.group_id == group_id) expected +|= 1;
-    }
-
-    if (status.voter_count_known) {
-        if (expected > 0 and status.voter_count != expected) return false;
-        return status.healthy_voter_reports >= status.voter_count;
-    }
-
-    if (expected == 0) return true;
-
-    var healthy_reporting: usize = 0;
-    for (snapshot.stores) |store| {
-        if (!store.live) continue;
-        if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-        for (store.group_statuses) |group_status| {
-            if (group_status.group_id != group_id) continue;
-            healthy_reporting += 1;
-            break;
-        }
-    }
-    return healthy_reporting >= expected;
 }
 
 fn cloneAdminSnapshotOwned(alloc: std.mem.Allocator, snapshot: antfly.metadata_api.AdminSnapshot) !antfly.metadata_api.AdminSnapshot {

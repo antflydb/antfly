@@ -1228,9 +1228,10 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
             try opts.check();
             try budget.checkpoint();
             if (opts.capture_turn) |turn| {
-                // A local try-lock miss consumed no preparation and acquired
-                // no proof. A failed validation must repeat admission.
-                if (part.recapturable and turn.phase == .fence and err == error.Backpressured) continue;
+                // A busy owner or unavailable frozen proof leaves local
+                // admission reusable. Capture checks routing again and the
+                // pin must still validate. Later failures repeat admission.
+                if (part.recapturable and turn.phase == .fence) continue;
                 turn.enter(.admit, part.group_id);
             }
             try part.admit(part.ctx);
@@ -1445,6 +1446,7 @@ const Fixture = struct {
     windows: ?[2]visibility_clock.Window = null,
     next_idle: ?visibility_clock.Window = null,
     displaced: usize = 0,
+    unavailable_fence: bool = false,
     busy_pin: bool = false,
     miss_one_fence: bool = false,
     retained_check: bool = false,
@@ -1507,6 +1509,10 @@ const Fixture = struct {
             if (state.independent) {
                 try std.testing.expectEqual(0, state.held);
                 if (!state.interval_check) try std.testing.expectEqual(state.validated, state.pinned);
+            }
+            if (state.unavailable_fence and state.validated == 1) {
+                state.unavailable_fence = false;
+                return error.ReadUnavailable;
             }
             if (state.miss_one_fence and state.held == 1) {
                 state.miss_one_fence = false;
@@ -1655,33 +1661,36 @@ test "retained read client search cohort retries only a fully local fence pass b
     try std.testing.expectEqual(2, state.pinned);
 }
 
-test "retained read client search cohort releases a busy pin fence before readmission" {
-    const T = visibility_clock.Time;
-    var state = Fixture{ .independent = true, .busy_pin = true, .windows = .{
-        visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
-        visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
-    } };
-    var first = Fixture.Owner{ .state = &state, .id = 10 };
-    var second = Fixture.Owner{ .state = &state, .id = 4 };
-    const parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
-    var opts = Fixture.options;
-    opts.required_lineage = @splat(1);
-    opts.replay_budget = .init(null);
-    var turn: CaptureQueue.Turn = .{};
-    opts.capture_turn = &turn;
-    {
-        var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
-        defer cohort.deinit();
-        try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
-        try std.testing.expectEqual(2, state.pinned);
-        try std.testing.expectEqual(0, state.held);
+test "retained read client search cohort reuses local admission only before pinning" {
+    for ([_]bool{ true, false }) |busy_pin| {
+        const T = visibility_clock.Time;
+        var state = Fixture{ .independent = true, .busy_pin = busy_pin, .unavailable_fence = !busy_pin, .windows = .{
+            visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+            visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
+        } };
+        var first = Fixture.Owner{ .state = &state, .id = 10 };
+        var second = Fixture.Owner{ .state = &state, .id = 4 };
+        var parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
+        parts[1].recapturable = true;
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.replay_budget = .init(null);
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        {
+            var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+            defer cohort.deinit();
+            try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+            try std.testing.expectEqual(2, state.pinned);
+            try std.testing.expectEqual(0, state.held);
+        }
+        try std.testing.expectEqual(1, turn.window_retries);
+        try std.testing.expectEqual(0, turn.alignment_repins);
+        try std.testing.expectEqual(1, turn.capture_failures[@backingInt(if (busy_pin) CaptureQueue.Turn.Phase.pin else CaptureQueue.Turn.Phase.fence)]);
+        try std.testing.expectEqual(@as(usize, if (busy_pin) 3 else 2), state.admitted);
+        try std.testing.expectEqual(2, state.validated);
+        try std.testing.expectEqual(0, state.pinned);
     }
-    try std.testing.expectEqual(1, turn.window_retries);
-    try std.testing.expectEqual(0, turn.alignment_repins);
-    try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.pin)]);
-    try std.testing.expectEqual(3, state.admitted);
-    try std.testing.expectEqual(2, state.validated);
-    try std.testing.expectEqual(0, state.pinned);
 }
 
 test "retained read client search cohort keeps a hot pin while an idle range closes" {
@@ -1796,7 +1805,7 @@ test "retained read client search cohort validates every physical interval after
 test "retained read client search cohort certifies a bound prefix outside the fence and unwinds lost leadership" {
     const T = visibility_clock.Time;
     for ([_]bool{ false, true }) |lost| {
-        var state = Fixture{ .independent = true, .retained_check = true, .fault = if (lost) .lost else .none, .windows = .{
+        var state = Fixture{ .independent = true, .retained_check = true, .unavailable_fence = lost, .fault = if (lost) .lost else .none, .windows = .{
             visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(2), .upper = T.tick(8) }, 5, 6),
             visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(5), .upper = T.tick(10) }, 40, 41),
         } };
@@ -1807,9 +1816,14 @@ test "retained read client search cohort certifies a bound prefix outside the fe
         var opts = Fixture.options;
         opts.required_lineage = @splat(1);
         opts.deadline_ns = std.math.maxInt(u64);
+        var turn: CaptureQueue.Turn = .{};
+        opts.capture_turn = &turn;
+        opts.replay_budget = .init(null);
         const result = acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
         if (lost) {
             try std.testing.expectError(error.NotLeader, result);
+            try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.fence)]);
+            try std.testing.expectEqual(2, state.admitted);
         } else {
             var cohort = try result;
             defer cohort.deinit();
