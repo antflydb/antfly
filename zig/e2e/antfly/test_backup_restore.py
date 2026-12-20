@@ -2548,6 +2548,77 @@ class PgwireBackupCluster(ThreeByThreeBackupCluster):
         return command
 
 
+def _assert_archive_device(mount, *paths):
+    assert mount.is_mount()
+    for path in paths:
+        resolved = Path(path).resolve(strict=True)
+        assert resolved.is_relative_to(mount.resolve()), resolved
+        assert resolved.stat().st_dev == mount.stat().st_dev, resolved
+
+
+def _assert_archive_cluster_device(mount, cluster):
+    _assert_archive_device(
+        mount,
+        cluster.root,
+        *cluster.data_volumes,
+        *(
+            cluster.process_env[f"ANTFLY_QUEPAXA_{role}_KEYRING"]
+            for role in ("PRIMARY", "WAL", "DATA", "METADATA", "DATA_SNAPSHOT")
+        ),
+    )
+
+
+@pytest.fixture
+def native_archive_workspace(tmp_path, monkeypatch, request):
+    """Optionally isolate source and restored data on separate encrypted disks."""
+    if (
+        os.environ.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") != "1"
+        or request.node.callspec.params.get("replace_live") is False
+    ):
+        yield tmp_path, tmp_path, None
+        return
+
+    from encrypted_volumes import encrypted_disk, encrypted_image
+
+    with (
+        encrypted_image("native-source") as source,
+        encrypted_disk("native-restore") as (target, offline),
+    ):
+        assert source.stat().st_dev != target.stat().st_dev
+        monkeypatch.setenv("TMPDIR", str(source))
+        monkeypatch.setattr(tempfile, "tempdir", str(source))
+
+        def verify_recovery(cluster, historical, transport, archived):
+            _assert_archive_device(source, historical, transport, archived)
+            _assert_archive_cluster_device(target, cluster)
+            # Data voters are already stopped. Release every remaining
+            # destination handle before taking the whole filesystem offline.
+            assert all(p.poll() is not None for p in cluster.data_procs)
+            for process in cluster.metadata_procs:
+                process.kill()
+            for process in cluster.metadata_procs:
+                process.wait(timeout=10)
+            for log in (*cluster.metadata_log_files, *cluster.data_log_files):
+                log.close()
+            with offline():
+                assert not target.is_mount()
+            _assert_archive_cluster_device(target, cluster)
+            for logs, paths in (
+                (cluster.metadata_log_files, cluster.metadata_log_paths),
+                (cluster.data_log_files, cluster.data_log_paths),
+            ):
+                for i, path in enumerate(paths):
+                    logs[i] = path.open("a")
+            cluster.restart_crashed_nodes(
+                metadata=True, indices=range(len(cluster.metadata_procs))
+            )
+            request.node.user_properties.append(
+                ("encrypted_archive_destination_remount", "verified")
+            )
+
+        yield source, target, verify_recovery
+
+
 @pytest.fixture
 @e2e_resource("antfly_process")
 def three_by_three_backup_cluster(
@@ -2573,6 +2644,10 @@ def three_by_three_backup_cluster(
             pytest.skip(f"antfly binary not built for unspecified roles: {resolved}")
 
     options = getattr(request, "param", None)
+    if isinstance(options, dict) and options.get("native_archive"):
+        options = options.copy()
+        options.pop("native_archive")
+        options["root_parent"] = request.getfixturevalue("native_archive_workspace")[0]
     if isinstance(options, dict) and "pgwire" in options:
         options = options.copy()
         cluster = PgwireBackupCluster(
@@ -6080,8 +6155,10 @@ def _exercise_relational_merge(cluster):
     ],
 )
 def test_quepaxa_encrypted_replica_survives_cold_restart(
-    tmp_path, monkeypatch, storage_mode, fail_over_restore, replace_live
+    native_archive_workspace, monkeypatch, storage_mode, fail_over_restore, replace_live
 ):
+    tmp_path, recovery_path, verify_recovery = native_archive_workspace
+
     def write_keyring(name, key_id="journal"):
         path = tmp_path / name
         path.touch(mode=0o600)
@@ -6117,8 +6194,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
     monkeypatch.setenv(snapshot_keyring, str(snapshot_ring))
     monkeypatch.setenv(snapshot_scope, secrets.token_hex(16))
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
-    cluster = ThreeByThreeBackupCluster(binary, backend="quepaxa")
+    cluster = ThreeByThreeBackupCluster(binary, backend="quepaxa", root_parent=tmp_path)
     try:
+        if verify_recovery:
+            _assert_archive_cluster_device(tmp_path, cluster)
         table = f"encrypted_journal_{time.time_ns()}"
         marker = "quepaxa-private-" + secrets.token_hex(32)
         text_term = "privateterm" + secrets.token_hex(16)
@@ -7003,12 +7082,13 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         _recover_retained_native,
                         binary,
                         monkeypatch,
-                        tmp_path,
+                        recovery_path,
                         replacement,
                         primary_ring,
                         table,
                         documents,
                         [expected],
+                        verify_recovery=verify_recovery,
                     ),
                 )
     finally:
@@ -7136,17 +7216,24 @@ def _verify_voter_ranges(cluster, topology, documents, rosters):
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(data_voters=6, protect_quepaxa_replica=True)],
+    [
+        _quepaxa_backend(
+            data_voters=6, protect_quepaxa_replica=True, native_archive=True
+        )
+    ],
     indirect=True,
 )
 @pytest.mark.parametrize("middle_rows", [11, 0], ids=["populated", "empty-middle"])
 def test_quepaxa_native_archive_multi_roster_retirement(
-    three_by_three_backup_cluster, tmp_path, monkeypatch, middle_rows
+    three_by_three_backup_cluster, native_archive_workspace, monkeypatch, middle_rows
 ):
+    tmp_path, recovery_path, verify_recovery = native_archive_workspace
     monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
     from recovery.native_primary import rows_digest
 
     cluster = three_by_three_backup_cluster
+    if verify_recovery:
+        _assert_archive_cluster_device(tmp_path, cluster)
     binary = cluster.cli_binary
     table = "multi_roster_archive"
     cluster._enroll_store_roots()
@@ -7235,7 +7322,7 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         **_recover_retained_native(
             binary,
             monkeypatch,
-            tmp_path,
+            recovery_path,
             transport,
             ring,
             table,
@@ -7244,6 +7331,7 @@ def test_quepaxa_native_archive_multi_roster_retirement(
             archived,
             data_voters=6,
             pin_rosters=pin,
+            verify_recovery=verify_recovery,
         ),
     )
     identity = "quepaxa-drill"
@@ -7412,6 +7500,7 @@ def _recover_retained_native(
     *,
     data_voters=3,
     pin_rosters=None,
+    verify_recovery=None,
 ):
     """Restore the audited AFE into a fresh cluster, then remove the source keys."""
     from test_encrypted_volume_recovery import recovery_cli
@@ -7430,6 +7519,10 @@ def _recover_retained_native(
         )
     )
     with monkeypatch.context() as env:
+        # The isolated target must never retain the source cluster's other keyrings.
+        for role in ("WAL", "METADATA", "DATA", "DATA_SNAPSHOT"):
+            env.delenv(f"ANTFLY_QUEPAXA_{role}_KEYRING", raising=False)
+        env.setenv("TMPDIR", str(work))
         env.setenv(setting, str(ring))
         env.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
         target = ThreeByThreeBackupCluster(
@@ -7535,6 +7628,7 @@ def _recover_retained_native(
         original = scan()
         before = [str(process.pid) for process in target.data_procs]
         opened = {}
+        primary_paths = {}
 
         def remove_sources():
             archive.unlink()
@@ -7552,6 +7646,7 @@ def _recover_retained_native(
                     if node not in voters:
                         continue
                     (primary, owner), _ = _table_directory_stores(root, group, identity)
+                    primary_paths[group, node] = primary, owner
                     opened[group, node] = _verify_directory_key(
                         binary, primary, owner, ring, active["id"]
                     )
@@ -7560,6 +7655,16 @@ def _recover_retained_native(
                         == file_sha256(primary / "directory.key").hex()
                     )
                 _assert_markers_absent(root, markers)
+            if verify_recovery:
+                replacement_digest = file_sha256(ring)
+                verify_recovery(target, historical, transport, archived["path"])
+                assert not archive.exists() and not repository.exists()
+                assert file_sha256(ring) == replacement_digest
+                for pair, (path, owner) in primary_paths.items():
+                    assert (
+                        _verify_directory_key(binary, path, owner, ring, active["id"])
+                        == opened[pair]
+                    )
 
         target.restart_cold_majority(
             metadata=False, voters=range(data_voters), inspect_stopped=remove_sources

@@ -41,7 +41,11 @@ def results(path, names, *, volume=False):
             ET.SubElement(
                 ET.SubElement(case, "properties"),
                 "property",
-                name="encrypted_checkpoint_volume",
+                name=(
+                    "encrypted_archive_destination_remount"
+                    if name in local.expected_cases(local.FOCUSED[local.NATIVE_FOCUS])
+                    else "encrypted_checkpoint_volume"
+                ),
                 value="verified",
             )
         if name == local.CUTOVER_CASE:
@@ -294,6 +298,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
         ("encrypted-replica-recovery", 15, {"antfly"}),
+        ("encrypted-native-archives", 4, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )
@@ -329,16 +334,22 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
         selectors = {arg for arg in command if ".py::" in arg}
         assert selectors == {
             name.split("[")[0]
-            if "column_replacement" in name or focus == local.REPLICA_FOCUS
+            if "column_replacement" in name
+            or "multi_roster_retirement" in name
+            or focus == local.REPLICA_FOCUS
             else name
             for name in expected
         }
         path = next(
             arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")
         )
-        mounted = focus in ("managed-encrypted-checkpoints", local.REPLICA_FOCUS)
+        mounted = focus in (
+            "managed-encrypted-checkpoints",
+            local.REPLICA_FOCUS,
+            local.NATIVE_FOCUS,
+        )
         assert env.get("ANTFLY_E2E_QUEPAXA") == (
-            "1" if focus == local.REPLICA_FOCUS else None
+            "1" if focus in (local.REPLICA_FOCUS, local.NATIVE_FOCUS) else None
         )
         assert env.get("ANTFLY_QUALIFY_ENCRYPTED_VOLUMES") == ("1" if mounted else None)
         results(path, expected, volume=mounted)
@@ -394,13 +405,31 @@ def test_focused_binary_selection(monkeypatch, tmp_path, focus, default):
 
 
 @pytest.mark.parametrize(
-    "focus", ["managed-encrypted-checkpoints", local.REPLICA_FOCUS]
+    "focus", ["managed-encrypted-checkpoints", local.REPLICA_FOCUS, local.NATIVE_FOCUS]
 )
 def test_encrypted_checkpoint_focus_requires_evidence_from_each_case(tmp_path, focus):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[focus]
     suite = results(path, local.expected_cases(matrix), volume=True)
     suite[0].remove(suite[0].find("properties"))
+    ET.ElementTree(suite).write(path)
+    with pytest.raises(ValueError, match="encrypted volume evidence"):
+        local.verify_results(path, matrix, require_volume=True)
+
+
+@pytest.mark.parametrize("change", ["checkpoint-only", "unverified", "duplicate"])
+def test_native_archive_requires_one_remount_per_case(tmp_path, change):
+    path = tmp_path / "results.xml"
+    matrix = local.FOCUSED[local.NATIVE_FOCUS]
+    suite = results(path, local.expected_cases(matrix), volume=True)
+    properties = suite[0].find("properties")
+    marker = properties.find("property")
+    if change == "checkpoint-only":
+        marker.set("name", "encrypted_checkpoint_volume")
+    elif change == "unverified":
+        marker.set("value", "unverified")
+    else:
+        properties.append(marker)
     ET.ElementTree(suite).write(path)
     with pytest.raises(ValueError, match="encrypted volume evidence"):
         local.verify_results(path, matrix, require_volume=True)

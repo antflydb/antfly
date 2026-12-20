@@ -148,6 +148,33 @@ historical primary key. This drill exercises local storage. A hosted
 drill must independently establish the approved placements, cloud
 object identities and recovery permissions.
 
+To check the four native archive cases across separate encrypted source
+and recovery filesystems, run the following from the repository root.
+The [volume fixture](e2e/antfly/encrypted_volumes.py) uses disposable APFS
+images on macOS and LUKS2 mappings on Linux.
+
+```sh
+PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
+  --focus encrypted-native-archives --binary zig/zig-out/bin/antfly
+```
+
+The runner selects document and relational data-key rotation plus both
+three-range archives. It checks each cluster root, data voter and keyring
+against its mount. The recovery cluster creates independent journal,
+metadata, projection and snapshot keys. After removing the historical
+primary key and local restore inputs, the drill stops all destination
+processes, detaches the destination filesystem, remounts it and reopens
+metadata before the data voters. The source remains mounted for retention
+auditing. Missing remount evidence, a skipped test or a mismatch in the
+post-restart scans fails the run. The JSON report identifies the exact CLI
+digest and cases. It is local qualification evidence only.
+
+Stripped Debug CLI `fa8d91d9b557` passed all four APFS cases in 140.31
+seconds. After each remount, the CLI verified each primary envelope against
+its owner and the replacement keyring before data startup. The reports
+matched the pre-detach results, and the archive and staging repository
+were still absent from the destination. Linux LUKS2 needs a separate run.
+
 The [local dual-signer drill](e2e/antfly/test_hosted_backup_signers.py)
 passed on stripped macOS arm64 CLI `24e714692540` for the data and
 metadata coordinators in 247.40 seconds combined. It computed the

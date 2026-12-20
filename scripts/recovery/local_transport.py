@@ -59,7 +59,22 @@ MANAGED_CHECKPOINTS = managed_cases(
 )
 SNAPSHOT_FOCUS = "managed-snapshot-tls"
 REPLICA_FOCUS = "encrypted-replica-recovery"
+NATIVE_FOCUS = "encrypted-native-archives"
 FOCUSED = {
+    NATIVE_FOCUS: {
+        "test_backup_restore": {
+            **{
+                f"test_quepaxa_encrypted_replica_survives_cold_restart[{mode}-data-key-rotation]": (
+                    None,
+                )
+                for mode in ("document", "relational")
+            },
+            "test_quepaxa_native_archive_multi_roster_retirement": (
+                "populated-quepaxa",
+                "empty-middle-quepaxa",
+            ),
+        },
+    },
     REPLICA_FOCUS: {
         "test_tenant_failover": {
             "test_encrypted_tenant_document_grant_withdrawal": (None,),
@@ -241,10 +256,15 @@ def verify_results(path, matrix, *, require_volume=False):
         if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
             raise ValueError(f"required test did not pass: {name}")
         if require_volume:
+            marker = (
+                "encrypted_archive_destination_remount"
+                if matrix == FOCUSED[NATIVE_FOCUS]
+                else "encrypted_checkpoint_volume"
+            )
             markers = [
                 prop.get("value")
                 for prop in case.findall("./properties/property")
-                if prop.get("name") == "encrypted_checkpoint_volume"
+                if prop.get("name") == marker
             ]
             if markers != ["verified"]:
                 raise ValueError(
@@ -360,9 +380,9 @@ def qualify_focused(binary, focus):
         SNAPSHOT_FOCUS,
     )
     env = local_environment(tools, TLS_TOOLS if tls else ())
-    if focus == REPLICA_FOCUS:
+    if focus in (REPLICA_FOCUS, NATIVE_FOCUS):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
-    if focus in ("managed-encrypted-checkpoints", REPLICA_FOCUS):
+    if focus in ("managed-encrypted-checkpoints", REPLICA_FOCUS, NATIVE_FOCUS):
         env["ANTFLY_QUALIFY_ENCRYPTED_VOLUMES"] = "1"
     builds = {name: fingerprint(path) for name, path in tools.items()}
     started = datetime.now(UTC)
