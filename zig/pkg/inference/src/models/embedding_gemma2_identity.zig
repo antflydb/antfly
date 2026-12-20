@@ -230,7 +230,7 @@ pub fn snapshot(a: std.mem.Allocator, io: std.Io, directory: []const u8, weights
         region.preserveFileCacheOnDeinit();
         if (std.mem.eql(u8, name, "processor_config.json")) try validateProcessor(a, region.data);
         if (std.mem.eql(u8, name, "tokenizer.json")) try validateTokenizer(a, region.data);
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var hash = @import("../util/sha256.zig").Sha256.init(.{});
         var offset: usize = 0;
         while (offset < region.data.len) {
             try control.check();
