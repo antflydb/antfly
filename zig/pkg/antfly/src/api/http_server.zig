@@ -16427,6 +16427,7 @@ pub const ApiHttpServer = struct {
             return switch (cause) {
                 error.Canceled, error.Cancelled => error.Canceled,
                 error.Timeout, error.DeadlineExceeded => error.DeadlineExceeded,
+                error.ApplicationDecoderUnavailable => error.BackupDecoderUnavailable,
                 else => self.internal(cause),
             };
         }
@@ -21491,7 +21492,7 @@ pub const ApiHttpServer = struct {
                 .table_names = &.{table_name},
                 .single_table_manifest_id = backup_id,
             }, location, operation_request) catch |err| return switch (err) {
-                error.Canceled, error.DeadlineExceeded, error.NotLeader, error.MetadataCapabilityUnavailable, error.BackupAlreadyExists, error.BackupOutcomeAmbiguous, error.BackupManifestTooLarge, error.MethodNotAllowed, error.InternalFailure => @errorCast(err),
+                error.Canceled, error.DeadlineExceeded, error.NotLeader, error.MetadataCapabilityUnavailable, error.BackupDecoderUnavailable, error.BackupAlreadyExists, error.BackupOutcomeAmbiguous, error.BackupManifestTooLarge, error.MethodNotAllowed, error.InternalFailure => @errorCast(err),
                 error.BackupRepositoryBusy => error.BackupOutcomeAmbiguous,
                 error.TenantPolicyBackupConflict => error.TenantPolicyBackupConflict,
                 error.InvalidRequest => error.UnsupportedBackupFormat,
@@ -71827,6 +71828,7 @@ test "backup preparation preserves interruption errors" {
         try std.testing.expectError(error.Canceled, trace.preparationError(err));
     }
     try std.testing.expectError(error.Canceled, trace.preparationError(error.Canceled));
+    try std.testing.expectError(error.BackupDecoderUnavailable, trace.preparationError(error.ApplicationDecoderUnavailable));
     try std.testing.expect(trace.cause == null);
     try std.testing.expectError(error.InternalFailure, trace.preparationError(error.CommitDecisionUnknown));
     try std.testing.expectEqual(error.CommitDecisionUnknown, trace.cause.?);

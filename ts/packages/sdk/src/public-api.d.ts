@@ -8731,8 +8731,19 @@ export interface components {
             /** Format: int32 */
             retry_after_ms: number;
         };
-        /** @description A retryable metadata-availability failure reported before backup side effects begin. */
-        BackupMetadataUnavailableError: components["schemas"]["MetadataCapabilityUnavailableError"] | components["schemas"]["MetadataLeaderUnavailableError"];
+        /** @description Backup activation needs a compatible decoder on every voter. Check voter health and versions before submitting another request. */
+        BackupDecoderUnavailableError: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            code: "backup_decoder_unavailable";
+            /** @enum {string} */
+            error: "backup decoder unavailable";
+            message: string;
+        };
+        /** @description Backup admission or preparation could not establish metadata authority or activate the required decoder. */
+        BackupMetadataUnavailableError: components["schemas"]["MetadataCapabilityUnavailableError"] | components["schemas"]["MetadataLeaderUnavailableError"] | components["schemas"]["BackupDecoderUnavailableError"];
         /** @description A non-retryable table-backup conflict. Ambiguous outcomes include the logical backup ID and, when available, the opaque artifact generation retained for reconciliation. */
         TableBackupConflictError: components["schemas"]["BackupAlreadyExistsConflict"] | components["schemas"]["TableCatalogChangedConflict"] | components["schemas"]["BackupOutcomeAmbiguousConflict"];
         BackupAlreadyExistsConflict: {
@@ -34887,11 +34898,11 @@ export interface components {
                 "application/json": components["schemas"]["IndexMutationServiceUnavailableError"] | components["schemas"]["Error"];
             };
         };
-        /** @description Backup could not establish the required metadata authority before starting side effects. */
+        /** @description Backup could not establish metadata authority or activate its decoder. Only metadata leader failures permit immediate rerouting to another endpoint. */
         BackupMetadataUnavailable: {
             headers: {
-                /** @description Minimum number of seconds clients should wait before retrying. */
-                "Retry-After": number;
+                /** @description Minimum delay in seconds for retryable metadata errors. Decoder activation failures require a voter health and version check. */
+                "Retry-After"?: number;
                 /** @description Present with value `true` only when retrying against the current metadata leader may succeed. */
                 "X-Antfly-Metadata-Not-Leader"?: "true";
                 [name: string]: unknown;

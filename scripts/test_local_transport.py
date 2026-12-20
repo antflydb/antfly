@@ -293,7 +293,7 @@ def test_sdk_recovery_requires_stable_library(tools, monkeypatch, tmp_path, repl
         ("managed-grants", 5, {"antfly"}),
         ("managed-snapshot-tls", 1, {"managed_raft_driver", "haproxy", "openssl"}),
         ("managed-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
-        ("encrypted-replica-recovery", 7, {"antfly"}),
+        ("encrypted-replica-recovery", 15, {"antfly"}),
         ("managed-encrypted-checkpoints", 2, {"antfly", "haproxy", "openssl"}),
     ],
 )

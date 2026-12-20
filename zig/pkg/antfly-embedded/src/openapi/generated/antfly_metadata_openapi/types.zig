@@ -1359,6 +1359,13 @@ pub const BackupAlreadyExistsConflict = struct {
     retryable: bool,
 };
 
+/// Backup activation needs a compatible decoder on every voter. Check voter health and versions before submitting another request.
+pub const BackupDecoderUnavailableError = struct {
+    code: []const u8,
+    @"error": []const u8,
+    message: []const u8,
+};
+
 pub const BackupInfo = struct {
     /// The backup identifier
     backup_id: []const u8,
@@ -1459,10 +1466,11 @@ pub const BackupListResponse = struct {
     }
 };
 
-/// A retryable metadata-availability failure reported before backup side effects begin.
+/// Backup admission or preparation could not establish metadata authority or activate the required decoder.
 pub const BackupMetadataUnavailableError = union(enum) {
     metadata_capability_unavailable_error: MetadataCapabilityUnavailableError,
     metadata_leader_unavailable_error: MetadataLeaderUnavailableError,
+    backup_decoder_unavailable_error: BackupDecoderUnavailableError,
 
     pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
         const DiscriminatorProbe = union(enum) {
@@ -1488,6 +1496,9 @@ pub const BackupMetadataUnavailableError = union(enum) {
         if (std.mem.eql(u8, disc_str, "metadata_leader_unavailable")) {
             return .{ .metadata_leader_unavailable_error = try std.json.parseFromSliceLeaky(MetadataLeaderUnavailableError, allocator, input, options) };
         }
+        if (std.mem.eql(u8, disc_str, "backup_decoder_unavailable")) {
+            return .{ .backup_decoder_unavailable_error = try std.json.parseFromSliceLeaky(BackupDecoderUnavailableError, allocator, input, options) };
+        }
         return error.UnexpectedToken;
     }
 
@@ -1511,6 +1522,9 @@ pub const BackupMetadataUnavailableError = union(enum) {
         if (std.mem.eql(u8, disc_str, "metadata_leader_unavailable")) {
             return .{ .metadata_leader_unavailable_error = try std.json.parseFromValueLeaky(MetadataLeaderUnavailableError, allocator, source, options) };
         }
+        if (std.mem.eql(u8, disc_str, "backup_decoder_unavailable")) {
+            return .{ .backup_decoder_unavailable_error = try std.json.parseFromValueLeaky(BackupDecoderUnavailableError, allocator, source, options) };
+        }
         return error.UnexpectedToken;
     }
 
@@ -1518,6 +1532,7 @@ pub const BackupMetadataUnavailableError = union(enum) {
         switch (self) {
             .metadata_capability_unavailable_error => |v| try jw.write(v),
             .metadata_leader_unavailable_error => |v| try jw.write(v),
+            .backup_decoder_unavailable_error => |v| try jw.write(v),
         }
     }
 };

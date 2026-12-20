@@ -41,6 +41,25 @@ import (
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
+func TestBackupDecoderUnavailable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"code":"backup_decoder_unavailable","error":"backup decoder unavailable","message":"check voter health"}`))
+	}))
+	defer server.Close()
+
+	client, err := NewAntflyClientWithOptions(server.URL, oapi.WithHTTPClient(server.Client()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Backup(context.Background(), "docs", "daily", "s3://archive/daily", "archive-writer")
+	var failure *APIError
+	if !errors.As(err, &failure) || failure.StatusCode != 503 || failure.Code != "backup_decoder_unavailable" || failure.Message != "check voter health" {
+		t.Fatalf("Backup error = %#v", err)
+	}
+}
+
 func TestBackupReturnsTypedAmbiguousOutcome(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

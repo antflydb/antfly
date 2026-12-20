@@ -1383,6 +1383,15 @@ verification.
 
 ### Table Backup Flow
 
+On QuePaxa, exercise backup with every voter online after provisioning
+or upgrading. The first backup requiring a new decoder needs all voters
+to confirm support before the group can commit activation. If a voter
+is unavailable or too old during that check, the table and cluster
+backup endpoints return HTTP 503 with code `backup_decoder_unavailable`.
+Check voter health and versions before retrying. After activation,
+a majority can export another backup while one voter is offline.
+See [recovery after disk loss](ENCRYPTION.md#recovering-after-the-loss-of-a-data-volume).
+
 Table backup is a thin public API over:
 
 1. metadata snapshot for the table

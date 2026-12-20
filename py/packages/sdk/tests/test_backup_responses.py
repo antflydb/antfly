@@ -5,6 +5,7 @@ from antfly.client_generated.api.cluster_management.backup import _parse_respons
 from antfly.client_generated.api.cluster_management.get_restore_job import _parse_response as parse_restore_job_response
 from antfly.client_generated.api.data_operations.backup_table import _parse_response as parse_table_backup_response
 from antfly.client_generated.client import Client
+from antfly.client_generated.models.backup_decoder_unavailable_error import BackupDecoderUnavailableError
 from antfly.client_generated.models.backup_outcome_ambiguous_conflict import BackupOutcomeAmbiguousConflict
 from antfly.client_generated.models.backup_outcome_ambiguous_conflict_code import BackupOutcomeAmbiguousConflictCode
 from antfly.client_generated.models.cluster_backup_response import ClusterBackupResponse
@@ -25,6 +26,14 @@ from antfly.client_generated.models.table_backup_status_status import TableBacku
 @pytest.mark.parametrize(
     ("body", "expected_type"),
     [
+        (
+            {
+                "code": "backup_decoder_unavailable",
+                "error": "backup decoder unavailable",
+                "message": "check voter health",
+            },
+            BackupDecoderUnavailableError,
+        ),
         (
             {
                 "code": "metadata_capability_unavailable",

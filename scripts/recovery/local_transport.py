@@ -66,6 +66,18 @@ FOCUSED = {
         },
         "test_backup_restore": {
             "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),
+            "test_encrypted_lost_volume_recovery": (
+                "raft-document",
+                "raft-relational",
+                "quepaxa-document",
+                "quepaxa-relational",
+            ),
+            "test_encrypted_raft_replacement_voter": (
+                "1-drain",
+                "1-outage",
+                "2-drain",
+                "2-outage",
+            ),
             "test_encrypted_replica_handoff": (
                 "document-raft-quepaxa",
                 "document-quepaxa-raft",

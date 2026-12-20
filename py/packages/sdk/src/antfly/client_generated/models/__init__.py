@@ -80,6 +80,9 @@ from .auth_subject_kind import AuthSubjectKind
 from .autocomplete_query import AutocompleteQuery
 from .backup_already_exists_conflict import BackupAlreadyExistsConflict
 from .backup_already_exists_conflict_code import BackupAlreadyExistsConflictCode
+from .backup_decoder_unavailable_error import BackupDecoderUnavailableError
+from .backup_decoder_unavailable_error_code import BackupDecoderUnavailableErrorCode
+from .backup_decoder_unavailable_error_error import BackupDecoderUnavailableErrorError
 from .backup_info import BackupInfo
 from .backup_info_format import BackupInfoFormat
 from .backup_info_table_selectors_item import BackupInfoTableSelectorsItem
@@ -3039,6 +3042,9 @@ __all__ = (
     "AutocompleteQuery",
     "BackupAlreadyExistsConflict",
     "BackupAlreadyExistsConflictCode",
+    "BackupDecoderUnavailableError",
+    "BackupDecoderUnavailableErrorCode",
+    "BackupDecoderUnavailableErrorError",
     "BackupInfo",
     "BackupInfoFormat",
     "BackupInfoTableSelectorsItem",

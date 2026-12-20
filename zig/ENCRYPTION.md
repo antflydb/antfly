@@ -9990,8 +9990,11 @@ The same binary passed the drain and outage drills with two RF3 groups
 on four nodes. Both groups moved off a common outgoing voter. The cold
 majority included the replacement for each group and served a fresh write
 on each shard. The outage drill checked 28 distinct store IDs across four
-disks, including seven on the offline voter. Finalization after permanent
-node loss remains unqualified.
+disks, including seven on the offline voter. In-place shutdown finalization
+after permanent node loss remains unqualified. If a voter cannot return
+to reconcile its last report, keep the shutdown pending. See
+[recovery after disk loss](#recovering-after-the-loss-of-a-data-volume)
+for the fresh-cluster recovery path.
 
 The two-group outage drill also passed a rolling rewrap on that binary.
 With the outgoing disk offline, each successor stopped in turn while the
@@ -10651,9 +10654,29 @@ passed on encrypted APFS with the stripped CLI at SHA-256 prefix
 `5a927311c5e7`.
 [Encrypted export and restore](BACKUPS.md#encrypted-afb-exports) · [Cross-backend recovery drill](e2e/antfly/test_backup_restore.py)
 
+#### Recovering after the loss of a data volume
+
+With a surviving majority, quiesce writers and export the affected table
+to a new encrypted portable archive. Keep the recovery key separate from
+the failed cluster. Verify the archive and restore into an independently
+provisioned cluster before routing traffic. Check direct reads on each
+voter and index results after a cold restart. This procedure covers
+independent tables. Cross-table constraints require coordinated backup.
+
+For QuePaxa, take an initial backup with every voter online. The first
+backup may need to activate its decoder on each group. A majority can
+continue using an activated decoder. A group that never completed
+activation can still require all its voters. Keep a verified backup
+outside the failure domain in case a fresh export cannot be taken.
+
+Keep the failed volume in the key inventory. A failed read of an enrolled
+envelope changes the audit verdict to `unverified`. Successful recovery
+of the table elsewhere does not establish destruction of that volume or
+clear its key dependencies.
+
 #### Local encrypted replica recovery
 
-Run the seven-case recovery check from the repository root with the E2E
+Run the 15-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -10664,6 +10687,13 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
 The three-voter Raft case withholds one verifier through the compaction
 threshold, checks continued writes, then completes enrollment. Both three-
 and five-voter cases exercise offline catch-up and transfer key rotation.
+Four replacement cases cover planned drains and outages with one or two
+shards. Four disk-loss cases cover document and relational tables on Raft
+and QuePaxa. They remove one of three data replicas by
+detaching its dedicated encrypted disk. The surviving quorum overwrites
+a row and inserts two more before exporting to a fresh encrypted Raft
+cluster. The tests check the original and replacement store IDs, reject
+wrong keys and read the restored indexes after remounting the volume.
 Four portable handoffs cover document and relational tables in both
 directions between Raft and QuePaxa with protection enabled on both
 clusters. The tenant test withdraws a grant across failover and checks
@@ -10672,8 +10702,12 @@ tenant retains vector access. Every case must report a mounted encrypted
 volume and complete cleanup. This scope uses local connections and provides
 no evidence about deployed TLS or cloud recovery identities.
 
-All seven cases passed on encrypted APFS in 364.86 seconds with the
-stripped macOS Debug CLI at SHA-256 prefix `59533881e1d6`.
+All 15 cases passed on encrypted APFS in 707.19 seconds with the stripped
+macOS Debug CLI at SHA-256 prefix `d9f5a8216c1c`. The separate QuePaxa
+activation tests verified that both backup endpoints returned
+`503 backup_decoder_unavailable` with an offline voter before activation.
+No backup was published. When the voter returned, the cluster accepted
+another write and completed the backup under the original ID.
 
 ### Managed directory primaries
 

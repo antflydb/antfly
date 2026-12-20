@@ -1613,17 +1613,7 @@ pub const ApiHttpClient = struct {
                 if (std.mem.eql(u8, conflict.value.code, "table_catalog_changed")) return error.CatalogChanged;
                 if (std.mem.eql(u8, conflict.value.code, "backup_outcome_ambiguous")) return error.BackupOutcomeAmbiguous;
             }
-            if (resp.status == 503) {
-                var unavailable = ant_json.parseFromSlice(
-                    struct { code: []const u8 },
-                    self.alloc,
-                    resp.body,
-                    .{ .ignore_unknown_fields = true },
-                ) catch return error.UnexpectedHttpStatus;
-                defer unavailable.deinit();
-                if (std.mem.eql(u8, unavailable.value.code, "metadata_leader_unavailable")) return error.NotLeader;
-                if (std.mem.eql(u8, unavailable.value.code, "metadata_capability_unavailable")) return error.MetadataCapabilityUnavailable;
-            }
+            if (resp.status == 503) return backupUnavailable(self.alloc, resp.body);
             return error.UnexpectedHttpStatus;
         }
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
@@ -1670,6 +1660,7 @@ pub const ApiHttpClient = struct {
             .body = body,
         });
         defer resp.deinit(self.alloc);
+        if (resp.status == 503) return backupUnavailable(self.alloc, resp.body);
         if (resp.status != 200) return error.UnexpectedHttpStatus;
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
     }
@@ -1704,7 +1695,10 @@ pub const ApiHttpClient = struct {
                     .attempts = endpoint_index + 1,
                 };
             }
-            if (!isRetryableMetadataLeaderResponse(resp)) return error.UnexpectedHttpStatus;
+            if (!isRetryableMetadataLeaderResponse(resp)) {
+                if (resp.status == 503) return backupUnavailable(self.alloc, resp.body);
+                return error.UnexpectedHttpStatus;
+            }
         }
         return error.MetadataLeaderUnavailable;
     }
@@ -6467,6 +6461,21 @@ fn parseIdentityReadGenerationHeader(resp: http_common.HttpResponse) !?u64 {
     return std.fmt.parseUnsigned(u64, value, 10) catch error.InvalidRemoteResponse;
 }
 
+fn backupUnavailable(alloc: std.mem.Allocator, body: []const u8) anyerror {
+    var unavailable = ant_json.parseFromSlice(
+        struct { code: []const u8 },
+        alloc,
+        body,
+        .{ .ignore_unknown_fields = true },
+    ) catch return error.UnexpectedHttpStatus;
+    defer unavailable.deinit();
+    const code = unavailable.value.code;
+    if (std.mem.eql(u8, code, "metadata_leader_unavailable")) return error.NotLeader;
+    if (std.mem.eql(u8, code, "metadata_capability_unavailable")) return error.MetadataCapabilityUnavailable;
+    if (std.mem.eql(u8, code, "backup_decoder_unavailable")) return error.BackupDecoderUnavailable;
+    return error.UnexpectedHttpStatus;
+}
+
 fn isRetryableMetadataLeaderResponse(resp: http_common.HttpResponse) bool {
     if (resp.status != 503) return false;
     for (resp.headers) |header| {
@@ -6477,6 +6486,24 @@ fn isRetryableMetadataLeaderResponse(resp: http_common.HttpResponse) bool {
         }
     }
     return false;
+}
+
+test "backup preparation reports missing decoders without replaying the POST" {
+    const Executor = struct {
+        attempts: usize = 0,
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.attempts += 1;
+            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 503, @import("backups.zig").backup_decoder_unavailable_body, &.{});
+        }
+    };
+    var executor: Executor = .{};
+    var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const endpoints = [_][]const u8{ "http://one:8080", "http://two:8080" };
+    try std.testing.expectError(error.BackupDecoderUnavailable, client.fetchBackupTable(endpoints[0], "docs", "{}"));
+    try std.testing.expectError(error.BackupDecoderUnavailable, client.fetchClusterBackup(endpoints[0], "{}"));
+    try std.testing.expectError(error.BackupDecoderUnavailable, client.fetchClusterBackupFromEndpoints(&endpoints, "{}"));
+    try std.testing.expectEqual(@as(usize, 3), executor.attempts);
 }
 
 test "retained quota client preserves certified rejection and committed pending" {

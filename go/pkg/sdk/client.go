@@ -551,6 +551,10 @@ func readErrorResponse(resp *http.Response) error {
 		}
 	}
 	stableCode := errResp.Error
+	if resp.StatusCode == http.StatusServiceUnavailable && errResp.Code == "backup_decoder_unavailable" {
+		// The backup wire contract uses error for the human-readable label.
+		stableCode = errResp.Code
+	}
 	if stableCode == "" {
 		// Stateful Antfly historically used code for some error families. Keep
 		// that transport compatibility at the SDK boundary while exposing one

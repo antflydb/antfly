@@ -149,6 +149,10 @@ const backup_list_max_pages: usize = 10_000;
 const table_backup_attempt_reservation_version: u32 = 1;
 const max_table_backup_attempt_reservation_bytes: usize = 4 * 1024;
 pub const manifest_too_large_message = "backup manifest exceeds 16 MiB limit";
+pub const backup_decoder_unavailable_body =
+    \\{"code":"backup_decoder_unavailable","error":"backup decoder unavailable","message":"Backup activation requires all voters to be reachable and support the required decoder. Check voter health and versions before retrying."}
+;
+
 pub const metadata_capability_unavailable_body =
     "{\"code\":\"metadata_capability_unavailable\",\"error\":\"metadata capability unavailable\",\"message\":\"backup requires metadata capability linearizable_snapshot; upgrade metadata nodes before retrying\",\"required_capability\":\"linearizable_snapshot\",\"retryable\":true,\"retry_after_ms\":5000}";
 pub const metadata_capability_retry_after_seconds: u32 = 5;

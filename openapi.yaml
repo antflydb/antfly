@@ -27786,16 +27786,39 @@ components:
           type: integer
           format: int32
           minimum: 1
+    BackupDecoderUnavailableError:
+      type: object
+      additionalProperties: false
+      description: Backup activation needs a compatible decoder on every voter. Check voter health and
+        versions before submitting another request.
+      required:
+        - code
+        - error
+        - message
+      properties:
+        code:
+          type: string
+          enum:
+            - backup_decoder_unavailable
+        error:
+          type: string
+          enum:
+            - backup decoder unavailable
+        message:
+          type: string
     BackupMetadataUnavailableError:
-      description: A retryable metadata-availability failure reported before backup side effects begin.
+      description: Backup admission or preparation could not establish metadata authority or activate
+        the required decoder.
       discriminator:
         propertyName: code
         mapping:
           metadata_capability_unavailable: '#/components/schemas/MetadataCapabilityUnavailableError'
           metadata_leader_unavailable: '#/components/schemas/MetadataLeaderUnavailableError'
+          backup_decoder_unavailable: '#/components/schemas/BackupDecoderUnavailableError'
       oneOf:
         - $ref: '#/components/schemas/MetadataCapabilityUnavailableError'
         - $ref: '#/components/schemas/MetadataLeaderUnavailableError'
+        - $ref: '#/components/schemas/BackupDecoderUnavailableError'
     TableBackupConflictError:
       description: A non-retryable table-backup conflict. Ambiguous outcomes include the logical backup
         ID and, when available, the opaque artifact generation retained for reconciliation.
@@ -78763,11 +78786,13 @@ components:
               - $ref: '#/components/schemas/IndexMutationServiceUnavailableError'
               - $ref: '#/components/schemas/Error'
     BackupMetadataUnavailable:
-      description: Backup could not establish the required metadata authority before starting side effects.
+      description: Backup could not establish metadata authority or activate its decoder. Only metadata
+        leader failures permit immediate rerouting to another endpoint.
       headers:
         Retry-After:
-          required: true
-          description: Minimum number of seconds clients should wait before retrying.
+          required: false
+          description: Minimum delay in seconds for retryable metadata errors. Decoder activation failures
+            require a voter health and version check.
           schema:
             type: integer
             minimum: 1

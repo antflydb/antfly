@@ -52,6 +52,7 @@ pub const AudioReadOptions = types.AudioReadOptions;
 pub const AuthSubject = types.AuthSubject;
 pub const AutocompleteQuery = types.AutocompleteQuery;
 pub const BackupAlreadyExistsConflict = types.BackupAlreadyExistsConflict;
+pub const BackupDecoderUnavailableError = types.BackupDecoderUnavailableError;
 pub const BackupInfo = types.BackupInfo;
 pub const BackupListResponse = types.BackupListResponse;
 pub const BackupMetadataUnavailableError = types.BackupMetadataUnavailableError;

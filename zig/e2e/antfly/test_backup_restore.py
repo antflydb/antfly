@@ -1416,7 +1416,7 @@ class ThreeByThreeBackupCluster:
         *,
         online_merge_enabled: bool | None = None,
         root_parent: Path | None = None,
-        data_volumes: tuple[Path, ...] | None = None,
+        data_volumes: tuple[Path | None, ...] | None = None,
         backend="raft",
         data_backend: str | None = None,
         automatic_split_bytes: int | None = None,
@@ -1497,7 +1497,12 @@ class ThreeByThreeBackupCluster:
                         )
                     )
                     self.process_env[setting] = str(keyring)
-            self.data_volumes = data_volumes or (self.root,) * data_voters
+            self.data_volumes = (
+                tuple(path or self.root for path in data_volumes)
+                if data_volumes is not None
+                else (self.root,) * data_voters
+            )
+            assert len(self.data_volumes) == data_voters
             self.port_reservations = LoopbackPortReservations(self.host)
             setup.callback(self.port_reservations.close)
 
@@ -2117,7 +2122,7 @@ class ThreeByThreeBackupCluster:
             if self.data_backend == "quepaxa":
                 if not all(
                     (
-                        self.root
+                        self.data_volumes[node_id - 4]
                         / f"data-{node_id}-replicas"
                         / f"quepaxa-data-admitted-{group_id}"
                     ).is_file()
@@ -3620,10 +3625,17 @@ def _assert_protected_text_segments(primary):
             assert stream.read(6) == b"AFSR\x01\x00", segment
 
 
-def _assert_table_protection(cluster, groups, markers, *, full_text=False):
+def _assert_table_protection(
+    cluster, groups, markers, *, full_text=False, selected_nodes=None, inventory=None
+):
     if cluster.backend == "quepaxa":
         return _assert_quepaxa_table_protection(
-            cluster, groups, markers, full_text=full_text
+            cluster,
+            groups,
+            markers,
+            full_text=full_text,
+            selected_nodes=selected_nodes,
+            inventory=inventory,
         )
     assert cluster.backend == "raft"
     # Raft always requires host volume protection. Check both ranges on
@@ -3637,48 +3649,44 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
     if full_text or projection_ring or wal_ring:
         assert ring
     observed = {}
-    for node in cluster.data_node_ids:
-        replica = cluster.root / f"data-{node}-replicas"
+
+    def verify_store(path, owner, keyring):
+        report = _verify_directory_key(cluster.cli_binary, path, owner, keyring, "test")
+        assert owner not in observed
+        observed[owner] = report["store_id"]
+        if inventory is not None:
+            inventory.append((path, owner, keyring))
+
+    nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
+    assert nodes and set(nodes) <= set(cluster.data_node_ids)
+    for node in nodes:
+        home = cluster.data_volumes[node - 4]
+        assert home == cluster.root or home.is_mount()
+        replica = home / f"data-{node}-replicas"
         if ring:
             identity = (replica / "root_identity.checkpoint").read_bytes()
             assert identity.startswith(b"AFROOTI1") and len(identity) == 32
             path, owner = _session_directory(replica, identity)
-            report = _verify_directory_key(
-                cluster.cli_binary, path, owner, ring, "test"
-            )
-            assert owner not in observed
-            observed[owner] = report["store_id"]
+            verify_store(path, owner, ring)
             _assert_markers_absent(path, markers)
         if wal_ring:
             for path, owner in _raft_wal_directories(replica, node, groups, identity):
-                report = _verify_directory_key(
-                    cluster.cli_binary, path, owner, wal_ring, "test"
-                )
-                assert owner not in observed
-                observed[owner] = report["store_id"]
+                verify_store(path, owner, wal_ring)
             # Include inactive groups, snapshots and staging files.
             _assert_markers_absent(replica, markers)
         if projection_ring:
             for path, owner in _raft_apply_directories(replica, groups, identity):
-                report = _verify_directory_key(
-                    cluster.cli_binary, path, owner, projection_ring, "test"
-                )
-                assert owner not in observed
-                observed[owner] = report["store_id"]
+                verify_store(path, owner, projection_ring)
                 _assert_markers_absent(path, markers)
         for group in groups:
             primary = replica / f"group-{group}" / "table-db"
-            assert primary.stat().st_dev == volume.stat().st_dev
+            assert primary.stat().st_dev == home.stat().st_dev
             if not ring:
                 continue
             for path, owner in _table_directory_stores(
                 replica, group, identity, "raft"
             ):
-                report = _verify_directory_key(
-                    cluster.cli_binary, path, owner, ring, "test"
-                )
-                assert owner not in observed
-                observed[owner] = report["store_id"]
+                verify_store(path, owner, ring)
             _assert_markers_absent(primary, markers)
             if full_text:
                 _assert_protected_text_segments(primary)
@@ -3687,7 +3695,7 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
     assert (
         len(observed)
         == len(set(observed.values()))
-        == len(cluster.data_node_ids)
+        == len(nodes)
         * (
             1
             + 2 * len(groups)
@@ -3698,7 +3706,9 @@ def _assert_table_protection(cluster, groups, markers, *, full_text=False):
     return observed
 
 
-def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=False):
+def _assert_quepaxa_table_protection(
+    cluster, groups, markers, *, full_text=False, selected_nodes=None, inventory=None
+):
     keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     key_id = json.loads(keyring.read_text())["active"]
     projection_keyring = Path(cluster.process_env["ANTFLY_QUEPAXA_DATA_KEYRING"])
@@ -3716,8 +3726,13 @@ def _assert_quepaxa_table_protection(cluster, groups, markers, *, full_text=Fals
         )
         assert owner not in stores, path
         stores[owner] = verified["store_id"]
+        if inventory is not None:
+            inventory.append((path, owner, ring))
 
-    for node, volume in enumerate(cluster.data_volumes, start=4):
+    nodes = cluster.data_node_ids if selected_nodes is None else selected_nodes
+    assert nodes and set(nodes) <= set(cluster.data_node_ids)
+    for node in nodes:
+        volume = cluster.data_volumes[node - 4]
         root = volume / f"data-{node}-replicas"
         identity = (root / "root_identity.checkpoint").read_bytes()
         assert identity.startswith(b"AFROOTI1") and len(identity) == 32
@@ -4733,7 +4748,7 @@ def _verify_cold_index_transition(cluster, session, table, version, topology, ro
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("outage", [False, True], ids=["drain", "outage"])
 @pytest.mark.parametrize("shards", [1, 2])
-def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
+def test_encrypted_raft_replacement_voter(request, monkeypatch, outage, shards):
     from encrypted_volumes import encrypted_image
     from test_scaling import (
         MultiNodeScalingCluster,
@@ -4777,6 +4792,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             metadata_auth=True,
         )
         try:
+            assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
             _enroll_scaling_roots(cluster)
             table = f"encrypted_drain_{time.time_ns()}"
             cluster.create_table(table, num_shards=shards)
@@ -5150,6 +5166,7 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             assert len(stores) == stores_per_node * (4 if outage else 3)
         finally:
             cluster.stop()
+    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
 
 
 def _raft_snapshot_command(
@@ -8374,6 +8391,103 @@ def test_encrypted_replica_handoff(
 
 
 @e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+@pytest.mark.parametrize(
+    "source_backend",
+    [
+        "raft",
+        pytest.param(
+            "quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+)
+def test_encrypted_lost_volume_recovery(
+    request, monkeypatch, source_backend, storage_mode
+):
+    """Export from the surviving quorum after a permanent voter disk loss."""
+    from encrypted_volumes import encrypted_disk
+
+    with encrypted_disk("lost-voter-recovery") as (work, offline):
+        assert work.is_mount()
+        _cross_backend_table_recovery(
+            work,
+            monkeypatch,
+            source_backend,
+            "raft",
+            "encrypted-portable",
+            True,
+            storage_mode,
+            offline,
+            raft_recipient=True,
+            protect_raft_replica=True,
+            lose_source_volume=True,
+        )
+    request.node.user_properties.append(("encrypted_checkpoint_volume", "verified"))
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(protect_quepaxa_replica=True)],
+    indirect=True,
+)
+@pytest.mark.parametrize("scope", ["table", "cluster"])
+def test_quepaxa_first_backup_requires_decoder_activation(
+    three_by_three_backup_cluster,
+    scope,
+):
+    cluster = three_by_three_backup_cluster
+    table = "first_backup"
+    repository = cluster.root / "first-backup-repository"
+    repository.mkdir()
+    connection = {
+        "connection": BACKUP_CONNECTION,
+        "location": _file_location(repository),
+    }
+    with requests.Session() as session:
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        )
+        assert topology
+        docs = {"row": {"body": "first backup"}}
+        _seed_cluster_docs_when_writable(cluster, session, table, docs)
+        _assert_group_local_rows(cluster, topology, docs)
+        lost = cluster.data_procs[2]
+        lost.kill()
+        lost.wait(timeout=10)
+        base = cluster.data_api_urls[0]
+        url = f"{base}/tables/{table}/backup" if scope == "table" else f"{base}/backup"
+        payload = {**connection, "backup_id": "unactivated", "format": "portable"}
+        if scope == "cluster":
+            payload["table_names"] = [table]
+        response = session.post(url, json=payload, timeout=30)
+        assert response.status_code == 503, (response.status_code, response.text[:180])
+        assert response.json()["code"] == "backup_decoder_unavailable"
+        listed = _check_response(
+            session.get(f"{base}/backups", params=connection, timeout=10)
+        )
+        assert listed["backups"] == []
+        cluster.restart_crashed_node(metadata=False, index=2)
+        _assert_group_local_rows(cluster, topology, docs)
+        # The first attempt must leave the table writable and release its
+        # reservation before a fresh request can activate the decoder.
+        _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts={"another": {"body": "recovered"}}
+        )
+        completed = session.post(url, json=payload, timeout=45)
+        assert completed.status_code == (201 if scope == "table" else 200), (
+            completed.text[:180]
+        )
+        if scope == "cluster":
+            assert completed.json()["status"] == "completed"
+
+
+@e2e_resource("antfly_process")
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_RELEASED_RAFT_BIN"),
     reason="set ANTFLY_RELEASED_RAFT_BIN to a released plaintext Raft CLI",
@@ -8898,6 +9012,76 @@ def test_restore_wait_diagnostics_only_observes_the_admitted_job():
     assert "private" not in repr(observed)
 
 
+def _lose_voter_volume(cluster, node, disk, stores, directories):
+    """Pin the stopped disk inventory. Losing access never proves retirement."""
+    home = cluster.data_volumes[node - 4]
+    replica = home / f"data-{node}-replicas"
+    copies = []
+    profiles = {}
+    for path, owner, keyring in directories:
+        envelope = path / "directory.key"
+        ref = str(envelope.relative_to(replica))
+        profiles[ref] = {"keyring": str(keyring)}
+        copies.append(
+            {
+                "ref": ref,
+                "format": "directory_key",
+                "path": str(envelope),
+                "owner": owner,
+                "sha256": hashlib.sha256(envelope.read_bytes()).hexdigest(),
+                "recovery_profile": ref,
+            }
+        )
+    assert len(copies) == len(profiles) == len(stores)
+    assert {entry["owner"] for entry in copies} == set(stores)
+    (key_id,) = {
+        json.loads(Path(item["keyring"]).read_bytes())["active"]
+        for item in profiles.values()
+    }
+    inventory = cluster.root / "lost-inventory.json"
+    rings = cluster.root / "lost-profiles.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": copies}))
+    rings.write_text(json.dumps(profiles))
+
+    def audit(code, status, member_status):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                REPO_ROOT.parent / "scripts/verify_retained_backup_keys.py",
+                inventory,
+                "--antfly",
+                cluster.cli_binary,
+                "--keyring-profiles",
+                rings,
+                "--retiring-key",
+                key_id,
+                "--directory-envelope-root",
+                replica,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        assert result.returncode == code, (result.returncode, result.stderr[:256])
+        report = json.loads(result.stdout)
+        assert report["status"] == status
+        assert {row["ref"]: row["status"] for row in report["copies"]} == dict.fromkeys(
+            profiles, member_status
+        )
+        (coverage,) = report["directory_envelope_coverage"]
+        assert coverage["path"] == str(replica)
+        return coverage
+
+    coverage = audit(1, "retirement_dependency", "requires_key")
+    assert coverage["status"] == "verified" and coverage["envelope_count"] == len(
+        copies
+    )
+    disk.close()
+    assert not home.exists()
+    coverage = audit(2, "unverified", "unverified")
+    assert coverage["reason"] == "invalid_directory_envelope_layout"
+
+
 def _cross_backend_table_recovery(
     work,
     monkeypatch,
@@ -8913,6 +9097,7 @@ def _cross_backend_table_recovery(
     evolve_index=False,
     released_raft_binary=None,
     roll_order=None,
+    lose_source_volume=False,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
 
@@ -8984,6 +9169,19 @@ def _cross_backend_table_recovery(
             configure_quepaxa()
         with ExitStack() as sources:
             rejected_rows = {}
+            lost_stores = {}
+            surviving_nodes = None
+            data_volumes = None
+            if lose_source_volume:
+                from encrypted_volumes import encrypted_image
+
+                assert source_encrypted and encrypted_export and not roll_order
+                disk = sources.enter_context(ExitStack())
+                separate = disk.enter_context(encrypted_image("lost-data-voter"))
+                assert (
+                    separate.is_mount() and separate.stat().st_dev != work.stat().st_dev
+                )
+                data_volumes = (None, None, separate)
             if roll_order:
                 assert source_backend == "raft" and released_raft_binary is not None
                 source, documents, rejected_rows = sources.enter_context(
@@ -9001,6 +9199,7 @@ def _cross_backend_table_recovery(
                 source = ThreeByThreeBackupCluster(
                     released_raft_binary or binary,
                     backend=source_backend,
+                    data_volumes=data_volumes,
                     root_parent=work,
                     protect_primary=encrypted_raft_source,
                     protect_raft_transfer=encrypted_raft_source,
@@ -9017,8 +9216,72 @@ def _cross_backend_table_recovery(
                 )
                 assert source_topology, source.debug_logs()
                 _seed_cluster_docs_when_writable(source, session, table, documents)
+            if lose_source_volume:
+                _assert_group_local_rows(source, source_topology, documents)
+                if source_backend == "quepaxa":
+                    # The first backup may require an all-voter decoder
+                    # barrier. Activate it before losing a member, then remove
+                    # that export so only a new quorum cut can recover.
+                    with tempfile.TemporaryDirectory(dir=work) as warm:
+                        warm_root = Path(warm)
+                        repo = warm_root / "repo"
+                        repo.mkdir()
+                        cli(
+                            "backup",
+                            "--table",
+                            table,
+                            "--connection",
+                            BACKUP_CONNECTION,
+                            "--url",
+                            source.data_urls[0],
+                            "--backup-id",
+                            "activate-backup",
+                            "--location",
+                            _file_location(repo),
+                            "--out",
+                            warm_root / "initial.afe",
+                            "--keyring",
+                            keyring(warm_root / "activation.json", "activation"),
+                            "--cipher",
+                            "aes256-gcm",
+                        )
+                surviving_nodes = source.data_node_ids[:2]
+                lost = source.data_procs[2]
+                lost.kill()
+                lost.wait(timeout=10)
+                directories = []
+                lost_stores = _assert_table_protection(
+                    source,
+                    source_topology[1],
+                    [row["body"].encode() for row in documents.values()],
+                    selected_nodes=source.data_node_ids[2:],
+                    inventory=directories,
+                )
+                _lose_voter_volume(
+                    source, source.data_node_ids[2], disk, lost_stores, directories
+                )
+                # The replacement archive must contain writes that could
+                # never have reached the lost volume.
+                newer = {
+                    key: {"body": "afterloss" + secrets.token_hex(24)}
+                    for key in ("0:first", "8:added", "z:added")
+                }
+                _batch_cluster_docs_when_writable(
+                    source,
+                    session,
+                    table,
+                    inserts=newer,
+                    offline_data=(2,),
+                    timeout_s=60,
+                )
+                documents.update(newer)
+                _assert_group_local_rows(
+                    source, source_topology, documents, voters=(0, 1)
+                )
             source_primaries = list(source.root.rglob("table-db"))
-            assert len(source_primaries) == 3 * shard_count, source.debug_logs()
+            assert (
+                len(source_primaries) == (2 if lose_source_volume else 3) * shard_count
+            ), source.debug_logs()
             assert all(
                 (path / "directory.key").is_file() == source_encrypted
                 for path in source_primaries
@@ -9080,12 +9343,19 @@ def _cross_backend_table_recovery(
                     markers = [row["body"].encode() for row in documents.values()]
                     markers += [base64.b64encode(value) for value in markers]
                     for proc in source.data_procs:
-                        proc.kill()
+                        if proc.poll() is None:
+                            proc.kill()
                     for proc in source.data_procs:
                         proc.wait(timeout=10)
                     source_stores = _assert_table_protection(
-                        source, source_topology[1], markers
+                        source,
+                        source_topology[1],
+                        markers,
+                        selected_nodes=surviving_nodes,
                     )
+                    assert source_stores.keys().isdisjoint(lost_stores)
+                    assert set(source_stores.values()).isdisjoint(lost_stores.values())
+                    source_stores.update(lost_stores)
                     assert len(source_stores) == 3 * (2 + 4 * shard_count)
                     assert not contains_marker(archive, markers)
             else:

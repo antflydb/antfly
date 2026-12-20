@@ -1376,6 +1376,7 @@ pub const Detail = enum(c_int) {
     invalid_replica_state = 1273,
     invalid_primary_key_policy_binding = 1274,
     backend_runtime_unavailable = 1275,
+    application_decoder_unavailable = 1276,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2477,6 +2478,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.InvalidReplicaState => status(.conflict, .invalid_replica_state),
         error.InvalidPrimaryKeyPolicyBinding => status(.conflict, .invalid_primary_key_policy_binding),
         error.BackendRuntimeUnavailable => status(.retryable, .backend_runtime_unavailable),
+        error.ApplicationDecoderUnavailable => status(.unavailable, .application_decoder_unavailable),
         error.NativePrimaryRetired => status(.conflict, .native_primary_retired),
         error.InvalidManagedApplyIdentity => status(.conflict, .invalid_managed_apply_identity),
         error.ManagedRowOutsideRange => status(.conflict, .managed_row_outside_range),
@@ -3866,6 +3868,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .invalid_replica_state => "InvalidReplicaState",
         .invalid_primary_key_policy_binding => "InvalidPrimaryKeyPolicyBinding",
         .backend_runtime_unavailable => "BackendRuntimeUnavailable",
+        .application_decoder_unavailable => "ApplicationDecoderUnavailable",
         .native_primary_retired => "NativePrimaryRetired",
         .invalid_managed_apply_identity => "InvalidManagedApplyIdentity",
         .managed_row_outside_range => "ManagedRowOutsideRange",
@@ -4492,6 +4495,12 @@ test "native normalization failures retain exact stable identities without accep
     try std.testing.expectEqual(@backingInt(Code.unauthorized), statusFromError(error.RowPolicyAuthenticationRequired).code);
     try std.testing.expectEqual(@backingInt(Detail.partial_index_predicate_not_implied) + 1, @backingInt(Detail.relational_check_violation));
     for ([_][]const u8{ "RelationalCheckViolation\n", "relationalcheckviolation", "PrivateProviderSecret", "RuntimeBoundaryFailure" }) |name| try std.testing.expect(errorFromStableName(name) == null);
+}
+
+test "decoder admission errors keep their identity across the runtime boundary" {
+    const transported = statusFromError(error.ApplicationDecoderUnavailable);
+    try std.testing.expectEqual(@backingInt(Code.unavailable), transported.code);
+    try std.testing.expectEqual(error.ApplicationDecoderUnavailable, errorFromStatus(transported));
 }
 
 test "managed point errors preserve conflicts and ambiguous outcomes across callbacks" {

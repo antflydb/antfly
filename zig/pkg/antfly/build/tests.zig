@@ -3281,6 +3281,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "HTTP managed table principal",
         "backup cohort admission waits for producer drain",
         "backup preparation preserves interruption errors",
+        "backup preparation reports missing decoders",
         "external lake read refresh hints coalesce",
         "admission routing",
         "native memory",

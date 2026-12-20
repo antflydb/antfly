@@ -29,6 +29,7 @@ pub const ArtifactSeed = types.ArtifactSeed;
 pub const ArtifactSourcesCapabilityState = types.ArtifactSourcesCapabilityState;
 pub const ArtifactView = types.ArtifactView;
 pub const BackupAlreadyExistsConflict = types.BackupAlreadyExistsConflict;
+pub const BackupDecoderUnavailableError = types.BackupDecoderUnavailableError;
 pub const BackupInfo = types.BackupInfo;
 pub const BackupListResponse = types.BackupListResponse;
 pub const BackupMetadataUnavailableError = types.BackupMetadataUnavailableError;

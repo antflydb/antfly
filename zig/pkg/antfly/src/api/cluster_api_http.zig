@@ -41,6 +41,7 @@ pub const ClusterApi = struct {
         BackupAlreadyExists,
         BackupRepositoryBusy,
         BackupOutcomeAmbiguous,
+        BackupDecoderUnavailable,
         BackupManifestTooLarge,
         MethodNotAllowed,
         InternalFailure,
@@ -214,6 +215,11 @@ pub fn handleClusterBackup(
 
     const response_body = api.executeClusterBackup(alloc, req, &location, request) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
+        error.BackupDecoderUnavailable => return .{
+            .status = 503,
+            .body = try alloc.dupe(u8, backups_api.backup_decoder_unavailable_body),
+            .json = true,
+        },
         error.MetadataCapabilityUnavailable => return .{
             .status = 503,
             .body = try alloc.dupe(u8, backups_api.metadata_capability_unavailable_body),

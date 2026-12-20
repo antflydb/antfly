@@ -266,6 +266,7 @@ pub const TableApi = struct {
         CatalogChanged,
         BackupAlreadyExists,
         BackupOutcomeAmbiguous,
+        BackupDecoderUnavailable,
         MethodNotAllowed,
         BackupManifestTooLarge,
         UnsupportedBackupFormat,
@@ -2513,6 +2514,11 @@ pub fn handleTableBackupExpectedFence(
         &execution_receipt,
     ) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
+        error.BackupDecoderUnavailable => return .{
+            .status = 503,
+            .body = try alloc.dupe(u8, backups_api.backup_decoder_unavailable_body),
+            .json = true,
+        },
         error.MetadataCapabilityUnavailable => return .{
             .status = 503,
             .body = try alloc.dupe(u8, backups_api.metadata_capability_unavailable_body),
