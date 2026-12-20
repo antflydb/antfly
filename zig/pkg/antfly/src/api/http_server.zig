@@ -18411,6 +18411,8 @@ pub const ApiHttpServer = struct {
             if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
             if (retrying and retryDeadlineExpired(attempt_deadline_ns, clock.nowNs())) return last_readiness_error;
             return source.lookup(alloc, table_name, key, scoped, consistency) catch |err| switch (err) {
+                error.Timeout,
+                error.DeadlineExceeded,
                 error.StorageReadTemporarilyUnavailable,
                 error.StorageKernelOwnerStaleDescriptor,
                 error.CatalogRoutingUnavailable,
@@ -18425,7 +18427,18 @@ pub const ApiHttpServer = struct {
                 error.IdentityReadGenerationChanged,
                 error.DocIdentityNamespaceMismatch,
                 => {
-                    const terminal_error = if (err == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else err;
+                    // A voter can exhaust its own attempt during an index
+                    // handoff while the public ReadIndex still has time left.
+                    // Only retry a fresh strong lookup on a writable host.
+                    const timed_out = err == error.Timeout or err == error.DeadlineExceeded;
+                    if (timed_out) {
+                        // Match cancellation at the normal retry sleep boundary.
+                        try ensureRequestActive(scoped.cancellation);
+                        try ensureTableOperationActive(request);
+                        if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
+                        if (consistency != .read_index or retry_timeout_ns == 0) return err;
+                    }
+                    const terminal_error = if (timed_out or err == error.StorageKernelOwnerStaleDescriptor) error.StorageReadTemporarilyUnavailable else err;
                     const now_ns = clock.nowNs();
                     if ((!retrying or terminal_error != last_readiness_error) and db_mod.types.write_stall_trace.enabled())
                         std.log.info("antfly_stall_lookup phase=readiness_retry consistency={s} err={s} elapsed_ns={d}", .{
@@ -18442,11 +18455,6 @@ pub const ApiHttpServer = struct {
                     scoped.execution_deadline_ns = attempt_deadline_ns;
                     try sleepNsCancellable(retry_io, sleep_ns, scoped.cancellation);
                     continue;
-                },
-                error.Timeout, error.DeadlineExceeded => {
-                    if (retryDeadlineExpired(retry_deadline_ns, clock.nowNs())) return error.DeadlineExceeded;
-                    if (retrying and clock.nowNs() -| start_ns >= retry_timeout_ns) return error.StorageReadTemporarilyUnavailable;
-                    return err;
                 },
                 else => return err,
             };
@@ -39361,7 +39369,7 @@ test "api http point lookup retries bounded local readiness races" {
         }
     };
 
-    const transient_errors = [_]anyerror{ error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerStaleDescriptor, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.UnknownGroup, error.ReadIndexTimeout, error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch };
+    const transient_errors = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.StorageReadTemporarilyUnavailable, error.StorageKernelOwnerStaleDescriptor, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.UnknownGroup, error.ReadIndexTimeout, error.TopologyChanged, error.IdentityReadGenerationChanged, error.DocIdentityNamespaceMismatch };
     for (transient_errors) |first_error| {
         var reads = FakeReads{ .first_error = first_error };
         var server = ApiHttpServer.init(
@@ -39410,16 +39418,21 @@ test "api http point lookup retries bounded local readiness races" {
     }
     var server = ApiHttpServer.init(std.testing.allocator, .{}, FakeStatus.source(), null, DummyWrites.source());
     defer server.deinit();
+    var stale_timeout = FakeReads{ .first_error = error.Timeout };
+    try std.testing.expectError(error.Timeout, server.lookupWithReadinessRetry(std.testing.allocator, stale_timeout.source(), "docs", "doc:1", .{}, .stale, .{}));
+    try std.testing.expectEqual(@as(u32, 1), stale_timeout.attempts);
     var expired = FakeReads{};
     try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(std.testing.allocator, expired.source(), "docs", "doc:1", .{ .execution_deadline_ns = 0 }, .read_index, .{}));
     try std.testing.expectEqual(@as(u32, 0), expired.attempts);
     var canceled: std.atomic.Value(bool) = .init(true);
     try std.testing.expectError(error.Cancelled, server.lookupWithReadinessRetry(std.testing.allocator, expired.source(), "docs", "doc:1", .{ .cancellation = CancellationToken.fromAtomic(&canceled) }, .read_index, .{}));
     try std.testing.expectEqual(@as(u32, 0), expired.attempts);
-    canceled.store(false, .release);
-    var midflight = FakeReads{ .first_error = error.NotLeader, .cancel_on_first = &canceled };
-    try std.testing.expectError(error.Cancelled, server.lookupWithReadinessRetry(std.testing.allocator, midflight.source(), "docs", "doc:1", .{}, .read_index, .{ .cancellation = CancellationToken.fromAtomic(&canceled) }));
-    try std.testing.expectEqual(@as(u32, 1), midflight.attempts);
+    for ([_]anyerror{ error.NotLeader, error.Timeout, error.DeadlineExceeded }) |failure| {
+        canceled.store(false, .release);
+        var midflight = FakeReads{ .first_error = failure, .cancel_on_first = &canceled };
+        try std.testing.expectError(error.Cancelled, server.lookupWithReadinessRetry(std.testing.allocator, midflight.source(), "docs", "doc:1", .{}, .read_index, .{ .cancellation = CancellationToken.fromAtomic(&canceled) }));
+        try std.testing.expectEqual(@as(u32, 1), midflight.attempts);
+    }
     var bounded = FakeReads{ .first_error = error.UnknownGroup };
     const deadline = platform_time.monotonicNs() + 10 * std.time.ns_per_ms;
     try std.testing.expectError(error.DeadlineExceeded, server.lookupWithReadinessRetry(std.testing.allocator, bounded.source(), "docs", "doc:1", .{}, .read_index, .{ .deadline_ns = deadline }));
