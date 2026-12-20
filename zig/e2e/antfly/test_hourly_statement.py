@@ -980,7 +980,9 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     # connection with the same test principal and no implicit query retries.
     # Repeat the unmodified control separately. Materializations may serve
     # every concurrent read on a healthy host, hiding the slow scan path.
-    force_scan = mode == "distributed" and os.getenv("ANTFLY_HOURLY_FORCE_SCAN") == "1"
+    force_scan = mode == "distributed_fallback" or (
+        mode == "distributed" and os.getenv("ANTFLY_HOURLY_FORCE_SCAN") == "1"
+    )
     scan_progress = []
     ready = Barrier(5, timeout=60)
     stop = Event()
@@ -1082,7 +1084,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             f"read_p99_ms={percentile_99_ms(bins)} max_ms={max(bins)}"
         )
     if force_scan:
-        assert scan_progress and max(scan_progress) > 0, scan_progress
+        assert scan_progress
+        # A 960-row scan may end before the first commit. The sustained
+        # workload must additionally prove overlapping writer progress.
+        if mode == "distributed":
+            assert max(scan_progress) > 0, scan_progress
         print(
             f"hourly exact scans={len(scan_progress)} "
             f"max_commits_during_scan={max(scan_progress)}"

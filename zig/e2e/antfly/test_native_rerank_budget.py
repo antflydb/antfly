@@ -17,6 +17,8 @@
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 import requests
@@ -59,7 +61,8 @@ def test_failed_first_page_releases_native_capacity(tmp_path, multi):
             json={"sync_level": "full_index", "inserts": rows},
             timeout=60,
         )
-        assert response.ok, response.text
+        assert response.status_code in (200, 201), response.text
+        assert response.json()["status"] == "committed", response.text
 
     def query(payload, *rest):
         if multi:
@@ -103,10 +106,16 @@ def test_failed_first_page_releases_native_capacity(tmp_path, multi):
         inference = InferenceRerankerServer()
         try:
             seen = []
+            entered = Event()
+            release = Event()
+            stalled = Event()
 
             def fail(self):
                 self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 seen.append(len(bindings()))
+                entered.set()
+                if not release.wait(20):
+                    stalled.set()
                 self.send_error(500)
 
             inference._server.RequestHandlerClass.do_POST = fail
@@ -121,17 +130,48 @@ def test_failed_first_page_releases_native_capacity(tmp_path, multi):
                     "field": "text",
                 },
             }
-            if multi:
-                # Only the successful first line mints a cursor. A later
-                # reranker failure discards the entire buffered response.
-                r = query(ordered_body("_id"), reranked)
-            else:
-                r = query({**reranked, "order_by": [{"field": "_id"}]})
-            assert seen == [1]
-            assert r.status_code == 503
-            assert r.json()["code"] == "reranker_temporarily_unavailable"
-            assert "remote_snapshot" not in r.text
-            assert not bindings(), "failed first page still owns a linked generation"
+            # One server, a single generation slot and no time for TTL expiry.
+            for cycle in range(8):
+                seen.clear()
+                entered.clear()
+                release.clear()
+                # Stop the reader after it owns the only allowed generation.
+                # Full-index acknowledgments must arrive before we release it.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    if multi:
+                        # The failed second line discards the first line's cursor.
+                        future = pool.submit(query, ordered_body("_id"), reranked)
+                    else:
+                        future = pool.submit(
+                            query, {**reranked, "order_by": [{"field": "_id"}]}
+                        )
+                    try:
+                        assert entered.wait(10), (
+                            "reranker never received the pinned page"
+                        )
+                        for version in range(cycle * 4, cycle * 4 + 4):
+                            write(
+                                {
+                                    "b": {
+                                        "rank": 2,
+                                        "text": f"beta {version} Ada Lovelace",
+                                    }
+                                }
+                            )
+                            assert len(bindings()) == 1
+                            assert not future.done()
+                        assert not stalled.is_set(), "held reader blocked publication"
+                    finally:
+                        release.set()
+                    r = future.result(timeout=30)
+                assert not stalled.is_set()
+                assert seen == [1]
+                assert r.status_code == 503
+                assert r.json()["code"] == "reranker_temporarily_unavailable"
+                assert "remote_snapshot" not in r.text
+                assert not bindings(), (
+                    "failed first page still owns a linked generation"
+                )
         finally:
             inference.stop()
         write({"c": {"rank": 3, "text": "gamma Ada Lovelace"}})

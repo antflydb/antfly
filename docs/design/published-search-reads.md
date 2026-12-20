@@ -8,6 +8,15 @@ together and independently qualify the release branch. Check a release gate only
 pass, with commands and revisions in the evidence below. Historical
 results apply only to the tested revision. **Activation is disabled.**
 
+Use the same three acceptance tests across every engine and operator.
+Keep the existing statement transaction as the single owner of readers.
+
+| Required property | Latest main evidence | Still required |
+|---|---|---|
+| No mixed revisions | Exact hourly histograms across 120 batches and 240 reads. Both pinned join races passed on the corrected binary. | Repeat tagged rotations, replacement, permission changes and all operators together. |
+| No avoidable search failures | Automatic migration passed ten split and four failover or loss cases. One cold query failed before route convergence. | Repeat cold creation and sustained ingestion with zero spurious errors. |
+| Bounded readers with writer progress | Nine commits during a 7.16 s scan. All 144 decisions retired. | Sustained memory, compaction and disk bounds, including post-cancellation reclamation. |
+
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
   Cold coordinators must discover a safe interval from durable owners
@@ -97,6 +106,100 @@ on the first concurrent seller replacement. The commit was durable but
 its visibility barrier reported `LeaderUnavailable`. Another fixture
 seed before the merge returned 409 with uncertain delivery. A successful
 rerun does not close these transaction recovery failures.
+
+After merging `cf8aa9df59`, main distinguishes a successful replay of
+the original resolve from a status-only proof of durable commit. After
+a transient routing failure, a committed status permits one bounded
+retry of the identical decision and sync level. Require a successful
+barrier response to clear visibility debt. A failed enrichment still
+requires repair. Preimage capture separately retries only temporary
+storage read contention within one batch budget, before mutation.
+
+Main verification after the merge used `-Dstrip=true -j1`. The transaction
+commit and native trigger targets passed 17 and five tests respectively.
+The subsequent recovery run passed all five aborted-prepare and coordinator
+tests, six source-admission tests and 53 retained snapshot tests. No leaks
+or skips were reported. This includes cancellation before and after owner
+renewal, replay at the effective write barrier, and classifying catalog
+rejection before BEGIN. Only a definite rejection is safe to route again.
+The original 409 log shows a topology change without its admission stage.
+
+At `fde102e5ca`, the three focused public join tests passed. The
+fixture now uses the same account incarnation and metadata as sign-in.
+Policy removal, a new row filter and grant revocation each prevent
+delivery. Recheck with a real remote owner. The 64 MiB native join
+budget includes the parsed response, right scan, merged hits and
+encoding. The final caller-owned response is copied out separately.
+The encoding limit test returned all budgeted bytes on success and
+failure. Empty right shuffle input still uses the original statement.
+
+Automatic migration at `bdf9c883b3` reproduced a process crash in both
+pinned join cases. The self edge and nested return to the left table
+forked a fence whose RPC executor still pointed to the temporary ranked
+adapter. The crash report and matching object code located the null
+unwrap in `executeDistributedInternalRequest`. At `c07c77742f` every
+driving group borrows the statement-owned adapter before admission.
+A build with that change and the pending HTTP policy mapping passed
+all five join cases in 67.31 s. Both Parquet cases at `bdf9c883b3`
+passed the extended cold hybrid checks from `49b9ee9815`, including
+55 observations on each concurrent reader.
+
+The metadata worker suite passed 14 tests with `d8a33fb5bd`. A new
+leader now advances one catalog binding even when the recovery page
+contains only completed receipts. A pending preparation takes priority.
+A split that checks multiple voters budgets additional elapsed attempts
+per range, while maintaining the per-attempt limit and checking the term.
+
+The `bdf9c883b3` migration run passed 20 of 22 cases. The only two
+failures were the joined-reader crashes above. All ten split scenarios,
+three failover or catalog cases and participant loss passed. The first
+cold read failed with `GroupLeaderUnavailable` after table visibility but
+before the first peer routes converged. No additional 503 occurred in
+the 240 measured reads. Setup is separate and remains a release gate.
+
+Reproduce with `zig build antfly -Dstatement-timeline=migrate
+-Dstatement-terminal-trace=true -Dstrip=true -j1` in `zig/`. Set
+`ANTFLY_E2E_STATEFUL_RAFT=1`, `ANTFLY_E2E_DISABLE_PROCESS_REUSE=1`,
+`ANTFLY_HOURLY_ACTIVATION_SCAN=migrate`, `ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation`,
+`ANTFLY_HOURLY_BATCHES=120`, `ANTFLY_HOURLY_FORCE_SCAN=1` and
+`ANTFLY_HOURLY_RETIREMENT=1`. Run the `distributed-120000-16-20`
+case in `e2e/antfly/test_hourly_statement.py`. Four readers completed
+2.65 queries/s over 90.513 s. The 223 materialized reads had 2,899 ms
+p99, two automatic fallbacks took at most 2,894 ms and 15 forced scans
+took at most 7,162 ms. Overall read and batch p99 were 6,685 and 1,299 ms.
+Eleven samples eight seconds apart peaked at 1,632,592 KiB data RSS,
+351,552 KiB metadata RSS and 289,572 KiB fixture disk. Data RSS fell to
+1,194,064 KiB by the final sample. The fixture was then removed, so these
+samples cannot establish steady-state storage reclamation.
+
+At `9245a22bc6`, owner discovery can reacquire a missing leader
+within the existing five-second admission budget before capture. All
+65 ranked cohort and four public join tests passed. Run
+`antfly-api-ranked-cohort-test` and `public-api-parity-test` with the
+native join, distributed join ownership and pinned shuffle filters.
+The tagged 4- and 16-shard workloads completed 148 and 55 concurrent
+reads respectively with no torn versions. The small fallback case
+could serve every read from a materialization. Its revised regression
+requires an exact reader and observed 38 materialized reads, one stale
+index fallback and 12 forced scans with up to three simultaneous commits.
+These cold starts and the original small fallback probe saw no 503.
+
+Run `test_native_rerank_budget.py` against the same binary. Single and
+buffered multiline requests each held the only available generation
+across four acknowledged full-index writes, eight times on the same
+server. The injected reranker failure released the binding each time.
+An immediate successful query then acquired that slot, and a further
+write did not change the visible rows when resuming its cursor.
+
+- [ ] Repeat cold seed, concurrent join and split workloads including
+  lost replies. Record every 409, 202 and 503 by phase and preserve
+  ambiguous submissions for reconciliation. Never resubmit a seed.
+- [ ] Verify signed policy admission for every retained right input
+  and revoke the grant or policy before delivery. No joined response
+  may escape. Lease renewal alone cannot establish permission.
+- [ ] Run automatic migration with `-Dstatement-terminal-trace=true`
+  and `ANTFLY_HOURLY_RETIREMENT=1`. Verify coordinator retirement after
+  follower acknowledgement without changing automatic table selection.
 
 The next main change treats the authenticated owner predicate as
 independent of graph membership. Owners resolve seeds, producers and
