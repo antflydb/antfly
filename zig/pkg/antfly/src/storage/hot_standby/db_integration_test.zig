@@ -393,6 +393,9 @@ fn exerciseRowPolicyRestart(acknowledge_pending: bool) !void {
     defer alloc.free(follower_serving_bytes);
     pending_request.expected_phase = .serving_install;
     try std.testing.expect((try follower.applyReplicatedRowPolicyPublication(follower_serving_bytes, pending_request, .{ .term = 3, .index = 12 })) == null);
+    var original = pending_request;
+    original.expected_phase = .pending_install;
+    try std.testing.expect((try follower.applyReplicatedRowPolicyPublication(bundle_bytes, original, .{ .term = 3, .index = 11 })) == null);
     // No receipt probe ran for pending_install on this follower. Catch-up
     // must advance the committed fail-closed intent rather than stall Raft.
     try std.testing.expectError(error.NotFound, follower.loadRowPolicyReceipt(1, .pending_install));
@@ -436,6 +439,17 @@ fn exerciseRowPolicyRestart(acknowledge_pending: bool) !void {
     const follower_receipt = try follower.loadRowPolicyReceipt(1, .serving_install);
     try std.testing.expectEqual(@as(u64, 13), follower_receipt.applied_index);
     try std.testing.expectEqual(table_catalog_mod.RowPolicyPhase.active, follower.local_execution.row_policy_gate.currentPhase());
+
+    // Reopen after the serving phase committed without an earlier ACK.
+    // The follower must also reject a mismatched descriptor on replay.
+    follower.close();
+    follower = try DB.open(alloc, std.mem.span(follower_tmp.path().ptr), options);
+    try std.testing.expect((try follower.applyReplicatedRowPolicyPublication(bundle_bytes, original, .{ .term = 3, .index = 11 })) == null);
+    try std.testing.expectError(error.NotFound, follower.loadRowPolicyReceipt(1, .pending_install));
+    var wrong = original;
+    wrong.expected_descriptor_digest[0] ^= 1;
+    try std.testing.expectError(error.InvalidRowPolicyReceipt, follower.applyReplicatedRowPolicyPublication(bundle_bytes, wrong, .{ .term = 3, .index = 11 }));
+    try std.testing.expectEqualDeep(follower_receipt, try follower.loadRowPolicyReceipt(1, .serving_install));
 
     var next_bundle = try std.json.parseFromSlice(@import("antfly_local_sources").system_catalog_policies.InstallSnapshot, alloc, bundle_bytes, .{});
     defer next_bundle.deinit();

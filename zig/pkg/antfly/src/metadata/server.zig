@@ -1519,8 +1519,7 @@ fn metadataDataBearingStoreRouterGroupRoutes(ptr: *anyopaque, alloc: std.mem.All
                 .api_url = store.api_url,
             };
             const state = entry.value_ptr;
-            state.candidate.local_leader = state.candidate.local_leader or status.local_leader;
-            if (status.local_leader) state.candidate.leader_term = @max(state.candidate.leader_term, status.raft_term);
+            state.candidate.observeLeadership(status.raft_term, status.local_leader);
             state.has_data = state.has_data or !status.empty or status.doc_count > 0 or status.disk_bytes > 1024;
             state.candidate.doc_count = @max(state.candidate.doc_count, status.doc_count);
             state.candidate.disk_bytes = @max(state.candidate.disk_bytes, status.disk_bytes);
@@ -1657,10 +1656,17 @@ const DataBearingStoreCandidate = struct {
     node_id: u64,
     store_id: u64,
     local_leader: bool = false,
-    leader_term: u64 = 0,
     doc_count: u64 = 0,
     disk_bytes: u64 = 0,
     updated_at_millis: u64 = 0,
+    raft_term: u64 = 0,
+
+    fn observeLeadership(self: *DataBearingStoreCandidate, term: u64, leader: bool) void {
+        if (term < self.raft_term) return;
+        if (term > self.raft_term) self.local_leader = false;
+        self.raft_term = term;
+        self.local_leader = self.local_leader or leader;
+    }
 };
 
 fn bestDataBearingStoreCandidate(
@@ -1693,8 +1699,7 @@ fn dataBearingStoreCandidate(
     var has_data = false;
     for (store.group_statuses) |status| {
         if (status.group_id != group_id) continue;
-        candidate.local_leader = candidate.local_leader or status.local_leader;
-        if (status.local_leader) candidate.leader_term = @max(candidate.leader_term, status.raft_term);
+        candidate.observeLeadership(status.raft_term, status.local_leader);
         if (!status.empty or status.doc_count > 0 or status.disk_bytes > 1024) has_data = true;
         if (status.doc_count > candidate.doc_count) candidate.doc_count = status.doc_count;
         if (status.disk_bytes > candidate.disk_bytes) candidate.disk_bytes = status.disk_bytes;
@@ -1713,20 +1718,31 @@ fn dataBearingStoreCandidate(
 
 fn dataBearingStoreCandidateLessThan(a: DataBearingStoreCandidate, b: DataBearingStoreCandidate) bool {
     if (a.local_leader != b.local_leader) return a.local_leader;
-    // After a cold election both the old and new store can still report
-    // leadership. A larger on-disk image cannot outrank the newer term.
-    if (a.leader_term != b.leader_term) return a.leader_term > b.leader_term;
+    // A stopped leader can remain healthy in the projected store list
+    // until its lease expires. Prefer the new leader's Raft term over
+    // size estimates and timestamps from unrelated clocks. This only
+    // selects a route. Admission still requires the owner's ReadIndex.
+    if (a.local_leader and a.raft_term != b.raft_term) return a.raft_term > b.raft_term;
     if (a.doc_count != b.doc_count) return a.doc_count > b.doc_count;
     if (a.disk_bytes != b.disk_bytes) return a.disk_bytes > b.disk_bytes;
     if (a.updated_at_millis != b.updated_at_millis) return a.updated_at_millis > b.updated_at_millis;
     return a.store_id < b.store_id;
 }
 
-test "metadata routes to the latest reported leader after a cold election" {
-    const old: DataBearingStoreCandidate = .{ .node_id = 4, .store_id = 4, .local_leader = true, .leader_term = 7, .doc_count = 100, .disk_bytes = 8000 };
-    const current: DataBearingStoreCandidate = .{ .node_id = 5, .store_id = 5, .local_leader = true, .leader_term = 8, .doc_count = 99, .disk_bytes = 7000 };
+test "metadata read routing prefers a new leader over a larger obsolete leader" {
+    var old = DataBearingStoreCandidate{ .node_id = 4, .store_id = 4, .doc_count = 100, .disk_bytes = 8192, .updated_at_millis = 900 };
+    var current = DataBearingStoreCandidate{ .node_id = 5, .store_id = 5, .doc_count = 3, .disk_bytes = 4096, .updated_at_millis = 200 };
+    old.observeLeadership(5, true);
+    current.observeLeadership(6, true);
     try std.testing.expect(dataBearingStoreCandidateLessThan(current, old));
     try std.testing.expect(!dataBearingStoreCandidateLessThan(old, current));
+    current.observeLeadership(7, false);
+    current.observeLeadership(6, true);
+    try std.testing.expect(!current.local_leader);
+    // Equal or unknown terms keep the previous size tie break.
+    old.observeLeadership(7, true);
+    current.observeLeadership(7, true);
+    try std.testing.expect(dataBearingStoreCandidateLessThan(old, current));
 }
 
 fn nodeHasGroupPlacement(placements: []const raft_reconciler.PlacementIntent, group_id: u64, node_id: u64) bool {

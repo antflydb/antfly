@@ -23075,9 +23075,25 @@ pub const ApplyStore = struct {
         } else if (!request.enable) return error.RowPolicyCatalogChanged;
         if (request.enable) {
             const records = try system_catalog_storage.loadPolicies(a, &txn, group_id);
+            var selected: std.ArrayList(sql_policies.Record) = .empty;
             for (records) |record| if (record.table_id == request.table_id) {
                 if (record.schema_version != identity.version or !std.mem.eql(u8, &record.schema_digest, &identity.digest)) return error.RowPolicyCatalogChanged;
+                if (prior == null) try selected.append(a, record);
             };
+            if (prior == null) {
+                var buf: [160]u8 = undefined;
+                if (try stagingGet(&txn, try system_catalog_storage.restoredPolicyKey(&buf, group_id, request.table_id)) != null)
+                    _ = try system_catalog_storage.verifyRestoredPolicy(a, &txn, group_id, .{
+                        .table_id = request.table_id,
+                        .schema_version = identity.version,
+                        .schema_digest = identity.digest,
+                        .policy_generation = 1,
+                        .catalog_epoch = try std.math.add(u64, meta.revision, 1),
+                        .phase = .pending_install,
+                        .records = selected.items,
+                        .settings = try system_catalog_storage.loadSettings(a, &txn, group_id),
+                    });
+            }
         }
         const publication: sql_policies.Publication = .{
             .table_id = request.table_id,
@@ -23125,7 +23141,12 @@ pub const ApplyStore = struct {
         var parsed = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(a, table.schema_json);
         defer parsed.deinit(a);
         const native = try @import("antfly_local_sources").schema_mod.deriveRuntimeTableSchema(a, parsed);
-        if (native.storage_mode != .relational) return error.RowPolicyCatalogChanged;
+        // Only primary document images are qualified for policies. Derived
+        // postings, graph artifacts and external sources need independent
+        // admission before the result set can be ranked or materialized.
+        if (native.storage_mode == .document and (parsed.sql_partition != null or
+            artifacts.graph or artifacts.unsupported or native.external_base_source != null))
+            return error.RowPolicyUnsupported;
         // Search-capable scalar schema fields do not open a search API. The
         // artifact whitelist above and native raw-search gate enforce that.
         // The policy row evaluator must still understand every typed column.
@@ -32328,6 +32349,15 @@ pub const ApplyStore = struct {
         for (request.targets, tables) |target, *table| {
             table.* = try self.resolveSystemCatalogResultTxn(system_catalog.ResolvedTable, alloc, &txn, group_id, target);
             initialized += 1;
+            if (std.mem.eql(u8, target.table, "tenant_grants") and std.mem.eql(u8, target.database, "default") and
+                std.mem.eql(u8, target.namespace, "public")) if (table.*) |*identity|
+            {
+                var buf: [160]u8 = undefined;
+                if (try stagingGet(&txn, try restoredVersionKey(&buf, group_id, identity.table_id))) |bytes| {
+                    if (bytes.len != 8) return error.InvalidRestoreStaging;
+                    identity.restored_document_version = std.mem.readInt(u64, bytes[0..8], .little);
+                }
+            };
             if (request.include_query_definitions) if (table.*) |*identity| {
                 try self.enrichResolvedSqlQueryTxn(alloc, &txn, group_id, identity);
             };
@@ -38502,6 +38532,14 @@ pub const ApplyStore = struct {
                     else => return err,
                 };
                 const table = try decodeTableRecord(alloc, table_bytes);
+                // The catalog lock and the policy stamp must describe one cut.
+                // After admission the existing cohort lock serializes policy DDL.
+                if (proof.required_policy) |expected| {
+                    if (proof.schema_only) return;
+                    const stamp = (try system_catalog_storage.loadPolicyPublicationStamp(alloc, txn, group_id, proof.table_id)) orelse return;
+                    if (stamp.phase != .active or stamp.table_id != proof.table_id or stamp.generation != expected.generation or
+                        stamp.catalog_epoch != expected.catalog_epoch) return;
+                }
                 if (proof.schema_only != (candidate.artifact_format == .native and (if (table.sql_persistence) |native| native.kind == .unlogged else false))) return;
                 if (proof.manifest_definition) |expected| if (!std.mem.eql(u8, &expected, &cohort.manifestDefinition(table.name, table.description, table.schema_json, table.read_schema_json, table.indexes_json, table.replication_sources_json))) return;
                 var source_triggers = try trigger_catalog.schemaState(alloc, table);
@@ -44078,6 +44116,52 @@ pub const ApplyStore = struct {
         return if (record.identity) |identity| try alloc.dupe(u8, &identity) else null;
     }
 
+    // The owner validation receipt covers this digest. Accumulate agreement
+    // by table while the target remains hidden; cancellation discards it.
+    fn restorePolicyStageKey(buf: []u8, group: u64, id: restore_staging.Id, table: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:row-policy:{s}:{d}", .{ group, std.fmt.bytesToHex(id, .lower), table });
+    }
+
+    fn restoreVersionStageKey(buf: []u8, group: u64, id: restore_staging.Id, table: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:restore_staging:{d}:document-floor:{s}:{d}", .{ group, std.fmt.bytesToHex(id, .lower), table });
+    }
+
+    fn restoredVersionKey(buf: []u8, group: u64, table: u64) ![]const u8 {
+        return std.fmt.bufPrint(buf, "\x00\x00__metadata__:system_catalog:{d}:restored-version:{d}", .{ group, table });
+    }
+
+    fn stageRestorePolicy(txn: *docstore.DocStore.Txn, group: u64, command: restore_staging.Command, table: u64) !bool {
+        const receipt = command.receipt.?;
+        if (command.action != .validated) return receipt.required_row_policy == null and receipt.restored_document_version == 0;
+        // Each owner contributes its durable high-water mark. Take the
+        // maximum over every range, independent of arrival and retry order.
+        if (receipt.restored_document_version != 0) {
+            var version_buf: [192]u8 = undefined;
+            const version_key = try restoreVersionStageKey(&version_buf, group, command.id, table);
+            var version = receipt.restored_document_version;
+            if (try stagingGet(txn, version_key)) |prior| {
+                if (prior.len != 8) return error.InvalidRestoreStaging;
+                version = @max(version, std.mem.readInt(u64, prior[0..8], .little));
+            }
+            var bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &bytes, version, .little);
+            try txn.put(version_key, &bytes);
+        }
+        const required = receipt.required_row_policy orelse return true;
+        var buf: [192]u8 = undefined;
+        const key = try restorePolicyStageKey(&buf, group, command.id, table);
+        var record: [40]u8 = undefined;
+        @memcpy(record[0..32], &required);
+        var count: u64 = 0;
+        if (try stagingGet(txn, key)) |prior| {
+            if (prior.len != record.len or !std.mem.eql(u8, prior[0..32], &required)) return false;
+            count = std.mem.readInt(u64, prior[32..40], .little);
+        }
+        std.mem.writeInt(u64, record[32..40], try std.math.add(u64, count, 1), .little);
+        try txn.put(key, &record);
+        return true;
+    }
+
     fn writeRestoreReceipt(self: *ApplyStore, txn: *docstore.DocStore.Txn, key: []const u8, command: restore_staging.Command) !void {
         const receipt = command.receipt.?;
         const native = if (receipt.native_empty_acceptance != null) try receipt.encodeDurable(self.alloc) else null;
@@ -44986,6 +45070,7 @@ pub const ApplyStore = struct {
                 try txn.put(population_key, encoded);
             } else if (receipt.population != null) return true;
         }
+        if (!try stageRestorePolicy(txn, group, command, binding.table_id)) return true;
         try self.writeRestoreReceipt(txn, key, command);
         progress.completed_owners += 1;
         if (phase == .importing and progress.completed_owners == binding.total_owners) {
@@ -45905,6 +45990,12 @@ pub const ApplyStore = struct {
                             try txn.put(population_key, encoded);
                         } else if (receipt.population != null) return;
                     }
+                    if (receipt.required_row_policy != null or receipt.restored_document_version != 0) {
+                        const table_id = outer: for (job.value.plan.targets) |target| {
+                            for (target.ranges) |range| if (range.group_id == receipt.group_id) break :outer target.table.table_id;
+                        } else return;
+                        if (!try stageRestorePolicy(txn, group_id, command, table_id)) return;
+                    }
                     try self.writeRestoreReceipt(txn, receipt_key, command);
                     next.completed_owners += 1;
                     if (command.action == .imported and next.completed_owners == total) {
@@ -46079,7 +46170,7 @@ pub const ApplyStore = struct {
                         table.restore_backup_id = "";
                         table.restore_location = "";
                         var table_key_buf: [256]u8 = undefined;
-                        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, try tableKeyForGroup(&table_key_buf, group_id, table.table_id), table, false, publication_sequences, &.{}, if (table.sql_persistence != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null, null)) orelse {
+                        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, try tableKeyForGroup(&table_key_buf, group_id, table.table_id), table, false, publication_sequences, &.{}, if (table.sql_persistence != null) .{ .plan_id = job.value.plan.id, .plan_digest = job.value.plan_digest } else null, null, .catalog)) orelse {
                             return;
                         };
                         errdefer prepared.deinit(self.alloc);
@@ -46174,6 +46265,25 @@ pub const ApplyStore = struct {
                     try @import("../trigger_restore_claims.zig").release(catalog_arena.allocator(), txn, group_id, job.value.plan);
                     for (job.value.plan.targets) |target| {
                         var key_buf: [catalog_name_key_buffer_bytes]u8 = undefined;
+                        const version_key = try restoreVersionStageKey(&key_buf, group_id, command.id, target.table.table_id);
+                        if (try stagingGet(txn, version_key)) |floor_bytes| {
+                            if (floor_bytes.len != 8) return error.InvalidRestoreStaging;
+                            if (command.action == .publish) {
+                                var buf: [160]u8 = undefined;
+                                try txn.put(try restoredVersionKey(&buf, group_id, target.table.table_id), floor_bytes);
+                            }
+                            try txn.delete(version_key);
+                        }
+                        const policy_key = try restorePolicyStageKey(&key_buf, group_id, command.id, target.table.table_id);
+                        if (try stagingGet(txn, policy_key)) |record| {
+                            if (command.action == .publish) {
+                                if (record.len != 40 or std.mem.readInt(u64, record[32..40], .little) != target.ranges.len)
+                                    return error.InvalidRestoreStaging;
+                                var buf: [160]u8 = undefined;
+                                try txn.put(try system_catalog_storage.restoredPolicyKey(&buf, group_id, target.table.table_id), record[0..32]);
+                            }
+                            try txn.delete(policy_key);
+                        }
                         for (target.ranges) |range| {
                             if (command.action == .finish_cancel)
                                 try self.removeCanceledRestorePlacementsTxn(catalog_arena.allocator(), txn, group_id, range.group_id, command.id, job.value.plan_digest);
@@ -47592,7 +47702,7 @@ pub const ApplyStore = struct {
         if (!try self.relationalDefinitionsRetainedForMutationTxn(txn, group_id, current, replacement)) return false;
         if ((try self.loadTableTransitionFenceTxn(txn, group_id, current.table_id)).active()) return false;
         if (metadata_table_manager.tableDefinitionsEqual(current, replacement)) return true;
-        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, replacement, false, .{}, renames, null, publication)) orelse return false;
+        var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, replacement, false, .{}, renames, null, publication, .catalog)) orelse return false;
         defer prepared.deinit(self.alloc);
         // No candidate or policy effect is staged before every existing
         // table writer precondition has produced its exact prepared record.
@@ -48018,6 +48128,10 @@ pub const ApplyStore = struct {
                     (record.indexes_json.len == 0 or !try resolverNamespaceAdoptionAllowedTxn(txn, group_id, a, previous, record))) return null;
             }
         }
+        return self.validateResolverProjectionTxn(a, txn, group_id, record);
+    }
+
+    fn validateResolverProjectionTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group_id: u64, record: metadata.TableRecord) !?metadata.TableRecord {
         if (record.indexes_json.len == 0) return record;
         const root = try std.json.parseFromSliceLeaky(std.json.Value, a, record.indexes_json, .{});
         if (!try self.resolverSourceCurationAllowedTxn(a, txn, group_id, record, root)) return null;
@@ -48349,7 +48463,7 @@ pub const ApplyStore = struct {
                 try bridge.flush(a);
                 // Only private resolver discovery references changed. Schema,
                 // physical identity and all other metadata match the live proof.
-                var prepared = (try self.prepareTableProjectionTxn(txn, group, table_key, replacement, true, .{}, &.{}, null, null, .resolver_heads)) orelse return error.GenerationPublicationChanged;
+                var prepared = (try self.prepareTableRecordWithNativePublicationTxnMode(txn, group, table_key, replacement, true, .{}, &.{}, null, null, .resolver_heads)) orelse return error.GenerationPublicationChanged;
                 defer prepared.deinit(self.alloc);
                 try self.writePreparedTableRecordTxn(txn, group, table_key, prepared);
                 definition_changed = true;
@@ -48988,7 +49102,7 @@ pub const ApplyStore = struct {
         var active: ?[]const u8 = if (continuation) |value| value.namespace_template else null;
         var after: ?[]const u8 = if (continuation) |value| value.after else null;
         if (active) |template| {
-            const static_prefix = template[0 .. std.mem.indexOf(u8, template, "{{") orelse template.len];
+            const static_prefix = resolver_curation.routePrefix(template);
             if (position.length != static_prefix.len or !resolver_curation.keyInNamespace(template, input.key)) return error.InvalidResolverCurationRequest;
             const expected_route = try std.fmt.allocPrint(a, "{s}route/{s}/{s}", .{ route_root, try NamespaceRoutes.digest(a, static_prefix), try NamespaceRoutes.digest(a, template) });
             if (position.after == null or !std.mem.eql(u8, position.after.?, expected_route)) return error.InvalidResolverCurationRequest;
@@ -49126,8 +49240,9 @@ pub const ApplyStore = struct {
     }
 
     fn resolverNamespaceAdoptionAllowedTxn(txn: *docstore.DocStore.Txn, group_id: u64, a: std.mem.Allocator, previous: metadata.TableRecord, next: metadata.TableRecord) !bool {
-        if (next.indexes_json.len == 0 or std.mem.eql(u8, previous.indexes_json, next.indexes_json)) return true;
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, next.indexes_json, .{});
+        if (std.mem.eql(u8, previous.indexes_json, next.indexes_json)) return true;
+        // Empty metadata is also a request to remove any existing headers.
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (next.indexes_json.len == 0) "{}" else next.indexes_json, .{});
         const prior_root = try std.json.parseFromSliceLeaky(std.json.Value, a, if (previous.indexes_json.len == 0) "{}" else previous.indexes_json, .{});
         if (@import("../resolver_authority.zig").isNative(prior_root)) {
             inline for (.{ "_resolver_record_store", "_resolver_record_owners", "_resolver_namespaces", "_curation_proposals" }) |key| {
@@ -50204,25 +50319,10 @@ pub const ApplyStore = struct {
         sequence_overlay: sql_sequence_bindings.Overlay,
         explicit_renames: []const object_annotations.Rename,
     ) !?PreparedTableRecordWrite {
-        return self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, null, null);
+        return self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, null, null, .catalog);
     }
 
     fn prepareTableRecordWithNativePublicationTxnMode(
-        self: *ApplyStore,
-        txn: *docstore.DocStore.Txn,
-        group_id: u64,
-        key: []const u8,
-        input_record: metadata.TableRecord,
-        published_fk_generation: bool,
-        sequence_overlay: sql_sequence_bindings.Overlay,
-        explicit_renames: []const object_annotations.Rename,
-        native_publication: ?@import("../sql/relation_lifecycle/attestation.zig").CreationScope,
-        policy_publication: ?sql_policies.Publication,
-    ) !?PreparedTableRecordWrite {
-        return self.prepareTableProjectionTxn(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, native_publication, policy_publication, .catalog);
-    }
-
-    fn prepareTableProjectionTxn(
         self: *ApplyStore,
         txn: *docstore.DocStore.Txn,
         group_id: u64,
@@ -78963,9 +79063,9 @@ test "resolver curation namespace propagation native authority commits deltas an
     try std.testing.expectEqual(@as(u64, 1), view.namespaces[0].head.revision);
     try std.testing.expectEqualStrings("concept/b", view.namespaces[0].namespace.merges[0].target);
     // Ordinary DDL cannot remove or replace native authority references.
-    var bypass = table;
-    for ([_][]const u8{ "{}", "" }) |indexes| {
-        bypass.indexes_json = indexes;
+    for ([_][]const u8{ "{}", "" }) |empty| {
+        var bypass = table;
+        bypass.indexes_json = empty;
         try store.applyStandaloneCommand(group, .{ .compare_and_replace_table = .{ .expected = table, .replacement = bypass } });
         try std.testing.expectEqualStrings(table.indexes_json, (try store.getTable(scratch, group, 1)).?.indexes_json);
     }
@@ -89305,7 +89405,7 @@ test "SQL native image publication captures recovering hidden proof before creat
             var key: [320]u8 = undefined;
             const table_key = try tableKeyForGroup(&key, group, table.table_id);
             try std.testing.expect((try sql_relation_lifetimes.read(a, &txn, group, table.table_id)) == null);
-            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null)) orelse return error.TestUnexpectedResult;
+            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null, .catalog)) orelse return error.TestUnexpectedResult;
             defer prepared.deinit(backing);
             try std.testing.expectEqualSlices(u8, &try proof.digest(), &try prepared.native_initialized.?.digest());
             var missing_capture = prepared;
@@ -89563,7 +89663,7 @@ test "SQL native image published restore proof binds full current metadata acros
             // No physical install/activation ACK is fabricated or asserted.
             var table_buffer: [320]u8 = undefined;
             const table_key = try tableKeyForGroup(&table_buffer, group, table.table_id);
-            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null)) orelse return error.TestUnexpectedResult;
+            var prepared = (try store.prepareTableRecordWithNativePublicationTxnMode(&txn, group, table_key, table, false, .{}, &.{}, scope, null, .catalog)) orelse return error.TestUnexpectedResult;
             defer prepared.deinit(backing);
             try store.writePreparedTableRecordTxn(&txn, group, table_key, prepared);
             try txn.put(try rangeKeyForGroup(&key, group, range.group_id), try encodeRangeRecord(a, range));

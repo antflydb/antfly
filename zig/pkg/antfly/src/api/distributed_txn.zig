@@ -959,14 +959,14 @@ pub const HostedParticipantWorker = struct {
                 // before deciding whether abort is still legal.
                 var request_cancellation = http_common.RequestCancellation.fromToken(operation_cancellation);
                 var response = if (deadline_ns) |deadline|
-                    try client.fetchGroupTxnResolveWithControlAndTimeout(
+                    client.fetchGroupTxnResolveWithControlAndTimeout(
                         remote.base_uri,
                         group_id,
                         table_name,
                         body,
                         try remainingDeadlineTimeoutMs(deadline),
                         &request_cancellation,
-                    )
+                    ) catch |err| try self.recoverRemoteDecision(false, alloc, group_id, table_name, req, remote.node_id, body, deadline, &request_cancellation, err)
                 else
                     try client.fetchGroupTxnResolveWithControl(
                         remote.base_uri,
@@ -1012,19 +1012,79 @@ pub const HostedParticipantWorker = struct {
                 const body = try encodeTxnStatusRequestWithScope(alloc, req);
                 defer alloc.free(body);
                 var response = if (deadline_ns) |deadline|
-                    try client.fetchGroupTxnStatusWithTimeout(
+                    client.fetchGroupTxnStatusWithTimeout(
                         remote.base_uri,
                         group_id,
                         table_name,
                         body,
                         try remainingDeadlineTimeoutMs(deadline),
-                    )
+                    ) catch |err| try self.recoverRemoteDecision(true, alloc, group_id, table_name, req, remote.node_id, body, deadline, null, err)
                 else
                     try client.fetchGroupTxnStatus(remote.base_uri, group_id, table_name, body);
                 defer response.deinit(alloc);
                 const parsed = try parseTxnStatusResponse(alloc, response.body);
                 break :blk parsed.status;
             },
+        };
+    }
+
+    /// The last leader report can outlive the process that sent it. During
+    /// bounded coordinator recovery, a metadata ingress can ask another
+    /// voter in the same group for status or deliver the identical decision.
+    /// Never create a transaction, change its vote, or reroute a native owner.
+    fn recoverRemoteDecision(
+        self: *HostedParticipantWorker,
+        comptime status: bool,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: anytype,
+        attempted: u64,
+        body: []const u8,
+        deadline: u64,
+        cancellation: ?*const http_common.RequestCancellation,
+        failure: anyerror,
+    ) !(if (status) http_client_mod.QueryResponse else http_client_mod.EmptyResponse) {
+        if (!decisionRouteUnavailable(failure) or self.internal_service_secret == null or self.router.localNodeId() != 0) return failure;
+        try ensureDecisionRecoveryDeadline(deadline);
+        if (req.route_fence) |fence| {
+            if (fence.route.execution != .replicated or fence.route.group_id != group_id) return failure;
+            try fence.validate();
+        } else {
+            // Ordinary decision recovery can be unpinned. Confirm this
+            // group still belongs to the same replicated table before discovery.
+            var snapshot = (try table_catalog.authoritativeTableRoutingSnapshot(alloc, self.catalog, table_name, deadline)) orelse return failure;
+            defer snapshot.deinit(alloc);
+            if (snapshot.execution != .replicated) return failure;
+            for (snapshot.ranges) |range| {
+                if (range.group_id == group_id) break;
+            } else return failure;
+        }
+        const ids = (try self.router.groupNodeIds(alloc, group_id)) orelse return failure;
+        defer alloc.free(ids);
+        var client = self.httpClient(alloc);
+        for (ids) |id| {
+            if (id == attempted or id == 0) continue;
+            try ensureDecisionRecoveryDeadline(deadline);
+            if (self.router.nodeStatus(id, group_id)) |state| if (state != .active) continue;
+            const uri = (try self.router.nodeBaseUriForGroup(alloc, group_id, id)) orelse continue;
+            defer alloc.free(uri);
+            const remaining = try remainingDeadlineTimeoutMs(deadline);
+            return (if (status)
+                client.fetchGroupTxnStatusWithTimeout(uri, group_id, table_name, body, remaining)
+            else
+                client.fetchGroupTxnResolveWithControlAndTimeout(uri, group_id, table_name, body, remaining, cancellation)) catch |err| {
+                if (decisionRouteUnavailable(err)) continue;
+                return err;
+            };
+        }
+        return failure;
+    }
+
+    fn decisionRouteUnavailable(err: anyerror) bool {
+        return switch (err) {
+            error.ConnectionRefused, error.ConnectionFailed, error.ConnectionReset, error.ConnectionResetByPeer, error.ConnectionClosed, error.HostUnreachable, error.NetworkUnreachable, error.GroupLeaderUnavailable, error.NotLeader, error.LeaderUnavailable => true,
+            else => false,
         };
     }
 
@@ -7070,47 +7130,120 @@ fn consumerTests() type {
             );
         }
 
-        test "hosted participant rediscovery retries only pre-decision leader unavailability" {
-            const FakeRouter = struct {
-                fn iface() table_router.HostedGroupRouter {
+        const ParticipantTestRouter = struct {
+            fn iface() table_router.HostedGroupRouter {
+                return .{
+                    .ptr = undefined,
+                    .vtable = &.{
+                        .local_node_id = localNodeId,
+                        .local_status = localStatus,
+                        .group_leader_node_id = groupLeaderNodeId,
+                        .group_node_ids = groupNodeIds,
+                        .node_status = nodeStatus,
+                        .node_base_uri = nodeBaseUri,
+                    },
+                };
+            }
+
+            fn localNodeId(_: *anyopaque) u64 {
+                return 99;
+            }
+
+            fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
+                return .absent;
+            }
+
+            fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
+                return 1;
+            }
+
+            fn groupNodeIds(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
+                return try alloc.dupe(u64, &.{ 1, 2, 3 });
+            }
+
+            fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
+                return if (node_id >= 1 and node_id <= 3) .active else .absent;
+            }
+
+            fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
+            }
+        };
+
+        test "distributed txn metadata recovery uses the same decision and deadline on surviving voters" {
+            const Fake = struct {
+                calls: usize = 0,
+                status: bool = false,
+                denied: bool = false,
+                original: []const u8 = "",
+                timeout: u32 = 0,
+
+                fn snapshot(_: *anyopaque, _: []const u8, deadline: ?u64) !metadata_api.CatalogRoutingSnapshot {
+                    try std.testing.expect(deadline != null);
+                    const tm = @import("../metadata/table_manager.zig");
                     return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .local_node_id = localNodeId,
-                            .local_status = localStatus,
-                            .group_leader_node_id = groupLeaderNodeId,
-                            .group_node_ids = groupNodeIds,
-                            .node_status = nodeStatus,
-                            .node_base_uri = nodeBaseUri,
-                        },
+                        .metadata_group_id = 1,
+                        .catalog_revision = 1,
+                        .tables = @constCast(&[_]tm.TableRecord{.{ .table_id = 1, .name = "docs", .placement_role = "data" }}),
+                        .ranges = @constCast(&[_]tm.RangeRecord{.{ .group_id = 7, .table_id = 1, .start_key = "", .end_key = null }}),
                     };
                 }
-
-                fn localNodeId(_: *anyopaque) u64 {
-                    return 99;
+                fn freeSnapshot(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+                fn metadata(_: *anyopaque) u64 {
+                    return 0;
                 }
-
-                fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
-                    return .absent;
-                }
-
-                fn groupLeaderNodeId(_: *anyopaque, _: u64) ?u64 {
-                    return 1;
-                }
-
-                fn groupNodeIds(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
-                    return try alloc.dupe(u64, &.{ 1, 2, 3 });
-                }
-
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64) raft_host.HostedReplicaStatus {
-                    return if (node_id >= 1 and node_id <= 3) .active else .absent;
-                }
-
-                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
-                    return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(req.header("X-Antfly-Trusted-Principal") != null);
+                    const ms = req.timeout_ms orelse return error.MissingRecoveryDeadline;
+                    try std.testing.expect(ms > 0);
+                    if (self.calls == 1) {
+                        try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://node-1/"));
+                        self.original = req.body;
+                        self.timeout = ms;
+                        if (self.denied) return error.Unauthorized;
+                        return error.ConnectionRefused;
+                    }
+                    try std.testing.expect(ms <= self.timeout);
+                    try std.testing.expectEqualStrings(self.original, req.body);
+                    if (self.calls == 2) {
+                        try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://node-2/"));
+                        return .{ .status = 503 };
+                    }
+                    try std.testing.expect(std.mem.startsWith(u8, req.uri, "http://node-3/"));
+                    if (self.status) return .{ .status = 200, .body = try encodeTxnStatusResponse(alloc, .{ .status = .committed }) };
+                    return .{ .status = 200 };
                 }
             };
+            var router = ParticipantTestRouter.iface();
+            var vtable = router.vtable.*;
+            vtable.local_node_id = Fake.metadata;
+            router.vtable = &vtable;
+            var fake = Fake{};
+            var test_catalog = unsupportedTestCatalog();
+            var callbacks = test_catalog.vtable.*;
+            callbacks.linearizable_table_routing_snapshot = Fake.snapshot;
+            callbacks.free_routing_snapshot = Fake.freeSnapshot;
+            test_catalog.vtable = &callbacks;
+            var worker = HostedParticipantWorker.init(test_catalog, router, undefined, .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } });
+            _ = worker.withInternalServiceAuth("recovery-service-test-secret", "cluster-a");
+            const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
+            const id = try parseTxnIdHex("00112233445566778899aabbccddeeff");
+            const decision: TxnResolveRequest = .{ .txn_id = id, .commit_version = 51, .status = .committed, .sync_level = .write };
+            try worker.worker().resolveGroupUntil(std.testing.allocator, 7, "docs", decision, deadline);
+            try std.testing.expectEqual(3, fake.calls);
+            fake = .{ .status = true };
+            const result = try worker.worker().statusGroupWithRequest(std.testing.allocator, 7, "docs", .{ .txn_id = id }, deadline);
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, result);
+            try std.testing.expectEqual(3, fake.calls);
+            fake = .{ .denied = true };
+            try std.testing.expectError(error.Unauthorized, worker.worker().resolveGroupUntil(std.testing.allocator, 7, "docs", decision, deadline));
+            try std.testing.expectEqual(1, fake.calls);
+        }
 
+        test "hosted participant rediscovery retries only pre-decision leader unavailability" {
+            const FakeRouter = ParticipantTestRouter;
             const FakeExecutor = struct {
                 const FirstOutcome = enum {
                     marked_not_proposed,

@@ -1,0 +1,232 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package sdk
+
+import (
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+
+	jsonv2 "github.com/go-json-experiment/json"
+)
+
+const snapshotDomain = "antfly/tenant/snapshot/1"
+const segmentDomain = "antfly/tenant/segment/1/"
+const maxLogFrame = 32 << 20
+
+func tenantBackupCipher(key []byte) (cipher.AEAD, error) {
+	if len(key) != 32 {
+		return nil, errors.New("expected a dedicated 32-byte tenant backup key")
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCMWithRandomNonce(block)
+}
+
+// SealTenantBackup encrypts and authenticates a complete snapshot with a
+// dedicated, random 32-byte key. Store keys separately from archives and
+// rotate before 2^32 messages (including every segment frame) per key.
+func SealTenantBackup(raw, key []byte) ([]byte, error) {
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := decodeTenantBackup(raw); err != nil {
+		return nil, err
+	}
+	return aead.Seal(nil, nil, raw, []byte(snapshotDomain)), nil
+}
+
+// OpenTenantBackup authenticates a snapshot and checks its intended owner and
+// source. Track the expected checkpoint independently to prevent rollback.
+func OpenTenantBackup(sealed, key []byte, tenant, source string) ([]byte, error) {
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := aead.Open(nil, nil, sealed, []byte(snapshotDomain))
+	if err != nil {
+		return nil, errTenantBackup
+	}
+	a, err := decodeTenantBackup(raw)
+	if err != nil || a.Snapshot.TenantID != tenant || a.Snapshot.Source != source {
+		return nil, errTenantBackup
+	}
+	return raw, nil
+}
+
+// A fixed-size encrypted head binds the segment to the exact base snapshot.
+// Each length-prefixed encrypted JSON fragment authenticates that header
+// (including its random nonce) and its ordinal. Reject trailing bytes.
+type tenantSegmentWriter struct {
+	w        io.Writer
+	aead     cipher.AEAD
+	checksum string
+	header   []byte
+}
+
+func (s *tenantSegmentWriter) write(data []byte) error {
+	n, err := s.w.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+func (s *tenantSegmentWriter) begin(head uint64) error {
+	s.header = s.aead.Seal(nil, nil, binary.BigEndian.AppendUint64(nil, head), []byte(segmentDomain+s.checksum))
+	return s.write(s.header)
+}
+
+func (s *tenantSegmentWriter) entry(e *TenantLogEntry) error {
+	return s.frame(e, e.Sequence)
+}
+
+// The frame length covers the encrypted payload, excluding its length prefix.
+func tenantFrameSize(payload, overhead int) (int, error) {
+	if overhead < 0 || overhead > maxLogFrame || payload < 0 || payload > maxLogFrame-overhead {
+		return 0, errTenantBackup
+	}
+	return payload + overhead, nil
+}
+
+func (s *tenantSegmentWriter) frame(value any, ordinal uint64) error {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	size, err := tenantFrameSize(len(raw), s.aead.Overhead())
+	if err != nil {
+		return err
+	}
+	// Let Seal append to the prefix without computing a combined capacity.
+	prefix := binary.BigEndian.AppendUint32(nil, uint32(size))
+	return s.write(s.aead.Seal(prefix, nil, raw, binary.BigEndian.AppendUint64(s.header, ordinal)))
+}
+
+// WriteTenantLogSegment streams an encrypted logical increment from a decoded
+// backup through one committed head. Discard the output on error. Publish it
+// only after the writer has been durably flushed and closed.
+func (c *AntflyClient) WriteTenantLogSegment(ctx context.Context, w io.Writer, raw, key []byte) error {
+	if w == nil {
+		return errTenantBackup
+	}
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		return err
+	}
+	a, err := decodeTenantBackup(raw)
+	if err != nil {
+		return err
+	}
+	s := tenantSegmentWriter{w: w, aead: aead, checksum: a.Checksum}
+	return c.streamTenantLog(ctx, a.Snapshot, s.begin, s.entry)
+}
+
+// ApplyTenantLogSegment builds a new decoded backup offline. No partial
+// result is released. This needs memory for the snapshot and one log frame.
+func ApplyTenantLogSegment(ctx context.Context, r io.Reader, raw, key []byte) ([]byte, error) {
+	if r == nil {
+		return nil, errTenantBackup
+	}
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	a, err := decodeTenantBackup(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := replayTenantSegment(ctx, r, aead, a.Checksum, a.Snapshot.Cursor, a.Snapshot.applyEntry); err != nil {
+		return nil, err
+	}
+	return a.Snapshot.encode()
+}
+
+// A caller must stage all effects privately until the entire segment has
+// been verified, including the last commit boundary and end of input.
+func replayTenantSegment(ctx context.Context, r io.Reader, aead cipher.AEAD, checksum string, cursor TenantLogCursor, emit func(*TenantLogEntry) error) error {
+	header := make([]byte, 8+aead.Overhead())
+	if _, err := io.ReadFull(r, header); err != nil {
+		return err
+	}
+	token, err := aead.Open(nil, nil, header, []byte(segmentDomain+checksum))
+	if err != nil {
+		return errTenantBackup
+	}
+	head := binary.BigEndian.Uint64(token)
+	if head < cursor.After {
+		return errTenantBackup
+	}
+	var first *TenantLogEntry
+	for cursor.After < head {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		position := cursor.After + 1
+		var e TenantLogEntry
+		if err := readTenantFrame(r, aead, header, position, maxLogFrame, &e); err != nil {
+			return err
+		}
+		page := TenantLogPage{Scope: cursor.Scope, AvailableFrom: 1, Head: head, Cursor: position, Entry: &e}
+		if _, err := validateTenantLog(&page, &cursor); err != nil {
+			return err
+		}
+		first, err = checkTenantFragment(first, &e, head)
+		if err != nil {
+			return err
+		}
+		if err := emit(&e); err != nil {
+			return err
+		}
+		cursor.After = position
+	}
+	var extra [1]byte
+	if _, err := io.ReadFull(r, extra[:]); err != io.EOF || first != nil {
+		return errTenantBackup
+	}
+	return ctx.Err()
+}
+
+func readTenantFrame(r io.Reader, aead cipher.AEAD, header []byte, position uint64, limit uint32, value any) error {
+	var size uint32
+	if err := binary.Read(r, binary.BigEndian, &size); err != nil {
+		return err
+	}
+	if size > limit || int(size) <= aead.Overhead() {
+		return errTenantBackup
+	}
+	frame := make([]byte, size)
+	if _, err := io.ReadFull(r, frame); err != nil {
+		return err
+	}
+
+	b, err := aead.Open(nil, nil, frame, binary.BigEndian.AppendUint64(header, position))
+	if err != nil {
+		return errTenantBackup
+	}
+
+	if err := jsonv2.Unmarshal(b, value, jsonv2.RejectUnknownMembers(true)); err != nil {
+		return errTenantBackup
+	}
+	return nil
+}

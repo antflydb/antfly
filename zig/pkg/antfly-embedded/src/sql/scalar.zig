@@ -859,12 +859,15 @@ pub const Function = enum {
     has_schema_privilege,
     pg_get_serial_sequence,
     pg_get_expr,
+    auth_attribute,
+    cosine_similarity,
+    term_coverage,
 
     pub fn volatility(self: Function) Volatility {
         if (@import("advisory_effects.zig").function(@tagName(self)) != null) return .@"volatile";
         return switch (self) {
             .@"$routine", .ai_decide, .ai_choice, .ai_score, .ai_probability, .gen_random_uuid, .uuidv7, .nextval, .currval, .lastval, .setval, .pg_current_xact_id => .@"volatile",
-            .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
+            .now, .transaction_timestamp, .@"$current_timestamp", .@"$current_date", .@"$current_user", .auth_attribute, .current_setting, .date_part, .extract, .date_trunc, .to_jsonb, .jsonb_build_object, .concat, .concat_ws, .current_schemas, .col_description, .pg_get_serial_sequence, .has_schema_privilege, .pg_current_wal_lsn => .stable,
             else => .immutable,
         };
     }
@@ -4166,6 +4169,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         return;
     }
     const valid = switch (function) {
+        .cosine_similarity, .term_coverage => count == 2,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_advisory_unlock_all, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared => unreachable,
         .@"$routine" => false,
         .numrange, .daterange, .tsrange, .tstzrange, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => unreachable,
@@ -4200,7 +4204,7 @@ pub fn validateFunctionArity(function: Function, count: usize) !void {
         .array_length, .array_lower, .array_upper => count == 2,
         .ai_decide, .ai_probability => count == 3,
         .ai_choice, .ai_score => count == 4,
-        .abs, .lower, .upper, .length, .octet_length, .ceil, .floor, .sign, .sqrt, .to_timestamp, .current_setting, .to_jsonb, .bit_length, .jsonb_typeof, .reverse, .ascii, .chr => count == 1,
+        .abs, .lower, .upper, .length, .octet_length, .ceil, .floor, .sign, .sqrt, .to_timestamp, .auth_attribute, .current_setting, .to_jsonb, .bit_length, .jsonb_typeof, .reverse, .ascii, .chr => count == 1,
         .round, .trunc => count == 1 or count == 2,
         .concat_ws => count >= 2,
         .jsonb_build_object => count % 2 == 0,
@@ -4697,6 +4701,14 @@ const Binder = struct {
                     }
                     break :blk .{ .kind = if (function == .difference) .integer else if (function == .starts_with) .boolean else .string, .element_type = if (function == .difference) .int32 else if (function == .starts_with) .boolean else .text, .nullable = nullable };
                 }
+                if (function == .cosine_similarity or function == .term_coverage) {
+                    const expected: ast.ColumnType = if (function == .cosine_similarity) .json else .string;
+                    for (call.args) |arg| {
+                        const actual = try self.infer(arg, depth + 1);
+                        if (actual.kind != null and actual.kind != expected and !(arg.* == .literal and arg.literal == .string)) return error.SqlUndefinedFunction;
+                    }
+                    break :blk .{ .kind = .number, .element_type = .float64, .nullable = true };
+                }
                 if (function == .jsonb_array_length or function == .initcap) {
                     const arg = call.args[0];
                     const actual = try self.infer(arg, depth + 1);
@@ -4886,6 +4898,11 @@ const Binder = struct {
                 }
 
                 if (function == .@"$current_user") break :blk .{ .kind = .string, .nullable = false };
+                if (function == .auth_attribute) {
+                    const name = call.args[0];
+                    if (name.* != .literal or name.literal != .string or !std.mem.eql(u8, name.literal.string, "tenant_id")) return error.UnsupportedSqlShape;
+                    break :blk .{ .kind = .string, .nullable = false };
+                }
                 if (function == .current_setting) {
                     const name = call.args[0];
                     if (name.* != .literal or name.literal != .string) return error.UnsupportedSqlShape;
@@ -5307,6 +5324,16 @@ const Binder = struct {
                 break :blk .{ .call = .{ .function = function, .args = args } };
             }
 
+            if (function == .auth_attribute) {
+                // The only admitted argument is a static tenant_id. Store
+                // the opcode, never the binding user's value, in the catalog.
+                if (call.args.len != 1 or call.args[0].* != .literal or call.args[0].literal != .string or
+                    !std.mem.eql(u8, call.args[0].literal.string, "tenant_id")) return error.UnsupportedSqlShape;
+                // SQL syntax analysis runs before any caller is bound.
+                // Keep the symbolic opcode through that pass. Only the
+                // evaluator may resolve it against the verified claim.
+                break :blk .{ .call = .{ .function = function, .args = &.{} } };
+            }
             if (function == .@"$current_user") {
                 if (self.allow_unresolved) break :blk .{ .literal = .{ .string = "" } };
                 _ = self.settings orelse return error.SettingCatalogUnavailable;
@@ -5440,7 +5467,8 @@ const Binder = struct {
                     .@"$array_pattern_quantified" => if (i == 0) .string else if (i == 1) .array else .boolean,
                     .lower, .upper, .length, .octet_length, .trim, .ltrim, .rtrim, .replace, .starts_with, .strpos, .bit_length, .reverse, .translate, .ascii => .string,
                     .concat_ws => if (i == 0) .string else null,
-                    .jsonb_typeof, .jsonb_array_length => .json,
+                    .jsonb_typeof, .jsonb_array_length, .cosine_similarity => .json,
+                    .term_coverage => .string,
                     .initcap, .md5, .soundex, .difference => .string,
                     .substring, .repeat, .left, .right => if (i == 0) .string else .integer,
                     .split_part => if (i == 2) .integer else .string,
@@ -5476,7 +5504,7 @@ const Binder = struct {
                     out.* = try self.compileArrayContext(coercion, .datetime, null, depth + 1);
                     continue;
                 }
-                if ((function == .jsonb_array_length or ((function == .jsonb_extract_path or function == .jsonb_extract_path_text or function == .@"$json_path" or function == .@"$json_path_text") and i == 0)) and arg.* == .literal and arg.literal == .string) {
+                if ((function == .cosine_similarity or function == .jsonb_array_length or ((function == .jsonb_extract_path or function == .jsonb_extract_path_text or function == .@"$json_path" or function == .@"$json_path_text") and i == 0)) and arg.* == .literal and arg.literal == .string) {
                     const coercion = try self.alloc.create(ast.Scalar);
                     coercion.* = .{ .cast = .{ .operand = arg, .type = .json, .element_type = .jsonb } };
                     out.* = try self.compileArrayContext(coercion, .json, .jsonb, depth + 1);
@@ -6771,6 +6799,10 @@ const Evaluator = struct {
                     if (self.limits.decision_demand) |demand| demand.* = .{ .instruction = index, .destination = if (self.limits.decision_values) |values| @constCast(&values[index]) else null, .function = desc.function, .args = args };
                     return error.DecisionNotEvaluated;
                 }
+                if (call.function == .auth_attribute) {
+                    const view = self.program.settings orelse return error.SettingCatalogUnavailable;
+                    break :blk Datum.json(.{ .string = view.policy_tenant orelse return error.RowPolicyAuthenticationRequired });
+                }
                 if (call.function == .@"$current_user") {
                     const view = self.program.settings orelse return error.SettingCatalogUnavailable;
                     break :blk Datum.json(.{ .string = view.sql_user orelse view.scope.principal });
@@ -7075,6 +7107,20 @@ const Evaluator = struct {
                         const changed = try @import("json_path_update.zig").set(self.alloc, target.value, path.array orelse return error.SqlTypeMismatch, replacement.value, create.value.bool, self.limits.output_bytes -| self.outputBytes().*, &work);
                         try self.charge(changed.allocated_bytes);
                         break :blk Datum.json(changed.value);
+                    },
+                    .cosine_similarity, .term_coverage => {
+                        const search = @import("exact_search.zig");
+                        const left = try self.runDatum(call.args[0], depth + 1);
+                        const right = try self.runDatum(call.args[1], depth + 1);
+                        if (left.sql_null or right.sql_null) break :blk .{};
+                        if (call.function == .cosine_similarity) {
+                            if (left.value != .array or right.value != .array or left.array != null or right.array != null) return error.SqlTypeMismatch;
+                            try self.textWork(left.value.array.items.len +| right.value.array.items.len);
+                            break :blk Datum.json(.{ .float = try search.cosine(left.value, right.value) });
+                        }
+                        if (left.value != .string or right.value != .string) return error.SqlTypeMismatch;
+                        try self.textWork((left.value.string.len +| right.value.string.len) *| 32);
+                        break :blk Datum.json(.{ .float = try search.coverage(left.value.string, right.value.string) });
                     },
                     .jsonb_array_length => {
                         const datum = try self.runDatum(call.args[0], depth + 1);

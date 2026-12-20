@@ -1021,10 +1021,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                 }
             };
-            // A policy-bearing mutation must not fall back to a producer path
-            // that has no relational postimages to authorize (for example an
-            // unsupported metadata-key mutation).
+            // Documents use the normalized JSON image. Relational mutations
+            // must supply the prepared physical row to the policy gate.
             if (opts.row_policy_principal != null and preparation.rows == null and
+                (request_schema_view == null or request_schema_view.?.storageMode() != .document) and
                 (effective_req.writes.len != 0 or effective_req.deletes.len != 0 or effective_req.graph_writes.len != 0 or effective_req.graph_deletes.len != 0))
                 return error.RowPolicyMutationUnsupported;
             // Document-mode tables have no `PreparedRelationalWrite`/write-plan
@@ -1707,7 +1707,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
 
             if (opts.row_policy_principal) |principal| {
-                const policy_schema_view = if (use_preprepared_rows)
+                const policy_schema_view = if (use_preprepared_rows or relationalColumns(self) == null)
                     request_schema_view orelse return error.RowPolicyCatalogChanged
                 else
                     apply_schema_view orelse return error.RowPolicyCatalogChanged;
@@ -5602,7 +5602,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (principal.access != .write or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
                 req.merge_artifacts.len != 0 or req.online_source != null or req.restore_staging != null)
                 return error.RowPolicyAuthenticationRequired;
-            if (req.writes.len != 0 and (prepared_rows == null or prepared_rows.?.len != req.writes.len))
+            if (schema_view.storageMode() == .relational and req.writes.len != 0 and (prepared_rows == null or prepared_rows.?.len != req.writes.len))
                 return error.RowPolicyMutationUnsupported;
             const bundle = if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*installed| installed else return error.RowPolicyCatalogChanged;
             const schema = schema_view.tableSchema().*;
@@ -5638,6 +5638,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => null,
                     else => return err,
                 };
+                if (schema.storage_mode == .document) {
+                    if (old_bytes != null and requirement.isInsert() or old_bytes == null and requirement.isUpdate()) return error.RowPolicyDenied;
+                    try row_policy_bundle_mod.requireDocumentMutation(old_bytes, write.value, insert_check, update_old, update_new, delete_old, if (requirement.requiresSelect()) select_check else null);
+                    continue;
+                }
                 if (old_bytes) |bytes| {
                     if (requirement.isInsert()) return error.RowPolicyDenied;
                     var physical = try row_policy_bundle_mod.PhysicalRow.init(S.ownerField(self, "core").*, schema_view, bytes);
@@ -5663,6 +5668,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => continue,
                     else => return err,
                 };
+                if (schema.storage_mode == .document) {
+                    try row_policy_bundle_mod.requireDocumentMutation(bytes, null, insert_check, update_old, update_new, delete_old, if (requirement.requiresSelect()) select_check else null);
+                    continue;
+                }
                 var physical = try row_policy_bundle_mod.PhysicalRow.init(S.ownerField(self, "core").*, schema_view, bytes);
                 defer physical.deinit();
                 const old = physical.row;
@@ -5848,12 +5857,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const encoded_receipt = expected.encode();
             var receipt_key_buf: [128]u8 = undefined;
             const receipt_key = try expected.key(&receipt_key_buf);
-            var txn = try S.ownerField(self, "core").*.store.beginWriteTxn();
-            errdefer txn.abort();
-            try txn.put(receipt_key, &encoded_receipt);
-            try txn.put(table_catalog_mod.key, catalog_bytes.slice());
-            try txn.delete(row_policy_bundle_mod.pending_key);
-            try txn.commit();
+            // Limit abort cleanup to the lifetime of the write transaction.
+            // A subsequent publication failure must never abort a committed txn.
+            {
+                var txn = try S.ownerField(self, "core").*.store.beginWriteTxn();
+                errdefer txn.abort();
+                try txn.put(receipt_key, &encoded_receipt);
+                try txn.put(table_catalog_mod.key, catalog_bytes.slice());
+                try txn.delete(row_policy_bundle_mod.pending_key);
+                try txn.commit();
+            }
             S.ownerField(self, "core").*.table_catalog = next;
             if (next.row_policy_phase != .preparing) {
                 if (S.ownerField(self, "local_execution").*.row_policy_bundle) |*old| old.deinit();

@@ -44,9 +44,10 @@ def test_public_route_match_preserves_encoded_keys_and_action_suffixes():
     assert coverage.match("GET", "/internal/v1/owners") is None
 
 
+@pytest.mark.parametrize("fixture", ["three_by_three_backup_cluster", "tenant_cluster"])
 @pytest.mark.parametrize("failure", [None, "call", "teardown"])
 def test_replication_report_pairs_only_successful_same_scenario_requests(
-    monkeypatch, tmp_path, failure
+    monkeypatch, tmp_path, fixture, failure
 ):
     recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
 
@@ -77,9 +78,7 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
             host="localhost",
             additional_data_ports={7: (8001, 8002)},
         )
-        item = SimpleNamespace(
-            nodeid=nodeid, funcargs={"three_by_three_backup_cluster": cluster}
-        )
+        item = SimpleNamespace(nodeid=nodeid, funcargs={fixture: cluster})
         hook = recorder.pytest_runtest_call(item)
         next(hook)
         request = requests.Request(

@@ -179,6 +179,8 @@ class Recorder:
     def pytest_runtest_call(self, item):
         cluster = item.funcargs.get("three_by_three_backup_cluster")
         if cluster is None:
+            cluster = item.funcargs.get("tenant_cluster")
+        if cluster is None:
             yield
             return
         backend = f"{cluster.backend}/{cluster.data_backend}"

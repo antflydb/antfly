@@ -39,6 +39,8 @@ pub fn idForAttempt(attempt: []const u8) u64 {
     return std.mem.readInt(u64, digest[0..8], .little) | 1;
 }
 
+pub const PolicyPins = std.AutoHashMapUnmanaged(u64, cohort.TableProof.Policy);
+
 pub fn Session(comptime Source: type) type {
     return struct {
         const Self = @This();
@@ -75,7 +77,7 @@ pub fn Session(comptime Source: type) type {
             unreachable;
         }
 
-        pub fn admit(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, router: router_api.HostedGroupRouter, catalog: catalog_api.CatalogSource, snapshot: *const metadata_api.AdminSnapshot, marker: anytype, location: []const u8, connection: []const u8) !Self {
+        pub fn admit(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, router: router_api.HostedGroupRouter, catalog: catalog_api.CatalogSource, snapshot: *const metadata_api.AdminSnapshot, marker: anytype, policies: *const PolicyPins, location: []const u8, connection: []const u8) !Self {
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -93,7 +95,7 @@ pub fn Session(comptime Source: type) type {
                     if (std.mem.eql(u8, value.name, selection.name)) break value;
                 } else return error.TableNotFound;
                 const trigger_source = try @import("sql/triggers/backup.zig").capture(a, source, request, table);
-                try proofs.append(a, .{ .schema_only = marker.format == .native and (if (table.sql_persistence) |native| native.kind == .unlogged else false), .table_id = table.table_id, .name = table.name, .definition = metadata.tableDefinitionFingerprint(table), .manifest_definition = cohort.manifestDefinition(table.name, table.description, table.schema_json, table.read_schema_json, table.indexes_json, table.replication_sources_json), .trigger_source_columns_digest = if (trigger_source) |value| value.digest else null });
+                try proofs.append(a, .{ .required_policy = policies.get(table.table_id), .schema_only = marker.format == .native and (if (table.sql_persistence) |native| native.kind == .unlogged else false), .table_id = table.table_id, .name = table.name, .definition = metadata.tableDefinitionFingerprint(table), .manifest_definition = cohort.manifestDefinition(table.name, table.description, table.schema_json, table.read_schema_json, table.indexes_json, table.replication_sources_json), .trigger_source_columns_digest = if (trigger_source) |value| value.digest else null });
                 if (proofs.items[proofs.items.len - 1].schema_only) continue;
                 var ranges = std.ArrayListUnmanaged(metadata.RangeRecord).empty;
                 for (snapshot.ranges) |range| if (range.table_id == table.table_id) try ranges.append(a, range);

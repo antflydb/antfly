@@ -229,6 +229,7 @@ pub const ResolvedPartitionFamily = struct {
 };
 
 pub const ResolvedTable = struct {
+    restored_document_version: u64 = 0,
     partition_family: ?*const ResolvedPartitionFamily = null,
     logical_relation_id: ?u64 = null,
     sql_incoming_foreign_keys: ?QualifiedIncomingForeignKeys = null,
@@ -258,11 +259,13 @@ pub const ResolvedTable = struct {
         if (self.sql_persistence) |descriptor| try descriptor.requireConnectionOwner(owner);
     }
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        if (self.sql_publication_capture) {
+        if (self.restored_document_version != 0 or self.sql_publication_capture) {
             try jw.beginObject();
             inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-                try jw.objectField(field);
-                try jw.write(@field(self, field));
+                if (!std.mem.eql(u8, field, "sql_publication_capture") or self.sql_publication_capture) {
+                    try jw.objectField(field);
+                    try jw.write(@field(self, field));
+                }
             }
             return jw.endObject();
         }
@@ -288,7 +291,7 @@ pub const ResolvedTable = struct {
             try value.validate(self);
             break :family try value.clone(alloc);
         } else null;
-        return .{ .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_publication_capture = self.sql_publication_capture, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
+        return .{ .restored_document_version = self.restored_document_version, .partition_family = family, .logical_relation_id = self.logical_relation_id, .sql_trigger_functions_active = self.sql_trigger_functions_active, .sql_publication_capture = self.sql_publication_capture, .sql_incoming_foreign_keys = self.sql_incoming_foreign_keys, .sql_persistence = self.sql_persistence, .sql_access = self.sql_access, .native_service = self.native_service, .table_id = self.table_id, .name = name, .query_definition = definition };
     }
 
     pub fn deinit(self: @This(), alloc: std.mem.Allocator) void {

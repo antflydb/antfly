@@ -262,6 +262,8 @@ pub fn getMany(db: anytype, a: A, cut: *Snapshot, keys: []const []const u8, inpu
     };
     var authority = try db.acquireCypherReadAuthority(temporary, opts.row_policy_principal_proof, opts.row_policy_database);
     defer authority.release();
+    const evaluation = try db.captureDocumentPolicy(temporary, schema, opts, cut);
+    defer if (evaluation) |check| check.deinit();
     var read = try cut.primary.forkRead();
     defer read.abort();
     const projection = @import("document_query.zig");
@@ -287,6 +289,7 @@ pub fn getMany(db: anytype, a: A, cut: *Snapshot, keys: []const []const u8, inpu
             error.NotFound => continue,
             else => return err,
         };
+        if (evaluation) |check| if (!try check.permitsDocument(raw)) continue;
         const timestamp_key = try internal.ttlKeyAlloc(temporary, key);
         defer temporary.free(timestamp_key);
         const timestamp = read.get(timestamp_key) catch |err| switch (err) {

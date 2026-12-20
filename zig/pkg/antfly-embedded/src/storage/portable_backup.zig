@@ -26,6 +26,7 @@ const doc_identity = @import("db/doc_identity.zig");
 const relational_store = @import("db/relational/rows/store.zig");
 const relational_row_codec = @import("db/algebraic/relational_row_codec.zig");
 const table_catalog = @import("db/table_catalog.zig");
+const policy_bundle = @import("db/row_policy_bundle.zig");
 const relational_index_catalog = @import("db/relational/indexes/catalog.zig");
 const relational_index_records = @import("db/relational/indexes/records.zig");
 const relational_index_plans = @import("db/relational/indexes/plan.zig");
@@ -465,6 +466,9 @@ pub const SourceCopyProof = struct {
 pub const CohortProof = struct {
     seal: @import("db/native_backup_seal.zig").Handle,
     namespace: doc_identity.Namespace,
+    /// Export-only commitment from the verified seal. The original proof
+    /// already binds the entire seal, including this field.
+    row_policy_digest: ?[32]u8 = null,
 
     pub fn encode(self: CohortProof) ![168]u8 {
         if (self.seal.fence.role != .backup_snapshot or !self.namespace.eql(self.seal.fence.namespace) or std.mem.allEqual(u8, &self.seal.digest, 0)) return error.BackupIntegrityFailure;
@@ -1127,6 +1131,27 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
         const payload = try backup_codec.encodeKeyValueBatch(alloc, &.{.{ .key = cohort_proof_key, .value = &bytes }});
         defer alloc.free(payload);
         try out.writeBlock(.metadata_batch, payload);
+        if (proof.row_policy_digest) |expected| {
+            const raw = try scan.get(policy_bundle.key);
+            const catalog = try table_catalog.Catalog.decode(try scan.get(table_catalog.key));
+            if (raw.len > policy_bundle.max_bytes or catalog.row_policy_phase != .active) return error.BackupIntegrityFailure;
+            const policies = @import("../system_catalog/policies.zig");
+            var parsed = try std.json.parseFromSlice(policies.InstallSnapshot, alloc, raw, .{});
+            defer parsed.deinit();
+            try parsed.value.validateShape();
+            if (parsed.value.table_id != proof.namespace.table_id or
+                parsed.value.policy_generation != catalog.row_policy_generation or
+                parsed.value.catalog_epoch != catalog.row_policy_catalog_epoch or
+                (parsed.value.phase != .active and parsed.value.phase != .serving_install) or
+                !std.mem.eql(u8, &expected, &try policies.restoreDigest(alloc, parsed.value)))
+                return error.BackupIntegrityFailure;
+            // Only a private cohort decoder may consume this metadata. Keep
+            // candidate installs, principal proofs and source receipts out.
+            const bundle = try backup_codec.encodeKeyValueBatch(alloc, &.{.{ .key = policy_bundle.key, .value = raw }});
+            defer alloc.free(bundle);
+            try out.writeBlock(.metadata_batch, bundle);
+            out.min_reader_version = @max(out.min_reader_version, backup_bundle.protected_cohort_reader_version);
+        }
     }
 
     // A sealed dependency-complete cohort may carry parent acceptance proof,
@@ -1195,6 +1220,12 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
     while (scan_entry) |kv| : (scan_entry = try cursor.next()) {
         try out.cancellation.check();
         if (!std.mem.startsWith(u8, kv.key, portable_metadata_prefix)) break;
+        if (std.mem.eql(u8, kv.key, table_catalog.key)) {
+            const catalog = try table_catalog.Catalog.decode(kv.value);
+            if (catalog.row_policy_phase != .disabled and
+                (catalog.row_policy_phase != .active or cohort == null or cohort.?.row_policy_digest == null))
+                return error.RowPolicyAuthenticationRequired;
+        }
         if (!isPortableMetadataKey(kv.key) or std.mem.eql(u8, kv.key, cohort_proof_key) or std.mem.eql(u8, kv.key, source_copy_proof_key) or
             std.mem.startsWith(u8, kv.key, source_generation_admission_prefix)) continue;
         // A merge certificate must be reproducible from the same committed
@@ -1392,7 +1423,7 @@ fn exportPortableSnapshot(alloc: Allocator, scan: *DocStore.Txn, out: *PortableO
                 errdefer alloc.free(value);
                 try relationship_batch.append(alloc, .{ .key = key, .value = value });
                 relationship_batch_bytes += key.len + value.len;
-                out.min_reader_version = backup_bundle.retirement_reader_version;
+                out.min_reader_version = @max(out.min_reader_version, backup_bundle.retirement_reader_version);
             } else if (internal_keys.isGraphEdgeArtifactKey(kv.key)) {
                 if (try appendRelationshipArtifactEntry(alloc, &relationship_batch, kv.key, kv.value)) {
                     out.min_reader_version = @max(out.min_reader_version, backup_bundle.relationship_reader_version);
@@ -2668,7 +2699,7 @@ fn loadCohortArchive(alloc: Allocator, store: *DocStore, proof: StagedImportProo
         if (state.source_proof_last_digest.len != 32) return error.InvalidRestoreSourceCheckpoint;
         archive.source_proof_last_digest = state.source_proof_last_digest[0..32].*;
     }
-    for ([_][]const u8{ cohort_proof_key, source_copy_proof_key, source_integrity_key, source_integrity_catalog_key, source_integrity_activation_key, storage_schema.schema_key, "\x00\x00__metadata__:schema_json", table_catalog.key, relational_index_catalog.head_key }) |key| {
+    for ([_][]const u8{ cohort_proof_key, policy_bundle.key, source_copy_proof_key, source_integrity_key, source_integrity_catalog_key, source_integrity_activation_key, storage_schema.schema_key, "\x00\x00__metadata__:schema_json", table_catalog.key, relational_index_catalog.head_key }) |key| {
         const value = store.get(alloc, key) catch |err| switch (err) {
             error.NotFound => continue,
             else => return err,
@@ -3846,6 +3877,7 @@ const PortableArchiveValidation = struct {
     public_validators: std.AutoHashMapUnmanaged(u32, SchemaSpool.Ref) = .empty,
     public_digests: std.AutoHashMapUnmanaged(u32, [std.crypto.hash.Blake3.digest_length]u8) = .empty,
     table_catalog: ?table_catalog.Catalog = null,
+    saw_policy_bundle: bool = false,
     saw_index_catalog: bool = false,
     saw_enrichment_catalog: bool = false,
     saw_resolver_catalog: bool = false,
@@ -4154,6 +4186,10 @@ const PortableArchiveValidation = struct {
             }
         }
         if (self.cohort != null and !self.saw_cohort) return error.BackupIntegrityFailure;
+        const policy_phase = if (self.table_catalog) |catalog| catalog.row_policy_phase else .disabled;
+        if (policy_phase == .preparing or (policy_phase == .active) != self.saw_policy_bundle or
+            (self.min_afb_reader == backup_bundle.protected_cohort_reader_version and self.cohort != null and !self.saw_policy_bundle))
+            return error.BackupIntegrityFailure;
         if (self.source_copy != null and !self.saw_source_copy) return error.BackupIntegrityFailure;
         if (self.source_integrity != null and (self.source_integrity_catalog == null or !self.source_integrity_activation)) return error.BackupIntegrityFailure;
         try self.ensureIndexPlan(alloc);
@@ -5043,12 +5079,51 @@ fn validateMetadataBatchPayload(alloc: Allocator, payload: []const u8, archive: 
     while (try reader.next()) |entry| try validateMetadataEntries(alloc, &.{entry}, archive);
 }
 
+test "portable row policy metadata requires a protected ordered cohort" {
+    const a = std.testing.allocator;
+    const ns: doc_identity.Namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 };
+    const proof: CohortProof = .{
+        .namespace = ns,
+        .seal = .{
+            .digest = @splat(7),
+            .fence = .{ .transition_id = 1, .attempt = 1, .peer_group_id = 2, .owner_group_id = 2, .role = .backup_snapshot, .namespace = ns, .catalog_digest = @splat(8) },
+        },
+    };
+    try std.testing.expect(!isPortableMetadataKey(policy_bundle.key));
+    try std.testing.expect(!isPortableStoreKey(policy_bundle.key));
+    const entries = [_]backup_codec.KeyValueEntry{.{ .key = policy_bundle.key, .value = "{}" }};
+    var archive: PortableArchiveValidation = .{ .format_version = 2, .min_afb_reader = backup_bundle.protected_cohort_reader_version };
+    try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &archive));
+    archive.cohort = proof;
+    try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &archive));
+    archive.saw_cohort = true;
+    try std.testing.expectError(error.BackupIntegrityFailure, archive.finish(a));
+    archive.min_afb_reader -= 1;
+    try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &archive));
+    archive.min_afb_reader += 1;
+    try validateMetadataEntries(a, &entries, &archive);
+    try std.testing.expectError(error.BackupIntegrityFailure, validateMetadataEntries(a, &entries, &archive));
+    // A bundle without the active source catalog cannot finish the import.
+    try std.testing.expectError(error.BackupIntegrityFailure, archive.finish(a));
+}
+
 fn validateMetadataEntries(
     alloc: Allocator,
     entries: []const backup_codec.KeyValueEntry,
     archive: *PortableArchiveValidation,
 ) !void {
     for (entries) |entry| {
+        // This record belongs only to a private cohort decoder. In
+        // particular it must stay outside standalone rollback ownership.
+        if (std.mem.eql(u8, entry.key, policy_bundle.key)) {
+            if (archive.cohort == null or !archive.saw_cohort or archive.saw_policy_bundle or
+                archive.min_afb_reader < backup_bundle.protected_cohort_reader_version or
+                entry.value.len == 0 or entry.value.len > policy_bundle.max_bytes) return error.BackupIntegrityFailure;
+            // DB.open verifies the installed bundle against the source
+            // namespace, schema and catalog before any import page is built.
+            archive.saw_policy_bundle = true;
+            continue;
+        }
         if (!isPortableMetadataKey(entry.key)) return error.InvalidMetadataBatch;
         if (std.mem.eql(u8, entry.key, @import("ttl.zig").document_version_watermark_key)) {
             if (entry.value.len != 8 or std.mem.readInt(u64, entry.value[0..8], .little) == 0) return error.InvalidMetadataBatch;

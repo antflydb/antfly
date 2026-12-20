@@ -259,6 +259,7 @@ pub const TableApi = struct {
     };
 
     pub const ExecuteBackupError = error{
+        TenantPolicyBackupConflict,
         CoordinatedConstraintPortableBackupUnsupported,
         Canceled,
         DeadlineExceeded,
@@ -2540,6 +2541,7 @@ pub fn handleTableBackupExpectedFence(
             .json = true,
         },
         error.UnsupportedMultiRangeTable => return .{ .status = 400, .body = try alloc.dupe(u8, "backup does not support multi-range tables") },
+        error.TenantPolicyBackupConflict => return .{ .status = 409, .body = try alloc.dupe(u8, backups_api.tenant_policy_backup_conflict) },
         error.InternalFailure => return .{ .status = 500, .body = try alloc.dupe(u8, "backup failed") },
     };
 

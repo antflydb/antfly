@@ -11840,7 +11840,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     error.NotFound => continue,
                     else => return err,
                 };
-                try @import("graph_endpoint_resolutions.zig").append(a, &map, raw);
+                try @import("graph_endpoint_resolutions.zig").appendForDocument(a, &map, raw, cfg, doc_key);
             }
             // No resolver targets this artifact: return null so relation sources
             // keep their owning document (see appendRelationItem). A targeting

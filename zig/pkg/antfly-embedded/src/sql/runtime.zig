@@ -32,6 +32,7 @@ test {
 }
 
 pub const resource_limits = @import("resource_limits.zig");
+pub const tenant_retrieval = @import("tenant_retrieval.zig");
 
 pub const Limits = struct {
     /// Internal transports opt into complete Datums; HTTP retains public JSON.

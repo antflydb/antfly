@@ -117,7 +117,7 @@ pub const Predicate = struct {
                             .trim, .ltrim, .rtrim => count == 1 or count == 2,
                             .coalesce, .greatest, .least => count > 0,
                             .concat => true,
-                            .@"$current_user" => count == 0 and instruction.type.kind == .string,
+                            .auth_attribute, .@"$current_user" => count == 0 and instruction.type.kind == .string,
                             else => false,
                         };
                         if (!valid) return error.InvalidRowPolicyProgram;
@@ -169,6 +169,85 @@ pub const Record = struct {
     /// USING is also the implicit write check unless WITH CHECK was explicit.
     /// Retain this provenance so ALTER USING cannot keep a stale write gate.
     check_uses_using: bool = false,
+    /// A document owner has the physical mapping but not necessarily the
+    /// public SQL aliases. Persist the schema-bound ordinal -> literal JSON
+    /// key mapping. Empty slots cannot be referenced by a policy.
+    document_fields: ?[]const []const u8 = null,
+
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        return std.mem.eql(u8, field, "document_fields") and self.document_fields == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!self.nativeJsonSkipField(field)) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    fn documentField(column: sql_catalog.Column) []const u8 {
+        if (column.type != .string) return "";
+        return switch (column.document_path.len) {
+            0 => column.path,
+            1 => column.document_path[0],
+            else => "",
+        };
+    }
+
+    pub fn bindDocumentFields(a: std.mem.Allocator, columns: []const sql_catalog.Column) ![]const []const u8 {
+        if (columns.len > 4096) return error.RowPolicyUnsupported;
+        const fields = try a.alloc([]const u8, columns.len);
+        for (columns, fields) |column, *field| {
+            field.* = documentField(column);
+        }
+        return fields;
+    }
+
+    /// The tenant profile accepts only the canonical policy shape. An
+    /// occurrence inside OR, a role-specific policy, or a grant cannot
+    /// establish a mandatory boundary for every principal and operation.
+    pub fn isTenantBoundary(self: Record, ordinal: usize, document: bool) bool {
+        return self.isTenantBoundaryOn(ordinal, document, "tenant_id");
+    }
+
+    pub fn isTenantBoundaryOn(self: Record, ordinal: usize, document: bool, tenant_column: []const u8) bool {
+        if (self.permissive or !self.commands.select or !self.commands.insert or
+            !self.commands.update or !self.commands.delete) return false;
+        if (self.roles.len != 1 or !std.mem.eql(u8, self.roles[0], "PUBLIC")) return false;
+        if (document != (self.document_fields != null)) return false;
+        if (self.document_fields) |fields| {
+            if (ordinal >= fields.len or !std.mem.eql(u8, fields[ordinal], tenant_column)) return false;
+        }
+        for ([_]?Predicate{ self.using, self.with_check }) |maybe| {
+            const predicate = maybe orelse return false;
+            const ops = predicate.instructions;
+            if (ops.len != 3 or predicate.root != 2) return false;
+            const root = ops[2].operation;
+            if (root != .binary or root.binary.op != .eq or root.binary.left >= 2 or root.binary.right >= 2) return false;
+            const left = ops[root.binary.left].operation;
+            const right = ops[root.binary.right].operation;
+            const column = if (left == .column) left else right;
+            const claim = if (left == .column) right else left;
+            if (column != .column or column.column != ordinal or claim != .call or
+                claim.call.function != .auth_attribute or claim.call.args.len != 0) return false;
+        }
+        return true;
+    }
+
+    fn checkDocumentColumns(self: @This(), fields: []const []const u8) !void {
+        if (fields.len > 4096) return error.InvalidRowPolicyRecord;
+        for ([_]?Predicate{ self.using, self.with_check }) |maybe| if (maybe) |program| {
+            for (program.instructions) |instruction| if (instruction.operation == .column) {
+                const i = instruction.operation.column;
+                if (i >= fields.len or fields[i].len == 0 or instruction.type.kind != .string)
+                    return error.RowPolicyUnsupported;
+            };
+        };
+    }
 
     pub fn validateShape(self: @This()) !void {
         if (self.id == 0 or self.generation == 0 or self.table_id == 0 or std.mem.allEqual(u8, &self.schema_digest, 0) or
@@ -182,13 +261,21 @@ pub const Record = struct {
         if ((self.commands.select or self.commands.update or self.commands.delete) and self.using == null) return error.InvalidRowPolicyRecord;
         if ((self.commands.insert or self.commands.update) and self.with_check == null) return error.InvalidRowPolicyRecord;
         if (self.using == null and self.with_check == null) return error.InvalidRowPolicyRecord;
+        if (self.document_fields) |fields| try self.checkDocumentColumns(fields);
     }
 
     pub fn validate(self: @This(), table: sql_catalog.Table, schema_digest: [32]u8, settings: *const setting_catalog.View) !void {
         try self.validateShape();
         if (self.table_id != table.id or self.schema_version != table.schema_version or
-            !std.mem.eql(u8, &self.schema_digest, &schema_digest) or table.storage_mode != .relational)
+            !std.mem.eql(u8, &self.schema_digest, &schema_digest) or (table.storage_mode == .document) != (self.document_fields != null))
             return error.InvalidRowPolicyRecord;
+        if (self.document_fields) |fields| {
+            if (fields.len != table.columns.len) return error.RowPolicyCatalogChanged;
+            for (fields, table.columns) |field, column| {
+                if (field.len == 0) continue;
+                if (!std.mem.eql(u8, field, documentField(column))) return error.RowPolicyCatalogChanged;
+            }
+        }
         if (self.using) |program| try program.validate(table.columns, settings);
         if (self.with_check) |program| try program.validate(table.columns, settings);
     }
@@ -421,6 +508,38 @@ pub const SchemaPair = struct {
         };
     }
 };
+
+/// A restored owner gets fresh policy IDs, revisions and publication receipts.
+/// Commit to the actual schema-bound program, including settings, field maps
+/// and every read/write predicate. Definition order is not authoritative.
+pub fn restoreDigest(alloc: std.mem.Allocator, snapshot: InstallSnapshot) ![32]u8 {
+    switch (snapshot.phase) {
+        .pending_install, .serving_install, .active => {},
+        else => return error.RowPolicyCatalogChanged,
+    }
+    const records = try alloc.dupe(Record, snapshot.records);
+    defer alloc.free(records);
+    for (records) |*record| {
+        record.id = 0;
+        record.generation = 0;
+        record.table_id = 0;
+    }
+    std.mem.sort(Record, records, {}, struct {
+        fn byName(_: void, lhs: Record, rhs: Record) bool {
+            return std.mem.lessThan(u8, lhs.name, rhs.name);
+        }
+    }.byName);
+    const bytes = try std.json.Stringify.valueAlloc(alloc, .{
+        .schema_version = snapshot.schema_version,
+        .schema_digest = snapshot.schema_digest,
+        .records = records,
+        .settings = snapshot.settings,
+    }, .{});
+    defer alloc.free(bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
 
 pub const InstallSnapshot = struct {
     table_id: u64,
@@ -883,6 +1002,9 @@ pub const Evaluator = struct {
                 .insert, .update_new => if (record.with_check) |*program| program else return error.InvalidRowPolicyRecord,
                 .select, .delete, .update_old => if (record.using) |*program| program else return error.InvalidRowPolicyRecord,
             };
+            // Require the claim before any permissive program can
+            // short-circuit and before scanning even an empty table.
+            for (predicate.instructions) |instruction| if (instruction.operation == .call and instruction.operation.call.function == .auth_attribute and settings.policy_tenant == null) return error.RowPolicyAuthenticationRequired;
             for (predicate.instructions) |instruction| if (instruction.operation == .column) {
                 const ordinal = instruction.operation.column;
                 if (ordinal >= seen.len) return error.InvalidRowPolicyProgram;
