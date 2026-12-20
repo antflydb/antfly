@@ -163,7 +163,18 @@ pub fn callQueryPopulationJob(svc: anytype, alloc: std.mem.Allocator, context: o
     if (!context.setting_admin) return error.Forbidden;
     try request.validate(alloc);
     _ = try svc.ensureTableTopologyProtocolReadyWithContext(context, protocol.sql_population_coordinator_version);
-    try svc.ensureLinearizableReadWithContext(context);
+    // No job has been dispatched while the catalog barrier is pending.
+    // Keep execution outside the loop even if it returns the same error.
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        try context.ensureActive();
+        svc.ensureLinearizableReadWithContext(context) catch |err| {
+            if (err != error.MetadataSnapshotUnavailable or attempt >= 2) return err;
+            continue;
+        };
+        break;
+    }
+    try context.ensureActive();
     const port = jobs orelse return error.AsyncRestoreUnavailable;
     return port.execute(port.ptr, alloc, context, request);
 }

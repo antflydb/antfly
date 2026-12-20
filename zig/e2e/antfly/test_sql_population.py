@@ -270,7 +270,12 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
                 "ddl_receipt",
                 "catalog_receipt",
             ):
-                assert diagnostic.get(key) is None, blocked.text
+                assert diagnostic.get(key) is None, (
+                    statement,
+                    explicit,
+                    blocked.text,
+                    server.debug_logs(),
+                )
             if explicit:
                 sql("ROLLBACK", other)
             if diagnostic.get("code") == "53300" and attempt < 2:
@@ -284,7 +289,12 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
                 # retrying the complete, side-effect-free lock probe.
                 time.sleep(0.25 * (attempt + 1))
                 continue
-            assert diagnostic.get("code") == "57014", blocked.text
+            assert diagnostic.get("code") == "57014", (
+                statement,
+                explicit,
+                blocked.text,
+                server.debug_logs(),
+            )
             break
     sql("ROLLBACK", connection)
     assert sql("SELECT id FROM usage_records ORDER BY id", other)["rows"] == [
