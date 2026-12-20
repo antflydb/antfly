@@ -1141,13 +1141,20 @@ fn appendWordSentenceSpans(
     var group_start_ms: u64 = 0;
     var group_end: usize = 0;
     var group_end_ms: u64 = 0;
-    var located: usize = 0;
+    var previous_start_ms = segment.start_ms;
     for (segment.words, 0..) |word, index| {
         const spelled = std.mem.trim(u8, word.text, " \t\r\n");
         if (spelled.len == 0) continue;
-        const start = std.mem.indexOfPos(u8, text, cursor, spelled) orelse break;
+        // Word timing is usable only when it covers the complete phrase.
+        // Searching ahead can silently attach a repeated word to the wrong time.
+        const remaining = std.mem.trimStart(u8, text[cursor..], &std.ascii.whitespace);
+        if (!std.mem.startsWith(u8, remaining, spelled) or word.end_ms <= word.start_ms or word.start_ms < previous_start_ms) {
+            spans.shrinkRetainingCapacity(first_len);
+            return false;
+        }
+        previous_start_ms = word.start_ms;
+        const start = text.len - remaining.len;
         const end = start + spelled.len;
-        located += 1;
         if (group_start == null) {
             group_start = start;
             group_start_ms = @min(@max(word.start_ms, segment.start_ms), segment_end_ms);
@@ -1188,7 +1195,7 @@ fn appendWordSentenceSpans(
             return false;
         }
     }
-    if (located == 0) {
+    if (cursor != text.len) {
         spans.shrinkRetainingCapacity(first_len);
         return false;
     }
@@ -7581,6 +7588,20 @@ test "transcript spans keep repeated untimed text separate and fall back to a va
     defer alloc.free(spans);
     try std.testing.expectEqual(@as(usize, 1), spans.len);
     try std.testing.expectEqual(TranscriptSpan{ .char_start = 5, .char_end = 13, .start_ms = 10, .end_ms = 20 }, spans[0]);
+}
+
+test "transcript spans use the phrase clock when words leave text uncovered" {
+    const a = std.testing.allocator;
+    const words = [_]TranscriptWordInput{
+        .{ .text = "One.", .start_ms = 11, .end_ms = 12 },
+        .{ .text = "Two.", .start_ms = 13, .end_ms = 14 },
+    };
+    for ([_][]const u8{ "Before One. Two.", "One. Between Two.", "One. Two. After" }) |text| {
+        const spans = try transcriptSpansFromSegmentsAlloc(a, text, &.{.{ .text = text, .start_ms = 10, .end_ms = 20, .words = &words }});
+        defer a.free(spans);
+        try std.testing.expectEqual(@as(usize, 1), spans.len);
+        try std.testing.expectEqual(TranscriptSpan{ .char_start = 0, .char_end = @intCast(text.len), .start_ms = 10, .end_ms = 20 }, spans[0]);
+    }
 }
 
 test "transcript spans split a timed phrase at sentence ends using its words" {
