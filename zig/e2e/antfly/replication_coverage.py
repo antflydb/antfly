@@ -26,6 +26,7 @@ import hashlib
 import json
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -180,9 +181,28 @@ class Recorder:
         cluster = item.funcargs.get("three_by_three_backup_cluster")
         if cluster is None:
             cluster = item.funcargs.get("tenant_cluster")
-        if cluster is None:
+        if cluster is not None:
+            with self.observe_cluster(item, cluster):
+                yield
+            return
+        factory = item.funcargs.get("recovery_cluster")
+        if factory is None:
             yield
             return
+
+        # The source exits before the destination starts. Only observe
+        # listeners during their own lifetime, even if ports get reused.
+        @contextmanager
+        def observe_recovery():
+            with factory() as active, self.observe_cluster(item, active):
+                yield active
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setitem(item.funcargs, "recovery_cluster", observe_recovery)
+            yield
+
+    @contextmanager
+    def observe_cluster(self, item, cluster):
         backend = f"{cluster.backend}/{cluster.data_backend}"
         # Preserve the other fixture IDs. Two workloads with different
         # durability options must not qualify as the same scenario.
@@ -243,10 +263,22 @@ class Recorder:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(requests.Session, "send", observe)
             yield
-        if binaries != current_binaries():
+        prior = self.pending.pop(item.nodeid, None)
+        if item.nodeid in self.changed or binaries != current_binaries():
             # A cold restart may have picked up another executable.
             self.changed.add(item.nodeid)
             return
+        if prior is not None:
+            old_scenario, old_backend, old_hits, old_binaries, old_rejections = prior
+            if (scenario, backend, binaries) != (
+                old_scenario,
+                old_backend,
+                old_binaries,
+            ):
+                self.changed.add(item.nodeid)
+                return
+            hits.update(old_hits)
+            rejections.update(old_rejections)
         self.pending[item.nodeid] = (scenario, backend, hits, binaries, rejections)
 
     def pytest_runtest_logreport(self, report):

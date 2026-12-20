@@ -16,6 +16,7 @@
 """Checks for the optional matched public API report."""
 
 import json
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -305,3 +306,52 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
                 )
                 == 1
             )
+
+
+@pytest.mark.parametrize("replace_binary", [False, True])
+def test_recovery_report_requires_same_binary_on_both_clusters(
+    tmp_path, monkeypatch, replace_binary
+):
+    coverage = Coverage({DOCUMENT: {"get": {}}, MERGE: {"post": {}}})
+    recorder = Recorder(tmp_path / "report.json", coverage)
+    binary = tmp_path / "server"
+    monkeypatch.setattr(
+        requests.Session,
+        "send",
+        lambda *a, **kw: SimpleNamespace(history=[], status_code=200),
+    )
+    for engine in ("raft", "quepaxa"):
+        binary.write_bytes(b"original")
+        cluster = SimpleNamespace(
+            metadata_command_prefix=(binary,),
+            data_command_prefix=(binary,),
+            cli_binary=binary,
+            backend=engine,
+            data_backend=engine,
+            metadata_admin_urls=[],
+            additional_data_ports={},
+        )
+        item = SimpleNamespace(
+            nodeid=f"test_restore[{engine}]",
+            funcargs={"recovery_cluster": lambda: nullcontext(cluster)},
+        )
+        hook = recorder.pytest_runtest_call(item)
+        next(hook)
+        for role, method, suffix in (
+            ("source", "GET", ""),
+            ("target", "POST", ":merge"),
+        ):
+            if role == "target" and replace_binary:
+                binary.write_bytes(b"replacement")
+            cluster.data_urls = [f"http://{role}"]
+            with item.funcargs["recovery_cluster"](), requests.Session() as client:
+                client.request(
+                    method, f"http://{role}/db/v1/tables/t/documents/a{suffix}"
+                )
+        with pytest.raises(StopIteration):
+            next(hook)
+        recorder.pytest_runtest_logreport(
+            SimpleNamespace(nodeid=item.nodeid, when="teardown", passed=True)
+        )
+    assert len(recorder.changed) == (2 if replace_binary else 0)
+    assert coverage.report()["matched"] == (0 if replace_binary else 2)

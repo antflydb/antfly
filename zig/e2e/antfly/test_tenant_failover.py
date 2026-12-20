@@ -33,6 +33,7 @@ from conftest import (
     ANTFLY_PUBLIC_API_ROOT,
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
+    _read_log_tail,
     antfly_public_api_url,
     internal_service_headers,
     resolve_binary_path,
@@ -2210,10 +2211,21 @@ def test_tenant_operator_cluster_restore(tenant_cluster, tmp_path, monkeypatch, 
 
     def quiesce():
         c.assert_processes_alive()
-        for role, processes in (("data", c.data_procs), ("metadata", c.metadata_procs)):
-            stop_processes(processes, grace_s=30)
-            exits = [proc.returncode for proc in processes]
-            assert all(code in (0, -15) for code in exits), (role, exits)
+        for role, processes, paths in (
+            ("data", c.data_procs, c.data_log_paths),
+            ("metadata", c.metadata_procs, c.metadata_log_paths),
+        ):
+            # Let the server's 30s watchdog report a stalled shutdown stage
+            # before the harness kills the process. Either failure invalidates
+            # the image, even if all other voters stopped cleanly.
+            stop_processes(processes, grace_s=35)
+            for proc, log in zip(processes, paths, strict=True):
+                assert proc.returncode in (0, -15), (
+                    role,
+                    proc.pid,
+                    proc.returncode,
+                    _read_log_tail(log),
+                )
             processes.clear()
 
     def boot():

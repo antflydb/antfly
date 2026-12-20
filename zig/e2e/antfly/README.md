@@ -375,7 +375,12 @@ and transactions, document transforms and restores, and transaction admission
 across nine tables by default. The fault cases replay receipts after losing
 the grant shard owner, withdraw access during a simultaneous catalog and
 shard outage, and recover delegated jobs after restarting the submitting
-process. PostgreSQL wire assertions run through psycopg. The route report
+process. Recovery pairs check online backup admission, whole-cluster recovery
+with offline and live grant issuers, and tenant policy transfer on document
+and relational tables using portable and native backups. The recorder observes
+the source and destination while each cluster is running. A change in engine
+or executable between them invalidates the pair.
+PostgreSQL wire assertions run through psycopg. The route report
 counts only the HTTP requests in those scenarios. The separate Raft metadata
 ingress cases retain their original coverage.
 The same binary and paired-operation checks
