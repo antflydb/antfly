@@ -537,7 +537,10 @@ fn change(store: *transactions.DurableSessionStore, id: [32]u8, principal: []con
             while (true) : (attempt += 1) {
                 var txn = try backend.beginWrite();
                 errdefer txn.abort();
-                try changeTxn(store, &txn, id, principal, node, action);
+                changeTxn(store, &txn, id, principal, node, action) catch |err| {
+                    if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, action != .create, attempt, err)) continue;
+                    return err;
+                };
                 if (try transactions.DurableSessionStore.commitSessionCompare(&txn, action != .create, attempt)) break;
             }
         },

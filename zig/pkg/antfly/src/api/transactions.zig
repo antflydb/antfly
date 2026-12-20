@@ -1988,7 +1988,10 @@ pub const DurableSessionStore = struct {
                 while (true) : (attempt += 1) {
                     var txn = try store.beginWrite();
                     errdefer txn.abort();
-                    try self.saveScopedSessionTxn(&txn, key, value, session, expected, plan, control, generation_fence, options);
+                    self.saveScopedSessionTxn(&txn, key, value, session, expected, plan, control, generation_fence, options) catch |err| {
+                        if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
+                        return err;
+                    };
                     if (try commitSessionCompare(&txn, guarded, attempt)) break;
                 }
             },
@@ -2105,13 +2108,21 @@ pub const DurableSessionStore = struct {
         return err == error.SessionLeaseLost and attempt < 3;
     }
 
+    /// A remote writer can lose its read cut while assembling a guarded
+    /// compare, before commit. Drop the entire writer and rebuild against
+    /// the original inputs. Never retry an ambiguous submission.
+    pub fn retryRejectedSessionEdit(txn: *backend_erased.WriteTxn, guarded: bool, attempt: usize, err: anyerror) bool {
+        if (!guarded or !retrySessionCompare(err, attempt)) return false;
+        txn.abort();
+        return true;
+    }
+
     /// False consumes the rejected writer. Rebuild with the original
     /// guards. On error the caller's errdefer still owns the writer.
     pub fn commitSessionCompare(txn: *backend_erased.WriteTxn, guarded: bool, attempt: usize) !bool {
         txn.commit() catch |err| {
-            if (!guarded or !retrySessionCompare(err, attempt)) return err;
-            txn.abort();
-            return false;
+            if (retryRejectedSessionEdit(txn, guarded, attempt, err)) return false;
+            return err;
         };
         return true;
     }
@@ -2982,9 +2993,8 @@ pub const DurableSessionStore = struct {
                     var txn = if (self.routing_access) |access| try access.write(store.allocator, context) else try store.beginWrite();
                     errdefer txn.abort();
                     const reference = self.registrationMutationTxn(&txn, action, context) catch |err| {
-                        if (!allocating or !retrySessionCompare(err, attempt)) return err;
-                        txn.abort();
-                        continue;
+                        if (retryRejectedSessionEdit(&txn, allocating, attempt, err)) continue;
+                        return err;
                     };
                     try context.ensureActive();
                     if (try commitSessionCompare(&txn, allocating, attempt)) break :blk reference;
@@ -3473,7 +3483,10 @@ pub const DurableSessionStore = struct {
                 while (true) : (attempt += 1) {
                     var txn = try store.beginWrite();
                     errdefer txn.abort();
-                    try self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, expected, condition, guard, separate_receipt);
+                    self.deleteAndDetachConnectionTxn(&txn, key, txn_id, connection_id, commit_settings, expected, condition, guard, separate_receipt) catch |err| {
+                        if (retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
+                        return err;
+                    };
                     if (try commitSessionCompare(&txn, guarded, attempt)) break;
                 }
             },

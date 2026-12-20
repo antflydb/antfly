@@ -318,8 +318,11 @@ fn mutateMode(store: *transactions.DurableSessionStore, action: Action, principa
             while (true) : (attempt += 1) {
                 var txn = try backend.beginWrite();
                 errdefer txn.abort();
-                const result = try mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation);
                 const guarded = action == .begin or action == .bind or action == .terminal;
+                const result = mutateTxn(store, &txn, store.alloc, action, principal, owner_node_id, now_ms, fence, reconciliation) catch |err| {
+                    if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, guarded, attempt, err)) continue;
+                    return err;
+                };
                 if (try transactions.DurableSessionStore.commitSessionCompare(&txn, guarded, attempt)) break :blk result;
             }
         },

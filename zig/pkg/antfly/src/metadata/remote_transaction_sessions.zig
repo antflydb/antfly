@@ -484,4 +484,23 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     fixture.lag_once = true;
     try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
     try std.testing.expectEqual(@as(usize, 4), fixture.quorum_gets);
+
+    // Lose the cut during the guarded BEGIN read, before a compare is sent.
+    // The original revision remains mandatory and only one proposal escapes.
+    const connections = @import("../api/sql/session/connections.zig");
+    const connection: [32]u8 = @splat('c');
+    _ = try connections.mutate(&first.durable, .{ .create = .{ .id = connection, .principal = "alice", .owner_node_id = 7, .expires_at_ms = 1000, .database = "main", .namespace = "public" } }, "alice", 7, 1);
+    const before_begin = fixture.proposals;
+    const begin: connections.Action = .{ .begin = .{ .id = connection, .expected_revision = 1, .txn_id = @splat(9) } };
+    fixture.interrupt_gets = 5;
+    try std.testing.expectError(error.SessionLeaseLost, connections.mutate(&first.durable, begin, "alice", 7, 2));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_begin, fixture.proposals);
+    _ = try connections.mutate(&first.durable, begin, "alice", 7, 2);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_gets);
+    try std.testing.expectEqual(before_begin + 1, fixture.proposals);
+    var opened = try connections.load(&first.durable, a, connection, "alice", 7, 2);
+    defer opened.deinit();
+    try std.testing.expectEqual(.beginning, opened.value.state);
+    try std.testing.expectEqual(begin.begin.txn_id, opened.value.active_txn.?);
 }
