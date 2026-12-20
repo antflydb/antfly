@@ -416,7 +416,7 @@ class HybridProofPolicy(unittest.TestCase):
             observed,
             [
                 ("data/managed_row_log.zig", "verifyPinned", "ed25519"),
-                ("metadata/fk_initial_retirement_auth.zig", "verifyEnrolled", "root"),
+                ("metadata/fk_initial_retirement_auth.zig", "verifyRoot", "root"),
                 ("metadata/fk_initial_retirement_wire.zig", "verify", "ed25519"),
                 ("metadata/managed_replica_cohort.zig", "verify", "root"),
                 ("metadata/managed_table_file.zig", "verifyEnrollment", "root"),
@@ -689,6 +689,27 @@ class HybridProofPolicy(unittest.TestCase):
             self.assertIn(".retainedRootVerifier(", flow)
             self.assertNotIn("loadStoreHeaderTxn(", flow)
             self.assertNotIn("store_root_enrollment.key(", flow)
+
+    def test_initial_fk_cleanup_requires_authenticated_discovery(self):
+        root = ROOT / "antfly/src/data"
+        source = (root / "fk_retirement_worker.zig").read_text()
+        fetch = function_flow(source, "fetch")
+        self.assertEqual(fetch.count("tryread("), 1)
+        self.assertLess(fetch.index("signed.countersign("), fetch.index("tryread("))
+        self.assertIn("page.value.ack_pq_key_idorelsereturnerror.", fetch)
+        process = function_flow(source, "process")
+        self.assertLess(
+            process.index("self.ack_signer.root_incarnation"),
+            process.index("self.callbacks.acquire("),
+        )
+        self.assertIn("SignedReceipt.signHybrid(", process)
+        self.assertNotIn("SignedReceipt.sign(", process)
+        runtime = function_flow(
+            (root / "runtime.zig").read_text(), "runInitialFkRetirementRound"
+        )
+        auth = runtime.index("initial_fk_page_auth.fetch(")
+        for action in ("worker.process(", "worker.recover(", "worker.collectTrash("):
+            self.assertLess(auth, runtime.index(action))
 
     def test_enrollment_and_catalog_admission_share_proof_versions(self):
         root = ROOT / "antfly/src"

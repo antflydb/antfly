@@ -3499,6 +3499,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .strip = false,
     });
     test_imports.configureConsumer(b, hosted_initial_fk_test_mod);
+    hosted_initial_fk_test_mod.addImport("quepaxa", antfly_imports.quepaxa);
     hosted_initial_fk_test_mod.addImport("antfly_admin_openapi", antfly_imports.admin_openapi);
     hosted_initial_fk_test_mod.addImport("antfly_internal_openapi", antfly_imports.internal_openapi);
     hosted_initial_fk_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
@@ -3667,6 +3668,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     var previous_recovery: ?*std.Build.Step = null;
     for (hosted_recovery_tests) |tests| {
         const run = @import("../../../build_support/antfly/test_support.zig").addRequiredTestRunArtifact(b, tests, 15 * 60 * 1000);
+        if (tests == hosted_initial_fk_recovery_tests)
+            b.step("antfly-api-hosted-initial-fk-recovery-test", "Run hosted initial FK publication, transfer, restart and retirement checks").dependOn(&run.step);
         if (previous_recovery) |previous| run.step.dependOn(previous);
         previous_recovery = &run.step;
     }

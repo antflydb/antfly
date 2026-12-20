@@ -203,39 +203,44 @@ pub fn mountedInitialScenario(scenario: Scenario) !void {
     const token = try test_helpers.encodeTrustedPrincipalToken(alloc, trusted_secret, claims);
     defer alloc.free(token);
     const headers = [_]http.RequestHeader{.{ .name = http_server.trusted_principal_header, .value = token }};
-    // Hosted owner receipts require explicit administrator enrollment of the
-    // physical store key; ordinary service registration cannot authorize it.
-    const signing_root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, data_root);
-    const proof = try @import("../metadata/store_root_enrollment.zig").Request.sign(.{
-        .metadata_incarnation = (try metadata.server.svc.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
-        .node_id = 9,
-        .store_id = 9,
-        .root_incarnation = signing_root.root_incarnation,
-        .public_key = signing_root.public_key,
-    }, signing_root.seed);
-    const proof_body = try @import("store_root_enrollment_http.zig").encodeAlloc(alloc, proof);
-    defer alloc.free(proof_body);
+    // Establish each physical root before binding its ML-DSA verifier.
+    // Reopened voters must use the same on-disk signer for retirement.
+    const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+    const enrollment = @import("../metadata/store_root_enrollment.zig");
+    const wire = @import("store_root_enrollment_http.zig");
+    const cluster = (try metadata.server.svc.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable;
     const enrollment_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/store-roots/enroll", .{base});
     defer alloc.free(enrollment_uri);
-    var enrolled = try transport.execute(alloc, .{ .method = .POST, .uri = enrollment_uri, .headers = &headers, .content_type = "application/json", .body = proof_body });
-    defer enrolled.deinit(alloc);
-    try std.testing.expectEqual(@as(u16, 200), enrolled.status);
-    for (peers, 0..) |peer, index| if (peer) |active| {
-        const peer_root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, active.replica_root);
-        const node_id: u64 = 10 + @as(u64, @intCast(index));
-        const peer_proof = try @import("../metadata/store_root_enrollment.zig").Request.sign(.{
-            .metadata_incarnation = proof.identity.metadata_incarnation,
-            .node_id = node_id,
-            .store_id = node_id,
-            .root_incarnation = peer_root.root_incarnation,
-            .public_key = peer_root.public_key,
-        }, peer_root.seed);
-        const peer_body = try @import("store_root_enrollment_http.zig").encodeAlloc(alloc, peer_proof);
-        defer alloc.free(peer_body);
-        var peer_enrolled = try transport.execute(alloc, .{ .method = .POST, .uri = enrollment_uri, .headers = &headers, .content_type = "application/json", .body = peer_body });
-        defer peer_enrolled.deinit(alloc);
-        try std.testing.expectEqual(@as(u16, 200), peer_enrolled.status);
-    };
+    for (0..peers.len + 1) |index| {
+        const directory = if (index == 0) data_root else if (peers[index - 1]) |peer| peer.replica_root else continue;
+        const store_id: u64 = 9 + @as(u64, @intCast(index));
+        var signing_root = try signing.load(alloc, io, directory);
+        defer std.crypto.secureZero(u8, &signing_root.seed);
+        var pq = try signing.preparePqIdentity(alloc, io, directory);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const identity: enrollment.Identity = .{
+            .metadata_incarnation = cluster,
+            .node_id = store_id,
+            .store_id = store_id,
+            .root_incarnation = signing_root.root_incarnation,
+            .public_key = signing_root.public_key,
+        };
+        for ([_]bool{ false, true }) |bind_pq| {
+            const body = if (bind_pq)
+                try wire.encodePqEnrollmentAlloc(alloc, identity, signing_root, pq)
+            else
+                try wire.encodeAlloc(alloc, try enrollment.Request.sign(identity, signing_root.seed));
+            defer alloc.free(body);
+            var enrolled = try transport.execute(alloc, .{ .method = .POST, .uri = enrollment_uri, .headers = &headers, .content_type = "application/json", .body = body });
+            defer enrolled.deinit(alloc);
+            try std.testing.expectEqual(@as(u16, 200), enrolled.status);
+            const parsed = try std.json.parseFromSlice(wire.Identity, alloc, enrolled.body, .{});
+            defer parsed.deinit();
+            var expected = identity;
+            if (bind_pq) expected.pq_key_id = pq.key_id;
+            try std.testing.expectEqualDeep(expected, try parsed.value.toDomain());
+        }
+    }
     const parent_uri = try std.fmt.allocPrint(alloc, "{s}/db/v1/tables/parents", .{base});
     defer alloc.free(parent_uri);
     const parent_body =

@@ -15,6 +15,9 @@
 
 test {
     _ = @import("metadata/storage/apply_store.zig");
+    _ = @import("data/fk_retirement_worker.zig");
+    _ = @import("metadata/fk_initial_retirement_ack.zig");
+    _ = @import("metadata/fk_initial_retirement_auth.zig");
     _ = @import("metadata/native_restore_acceptance.zig");
     _ = @import("metadata/sql/relation_lifecycle/initial_child.zig");
     _ = @import("metadata/sql/relation_lifecycle/hidden_lifetimes.zig");

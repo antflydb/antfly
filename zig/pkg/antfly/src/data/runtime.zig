@@ -14339,7 +14339,8 @@ pub const DataServer = struct {
         const metadata_incarnation = try RemoteMetadataSource.requireValidMetadataIncarnation(snapshot.status.metadata_incarnation);
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(self.alloc, io, self.write_source.replica_root_dir);
+        var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(self.alloc, io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
         if (root.root_incarnation != root_incarnation) return error.StoreRootIdentityUnconfirmed;
         const registered = for (snapshot.stores) |store| {
             if (store.store_id == registration.store_id and store.node_id == registration.node_id) break store;
@@ -14363,17 +14364,16 @@ pub const DataServer = struct {
         // Page authorization proves enrollment before any local destructive
         // action, including replay of a durable prepared journal.
         const retirement = @import("fk_retirement_worker.zig");
-        var ack_signer: ?@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity = null;
-        defer if (ack_signer) |*signer| std.crypto.secureZero(u8, &signer.seed);
-        const page = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), .{
+        var authorized = self.initial_fk_page_auth.fetch(self.alloc, io, self.write_source.replica_root_dir, snapshot.status.metadata_group_id, remote.statusSource(), .{
             .cancellation = .fromAtomic(&self.background_jobs_shutdown),
             .deadline_ns = self.initial_fk_retirement_deadline_ns,
-        }, signed_page, &ack_signer) catch |err| switch (err) {
-            // Ordinary stores with no hidden replicas need not enroll.
-            error.StoreRootEnrollmentChanged => return,
+        }, signed_page) catch |err| switch (err) {
+            // Stores with no retired replicas may never have enrolled.
+            error.StoreRootEnrollmentChanged, error.InitialFkRetirementSigningKeyUnavailable => if (self.initial_fk_page_auth.pin == null) return else return err,
             else => return err,
         };
-        defer page.deinit();
+        defer authorized.deinit();
+        const page = &authorized.page;
         var worker: retirement.Worker = .{
             .alloc = self.alloc,
             .io = io,
@@ -14383,7 +14383,7 @@ pub const DataServer = struct {
             .reporter_incarnation = self.reporter_incarnation,
             .metadata_incarnation = metadata_incarnation,
             .root = root,
-            .ack_signer = if (ack_signer) |*signer| signer else null,
+            .ack_signer = &authorized.signer,
             .continue_work = .{ .ptr = self, .check = continueInitialFkRetirement },
             .recovery_cursor = &self.initial_fk_retirement_recovery_cursor,
             .gc_cursor = &self.initial_fk_retirement_gc_cursor,
@@ -22117,7 +22117,9 @@ pub const DataServer = struct {
             defer std.crypto.secureZero(u8, &root.seed);
             receipt = try (try self.ensureKernelOwnerSource()).attestNativeInitialChildReceipt(scratch, group_id, table_name, private_bootstrap, receipt, root, context);
             try self.countersignFkGenerationReceipt(scratch, io, &receipt, context);
-        } else if (leader_term != null or quepaxa != null) {
+        } else if (request.action != .cancel and (leader_term != null or quepaxa != null)) {
+            // Logical cancellation never certifies a physical root. Each
+            // replica must separately prove unlink through retirement.
             const registration = self.store_registration orelse return error.StoreRegistrationUnavailable;
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
@@ -22149,12 +22151,10 @@ pub const DataServer = struct {
                 .root_generation = root_generation,
                 .signature = undefined,
             }).sign(root, logical_digest);
-            if (request.request_mldsa87) {
-                var pq = (try signing.loadPqIdentity(scratch, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
-                    return error.StoreRootEnrollmentChanged;
-                defer std.crypto.secureZero(u8, &pq.seed);
-                try proof.countersign(&pq, logical_digest);
-            }
+            var pq = (try signing.loadPqIdentity(scratch, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
+                return error.StoreRootEnrollmentChanged;
+            defer std.crypto.secureZero(u8, &pq.seed);
+            try proof.countersign(&pq, logical_digest);
             receipt.root_attestation = proof;
         }
         try receipt.validate(request);

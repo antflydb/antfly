@@ -2760,11 +2760,9 @@ pub fn prepareFkInitialCreate(svc: anytype, a: std.mem.Allocator, context: opera
 pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, command: fk_publication.InitialCommand) ![]u8 {
     if (!context.fk_generation_publication_authority) return error.Forbidden;
     try command.validateShape();
-    if (initialChildRequiresPq(svc)) {
-        if (command.child_receipt) |receipt| {
-            if (receipt.action != .cancel and receipt.root_attestation != null and !command.hasHybridChildProof())
-                return error.InitialChildRootReceiptChanged;
-        }
+    if (command.child_receipt) |receipt| {
+        if (receipt.root_attestation != null and (receipt.action == .cancel or !command.hasHybridChildProof()))
+            return error.InitialChildRootReceiptChanged;
     }
     try context.ensureActive();
     const naming = if (command.plan) |plan| plan.constraint_name_admission != null else false;
@@ -2806,35 +2804,11 @@ pub fn mutateFkInitialCreate(svc: anytype, alloc: std.mem.Allocator, context: op
     return observed;
 }
 
-fn initialChildRequiresPq(svc: anytype) bool {
-    return if (@hasField(@TypeOf(svc.*), "require_initial_child_mldsa87")) svc.require_initial_child_mldsa87 else false;
-}
-
 fn projectInitialChildWork(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, after: u64) ![]u8 {
     try @import("replicated_reads.zig").authorize(context, .{ .fk_initial_create_work = after });
     try svc.ensureLinearizableReadWithContext(context);
     const store = svc.projectedStore() orelse return error.MissingMetadataStore;
-    const encoded = try store.fkInitialCreateWorkJson(alloc, svc.metadata_group_id, after);
-    errdefer alloc.free(encoded);
-    if (!initialChildRequiresPq(svc)) return encoded;
-    const parsed = try std.json.parseFromSlice(?fk_publication.InitialWork, alloc, encoded, .{});
-    defer parsed.deinit();
-    var work = parsed.value orelse return encoded;
-    if (work.target != .child or work.target.child.action == .cancel or work.request_mldsa87) return encoded;
-    const status_json = try store.fkInitialCreateStatusJson(alloc, svc.metadata_group_id, work.child_table_id);
-    defer alloc.free(status_json);
-    const Status = struct {
-        revision: u64,
-        plan: struct { retirement_scope: fk_publication.InitialRetirementScope },
-    };
-    const status = try std.json.parseFromSlice(Status, alloc, status_json, .{ .ignore_unknown_fields = true });
-    defer status.deinit();
-    if (status.value.revision != work.revision) return error.GenerationPublicationChanged;
-    if (status.value.plan.retirement_scope != .hosted_store) return encoded;
-    work.request_mldsa87 = true;
-    const required = try std.json.Stringify.valueAlloc(alloc, work, .{});
-    alloc.free(encoded);
-    return required;
+    return store.fkInitialCreateWorkJson(alloc, svc.metadata_group_id, after);
 }
 
 pub fn requirePolicyCapacity(store: anytype, group: u64, command: @import("antfly_local_sources").system_catalog_policies.Command) !void {

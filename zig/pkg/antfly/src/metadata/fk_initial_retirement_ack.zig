@@ -92,8 +92,11 @@ pub fn validate(
     if (std.mem.allEqual(u8, &current.public_key, 0)) return error.InitialFkRetirementSigningKeyUnavailable;
     // Both indexes must already agree on the exact terminal work before a
     // classical receipt may be observed under a later hybrid enrollment.
-    const legacy_observation = group_work.acked and signed.mldsa87 == null;
-    try signed.verifyEnrolled(current.public_key, if (legacy_observation) null else current.pq_public_key);
+    if (group_work.acked and signed.mldsa87 == null) {
+        try signed.verifyRetainedClassical(current.public_key);
+        return .already_acked;
+    }
+    try signed.verifyEnrolled(current.public_key, current.pq_public_key);
     return if (group_work.acked) .already_acked else .newly_acked;
 }
 
@@ -147,7 +150,7 @@ test "retirement ACK validates exact canceled work and current physical-root sig
         .reporter = .{ .node_id = 11, .store_id = 13, .reporter_incarnation = 31, .store_root_incarnation = 19, .live = true },
         .public_key = root.public_key,
     };
-    try std.testing.expectEqual(Disposition.newly_acked, try validate(signed, ticket.metadata_incarnation, publication, reservation, work, work, current));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(signed, ticket.metadata_incarnation, publication, reservation, work, work, current));
     var obsolete = work;
     obsolete.retirement_authority = .published_obsolete;
     try std.testing.expectEqualDeep(obsolete, try retirement.Replica.decode(&try obsolete.encode()));
@@ -160,7 +163,7 @@ test "retirement ACK validates exact canceled work and current physical-root sig
     var exclusion = reservation;
     exclusion.canceled = false;
     exclusion.obsolete_placement = true;
-    try std.testing.expectEqual(Disposition.newly_acked, try validate(obsolete_signed, ticket.metadata_incarnation, published, exclusion, obsolete, obsolete, current));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(obsolete_signed, ticket.metadata_incarnation, published, exclusion, obsolete, obsolete, current));
     try std.testing.expectError(error.InitialFkRetirementPublicationChanged, validate(obsolete_signed, ticket.metadata_incarnation, publication, exclusion, obsolete, obsolete, current));
     try std.testing.expectError(error.InitialFkRetirementReservationChanged, validate(obsolete_signed, ticket.metadata_incarnation, published, reservation, obsolete, obsolete, current));
     try std.testing.expectError(error.InitialFkRetirementWorkChanged, validate(signed, ticket.metadata_incarnation, published, exclusion, obsolete, obsolete, current));
@@ -198,7 +201,7 @@ test "retirement ACK validates exact canceled work and current physical-root sig
     changed_root.public_key = @splat(0);
     try std.testing.expectError(error.InitialFkRetirementSigningKeyUnavailable, validate(signed, ticket.metadata_incarnation, publication, reservation, work, work, changed_root));
     changed_root.public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9))).public_key.toBytes();
-    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(signed, ticket.metadata_incarnation, publication, reservation, work, work, changed_root));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(signed, ticket.metadata_incarnation, publication, reservation, acked, acked, changed_root));
 }
 
 fn testHybridRetirement(
@@ -237,6 +240,8 @@ fn testHybridRetirement(
     try std.testing.expectError(error.InitialFkRetirementWorkChanged, validate(retained.value.signed, cluster, publication, reservation, acked, work, enrolled));
 
     const hybrid = try auth.SignedReceipt.signHybrid(root, &pq, signed.receipt);
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(hybrid, cluster, publication, reservation, work, work, current));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, hybrid.verifyRetainedClassical(root.public_key));
     const bytes = try std.json.Stringify.valueAlloc(a, Ack{ .signed = hybrid }, .{});
     defer a.free(bytes);
     try std.testing.expect(bytes.len <= 8192);
@@ -269,6 +274,9 @@ fn testHybridRetirement(
     try std.testing.expectEqual(Disposition.already_acked, try validate(recovered, cluster, publication, reservation, acked, acked, enrolled));
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(recovered, cluster, publication, reservation, acked, acked, current));
 
+    var wrong_classical_key = enrolled;
+    wrong_classical_key.public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9))).public_key.toBytes();
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(recovered, cluster, publication, reservation, work, work, wrong_classical_key));
     var altered = recovered;
     altered.mldsa87.?[0] = if (altered.mldsa87.?[0] == 'A') 'B' else 'A';
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, validate(altered, cluster, publication, reservation, acked, acked, enrolled));

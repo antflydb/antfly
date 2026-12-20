@@ -5106,8 +5106,6 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
 ):
     cluster = managed_enrollment_cluster
     cluster._enroll_store_roots(prepare_pq=True)
-    rollout = "ANTFLY_REQUIRE_PQ_INITIAL_CHILD"
-    cluster.process_env[rollout] = "1"
     cluster.cold_restart_metadata_voters()
     admin = ("admin", AUTH_BOOTSTRAP_PASSWORD)
     api = cluster.data_api_urls[0]
@@ -5217,7 +5215,6 @@ def test_initial_child_pq_floor_survives_metadata_quorum_restart(
         assert wait_until(lambda: status(name), timeout_s=90), cluster.debug_logs()
 
     publish_with_recovered_signers(child)
-    cluster.process_env.pop(rollout)
     cluster.cold_restart_metadata_voters()
     assert wait_until(lambda: status(child), timeout_s=45), cluster.debug_logs()
     publish_with_recovered_signers(replacement)

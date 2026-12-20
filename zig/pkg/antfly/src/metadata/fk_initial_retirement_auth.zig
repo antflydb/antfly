@@ -50,6 +50,11 @@ pub const SignedReceipt = struct {
     }
 
     pub fn sign(root: root_signing_identity.State, receipt: contract.Receipt) !@This() {
+        if (!@import("builtin").is_test) @compileError("Classical retirement receipts are historical fixtures only");
+        return signRoot(root, receipt);
+    }
+
+    fn signRoot(root: root_signing_identity.State, receipt: contract.Receipt) !@This() {
         try receipt.validate();
         if (root.root_incarnation != receipt.ticket.replica.store_root_incarnation)
             return error.InitialFkRetirementRootChanged;
@@ -69,24 +74,28 @@ pub const SignedReceipt = struct {
 
     pub fn signHybrid(root: root_signing_identity.State, pq: *const root_signing_identity.PqIdentity, receipt: contract.Receipt) !@This() {
         if (pq.root_incarnation != root.root_incarnation) return error.InitialFkRetirementRootChanged;
-        var result = try sign(root, receipt);
+        var result = try signRoot(root, receipt);
         result.mldsa87 = try detached.Family.fk_ack.sign(pq, &try result.pqMessage(root.public_key, pq.key_id));
         return result;
     }
 
-    pub fn verify(self: *const @This(), registered_public_key: [32]u8) !void {
-        return self.verifyEnrolled(registered_public_key, null);
-    }
-
-    /// The caller selects the verifier from the authoritative physical root
-    /// enrollment. A present countersignature must never be ignored, even
-    /// when observing an ACK that has already committed.
-    pub fn verifyEnrolled(self: *const @This(), registered_public_key: [32]u8, pq_public: ?*const PqPublicKey) !void {
+    fn verifyRoot(self: *const @This(), registered_public_key: [32]u8) !void {
         try self.receipt.validate();
         const bytes = try message(self.receipt);
         root_signing_identity.verify(registered_public_key, &bytes, self.signature) catch
             return error.InvalidInitialFkRetirementSignature;
-        const evidence = (detached.Family.fk_ack.admit(pq_public, &self.mldsa87) catch return error.InvalidInitialFkRetirementSignature) orelse return;
+    }
+
+    /// Only for matching work already acknowledged in both durable indexes.
+    pub fn verifyRetainedClassical(self: *const @This(), registered_public_key: [32]u8) !void {
+        if (self.mldsa87 != null) return error.InvalidInitialFkRetirementSignature;
+        try self.verifyRoot(registered_public_key);
+    }
+
+    pub fn verifyEnrolled(self: *const @This(), registered_public_key: [32]u8, pq_public: ?*const PqPublicKey) !void {
+        const public = pq_public orelse return error.InvalidInitialFkRetirementSignature;
+        try self.verifyRoot(registered_public_key);
+        const evidence = (detached.Family.fk_ack.admit(public, &self.mldsa87) catch return error.InvalidInitialFkRetirementSignature) orelse return error.InvalidInitialFkRetirementSignature;
         evidence.verify(&try self.pqMessage(registered_public_key, evidence.keyId())) catch return error.InvalidInitialFkRetirementSignature;
     }
 };
@@ -121,16 +130,17 @@ test "initial FK retirement ACK signature binds ticket, reporter, and physical r
     const intent: contract.Intent = .{ .ticket = ticket, .phase = .unlinked };
     const receipt = try contract.Receipt.fromUnlinkedIntent(intent, 31);
     var signed = try SignedReceipt.sign(root, receipt);
-    try signed.verify(root.public_key);
+    try signed.verifyRetainedClassical(root.public_key);
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verifyEnrolled(root.public_key, null));
     var wrong_root = root;
     wrong_root.root_incarnation += 1;
     try std.testing.expectError(error.InitialFkRetirementRootChanged, SignedReceipt.sign(wrong_root, receipt));
     signed.receipt.reporter_incarnation += 1;
-    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verify(root.public_key));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verifyRetainedClassical(root.public_key));
     signed.receipt = receipt;
     signed.signature[0] ^= 1;
-    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verify(root.public_key));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, signed.verifyRetainedClassical(root.public_key));
     const other_key = try Ed25519.KeyPair.generateDeterministic(@splat(9));
     const original = try SignedReceipt.sign(root, receipt);
-    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, original.verify(other_key.public_key.toBytes()));
+    try std.testing.expectError(error.InvalidInitialFkRetirementSignature, original.verifyRetainedClassical(other_key.public_key.toBytes()));
 }

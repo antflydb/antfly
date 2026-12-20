@@ -6316,19 +6316,6 @@ test "initial child root receipt requires enrollment current reporter and exact 
     {
         var txn = try store.store.beginWriteTxn();
         defer txn.abort();
-        try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt);
-        var forged = receipt;
-        forged.applied_index += 1;
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, forged));
-        var changed = replica;
-        changed.root_generation += 1;
-        try txn.put(live_key, &try changed.encode());
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
-        changed = replica;
-        changed.group_id += 1;
-        try txn.put(live_key, &try changed.encode());
-        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
-        try txn.delete(live_key);
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
     }
     var pq_arena = std.heap.ArenaAllocator.init(alloc);
@@ -6360,6 +6347,19 @@ test "initial child root receipt requires enrollment current reporter and exact 
         try txn.put(try attest.pqRequiredKey(&policy_buf, group_id), attest.pq_required_marker);
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
         try store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid);
+        var forged = hybrid;
+        forged.applied_index += 1;
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, forged));
+        var changed = replica;
+        changed.root_generation += 1;
+        try txn.put(live_key, &try changed.encode());
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+        changed = replica;
+        changed.group_id += 1;
+        try txn.put(live_key, &try changed.encode());
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
+        try txn.delete(live_key);
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
     }
     current.reporter_incarnation += 1;
     try store.applyStandaloneCommand(group_id, .{ .register_store = current });
@@ -6367,8 +6367,10 @@ test "initial child root receipt requires enrollment current reporter and exact 
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
         try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt));
+        try std.testing.expectError(error.InitialChildRootReceiptChanged, store.requireInitialChildRootReceiptTxn(&txn, group_id, hybrid));
         receipt.root_attestation.?.reporter_incarnation = current.reporter_incarnation;
         receipt.root_attestation = try receipt.root_attestation.?.sign(root, receipt.digest());
+        try receipt.root_attestation.?.countersign(&pq, receipt.digest());
         try store.requireInitialChildRootReceiptTxn(&txn, group_id, receipt);
     }
     // Reporter restart is allowed for the same enrolled physical root, but a
@@ -7633,9 +7635,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 const managed = try store.managedReadVerifierTxn(&txn, group, identity, activation);
                 try std.testing.expectEqualSlices(u8, &public, managed);
             } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedReadVerifierTxn(&txn, group, identity, activation));
-            const retirement = try store.initialFkRetirementAckVerifierTxn(&txn, group, identity);
-            try std.testing.expectEqual(version >= topology_protocol.initial_fk_retirement_pq_version, retirement != null);
-            if (retirement) |key| try std.testing.expectEqualSlices(u8, &public, key);
+            if (ProofPolicy.initial_fk_retirement.active(version)) {
+                const retirement = try store.initialFkRetirementAckVerifierTxn(&txn, group, identity);
+                try std.testing.expectEqualSlices(u8, &public, retirement);
+            } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.initialFkRetirementAckVerifierTxn(&txn, group, identity));
             try std.testing.expect(try store.indexProofVerifierTxn(&txn, group, identity) == null);
         }
         const reporter: index_publication.RaftReporter = .{ .node_id = identity.node_id, .store_id = identity.store_id };
@@ -13662,46 +13665,6 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
     } });
     try recovered.applyStandaloneCommand(group_id, .{ .apply_store_root_enrollment = enrollment_bytes });
     {
-        var txn = try recovered.store.beginWriteTxn();
-        defer txn.abort();
-        try std.testing.expectError(error.InitialFkRetirementReporterChanged, recovered.ackInitialFkRetirementTxn(&txn, group_id, signed));
-    }
-    try recovered.applyStandaloneCommand(group_id, .{ .register_store = .{
-        .store_id = 30,
-        .node_id = 8,
-        .reporter_incarnation = 18,
-        .replica_root_incarnation = 41,
-        .replica_root_public_key = signing_root.public_key,
-        .role = "data",
-    } });
-    {
-        var forged = signed;
-        forged.signature[0] ^= 1;
-        var txn = try recovered.store.beginWriteTxn();
-        defer txn.abort();
-        try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.ackInitialFkRetirementTxn(&txn, group_id, forged));
-    }
-    {
-        const request = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 18, .{
-            .store_id = 30,
-            .root_incarnation = 41,
-            .limit = 1,
-        }, signing_root.seed);
-        const page_json = try recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = request });
-        defer alloc.free(page_json);
-        var page = try std.json.parseFromSlice(fk_initial_retirement_wire.PageResponse, alloc, page_json, .{});
-        defer page.deinit();
-        try page.value.validate(group_id, request.page);
-        try std.testing.expectEqual(@as(usize, 1), page.value.items.len);
-        var changed = request;
-        changed.signature[0] ^= 1;
-        try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = changed }));
-        const old_reporter = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 17, request.page, signing_root.seed);
-        try std.testing.expectError(error.InitialFkRetirementReporterChanged, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = old_reporter }));
-    }
-    {
-        // Capture a classic proposal before the decoder upgrade. Recheck the
-        // same work under active policy even when the proposal raced rollout.
         var proof_arena = std.heap.ArenaAllocator.init(alloc);
         defer proof_arena.deinit();
         const proof_alloc = proof_arena.allocator();
@@ -13714,20 +13677,52 @@ fn testInitialFkHiddenPlacement(comptime quepaxa: bool) !void {
         try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
         try recovered.applyStandaloneCommand(group_id, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(proof_alloc, try upgrade.toDomain(), .{}) });
         const request = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 18, .{ .store_id = 30, .root_incarnation = 41, .limit = 1 }, signing_root.seed);
-        const legacy = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request });
-        try std.testing.expect(std.mem.indexOf(u8, legacy, "ack_pq_key_id") == null);
         const classic: fk_initial_retirement_wire.AckRequest = .{ .signed = signed };
-        _ = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = classic });
         const hybrid: fk_initial_retirement_wire.AckRequest = .{ .signed = try fk_initial_retirement_auth.SignedReceipt.signHybrid(signing_root, &pq, receipt) };
-        try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = hybrid }));
-        activation.version = ProofPolicy.initial_fk_retirement.version();
-        try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
-        try std.testing.expectError(error.Forbidden, recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request }));
         var signed_page = request;
         try signed_page.countersign(group_id, &pq);
+        // Enrollment alone cannot authorize discovery before the retirement decoder is active.
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = signed_page }));
+        activation.version = ProofPolicy.initial_fk_retirement.version();
+        try recovered.applyStandaloneCommand(group_id, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(proof_alloc, activation, .{}) });
+        {
+            var txn = try recovered.store.beginWriteTxn();
+            defer txn.abort();
+            try std.testing.expectError(error.InitialFkRetirementReporterChanged, recovered.ackInitialFkRetirementTxn(&txn, group_id, hybrid.signed));
+        }
+        try recovered.applyStandaloneCommand(group_id, .{ .register_store = .{
+            .store_id = 30,
+            .node_id = 8,
+            .reporter_incarnation = 18,
+            .replica_root_incarnation = 41,
+            .replica_root_public_key = signing_root.public_key,
+            .role = "data",
+        } });
+        {
+            var forged = hybrid.signed;
+            forged.signature[0] ^= 1;
+            var txn = try recovered.store.beginWriteTxn();
+            defer txn.abort();
+            try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.ackInitialFkRetirementTxn(&txn, group_id, forged));
+        }
+        try std.testing.expectError(error.Forbidden, recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = request }));
         const active = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .authorized_page = signed_page });
         const page = try std.json.parseFromSliceLeaky(fk_initial_retirement_wire.PageResponse, proof_alloc, active, .{});
         try std.testing.expectEqualDeep(pq.key_id, page.ack_pq_key_id.?);
+        try page.validate(group_id, request.page);
+        try std.testing.expectEqual(@as(usize, 1), page.items.len);
+        try std.testing.expectEqualDeep(ticket, page.items[0]);
+        var changed = signed_page;
+        changed.signature[0] ^= 1;
+        try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = changed }));
+        changed = signed_page;
+        changed.mldsa87.?[0] ^= 1;
+        try std.testing.expectError(error.Forbidden, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = changed }));
+        var old_reporter = try fk_initial_retirement_wire.SignedPageRequest.sign(enrollment.identity, 17, request.page, signing_root.seed);
+        try old_reporter.countersign(group_id, &pq);
+        try std.testing.expectError(error.InitialFkRetirementReporterChanged, recovered.storeRootControlJson(alloc, group_id, .{ .authorized_page = old_reporter }));
+
+        // Committed apply must independently reject a classical proposal.
         try recovered.applyStandaloneCommand(group_id, .{ .ack_initial_fk_retirement = try std.json.Stringify.valueAlloc(proof_alloc, classic, .{}) });
         try std.testing.expectError(error.InvalidInitialFkRetirementSignature, recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = classic }));
         _ = try recovered.storeRootControlJson(proof_alloc, group_id, .{ .preflight_ack = hybrid });
@@ -25852,12 +25847,15 @@ pub const ApplyStore = struct {
                 const ack_verifier = try self.initialFkRetirementAckVerifierTxn(&txn, group_id, identity);
                 const request = control.authorized_page;
                 try request.verifyEnrolled(group_id, ack_verifier);
+                // The verifier borrows the transaction read buffer. Capture its
+                // fingerprint before looking up the current reporter.
+                const pin = StoreRootSigning.pqKeyId(ack_verifier);
                 const current = (try self.loadStoreHeaderTxn(&txn, group_id, identity.store_id)) orelse return error.InitialFkRetirementReporterChanged;
                 defer metadata_table_manager.freeStore(self.alloc, current);
                 if (!current.live or current.node_id != identity.node_id or current.reporter_incarnation != request.reporter_incarnation or
                     current.replica_root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &current.replica_root_public_key, &identity.public_key))
                     return error.InitialFkRetirementReporterChanged;
-                return self.fkInitialRetirementTicketPageTxn(alloc, &txn, group_id, request.page, if (ack_verifier) |public| StoreRootSigning.pqKeyId(public) else null);
+                return self.fkInitialRetirementTicketPageTxn(alloc, &txn, group_id, request.page, pin);
             },
         }
     }
@@ -31192,8 +31190,10 @@ pub const ApplyStore = struct {
 
     /// Page negotiation and final apply use the same enrollment and durable
     /// decoder floor. A stale page can never relax the decision at commit.
-    fn initialFkRetirementAckVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
-        return self.negotiatedRootVerifierTxn(txn, group, identity, .initial_fk_retirement);
+    fn initialFkRetirementAckVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !*const StoreRootSigning.PqPublicKey {
+        _ = try self.requireTopologyActivationTxn(txn, group, ProofPolicy.initial_fk_retirement.version());
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+        return (try enrolledKeyRowTxn(txn, group, enrolled)) orelse error.StoreRootEnrollmentChanged;
     }
 
     fn applyInitialFkRetirementAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !void {
@@ -31333,13 +31333,19 @@ pub const ApplyStore = struct {
         const current_node = (try self.loadNodeRecordTxn(txn, metadata_group_id, ticket.replica.node_id)) orelse
             return error.InitialFkRetirementReporterChanged;
         defer metadata_table_manager.freeNode(self.alloc, current_node);
-        const ack_verifier = try self.initialFkRetirementAckVerifierTxn(txn, metadata_group_id, .{
+        const identity: store_root_enrollment.Identity = .{
             .metadata_incarnation = cluster_incarnation,
             .node_id = current_store.node_id,
             .store_id = current_store.store_id,
             .root_incarnation = current_store.replica_root_incarnation,
             .public_key = current_store.replica_root_public_key,
-        });
+        };
+        // A historical observation cannot advance either work index. Fresh
+        // ACKs and all countersigned observations require the active verifier.
+        const ack_verifier = if (group_work.acked and store_work.acked and signed.mldsa87 == null)
+            try self.negotiatedRootVerifierTxn(txn, metadata_group_id, identity, .initial_fk_retirement)
+        else
+            try self.initialFkRetirementAckVerifierTxn(txn, metadata_group_id, identity);
         const disposition = try fk_initial_retirement_ack.validate(
             signed,
             cluster_incarnation,
@@ -31425,7 +31431,7 @@ pub const ApplyStore = struct {
         try publication.value.validateState(self.alloc);
         var work = (try publication.value.nextWork()) orelse return error.InvalidGenerationPublication;
         if (publication.value.plan.retirement_scope == .hosted_store and work.target == .child and work.target.child.action != .cancel)
-            work.request_mldsa87 = try self.initialChildMldsa87RequiredTxn(&txn, group_id);
+            work.request_mldsa87 = true;
         return std.json.Stringify.valueAlloc(alloc, work, .{});
     }
 
@@ -31587,7 +31593,7 @@ pub const ApplyStore = struct {
             proof.reporter_incarnation != initialized.reporter_incarnation or signed_boot.generation != initialized.boot_generation or
             !std.mem.eql(u8, &signed_boot.instance, &initialized.binding.native_instance)) return error.InvalidGenerationPublication;
         const verifier = try self.negotiatedRootVerifierTxn(txn, group, proof.identity, ProofPolicy.native_initial_child);
-        try contract.verifyNativePq(receipt, verifier);
+        try contract.verifyNativePq(receipt, verifier orelse return error.InvalidGenerationPublication);
     }
 
     fn requireInitialChildRootReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, receipt: @import("../../api/relational_fk_generation_publication.zig").InitialChildReceipt) !void {
@@ -31596,16 +31602,13 @@ pub const ApplyStore = struct {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
             else => return err,
         }) orelse return error.InitialChildRootReceiptChanged;
-        const verifier = self.groupProofVerifierTxn(txn, group_id, .initial_child, enrolled, proof.mldsa87 != null, error.InitialChildRootReceiptChanged) catch |err| switch (err) {
+        if (proof.mldsa87 == null) return error.InitialChildRootReceiptChanged;
+        const verifier = self.groupProofVerifierTxn(txn, group_id, .initial_child, enrolled, true, error.InitialChildRootReceiptChanged) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
             else => return err,
         };
-        if (proof.mldsa87 != null) {
-            proof.verifyPq(verifier orelse return error.InitialChildRootReceiptChanged, receipt.digest()) catch
-                return error.InitialChildRootReceiptChanged;
-        } else {
-            proof.verify(receipt.digest()) catch return error.InitialChildRootReceiptChanged;
-        }
+        proof.verifyPq(verifier orelse return error.InitialChildRootReceiptChanged, receipt.digest()) catch
+            return error.InitialChildRootReceiptChanged;
         const current = (try self.loadStoreHeaderTxn(txn, group_id, proof.identity.store_id)) orelse return error.InitialChildRootReceiptChanged;
         defer metadata_table_manager.freeStore(self.alloc, current);
         if (!current.live or current.node_id != proof.identity.node_id or current.reporter_incarnation != proof.reporter_incarnation or
@@ -31887,7 +31890,7 @@ pub const ApplyStore = struct {
                     try self.requireHiddenFkReceiptTxn(a, txn, group_id, previous, receipt);
                 } else if (previous.plan.retirement_scope == .hosted_store and receipt.action != .cancel) {
                     try self.requireInitialChildRootReceiptTxn(txn, group_id, receipt);
-                } else if (hybrid_child) return error.InitialChildRootReceiptChanged;
+                } else if (receipt.root_attestation != null) return error.InitialChildRootReceiptChanged;
             }
             if (command.parent_receipt) |receipt| try self.requireNativeFkPlanReceiptTxn(txn, group_id, previous.plan, receipt);
             publication = if (command.action == .partition_reconcile) reconcile: {
@@ -34811,7 +34814,7 @@ pub const ApplyStore = struct {
             !std.mem.eql(u8, &proof.authority.native, &current.binding_digest) or
             !std.mem.eql(u8, &try proof.identity.digest(), &try current.identity.digest())) return error.InvalidGenerationPublication;
         const verifier = try self.negotiatedRootVerifierTxn(txn, group, proof.identity, contract.NativeProof.hybrid_policy.?);
-        try contract.verifyNativePq(receipt, verifier);
+        try contract.verifyNativePq(receipt, verifier orelse return error.InvalidGenerationPublication);
     }
 
     fn requireNativeFkPlanReceiptTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, plan: anytype, receipt: anytype) !void {

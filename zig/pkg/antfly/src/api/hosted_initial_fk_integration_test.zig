@@ -73,14 +73,6 @@ fn awaitBatch(alloc: std.mem.Allocator, io: std.Io, transport: http.RequestExecu
 }
 
 test "mounted initial MATCH PARTIAL publication enforces constraints across restart" {
-    try qualifyMountedInitialChild(false);
-}
-
-test "mounted initial MATCH PARTIAL publication enforces constraints across restart with ML-DSA-87" {
-    try qualifyMountedInitialChild(true);
-}
-
-fn qualifyMountedInitialChild(require_mldsa87: bool) !void {
     const alloc = std.testing.allocator;
     const process_alloc = platform.allocator.processAllocator(alloc);
     const internal_secret = "hosted-fk-internal-service-secret-v1";
@@ -117,7 +109,6 @@ fn qualifyMountedInitialChild(require_mldsa87: bool) !void {
             .internal_service_secret = internal_secret,
             .internal_service_issuer = issuer,
             .internal_service_auth_capability = "v1; mode=enforce",
-            .require_initial_child_mldsa87 = require_mldsa87,
         },
     });
     defer metadata.deinit();
@@ -212,7 +203,7 @@ fn qualifyMountedInitialChild(require_mldsa87: bool) !void {
     };
     defer enrolled_identity.deinit();
     try std.testing.expectEqual(proof.identity, try enrolled_identity.value.toDomain());
-    if (require_mldsa87) {
+    {
         var pq = try signing.preparePqIdentity(alloc, io, data_root);
         defer std.crypto.secureZero(u8, &pq.seed);
         const pq_body = try @import("store_root_enrollment_http.zig").encodePqEnrollmentAlloc(alloc, proof.identity, signing_root, pq);
@@ -352,7 +343,7 @@ fn qualifyMountedInitialChild(require_mldsa87: bool) !void {
                 try std.testing.expectEqual(@as(usize, 1), status.value.parent_activated.len);
                 try std.testing.expectEqual(@as(usize, 1), status.value.parent_acknowledged.len);
                 try std.testing.expectEqual(@as(usize, 1), status.value.child_released.len);
-                if (require_mldsa87) {
+                {
                     const store = metadata.server.svc.projectedStore() orelse return error.MissingMetadataStore;
                     const activation = (try store.topologyActivation(2193)) orelse return error.TableTopologyProtocolUpgradeRequired;
                     try std.testing.expect(activation.version >= @import("../metadata/topology_protocol.zig").initial_child_mldsa87_version);

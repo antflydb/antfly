@@ -102,46 +102,36 @@ pub const RecoveryCursor = struct {
     }
 };
 
-/// Only the active metadata policy selects a signer. Staging a key locally
-/// does not change the wire format, and recovery must never generate a key.
-pub fn loadAckSigner(alloc: std.mem.Allocator, io: std.Io, root_dir: []const u8, root: u128, pin: ?[32]u8) !?signing.PqIdentity {
-    const expected = pin orelse return null;
-    var signer = (try signing.loadPqIdentity(alloc, io, root_dir, root)) orelse return error.InitialFkRetirementSigningKeyUnavailable;
-    errdefer std.crypto.secureZero(u8, &signer.seed);
-    if (!std.meta.eql(signer.key_id, expected)) return error.StoreRootEnrollmentChanged;
-    return signer;
-}
-
-/// Only the serialized retirement round touches this pin. The catalog can
-/// activate retirement independently of other store-root proof families.
+/// The serialized retirement round keeps the last authenticated pin. A
+/// prepared signer must match both that pin and the current catalog response
+/// before any local work, including recovery of an interrupted unlink.
 pub const PageAuth = struct {
     pin: ?[32]u8 = null,
 
-    pub fn fetch(self: *@This(), a: std.mem.Allocator, io: std.Io, root_dir: []const u8, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest, signer: *?signing.PqIdentity) !std.json.Parsed(wire.PageResponse) {
-        if (self.pin == null) {
-            if (read(a, group, source, context, request)) |page| {
-                // The active verifier must authorize both discovery and the
-                // subsequent ACK. Never act on an unbound pin advertisement.
-                if (page.value.ack_pq_key_id == null) return page;
-                page.deinit();
-            } else |err| {
-                if (err != error.Forbidden) return err;
-            }
+    pub const AuthorizedPage = struct {
+        page: std.json.Parsed(wire.PageResponse),
+        signer: signing.PqIdentity,
+
+        pub fn deinit(self: *@This()) void {
+            std.crypto.secureZero(u8, &self.signer.seed);
+            self.page.deinit();
         }
+    };
+
+    pub fn fetch(self: *@This(), a: std.mem.Allocator, io: std.Io, root_dir: []const u8, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest) !AuthorizedPage {
         try context.ensureActive();
-        const root = request.identity.root_incarnation;
-        signer.* = if (self.pin != null)
-            try loadAckSigner(a, io, root_dir, root, self.pin)
-        else
-            (try signing.loadPqIdentity(a, io, root_dir, root)) orelse return error.InitialFkRetirementSigningKeyUnavailable;
-        const pq = &signer.*.?;
+        var pq = (try signing.loadPqIdentity(a, io, root_dir, request.identity.root_incarnation)) orelse return error.InitialFkRetirementSigningKeyUnavailable;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        if (self.pin) |expected| if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
         var signed = request;
-        try signed.countersign(group, pq);
+        try signed.countersign(group, &pq);
+        try context.ensureActive();
         const page = try read(a, group, source, context, signed);
         errdefer page.deinit();
-        if (!std.meta.eql(page.value.ack_pq_key_id, @as(?[32]u8, pq.key_id))) return error.StoreRootEnrollmentChanged;
-        self.pin = pq.key_id;
-        return page;
+        const pin = page.value.ack_pq_key_id orelse return error.StoreRootEnrollmentChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, pin, pq.key_id)) return error.StoreRootEnrollmentChanged;
+        self.pin = pin;
+        return .{ .page = page, .signer = pq };
     }
 
     fn read(a: std.mem.Allocator, group: u64, source: anytype, context: RequestContext, request: wire.SignedPageRequest) !std.json.Parsed(wire.PageResponse) {
@@ -163,7 +153,7 @@ pub const Worker = struct {
     reporter_incarnation: u64,
     metadata_incarnation: [32]u8,
     root: signing.State,
-    ack_signer: ?*const signing.PqIdentity = null,
+    ack_signer: *const signing.PqIdentity,
     callbacks: Callbacks,
     continue_work: ?struct { ptr: *anyopaque, check: *const fn (*anyopaque) bool } = null,
     recovery_cursor: ?*RecoveryCursor = null,
@@ -178,7 +168,8 @@ pub const Worker = struct {
     pub fn process(self: *Worker, ticket: Ticket) !void {
         if (!self.canContinue()) return error.InitialFkRetirementSliceExpired;
         try ticket.validate();
-        if (ticket.replica.node_id != self.node_id or ticket.replica.store_id != self.store_id or
+        if (self.ack_signer.root_incarnation != self.root.root_incarnation or
+            ticket.replica.node_id != self.node_id or ticket.replica.store_id != self.store_id or
             ticket.replica.store_root_incarnation != self.root.root_incarnation or self.reporter_incarnation == 0 or
             !std.mem.eql(u8, &ticket.metadata_incarnation, &self.metadata_incarnation))
             return error.InitialFkRetirementRootChanged;
@@ -218,10 +209,7 @@ pub const Worker = struct {
         acquired = false;
         if (!self.canContinue()) return error.InitialFkRetirementSliceExpired;
         const receipt = try contract.Receipt.fromUnlinkedIntent(intent.?, self.reporter_incarnation);
-        const signed = if (self.ack_signer) |pq|
-            try auth.SignedReceipt.signHybrid(self.root, pq, receipt)
-        else
-            try auth.SignedReceipt.sign(self.root, receipt);
+        const signed = try auth.SignedReceipt.signHybrid(self.root, self.ack_signer, receipt);
         try self.callbacks.acknowledge(self.callbacks.ptr, signed);
         try self.hit(.acknowledged);
         // O(1) proof lookup when enumerating actual trash. Publish this before
@@ -655,7 +643,8 @@ const TestOwner = struct {
     held: bool = false,
     ack_count: usize = 0,
     last_reporter: u64 = 0,
-    ack_verifier: ?*const signing.PqPublicKey = null,
+    ack_verifier: signing.PqPublicKey = undefined,
+    signer: signing.PqIdentity = undefined,
     fail_at: ?FaultPoint = null,
 
     fn acquire(ptr: *anyopaque, _: Ticket) !void {
@@ -697,7 +686,7 @@ const TestOwner = struct {
         const self: *@This() = @ptrCast(@alignCast(ptr));
         try std.testing.expect(!self.held);
         try std.testing.expect(!self.catalog_present or self.root_generation != signed.receipt.ticket.replica.root_generation);
-        try signed.verifyEnrolled(self.worker.root.public_key, self.ack_verifier);
+        try signed.verifyEnrolled(self.worker.root.public_key, &self.ack_verifier);
         self.ack_count += 1;
         self.last_reporter = signed.receipt.reporter_incarnation;
     }
@@ -757,6 +746,8 @@ fn testWritePublication(worker: *Worker, phase: publication.Phase) !void {
 
 fn testWorker(alloc: std.mem.Allocator, io: std.Io, root: []const u8, owner: *TestOwner) !Worker {
     const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(7));
+    owner.ack_verifier = (try signing.MLDSA87.KeyPair.generateDeterministic(@splat(17))).public_key.toBytes();
+    owner.signer = .{ .root_incarnation = 19, .seed = @splat(17), .key_id = signing.pqKeyId(&owner.ack_verifier) };
     return .{
         .alloc = alloc,
         .io = io,
@@ -766,28 +757,13 @@ fn testWorker(alloc: std.mem.Allocator, io: std.Io, root: []const u8, owner: *Te
         .reporter_incarnation = 31,
         .metadata_incarnation = testTicket().metadata_incarnation,
         .root = .{ .root_incarnation = 19, .seed = @splat(7), .public_key = pair.public_key.toBytes() },
+        .ack_signer = &owner.signer,
         .callbacks = .{ .ptr = owner, .acquire = TestOwner.acquire, .release = TestOwner.release, .observe = TestOwner.observe, .quiesce = TestOwner.quiesce, .remove_catalog_exact = TestOwner.remove, .acknowledge = TestOwner.ack },
         .fault = .{ .ptr = owner, .hit = TestOwner.fault },
     };
 }
 
-test "FK retirement worker selects only the negotiated staged ACK signer" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    defer alloc.free(root);
-    const identity = try signing.loadOrCreate(alloc, io, root);
-    try std.testing.expectError(error.InitialFkRetirementSigningKeyUnavailable, loadAckSigner(alloc, io, root, identity.root_incarnation, @splat(2)));
-    const staged = try signing.preparePqIdentity(alloc, io, root);
-    try std.testing.expect(try loadAckSigner(alloc, io, root, identity.root_incarnation, null) == null);
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, loadAckSigner(alloc, io, root, identity.root_incarnation, @splat(2)));
-    const selected = (try loadAckSigner(alloc, io, root, identity.root_incarnation, staged.key_id)).?;
-    try std.testing.expectEqualDeep(staged, selected);
-}
-
-test "FK retirement worker negotiates the discovery signer and never downgrades" {
+test "FK retirement worker authenticates the first discovery and never downgrades" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -816,27 +792,30 @@ test "FK retirement worker negotiates the discovery signer and never downgrades"
     };
     var source: Source = .{};
     var state: PageAuth = .{};
-    var signer: ?signing.PqIdentity = null;
-    defer if (signer) |*pq| std.crypto.secureZero(u8, &pq.seed);
+    try std.testing.expectError(error.InitialFkRetirementSigningKeyUnavailable, state.fetch(a, io, path, 1, &source, .{}, request));
+    try std.testing.expectEqual(0, source.calls);
     const staged = try signing.preparePqIdentity(a, io, path);
     const public = (try signing.MLDSA87.KeyPair.generateDeterministic(staged.seed)).public_key.toBytes();
-    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
-    try std.testing.expect(signer == null);
+    try std.testing.expectError(error.Forbidden, state.fetch(a, io, path, 1, &source, .{}, request));
     try std.testing.expectEqual(1, source.calls);
     source.verifier = &public;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request));
+    try std.testing.expect(state.pin == null);
     source.reply_pin = staged.key_id;
-    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
-    try std.testing.expectEqual(3, source.calls);
-    try std.testing.expectEqualDeep(staged, signer.?);
-    (try state.fetch(a, io, path, 1, &source, .{}, request, &signer)).deinit();
-    try std.testing.expectEqual(4, source.calls);
+    var authorized = try state.fetch(a, io, path, 1, &source, .{}, request);
+    try std.testing.expectEqualDeep(staged, authorized.signer);
+    authorized.deinit();
+    try std.testing.expect(std.mem.allEqual(u8, &authorized.signer.seed, 0));
     source.reply_pin = @splat(9);
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request));
     source.reply_pin = null;
-    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request));
     source.verifier = null;
-    try std.testing.expectError(error.Forbidden, state.fetch(a, io, path, 1, &source, .{}, request, &signer));
-    try std.testing.expectEqual(7, source.calls);
+    try std.testing.expectError(error.Forbidden, state.fetch(a, io, path, 1, &source, .{}, request));
+    try std.testing.expectEqualDeep(staged.key_id, state.pin.?);
+    state.pin = @splat(9);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, state.fetch(a, io, path, 1, &source, .{}, request));
+    try std.testing.expectEqual(6, source.calls);
 }
 
 test "FK retirement worker recovers every durable unlink and ACK crash boundary" {
@@ -861,12 +840,6 @@ test "FK retirement worker recovers every durable unlink and ACK crash boundary"
         // Restart retains only the durable journal/trash and physical catalog;
         // the reporter's process incarnation changes, root signing key does not.
         owner.fail_at = null;
-        // Metadata activated hybrid ACKs while this process was down.
-        const seed: [32]u8 = @splat(17);
-        const public = (try signing.MLDSA87.KeyPair.generateDeterministic(seed)).public_key.toBytes();
-        const signer: signing.PqIdentity = .{ .root_incarnation = worker.root.root_incarnation, .seed = seed, .key_id = signing.pqKeyId(&public) };
-        worker.ack_signer = &signer;
-        owner.ack_verifier = &public;
         worker.reporter_incarnation += 1;
         try std.testing.expectEqual(@as(usize, 1), try worker.recover(8));
         try std.testing.expectEqual(@as(u64, 32), owner.last_reporter);
@@ -898,6 +871,10 @@ test "FK retirement worker refuses replaced roots hidden publication and missing
     try testWritePublication(&worker, .hidden);
     try std.testing.expectError(error.InitialChildPublicationChanged, worker.process(testTicket()));
     try testWritePublication(&worker, .canceled);
+    owner.signer.root_incarnation += 1;
+    try std.testing.expectError(error.InitialFkRetirementRootChanged, worker.process(testTicket()));
+    try std.testing.expect(owner.catalog_present and !owner.held);
+    owner.signer.root_incarnation -= 1;
     owner.root_generation += 1;
     try std.testing.expectError(error.InitialFkRetirementWorkChanged, worker.process(testTicket()));
     owner.root_generation -= 1;
