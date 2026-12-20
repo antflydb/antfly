@@ -156,6 +156,9 @@ func (c *AntflyClient) replaceTenantGrant(ctx context.Context, key string, versi
 	if err != nil {
 		return 0, err
 	}
+	if result != nil && result.Status == "aborted" && result.Conflict != nil && result.Conflict.Kind == TransactionConflictVersionConflict {
+		return 0, ErrTenantGrantConflict
+	}
 	if result == nil || result.Status != "committed" || result.Conflict != nil {
 		return 0, errors.New("grant rotation not confirmed")
 	}

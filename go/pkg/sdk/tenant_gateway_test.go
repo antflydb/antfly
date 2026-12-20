@@ -21,13 +21,15 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
 )
 
 func TestTenantGatewayScope(t *testing.T) {
@@ -54,9 +56,20 @@ func TestTenantGatewayScope(t *testing.T) {
 		{id, 0, []string{"a"}, "", 0}, {id, 1, []string{"a"}, "a", 0}, {id, 1, []string{"a"}, "b", 3},
 		{id, math.MaxUint64, []string{"a"}, "", 0}, {TenantGatewayIdentity{"a:b", "c", "d"}, 1, []string{"a"}, "", 0},
 	} {
-		if _, err := bad.Sign(key, time.Minute); err == nil {
+		if _, err := bad.Sign(key, time.Minute); err == nil || bad.Validate(time.Minute) == nil {
 			t.Fatal("accepted invalid assertion", bad)
 		}
+	}
+	if err := a.Validate(time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	wide := a
+	wide.ReadTables = []string{"orders"}
+	for i := 0; i < 12; i++ {
+		wide.ReadTables = append(wide.ReadTables, strings.Repeat("a", 240)+string(rune('a'+i)))
+	}
+	if _, err := wide.Sign(key, time.Minute); err == nil || wide.Validate(time.Minute) == nil {
+		t.Fatal("accepted an assertion too large for the wire")
 	}
 	if _, err := a.Sign(key, 301*time.Second); err == nil {
 		t.Fatal("accepted overlong assertion")
@@ -108,8 +121,8 @@ func TestTenantGatewayNative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.SetTenantGatewayGrant(ctx, id, 0, grant); err == nil {
-		t.Fatal("duplicate create succeeded")
+	if _, err := admin.SetTenantGatewayGrant(ctx, id, 0, grant); !errors.Is(err, ErrTenantGrantConflict) {
+		t.Fatal("expected duplicate create conflict", err)
 	}
 	if _, err := admin.SetTenantGatewayGrant(ctx, id, v, grant); !errors.Is(err, ErrTenantGrantConflict) {
 		t.Fatal("revision reused", err)
@@ -160,4 +173,27 @@ func TestTenantGatewayNative(t *testing.T) {
 	}
 	check(reader, false)
 	check(issue("t0", 4), true)
+}
+
+func TestTenantGatewayVersionConflict(t *testing.T) {
+	id := TenantGatewayIdentity{Issuer: "example", Subject: "user", TenantID: "a"}
+	for _, tc := range []struct {
+		response string
+		conflict bool
+	}{
+		{`{"status":"aborted","conflict":{"kind":"version_conflict"}}`, true},
+		{`{"status":"aborted","conflict":{"kind":"topology_changed"}}`, false},
+		{`{"status":"aborted"}`, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(tc.response))
+		}))
+		c := tenantFixtureClient(t, server.URL, "operator", "fixture")
+		_, err := c.RevokeTenantGatewayGrant(t.Context(), id, 0, 2, 1)
+		server.Close()
+		if err == nil || errors.Is(err, ErrTenantGrantConflict) != tc.conflict {
+			t.Fatalf("response %s: %v", tc.response, err)
+		}
+	}
 }

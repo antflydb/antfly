@@ -44,6 +44,11 @@ increase, even across reactivation. Each new base grant starts without
 publication privileges. Issue any evidence ACL separately using the staged
 knowledge APIs. Keep raw source material private.
 
+Use TenantGatewayAssertion.Validate with the intended lifetime before
+queuing a grant. It checks the same scope and 4 KiB transport bound as
+Sign without needing a signing key. A definite version conflict returns
+ErrTenantGrantConflict. Re-read after an uncertain commit.
+
 TenantGatewayAssertion.Sign accepts exact readable tables, a positive
 revision and a lifetime of one second to five minutes. It signs a user
 assertion for the antfly:tenant audience. The returned value goes in

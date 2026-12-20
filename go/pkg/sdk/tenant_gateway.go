@@ -112,10 +112,30 @@ type TenantGatewayAssertion struct {
 // Sign produces a v1 trusted-principal header value. Only use in a trusted
 // issuer, after resolving current membership and intersecting table rights.
 func (a TenantGatewayAssertion) Sign(secret []byte, ttl time.Duration) (string, error) {
+	if len(secret) < 32 {
+		return "", errors.New("tenant signing secret must contain at least 32 bytes")
+	}
+	input, err := a.signingInput(ttl)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(input))
+	return input + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
+}
+
+// Validate checks the exact scope, lifetime and encoded transport size without
+// a signing key. A control plane can reject unusable grants before publication.
+func (a TenantGatewayAssertion) Validate(ttl time.Duration) error {
+	_, err := a.signingInput(ttl)
+	return err
+}
+
+func (a TenantGatewayAssertion) signingInput(ttl time.Duration) (string, error) {
 	if _, err := a.Principal(); err != nil {
 		return "", err
 	}
-	if len(secret) < 32 || ttl < time.Second || ttl > 5*time.Minute || a.Revision == 0 || a.Revision > math.MaxInt64 || len(a.ReadTables) == 0 || len(a.ReadTables) > 128 {
+	if ttl < time.Second || ttl > 5*time.Minute || a.Revision == 0 || a.Revision > math.MaxInt64 || len(a.ReadTables) == 0 || len(a.ReadTables) > 128 {
 		return "", errors.New("invalid tenant assertion scope or lifetime")
 	}
 	ops := make(map[string][]string, len(a.ReadTables))
@@ -144,16 +164,15 @@ func (a TenantGatewayAssertion) Sign(secret []byte, ttl time.Duration) (string, 
 	}
 	encode := base64.RawURLEncoding.EncodeToString
 	input := encode([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + encode(body)
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(input))
-	token := input + "." + encode(mac.Sum(nil))
-	if len(token) > 4096 {
+	if len(input)+1+base64.RawURLEncoding.EncodedLen(sha256.Size) > 4096 {
 		return "", errors.New("tenant assertion exceeds gateway transport limit")
 	}
-	return token, nil
+	return input, nil
 }
 
 var ErrTenantGrantNotFound = errors.New("tenant grant not found")
+
+// ErrTenantGrantConflict indicates a stale revision or a failed version check.
 var ErrTenantGrantConflict = errors.New("tenant grant revision or version conflict")
 
 // TenantGatewayGrant controls the base credential only. Stage knowledge and
