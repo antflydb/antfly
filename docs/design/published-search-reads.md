@@ -15,7 +15,7 @@ Keep the existing statement transaction as the single owner of readers.
 |---|---|---|
 | No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
 | No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Resolve the separate uncertain seed write, sustained replacement and release-branch timeout. |
-| Bounded readers with writer progress | Eleven commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
+| Bounded readers with writer progress | Seventeen commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -56,8 +56,8 @@ and the actual leader path. Keep the gate open until both pass.
 |---|---|---|
 | Activation and recovery | Durable freeze roster, participant recovery, ordered backup controls and automatic catalog selection implemented on main. | Cursor wrap, owner replacement and restore passed focused checks. Legacy discovery passed restart tests. Independent follower redispatch passed the acknowledgment suite. Verify automatic migration, delayed backup rejection and replacement before default activation. |
 | Query coverage | Routed graph and ranked readers share the owner fence. Ordered primary membership, Boolean complements, vote thresholds and multi-text hybrid backgrounds await qualification. Per-list scopes and named bindings are implemented. Owner checks for seeds, intermediate vertices and edge producers passed traversal tests. See the separate join criteria below. | Compile and test owner RPC, mixed local and remote traversal, revocation, stale graph coverage, hybrid backgrounds and Lake replacement. |
-| Native joins | Main captures ranked and document inputs under overlapping owner fences. Nested edges reuse table readers. Forced equality shuffle carries statement rows to transient workers. | Both replicated workloads and all three existing join tests passed before and after #2191. Failed capture cleanup passed the owner cohort suite. Signed policy changes during execution still need a separate test. |
-| Availability | Preserve acknowledged pre-execution Backpressured and stale ranked acquisition fences across RPC. Release the failed pin before bounded reacquisition. | Repeat all split cases with zero failed post-publication reads. Never replay a delivered page or a mutation. |
+| Native joins | Main captures ranked and document inputs under overlapping owner fences. Nested edges reuse table readers. Forced equality shuffle carries statement rows to transient workers. | Both replicated workloads and all three existing join tests passed before and after #2191. Failed capture cleanup passed the owner cohort suite. Authenticated right-table withdrawal passed between requests and during delivery. Repeat policy publication changes separately. |
+| Availability | Preserve acknowledged pre-execution Backpressured and stale ranked acquisition fences across RPC. Release the failed pin before bounded reacquisition. | All ten split cases passed in the combined run. Recheck the uncertain BEGIN under repeated enrollment. Never replay a delivered page or a mutation. |
 | Lifetime | Repository deadlines and lock cancellation implemented. Renewal uses request-local deadlines and sticky loss. Page and retired-file pressure now feed admission. Verify physical accounting. | Prove reclamation, stable budgets, and progress under slow and canceled requests. |
 | Public semantics | Logical minimum and retained-reader paths exist. Audit remaining engine coverage and expiration. | Cross-table token rejection, current authorization and accurate coverage and freshness at delivery. |
 | Release | Normal builds still disable activation. | Complete main, then backport, independently qualify v0.3.x and cut the RC. |
@@ -231,6 +231,19 @@ Run `zig build statement-admission-test -Dstrip=true -j1` (28 passed).
 The compiled boundary now round trips capacity denial as status 1164.
 Both `antfly-api-pk-restore-error-identity-test` cases passed. The integrated
 pressure-and-recovery result follows below.
+
+**Main at 437349434d, December 19.** The executable includes all code
+through 806ba140ec. One serial stripped build passed 86 steps and the
+cluster pressure case passed again in 31.31 s. The 28-case run passed in
+835.16 s, including all split and replacement cases. The new in-flight
+grant test ran separately and passed in 22.41 s. The #2164 run observed
+207 materialized and 13 exact reads, with zero incorrect histograms,
+mixed versions or failed reads. During 120 rotations over 120,000 rows,
+17 commits overlapped one scan and 144 of 144 decisions retired.
+Materialized p99 was 2.365 s and write p99 was 956 ms. The slowest of
+13 scans took 11.515 s. These samples establish progress, not a latency
+bound. Keep the intermittent seed failure open until its admission
+stage is established. Full main qualification and release remain open.
 
 **Merged main at 524761ca59, December 19.** The migration build includes
 origin/main through a87b2b452f. All 28 cluster cases passed in 880.58 s.
