@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise native signed restore using local distribution artifacts, without publishing."""
+"""Exercise encrypted backup and signed restore using local distribution artifacts."""
 
 import argparse
 import json
@@ -154,13 +154,16 @@ def build_rust(root: Path, output: Path):
 def verify_replays(report):
     cases, timings = local.verify_results(report, MATRIX)
     (case,) = ET.parse(report).iter("testcase")
-    observed = [
-        p.get("value")
-        for p in case.findall("./properties/property")
-        if p.get("name") == "packaged_restore_client"
-    ]
-    if set(observed) != CLIENTS or len(observed) != len(CLIENTS):
-        raise ValueError(f"incomplete or repeated packaged restore clients: {observed}")
+    for action in ("restore", "backup"):
+        observed = [
+            p.get("value")
+            for p in case.findall("./properties/property")
+            if p.get("name") == f"packaged_{action}_client"
+        ]
+        if set(observed) != CLIENTS or len(observed) != len(CLIENTS):
+            raise ValueError(
+                f"incomplete or repeated packaged {action} clients: {observed}"
+            )
     return cases, timings
 
 
@@ -221,6 +224,7 @@ def qualify(binary, library):
                 timings,
             ),
             "clients": sorted(CLIENTS),
+            "operations": ["portable-encrypted-backup", "signed-restore-replay"],
         }
 
 

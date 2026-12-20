@@ -2204,9 +2204,7 @@ def test_native_point_write_after_leader_replacement(managed_enrollment_cluster)
     assert wait_until(read, timeout_s=45) == successor, cluster.debug_logs()
 
 
-def _check_sdk_restore_replay(cluster, name, request, completed, record_property):
-    """The source ref is gone. Only replay of the same durable admission can succeed."""
-    root = Path(__file__).resolve().parents[3]
+def _sdk_endpoint(cluster):
     leader = cluster.metadata_leader_id_once(request_timeout_s=2)
     assert leader is not None
     # SDKs send Basic auth separately. Fetch rejects URLs with userinfo.
@@ -2220,6 +2218,100 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
         ANTFLY_USERNAME="admin",
         ANTFLY_PASSWORD=AUTH_BOOTSTRAP_PASSWORD,
     )
+    return base_url, env
+
+
+def _sdk_probes(packages):
+    root = Path(__file__).resolve().parents[3]
+    python = """
+import json, sys
+from antfly import AntflyClient, BackupRequest, RestoreRequest
+p = json.load(sys.stdin)
+with AntflyClient(base_url=p["url"], username="admin", password=p["password"]) as client:
+    if "backup" in p:
+        client.backup_table(p["table"], BackupRequest.from_dict(p["backup"]))
+    else:
+        job = client.restore_table(p["table"], RestoreRequest.from_dict(p["request"]), idempotency_key=p["key"])
+        print(json.dumps(job.to_dict()))
+"""
+    node_body = """
+const p = JSON.parse(readFileSync(0, "utf8"));
+const client = new AntflyClient({baseUrl:p.url, auth:{username:"admin", password:p.password}});
+if (p.backup) await client.tables.backup(p.table,p.backup);
+else console.log(JSON.stringify(await client.tables.restore(p.table,p.request,{idempotencyKey:p.key})));
+"""
+
+    def esm(module):
+        return [
+            "node",
+            "--input-type=module",
+            "-e",
+            f'import {{ AntflyClient }} from "{module}"; import {{ readFileSync }} from "node:fs";'
+            + node_body,
+        ]
+
+    if packages:
+        stage = Path(packages).resolve(strict=True)
+        assert stage.parent == root / "zig/zig-out" and stage.name.startswith(
+            "sdk-replay-"
+        )
+        cjs = 'const { AntflyClient } = require("@antfly/sdk"); const { readFileSync } = require("node:fs");'
+        probes = (
+            ("go-module", stage / "go", ["./restore-replay"]),
+            ("python-wheel", stage / "python", ["venv/bin/python", "-I", "-c", python]),
+            ("npm-esm", stage / "node", esm("@antfly/sdk")),
+            (
+                "npm-cjs",
+                stage / "node",
+                [
+                    "node",
+                    "--input-type=commonjs",
+                    "-e",
+                    "(async () => {"
+                    + cjs
+                    + node_body
+                    + "})().catch(e => { console.error(e); process.exitCode = 1; });",
+                ],
+            ),
+            ("rust-crate", stage / "rust", ["./restore-replay"]),
+        )
+    else:
+        probes = (
+            ("go", root / "go/pkg/sdk", ["go", "run", "./testdata/restore-replay"]),
+            ("python", root / "py/packages/sdk", [".venv/bin/python", "-c", python]),
+            ("typescript", root / "ts/packages/sdk", esm("./dist/index.js")),
+            ("rust", root / "rs", ["target/debug/examples/restore_replay"]),
+        )
+    return probes
+
+
+def _run_sdk_probe(probe, base_url, name, **operation):
+    _, cwd, command = probe
+    payload = json.dumps(
+        {
+            "url": base_url,
+            "password": AUTH_BOOTSTRAP_PASSWORD,
+            "authorization": "Basic "
+            + base64.b64encode(f"admin:{AUTH_BOOTSTRAP_PASSWORD}".encode()).decode(),
+            "table": name,
+            **operation,
+        }
+    )
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        input=payload,
+        text=True,
+        stdout=subprocess.PIPE,
+        check=True,
+        timeout=120,
+    )
+    return result.stdout
+
+
+def _check_sdk_restore_replay(cluster, name, request, completed, record_property):
+    """The source ref is gone. Only replay of the same durable admission can succeed."""
+    base_url, env = _sdk_endpoint(cluster)
     key = "encrypted-document-restore"
     result = subprocess.run(
         [
@@ -2272,83 +2364,10 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
     check_job("zig-cli", result.stdout)
     if not packages and os.environ.get("ANTFLY_RESTORE_SDK_REPLAY") != "1":
         return
-    payload = json.dumps(
-        {
-            "url": base_url,
-            "password": AUTH_BOOTSTRAP_PASSWORD,
-            "authorization": "Basic "
-            + base64.b64encode(f"admin:{AUTH_BOOTSTRAP_PASSWORD}".encode()).decode(),
-            "table": name,
-            "request": request,
-            "key": key,
-        }
-    )
-    python = """
-import json, sys
-from antfly import AntflyClient, RestoreRequest
-p = json.load(sys.stdin)
-with AntflyClient(base_url=p["url"], username="admin", password=p["password"]) as client:
-    job = client.restore_table(p["table"], RestoreRequest.from_dict(p["request"]), idempotency_key=p["key"])
-    print(json.dumps(job.to_dict()))
-"""
-    node_body = """
-const p = JSON.parse(readFileSync(0, "utf8"));
-const client = new AntflyClient({baseUrl:p.url, auth:{username:"admin", password:p.password}});
-console.log(JSON.stringify(await client.tables.restore(p.table,p.request,{idempotencyKey:p.key})));
-"""
-
-    def esm(module):
-        return [
-            "node",
-            "--input-type=module",
-            "-e",
-            f'import {{ AntflyClient }} from "{module}"; import {{ readFileSync }} from "node:fs";'
-            + node_body,
-        ]
-
-    if packages:
-        stage = Path(packages).resolve(strict=True)
-        assert stage.parent == root / "zig/zig-out" and stage.name.startswith(
-            "sdk-replay-"
+    for probe in _sdk_probes(packages):
+        check_job(
+            probe[0], _run_sdk_probe(probe, base_url, name, request=request, key=key)
         )
-        cjs = 'const { AntflyClient } = require("@antfly/sdk"); const { readFileSync } = require("node:fs");'
-        probes = (
-            ("go-module", stage / "go", ["./restore-replay"]),
-            ("python-wheel", stage / "python", ["venv/bin/python", "-I", "-c", python]),
-            ("npm-esm", stage / "node", esm("@antfly/sdk")),
-            (
-                "npm-cjs",
-                stage / "node",
-                [
-                    "node",
-                    "--input-type=commonjs",
-                    "-e",
-                    "(async () => {"
-                    + cjs
-                    + node_body
-                    + "})().catch(e => { console.error(e); process.exitCode = 1; });",
-                ],
-            ),
-            ("rust-crate", stage / "rust", ["./restore-replay"]),
-        )
-    else:
-        probes = (
-            ("go", root / "go/pkg/sdk", ["go", "run", "./testdata/restore-replay"]),
-            ("python", root / "py/packages/sdk", [".venv/bin/python", "-c", python]),
-            ("typescript", root / "ts/packages/sdk", esm("./dist/index.js")),
-            ("rust", root / "rs", ["target/debug/examples/restore_replay"]),
-        )
-    for client, cwd, command in probes:
-        result = subprocess.run(
-            command,
-            cwd=cwd,
-            input=payload,
-            text=True,
-            stdout=subprocess.PIPE,
-            check=True,
-            timeout=120,
-        )
-        check_job(client, result.stdout)
 
 
 @pytest.mark.parametrize(
@@ -2433,20 +2452,62 @@ def test_native_encrypted_document_lifecycle(
         metadata_table = cluster.metadata_public_urls[
             cluster.current_metadata_leader() - 1
         ] + (f"/databases/default/namespaces/public/tables/{name}")
-        for backup_id, endpoint, catalog_key in (
-            ("data", table, cluster.backup_shard_keyring),
-            ("metadata", metadata_table, cluster.backup_catalog_keyring),
-        ):
-            response = session.post(
-                endpoint + "/backup",
-                json={
-                    "backup_id": backup_id,
-                    "location": repository.as_uri(),
-                    "connection": BACKUP_CONNECTION,
-                },
-                timeout=45,
+        packages = os.environ.get("ANTFLY_RESTORE_SDK_PACKAGES")
+        writers = {"data": None, "metadata": None}
+        if packages:
+            writers["sdk-zig-cli"] = "zig-cli"
+            for probe in _sdk_probes(packages):
+                # Restore the archive created by the installed Go module below.
+                writers[
+                    "metadata" if probe[0] == "go-module" else "sdk-" + probe[0]
+                ] = probe
+        for backup_id, writer in writers.items():
+            catalog_key = (
+                cluster.backup_shard_keyring
+                if backup_id == "data"
+                else cluster.backup_catalog_keyring
             )
-            assert response.status_code == 201, (response.text, cluster.debug_logs())
+            body = {
+                "backup_id": backup_id,
+                "location": repository.as_uri(),
+                "connection": BACKUP_CONNECTION,
+            }
+            if writer is None:
+                endpoint = table if backup_id == "data" else metadata_table
+                response = session.post(endpoint + "/backup", json=body, timeout=45)
+                assert response.status_code == 201, (
+                    response.text,
+                    cluster.debug_logs(),
+                )
+            else:
+                base_url, env = _sdk_endpoint(cluster)
+                if writer == "zig-cli":
+                    subprocess.run(
+                        [
+                            cluster.binary,
+                            "--no-agent",
+                            "--output",
+                            "json",
+                            "backup",
+                            "--table",
+                            name,
+                            "--backup-id",
+                            backup_id,
+                            "--connection",
+                            BACKUP_CONNECTION,
+                            "--location",
+                            repository.as_uri(),
+                            "--format",
+                            "portable",
+                        ],
+                        env=env,
+                        check=True,
+                        timeout=45,
+                    )
+                else:
+                    _run_sdk_probe(
+                        writer, base_url, name, backup={**body, "format": "portable"}
+                    )
             ref = json.loads((repository / "refs" / backup_id).read_bytes())
             manifest = json.loads(
                 (repository / "manifests" / ref["manifest_sha256"]).read_bytes()
@@ -2455,7 +2516,10 @@ def test_native_encrypted_document_lifecycle(
                 manifest["compatibility"]["storage_engine"]
                 == "native-encrypted-portable"
             )
-            assert len(manifest["objects"]) == 2
+            assert sorted(obj["role"] for obj in manifest["objects"]) == [
+                "catalog",
+                "encrypted_shard",
+            ]
             for artifact in manifest["objects"]:
                 assert artifact["role"] in ("catalog", "encrypted_shard")
                 keyring = (
@@ -2479,6 +2543,11 @@ def test_native_encrypted_document_lifecycle(
                     timeout=30,
                 )
                 assert verified.returncode == 0, (verified.stdout, verified.stderr)
+            if writer is not None:
+                record_property(
+                    "packaged_backup_client",
+                    writer if writer == "zig-cli" else writer[0],
+                )
         assert_no_cleartext(repository, [private_value.encode()])
         assert wait_until(
             lambda: not any(cluster.root.rglob(".native-backup-*")),

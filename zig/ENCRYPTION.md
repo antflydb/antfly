@@ -2866,13 +2866,19 @@ The [runner](../scripts/recovery/sdk_packages.py) packages the Go module
 as a local pre-release ZIP, installs the wheel in an isolated Python
 environment, imports the installed npm tarball through both ESM and
 CommonJS, and builds the replay example from Cargo's unpacked crate.
-It uses the same signed cold-worker test. Every client must observe the
+The CLI and all five SDK entry points each create a distinct portable
+backup of the encrypted document table. The CLI authenticates each
+catalog and shard with its respective keyring. The signed cold-worker
+test restores the Go module's archive. Every client must observe the
 original job, backup ID, idempotency key, manifest digest, verifier policy
 generation and destination policy while the mutable backup ref is absent.
 The report includes the package and executable digests. A skipped test
-or missing, duplicate or unexpected client observation fails the run.
+or a missing, duplicate or unexpected client for either operation fails the run.
 Temporary installs live under `zig/zig-out` and are removed after the run.
-This drill does not publish packages or verify registry downloads.
+The local macOS run on 2026-12-20 passed all six backup and replay
+checks in the signed cold-worker scenario (105.54 seconds including
+cluster setup and teardown, excluding packaging). This drill does not
+publish packages or verify registry downloads.
 
 The stripped macOS arm64 Debug CLI `1e69d79bbc33` passed both coordinator
 cases with [single-generation staging](../docs/reference/backup-preflight.md#stage-a-signed-native-restore)

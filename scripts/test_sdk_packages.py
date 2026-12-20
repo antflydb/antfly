@@ -20,7 +20,7 @@ import pytest
 from recovery import sdk_packages as packages
 
 
-def report(tmp_path, clients):
+def report(tmp_path, clients, action="restore"):
     root = ET.Element("testsuite")
     case = ET.SubElement(
         root,
@@ -29,16 +29,18 @@ def report(tmp_path, clients):
         name="test_native_encrypted_document_lifecycle[signed-cold-worker]",
     )
     properties = ET.SubElement(case, "properties")
-    for client in clients:
-        ET.SubElement(
-            properties, "property", name="packaged_restore_client", value=client
-        )
+    for role in ("backup", "restore"):
+        for client in clients if role == action else packages.CLIENTS:
+            ET.SubElement(
+                properties, "property", name=f"packaged_{role}_client", value=client
+            )
     path = tmp_path / "replay.xml"
     ET.ElementTree(root).write(path)
     return root, case, path
 
 
-def test_package_drill_requires_every_entry_point(tmp_path):
+@pytest.mark.parametrize("action", ["backup", "restore"])
+def test_package_drill_requires_every_entry_point(tmp_path, action):
     clients = [
         "go-module",
         "python-wheel",
@@ -58,8 +60,8 @@ def test_package_drill_requires_every_entry_point(tmp_path):
             clients + [client],
             ["checkout" if item == client else item for item in clients],
         ):
-            _, _, path = report(tmp_path, altered)
-            with pytest.raises(ValueError, match="packaged restore clients"):
+            _, _, path = report(tmp_path, altered, action)
+            with pytest.raises(ValueError, match=f"packaged {action} clients"):
                 packages.verify_replays(path)
 
 
