@@ -777,7 +777,12 @@ pub const PrimaryOpenObserver = struct {
             try checkLookupOptionsActive(opts);
             var view = db.core.acquireSchemaView();
             defer if (view) |*v| v.release();
-            var read = try db.core.store.beginProbeTxn();
+            // Match live lookup admission. Filter the logical row and read
+            // its response version from the same pinned snapshot.
+            var read = if (opts.credential_filter_json.len != 0)
+                try db.core.store.beginReadTxn()
+            else
+                try db.core.store.beginProbeTxn();
             defer read.abort();
             switch (db.local_execution.row_policy_gate.currentPhase()) {
                 .active, .disabled => {},

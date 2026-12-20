@@ -356,6 +356,7 @@ For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
 library and add `--include-recovery` to the same command. This also runs
 [additional paired workflows](replication_recovery_matrix.txt) covering PDF region
 recovery after a cold restart, grouped sources, foreign keys, row policies,
+credential-filtered document projections after revocation and restart,
 schema publication with a lost reply or coordinator crash, SQL extension
 loading, SQL population and lock recovery, catalog lifecycle, temporary
 table isolation after an owner crash, rolling restarts and tenant isolation.

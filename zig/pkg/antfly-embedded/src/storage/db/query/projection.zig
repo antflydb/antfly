@@ -78,6 +78,7 @@ pub fn supportsOpeningLookup(key: []const u8, opts: types.LookupOptions) bool {
         if (comptime !(std.mem.eql(u8, name, "fields") or std.mem.eql(u8, name, "include_all_fields") or
             std.mem.eql(u8, name, "output_exact") or std.mem.eql(u8, name, "privacy_policy_version") or
             std.mem.eql(u8, name, "row_policy_database") or std.mem.eql(u8, name, "row_policy_principal_proof") or
+            std.mem.eql(u8, name, "credential_filter_json") or
             std.mem.eql(u8, name, "execution_io") or std.mem.eql(u8, name, "execution_deadline_ns") or std.mem.eql(u8, name, "cancellation")))
         {
             const value = @field(opts, name);

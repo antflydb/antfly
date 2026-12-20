@@ -506,6 +506,78 @@ def test_distributed_sql_type_cascade_preserves_rows_and_identity_sequence(
 
 
 @_replication_backends(auth_enabled=True)
+def test_credential_filtered_documents_survive_cold_owners(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table = "filtered_docs"
+    path = f"/tables/{table}/documents/"
+    user = f"{cluster.data_urls[0]}/auth/v1/users/scoped_reader"
+    password = uuid.uuid4().hex
+    with requests.Session() as admin, requests.Session() as reader:
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        reader.auth = ("scoped_reader", password)
+        _create_cluster_table_when_admitted(cluster, admin, table, {"num_shards": 1})
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table, shard_count=1),
+            timeout_s=90,
+        ), cluster.debug_logs()
+        docs = {
+            key: {"tenant": key, "title": f"{key} only"} for key in ("east", "west")
+        }
+        _seed_cluster_docs_when_writable(cluster, admin, table, docs)
+        created = admin.post(
+            user,
+            json={
+                "password": password,
+                "initial_policies": [
+                    {"resource": table, "resource_type": "table", "type": "read"}
+                ],
+            },
+            timeout=10,
+        )
+        assert created.ok, created.text
+
+        def grant(tenant):
+            response = admin.put(
+                f"{user}/row-filters/{table}",
+                json={"term": {"tenant": tenant}},
+                timeout=10,
+            )
+            assert response.ok, response.text
+
+        def lookup(key, expected_status):
+            def read():
+                response = reader.get(
+                    cluster.data_api_urls[0] + path + key,
+                    params={"consistency": "read_index", "fields": "title"},
+                    timeout=30,
+                )
+                if response.status_code == 503:
+                    return None
+                assert response.status_code == expected_status, response.text
+                return response
+
+            response = wait_until(
+                read, timeout_s=40, ready_when=lambda r: r is not None
+            )
+            assert response is not None, cluster.debug_logs()
+            return response
+
+        def check(visible, hidden):
+            assert docs[hidden]["title"] not in lookup(hidden, 404).text
+            assert lookup(visible, 200).json() == {"title": docs[visible]["title"]}
+
+        grant("east")
+        check("east", "west")
+        grant("west")
+        check("west", "east")
+        cluster.restart_cold_majority(metadata=True)
+        cluster.restart_cold_majority(metadata=False, voters=(0, 2))
+        check("west", "east")
+
+
+@_replication_backends(auth_enabled=True)
 def test_distributed_sql_role_grants_and_revocation_survive_cold_majority(
     three_by_three_backup_cluster,
 ):
