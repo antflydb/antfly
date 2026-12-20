@@ -5527,6 +5527,7 @@ const HotStandbyStandbyReplicationErrorCode = enum(u8) {
     PayloadCrcMismatch,
     MetadataHABindingBusy,
     Other,
+    UnknownHostName,
 };
 
 fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplicationErrorCode {
@@ -5549,6 +5550,7 @@ fn hotStandbyStandbyReplicationErrorCode(err: anyerror) HotStandbyStandbyReplica
         error.AddressUnavailable => .AddressUnavailable,
         error.TemporaryNameServerFailure => .TemporaryNameServerFailure,
         error.NameServerFailure => .NameServerFailure,
+        error.UnknownHostName => .UnknownHostName,
         error.InvalidInternalReplicationRequest => .InvalidInternalReplicationRequest,
         error.InternalReplicationEndpointNotFound => .InternalReplicationEndpointNotFound,
         error.UnsupportedOperation => .UnsupportedOperation,
@@ -5611,6 +5613,7 @@ fn hotStandbyStandbyReplicationErrorName(code: HotStandbyStandbyReplicationError
         .AddressUnavailable => "AddressUnavailable",
         .TemporaryNameServerFailure => "TemporaryNameServerFailure",
         .NameServerFailure => "NameServerFailure",
+        .UnknownHostName => "UnknownHostName",
         .InvalidInternalReplicationRequest => "InvalidInternalReplicationRequest",
         .InternalReplicationEndpointNotFound => "InternalReplicationEndpointNotFound",
         .UnsupportedOperation => "UnsupportedOperation",
@@ -5677,6 +5680,8 @@ fn isRetryableControlPlaneTransportError(err: anyerror) bool {
         .AddressUnavailable,
         .TemporaryNameServerFailure,
         .NameServerFailure,
+        // A headless service can lose a pod's DNS record between incarnations.
+        .UnknownHostName,
         .NotListening,
         => true,
         else => false,
@@ -30837,6 +30842,7 @@ pub const DataServer = struct {
             // remote metadata. A failed read cannot publish a partial report;
             // the worker keeps the dirty bit and retries from a fresh snapshot.
             error.ReadFailed,
+            error.StoreReportBasisDenied,
             error.StaleLocalGroupStatusGeneration,
             => {},
             error.UnknownStore => {
@@ -33116,12 +33122,22 @@ pub const DataServer = struct {
 
     fn readCanonicalStoreReportBasis(self: *DataServer, store_id: u64, budget: ?antfly.metadata_http_client.RequestBudget) !?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis {
         if (store_id == 0) return error.InvalidStoreStatusRequest;
-        const bytes = try self.status_source.systemCatalog(self.alloc, .{
+        const bytes = self.status_source.systemCatalog(self.alloc, .{
             .setting_admin = true,
             .deadline_ns = if (budget) |value| value.deadline_ns else null,
             .deadline_io = if (budget) |value| if (value.io) |*clock| runtime_io_abi.Borrow.init(clock) else null else null,
             .cancellation = if (budget) |value| if (value.cancellation) |signal| signal.token() else .none else .none,
-        }, .{ .store_report_basis = store_id });
+        }, .{ .store_report_basis = store_id }) catch |err| switch (err) {
+            // During rotation the metadata leader may still verify this
+            // body-bound read with the previous key. Keep the last confirmed
+            // cursor and let the report worker retry after its cooldown.
+            // Never infer an empty basis or acknowledge the rejected update.
+            error.Forbidden => return error.StoreReportBasisDenied,
+            // A catalog read across unavailable peers can exhaust its shared
+            // deadline before the worker's HTTP transport times out.
+            error.DeadlineExceeded => return error.Timeout,
+            else => return err,
+        };
         defer self.alloc.free(bytes);
         const parsed = try std.json.parseFromSlice(?@import("../metadata/sql/relation_lifecycle/boots.zig").ReportBasis, self.alloc, bytes, .{});
         defer parsed.deinit();
@@ -37503,16 +37519,22 @@ pub const DataServer = struct {
     }
 };
 
-fn initProposalAdmissionFixture(server: *DataServer) void {
-    // Exercise the Raft path. The routing discriminator is consulted
-    // before admission, even when no proposal may be submitted.
-    server.quepaxa_shards = null;
-    server.data_raft = null;
-    server.write_source.catalog = .{
-        .ptr = server,
-        .vtable = &.{ .admin_snapshot = undefined, .free_admin_snapshot = undefined },
-    };
-}
+// Proposal routing consults the shard host and write catalog before Raft
+// admission. Select the Raft path with no leader or metadata owner available.
+const RaftAdmissionFixture = struct {
+    fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+        return error.UnexpectedMetadataLookup;
+    }
+
+    fn server(self: *@This()) DataServer {
+        return DataServer.initFromLocalMetadataSources(
+            std.testing.allocator,
+            .{ .replica_root_dir = "." },
+            antfly.public_api.table_catalog.emptyCatalogSource(),
+            .{ .ptr = self, .vtable = &.{ .status = status } },
+        );
+    }
+};
 
 // These tests inspect private apply/admission state and belong to the physical
 // implementation partition, not to both linked test inventories.
@@ -37612,8 +37634,9 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try bound.validate();
         const source_admit: antfly.db.types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = bound } } };
         try std.testing.expect(onlineMergeRaftBatchRequiresArtifactBarrier(source_admit));
-        var server: DataServer = undefined;
-        initProposalAdmissionFixture(&server);
+        var fixture = RaftAdmissionFixture{};
+        var server = fixture.server();
+        defer server.deinit();
         try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, server.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             2,
@@ -48606,15 +48629,16 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime !linked_storage)
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
 
-    var stage: enum { warmup, refresh, first_lookup, batch, live_lookup, promotion } = .warmup;
-    errdefer if (comptime linked_storage) {
-        const owner = server.kernel_owner_source.?;
-        const cache = owner.cacheStats();
-        std.debug.print("cache warmup stage={s} owners={d} hits={d} misses={d}\n", .{ @tagName(stage), owner.ownerCountForTest(), cache.hit_count, cache.miss_count });
-    };
-    // Inspect speculative opens before handing off to recovery. Catch-up
-    // can retain its owner if background replay or a status probe is pending.
-    _ = server.warmProvisionedCaches();
+    // Isolate speculative warmup from the independent startup scan. A cold
+    // inspection can legitimately keep an owner when storage reports busy.
+    // Start with no outstanding scan, then request one after the first read.
+    if (comptime linked_storage) server.provisioned_startup_catch_up_completed_full_scan_epoch.store(
+        server.provisioned_startup_catch_up_full_scan_epoch.load(.acquire),
+        .release,
+    );
+    try server.requestProvisionedCacheWarmup();
+    server.drainDataServerBackgroundJobs();
+
     try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
     if (comptime linked_storage) {
         const owner_source = server.kernel_owner_source.?;
@@ -48622,6 +48646,8 @@ fn checkProvisionedCacheWarmup() !void {
         const owner_cache = owner_source.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
         try std.testing.expectEqual(@as(u64, 0), owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_completed.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
     } else {
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
         try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
@@ -48640,35 +48666,16 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
     }
 
-    stage = .refresh;
-    try server.requestProvisionedStartupCatchUp();
-    server.drainDataServerBackgroundJobs();
-    // Closing the transient catch-up owner can invalidate the first status.
-    // Finish the refresh before sampling the cache or opening the first
-    // serving reader. Otherwise the refresh races both observations.
-    if (comptime linked_storage) {
-        try server.requestRuntimeStatusRefresh();
-        server.drainDataServerBackgroundJobs();
-        try std.testing.expect(!server.runtime_status_refresh_active.load(.acquire));
-    }
     var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) orelse return error.MissingWarmupRuntimeStatus;
     defer snapshot_statuses.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
     try std.testing.expectEqual(@as(u64, 77), snapshot_statuses.items[0].group_id);
-    errdefer std.debug.print("initial status source={s} freshness={s} docs={d}\n", .{ @tagName(snapshot_statuses.items[0].metadata.source), @tagName(snapshot_statuses.items[0].metadata.freshness), snapshot_statuses.items[0].stats.doc_count });
     switch (snapshot_statuses.items[0].metadata.source) {
         .synthetic_config => try std.testing.expectEqual(
             runtime_status.RuntimeStatusFreshness.stale,
             snapshot_statuses.items[0].metadata.freshness,
         ),
-        // Refresh is best effort while a startup owner is busy. A cached
-        // observation can be stale. The promotion check below requires a
-        // fresh live observation with both primary documents.
-        .cached_snapshot => {
-            const freshness = snapshot_statuses.items[0].metadata.freshness;
-            try std.testing.expect(freshness == .fresh or (linked_storage and freshness == .stale));
-        },
-        .live_writer_publish => try std.testing.expectEqual(
+        .live_writer_publish, .cached_snapshot => try std.testing.expectEqual(
             runtime_status.RuntimeStatusFreshness.fresh,
             snapshot_statuses.items[0].metadata.freshness,
         ),
@@ -48676,10 +48683,6 @@ fn checkProvisionedCacheWarmup() !void {
     }
     try std.testing.expectEqual(@as(u64, 0), snapshot_statuses.items[0].stats.doc_count);
 
-    stage = .first_lookup;
-    const retained: u64 = if (comptime linked_storage) @intCast(server.kernel_owner_source.?.ownerCountForTest()) else 0;
-    try std.testing.expect(retained <= 1);
-    const hits_before_lookup = if (comptime linked_storage) server.kernel_owner_source.?.cacheStats().hit_count else 0;
     var warmed_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:a", .{}, .read_index)).?;
     defer warmed_lookup.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, warmed_lookup.json, "\"alpha\"") != null);
@@ -48687,15 +48690,21 @@ fn checkProvisionedCacheWarmup() !void {
         const owner_source = server.kernel_owner_source.?;
         try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
         const owner_cache = owner_source.cacheStats();
-        try std.testing.expectEqual(hits_before_lookup + retained, owner_cache.hit_count);
-        try std.testing.expectEqual(2 - retained, owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+
+        try server.requestProvisionedStartupCatchUpNow();
+        server.drainDataServerBackgroundJobs();
+        try std.testing.expectEqual(@as(u64, 1), server.provisioned_startup_catch_up_last_group_count.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), server.provisioned_startup_catch_up_failed.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
+        try std.testing.expectEqual(owner_cache.miss_count, owner_source.cacheStats().miss_count);
     } else {
         const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
         try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.miss_count);
     }
 
-    stage = .batch;
     const hits_before_batch = if (comptime linked_storage) server.kernel_owner_source.?.cacheStats().hit_count else 0;
     _ = try server.write_source.source().batch(alloc, "docs", .{
         .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }},
@@ -48705,14 +48714,13 @@ fn checkProvisionedCacheWarmup() !void {
     if (comptime linked_storage) {
         const owner_cache = server.kernel_owner_source.?.cacheStats();
         try std.testing.expect(owner_cache.hit_count > hits_before_batch);
-        try std.testing.expectEqual(2 - retained, owner_cache.miss_count);
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
     } else {
         const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
         try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
         try std.testing.expect(post_batch_write_cache.miss_count >= 1);
     }
 
-    stage = .live_lookup;
     const pre_live_lookup_read_cache = if (comptime linked_storage)
         server.kernel_owner_source.?.cacheStats()
     else
@@ -48733,7 +48741,6 @@ fn checkProvisionedCacheWarmup() !void {
     }
 
     if (comptime control_only_storage_sources) {
-        stage = .promotion;
         server.provisioned_storage.runtime_status_cache.invalidateTable("docs");
         const synthetic_token = try server.provisioned_storage.runtime_status_cache.capturePublicationToken("docs");
         try std.testing.expectEqual(
@@ -51642,6 +51649,7 @@ fn consumerTests() type {
                 error.AddressUnavailable,
                 error.TemporaryNameServerFailure,
                 error.NameServerFailure,
+                error.UnknownHostName,
                 error.NotListening,
             }) |err| {
                 try std.testing.expect(isHotStandbyStandbyUpstreamTransportError(err));
@@ -51688,6 +51696,7 @@ fn consumerTests() type {
                 error.AddressUnavailable,
                 error.TemporaryNameServerFailure,
                 error.NameServerFailure,
+                error.UnknownHostName,
                 error.NotListening,
             }) |err| {
                 try std.testing.expect(isRetryableControlPlaneTransportError(err));
@@ -61386,10 +61395,11 @@ fn consumerTests() type {
             var mixed = request;
             mixed.writes = &.{.{ .key = "row", .value = "{}" }};
             try std.testing.expectEqual(data_raft_batch.index_owner_control_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, mixed));
-            // This rejection must happen before consulting any host, leader,
+            // This rejection must happen before consulting any Raft host, leader,
             // protocol activation cache or remote metadata state.
-            var server: DataServer = undefined;
-            initProposalAdmissionFixture(&server);
+            var fixture = RaftAdmissionFixture{};
+            var server = fixture.server();
+            defer server.deinit();
             for ([_]antfly.db.types.BatchRequest{ request, mixed }) |batch_request| {
                 try std.testing.expectError(error.UnsupportedNativeIndexOwner, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", batch_request, .{ .discovery = .cached }, 0));
             }
@@ -64589,51 +64599,34 @@ fn consumerTests() type {
             const second_reader = try source.acquireControlReadGeneration(.{});
             try std.testing.expect(retained == second_reader);
             second_reader.release();
-            var server: DataServer = undefined;
-            // PinnedReadPeerRouter checks for a mounted QuePaxa shard
-            // before consulting the local Raft host.
-            server.quepaxa_shards = null;
-            server.data_raft = null;
-            server.backend_runtime = backend_runtime.ptr();
+            var server = DataServer.initFromLocalMetadataSources(
+                alloc,
+                .{ .replica_root_dir = ".", .backend_runtime = backend_runtime.ptr() },
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                source.statusSource(),
+            );
+            defer server.deinit();
             server.remote_metadata = &source;
+            defer server.remote_metadata = null; // Borrowed from this test.
             const forwarding_clone_count = source.test_faults.snapshot_result_clones;
             // The production preflight only needs peer freshness and a control
             // wake. A host sentinel is never dereferenced by this path.
             var host_sentinel: antfly.raft.ManagedHttpHostService = undefined;
             server.data_raft = &host_sentinel;
-            server.data_raft_metadata_sync_requested = .init(false);
-            // `refreshDataRaftMetadataForBatchWithBudget` builds its own
-            // routing clock from `self.dataRaftIo()`, which is null here
-            // (backend_runtime is never set in this test) and so checks the
-            // deadline against `platform_time.monotonicNs()` -- a different
-            // clock, on a different epoch, than `source.io`'s "awake" clock
-            // that `source.awakeNs()` reads. A deadline computed from one
-            // and checked against the other is not "too tight under load",
-            // it is simply wrong on every run; only widening the budget
-            // happened to mask it when the two epochs started close
-            // together. This call means to test success, not timing, so
-            // give it a deadline that cannot expire under either clock
-            // instead of trying to translate between them.
-            try server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), null);
+            defer server.data_raft = null;
+            const deadline = server.dataRaftMonotonicNs() + std.time.ns_per_s;
+            try server.refreshDataRaftMetadataForBatchWithBudget(deadline, null);
             try std.testing.expect(server.data_raft_metadata_sync_requested.load(.acquire));
             try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
             server.data_raft_metadata_sync_requested.store(false, .release);
             try std.testing.expectError(error.Timeout, server.refreshDataRaftMetadataForBatchWithBudget(0, null));
             var canceled_preflight: antfly.raft.transport.http_common.RequestCancellation = .{};
             canceled_preflight.cancel();
-            // Cancellation is checked before the deadline (RouteBudget.check),
-            // so the clock mismatch above cannot mask this assertion -- but
-            // use the same non-expiring deadline for consistency with the
-            // success case above.
-            try std.testing.expectError(error.Cancelled, server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), &canceled_preflight));
+            try std.testing.expectError(error.Cancelled, server.refreshDataRaftMetadataForBatchWithBudget(deadline, &canceled_preflight));
             try std.testing.expect(!server.data_raft_metadata_sync_requested.load(.acquire));
             server.data_raft = null;
             for ([_]DataRaftMutationDiscovery{ .catalog, .cached }) |discovery| {
-                // Same clock mismatch as above: dataApiUriForNode ->
-                // acquireDataForwardingPeers also builds its routing clock
-                // from self.dataRaftIo() (null, backend_runtime unset), not
-                // source.io.
-                const endpoint = (try server.dataApiUriForNode(alloc, 2, .{ .discovery = discovery }, std.math.maxInt(u64))).?;
+                const endpoint = (try server.dataApiUriForNode(alloc, 2, .{ .discovery = discovery }, deadline)).?;
                 defer alloc.free(endpoint);
                 try std.testing.expectEqualStrings("http://new", endpoint);
                 try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
@@ -69172,6 +69165,9 @@ fn implementationTests() type {
             defer alloc.free(replica_root_dir);
 
             var vopr_io = try @import("vopr").vopr_io.VoprIo.init(.{
+                // A rebase runs the signed catalog read on the report worker's
+                // stack, including the HTTP executor and grant verification.
+                .tasks = .{ .stack_size = thread_config.minimum_partitioned_stack_size },
                 .required = .of(&.{ .clock_read, .synchronization }),
                 .monotonic_ns = 100 * 365 * 24 * 60 * 60 * std.time.ns_per_s,
             });
@@ -69193,6 +69189,8 @@ fn implementationTests() type {
                 update_probes: usize = 0,
                 fallback_reports: usize = 0,
                 stall_report: bool = false,
+                reject_update: bool = false,
+                denied_basis_reads: usize = 0,
                 stall_uri: ?[]const u8 = null,
                 stall_head: bool = true,
 
@@ -69228,6 +69226,18 @@ fn implementationTests() type {
                     try std.testing.expectEqual(antfly.common.http.Method.POST, request.method);
                     const timeout_ms = request.timeout_ms orelse return error.UnboundedStoreReport;
                     try std.testing.expect(timeout_ms <= 2000);
+                    if (std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog")) {
+                        const authority = @import("../system_catalog/setting_authority.zig");
+                        try std.testing.expect(self.reject_update);
+                        try std.testing.expect(std.mem.indexOf(u8, request.body, "store_report_basis") != null);
+                        try std.testing.expect(request.header(internal_service_auth.header_name) != null);
+                        const grant = request.header(authority.header_name) orelse return error.MissingGrant;
+                        const now = @divFloor(platform_time.realtimeNs(), std.time.ns_per_s);
+                        try authority.verify("new-root", "cluster", .admin, request.body, @intCast(now), grant);
+                        try std.testing.expectError(error.Forbidden, authority.verify("old-root", "cluster", .admin, request.body, @intCast(now), grant));
+                        self.denied_basis_reads += 1;
+                        return .{ .status = 403, .body = try response_alloc.dupe(u8, "invalid setting authority grant") };
+                    }
                     if (self.stall_report) {
                         self.vopr_io.monotonic_ns += @as(i96, timeout_ms) * std.time.ns_per_ms;
                         return error.Timeout;
@@ -69240,6 +69250,7 @@ fn implementationTests() type {
                     }
                     try std.testing.expect(std.mem.endsWith(u8, request.uri, "/status/update"));
                     self.update_probes += 1;
+                    if (self.reject_update) return .{ .status = 409, .body = try response_alloc.dupe(u8, "base mismatch") };
                     if (!self.updates_supported) return .{ .status = 404, .body = try response_alloc.dupe(u8, "unsupported") };
                     var update = try std.json.parseFromSlice(store_report_update.Update, response_alloc, request.body, .{});
                     defer update.deinit();
@@ -69370,7 +69381,7 @@ fn implementationTests() type {
             metadata_transport.delayed_error = null;
             server.setRemoteMetadataFetchErrorForTest(null);
             for ([_]bool{ true, false }) |registered| {
-                for ([_]anyerror{ error.NotLeader, error.DeadlineExceeded, error.ConnectionResetByPeer, error.SocketUnconnected }) |transport_error| {
+                for ([_]anyerror{ error.NotLeader, error.DeadlineExceeded, error.ConnectionResetByPeer, error.SocketUnconnected, error.UnknownHostName }) |transport_error| {
                     server.clearMetadataBootstrapRetry();
                     server.store_registration_confirmed = registered;
                     server.store_status_dirty.store(true, .release);
@@ -69430,6 +69441,46 @@ fn implementationTests() type {
             try RuntimeRound.run(&server, &vopr_io);
             try std.testing.expectEqual(probes_before + 2, metadata_transport.update_probes);
             try std.testing.expect(server.store_report_publisher.cursor != null);
+            // A rolling change can leave the metadata leader verifying grants
+            // with the previous root during a store report rebase.
+            _ = remote_metadata.withInternalServiceAuth("internal-service-test-credential", "cluster");
+            remote_metadata.setting_authority_secret = "new-root";
+            remote_metadata.setting_authority_issuer = "cluster";
+            try std.testing.expectError(error.Timeout, server.readCanonicalStoreReportBasis(19, .{
+                .deadline_ns = remote_metadata.awakeNs(),
+                .io = vopr_io.io(),
+            }));
+            const cursor = server.store_report_publisher.cursor.?;
+            const reported_at = server.last_store_status_report_at_ms.load(.acquire);
+            const committed = metadata_transport.reports;
+            metadata_transport.reject_update = true;
+            vopr_io.monotonic_ns += std.time.ns_per_ms;
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(@as(usize, 1), metadata_transport.denied_basis_reads);
+            try std.testing.expectEqual(committed, metadata_transport.reports);
+            try std.testing.expectEqual(@as(usize, 3), metadata_transport.fallback_reports);
+            try std.testing.expectEqualDeep(cursor, server.store_report_publisher.cursor.?);
+            try std.testing.expectEqual(reported_at, server.last_store_status_report_at_ms.load(.acquire));
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            const retry_ms = server.store_report_update_retry_at_ms;
+            try std.testing.expect(retry_ms > server.backgroundMonotonicMs());
+            const before_retry = metadata_transport.requests;
+            remote_metadata.cached_snapshot_at_ms = remote_metadata.awakeMs();
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(before_retry, metadata_transport.requests);
+            metadata_transport.reject_update = false;
+            vopr_io.monotonic_ns = @as(i96, retry_ms) * std.time.ns_per_ms;
+            remote_metadata.cached_snapshot_at_ms = remote_metadata.awakeMs();
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(committed + 1, metadata_transport.reports);
+            try std.testing.expect(server.last_store_status_report_at_ms.load(.acquire) > reported_at);
+            // The early wake queued a capture and requested a fresh observation.
+            // Publishing the queued report must not erase the later wake.
+            try std.testing.expect(server.store_status_dirty.load(.acquire));
+            try RuntimeRound.run(&server, &vopr_io);
+            try std.testing.expectEqual(committed + 2, metadata_transport.reports);
+            try std.testing.expect(!server.store_status_dirty.load(.acquire));
+            try std.testing.expectError(error.Forbidden, server.handleStoreStatusReportError(error.Forbidden));
             // A stalled publication consumes one transport quantum and then
             // yields to backoff, retaining a dirty observation for recovery.
             metadata_transport.stall_report = true;
