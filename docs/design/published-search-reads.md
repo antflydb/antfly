@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 26 combined cases passed on main. Exact 120k-row histograms, 203 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate, including revocation across real owners. |
+| No mixed revisions | 28 combined cases passed on main. Exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate, including revocation across real owners. |
 | No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Repeat under sustained replacement and resolve the release-branch timeout. |
-| Bounded readers with writer progress | Batches 12–20 completed entirely inside an 8.46 s scan. All 144 decisions retired. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
+| Bounded readers with writer progress | Ten commits during a single exact scan. All 144 decisions retired. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -190,6 +190,30 @@ across four acknowledged full-index writes, eight times on the same
 server. The injected reranker failure released the binding each time.
 An immediate successful query then acquired that slot, and a further
 write did not change the visible rows when resuming its cursor.
+
+**Revised main candidate, December 19, 2026.** The binary with code
+through `269f27d360` passed all 28 local cases in 856.15 s. Repeat the
+combined run below with `test_native_rerank_budget.py` added and the
+stricter setup and overlap assertions from `912f7e4f99`. Use the migration
+build explicitly. The default is still off.
+
+- Both tagged workloads passed (47 and 150 reads). The 960-row fallback
+  case had 38 materialized reads and 12 forced scans. All 43 decisions
+  retired. No activation probe reported a 503.
+- The 120,000-row workload on 16 shards completed 120 batch rotations
+  and 233 reads in 89.006 s. All four readers reported zero failures.
+  There were 217 materialized reads, 15 forced scans and one automatic
+  fallback. Histograms were exact. Up to ten commits completed during
+  one scan and all 144 decisions retired. Materialized p99 was 3.309 s,
+  overall read p99 was 6.606 s and write p99 was 1.110 s. The longest
+  forced scan lasted 8.066 s. This does not resolve release-branch latency.
+- Both one-slot rerank cases, five join cases, ranked graph replacement,
+  two Lake cases (50 observations per concurrent reader), ten split cases,
+  owner replacement, restore, catalog migration and participant loss passed.
+- Across 28 samples at eight-second intervals during seeding and rotation,
+  metadata and data RSS peaked at 350,848 and 1,793,056 KiB respectively.
+  Fixture disk usage peaked at 468,448 KiB. Use storage ledger assertions
+  to qualify long-lived retention independently of process RSS.
 
 **Main cleanup regressions through `269f27d360`.** A joined statement
 owns a single set of primary fences. Before any remote fence close,
