@@ -60,6 +60,11 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     // measure it. Historical seven-unit samples do not qualify this archive.
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
+    // Native Spark ReleaseFast API compilation reached 15,568,068,608
+    // bytes on v0.3.x. Match the native ARM64 GNU reservation on main.
+    if (unit == .api_kernel and profile.host.os.tag == .linux and profile.host.cpu.arch == .aarch64 and
+        target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .gnu and
+        profile.optimize == .fast and profile.strip) return 22 * 1024 * 1024 * 1024;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
     if (unit == .api_kernel and profile.host.os.tag == .macos and profile.host.cpu.arch == .aarch64 and
         target.os.tag == .linux and target.cpu.arch == .aarch64 and target.abi == .musl and
@@ -972,4 +977,13 @@ test "public API test claims distinguish measured symbol profiles and retain sma
         try std.testing.expectEqual(15 * gib, linkedTestCompileMaxRss(name, macos, linux, .debug, true, 0));
         try std.testing.expectEqual(15 * gib, linkedTestCompileMaxRss(name, linux, linux, .safe, true, 0));
     }
+}
+
+test "native Linux ARM64 stripped API compilation covers the Spark peak" {
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    var profile: CompileMemoryProfile = .{ .host = target, .target = target, .optimize = .fast, .strip = true, .cpu_inference = false };
+    const observed = 15_568_068_608;
+    try std.testing.expect(runtimeCompileMaxRss(.api_kernel, profile) >= observed + observed / 4);
+    profile.strip = false;
+    try std.testing.expectEqual(12 * 1024 * 1024 * 1024, runtimeCompileMaxRss(.api_kernel, profile));
 }

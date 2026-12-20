@@ -296,6 +296,7 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
             .ocr_trigger_reasons = unit.ocr_trigger_reasons,
             .ocr_embedded_quality = unit.ocr_embedded_quality,
             .quality = quality,
+            .tasks = extraction.pageTasks(unit),
             .ocr_output_quality = unit.ocr_output_quality,
             .reader_model = unit.reader_model,
             .reader_revision = unit.reader_revision,

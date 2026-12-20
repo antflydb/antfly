@@ -390,6 +390,10 @@ from .document_artifact_table_reprocess_response_reprocess_status import (
 from .document_artifact_table_reprocess_response_review_preview_type_0 import (
     DocumentArtifactTableReprocessResponseReviewPreviewType0,
 )
+from .document_extraction_captioning_config import DocumentExtractionCaptioningConfig
+from .document_extraction_captioning_config_granularity import DocumentExtractionCaptioningConfigGranularity
+from .document_extraction_captioning_config_regions_item import DocumentExtractionCaptioningConfigRegionsItem
+from .document_extraction_captioning_config_selection import DocumentExtractionCaptioningConfigSelection
 from .document_extraction_config import DocumentExtractionConfig
 from .document_extraction_config_checksum_algorithm import DocumentExtractionConfigChecksumAlgorithm
 from .document_extraction_config_route_preset import DocumentExtractionConfigRoutePreset
@@ -3125,6 +3129,10 @@ __all__ = (
     "DocumentArtifactTableReprocessResponseReprocess",
     "DocumentArtifactTableReprocessResponseReprocessStatus",
     "DocumentArtifactTableReprocessResponseReviewPreviewType0",
+    "DocumentExtractionCaptioningConfig",
+    "DocumentExtractionCaptioningConfigGranularity",
+    "DocumentExtractionCaptioningConfigRegionsItem",
+    "DocumentExtractionCaptioningConfigSelection",
     "DocumentExtractionConfig",
     "DocumentExtractionConfigChecksumAlgorithm",
     "DocumentExtractionConfigRoutePreset",

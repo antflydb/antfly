@@ -338,6 +338,7 @@ pub const Search = struct {
     pub const Reuse = WorkspaceReuse;
     pub const IncrementalIndex = Incremental;
     pub const Delivery = @import("incremental.zig").Delivery;
+    stable_coverage: bool = true,
     incremental: ?*Incremental = null,
     pending_record: ?*Incremental.File = null,
     delta_base: ?*const Delivery = null,
@@ -894,7 +895,11 @@ pub const Search = struct {
         if (self.options.stats and !self.options.json) std.debug.print("{d} matches\n{d} matched lines\n{d} files contained matches\n{d} files searched\n{d} bytes searched\n{s} total\n", .{ self.summary.occurrences, self.summary.matches, self.summary.files_with_matches, self.summary.files, self.summary.bytes, human });
         if (self.options.ask != null and !self.options.quiet and !self.options.suppress_progress) std.debug.print("antfly-grep: {d} files, {d}/{d} regions evaluated, {d} matches, {d} requests, {d} input tokens, {s}\n", .{ self.summary.files, self.summary.regions_evaluated, self.summary.regions_considered, self.summary.matches, self.decider.requests, self.decider.input_tokens, if (self.summary.complete) "complete" else "partial" });
         try self.flushOutput();
-        return if (!self.summary.coverage_complete) 2 else if (self.options.quiet and self.summary.matches > 0) 0 else if (!self.summary.complete) 2 else if (self.summary.matches != 0 or self.summary.reading_leads != 0) 0 else 1;
+        if (!self.summary.coverage_complete) {
+            if (!self.options.allow_incomplete or !self.stable_coverage or self.summary.errors != 0 or !self.summary.scan_complete) return 2;
+            return if (self.summary.matches != 0 or self.summary.reading_leads != 0) 0 else 1;
+        }
+        return if (self.options.quiet and self.summary.matches > 0) 0 else if (!self.summary.complete) 2 else if (self.summary.matches != 0 or self.summary.reading_leads != 0) 0 else 1;
     }
     pub fn skipped(self: *Search) void {
         if (self.pipeline) |pool| pool.context.mutex.lockUncancelable(self.io);

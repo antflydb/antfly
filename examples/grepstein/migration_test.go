@@ -128,7 +128,7 @@ func TestMigrationCutover(t *testing.T) {
 		t.Fatal("graph marker crossed pipelines")
 	}
 	var writes, creates atomic.Int32
-	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "attach", "ok", "restore"} {
+	for _, problem := range []string{"retrying", "digest", "producer", "miswired", "partial", "pending", "wrong", "replayed", "available", "attach", "validate", "ok", "restore"} {
 		t.Run(problem, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				path := strings.TrimPrefix(r.URL.Path, "/tables/grepstein_corpus")
@@ -147,12 +147,21 @@ func TestMigrationCutover(t *testing.T) {
 					}
 					json.NewEncoder(w).Encode(doc)
 				case path == "/query":
+					if problem == "available" {
+						fmt.Fprintf(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"1","_source":{"text":"retained","provenance":{"method":"pdf_text","source_url":%q,"source_sha256":%q,"page_number":1,"ocr_attempted":true,"ocr_used":false,"extraction_status":"failed_ocr"}}}]}}]}`, doc["url"], hash)
+						return
+					}
 					servePDFUnits(w, doc["url"].(string), []int{1})
 				case path == "/documents/doc/artifacts/document_units_v2":
 					if r.URL.Query().Get("detail") != "raw" {
 						t.Error("missing raw manifest")
 					}
 					m := map[string]any{"source_url": doc["url"], "source_fingerprint": "f", "generation": 1, "unit_count": 1, "ocr_attempted_count": 1, "ocr_failed_count": 0, "route_type": "pdf", "_parent_doc_key": "doc", "_artifact_name": "document_units_v2", "pdf_sha256": hash, "incomplete_unit_count": 0, "retryable_incomplete_unit_count": 0}
+					if problem == "available" {
+						m["ocr_failed_page_numbers"] = []int{1}
+						m["ocr_failed_count"] = 1
+						m["incomplete_unit_count"] = 1
+					}
 					if problem == "digest" {
 						m["pdf_sha256"] = strings.Repeat("b", 64)
 					}
@@ -196,6 +205,11 @@ func TestMigrationCutover(t *testing.T) {
 					if problem == "wrong" || problem == "restore" {
 						artifact = "document_chunks_v1"
 					}
+					if problem == "available" && path != "/indexes/full_text_index_v1" {
+						status := json.RawMessage(`{"readiness":{"queryable":true,"incarnation":"a","target_revision":2,"published_revision":2}}`)
+						json.NewEncoder(w).Encode(map[string]any{"config": map[string]any{"type": "full_text", "field": "text", "sources": []any{map[string]string{"artifact": artifact}}}, "status": status, "shard_status": map[string]any{"one": status}})
+						return
+					}
 					ready := problem != "pending" || path != "/indexes/document_text_v2"
 					fmt.Fprintf(w, `{"config":{"type":"full_text","field":"text","sources":[{"artifact":"%s"}]},"status":{"doc_count":%d,"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":%t,"queryable":true}}}}`, artifact, count, ready)
 				case path == "/index-aliases/document_search" && r.Method == "GET":
@@ -209,6 +223,9 @@ func TestMigrationCutover(t *testing.T) {
 					var b map[string]any
 					_ = json.NewDecoder(r.Body).Decode(&b)
 					target, old, require := "document_text_v2", "document_text", "complete"
+					if problem == "available" {
+						require = "queryable"
+					}
 					if problem == "restore" {
 						target, old, require = old, target, "queryable"
 					}
@@ -230,11 +247,22 @@ func TestMigrationCutover(t *testing.T) {
 			if problem == "restore" {
 				action, pipeline, expected = "restore", "v1", "document_text_v2"
 			}
-			if problem == "attach" {
-				action = "attach"
+			if problem == "attach" || problem == "validate" {
+				action = problem
 			}
-			err := migrateCmd([]string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"})
-			if (err == nil) != (problem == "ok" || problem == "attach" || problem == "restore") {
+			args := []string{"--url", server.URL, "--table", "grepstein_corpus", "--state", state, "--pipeline", pipeline, "--action", action, "--expected-index", expected, "--idempotency-key", "request"}
+			if problem == "available" {
+				if migrateCmd(args) == nil {
+					t.Fatal("default promoted partial coverage")
+				}
+				args = append(args, "--coverage", "available")
+				if err := migrateCmd(args); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			err := migrateCmd(args)
+			if (err == nil) != (problem == "ok" || problem == "validate" || problem == "attach" || problem == "restore") {
 				t.Fatal(problem, err)
 			}
 		})
@@ -242,7 +270,7 @@ func TestMigrationCutover(t *testing.T) {
 	if creates.Load() != 2 {
 		t.Fatal(creates.Load())
 	}
-	if writes.Load() != 3 {
+	if writes.Load() != 4 {
 		t.Fatal(writes.Load())
 	}
 }
@@ -345,8 +373,8 @@ func TestCaptionStage(t *testing.T) {
 				seen.Store(true)
 				var body map[string]any
 				json.NewDecoder(r.Body).Decode(&body)
-				raw := []byte(body["producer_json"].(string))
-				for _, field := range []string{"visual_descriptions", "explicit_only", "model_input", pin, map[string]string{"primary": "0.8B", "recovery": "4B"}[choice]} {
+				raw, _ := json.Marshal(body["producer"])
+				for _, field := range []string{"captioning", "model_input", pin, map[string]string{"primary": "0.8B", "recovery": "4B"}[choice]} {
 					if !strings.Contains(string(raw), field) {
 						t.Error(string(raw))
 					}
@@ -392,5 +420,119 @@ func TestExternalCaptionDeployment(t *testing.T) {
 				t.Fatal("accepted Antfly credentials on external route")
 			}
 		}
+	}
+}
+
+func TestCombinedPDFPageProof(t *testing.T) {
+	cs := []explorerCollection{{ID: "audio", Profile: "transcription", Table: "other"}, {ID: "pdf", Profile: "pdf", Table: "docs"}, {ID: "images", Profile: "captions", Table: "docs"}}
+	selected, err := combinedCollections(cs, "combined:images")
+	if err != nil || len(selected) != 2 || selected[0].ID != "pdf" {
+		t.Fatal(selected, err)
+	}
+	if _, err := combinedCollections(cs, "combined:audio"); err == nil {
+		t.Fatal("combined audio")
+	}
+	hit := func(method, digest, version string) map[string]json.RawMessage {
+		p := map[string]any{"page_number": 2, "method": method, "source_sha256": digest}
+		match := map[string]any{"hierarchy": map[string]any{"ancestors": map[string]any{"unit": map[string]any{"provenance": p}}}}
+		doc := map[string]any{"_id": "doc", "_source": map[string]any{"version": version, "metadata": map[string]int{"page_start": 11}}, "hierarchy": map[string]any{"matches": []any{match}}}
+		raw, _ := json.Marshal(map[string]any{"hits": []any{doc}})
+		return map[string]json.RawMessage{"hits": raw}
+	}
+	digest := strings.Repeat("a", 64)
+	version := digest + ":1"
+	literal := hit("ocr", digest, version)
+	stale := strings.Repeat("b", 64)
+	pages, err := combinePages(selected, []map[string]json.RawMessage{hit("ocr", stale, version), hit("visual_description", stale, version)})
+	if err != nil || len(pages) != 2 {
+		t.Fatal("joined stale streams to a new source version", pages, err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		var body struct {
+			Index string `json:"full_text_index"`
+		}
+		if err != nil || json.Unmarshal(raw, &body) != nil || (strings.Contains(string(raw), "filter_query") && !strings.Contains(string(raw), "provenance.source_sha256")) {
+			http.Error(w, "missing proof", 400)
+			return
+		}
+		switch body.Index {
+		case "document_text_captions_v1":
+			json.NewEncoder(w).Encode(hit("visual_description", digest, version))
+		case corpusTextIndex:
+			json.NewEncoder(w).Encode(literal)
+		default:
+			http.Error(w, "wrong index", 400)
+		}
+	}))
+	defer server.Close()
+	for i := range selected {
+		selected[i].tableURL = server.URL
+	}
+	selected[1].TextIndex = "document_text_captions_v1"
+	handler := explorerCollectionsHandler(selected, server.Client(), "", nil)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/search?collection=combined:images&q=drive", nil))
+	var result struct{ Pages []combinedPage }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || len(result.Pages) != 1 || len(result.Pages[0].Evidence) != 2 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/search?collection=combined:images&q=drive&mode=graph", nil))
+	if w.Code != 400 {
+		t.Fatal(w.Code)
+	}
+
+	for _, tc := range []struct {
+		hash, rev string
+		want      int
+	}{{digest, version, 1}, {"", version, 2}, {strings.Repeat("b", 64), version, 2}, {digest, digest + ":2", 2}} {
+		pages, err := combinePages(selected, []map[string]json.RawMessage{literal, hit("visual_description", tc.hash, tc.rev)})
+		if err != nil || len(pages) != tc.want || pages[0].Page != 12 || pages[0].Evidence[0].Generated {
+			t.Fatal(pages, err)
+		}
+		if tc.want == 1 && (len(pages[0].Evidence) != 2 || !pages[0].Evidence[1].Generated) {
+			t.Fatal(pages)
+		}
+	}
+}
+
+func TestDistinctCombinedRanks(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Index string `json:"full_text_index"`
+			Limit int
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		hits := []map[string]string{}
+		for i := 0; i < min(35, body.Limit); i++ {
+			n := i
+			if body.Index == "visual" {
+				n = 34 - i
+			}
+			hits = append(hits, map[string]string{"_id": fmt.Sprint(n)})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"hits": map[string]any{"hits": hits}})
+	}))
+	defer server.Close()
+	cs := []explorerCollection{{tableURL: server.URL}, {tableURL: server.URL}}
+	seen := map[string]bool{}
+	for page := 0; page < 2; page++ {
+		ids, more, err := combinedRanks(t.Context(), server.Client(), cs, []map[string]any{{"full_text_index": "pdf"}, {"full_text_index": "visual"}}, page*20)
+		if err != nil || more != (page == 0) || len(ids) != 20-page*5 {
+			t.Fatal(ids, more, err)
+		}
+		for _, id := range ids {
+			if seen[id] {
+				t.Fatal("repeated", id)
+			}
+			seen[id] = true
+		}
+	}
+	if len(seen) != 35 {
+		t.Fatal(seen)
 	}
 }

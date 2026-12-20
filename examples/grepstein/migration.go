@@ -73,9 +73,13 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 		return fmt.Errorf("caption tokens must be in 1..8192")
 	}
 	var recipe map[string]any
-	raw, _ := units["producer_json"].(string)
-	if err := json.Unmarshal([]byte(raw), &recipe); err != nil {
-		return err
+	if current, ok := units["producer"].(map[string]any); ok {
+		recipe = current
+	} else {
+		raw, _ := units["producer_json"].(string)
+		if err := json.Unmarshal([]byte(raw), &recipe); err != nil {
+			return err
+		}
 	}
 	config := recipe["config"].(map[string]any)
 	reuse := model == "primary" || model == "recovery"
@@ -143,21 +147,35 @@ func configureCaptions(units map[string]any, model, recovery, inference, secret,
 			provider["api_key"] = "${secret:" + secret + "}"
 		}
 	}
-	config["route_preset"] = "explicit_only"
-	config["routes"] = []any{map[string]any{"extractor": map[string]any{"type": "pdf", "unit": "page"}}}
-	config["ocr"] = map[string]any{"mode": "visual_descriptions", executor: provider, "render": map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}}
-	ocr := config["ocr"].(map[string]any)
-	if format != "" {
-		ocr["caption_format"] = format
+	// Older explicit prompt formats still round-trip through the original
+	// producer contract. New deployments use the sibling recipe.
+	render := map[string]any{"dpi": 150, "resolution": "model_input", "max_dimension": 1600, "max_pixels": 2000000}
+	if executor == "reader" && format == "regions" {
+		config["route_preset"] = "explicit_only"
+		config["routes"] = []any{map[string]any{"extractor": map[string]any{"type": "pdf", "unit": "page"}}}
+		config["ocr"] = map[string]any{"mode": "visual_descriptions", executor: provider, "render": render, "caption_format": format}
+		if revision != "" {
+			config["ocr"].(map[string]any)["caption_revision"] = revision
+		}
+		delete(config, "captioning")
+	} else {
+		delete(config, "ocr")
+		delete(config, "routes")
+		delete(config, "route_preset")
+		granularity := "auto"
+		if format == "page" {
+			granularity = "page"
+		} else if format != "" {
+			granularity = "region"
+		}
+		cap := map[string]any{executor: provider, "render": render, "granularity": granularity}
+		if revision != "" {
+			cap["revision"] = revision
+		}
+		config["captioning"] = cap
 	}
-	if revision != "" {
-		ocr["caption_revision"] = revision
-	}
-	encoded, err := json.Marshal(recipe)
-	if err != nil {
-		return err
-	}
-	units["producer_json"] = string(encoded)
+	delete(units, "producer_json")
+	units["producer"] = recipe
 	units["execution"] = map[string]any{"batch_items": 1, "max_output_tokens_per_item": tokens}
 	return nil
 }
@@ -172,7 +190,8 @@ func runMigration(args []string, output io.Writer) error {
 	endpoint := f.String("url", DefaultAntflyURL, "Antfly API root")
 	table := f.String("table", "", "Required PDF table from the serving collection")
 	suffix := f.String("pipeline", "", "Required physical pipeline suffix")
-	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, promote or restore")
+	coverage := f.String("coverage", "complete", "PDF publication policy (complete or available)")
+	action := f.String("action", "plan", "plan, stage, start, advance, status, cancel, attach, validate, promote or restore")
 	state := f.String("state", "./grepstein-corpus", "Sealed publication for coverage checks")
 	caption := f.String("caption-model", "", "For captions_<version>, primary, recovery or pinned model")
 	executor := f.String("caption-executor", "", "reader or generator (direct models default to generator)")
@@ -234,6 +253,13 @@ func runMigration(args []string, output io.Writer) error {
 	if p.visual() && (*action == "promote" || *action == "restore") {
 		return fmt.Errorf("caption pipelines cannot replace literal search")
 	}
+	available := *coverage == "available"
+	if available && *action == "promote" && *expected == "" {
+		return fmt.Errorf("partial promotion requires --expected-index for rollback")
+	}
+	if *coverage != "complete" && (!available || p.visual() || (*action != "attach" && *action != "validate" && *action != "promote")) {
+		return fmt.Errorf("use --coverage available only for literal PDF attach, validate or promote")
+	}
 	if (*caption != "" || *tokens != 1024 || *executor != "" || *format != "" || *provider != "antfly" || *revision != "") && (!p.visual() || *action != "stage") {
 		return fmt.Errorf("caption options require stage with --pipeline captions_<version>")
 	}
@@ -268,7 +294,7 @@ func runMigration(args []string, output io.Writer) error {
 		}
 		return byName, nil
 	}
-	if *action == "start" || *action == "advance" || *action == "attach" || *action == "promote" {
+	if *action == "start" || *action == "advance" || *action == "attach" || *action == "promote" || *action == "validate" {
 		if *action == "advance" && *job == 0 {
 			return fmt.Errorf("advance requires --job")
 		}
@@ -343,12 +369,12 @@ func runMigration(args []string, output io.Writer) error {
 		} else {
 			result, err = request("POST", path+"/"+*action, map[string]any{})
 		}
-	case "attach", "promote", "restore":
+	case "attach", "validate", "promote", "restore":
 		restore := *action == "restore"
 		if restore && p != originalPipeline {
 			return fmt.Errorf("restore is reserved for the original v1 index")
 		}
-		if *action != "attach" && (*key == "" || len(*key) > 256) {
+		if *action != "attach" && *action != "validate" && (*key == "" || len(*key) > 256) {
 			return fmt.Errorf("alias change needs --alias and --idempotency-key")
 		}
 		var q extractionQualification
@@ -396,7 +422,7 @@ func runMigration(args []string, output io.Writer) error {
 
 			// Reject a pending or misbound target before scanning every source.
 			// Recheck after the scan in case publication changed during qualification.
-			q, e = qualifyPipeline(ctx, client, base, *state, 4, p, *action == "promote")
+			q, e = inspectPublication(ctx, client, base, *state, 4, p, *action == "promote" || *action == "validate", available)
 			if e != nil {
 				return e
 			}
@@ -404,7 +430,7 @@ func runMigration(args []string, output io.Writer) error {
 			if p.visual() {
 				expectedProfile = "captions"
 			}
-			if !q.Complete || q.Records != receipt.Records || q.Profile != expectedProfile {
+			if (!q.Complete && !available) || q.Records != receipt.Records || q.Profile != expectedProfile {
 				return fmt.Errorf("expected a qualified PDF publication")
 			}
 
@@ -429,8 +455,8 @@ func runMigration(args []string, output io.Writer) error {
 			if !pipelineTextIndex(raw, target.artifact) {
 				return fmt.Errorf("unexpected source for %s", target.name)
 			}
-			if *action == "promote" {
-				ready, e := indexComplete(raw)
+			if *action == "promote" || *action == "validate" {
+				ready, e := indexReady(raw, available && !q.Complete)
 				if e != nil {
 					return e
 				}
@@ -439,11 +465,11 @@ func runMigration(args []string, output io.Writer) error {
 				}
 			}
 		}
-		if *action == "attach" {
+		if *action == "attach" || *action == "validate" {
 			return report.Encode(q)
 		}
 		require := "complete"
-		if restore {
+		if restore || (available && !q.Complete) {
 			require = "queryable"
 		}
 		body := map[string]any{"index": p.text, "require": require, "idempotency_key": *key}

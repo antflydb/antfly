@@ -21,7 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"path"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 var errPublicationFailed = errors.New("document_artifact_publication_failed")
@@ -56,14 +62,28 @@ func qualifyMediaUnits(ctx context.Context, client *http.Client, tableURL, id, s
 	return qualifyProducerUnits(ctx, client, tableURL, id, source, expected, profile, corpusUnits)
 }
 func qualifyProducerUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string) (int, error) {
-	return walkQualifiedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, -1)
+	return walkQualifiedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, -1, false)
 }
 
-func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int) (int, error) {
+func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool) (int, error) {
+	return checkPublishedUnits(ctx, client, tableURL, id, source, expected, profile, unitsArtifact, expectedAttempts, requirePDFIdentity, nil)
+}
+func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id, source string, expected int, profile corpusProfile, unitsArtifact string, expectedAttempts int, requirePDFIdentity bool, failedPages []int) (int, error) {
+	var expectedPDF string
+	if requirePDFIdentity && profile.Evidence == pdfPageEvidence && unitsArtifact != corpusUnits {
+		uri, err := url.Parse(source)
+		if err != nil {
+			return 0, err
+		}
+		expectedPDF = strings.TrimSuffix(path.Base(uri.Path), path.Ext(uri.Path))
+		if !pdfDigestPattern.MatchString(expectedPDF) {
+			return 0, fmt.Errorf("%s: missing candidate PDF digest", id)
+		}
+	}
 	attempts := 0
 	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
 	var headers http.Header
-	if visual {
+	if visual || expectedPDF != "" || len(failedPages) > 0 {
 		headers = http.Header{"Prefer": {"retained-snapshot"}}
 	}
 	pageSize := 100
@@ -72,10 +92,13 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 	snapshot := ""
 	for {
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
-		if profile.Evidence == pdfPageEvidence && !visual {
+		if profile.Evidence == pdfPageEvidence && unitsArtifact == corpusUnits {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
+		}
+		if profile.Evidence == pdfPageEvidence && !visual && unitsArtifact != corpusUnits {
+			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
 		if cursor != nil {
 			body["search_after"] = cursor
@@ -86,7 +109,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 		raw, err := corpusRequestHeaders(ctx, client, "POST", tableURL+"/query", body, headers, nil)
 		if err != nil {
 			var upstream *corpusHTTPError
-			if pageSize > 1 && (errors.As(err, &upstream) && upstream.StatusCode == 413) {
+			if pageSize > 1 && (errors.Is(err, errCorpusResponseTooLarge) || errors.As(err, &upstream) && upstream.StatusCode == 413) {
 				pageSize /= 2
 				continue
 			}
@@ -110,6 +133,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 						Source struct {
 							Text       *string `json:"text"`
 							Provenance struct {
+								Digest  string `json:"source_sha256"`
 								Quality struct {
 									Status   string `json:"status"`
 									Verified bool   `json:"human_verified"`
@@ -123,7 +147,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 								Source          string          `json:"source_url"`
 								Used            bool            `json:"transcript_used"`
 								Attempted       *bool           `json:"ocr_attempted"`
-								OCRUsed         bool            `json:"ocr_used"`
+								OCRUsed         *bool           `json:"ocr_used"`
 								TranscriptSpans []struct {
 									Start     *uint64 `json:"start_ms"`
 									End       *uint64 `json:"end_ms"`
@@ -158,6 +182,9 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 		hits := page.Hits.Hits
 		for _, hit := range hits {
 			unit := hit.Source
+			if expectedPDF != "" && unit.Provenance.Digest != expectedPDF {
+				return 0, fmt.Errorf("%s: page %d differs from candidate PDF digest", id, units+1)
+			}
 			text := ""
 			if unit.Text != nil {
 				text = *unit.Text
@@ -175,11 +202,11 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 				}
 				valid := unit.Text != nil && !p.Quality.Verified && p.Attempted != nil && *p.Attempted == (p.Method != "visual_skipped")
 				if text == "" {
-					valid = valid && !p.OCRUsed && (len(p.Regions) == 0 || string(p.Regions) == "null" || string(p.Regions) == "[]") && ((p.Method == "visual_skipped" && p.Status == "") || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
+					valid = valid && (p.OCRUsed == nil || !*p.OCRUsed) && (len(p.Regions) == 0 || string(p.Regions) == "null" || string(p.Regions) == "[]") && ((p.Method == "visual_skipped" && p.Status == "") || (p.Method == "visual_abstained" && p.Status == "completed_no_text"))
 				} else {
 					var ok bool
 					regions, ok = captionRegions(p.Regions, text)
-					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
+					valid = valid && p.Status == "completed" && captionMethod(p.Method) && validCaptionIdentity(p.Model, p.Revision) && p.OCRUsed != nil && *p.OCRUsed && ok && (p.Method != "visual_page_description" || len(regions) == 1)
 					evidence++
 				}
 				if !valid {
@@ -188,8 +215,31 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			}
 
 			if profile.Evidence == pdfPageEvidence {
-				if state := unit.Provenance.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
+				p := unit.Provenance
+				if _, failed := slices.BinarySearch(failedPages, units+1); failed {
+					// Only retain the original literal evidence. A generated replacement
+					// cannot satisfy an incomplete transcription.
+					if p.Status != "failed_ocr" || p.Method != "pdf_text" || p.OCRUsed == nil || *p.OCRUsed || p.Attempted == nil || !*p.Attempted || strings.TrimSpace(text) == "" {
+						return 0, fmt.Errorf("%s: unverifiable partial PDF page %d", id, units+1)
+					}
+				} else if state := p.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
+				}
+				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
+					if p.Attempted == nil || unit.Text == nil || p.Method == "" || strings.HasPrefix(p.Method, "visual_") {
+						return 0, fmt.Errorf("%s: missing literal PDF evidence on page %d", id, units+1)
+					}
+					if *p.Attempted {
+						attempts++
+					}
+				}
+				if !visual && unitsArtifact != corpusUnits {
+					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) {
+						return 0, fmt.Errorf("%s: unverified photo candidate on page %d", id, units+1)
+					}
+					if err := candidateEvidence(id, units+1, text); err != nil {
+						return 0, err
+					}
 				}
 				if unit.Provenance.Page != units+1 {
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
@@ -199,7 +249,7 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			}
 			if profile.Evidence == groundedImageEvidence {
 				blocks, err := validateGroundedImage(text)
-				if err != nil || !unit.Provenance.OCRUsed {
+				if err != nil || unit.Provenance.OCRUsed == nil || !*unit.Provenance.OCRUsed {
 					return 0, fmt.Errorf("%s: missing grounded image evidence: %v", id, err)
 				}
 				evidence += blocks
@@ -212,13 +262,20 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			if !unit.Provenance.Used || len(unit.Provenance.TranscriptSpans) == 0 {
 				return 0, fmt.Errorf("%s: missing transcript timing", id)
 			}
-			var previous uint64
+			var previous, covered uint64
 			for _, span := range unit.Provenance.TranscriptSpans {
 				if span.Start == nil || span.End == nil || span.CharStart == nil || span.CharEnd == nil || *span.End <= *span.Start || *span.Start < previous || *span.CharEnd <= *span.CharStart || *span.CharEnd > uint64(len(text)) {
 					return 0, fmt.Errorf("%s: invalid transcript timestamp/span evidence", id)
 				}
+				if *span.CharStart < covered || strings.TrimSpace(text[covered:*span.CharStart]) != "" || !utf8.ValidString(text[*span.CharStart:*span.CharEnd]) {
+					return 0, fmt.Errorf("%s: overlapping, split or untimed transcript text", id)
+				}
+				covered = *span.CharEnd
 				previous = *span.Start
 				evidence++
+			}
+			if strings.TrimSpace(text[covered:]) != "" {
+				return 0, fmt.Errorf("%s: untimed transcript tail", id)
 			}
 			units++
 		}
@@ -226,10 +283,13 @@ func walkQualifiedUnits(ctx context.Context, client *http.Client, tableURL, id, 
 			break
 		}
 		next := hits[len(hits)-1].Sort
-		if (visual && snapshot == "") || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
+		if (headers != nil && snapshot == "") || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
 			return 0, fmt.Errorf("%s: native unit traversal has no stable continuation", id)
 		}
 		cursor = next
+	}
+	if !visual && (expectedPDF != "" || len(failedPages) > 0) && attempts != expectedAttempts {
+		return 0, fmt.Errorf("%s: literal OCR attempts differ from manifest", id)
 	}
 	if visual && expectedAttempts >= 0 && attempts != expectedAttempts {
 		return 0, fmt.Errorf("%s: visual attempts differ from manifest", id)
@@ -282,4 +342,35 @@ func hasQueryErrors(v json.RawMessage) bool {
 		return false
 	}
 	return true
+}
+
+// Verify the already-published transcript. The sealed window ID supplies a
+// consistency check only and is never used to manufacture searchable text.
+var stampedWindow = regexp.MustCompile(`^doj-[0-9]+:EFTA([0-9]{8})\.pdf:p([0-9]{7})$`)
+var pageStamp = regexp.MustCompile(`\bEFTA[0-9]{8}\b`)
+var literalStamp = regexp.MustCompile(`^[A-Z]{2,10}[0-9]{6,30}$`)
+var figureMarkup = regexp.MustCompile(`(?i)</?figure\b|!\[image(:| (description:|of |[0-9]))`)
+
+func candidateEvidence(id string, page int, text string) error {
+	if figureMarkup.MatchString(text) {
+		return fmt.Errorf("%s: generated figure in literal PDF text on page %d", id, page)
+	}
+	parts := stampedWindow.FindStringSubmatch(id)
+	if parts == nil {
+		return nil
+	}
+	base, _ := strconv.Atoi(parts[1])
+	first, _ := strconv.Atoi(parts[2])
+	expected := fmt.Sprintf("EFTA%08d", base+first+page-2)
+	for {
+		loc := pageStamp.FindStringIndex(text)
+		if loc == nil {
+			break
+		}
+		if text[loc[0]:loc[1]] == expected {
+			return nil
+		}
+		text = text[loc[1]:]
+	}
+	return fmt.Errorf("%s: expected stamp %s missing on PDF page %d", id, expected, page)
 }

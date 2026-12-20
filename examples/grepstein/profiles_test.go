@@ -110,7 +110,7 @@ func TestTranscriptionUsesSharedNativeRecipeAndServerCredentials(t *testing.T) {
 
 func TestTranscriptQualificationChecksEveryUnitAndTimeSpan(t *testing.T) {
 	source := "gs://originals/objects/sha256/" + strings.Repeat("a", 64) + ".wav?generation=123"
-	for _, problem := range []string{"", "missing-time", "empty-text", "missing-unit", "missing-hits", "provider-error"} {
+	for _, problem := range []string{"", "missing-time", "zero-duration", "gap", "tail", "split", "empty-text", "missing-unit", "missing-hits", "provider-error"} {
 		t.Run(problem, func(t *testing.T) {
 			requests := 0
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +135,16 @@ func TestTranscriptQualificationChecksEveryUnitAndTimeSpan(t *testing.T) {
 					text := "hello"
 					if problem == "missing-time" {
 						delete(span, "start_ms")
+					}
+					switch problem {
+					case "zero-duration":
+						span["end_ms"] = 0
+					case "gap":
+						span["char_start"] = 1
+					case "tail":
+						text = "hello world"
+					case "split":
+						text = "hellé"
 					}
 					if problem == "empty-text" {
 						text = ""
@@ -259,6 +269,9 @@ func TestImageProfileNativeGrounding(t *testing.T) {
 		text  string
 		valid bool
 	}{
+		{"![image](0,12,825,950) Disk\n![footer](892,968,992,989)\tAB123456", true},
+		{"![image](1,2,3,4)body", false},
+		{"![image](1,2,3,4) ![text](0,1,2,3) other", false},
 		{"![image](1,10,1000,952) Hard drive\n![footer](0,952,1000,1000)\nID", true},
 		{"![image](1,10,1000,952)hard drive", false},
 		{"![image](1,10,1000,952) car ![unknown](0,1,2,3)", false},
@@ -366,12 +379,30 @@ func TestQualificationDispatchUsesSavedProfile(t *testing.T) {
 	}
 }
 
+func TestCandidateEvidence(t *testing.T) {
+	const id = "doj-03:EFTA00004898.pdf:p0000026"
+	for _, tc := range []struct {
+		text string
+		ok   bool
+	}{
+		{"heading\nEFTA00004931", true}, {"![Image Description: generated] EFTA00004931", false}, {"EFTA0004931", false}, {"EFTA000049310", false}, {"EFT A00004931", false}, {"<FiGuRe>description</figure> EFTA00004931", false}, {"", false},
+	} {
+		if err := candidateEvidence(id, 9, tc.text); (err == nil) != tc.ok {
+			t.Errorf("%q: %v", tc.text, err)
+		}
+	}
+	if err := candidateEvidence("ordinary", 1, ""); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCaptionQualification(t *testing.T) {
-	const source = "gs://originals/test.pdf?generation=1"
-	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "attempt", "missing", "count", "null"} {
+	digest := strings.Repeat("b", 64)
+	source := "gs://originals/" + digest + ".pdf?generation=1"
+	for _, problem := range []string{"", "verified", "offset", "failed", "unbound", "attempt", "missing", "count", "null", "digest", "no-digest"} {
 		t.Run(problem, func(t *testing.T) {
 			page := func(n int, method, state, text string) map[string]any {
-				return map[string]any{"_id": method, "_source": map[string]any{"text": text, "provenance": map[string]any{"source_url": source, "page_number": n, "method": method, "ocr_attempted": method != "visual_skipped", "extraction_status": state}}}
+				return map[string]any{"_id": method, "_source": map[string]any{"text": text, "provenance": map[string]any{"source_sha256": digest, "source_url": source, "page_number": n, "method": method, "ocr_attempted": method != "visual_skipped", "extraction_status": state}}}
 			}
 			good := page(1, "visual_description", "completed", "Car")
 			prov := good["_source"].(map[string]any)["provenance"].(map[string]any)
@@ -391,6 +422,10 @@ func TestCaptionQualification(t *testing.T) {
 				attempts++
 			case "null":
 				region["span"] = []any{nil, 3}
+			case "digest":
+				prov["source_sha256"] = strings.Repeat("c", 64)
+			case "no-digest":
+				delete(prov, "source_sha256")
 			case "verified":
 				prov["quality"] = map[string]bool{"human_verified": true}
 			case "offset":
@@ -405,7 +440,7 @@ func TestCaptionQualification(t *testing.T) {
 				json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
 			}))
 			defer server.Close()
-			count, err := walkQualifiedUnits(context.Background(), server.Client(), server.URL, "test", source, 3, captionProfile(), "document_units_captions_v1", attempts)
+			count, err := walkQualifiedUnits(context.Background(), server.Client(), server.URL, "test", source, 3, captionProfile(), "document_units_captions_v1", attempts, true)
 			if (err == nil) != (problem == "") || err == nil && count != 1 {
 				t.Fatalf("count=%d err=%v", count, err)
 			}

@@ -3027,6 +3027,89 @@ pub const DistanceMetric = enum {
     }
 };
 
+/// Independent generated visual evidence for PDF pages. Supply one reader or image generator. In an inline asset enrichment this produces a second artifact named <name>_visuals when OCR is also configured. A caption-only producer uses the declared artifact name. Update each artifact independently after creation.
+pub const DocumentExtractionCaptioningConfig = struct {
+    reader: ?DocumentExtractionReaderConfig = null,
+    generator: ?antfly_generating_openapi.GeneratorConfig = null,
+    /// Auto uses reader grounding or whole-page generation. Region requires grounded output.
+    granularity: ?[]const u8 = null,
+    /// Auto checks visual eligibility. Explicit reads only the supplied one-based pages or pages with selected regions.
+    selection: ?[]const u8 = null,
+    /// Strictly increasing page numbers for explicit selection.
+    pages: ?[]const i64 = null,
+    /// For explicit grounded selection instead of pages. Run once per selected page and retain only boxes contained within one of its selected regions.
+    regions: ?[]const std.json.Value = null,
+    /// Operator-declared immutable revision for external deployments.
+    revision: ?[]const u8 = null,
+    render: ?DocumentExtractionRenderConfig = null,
+    execution: ?ExecutionPolicy = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "reader", "reader", true },
+        .{ "generator", "generator", false },
+        .{ "granularity", "granularity", true },
+        .{ "selection", "selection", true },
+        .{ "pages", "pages", true },
+        .{ "regions", "regions", true },
+        .{ "revision", "revision", true },
+        .{ "render", "render", true },
+        .{ "execution", "execution", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.reader) |value| {
+            try jw.objectField("reader");
+            try jw.write(value);
+        }
+        if (self.generator) |value| {
+            try jw.objectField("generator");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("generator");
+            try jw.write(@as(?u8, null));
+        }
+        if (self.granularity) |value| {
+            try jw.objectField("granularity");
+            try jw.write(value);
+        }
+        if (self.selection) |value| {
+            try jw.objectField("selection");
+            try jw.write(value);
+        }
+        if (self.pages) |value| {
+            try jw.objectField("pages");
+            try jw.write(value);
+        }
+        if (self.regions) |value| {
+            try jw.objectField("regions");
+            try jw.write(value);
+        }
+        if (self.revision) |value| {
+            try jw.objectField("revision");
+            try jw.write(value);
+        }
+        if (self.render) |value| {
+            try jw.objectField("render");
+            try jw.write(value);
+        }
+        if (self.execution) |value| {
+            try jw.objectField("execution");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Configuration for the `document_extraction` producer. It downloads the source URL and persists derived units such as PDF pages, sections, images, and audio. Native text (PDF text layers, Office documents, HTML, email, plain text) is extracted with no model. Scanned pages and images are read only when `ocr` names a reader or generator, and audio is transcribed only when `transcription` names a transcriber. Units that need a producer that is not configured report `extraction_status` `ocr_not_configured` or `transcription_not_configured`. **Example:** ```json { "source": {"filename_field": "filename", "content_type_field": "mime_type"}, "ocr": {"reader": {"provider": "antfly", "model": "lightonai/LightOnOCR-3-0.8B"}}, "transcription": {"transcriber": {"provider": "antfly", "model": "openai/whisper-small"}} } ```
 pub const DocumentExtractionConfig = struct {
     source: ?DocumentExtractionSourceConfig = null,
@@ -3049,6 +3132,7 @@ pub const DocumentExtractionConfig = struct {
     /// Strip HTML markup from HTML sources before storing their text.
     html_strip_tags: ?bool = null,
     native_text: ?DocumentExtractionNativeTextConfig = null,
+    captioning: ?DocumentExtractionCaptioningConfig = null,
     ocr: ?DocumentExtractionOcrConfig = null,
     transcription: ?DocumentExtractionTranscriptionConfig = null,
     /// How sources that match no explicit route are handled. `mixed_files` (alias `default`) detects PDFs, HTML, email, Office documents, ZIP archives, images, audio, and text. `explicit_only` (alias `none`) records unmatched sources as unsupported. Detection never requests a producer: detected images and audio without a configured producer report `ocr_not_configured` or `transcription_not_configured`.
@@ -3069,6 +3153,7 @@ pub const DocumentExtractionConfig = struct {
         .{ "credentials", "credentials", true },
         .{ "html_strip_tags", "html_strip_tags", true },
         .{ "native_text", "native_text", true },
+        .{ "captioning", "captioning", true },
         .{ "ocr", "ocr", true },
         .{ "transcription", "transcription", true },
         .{ "route_preset", "route_preset", true },
@@ -3127,6 +3212,10 @@ pub const DocumentExtractionConfig = struct {
         }
         if (self.native_text) |value| {
             try jw.objectField("native_text");
+            try jw.write(value);
+        }
+        if (self.captioning) |value| {
+            try jw.objectField("captioning");
             try jw.write(value);
         }
         if (self.ocr) |value| {
