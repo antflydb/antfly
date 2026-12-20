@@ -23,6 +23,38 @@ const service = @import("service.zig");
 const storage = @import("storage/mod.zig");
 const staging = @import("restore_staging.zig");
 
+/// Only committed projection signals advance this local scheduling hint.
+/// The apply callback runs under the store lock and cannot call the scheduler.
+pub const Progress = struct {
+    generation: std.atomic.Value(u64) = .init(1),
+    registration: storage.apply_store.LifecycleListenerRegistration = undefined,
+
+    pub fn attach(self: *Progress, store: *storage.ApplyStore) !void {
+        self.registration = try store.addLifecycleListeners(
+            .{ .ptr = self, .vtable = &.{ .on_projection_signal = observe } },
+            .{ .ptr = self, .vtable = &.{ .matches_key = noKeys, .on_committed_key = unusedKey } },
+        );
+    }
+
+    pub fn detach(self: *Progress, store: *storage.ApplyStore) void {
+        // Synchronous removal drains any callbacks before the runtime is freed.
+        if (!store.removeLifecycleListeners(self.registration)) unreachable;
+    }
+
+    fn observe(ptr: *anyopaque, signal: storage.apply_store.ProjectionSignal) void {
+        const self: *Progress = @ptrCast(@alignCast(ptr));
+        if (signal.wakesRestoreWorker()) _ = self.generation.fetchAdd(1, .release);
+    }
+
+    fn noKeys(_: *anyopaque, _: storage.apply_store.CommittedKeySignal) bool {
+        return false;
+    }
+
+    fn unusedKey(_: *anyopaque, _: storage.apply_store.CommittedKeySignal) void {
+        unreachable;
+    }
+};
+
 pub fn Store(comptime Group: type) type {
     return struct {
         pub fn persistence(group: *Group) jobs.ReplicatedPersistence {

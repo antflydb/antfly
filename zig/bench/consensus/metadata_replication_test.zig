@@ -4178,6 +4178,9 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
         .{ .action = "canceled", .revision = 2 },
         .{ .action = "finish_cancel", .revision = 2 },
     };
+    var restore_progress = antfly.metadata.quepaxa_restore_jobs.Progress{};
+    try restore_progress.attach(survivor.store);
+    defer restore_progress.detach(survivor.store);
     for (cancel_intents, 1304..) |cancel, nonce| {
         const bytes = try std.json.Stringify.valueAlloc(tmp, .{
             .id = restore_id,
@@ -4193,8 +4196,18 @@ test "QuePaxa HTTP catalog runtime serves signed requests with an exclusive engi
             else
                 null,
         }, .{});
+        const restore_epoch = &restore_progress.generation;
+        const before_receipt = restore_epoch.load(.acquire);
         const ack = try survivor.propose(nonce, .{ .apply_restore_staging = bytes });
         _ = try survivor.waitForApplied(ack);
+        const after_receipt = restore_epoch.load(.acquire);
+        try std.testing.expect(after_receipt > before_receipt);
+        // A duplicate owner receipt under a fresh proposal is a no-op.
+        if (std.mem.eql(u8, cancel.action, "canceled")) {
+            const duplicate = try survivor.propose(5305, .{ .apply_restore_staging = bytes });
+            _ = try survivor.waitForApplied(duplicate);
+            try std.testing.expectEqual(after_receipt, restore_epoch.load(.acquire));
+        }
     }
     const canceled_restore = (try survivor.store.loadRestoreStagingProgress(tmp, group, restore_id)) orelse
         return error.RestoreAuthorityFixtureNotAdmitted;

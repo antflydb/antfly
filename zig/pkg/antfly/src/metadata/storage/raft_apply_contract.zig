@@ -159,6 +159,14 @@ pub const ProjectionSignal = struct {
     store_runtime_changed: bool = true,
     /// Borrowed until the synchronous listener returns; null invalidates all groups.
     store_group_ids: ?[]const u64 = null,
+
+    pub fn wakesRestoreWorker(self: ProjectionSignal) bool {
+        return switch (self.kind) {
+            .store => self.store_reports_changed,
+            .restore_job, .schema_progress, .restore_progress => true,
+            else => false,
+        };
+    }
 };
 
 pub const ProjectionListener = struct {

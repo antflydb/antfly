@@ -45081,6 +45081,8 @@ pub const ApplyStore = struct {
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, progress, .{});
         defer self.alloc.free(encoded);
         try txn.put(progress_key, encoded);
+        // This indexed receipt bypasses the full staging command's notification.
+        self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group });
         return true;
     }
 
@@ -45163,6 +45165,8 @@ pub const ApplyStore = struct {
         const encoded = try std.json.Stringify.valueAlloc(self.alloc, progress, .{});
         defer self.alloc.free(encoded);
         try txn.put(progress_key, encoded);
+        // This indexed receipt bypasses the full staging command's notification.
+        self.notifyProjectionListeners(.{ .kind = .restore_job, .metadata_group_id = group });
         return true;
     }
 

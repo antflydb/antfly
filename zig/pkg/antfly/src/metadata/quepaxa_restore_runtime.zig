@@ -47,6 +47,7 @@ pub fn Runtime(comptime Group: type) type {
         prepared_generation: u64 = 0,
         subscription_generation: std.atomic.Value(u64) = .init(0),
         attached: bool = false,
+        progress: restore_jobs.Progress = .{},
 
         pub fn open(alloc: std.mem.Allocator, group: *Group, root: []const u8, base: http_api.ApiHttpServerConfig) !*Self {
             const self = try alloc.create(Self);
@@ -94,6 +95,9 @@ pub fn Runtime(comptime Group: type) type {
             cfg.session_executor = executor;
             cfg.backend_runtime = runtime;
             cfg.subscription_work = .{ .ptr = self, .capture = captureSubscriptionWork };
+            try self.progress.attach(group.store);
+            errdefer self.progress.detach(group.store);
+            cfg.restore_owner_progress_generation = &self.progress.generation;
             cfg.restore_execution_guard = .{ .ptr = self, .is_current = isCurrent, .capture = capture };
             cfg.restore_validation = .{
                 .status = status,
@@ -114,6 +118,7 @@ pub fn Runtime(comptime Group: type) type {
             self.active_generation.store(0, .release);
             kernel.deinitHandler(&self.handler);
             self.api.deinit();
+            self.progress.detach(self.group.store);
             self.group.query_population_jobs = null;
             self.executor.deinit();
             self.backend_runtime.deinit();

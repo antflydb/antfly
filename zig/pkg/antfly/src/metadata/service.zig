@@ -10792,7 +10792,7 @@ pub const MetadataHttpService = struct {
     fn metadataHttpServiceProjectionSignal(ptr: *anyopaque, signal: metadata_storage.raft_apply_store.ProjectionSignal) void {
         const self: *MetadataHttpService = @ptrCast(@alignCast(ptr));
         self.core_projection_changes.mark(signal);
-        if ((signal.kind == .store and signal.store_reports_changed) or signal.kind == .restore_job or signal.kind == .schema_progress or signal.kind == .restore_progress) {
+        if (signal.wakesRestoreWorker()) {
             _ = self.restore_owner_progress_generation.fetchAdd(1, .release);
             self.restore_owner_progress_event.set(self.raft.host.http_host.host.deps.io);
         }
