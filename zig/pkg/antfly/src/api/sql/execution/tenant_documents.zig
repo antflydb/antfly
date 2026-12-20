@@ -276,7 +276,7 @@ pub const Stream = struct {
     }
     pub fn read(x: Access, name: S, id: S) !?local.api_table_read_source.LookupResponse {
         try x.context.ensureActive();
-        return (x.server.table_reads orelse return error.ReadUnavailable).lookup(x.a, name, id, .{ .include_primary_digest = true, .retry_remote_read_index = true, .execution_deadline_ns = x.context.deadline_ns, .cancellation = x.context.cancellation }, .read_index);
+        return (x.server.table_reads orelse return error.ReadUnavailable).lookup(x.a, name, id, .{ .include_primary_digest = true, .preserve_json_numbers = true, .retry_remote_read_index = true, .execution_deadline_ns = x.context.deadline_ns, .cancellation = x.context.cancellation }, .read_index);
     }
 };
 

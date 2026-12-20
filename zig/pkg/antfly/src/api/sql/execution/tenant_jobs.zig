@@ -28,6 +28,9 @@ const Context = local.api_operation.RequestContext;
 const Row = local.api_table_read_source.LookupResponse;
 const Adapter = @import("execution.zig").Adapter;
 const Kind = enum { sql, index, wasm, sync, replicate, cutover };
+// Keep SQL parameters in their original decimal representation through
+// submission, status changes, and the worker's reload of a pending record.
+const job_json: std.json.ParseOptions = .{ .parse_numbers = false };
 const Input = struct { id: S, task: Kind = .sql, statement: S = "", parameters: []const std.json.Value = &.{}, read_tables: []const S = &.{}, keys: []const S = &.{}, source: S = "", module: S = "" };
 // Decode only a scheduling hint. Work reloads the record and rederives
 // the entire key from the live credential and grant before committing.
@@ -214,7 +217,7 @@ pub fn applyPatches(x: docs.Access, data: *docs.Batch, patches: []const std.json
 
 pub fn command(access: docs.Access, adapter: *Adapter, req: docs.Route, body: S) !docs.Response {
     var x = access;
-    const input = std.json.parseFromSliceLeaky(Input, x.a, body, .{}) catch return error.InvalidQueryRequest;
+    const input = std.json.parseFromSliceLeaky(Input, x.a, body, job_json) catch return error.InvalidQueryRequest;
     const id = try key(x, input.id);
     const stream = try docs.Stream.open(x);
     const prior = try docs.Stream.read(x, stream.name, id);
@@ -233,7 +236,7 @@ pub fn command(access: docs.Access, adapter: *Adapter, req: docs.Route, body: S)
         try tx.commit(x, stream);
     } else {
         if (input.task != .sql or input.module.len != 0 or input.read_tables.len != 0 or input.keys.len != 0 or input.source.len != 0 or input.statement.len != 0 or input.parameters.len != 0) return error.InvalidQueryRequest;
-        record = try std.json.parseFromSliceLeaky(Record, x.a, (prior orelse return error.Forbidden).json, .{});
+        record = try std.json.parseFromSliceLeaky(Record, x.a, (prior orelse return error.Forbidden).json, job_json);
         if (req.op == .cancel_job and record.status == .pending) {
             record.status = .canceled;
             if (record.queued) tx.deletes = try clearMarker(x.a, id);
@@ -368,8 +371,8 @@ const Work = struct {
         const manager = server.cfg.user_manager orelse return error.Forbidden;
         var ctx: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s };
         const name = try grants.controlTable(a, server, ctx, profile.grants_table_id orelse return error.Forbidden);
-        const row = (try (server.table_reads orelse return error.ReadUnavailable).lookup(a, name, self.id, .{ .include_primary_digest = true, .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns }, .read_index)) orelse return error.ReadUnavailable;
-        var record = try std.json.parseFromSliceLeaky(Record, a, row.json, .{});
+        const row = (try (server.table_reads orelse return error.ReadUnavailable).lookup(a, name, self.id, .{ .include_primary_digest = true, .preserve_json_numbers = true, .retry_remote_read_index = true, .execution_deadline_ns = ctx.deadline_ns }, .read_index)) orelse return error.ReadUnavailable;
+        var record = try std.json.parseFromSliceLeaky(Record, a, row.json, job_json);
         if (record.status != .pending) return;
         const revision = manager.authorization_revision.load(.acquire);
         var identity = try server.delegatedAgentIdentity(.{ .principal = record.principal, .username = record.username, .instance = record.instance });

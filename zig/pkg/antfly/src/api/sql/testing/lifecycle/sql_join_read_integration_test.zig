@@ -1208,8 +1208,10 @@ const DocumentsCampaign = struct {
         try check(&writer, sql,
             \\{"statement":"DELETE FROM tenant_docs WHERE label='changed' RETURNING _id"}
         , 200, "\"rows_affected\":129");
+        // A queued job must compare the same exact NUMERIC parameter as a
+        // synchronous statement, even after the worker reloads its record.
         const submit =
-            \\{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"campaign","statement":"UPDATE tenant_docs SET label=upper(label) WHERE label=$1","parameters":["missing"]},"tenant_docs"]}
+            \\{"statement":"SUBMIT TENANT JOB $1 ON $2","parameters":[{"id":"campaign","statement":"UPDATE tenant_docs SET label=upper(label) WHERE label=$1 AND $2::numeric <> '9007199254740993.1200'::numeric","parameters":["visible",9007199254740993.1200]},"tenant_docs"]}
         ;
         try check(&reader, sql, submit, 403, null);
         try check(&writer, sql, submit, 200, "pending");
@@ -1225,6 +1227,7 @@ const DocumentsCampaign = struct {
             try std.testing.expect(std.mem.indexOf(u8, result.body, "pending") != null);
             try ctx.io.sleep(.fromMilliseconds(30), .awake);
         } else return error.TenantJobTimedOut;
+        try check(&reader, docs ++ "/t%2FYWxwaGE%2FYQ", null, 200, "visible");
         const pg_backend = @import("../../../../pgwire/backend.zig");
         var pg: @import("../../transport/pgwire.zig").Adapter = .{ .server = ctx.metadata.server.owned_public_http_server.? };
         const backend = pg.backend();
