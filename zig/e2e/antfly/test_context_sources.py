@@ -312,7 +312,20 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
                     other = cluster.data_procs[successor]
                     other.send_signal(signal.SIGSTOP)
                     try:
-                        successor = wait_owner(successor)
+                        # QuePaxa discovery actively attempts a takeover. Give
+                        # the author the first probe interval and grace period.
+                        # Otherwise polling in node order repeatedly hands the
+                        # group to the two lowest IDs when the author is last.
+                        reclaimed = cluster.data_backend == "quepaxa" and wait_until(
+                            lambda: cluster.acquire_quepaxa_work(
+                                session, table, snapshot, group, former
+                            ),
+                            timeout_s=5,
+                            interval_s=0.25,
+                        )
+                        # A real scheduler can win first. Discover that owner
+                        # and pause it on the next iteration.
+                        successor = former if reclaimed else wait_owner(successor)
                     finally:
                         other.send_signal(signal.SIGCONT)
                     if successor == former:
