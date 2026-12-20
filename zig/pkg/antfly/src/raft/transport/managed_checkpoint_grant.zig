@@ -45,7 +45,7 @@ pub const Context = struct {
     }
 
     pub fn verifyPublication(self: Context, classical: proof.ClassicalSignature, donor_receipt: *const proof.ClassicalSignature, donor_extension: *const [proof.hybrid_size]u8, extension: []const u8) !void {
-        try proof.verifyExtension(extension, .mldsa87_required, .{
+        try proof.verifyExtension(extension, .{
             .transcript = self.publication(classical, donor_receipt, donor_extension),
             .public = self.recipient_public,
         });
@@ -65,7 +65,7 @@ pub const Context = struct {
             .capability_response => self.recipient_public,
             else => return error.InvalidCheckpointProof,
         };
-        try proof.verifyExtension(extension, .mldsa87_required, .{ .transcript = transcript_value, .public = public });
+        try proof.verifyExtension(extension, .{ .transcript = transcript_value, .public = public });
     }
 
     fn transcript(self: Context, purpose: proof.Purpose, fields: []const []const u8, classical: proof.ClassicalSignature) proof.Transcript {
@@ -81,16 +81,16 @@ pub const Context = struct {
         };
     }
 
-    pub fn verifyRequest(self: Context, capsule: []const u8, classical: proof.ClassicalSignature, extension: []const u8, floor: proof.Floor) !void {
-        try proof.verifyExtension(extension, floor, .{ .transcript = self.request(capsule, classical), .public = self.recipient_public });
+    pub fn verifyRequest(self: Context, capsule: []const u8, classical: proof.ClassicalSignature, extension: []const u8) !void {
+        try proof.verifyExtension(extension, .{ .transcript = self.request(capsule, classical), .public = self.recipient_public });
     }
 
     pub fn verifyGrant(self: Context, challenge: *const [32]u8, token: *const capability.Header, classical: proof.ClassicalSignature, extension: []const u8) !void {
-        try proof.verifyExtension(extension, .mldsa87_required, .{ .transcript = self.grant(challenge, token, classical), .public = self.donor_public });
+        try proof.verifyExtension(extension, .{ .transcript = self.grant(challenge, token, classical), .public = self.donor_public });
     }
 
-    pub fn verifyReceipt(self: Context, classical: proof.ClassicalSignature, extension: []const u8, floor: proof.Floor) !void {
-        try proof.verifyExtension(extension, floor, .{ .transcript = self.receipt(classical), .public = self.donor_public });
+    pub fn verifyReceipt(self: Context, classical: proof.ClassicalSignature, extension: []const u8) !void {
+        try proof.verifyExtension(extension, .{ .transcript = self.receipt(classical), .public = self.donor_public });
     }
 };
 
@@ -121,9 +121,9 @@ test "managed checkpoint grant binds the request, token, and final receipt" {
     const request_signature = (try recipient.signWithContext(&request.digest(), null, request.purpose.context())).toBytes();
     var encoded_request: [proof.hybrid_size]u8 = undefined;
     proof.encodeHybrid(&request_signature, &encoded_request);
-    try ctx.verifyRequest(capsule, classical, &encoded_request, .mldsa87_required);
-    try t.expectError(error.CheckpointProofDowngrade, ctx.verifyRequest(capsule, classical, "", .mldsa87_required));
-    try t.expectError(error.SignatureVerificationFailed, ctx.verifyRequest("changed capsule", classical, &encoded_request, .legacy_allowed));
+    try ctx.verifyRequest(capsule, classical, &encoded_request);
+    try t.expectError(error.CheckpointProofDowngrade, ctx.verifyRequest(capsule, classical, ""));
+    try t.expectError(error.SignatureVerificationFailed, ctx.verifyRequest("changed capsule", classical, &encoded_request));
 
     const challenge: [32]u8 = @splat(1);
     var issuer: capability.Issuer = .{ .key = @splat(3) };
@@ -142,12 +142,12 @@ test "managed checkpoint grant binds the request, token, and final receipt" {
     const receipt_signature = (try donor.signWithContext(&receipt.digest(), null, receipt.purpose.context())).toBytes();
     var encoded_receipt: [proof.hybrid_size]u8 = undefined;
     proof.encodeHybrid(&receipt_signature, &encoded_receipt);
-    try ctx.verifyReceipt(classical, &encoded_receipt, .mldsa87_required);
-    try t.expectError(error.SignatureVerificationFailed, ctx.verifyReceipt(classical, &encoded_grant, .mldsa87_required));
+    try ctx.verifyReceipt(classical, &encoded_receipt);
+    try t.expectError(error.SignatureVerificationFailed, ctx.verifyReceipt(classical, &encoded_grant));
     try t.expectError(error.ExpiredCheckpointCapability, issuer.verify(&token, ctx.scope, 35));
     var changed = ctx;
     changed.scope.policy_revision += 1;
-    try t.expectError(error.SignatureVerificationFailed, changed.verifyReceipt(classical, &encoded_receipt, .mldsa87_required));
+    try t.expectError(error.SignatureVerificationFailed, changed.verifyReceipt(classical, &encoded_receipt));
     const publication = ctx.publication(classical, &classical, &encoded_receipt);
     const publication_signature = (try recipient.signWithContext(&publication.digest(), null, publication.purpose.context())).toBytes();
     var encoded_publication: [proof.hybrid_size]u8 = undefined;

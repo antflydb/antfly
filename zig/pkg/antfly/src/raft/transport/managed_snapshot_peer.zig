@@ -201,6 +201,32 @@ pub const CheckpointCredentials = struct {
     recipient_public: pq.PublicKey,
     root_path: []const u8,
 
+    /// The peer order is always donor then recipient, on both sides.
+    pub fn fromPins(transfer: Transfer, peers: [2]enrollment.Identity, revision: u64, pins: [2]enrollment.PqPin, key_scope: [16]u8, root_path: []const u8) !CheckpointCredentials {
+        try transfer.validate();
+        if (revision == 0 or transfer.from != peers[0].node_id or transfer.to != peers[1].node_id or
+            !std.meta.eql(peers[0].metadata_incarnation, peers[1].metadata_incarnation)) return error.InvalidCheckpointVerifier;
+        for (&pins) |*pin| {
+            if (!std.crypto.timing_safe.eql([32]u8, pin.key_id, signing.pqKeyId(&pin.public_key))) return error.InvalidCheckpointVerifier;
+        }
+        return .{
+            .scope = .{
+                .metadata_incarnation = peers[0].metadata_incarnation,
+                .data_group = transfer.group,
+                .policy_revision = revision,
+                .leader_term = transfer.bootstrap_term,
+                .cohort = transfer.cohort orelse return error.ManagedSnapshotPeerRejected,
+                .donor = .{ .node = peers[0].node_id, .store = peers[0].store_id, .physical_root = peers[0].root_incarnation, .key_id = pins[0].key_id },
+                .recipient = .{ .node = peers[1].node_id, .store = peers[1].store_id, .physical_root = peers[1].root_incarnation, .key_id = pins[1].key_id },
+                .generation = transfer.generation,
+                .key_scope = key_scope,
+            },
+            .donor_public = pins[0].public_key,
+            .recipient_public = pins[1].public_key,
+            .root_path = root_path,
+        };
+    }
+
     fn context(self: *const CheckpointCredentials) checkpoint_grant.Context {
         return .{ .scope = self.scope, .donor_public = &self.donor_public, .recipient_public = &self.recipient_public };
     }
@@ -296,7 +322,10 @@ pub const Authority = struct {
 
     fn resolveAccess(self: Authority, a: A, transfer: Transfer, role: Role) !Access {
         const get = (if (transfer.cohort == null) self.resolve else self.resolve_cohort) orelse return error.SnapshotTransferProtocolUpgradeRequired;
-        return get(self.ptr, a, transfer, role);
+        var access = try get(self.ptr, a, transfer, role);
+        errdefer access.deinit(a);
+        if (transfer.cohort != null and access.checkpoint == null) return error.CheckpointProofDowngrade;
+        return access;
     }
 
     pub const Answer = struct { body: []u8, read: ?Transfer = null };
@@ -324,7 +353,7 @@ pub const Authority = struct {
             const extension = try enrollment.decodeHex(pq.hybrid_size, offer.value.pq_offer orelse return error.CheckpointProofDowngrade);
             const context = credentials.context();
             if (t.bootstrap_read) {
-                try context.verifyRequest(offer.value.capsule, offer.value.signature, &extension, .mldsa87_required);
+                try context.verifyRequest(offer.value.capsule, offer.value.signature, &extension);
             } else {
                 if (!t.isCohortProbe()) return error.ManagedSnapshotPeerRejected;
                 try context.verifyProbe(context.probeRequest(offer.value.capsule, offer.value.signature), &extension);
@@ -441,7 +470,7 @@ pub const Authority = struct {
                 const receipt_start = grant_start + pq.hybrid_size;
                 const token = response.body[token_start..][0..@sizeOf(capability.Header)];
                 try context.verifyGrant(&challenge, token, response.body[0..64].*, response.body[grant_start..receipt_start]);
-                try context.verifyReceipt(receipt.?, response.body[receipt_start..], .mldsa87_required);
+                try context.verifyReceipt(receipt.?, response.body[receipt_start..]);
                 const donor_extension = response.body[receipt_start..][0..pq.hybrid_size];
                 result.strict = .{ .token = token.*, .receipt = donor_extension.*, .publication = undefined };
                 try current.signCheckpoint(a, context.publication(result.signature, &receipt.?, donor_extension), &result.strict.?.publication);
@@ -490,7 +519,7 @@ pub const Authority = struct {
                 if (encoded.len != ReadGrant.max_proof_len) return error.CheckpointProofDowngrade;
                 const context = credentials.context();
                 const donor_extension = encoded[expected..][0..pq.hybrid_size];
-                try context.verifyReceipt(receipt, donor_extension, .mldsa87_required);
+                try context.verifyReceipt(receipt, donor_extension);
                 try context.verifyPublication(sig, &receipt, donor_extension, encoded[expected + pq.hybrid_size ..]);
             } else if (encoded.len != expected) return error.ManagedSnapshotPeerRejected;
         }
@@ -859,14 +888,11 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     try authority.probeCohort(a, executor, "https://checkpoint.invalid", probe, cut, 1000, &cancellation);
     try authority.verifyGrantAndCheckpoint(a, transfer, grant.proof(), .recipient, cut);
     fixture.strict = false;
-    try t.expectError(error.ManagedSnapshotPeerRejected, authority.admit(a, transfer, grant.header()[offset..]));
-    try t.expectError(error.ManagedSnapshotPeerRejected, authority.verifyGrant(a, transfer, grant.proof(), .recipient));
-    const historical = try authority.negotiateRead(a, executor, "https://checkpoint.invalid", transfer, 1000, &cancellation);
-    try t.expectEqual(ReadGrant.legacy_proof_len, historical.proof().len);
-    try authority.admit(a, transfer, historical.header()[offset..]);
-    try authority.verifyGrant(a, transfer, historical.proof(), .recipient);
+    try t.expectError(error.CheckpointProofDowngrade, authority.admit(a, transfer, grant.header()[offset..]));
+    try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, transfer, grant.proof(), .recipient));
+    try t.expectError(error.CheckpointProofDowngrade, authority.negotiateRead(a, executor, "https://checkpoint.invalid", transfer, 1000, &cancellation));
     fixture.strict = true;
-    try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, transfer, historical.proof(), .recipient));
+    try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, transfer, grant.proof()[0..ReadGrant.legacy_proof_len], .recipient));
 }
 
 test "Raft directory grant admits a lagging voter only under a current donor" {

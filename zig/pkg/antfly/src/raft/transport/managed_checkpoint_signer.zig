@@ -29,15 +29,14 @@ pub const RetainedFloor = struct {
         return self.newest.load(.acquire) != 0;
     }
 
-    pub fn observe(self: *RetainedFloor, durable_revision: ?u64) !proof.Floor {
+    pub fn observe(self: *RetainedFloor, durable_revision: ?u64) !void {
         if (durable_revision) |revision| {
             if (revision == 0) return error.InvalidCheckpointProofPolicy;
             if (self.newest.fetchMax(revision, .acq_rel) > revision)
                 return error.CheckpointProofDowngrade;
-            return .mldsa87_required;
+            return;
         }
         if (self.activated()) return error.CheckpointProofDowngrade;
-        return .legacy_allowed;
     }
 };
 
@@ -116,12 +115,12 @@ test "hosted checkpoint signer uses the prepared enrolled physical root" {
 test "hosted checkpoint floor rejects delayed and missing policy revisions" {
     const t = std.testing;
     var observed: RetainedFloor = .{};
-    try t.expectEqual(proof.Floor.legacy_allowed, try observed.observe(null));
+    try observed.observe(null);
     try t.expectError(error.InvalidCheckpointProofPolicy, observed.observe(0));
-    try t.expectEqual(proof.Floor.mldsa87_required, try observed.observe(11));
+    try observed.observe(11);
     try t.expectError(error.CheckpointProofDowngrade, observed.observe(null));
     try t.expectError(error.CheckpointProofDowngrade, observed.observe(10));
-    try t.expectEqual(proof.Floor.mldsa87_required, try observed.observe(11));
-    try t.expectEqual(proof.Floor.mldsa87_required, try observed.observe(14));
+    try observed.observe(11);
+    try observed.observe(14);
     try t.expectError(error.CheckpointProofDowngrade, observed.observe(11));
 }

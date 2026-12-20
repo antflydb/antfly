@@ -3503,6 +3503,8 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const metadata_group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
     const TestAuthority = struct {
         metadata: *MetadataOwner,
+        paths: [2][]const u8,
+        pins: [2]enrollment.PqPin = undefined,
         roots: [2]signing.State,
         keys: []const u8,
         wrong_keys: []const u8,
@@ -3604,6 +3606,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             if (role == .source and mode == .new_leader_term) status.hard.current_term += 1;
             if (fresh and mode == .dirty_receiver) status.last_index = 1;
             return .{
+                .checkpoint = if (t.cohort != null) try peer.CheckpointCredentials.fromPins(t, .{ source_identity, target_identity }, 1, self.pins, @splat(19), self.paths[if (role == .source) @as(usize, 0) else 1]) else null,
                 .source = source_identity,
                 .recipient = target_identity,
                 .membership = try peer.localMembership(t, role, .{ source_voters, destination_voters }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
@@ -3651,7 +3654,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     var metadata_owner = try MetadataOwner.init(a, .{ .root_dir = metadata_root });
     var metadata_open = true;
     defer if (metadata_open) metadata_owner.deinit();
-    var authority = TestAuthority{ .metadata = &metadata_owner, .roots = .{ try signing.loadOrCreate(a, io, dir1), try signing.loadOrCreate(a, io, dir2) }, .keys = keys, .wrong_keys = other };
+    var authority = TestAuthority{ .metadata = &metadata_owner, .paths = .{ dir1, dir2 }, .roots = .{ try signing.loadOrCreate(a, io, dir1), try signing.loadOrCreate(a, io, dir2) }, .keys = keys, .wrong_keys = other };
     defer for (&authority.roots) |*root| std.crypto.secureZero(u8, &root.seed);
     try metadata_owner.applyStandaloneCommand(metadata_group, .{ .initialize_metadata_incarnation = authority.voterIdentity(0).metadata_incarnation });
     for (0..2) |n| {
@@ -3784,9 +3787,19 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const pull_path = try std.fs.path.join(a, &.{ dir2, "bootstrap-projection" });
     defer a.free(pull_path);
     authority.destination.root_dir = pull_path;
+    for (authority.paths, &authority.pins) |root_path, *pin| {
+        var pq_identity = try signing.preparePqIdentity(a, io, root_path);
+        defer std.crypto.secureZero(u8, &pq_identity.seed);
+        var pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_identity.seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+        pin.* = .{ .key_id = pq_identity.key_id, .public_key = pair.public_key.toBytes() };
+    }
+    var issuer = try @import("transport/managed_checkpoint_read_capability.zig").Issuer.init(io);
+    defer issuer.deinit();
     var donor_auth = configured;
     donor_auth.local_node_id = 1;
     donor_auth.resolve_cohort = TestAuthority.resolve;
+    donor_auth.issuer = &issuer;
     donor_auth.open_checkpoint = TestAuthority.openCheckpoint;
     var recipient_auth = configured;
     recipient_auth.local_node_id = 2;

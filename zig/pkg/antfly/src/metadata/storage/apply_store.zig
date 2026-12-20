@@ -102793,17 +102793,36 @@ fn runManagedHiddenTableRecovery() !void {
                     return id == self.status[0].group_id;
                 }
 
+                const proof_codec = @import("../../raft/transport/managed_checkpoint_proof.zig");
+                const policy_revision = 1;
+
+                fn pins(self: *@This()) ![2]store_root_enrollment.PqPin {
+                    const resolved = try self.metadata_store.resolveStoreRootPqPins(self.metadata_group, self.identities);
+                    return .{ resolved[0] orelse return error.InvalidCheckpointVerifier, resolved[1] orelse return error.InvalidCheckpointVerifier };
+                }
+
+                fn offerKeys(ptr: *anyopaque, data_group_id: u64, commitment: [32]u8, from: store_root_enrollment.Identity, to: store_root_enrollment.Identity) !cohort_transport.CheckpointAuthority.Resolved {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (data_group_id != self.status[0].group_id or !std.meta.eql(commitment, self.commitment) or
+                        !self.identities[0].matchesClaim(from) or !self.identities[1].matchesClaim(to)) return error.StoreRootEnrollmentChanged;
+                    const pair = try self.pins();
+                    return .{ .policy_revision = policy_revision, .keys = .{ .sender_public = pair[0].public_key, .sender_id = pair[0].key_id, .recipient_id = pair[1].key_id } };
+                }
+
+                fn signOffer(ptr: *anyopaque, from: store_root_enrollment.Identity, transcript: proof_codec.Transcript) !proof_codec.Signature {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (!self.identities[0].matchesClaim(from)) return error.StoreRootEnrollmentChanged;
+                    const owner: @import("../../raft/transport/managed_checkpoint_signer.zig").Owner = .{ .incarnation = from.root_incarnation, .classical_public_key = from.public_key };
+                    return owner.signOffer(self.metadata_store.alloc, self.io, self.nodes[0].replica_root_dir, transcript);
+                }
+
                 fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, authorization_transfer: managed_peer.Transfer, role: managed_peer.Role) !managed_peer.Access {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (role == .recipient and self.deny_recipient.load(.acquire)) return error.ManagedSnapshotPeerRejected;
                     if (authorization_transfer.from != self.nodes[0].node_id or authorization_transfer.to != self.nodes[1].node_id or
                         !std.meta.eql(authorization_transfer.cohort, @as(?[32]u8, self.commitment))) return error.ManagedSnapshotPeerRejected;
                     const index: usize = if (role == .source) 0 else 1;
-                    for (self.identities) |identity| {
-                        const enrolled = try self.metadata_store.storeRootControlJson(alloc, self.metadata_group, .{ .enrollment_status = identity });
-                        defer alloc.free(enrolled);
-                        try identity.requireEnrolled(alloc, enrolled);
-                    }
+                    const credentials = try managed_peer.CheckpointCredentials.fromPins(authorization_transfer, self.identities, policy_revision, try self.pins(), self.keyring.scope, self.nodes[index].replica_root_dir);
                     const membership = try managed_peer.cohortMembership(authorization_transfer, role, self.voters, self.status[index]);
                     var signing_root = try local.storage_db_root_signing_identity.load(alloc, self.io, self.nodes[index].replica_root_dir);
                     defer std.crypto.secureZero(u8, &signing_root.seed);
@@ -102815,6 +102834,7 @@ fn runManagedHiddenTableRecovery() !void {
                             .scope = self.keyring.scope,
                             .keyring_path = try alloc.dupe(u8, if (role == .recipient and self.use_wrong_key.load(.acquire)) self.wrong_key_path else self.keyring.keyring_path),
                         },
+                        .checkpoint = credentials,
                         .root = signing_root,
                         .io = self.io,
                     };
@@ -102851,7 +102871,11 @@ fn runManagedHiddenTableRecovery() !void {
             const fixtures_path = try std.fs.path.join(scratch, &.{ root_parent, "cohort-live-network" });
             var artifact_store = try transport.FileSnapshotStore.init(a, .{ .root_dir = fixtures_path });
             defer artifact_store.deinit();
+            var issuer = try @import("../../raft/transport/managed_checkpoint_read_capability.zig").Issuer.init(io);
+            defer issuer.deinit();
+            const receiver_mount = mounted_ranges[2].mounts.get(second_group).?;
             const donor_credentials: managed_peer.Authority = .{
+                .issuer = &issuer,
                 .local_node_id = voter_ids[0],
                 .ptr = &peers,
                 .requires_protection = PeerFixture.protectedGroup,
@@ -102894,19 +102918,26 @@ fn runManagedHiddenTableRecovery() !void {
                 .snapshot = .{ .metadata = .{ .index = checkpoint_index, .term = checkpoint_term, .conf_state = .{ .voters = members } } },
             })) == .accepted);
             const attempt = relational_mount.link.takeCheckpoint().?;
-            try relational_mount.link.announceCheckpoint(attempt, checkpoint_offer);
-            var completions: [1]raft_engine.runtime.snapshot_transport_iface.SnapshotCompletion = undefined;
-            for (0..500) |_| {
-                if (sender.drainCompletions(&completions) == 1) {
-                    try std.testing.expectEqual(attempt, completions[0].key());
-                    try std.testing.expectEqual(.delivered, completions[0].status);
-                    break;
+            {
+                const offer_authority: cohort_transport.CheckpointAuthority = .{ .ptr = &peers, .resolve = PeerFixture.offerKeys, .sign = PeerFixture.signOffer };
+                relational_mount.link.checkpoint_authority = offer_authority;
+                receiver_mount.link.checkpoint_authority = offer_authority;
+                defer {
+                    relational_mount.link.checkpoint_authority = null;
+                    receiver_mount.link.checkpoint_authority = null;
                 }
-                try io.sleep(.fromMilliseconds(2), .awake);
-            } else return error.TestUnexpectedResult;
-
+                try relational_mount.link.announceCheckpoint(attempt, checkpoint_offer);
+                var completions: [1]raft_engine.runtime.snapshot_transport_iface.SnapshotCompletion = undefined;
+                for (0..500) |_| {
+                    if (sender.drainCompletions(&completions) == 1) {
+                        try std.testing.expectEqual(attempt, completions[0].key());
+                        try std.testing.expectEqual(.delivered, completions[0].status);
+                        break;
+                    }
+                    try io.sleep(.fromMilliseconds(2), .awake);
+                } else return error.TestUnexpectedResult;
+            }
             const recipient_keys: DataRuntime.ManagedRangeKeys = .{ .operator_secret = secret, .grant_secret = grant_secret, .field_keyring_path = fields.path };
-            const receiver_mount = mounted_ranges[2].mounts.get(second_group).?;
             const old_epoch = receiver_mount.owner_epoch;
             const original_host = receiver_mount.host;
             try DataRuntime.DataServer.prepareManagedCheckpoint(&mounted_ranges[2], native_nodes[2], &snapshot_client, recipient_keys, null, null);

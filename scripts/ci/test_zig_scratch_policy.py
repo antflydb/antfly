@@ -711,6 +711,31 @@ class HybridProofPolicy(unittest.TestCase):
         for action in ("worker.process(", "worker.recover(", "worker.collectTrash("):
             self.assertLess(auth, runtime.index(action))
 
+    def test_managed_checkpoint_issuance_requires_both_pins_and_activation(self):
+        root = ROOT / "antfly/src"
+        runtime = (root / "data/runtime.zig").read_text()
+        peer = function_flow(runtime, "resolveManagedCohortPeer")
+        self.assertIn(
+            "verified.policy_revisionorelsereturnerror.CheckpointProofDowngrade", peer
+        )
+        self.assertIn("CheckpointCredentials.fromPins(", peer)
+        link = (root / "raft/transport/managed_cohort.zig").read_text()
+        transcript = function_flow(link, "policyTranscript")
+        self.assertIn(
+            "purpose==.checkpoint_offerandresolved.policy_revision==null", transcript
+        )
+        for name in ("signCheckpointOffer", "verifyCheckpointOffer"):
+            flow = function_flow(link, name)
+            self.assertIn(
+                "checkpoint_authorityorelsereturnerror.InvalidCheckpointVerifier", flow
+            )
+            self.assertIn("policyTranscript(.checkpoint_offer,", flow)
+        access = function_flow(
+            (root / "raft/transport/managed_snapshot_peer.zig").read_text(),
+            "resolveAccess",
+        )
+        self.assertIn("transfer.cohort!=nullandaccess.checkpoint==null", access)
+
     def test_publication_cleanup_pins_enrolled_signer_before_raft_write(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()

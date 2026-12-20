@@ -182,14 +182,7 @@ pub const CheckpointAuthority = struct {
     };
     pub const Resolved = struct {
         policy_revision: ?u64,
-        keys: ?Keys = null,
-        /// A rolling-upgrade caller must prove peer support before emitting
-        /// a hybrid offer while the durable floor still permits legacy peers.
-        prefer_hybrid: bool = false,
-
-        fn floor(self: *const Resolved) checkpoint_proof.Floor {
-            return if (self.policy_revision != null) .mldsa87_required else .legacy_allowed;
-        }
+        keys: Keys,
     };
 
     ptr: *anyopaque,
@@ -578,7 +571,7 @@ pub const Link = struct {
             break :cached peer.inbound_public orelse return error.StaleCohortChannel;
         } else extension[0..@sizeOf(checkpoint_proof.PublicKey)];
         const proof = try self.peerTranscript(peer, try self.ownPeer(), purpose, header, payload, classical);
-        checkpoint_proof.verifyExtension(extension[extension.len - checkpoint_proof.hybrid_size ..], .mldsa87_required, .{
+        checkpoint_proof.verifyExtension(extension[extension.len - checkpoint_proof.hybrid_size ..], .{
             .transcript = proof,
             .public = public,
         }) catch return error.Forbidden;
@@ -618,15 +611,14 @@ pub const Link = struct {
 
     // A live offer or rotation vote must not cross an activation boundary,
     // even if both physical roots and their verifier keys stay unchanged.
-    // Before activation keep the original three-field route for rolling upgrades.
+    // Rotation can precede activation. Bind that state to revision zero.
     fn policyTranscript(self: *const Link, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, resolved: *const CheckpointAuthority.Resolved) !checkpoint_proof.Transcript {
-        const keys = if (resolved.keys) |*keys| keys else return error.InvalidCheckpointVerifier;
-        const route = if (resolved.policy_revision) |revision| strict: {
-            if (revision == 0) return error.InvalidCheckpointProofPolicy;
-            var encoded: [8]u8 = undefined;
-            std.mem.writeInt(u64, &encoded, revision, .big);
-            break :strict checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload, &encoded });
-        } else checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload });
+        const keys = &resolved.keys;
+        if (resolved.policy_revision == 0) return error.InvalidCheckpointProofPolicy;
+        if (purpose == .checkpoint_offer and resolved.policy_revision == null) return error.CheckpointProofDowngrade;
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, resolved.policy_revision orelse 0, .big);
+        const route = checkpoint_proof.routeDigest(purpose, &.{ &self.commitment, header, payload, &encoded });
         return .{
             .purpose = purpose,
             .sender_key_id = keys.sender_id,
@@ -661,9 +653,9 @@ pub const Link = struct {
         const classical = body[checkpoint_activation_classical_end - @sizeOf(Signature) ..][0..@sizeOf(Signature)].*;
         try signing.verify(peer.identity.public_key, &self.transcript(checkpoint_activation_domain, header, payload), classical);
         const binding = try authority.resolve(authority.ptr, self.group, self.commitment, peer.identity, local_identity);
-        const keys = if (binding.keys) |*value| value else return error.InvalidCheckpointVerifier;
+        const keys = &binding.keys;
         const activation_proof_transcript = self.activationTranscript(header, payload, classical, keys);
-        try checkpoint_proof.verifyExtension(body[checkpoint_activation_classical_end..], .mldsa87_required, .{ .transcript = activation_proof_transcript, .public = &keys.sender_public });
+        try checkpoint_proof.verifyExtension(body[checkpoint_activation_classical_end..], .{ .transcript = activation_proof_transcript, .public = &keys.sender_public });
         return receive(self.receiver.ptr, peer.identity, cut);
     }
 
@@ -677,7 +669,7 @@ pub const Link = struct {
         const peer = &self.peers[findPeer(self.voter_ids, node) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
         const binding = try authority.resolve(authority.ptr, self.group, self.commitment, source, peer.identity);
-        const keys = if (binding.keys) |*value| value else return error.InvalidCheckpointVerifier;
+        const keys = &binding.keys;
         const header = self.prefix(node, cut.nonce);
         const payload = try cut.encode();
         const classical = try self.signer.sign(&self.transcript(checkpoint_activation_domain, &header, &payload));
@@ -694,20 +686,14 @@ pub const Link = struct {
 
     fn verifyRotationReadiness(self: *const Link, authority: CheckpointAuthority, source: Identity, destination: Identity, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: []const u8) !void {
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, destination);
-        const enrolled: ?checkpoint_proof.Authority = if (resolved.keys) |*keys|
-            .{ .transcript = try self.policyTranscript(purpose, header, payload, classical, &resolved), .public = &keys.sender_public }
-        else
-            null;
-        const floor: checkpoint_proof.Floor = if (enrolled != null) .mldsa87_required else resolved.floor();
-        try checkpoint_proof.verifyExtension(extension, floor, enrolled);
+        try checkpoint_proof.verifyExtension(extension, .{
+            .transcript = try self.policyTranscript(purpose, header, payload, classical, &resolved),
+            .public = &resolved.keys.sender_public,
+        });
     }
 
     fn signRotationReadiness(self: *const Link, authority: CheckpointAuthority, source: Identity, destination: Identity, purpose: checkpoint_proof.Purpose, header: []const u8, payload: []const u8, classical: Signature, extension: *[checkpoint_proof.hybrid_size]u8) !usize {
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, destination);
-        if (resolved.keys == null) {
-            if (resolved.floor() == .mldsa87_required) return error.InvalidCheckpointVerifier;
-            return 0;
-        }
         const signature = try authority.sign(authority.ptr, source, try self.policyTranscript(purpose, header, payload, classical, &resolved));
         checkpoint_proof.encodeHybrid(&signature, extension);
         return extension.len;
@@ -794,21 +780,18 @@ pub const Link = struct {
     }
 
     fn verifyCheckpointOffer(self: *const Link, source: Identity, header: []const u8, payload: []const u8, classical: Signature, extension: []const u8) !void {
-        const authority = self.checkpoint_authority orelse
-            return checkpoint_proof.verifyExtension(extension, .legacy_allowed, null);
+        const authority = self.checkpoint_authority orelse return error.InvalidCheckpointVerifier;
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, try self.localIdentity());
-        const proof_authority: ?checkpoint_proof.Authority = if (resolved.keys) |*keys|
-            .{ .transcript = try self.policyTranscript(.checkpoint_offer, header, payload, classical, &resolved), .public = &keys.sender_public }
-        else
-            null;
-        try checkpoint_proof.verifyExtension(extension, resolved.floor(), proof_authority);
+        try checkpoint_proof.verifyExtension(extension, .{
+            .transcript = try self.policyTranscript(.checkpoint_offer, header, payload, classical, &resolved),
+            .public = &resolved.keys.sender_public,
+        });
     }
 
     fn signCheckpointOffer(self: *const Link, recipient: Identity, header: []const u8, payload: []const u8, classical: Signature, output: *[checkpoint_proof.hybrid_size]u8) !usize {
-        const authority = self.checkpoint_authority orelse return 0;
+        const authority = self.checkpoint_authority orelse return error.InvalidCheckpointVerifier;
         const source = try self.localIdentity();
         const resolved = try authority.resolve(authority.ptr, self.group, self.commitment, source, recipient);
-        if (resolved.floor() == .legacy_allowed and !resolved.prefer_hybrid) return 0;
         const signature = try authority.sign(authority.ptr, source, try self.policyTranscript(.checkpoint_offer, header, payload, classical, &resolved));
         checkpoint_proof.encodeHybrid(&signature, output);
         return output.len;
@@ -1481,7 +1464,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
             try std.testing.expectEqual(@as(u128, 3), sender.root_incarnation);
             try std.testing.expectEqual(@as(u128, 5), recipient.root_incarnation);
             const public = self.sender.public_key.toBytes();
-            return .{ .policy_revision = self.revision, .prefer_hybrid = true, .keys = .{
+            return .{ .policy_revision = self.revision, .keys = .{
                 .sender_id = checkpoint_proof.keyId(&public),
                 .sender_public = public,
                 .recipient_id = self.recipient,
@@ -1593,15 +1576,8 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     try std.testing.expectEqual(@as(u16, 403), invalid.status);
     try std.testing.expect(capture.received == null);
 
-    var accepted = try router.handle(a, .{ .method = .POST, .uri = checkpoint_path, .body = &frame });
-    defer accepted.deinit(a);
-    try std.testing.expectEqual(@as(u16, 202), accepted.status);
-    try std.testing.expectEqual(offer, capture.received.?);
-
-    var replay = try router.handle(a, .{ .method = .POST, .uri = checkpoint_path, .body = &frame });
-    defer replay.deinit(a);
-    try std.testing.expectEqual(@as(u16, 403), replay.status);
-    try std.testing.expectEqualStrings("replayed batch", replay.body);
+    try std.testing.expectError(error.InvalidCheckpointVerifier, follower.acceptEnvelope(&frame, true));
+    try std.testing.expect(capture.received == null);
 
     const pq_sender = try checkpoint_proof.MLDSA87.KeyPair.generateDeterministic(@splat(13));
     const pq_recipient = try checkpoint_proof.MLDSA87.KeyPair.generateDeterministic(@splat(14));
@@ -1626,19 +1602,23 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     pq.revision = 18;
     try std.testing.expectError(error.SignatureVerificationFailed, follower.acceptEnvelope(&hybrid, true));
     pq.revision = null;
-    var historical: [checkpoint_proof.hybrid_size]u8 = undefined;
-    _ = try leader.signCheckpointOffer(peers[1].identity, header, payload, classical, &historical);
-    try follower.verifyCheckpointOffer(peers[0].identity, header, payload, classical, &historical);
-    try follower.verifyCheckpointOffer(peers[0].identity, header, payload, classical, "");
-    pq.revision = 17;
-    try std.testing.expectError(error.SignatureVerificationFailed, follower.acceptEnvelope(&(frame ++ historical), true));
+    try std.testing.expectError(error.CheckpointProofDowngrade, leader.signCheckpointOffer(peers[1].identity, header, payload, classical, &extension));
+    try std.testing.expectError(error.CheckpointProofDowngrade, follower.verifyCheckpointOffer(peers[0].identity, header, payload, classical, ""));
+    try std.testing.expectError(error.CheckpointProofDowngrade, follower.acceptEnvelope(&hybrid, true));
     try std.testing.expect(capture.received == null);
+    pq.revision = 17;
     const expected_recipient = pq.recipient;
     pq.recipient[0] ^= 1;
     try std.testing.expectError(error.SignatureVerificationFailed, follower.acceptEnvelope(&hybrid, true));
     pq.recipient = expected_recipient;
-    try follower.acceptEnvelope(&hybrid, true);
+    var accepted = try router.handle(a, .{ .method = .POST, .uri = checkpoint_path, .body = &hybrid });
+    defer accepted.deinit(a);
+    try std.testing.expectEqual(@as(u16, 202), accepted.status);
     try std.testing.expectEqual(offer, capture.received.?);
+    var replay = try router.handle(a, .{ .method = .POST, .uri = checkpoint_path, .body = &hybrid });
+    defer replay.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), replay.status);
+    try std.testing.expectEqualStrings("replayed batch", replay.body);
     try std.testing.expectError(error.ReplayedCohortBatch, follower.acceptEnvelope(&hybrid, true));
 
     follower.receiver.approve_checkpoint_activation = Capture.approve;
@@ -1655,7 +1635,7 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     const cut_bytes = try cut.encode();
     const request_ed = try leader.signer.sign(&leader.transcript(checkpoint_activation_domain, &cut_header, &cut_bytes));
     const binding = try authority.resolve(authority.ptr, leader.group, leader.commitment, peers[0].identity, peers[1].identity);
-    const request_proof = leader.activationTranscript(&cut_header, &cut_bytes, request_ed, &binding.keys.?);
+    const request_proof = leader.activationTranscript(&cut_header, &cut_bytes, request_ed, &binding.keys);
     const request_pq = try authority.sign(authority.ptr, peers[0].identity, request_proof);
     checkpoint_proof.encodeHybrid(&request_pq, &extension);
     const approval_frame = cut_header ++ cut_bytes ++ request_ed ++ extension;

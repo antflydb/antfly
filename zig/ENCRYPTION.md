@@ -3810,7 +3810,7 @@ can migrate with PR #2007.
 | Replication source-apply and acknowledgement | Decoder 342 supports ML-DSA-87 countersignatures over the signed stage and physical acknowledgement commitments. Replay an in-flight decision with a retained verifier and check that a newly submitted classical acknowledgement cannot advance it. [Source proofs](pkg/antfly/src/api/replication_source_apply_attestation.zig) · [Prepared transactions](pkg/antfly/src/system_catalog/prepared_transactions.zig) |
 | Managed table-file offers, work requests and acknowledgments | Fresh managed reads, cohort attestations, reservation offers, installation receipts and rotation confirmations require topology protocol 338 or later and an enrolled ML-DSA-87 verifier. Replicas countersign the first request, including checkpoint authority reads. Missing or stale keys stop the operation. The coordinator checks the assigned verifier and metadata rechecks enrollment at commit. Observing an existing installation requires exact agreement with the durable evidence. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
-| Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Checkpoint offers, grants and receipts support an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
+| Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Managed cohort checkpoint offers, grants and receipts require an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
 | SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
 
 Upgrade hot-standby readers before activating the ML-DSA-87 minimum
@@ -4000,29 +4000,26 @@ countersignature alongside the original Ed25519 route proof. It binds
 both enrolled verifier fingerprints, the exact Ed25519 signature, and a
 SHA-384 digest of the canonical route fields. Offers, snapshot requests,
 grants, receipts and capability probes each use a distinct signing
-context. The verifier takes the public key from enrollment and rejects
-an absent extension when the minimum proof algorithm requires ML-DSA-87.
-Focused tests cover the proof format and the metadata policy that binds
-activation to a cluster and data group. The policy comparison rejects
-replacement snapshots that remove an activation, rewind its revision,
-or change its cohort at the same revision. The offer transport can
-use these proofs through an authority port. The internal catalog
-read authenticates the requesting voter with its bootstrap ticket
-and resolves the peer's current enrollment and the policy revision
-in the same metadata transaction. Hosted offer workers use that
-read and the prepared key at the current physical root. A mounted
-group rejects delayed or missing policy revisions after observing a
-strict revision. Once activated, the countersignature on each live
-checkpoint offer and rotation readiness vote also covers the policy
-revision. A vote or offer from an earlier revision fails even if both
-physical roots and keys are unchanged. Before activation
-the signed fields are unchanged. This change leaves retained proof formats
-and historical verification unchanged.
-Compatibility with an older catalog requires a
-fresh read of its decoder version and exact bootstrap ticket.
-Snapshot grants and cutover use the same authority. The native recovery
-suite exercises hybrid offer and grant negotiation, downgrade rejection,
-and recovery with the retained policy floor. Qualify strict activation
+context. The verifier requires the enrolled public key and rejects a
+missing countersignature. The internal catalog authenticates the requesting
+voter with its bootstrap ticket and resolves both enrollments and the
+policy revision in one metadata transaction.
+
+Activate the group policy before transferring a managed cohort checkpoint.
+A missing catalog operation, absent verifier or inactive policy stops a
+live transfer. Activation approvals and rotation readiness votes require
+both pinned keys even before activation. Readiness votes bind revision zero
+until activation. Offers require a nonzero revision. A mounted group rejects
+delayed or missing revisions after observing an activation. Replacement
+snapshots cannot remove an activation, rewind its revision or change its
+cohort at the same revision.
+
+Snapshot grants and cutover use the same authority. The local stripped
+Debug recovery run passed 32 checks. Its three-voter fixture used a fixed
+policy revision and real enrolled keys to transfer a checkpoint, verify
+the recovered private row and reopen the replacement receiver. Separate
+tests exercised policy replay and rejected missing keys, unsigned offers,
+and stale revisions. Qualify strict activation
 with a deployed multi-process cohort across upgrade, leader replacement,
 and cold restore before enabling it in production.
 [Checkpoint proof format](pkg/antfly/src/raft/transport/managed_checkpoint_proof.zig) · [Checkpoint proof policy](pkg/antfly/src/metadata/managed_checkpoint_policy.zig)
@@ -12357,12 +12354,12 @@ must verify if present. A snapshot carrying hybrid evidence requires
 decoder 350 or later, and a retained fenced plan requires 351.
 
 The [packaged schema test](e2e/antfly/test_pgwire_replication.py) on
-stripped Debug CLI `24e714692540` enforced constraints accepted before
-and after ML-DSA-87 enrollment following a crash and restart. A new
-validation on the older table failed with SQLSTATE `55000` while the
-signer was withheld. After restoring the signer and updating an existing
-null value, the new constraint took effect. This covers a native owner's
-local restart. It does not exercise an archived metadata import.
+stripped Debug CLI `a3d658151083` returned SQLSTATE `55000` for both
+classical-only enrollment and a missing signing seed. With the signer
+restored, the server committed the constraint and enforced it after a
+crash and restart. A second validation on the recovered table repeated
+the signer check. This covers local restart of a native owner. Archived
+metadata import requires separate qualification.
 
 The [shared historical verifier](pkg/antfly/src/metadata/hybrid_proof.zig)
 resolves the original store ID and root incarnation for schema receipts,
@@ -12557,7 +12554,7 @@ allowing only the reporting root to differ. The signed receipt retains
 the reporter's identity. Native captures still require the original root.
 
 At decoder 349 the [packaged journal test](e2e/antfly/test_pgwire_replication.py)
-checked that withholding the enrolled signer left the publication draft
+on stripped Debug CLI `a3d658151083` checked that withholding the enrolled signer left the publication draft
 unbound. Withholding it during rollback stopped the terminal receipt
 before cleanup. PostgreSQL returned SQLSTATE 40003. The test read the
 durable abort decision and confirmed that the original capture remained

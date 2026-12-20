@@ -64,11 +64,6 @@ pub const Purpose = enum {
 
 const hybrid_suite: u8 = 2;
 
-pub const Floor = enum {
-    legacy_allowed,
-    mldsa87_required,
-};
-
 /// Construct this from current administrative root enrollment and the exact
 /// classical proof already validated by the route. Route digest must commit
 /// to the full request or response, including any replay controls.
@@ -121,18 +116,16 @@ pub const Authority = struct {
     public: *const PublicKey,
 };
 
-/// An empty extension is the original Ed25519 wire format. The route must
-/// separately verify its Ed25519 proof and load the current retained floor.
-/// A hybrid extension is always authenticated, even during the rolling upgrade.
-pub fn verifyExtension(input: []const u8, floor: Floor, enrolled: ?Authority) !void {
-    if (input.len == 0) {
-        if (floor == .mldsa87_required) return error.CheckpointProofDowngrade;
-        return;
-    }
-    if (input.len != hybrid_size or input[0] != hybrid_suite)
-        return error.InvalidCheckpointProof;
-    const authority = enrolled orelse return error.InvalidCheckpointVerifier;
-    try verify(authority.transcript, authority.public, input[1..][0..@sizeOf(Signature)]);
+fn signatureBytes(input: []const u8) !*const Signature {
+    if (input.len == 0) return error.CheckpointProofDowngrade;
+    if (input.len != hybrid_size or input[0] != hybrid_suite) return error.InvalidCheckpointProof;
+    return input[1..][0..@sizeOf(Signature)];
+}
+
+/// Live checkpoint traffic always binds the independently verified
+/// Ed25519 proof to the enrolled ML-DSA-87 verifier.
+pub fn verifyExtension(input: []const u8, authority: Authority) !void {
+    try verify(authority.transcript, authority.public, try signatureBytes(input));
 }
 
 /// Validate against the root-key fingerprint enrolled in metadata. The
@@ -148,15 +141,12 @@ pub const keyId = root_signing.pqKeyId;
 
 test "managed checkpoint proof rejects malformed and downgraded suites" {
     const t = std.testing;
-    try verifyExtension("", .legacy_allowed, null);
-    try t.expectError(error.CheckpointProofDowngrade, verifyExtension("", .mldsa87_required, null));
-    try t.expectError(error.InvalidCheckpointProof, verifyExtension(&.{1}, .legacy_allowed, null));
-    try t.expectError(error.InvalidCheckpointProof, verifyExtension(&.{2}, .mldsa87_required, null));
+    try t.expectError(error.CheckpointProofDowngrade, signatureBytes(""));
+    try t.expectError(error.InvalidCheckpointProof, signatureBytes(&.{1}));
+    try t.expectError(error.InvalidCheckpointProof, signatureBytes(&.{2}));
     var encoded: [hybrid_size]u8 = @splat(0);
-    encoded[0] = hybrid_suite;
-    try t.expectError(error.InvalidCheckpointVerifier, verifyExtension(&encoded, .legacy_allowed, null));
     encoded[0] = hybrid_suite + 1;
-    try t.expectError(error.InvalidCheckpointProof, verifyExtension(&encoded, .legacy_allowed, null));
+    try t.expectError(error.InvalidCheckpointProof, signatureBytes(&encoded));
 }
 
 test "managed checkpoint proof binds both enrollments and the exact route proof" {
@@ -176,22 +166,22 @@ test "managed checkpoint proof binds both enrollments and the exact route proof"
     var encoded: [hybrid_size]u8 = undefined;
     encodeHybrid(&signature, &encoded);
     const enrolled: Authority = .{ .transcript = transcript, .public = &public };
-    try verifyExtension(&encoded, .mldsa87_required, enrolled);
-    try verifyExtension(&encoded, .legacy_allowed, enrolled);
-    try t.expectError(error.InvalidCheckpointVerifier, verifyExtension(&encoded, .mldsa87_required, .{ .transcript = transcript, .public = &other }));
+    try verifyExtension(&encoded, enrolled);
+    try t.expectError(error.CheckpointProofDowngrade, verifyExtension("", enrolled));
+    try t.expectError(error.InvalidCheckpointVerifier, verifyExtension(&encoded, .{ .transcript = transcript, .public = &other }));
 
     var changed = enrolled;
     changed.transcript.purpose = .snapshot_grant;
-    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, .mldsa87_required, changed));
+    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, changed));
     changed = enrolled;
     changed.transcript.recipient_key_id = keyId(&public);
-    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, .mldsa87_required, changed));
+    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, changed));
     changed = enrolled;
     changed.transcript.route_digest = routeDigest(.checkpoint_offer, &.{ "cohort", "channel", "other-checkpoint" });
-    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, .mldsa87_required, changed));
+    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, changed));
     changed = enrolled;
     changed.transcript.classical_signature[0] ^= 1;
-    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, .legacy_allowed, changed));
+    try t.expectError(error.SignatureVerificationFailed, verifyExtension(&encoded, changed));
 }
 
 test "managed checkpoint route digest preserves field boundaries" {
