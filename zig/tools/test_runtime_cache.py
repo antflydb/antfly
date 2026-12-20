@@ -1449,7 +1449,6 @@ class RuntimeCacheTest(unittest.TestCase):
             "-Dtarget=x86_64-linux-gnu",
             "-Dcpu=baseline",
             "-Doptimize=fast",
-            "-Dstrip=true",
         )
         for standalone in (False, True):
             with self.subTest(standalone=standalone):
@@ -1464,26 +1463,18 @@ class RuntimeCacheTest(unittest.TestCase):
                     self.build_directory / "cache_profiles.zig",
                 )
                 self.build("cache-inference-memory", settings=settings)
-                if not standalone:
-                    source = self.own("zig/build_support/antfly/dependencies.zig")
-                    original = source.read_text()
-                    anchor = ".strip = strip,\n        .paths = inference_config.paths,"
-                    self.assertIn(anchor, original)
-                    source.write_text(
-                        original.replace(anchor, anchor.replace("= strip,", "= false,"))
-                    )
-                    try:
-                        failure = self.build(
-                            "cache-inference-memory", settings=settings, succeeds=False
-                        )
-                        # Unordered graph traversal can encounter either inflated
-                        # claim first on native Linux; both diagnose this handoff.
-                        self.assertRegex(
-                            failure,
-                            r"(?:stripped inference CLI|native stripped HTTP server) over-reserved",
-                        )
-                    finally:
-                        source.write_text(original)
+                # Exercise the same admission guard with a deliberately
+                # oversized CLI reservation, independent of the host platform.
+                failure = self.build(
+                    "cache-inference-memory",
+                    settings=(
+                        *settings,
+                        "-Dstrip=true",
+                        "-Dinference-compile-memory-mb=8192",
+                    ),
+                    succeeds=False,
+                )
+                self.assertIn("stripped inference CLI over-reserved", failure)
 
     def test_vopr_workflow_memory_admission(self):
         shutil.copyfile(
@@ -1517,6 +1508,38 @@ class RuntimeCacheTest(unittest.TestCase):
             succeeds=False,
         )
         self.assertIn("VOPR command build includes unrelated unit tests", failure)
+
+    def test_strip_override_reaches_independently_optimized_modules(self):
+        # Keep the real PDF benchmark graph with a tiny compile-time probe.
+        shutil.copyfile(
+            self.build_directory / "project_build.zig",
+            self.build_directory / "build.zig",
+        )
+        self.own("zig/lib/pdf/src/pdf_bench.zig").write_text(
+            'comptime { if (@import("builtin").strip_debug_info) '
+            '@compileError("PDF benchmark ignored -Dstrip=false"); }\n'
+            "pub fn main() void {}\n"
+        )
+        for mode in ("fast", "debug"):
+            with self.subTest(mode=mode):
+                self.build(
+                    "lib-pdf-bench",
+                    settings=(
+                        f"-Doptimize={mode}",
+                        "-Dpdf-optimize=small",
+                        "-Dstrip=false",
+                    ),
+                )
+
+    def test_wasm_debug_options_survive_native_stripping(self):
+        for flags, expected in (
+            ((), "embedded=true serverless=true"),
+            (("-Dwasm-strip=false",), "embedded=false serverless=true"),
+            (("-Dserverless-debug=true",), "embedded=true serverless=false"),
+        ):
+            with self.subTest(flags=flags):
+                output = self.build("--help", settings=("-Doptimize=fast", *flags))
+                self.assertIn(f"WASM strip: {expected}", output)
 
     def test_wasm_profile_cache_contracts(self):
         for source in ("zig/lib/httpx/src/httpx.zig", "zig/lib/json/src/mod.zig"):

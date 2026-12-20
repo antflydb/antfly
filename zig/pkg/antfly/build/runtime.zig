@@ -57,9 +57,6 @@ pub fn setStripRecursively(module: *std.Build.Module, visited: *std.AutoHashMap(
     shared_library.setStripRecursively(module, visited);
 }
 
-pub fn stripBuildGraph(b: *std.Build) void {
-    shared_library.stripBuildGraph(b);
-}
 const addMacosSdkPaths = @import("antfly_platform").addMacosSdkPaths;
 
 pub const AddRuntimeOptions = struct {

@@ -113,6 +113,23 @@ test "fixture consumer" {
     def assert_compile(self, output, kind, name, state):
         self.assertRegex(output, rf"compile {kind} fixture-{name} debug \S+ {state}")
 
+    def test_strip_policy_reaches_test_objects_and_linked_providers(self):
+        # Both the test object and its separately compiled provider import
+        # contract.zig. Check the compiler's effective setting in each.
+        for flags, expected in (
+            (("-Doptimize=safe",), "true"),
+            (("-Doptimize=small", "-Dstrip=false"), "false"),
+        ):
+            with self.subTest(flags=flags):
+                self.write(
+                    "contract.zig",
+                    "pub const minimum: u32 = 42;\n"
+                    'comptime { if (@import("builtin").strip_debug_info != '
+                    + expected
+                    + ') @compileError("unexpected strip profile"); }\n',
+                )
+                self.build("compile", *flags)
+
     def test_cache_and_linked_behavior(self):
         self.assertIn("provider-value=42", self.build("test"))
         output = self.build("test")
