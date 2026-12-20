@@ -46,11 +46,33 @@ and the actual leader path. Keep the gate open until both pass.
 | Capability | Implementation | Qualification required |
 |---|---|---|
 | Activation and recovery | Durable freeze roster, participant recovery, ordered backup controls and automatic catalog selection implemented on main. | Cursor wrap, owner replacement and restore passed focused checks. Legacy discovery passed restart tests. Independent follower redispatch passed the acknowledgment suite. Verify automatic migration, delayed backup rejection and replacement before default activation. |
-| Query coverage | Routed graph and ranked readers share the owner fence. Ordered primary membership, Boolean complements, vote thresholds and multi-text hybrid backgrounds await qualification. Per-list scopes and named bindings are implemented. Owner checks for seeds, intermediate vertices and edge producers passed traversal tests. Secondary reads remain open. | Compile and test owner RPC, mixed local and remote traversal, revocation, stale graph coverage, hybrid backgrounds and Lake replacement. |
+| Query coverage | Routed graph and ranked readers share the owner fence. Ordered primary membership, Boolean complements, vote thresholds and multi-text hybrid backgrounds await qualification. Per-list scopes and named bindings are implemented. Owner checks for seeds, intermediate vertices and edge producers passed traversal tests. See the separate join criteria below. | Compile and test owner RPC, mixed local and remote traversal, revocation, stale graph coverage, hybrid backgrounds and Lake replacement. |
+| Native joins | Main worktree captures ranked and document inputs under overlapping owner fences. Nested edges reuse table readers. Forced equality shuffle carries statement rows to transient workers. | Open. Require self and distinct table reads through concurrent batches, correct projections, filtered outer and nested results, no fallback to fresh lookups, and cleanup on rejection. Initial ranked trials both returned 503. |
 | Availability | Preserve acknowledged pre-execution Backpressured and stale ranked acquisition fences across RPC. Release the failed pin before bounded reacquisition. | Repeat all split cases with zero failed post-publication reads. Never replay a delivered page or a mutation. |
 | Lifetime | Repository deadlines and lock cancellation implemented. Renewal uses request-local deadlines and sticky loss. Page and retired-file pressure now feed admission. Verify physical accounting. | Prove reclamation, stable budgets, and progress under slow and canceled requests. |
 | Public semantics | Logical minimum and retained-reader paths exist. Audit remaining engine coverage and expiration. | Cross-table token rejection, current authorization and accurate coverage and freshness at delivery. |
 | Release | Normal builds still disable activation. | Complete main, then backport, independently qualify v0.3.x and cut the RC. |
+
+#### Join acceptance on main
+
+A table-local logical time cannot order two independent tables. For a
+native join, reserve all inputs before ranking. Acquire primary copies of
+the reader handles for each distinct right table during the overlap of
+the driving owners' fences. A self edge forks those same fences. Require
+the driving text readers to cover their fenced primary revisions and
+validate the owners before releasing the fences. A lagging publication
+cannot be joined to newer primary rows. Scanning, nested predicates,
+projection and worker merges run after release. Unrelated table clocks
+are never compared. A driving-table token alone cannot serve as a
+reusable snapshot of a whole join.
+
+Run `zig/e2e/antfly/test_pinned_joins.py` with a migration-enabled
+server and `ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation`. Require
+every concurrent result to contain a single committed version, and
+every post-commit read to return the replacement. Check that filters
+apply before the right limit, hidden keys stay hidden, an empty right
+partition never triggers a new lookup and failed acquisition releases
+all pins. External provider reads are outside the native transaction.
 
 The next main change treats the authenticated owner predicate as
 independent of graph membership. Owners resolve seeds, producers and

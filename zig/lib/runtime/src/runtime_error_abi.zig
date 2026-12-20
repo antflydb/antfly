@@ -1361,6 +1361,7 @@ pub const Detail = enum(c_int) {
     timeline_capacity_exceeded = 1258,
     timeline_drain_required = 1259,
     statement_floor_pending = 1260,
+    join_worker_owned_locally = 1261,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2708,6 +2709,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.TimelineCapacityExceeded => status(.retryable, .timeline_capacity_exceeded),
         error.TimelineDrainRequired => status(.retryable, .timeline_drain_required),
         error.StatementFloorPending => status(.retryable, .statement_floor_pending),
+        error.JoinWorkerOwnedLocally => status(.retryable, .join_worker_owned_locally),
         error.SqlDependentObjectsExist => status(.conflict, .sql_dependent_objects_exist),
 
         else => blk: {
@@ -3205,6 +3207,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .timeline_capacity_exceeded => "TimelineCapacityExceeded",
         .timeline_drain_required => "TimelineDrainRequired",
         .statement_floor_pending => "StatementFloorPending",
+        .join_worker_owned_locally => "JoinWorkerOwnedLocally",
         .sql_dependent_objects_exist => "SqlDependentObjectsExist",
         .sql_invalid_power_argument => "SqlInvalidPowerArgument",
         .invalid_schema_reader_requirements => "InvalidSchemaReaderRequirements",
@@ -5023,6 +5026,7 @@ test "ranked and timeline callbacks retain typed owner failures" {
         error.TimelineCapacityExceeded,
         error.TimelineDrainRequired,
         error.StatementFloorPending,
+        error.JoinWorkerOwnedLocally,
     }) |err| {
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
     }

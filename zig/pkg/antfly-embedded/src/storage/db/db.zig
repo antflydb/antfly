@@ -62773,8 +62773,13 @@ pub const DB = struct {
             // The text snapshot has no key-to-ordinal index. Resolve graph
             // memberships in the matching primary transaction, even when
             // conjoined with a text predicate by the authorization layer.
-            if (!bound and named.count() == 0)
-                return OrdinalPredicate.from(try db_query_search.pinnedParentOrdinals(a, req, try predicateSource(reader), json));
+            if (!bound and named.count() == 0) {
+                // Document keys can occur anywhere in a boolean tree. If the
+                // index cannot evaluate it, resolve keys in this same txn.
+                if (db_query_search.pinnedParentOrdinals(a, req, try predicateSource(reader), json)) |set|
+                    return OrdinalPredicate.from(set)
+                else |err| if (err != error.UnsupportedQueryRequest) return err;
+            }
             const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
             return predicateNode(a, txn, req, reader, tree, 0, named);
         }
@@ -63032,7 +63037,7 @@ pub const DB = struct {
             const temporal = statement.constraints.len != 0;
             const req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
-            const membership = statement.scope_bound and @import("../../api/query_execution_contract.zig").primaryMembershipPage(req);
+            const membership = @import("../../api/query_execution_contract.zig").primaryMembershipPage(req);
             if (!membership and (req.order_by.len != 0 or !req.include_stored or !req.include_all_fields or req.fields.len != 0))
                 return error.RetainedReadSequenceMismatch;
             const contract = @import("../../api/query_contract.zig");
@@ -63695,7 +63700,9 @@ pub const DB = struct {
             .term, .phrase, .match => return true,
             .match_all => return allow_all,
             .bool_query => |query| {
-                if (!allow_all) return false;
+                // Boolean composition uses the same snapshot and global
+                // term statistics as the leaves. Only match-all admission
+                // depends on an explicit reader or a hybrid binding.
                 inline for (.{ query.must, query.should, query.must_not }) |children| {
                     for (children) |child| if (!statementTextSupported(child, allow_all, depth - 1)) return false;
                 }

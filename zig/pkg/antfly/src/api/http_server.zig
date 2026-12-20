@@ -12188,7 +12188,8 @@ pub const ApiHttpServer = struct {
             defer binding.deinit(self.alloc);
             if (binding.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
         }
-        tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
+        const joined_page = if (resolver) |cache| cache.joined_statement and @import("antfly_local_sources").api_local_query_contract.primaryMembershipPage(query_req.*) else false;
+        if (!joined_page) tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
             error.IndexNotFound => return error.QueryIndexNotFound,
             else => return err,
         };
@@ -18938,6 +18939,11 @@ pub const ApiHttpServer = struct {
         const resolver = catalog_resolver orelse &local_catalog;
 
         defer resolver.native_capture_token = null;
+        const was_joined = resolver.joined_statement;
+        resolver.joined_statement = source.joined_statement;
+        defer resolver.joined_statement = was_joined;
+        // A token for just the driving table cannot cover the other inputs.
+        // Keep sorted first pages on the joint owner transaction.
         try ensureRequestActive(cancellation);
         var semantic_resolver = self.semanticStatusResolver(query_embedding_security_scope.domain, query_embedding_security_scope.value);
         semantic_resolver.attribution_principal = query_embedding_security_scope.attribution_principal;
@@ -18996,7 +19002,7 @@ pub const ApiHttpServer = struct {
             if (try self.queryTableDefinition(resolver.arena, resolver, table_name, context)) |table| {
                 const external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(resolver.arena, table.schema_json);
                 if (external == null and table.storage.engine != .object and !resolver.prefer_retained_snapshot and
-                    (!self.cfg.native_retained_cuts or try tables_api.primaryReachablePage(resolver.arena, query_req.req)))
+                    (resolver.joined_statement or !self.cfg.native_retained_cuts or try tables_api.primaryReachablePage(resolver.arena, query_req.req)))
                 {
                     query_req.req.response_live_read = true;
                 } else if (external == null and table.storage.engine != .object) {
@@ -26629,6 +26635,7 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        joined_statement: bool = false,
         prefer_retained_snapshot: bool = false,
         scope_tables: ?[]const []const u8 = null,
         query_embedding_retry_not_before_ns: u64 = 0,

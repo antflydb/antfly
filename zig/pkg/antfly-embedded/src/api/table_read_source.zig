@@ -122,6 +122,9 @@ pub const RoutingSessionHandle = opaque {};
 pub const IncomingGraphRouteCache = opaque {};
 
 pub const JoinReadView = struct {
+    /// The statement binding owns this fork until join delivery or rollback.
+    join_targets: []RelationalSnapshotTarget = &.{},
+    joined_snapshot: ?RelationalStatementSnapshot = null,
     /// Server-owned routing lease; only server adapters interpret this handle.
     routing_session: ?*RoutingSessionHandle = null,
     source: TableReadSource,
@@ -293,6 +296,7 @@ pub const TableReadSource = struct {
     /// such a successful lookup may certify absence to another replica.
     strict_read_index_absence: bool = false,
     // Local diagnostics only. Routed sources forward the same observer.
+    joined_statement: bool = false,
     opening_observer: ?struct {
         ptr: *anyopaque,
         sample: *const fn (*anyopaque, []const u8, u64) runtime_status.OpeningGroups,

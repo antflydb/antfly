@@ -822,7 +822,20 @@ pub const LoadedRightJoinQuery = struct {
     }
 };
 
+/// Pinned requests carry no legacy routing key. A worker which does not
+/// recognize this payload must reject the missing join.right_table before
+/// it can issue an independent read.
+const StatementPartition = struct {
+    table: []const u8,
+    right: []const std.json.Value,
+    left_fields: []const std.json.Value,
+    const max_bytes = 8 * 1024 * 1024;
+    const max_rows = 65_536;
+    const max_partitions = 16;
+};
+
 pub const JoinPartitionRequest = struct {
+    statement: ?StatementPartition = null,
     job_id: ?u64 = null,
     join: SupportedJoinRequest,
     left_hits: []const std.json.Value,
@@ -890,6 +903,7 @@ pub const JoinFinalizeRequest = struct {
 };
 
 pub const EncodedJoinPartitionRequest = struct {
+    statement: ?StatementPartition = null,
     job_id: ?u64 = null,
     join: BoundJoinClause,
     left_hits: []const std.json.Value,
@@ -1744,7 +1758,10 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
 ) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled })![]u8 {
     var scope: JoinContext.PlanningScope = .{};
     defer scope.deinit();
-    var binding = JoinReadBinding.init(unbound_ctx, alloc, unbound_source) catch |err| return normalizeDistributedJoinBindingError(err);
+    var binding = JoinReadBinding.init(unbound_ctx, alloc, unbound_source) catch |err| {
+        std.log.warn("join routing admission failed err={s}", .{@errorName(err)});
+        return normalizeDistributedJoinBindingError(err);
+    };
     defer binding.deinit();
     var ctx = binding.ctx;
     const source = binding.source;
@@ -1757,6 +1774,27 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     job_store.setContext(ctx);
     try ctx.ensureExecutionDeadline();
     const uses_foreign = joinUsesForeignSource(join, foreign_sources);
+    // Reserve both inputs before any owner acquires a reader. The binding
+    // owns the right snapshot through final validation, even on failure.
+    const native = if (!uses_foreign) binding.view else null;
+    var targets: std.ArrayList(table_reads.RelationalSnapshotTarget) = .empty;
+    defer targets.deinit(alloc);
+    defer if (native) |view| {
+        view.join_targets = &.{};
+    };
+    if (native) |view| {
+        var node: ?*const SupportedJoinRequest = &join;
+        var depth: usize = 0;
+        while (node) |current| : (node = current.nested_join) {
+            try ctx.ensureExecutionDeadline();
+            if (depth == 256) return error.InvalidQueryRequest;
+            depth += 1;
+            for (targets.items) |target| {
+                if (std.mem.eql(u8, target.table, current.right_table)) break;
+            } else try targets.append(alloc, .{ .table = current.right_table, .schema_version = 0 });
+        }
+        view.join_targets = targets.items;
+    }
     var contract_request = metadata_server_openapi.server.parseQueryTableBody(alloc, body) catch return error.InvalidQueryRequest;
     defer contract_request.deinit();
     try ctx.ensureExecutionDeadline();
@@ -1775,7 +1813,9 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     defer alloc.free(primary_body);
     try ctx.ensureExecutionDeadline();
 
-    var primary_result = ctx.executePlainQuery(alloc, source, table_name, primary_body, row_filter_json) catch |err| switch (err) {
+    var primary_source = source;
+    primary_source.joined_statement = native != null;
+    var primary_result = ctx.executePlainQuery(alloc, primary_source, table_name, primary_body, row_filter_json) catch |err| switch (err) {
         error.InvalidQueryRequest => return error.InvalidQueryRequest,
         error.TableNotFound => return error.NotFound,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
@@ -1783,6 +1823,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         error.Cancelled => return error.Cancelled,
         else => {
             const normalized = normalizeDistributedJoinOperationalError(err);
+            if (native != null) std.log.warn("join statement primary failed err={s}", .{@errorName(err)});
             if (normalized == error.DistributedQueryUnavailable)
                 return error.DistributedQueryUnavailable;
             std.log.err("distributed join primary query failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
@@ -1803,13 +1844,24 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         };
     }
     const hits_ptr = queryHitsArrayPtr(&owned_response) catch return error.InternalFailure;
-    if (hits_ptr.items.len == 0) {
+    if (hits_ptr.items.len == 0 and (native == null or join.join_type != .right)) {
+        if (native) |view| {
+            const snapshot = view.joined_snapshot orelse return error.DistributedQueryUnavailable;
+            snapshot.renew(ctx.nativeExecutionDeadline()) catch |err| {
+                std.log.warn("join statement validation failed err={s}", .{@errorName(err)});
+                return normalizeDistributedJoinBindingError(err);
+            };
+        }
         const empty_response = std.json.Stringify.valueAlloc(alloc, owned_response, .{}) catch return error.InternalFailure;
         errdefer alloc.free(empty_response);
         try ctx.ensureExecutionDeadline();
         return empty_response;
     }
-    const plan = planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
+    // No second planner or stats lookup may reopen a table after capture.
+    const plan = if (native != null) PlannedJoinExecution{
+        .strategy = .broadcast,
+        .estimated_rows = @intCast(hits_ptr.items.len),
+    } else planSupportedJoinExecution(ctx, alloc, table_name, join, hits_ptr.items, foreign_sources) catch |err| switch (err) {
         error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
         error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
         error.Timeout => return error.Timeout,
@@ -1848,44 +1900,337 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         }
     }
 
-    var right_result = executeSupportedRightJoinQuery(ctx, job_store, alloc, source, join, hits_ptr.items, plan, foreign_sources) catch |err| switch (err) {
-        error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
-        error.TableNotFound => return error.NotFound,
-        error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
-        error.Timeout => return error.Timeout,
-        error.Cancelled => return error.Cancelled,
-        else => {
-            const normalized = normalizeDistributedJoinOperationalError(err);
-            if (normalized == error.DistributedQueryUnavailable) return error.DistributedQueryUnavailable;
-            std.log.err("distributed join right query failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
-            return error.InternalFailure;
-        },
-    };
+    var memory: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = 64 * 1024 * 1024 };
+    var arena = std.heap.ArenaAllocator.init(memory.allocator());
+    defer arena.deinit();
+    var right_result = if (native) |view|
+        readJoinedSnapshot(ctx, memory.allocator(), arena.allocator(), view, join, hits_ptr.items) catch |err| {
+            std.log.warn("join statement scan failed captured={} err={s}", .{ view.joined_snapshot != null, @errorName(err) });
+            if (err == error.InvalidQueryRequest or err == error.UnsupportedQueryRequest) return error.InvalidQueryRequest;
+            if (err == error.OutOfMemory and memory.allocationFailureIsLocal()) return error.DistributedQueryUnavailable;
+            return normalizeDistributedJoinBindingError(err);
+        }
+    else
+        executeSupportedRightJoinQuery(ctx, job_store, alloc, source, join, hits_ptr.items, plan, foreign_sources) catch |err| switch (err) {
+            error.InvalidQueryRequest, error.UnsupportedQueryRequest => return error.InvalidQueryRequest,
+            error.TableNotFound => return error.NotFound,
+            error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+            error.Timeout => return error.Timeout,
+            error.Cancelled => return error.Cancelled,
+            else => {
+                const normalized = normalizeDistributedJoinOperationalError(err);
+                if (normalized == error.DistributedQueryUnavailable) return error.DistributedQueryUnavailable;
+                std.log.err("distributed join right query failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
+                return error.InternalFailure;
+            },
+        };
     defer right_result.deinit(alloc);
-    const stats = applyJoinedRightHitsToResponseWithContext(
-        ctx,
-        alloc,
-        &owned_response,
-        hits_ptr.items,
-        join,
-        right_result.hits,
-        requested_left_fields,
-        appended_left_field,
-    ) catch |err| switch (err) {
-        error.InvalidQueryRequest => return error.InvalidQueryRequest,
-        error.Cancelled => return error.Cancelled,
-        error.Timeout => return error.Timeout,
-        else => {
-            std.log.err("distributed join response merge failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
-            return error.InternalFailure;
-        },
-    };
-    try maybeAttachJoinProfile(alloc, &owned_response, stats, plan, right_result.strategy_used, right_result.distributed_execution, right_result.groups_queried);
+    if (native != null and join.operator == .eq and std.mem.eql(u8, join.strategy_hint orelse "", "shuffle")) {
+        applyStatementShuffle(ctx, job_store, alloc, memory.allocator(), source, &owned_response, join, hits_ptr.items, right_result.hits, requested_left_fields, appended_left_field) catch |err| return normalizeDistributedJoinBindingError(err);
+    } else {
+        const stats = applyJoinedRightHitsToResponseWithContext(
+            ctx,
+            alloc,
+            &owned_response,
+            hits_ptr.items,
+            join,
+            right_result.hits,
+            requested_left_fields,
+            appended_left_field,
+        ) catch |err| switch (err) {
+            error.InvalidQueryRequest => return error.InvalidQueryRequest,
+            error.Cancelled => return error.Cancelled,
+            error.Timeout => return error.Timeout,
+            else => {
+                std.log.err("distributed join response merge failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
+                return error.InternalFailure;
+            },
+        };
+        try maybeAttachJoinProfile(alloc, &owned_response, stats, plan, right_result.strategy_used, right_result.distributed_execution, right_result.groups_queried);
+    }
     try ctx.ensureExecutionDeadline();
     const response_json = stringifyJsonValueAlloc(alloc, owned_response) catch return error.InternalFailure;
     errdefer alloc.free(response_json);
     try ctx.ensureExecutionDeadline();
+    if (native) |view| {
+        const snapshot = view.joined_snapshot orelse return error.DistributedQueryUnavailable;
+        snapshot.renew(ctx.nativeExecutionDeadline()) catch |err| {
+            std.log.warn("join statement validation failed err={s}", .{@errorName(err)});
+            return normalizeDistributedJoinBindingError(err);
+        };
+        try ctx.ensureExecutionDeadline();
+    }
     return response_json;
+}
+
+/// The native document view preserves numeric lexemes. Match the ordinary
+/// left JSON decoder after policy evaluation without changing borrowed pages.
+fn normalizeJoinedNumbers(value: *std.json.Value, depth: usize) !void {
+    if (depth > 128) return error.InvalidQueryRequest;
+    switch (value.*) {
+        .number_string => |raw| value.* = std.json.Value.parseFromNumberSlice(raw),
+        .array => |array| for (array.items) |*child| try normalizeJoinedNumbers(child, depth + 1),
+        .object => |*object| for (object.values()) |*child| try normalizeJoinedNumbers(child, depth + 1),
+        else => {},
+    }
+}
+
+test "distributed join retained document keys compare like left response JSON" {
+    const a = std.testing.allocator;
+    const body = "[42,12.25,18446744073709551616,{\"id\":-2}]";
+    var retained = try std.json.parseFromSlice(std.json.Value, a, body, .{ .parse_numbers = false });
+    defer retained.deinit();
+    const left = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer left.deinit();
+    try normalizeJoinedNumbers(&retained.value, 0);
+    try std.testing.expect(jsonValuesEqual(left.value, retained.value));
+}
+
+/// Read the primary document projection on the statement's retained owners.
+/// The input pages are short-lived. Hits borrow only the bounded merge arena,
+/// never the current page or a mutable owner response.
+fn readJoinedSnapshot(
+    ctx: JoinContext,
+    scratch: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    view: *table_reads.JoinReadView,
+    join: SupportedJoinRequest,
+    left: []const std.json.Value,
+) anyerror!RightJoinQueryResult {
+    try ctx.ensureExecutionDeadline();
+    const snapshot = view.joined_snapshot orelse return error.SqlStatementSnapshotRequired;
+    const target = for (view.join_targets) |item| {
+        if (std.mem.eql(u8, item.table, join.right_table)) break item;
+    } else return error.SqlStatementSnapshotRequired;
+    const version = target.schema_version;
+    const deadline = ctx.nativeExecutionDeadline();
+    // At this point the right predicate already includes the authenticated
+    // row policy. Push it to the retained owner and check the same predicate
+    // before retaining any projected result, including unmatched right rows.
+    const filters = join.right_filters orelse SupportedJoinFilters{};
+    const prefix: []const u8 = filters.filter_prefix orelse "";
+    const limit = filters.limit orelse std.math.maxInt(usize);
+    const filter_json: []const u8 = if (filters.filter_query) |query|
+        query_contract.normalizePublicStoredFilterQueryAlloc(arena, query) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidQueryRequest,
+        }
+    else
+        "";
+    if (filters.filter_query != null and filter_json.len == 0) return error.InvalidQueryRequest;
+    const Pattern = @import("antfly_local_sources").search_pattern_filter.PreparedPatternFilter;
+    var predicate = if (filter_json.len != 0) Pattern.init(scratch, filter_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidQueryRequest,
+    } else null;
+    defer if (predicate) |*filter| filter.deinit();
+    const cursor = try snapshot.open(scratch, .{
+        .table = join.right_table,
+        .table_id = target.table_id,
+        .opts = .{
+            .execution_deadline_ns = deadline,
+            .cancellation = ctx.cancellation,
+            .include_documents = true,
+            .filter_query_json = filter_json,
+            .relational_query = .{ .fields = &.{"_doc"}, .schema_version = version },
+        },
+    });
+    defer cursor.deinit();
+    var candidates = try EqualityJoinIndex.init(scratch, left, join.left_field, deadline, ctx.cancellation);
+    defer candidates.deinit(scratch);
+    var hits = std.json.Array.init(arena);
+    var poller: JoinDeadlinePoller = .{ .deadline_ns = deadline, .cancellation = ctx.cancellation };
+    var pages: usize = 0;
+    while (hits.items.len < limit) {
+        try ctx.ensureExecutionDeadline();
+        if (pages == 4096) return error.ResourceBudgetExceeded;
+        pages += 1;
+        var page = try cursor.next(scratch, unmatched_right_join_group_chunk_limit);
+        defer page.deinit();
+        for (page.rows) |row| {
+            try poller.poll();
+            if (row.schema_version != version or row.stale_frozen_birth) return error.SqlStatementSnapshotRequired;
+            if (!std.mem.startsWith(u8, row.id, prefix)) continue;
+            const root = try (try row.cell("_doc")).demand();
+            if (root.sql_null or root.value != .object) return error.InvalidSqlBackendResponse;
+            if (predicate) |*filter| {
+                if (!try filter.compiled.matchesPreservedNumbers(scratch, row.id, root.value)) continue;
+            }
+            if (join.join_type != .right) {
+                var key: std.json.Value = if (std.mem.eql(u8, join.right_field, "_id"))
+                    .{ .string = row.id }
+                else
+                    extractJsonPathValue(root.value, join.right_field) orelse continue;
+                var temporary = std.heap.ArenaAllocator.init(scratch);
+                defer temporary.deinit();
+                if (key == .array or key == .object) key = try cloneJsonValue(temporary.allocator(), key);
+                try normalizeJoinedNumbers(&key, 0);
+                if (join.operator == .eq and EqualityJoinIndex.supports(key)) {
+                    if (candidates.lookupIndex(key) == null) continue;
+                } else {
+                    // Nonmatching candidates cannot consume the right limit.
+                    for (left) |hit| {
+                        try poller.poll();
+                        const value = extractJoinValueFromHit(hit, join.left_field) orelse continue;
+                        if (jsonValuesCompare(value, key, join.operator)) break;
+                    } else continue;
+                }
+            }
+            if (hits.items.len == 65_536) return error.ResourceBudgetExceeded;
+            var obj = std.json.ObjectMap.empty;
+            try obj.put(arena, "_id", .{ .string = try arena.dupe(u8, row.id) });
+            try obj.put(arena, "_score", .{ .float = 0 });
+            var source = try cloneJsonValue(arena, root.value);
+            try normalizeJoinedNumbers(&source, 0);
+            try obj.put(arena, "_source", source);
+            try hits.append(.{ .object = obj });
+            if (hits.items.len == limit) break;
+        }
+        if (page.after == null) break;
+    }
+    try ctx.ensureExecutionDeadline();
+    if (join.nested_join) |nested| {
+        if (hits.items.len != 0 or nested.join_type == .right) {
+            const next = try readJoinedSnapshot(ctx, scratch, arena, view, nested.*, hits.items);
+            // Nested edges use the ordinary join algebra too. Enriching rows
+            // in place would silently turn a filtered inner edge into a left
+            // join and drop unmatched rows of a right edge. The entire shell
+            // belongs to the same bounded statement arena.
+            const merged = try mergeJoinedRightHitsAllocWithContext(ctx, arena, hits.items, nested.*, next.hits, join.right_fields, false);
+            return .{ .hits = merged.hits, .strategy_used = .broadcast, .distributed_execution = true };
+        }
+    }
+    return .{ .hits = hits.items, .strategy_used = .broadcast, .distributed_execution = true };
+}
+
+fn statementPartitionRows(
+    ctx: JoinContext,
+    a: std.mem.Allocator,
+    rows: []const std.json.Value,
+    field: []const u8,
+    index: usize,
+    count: usize,
+) ![]const std.json.Value {
+    var part = std.json.Array.init(a);
+    for (rows, 0..) |hit, i| {
+        if (i % 64 == 0) try ctx.ensureExecutionDeadline();
+        // Keep unmatched outer rows once, including those without a key.
+        const bucket = if (extractJoinValueFromHit(hit, field)) |key|
+            if (key == .float and key.float == 0) partitionForJoinValue(.{ .float = 0 }, count) else partitionForJoinValue(key, count)
+        else
+            0;
+        if (bucket == index) try part.append(hit);
+    }
+    return part.items;
+}
+
+fn encodeStatementPartition(
+    a: std.mem.Allocator,
+    join: SupportedJoinRequest,
+    left: []const std.json.Value,
+    right: []const std.json.Value,
+    fields: []const std.json.Value,
+    appended: bool,
+    index: usize,
+    count: usize,
+    timeout: ?u64,
+) ![]u8 {
+    if (left.len > StatementPartition.max_rows or right.len > StatementPartition.max_rows) return error.ResourceBudgetExceeded;
+    const bytes = try std.json.Stringify.valueAlloc(a, .{
+        .statement = StatementPartition{ .table = join.right_table, .right = right, .left_fields = fields },
+        .join = .{
+            .right_label = join.right_label,
+            .join_type = @tagName(join.join_type),
+            .on = .{ .left_field = join.left_field, .right_field = join.right_field, .operator = "eq" },
+            .right_fields = join.right_fields,
+        },
+        .left_hits = left,
+        .appended_left_field = appended,
+        .partition_index = index,
+        .partition_count = count,
+        .remaining_timeout_ms = timeout,
+    }, .{});
+    errdefer a.free(bytes);
+    if (bytes.len > StatementPartition.max_bytes) return error.ResourceBudgetExceeded;
+    return bytes;
+}
+
+/// Workers receive the statement's materialized inputs only. Durable shuffle
+/// caches and independently acquired unmatched-row queries cannot serve a
+/// pinned statement. The coordinator validates the lease before delivery.
+fn applyStatementShuffle(
+    ctx: JoinContext,
+    job_store: *JoinJobStore,
+    alloc: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    source: table_reads.TableReadSource,
+    response: *std.json.Value,
+    join: SupportedJoinRequest,
+    left: []const std.json.Value,
+    right: []const std.json.Value,
+    fields: []const std.json.Value,
+    appended: bool,
+) !void {
+    if (ctx.routing_session == null) return error.SqlStatementSnapshotRequired;
+    var groups = (try DistributedRightJoinGroups.init(ctx, scratch, join.right_table, 1)) orelse return error.TopologyChanged;
+    defer groups.deinit();
+    const count = @min(groups.group_ids.len, StatementPartition.max_partitions);
+    var result = JoinPartitionExecutionResult{ .hits = &.{}, .total_partitions = count, .coordinator_finalized = true };
+    var merged = std.json.Array.init(scratch);
+    defer {
+        for (merged.items) |*hit| deinitJsonValue(scratch, hit);
+        merged.deinit();
+    }
+    const attempts = try scratch.alloc(JoinPartitionExecutionResult.WorkerAttempt, count);
+    defer scratch.free(attempts);
+    for (groups.group_ids[0..count], 0..) |group, index| {
+        try ctx.ensureExecutionDeadline();
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const lhs = try statementPartitionRows(ctx, a, left, join.left_field, index, count);
+        const rhs = try statementPartitionRows(ctx, a, right, join.right_field, index, count);
+        if (lhs.len == 0 and (join.join_type != .right or rhs.len == 0)) continue;
+        const body = try encodeStatementPartition(a, join, lhs, rhs, fields, appended, index, count, try ctx.remainingExecutionBudgetMs());
+        try ctx.ensureExecutionDeadline();
+        var part = (try dispatchJoinPartitionBody(ctx, job_store, a, source, group, join, body)) orelse return error.DistributedQueryUnavailable;
+        defer part.deinit(a);
+        try ctx.ensureExecutionDeadline();
+        if (part.job_id != null or part.execution_mode != .transient or part.imported_cached_result or
+            part.stats.left_rows_scanned != @as(i64, @intCast(lhs.len)) or
+            part.stats.right_rows_scanned != @as(i64, @intCast(rhs.len)) or
+            part.hits.len > lhs.len + rhs.len) return error.InvalidRemoteResponse;
+        attempts[result.groups_queried] = .{ .partition_index = index, .worker_group_id = group, .succeeded = true };
+        result.groups_queried += 1;
+        result.stats.left_rows_scanned += part.stats.left_rows_scanned;
+        result.stats.right_rows_scanned += part.stats.right_rows_scanned;
+        result.stats.rows_matched += part.stats.rows_matched;
+        result.stats.rows_unmatched_left += part.stats.rows_unmatched_left;
+        result.stats.rows_unmatched_right += part.stats.rows_unmatched_right;
+        try appendClonedJsonHitsToArray(scratch, &merged, part.hits);
+    }
+    result.worker_attempts = attempts[0..result.groups_queried];
+    result.completed_partitions = count;
+    result.hits = merged.items;
+    try ctx.ensureExecutionDeadline();
+    try join_model.applyJoinShellToResponse(alloc, response, result);
+    try maybeAttachJoinProfile(alloc, response, result.stats, .{ .strategy = .shuffle, .shuffle_partitions = count, .shuffle_candidate = true, .estimated_rows = @intCast(left.len) }, .shuffle, true, result.groups_queried);
+    try maybeAttachJoinWorkerExecution(alloc, response, result);
+}
+
+test "distributed join pinned shuffle carries empty right input without a legacy lookup target" {
+    const a = std.testing.allocator;
+    const join = SupportedJoinRequest{ .right_table = @constCast("customers"), .left_field = @constCast("id"), .right_field = @constCast("_id"), .join_type = .left };
+    var hit = try testJoinHitAlloc(a, "a", 1, "b");
+    defer deinitJsonValue(a, &hit);
+    const body = try encodeStatementPartition(a, join, &.{hit}, &.{}, &.{}, false, 0, 1, 500);
+    defer a.free(body);
+    var parsed = try parseJoinPartitionRequest(a, body);
+    defer parsed.deinit(a);
+    try std.testing.expect(parsed.parsed.value.join.right_table == null);
+    try std.testing.expectEqualStrings("customers", parsed.join.right_table);
+    try std.testing.expectEqual(@as(usize, 0), parsed.statement.?.right.len);
+    try std.testing.expect(parsed.job_id == null and parsed.right_group_ids.len == 0);
 }
 
 pub fn executeSupportedDistributedJoinFinalized(
@@ -3512,11 +3857,10 @@ pub fn executeJoinPartitionWorkerLocal(
     body: []const u8,
 ) !JoinPartitionExecutionResult {
     var req = parseJoinPartitionRequest(alloc, body) catch |err| {
-        std.log.err("join partition request parse failed worker_group_id={d} table={s} err={} body={s}", .{
+        std.log.err("join partition request parse failed worker_group_id={d} table={s} err={}", .{
             worker_group_id,
             table_name,
             err,
-            body,
         });
         return err;
     };
@@ -3534,9 +3878,29 @@ pub fn executeJoinPartitionWorkerLocalTyped(
     req: JoinPartitionRequest,
 ) !JoinPartitionExecutionResult {
     const worker_ctx = try ctx.withRemainingExecutionBudgetMs(req.remaining_timeout_ms);
-    job_store.setContext(worker_ctx);
     try worker_ctx.ensureExecutionDeadline();
     if (!std.mem.eql(u8, req.join.right_table, table_name)) return error.InvalidQueryRequest;
+    if (req.statement) |input| {
+        if (req.job_id != null or req.right_group_ids.len != 0 or req.join.operator != .eq or
+            req.join.nested_join != null or req.join.right_filters != null or
+            !std.mem.eql(u8, input.table, table_name)) return error.InvalidQueryRequest;
+        // A single large matching right row can be repeated for every
+        // left row. Bound that expansion independently of the input cap.
+        var largest: usize = 0;
+        for (input.right) |hit| {
+            try worker_ctx.ensureExecutionDeadline();
+            const bytes = try stringifyJsonValueAlloc(alloc, hit);
+            defer alloc.free(bytes);
+            largest = @max(largest, bytes.len);
+        }
+        if (largest *| req.left_hits.len > 4 * StatementPartition.max_bytes) return error.ResourceBudgetExceeded;
+        const merged = try mergeJoinedRightHitsAllocWithContext(worker_ctx, alloc, req.left_hits, req.join, input.right, input.left_fields, req.appended_left_field);
+        var output = joinPartitionExecutionResultFromShell(merged, .{});
+        errdefer output.deinit(alloc);
+        try worker_ctx.ensureExecutionDeadline();
+        return output;
+    }
+    job_store.setContext(worker_ctx);
     try worker_ctx.reachLifecycle(.{
         .phase = .partition_worker_started,
         .job_id = req.job_id orelse 0,
@@ -3693,7 +4057,18 @@ fn dispatchJoinPartitionToWorker(
         try ctx.remainingExecutionBudgetMs(),
     );
     defer alloc.free(body);
+    return dispatchJoinPartitionBody(ctx, job_store, alloc, source, worker_group_id, join, body);
+}
 
+fn dispatchJoinPartitionBody(
+    ctx: JoinContext,
+    job_store: *JoinJobStore,
+    alloc: std.mem.Allocator,
+    source: table_reads.TableReadSource,
+    worker_group_id: u64,
+    join: SupportedJoinRequest,
+    body: []const u8,
+) !?JoinPartitionExecutionResult {
     const partition_response_opt = ctx.checkedWorkerReply(alloc, source.joinPartitionGroupLocalWithTimeout(
         alloc,
         worker_group_id,
@@ -3708,10 +4083,9 @@ fn dispatchJoinPartitionToWorker(
         var response = response_value;
         defer response.deinit(alloc);
         return job_store.parseJoinPartitionResponse(alloc, response.json) catch |err| {
-            std.log.err("distributed join partition response parse failed worker_group_id={d} err={} body={s}", .{
+            std.log.err("distributed join partition response parse failed worker_group_id={d} err={}", .{
                 worker_group_id,
                 err,
-                response.json,
             });
             return err;
         };
@@ -4609,8 +4983,12 @@ fn applyNestedJoinToRightHits(
     defer nested_result.deinit(alloc);
     try ctx.ensureExecutionDeadline();
 
-    var equality_index: ?EqualityJoinIndex = if (nested_join.operator == .eq and nested_result.hits.len >= 16)
-        try EqualityJoinIndex.init(alloc, nested_result.hits, nested_join.right_field, ctx.nativeExecutionDeadline(), ctx.cancellation)
+    try mergeNestedRows(ctx, alloc, hit_allocator, right_hits, nested_join, nested_result.hits);
+}
+
+fn mergeNestedRows(ctx: JoinContext, alloc: std.mem.Allocator, hit_allocator: std.mem.Allocator, right_hits: []std.json.Value, nested_join: *SupportedJoinRequest, nested_hits: []const std.json.Value) !void {
+    var equality_index: ?EqualityJoinIndex = if (nested_join.operator == .eq and nested_hits.len >= 16)
+        try EqualityJoinIndex.init(alloc, nested_hits, nested_join.right_field, ctx.nativeExecutionDeadline(), ctx.cancellation)
     else
         null;
     defer if (equality_index) |*index| index.deinit(alloc);
@@ -4620,11 +4998,11 @@ fn applyNestedJoinToRightHits(
         const left_value = extractJoinValueFromHit(hit.*, nested_join.left_field) orelse continue;
         const matched_right = if (equality_index) |*index|
             if (EqualityJoinIndex.supports(left_value))
-                if (index.lookupIndex(left_value)) |match_index| nested_result.hits[match_index] else null
+                if (index.lookupIndex(left_value)) |match_index| nested_hits[match_index] else null
             else
-                try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_result.hits, ctx.nativeExecutionDeadline(), ctx.cancellation)
+                try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_hits, ctx.nativeExecutionDeadline(), ctx.cancellation)
         else
-            try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_result.hits, ctx.nativeExecutionDeadline(), ctx.cancellation);
+            try findFirstMatchingRightHitWithDeadline(nested_join.*, left_value, nested_hits, ctx.nativeExecutionDeadline(), ctx.cancellation);
         const effective_matched_right = matched_right orelse continue;
         const source_value = hit.object.getPtr("_source") orelse return error.InvalidQueryRequest;
         if (source_value.* != .object) return error.InvalidQueryRequest;
@@ -4928,9 +5306,25 @@ pub fn parseJoinPartitionRequest(
         .ignore_unknown_fields = true,
     });
     errdefer parsed.deinit();
+    var clause = parsed.value.join;
+    if (parsed.value.statement) |input| {
+        const count = parsed.value.partition_count orelse return error.InvalidQueryRequest;
+        const index = parsed.value.partition_index orelse return error.InvalidQueryRequest;
+        if (clause.right_table != null or parsed.value.job_id != null or parsed.value.right_group_ids != null or
+            body.len > StatementPartition.max_bytes or parsed.value.left_hits.len > StatementPartition.max_rows or
+            input.right.len > StatementPartition.max_rows or count > StatementPartition.max_partitions or index >= count)
+            return error.InvalidQueryRequest;
+        for ([_][]const std.json.Value{ parsed.value.left_hits, input.right }) |rows| {
+            for (rows) |row| if (row != .object or (row.object.get("_source") orelse return error.InvalidQueryRequest) != .object)
+                return error.InvalidQueryRequest;
+        }
+        for (input.left_fields) |field| if (field != .string) return error.InvalidQueryRequest;
+        clause.right_table = input.table;
+    }
     return .{
+        .statement = parsed.value.statement,
         .job_id = parsed.value.job_id,
-        .join = try supportedBoundJoinFromWire(alloc, parsed.value.join),
+        .join = try supportedBoundJoinFromWire(alloc, clause),
         .left_hits = parsed.value.left_hits,
         .appended_left_field = parsed.value.appended_left_field orelse false,
         .partition_index = if (parsed.value.partition_index) |value|

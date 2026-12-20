@@ -132,6 +132,20 @@ fn catalogRouteFenceForGroup(
         .admission_cancellation = cancellation orelse .none,
     };
 }
+const JoinStatement = struct {
+    alloc: std.mem.Allocator,
+    view: *table_read_source.JoinReadView,
+    session: *table_catalog.RoutingSession,
+    // A hosted dispatch adapter is stack-local. Keep its captured owner
+    // dependencies alive until the last right cursor has closed.
+    coordinator: ProvisionedTableReadSource = undefined,
+
+    fn reset(self: *@This()) void {
+        if (self.view.joined_snapshot) |snapshot| snapshot.deinit();
+        self.view.joined_snapshot = null;
+    }
+};
+
 /// Each adapter borrows its runtime/resident owners but owns its routing lease.
 fn JoinReadBinding(comptime Source: type) type {
     return struct {
@@ -139,6 +153,7 @@ fn JoinReadBinding(comptime Source: type) type {
         alloc: std.mem.Allocator,
         routed: Source,
         session: table_catalog.RoutingSession,
+        statement: JoinStatement,
         fn acquire(ptr: *anyopaque, alloc: std.mem.Allocator, budget: table_router.RouteBudget) !*@import("antfly_local_sources").api_table_read_source.JoinReadView {
             try budget.check();
             const source: *Source = @ptrCast(@alignCast(ptr));
@@ -155,11 +170,14 @@ fn JoinReadBinding(comptime Source: type) type {
             errdefer self.session.deinit();
             try budget.check();
             self.routed.catalog = self.session.catalog();
+            self.statement = .{ .alloc = alloc, .view = &self.view, .session = &self.session };
+            self.routed.join_statement = &self.statement;
             self.view.source = self.routed.source();
             return &self.view;
         }
         fn destroy(view: *@import("antfly_local_sources").api_table_read_source.JoinReadView) void {
             const self: *@This() = @fieldParentPtr("view", view);
+            self.statement.reset();
             self.session.deinit();
             self.alloc.destroy(self);
         }
@@ -3525,6 +3543,7 @@ fn certifyDelayedOwnerCut(owner_count: usize) !void {
 
 pub const ProvisionedTableReadSource = struct {
     pub const CaptureQueue = @import("search_cohort.zig").CaptureQueue;
+    join_statement: ?*JoinStatement = null,
     capture_queue: ?*CaptureQueue = null,
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
@@ -3664,6 +3683,7 @@ pub const ProvisionedTableReadSource = struct {
         request: *const db_mod.types.SearchRequest,
         encoded: []const u8,
         graph_indexes: []const []const u8 = &.{},
+        needs_primary: bool = false,
         admission_deadline_ns: ?u64,
         prepared_remote: ?Client.Ranked = null,
         held: ?@import("antfly_local_sources").api_table_read_source.StatementReadFence = null,
@@ -3712,10 +3732,10 @@ pub const ProvisionedTableReadSource = struct {
         fn capture(raw: *anyopaque, a: std.mem.Allocator) !?sc.Fence {
             const self = get(raw);
             const req = self.request.*;
-            const opts = db_mod.types.ScanOptions{ .ranked_fence_only = self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
+            const opts = db_mod.types.ScanOptions{ .ranked_fence_only = !self.needs_primary and self.graph_indexes.len == 0 and self.catalog_fence.statement_timeline != null, .execution_deadline_ns = self.admission_deadline_ns, .cancellation = req.cancellation };
             self.held = (try switch (self.route) {
                 .local => self.source.groupLocalSourceWithFence(self.catalog_fence).tryStatementReadFenceGroupLocal(a, self.catalog_fence.route.group_id, self.table, opts, if (self.catalog_fence.route.execution == .native_local) .read_index else .stale),
-                .remote => |remote| Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, self.graph_indexes.len == 0),
+                .remote => |remote| Client.captureFor(a, self.source.distributedInternalExecutor(), remote.base_uri, self.table, self.catalog_fence, 0, self.admission_deadline_ns, !self.needs_primary and self.graph_indexes.len == 0),
             }) orelse return null;
             return .{ .ptr = raw, .remote = self.route == .remote, .cleanup_timeout_ms = if (self.route == .remote) Client.fenceCleanupTimeout(self.held.?) else null, .validate_fn = validate, .release_fn = release };
         }
@@ -3847,10 +3867,14 @@ pub const ProvisionedTableReadSource = struct {
             attempts += 1;
             var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
-                // A frozen Raft proof can be displaced by an idle close
-                // before pinning completes. Only reacquire a whole cohort,
-                // before execution. Leadership and authority failures escape.
-                const displaced = err == error.ReadUnavailable and prepared.statement_timeline != null;
+                // An idle close or the very first migration entry can displace
+                // a frozen proof. Pre-migration routes also contend with graph
+                // replay while pinning. No owner has begun evaluation here.
+                const displaced = err == error.ReadUnavailable and
+                    (prepared.statement_timeline != null or switch (turn.phase) {
+                        .fence, .pin, .validate => true,
+                        else => false,
+                    });
                 if (!displaced and err != error.Backpressured and err != error.IndexRebuilding and err != error.StatementFloorPending) return err;
                 // Failed capture has unwound every owner. Drop structural
                 // admission before waiting so the next attempt can align
@@ -3967,7 +3991,52 @@ pub const ProvisionedTableReadSource = struct {
             }
             participant.* = state.participant();
         }
-        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.statement_timeline == null and prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation });
+        const options: sc.Options = .{ .capture_turn = prepared.capture_turn, .minimums = prepared.statement_minimums, .floor_domain = prepared.statement_floor_domain, .floor_time = prepared.statement_floor_time, .replay_budget = prepared.replay_budget, .frontier = prepared.ranked_frontier, .recovery = if (prepared.statement_timeline == null and prepared.allow_recovery) self.catalog.statementRecovery() else null, .metadata_group_id = prepared.metadata_group_id, .metadata_incarnation = prepared.metadata_incarnation, .required_lineage = try prepared.requiredLineage(), .table_id = prepared.table_id, .topology_epoch = prepared.topology_epoch, .deadline_ns = admission_deadline, .cancellation = req.cancellation };
+        if (self.join_statement) |binding| if (binding.view.join_targets.len != 0) {
+            binding.reset();
+            const clock = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = admission_deadline }));
+            var metadata = try self.catalog.adminSnapshotWithBudget(clock);
+            defer self.catalog.freeAdminSnapshot(&metadata);
+            const targets = binding.view.join_targets;
+            var self_index: ?usize = null;
+            for (targets, 0..) |*target, index| {
+                const right = target.table;
+                const routing = try binding.session.tableRoutingView(right, clock);
+                if (!routing.covers_keyspace) return error.CatalogGenerationChanged;
+                const record = tables_api.findTableByName(&metadata, right) orelse return error.TableNotFound;
+                if (record.table_id != routing.table_id or record.read_schema_json.len != 0 and !std.mem.eql(u8, record.read_schema_json, record.schema_json)) return error.CatalogGenerationChanged;
+                const version = try tables_api.schemaVersionAlloc(a, record.schema_json);
+                if (record.schema_json.len != 0) {
+                    var parsed = try tables_api.parseValidatedTableSchema(a, record.schema_json);
+                    defer parsed.deinit(a);
+                    const schema = try tables_api.deriveRuntimeTableSchema(a, parsed);
+                    defer storage_schema.freeSchema(a, schema);
+                    if (schema.storage_mode == .relational or schema.external_base_source != null) return error.UnsupportedQueryRequest;
+                }
+                target.table_id = routing.table_id;
+                target.schema_version = version;
+                if (routing.table_id == prepared.table_id) {
+                    if (self_index != null) return error.CatalogGenerationChanged;
+                    self_index = index;
+                }
+            }
+            // The final cut, if shared, aliases the held ranked fences. The
+            // other targets form one ordinary multi-owner primary cohort.
+            const shared = self_index != null;
+            if (self_index) |i| {
+                if (i != targets.len - 1) std.mem.swap(table_read_source.RelationalSnapshotTarget, &targets[i], &targets[targets.len - 1]);
+            }
+            if (shared) for (groups) |*g| {
+                g.needs_primary = true;
+            };
+            var joined = JoinedAcquisition{ .allocator = a, .groups = groups, .participants = participants, .prepared = prepared, .options = options, .shared = shared };
+            binding.coordinator = self.*;
+            binding.coordinator.catalog = binding.session.catalog();
+            binding.coordinator.join_statement = null;
+            binding.view.joined_snapshot = try binding.coordinator.openSnapshotInputs(binding.alloc, targets, consistency, req.cancellation, req.execution_deadline_ns, &joined);
+            return joined.result.?;
+        };
+        return sc.acquireRouted(RoutedRankedPin, a, participants, prepared.group_ids, options);
     }
 
     fn acquireLocalRankedCohort(
@@ -4197,6 +4266,7 @@ pub const ProvisionedTableReadSource = struct {
             self.distributed_executor.?,
         );
         hosted.io_impl = self.io_impl;
+        hosted.join_statement = self.join_statement;
         hosted.internal_service_secret = self.internal_service_secret;
         hosted.internal_service_issuer = self.internal_service_issuer;
         hosted.backend_runtime = self.backend_runtime;
@@ -4735,6 +4805,52 @@ pub const ProvisionedTableReadSource = struct {
 
     const SnapshotParticipant = struct { cut: usize, group: usize, route: table_router.GroupRoute };
 
+    const JoinedAcquisition = struct {
+        const sc = @import("search_cohort.zig");
+        allocator: std.mem.Allocator,
+        groups: []RankedGroup,
+        participants: []sc.Participant(RoutedRankedPin),
+        prepared: *PreparedSpanRead,
+        options: sc.Options,
+        shared: bool,
+        result: ?sc.Cohort(RoutedRankedPin) = null,
+
+        const Capture = struct {
+            source: *ProvisionedTableReadSource,
+            alloc: std.mem.Allocator,
+            temp: std.mem.Allocator,
+            cuts: []BoundTableReadSource.CoordinatedStatementSnapshot,
+            routes: []const SnapshotParticipant,
+            opts: db_mod.types.ScanOptions,
+            joined: *JoinedAcquisition,
+
+            fn fork(raw: *anyopaque) !void {
+                const c: *@This() = @ptrCast(@alignCast(raw));
+                const separate = c.cuts.len - @as(usize, @intFromBool(c.joined.shared));
+                if (separate != 0 and !try c.source.tryCaptureSnapshotCohort(c.alloc, c.temp, c.cuts[0..separate], c.routes, c.opts))
+                    return error.Backpressured;
+                if (!c.joined.shared) return;
+                // Self joins fork the exact already-held primary fences.
+                // Re-entering the route here could select a newer owner.
+                const cut = &c.cuts[separate];
+                const groups = c.joined.groups;
+                if (groups.len != cut.prepared.group_ids.len) return error.TopologyChanged;
+                const snapshots = try c.alloc.alloc(@import("antfly_local_sources").storage_statement_read_fence.Snapshot, groups.len);
+                errdefer c.alloc.free(snapshots);
+                var initialized: usize = 0;
+                errdefer for (snapshots[0..initialized]) |snap| snap.deinit();
+                for (groups, snapshots, 0..) |*group, *dst, i| {
+                    try checkQueryDeadline(group.request.*);
+                    const route = group.catalog_fence;
+                    if (route.route.group_id != cut.prepared.group_ids[i] or route.topology_epoch != cut.prepared.topology_epoch) return error.TopologyChanged;
+                    dst.* = try (group.held orelse return error.SqlStatementSnapshotRequired).captureSnapshot(c.alloc);
+                    initialized += 1;
+                }
+                cut.snapshots = snapshots;
+            }
+        };
+    };
+
     fn tryCaptureSnapshotCohort(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, temporary: std.mem.Allocator, cuts: []BoundTableReadSource.CoordinatedStatementSnapshot, participants: []const SnapshotParticipant, opts: db_mod.types.ScanOptions) !bool {
         const Fence = @import("antfly_local_sources").api_table_read_source.StatementReadFence;
         const fences = try temporary.alloc(Fence, participants.len);
@@ -4795,6 +4911,10 @@ pub const ProvisionedTableReadSource = struct {
 
     fn openRelationalSnapshotCohort(ptr: *anyopaque, alloc: std.mem.Allocator, targets: []const @import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget, consistency: raft_mod.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
+        return self.openSnapshotInputs(alloc, targets, consistency, cancellation, deadline_ns, null);
+    }
+
+    fn openSnapshotInputs(self: *ProvisionedTableReadSource, alloc: std.mem.Allocator, targets: []const @import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget, consistency: raft_mod.ReadConsistency, cancellation: ?@import("antfly_cancellation").CancellationToken, deadline_ns: ?u64, joined: ?*JoinedAcquisition) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
         try self.ensureHotStandbyReadAllowed(consistency);
         if (targets.len > 256) return error.SqlProgramLimitExceeded;
         if (self.local_read_source == null and self.distributed_router == null) return error.SqlStatementSnapshotRequired;
@@ -4840,6 +4960,13 @@ pub const ProvisionedTableReadSource = struct {
             initialized += 1;
             // Ownership passed to cuts; following errors unwind it there.
             prepared = .{ .alloc = alloc, .routes = &.{}, .group_ids = &.{}, .metadata_group_id = 0, .metadata_incarnation = null, .table_id = 0, .catalog_revision = 0, .topology_epoch = 0, .activity = null };
+            if (joined) |join| {
+                const left = join.prepared;
+                if (left.catalog_revision != cut.prepared.catalog_revision or left.metadata_group_id != cut.prepared.metadata_group_id or
+                    !std.meta.eql(left.metadata_incarnation, cut.prepared.metadata_incarnation)) return error.TopologyChanged;
+                if (join.shared and cut_index == targets.len - 1) continue;
+                if (join.groups.len > 256 or participants.items.len + cut.prepared.group_ids.len > 256 - join.groups.len) return error.SqlProgramLimitExceeded;
+            }
             for (cut.prepared.group_ids, 0..) |group, group_index| {
                 var route: table_router.GroupRoute = if (self.distributed_router) |router|
                     (try table_router.resolveCapturedGroupRoute(temp, self.catalog, router.withBudget(.fromRequest(opts)), cut.prepared.fenceAt(group_index, deadline_ns, cancellation), .prefer_leader)) orelse return error.GroupLeaderUnavailable
@@ -4853,20 +4980,34 @@ pub const ProvisionedTableReadSource = struct {
                 try participants.append(temp, .{ .cut = cut_index, .group = group_index, .route = route });
             }
         }
-        var wait_budget = self.catalog.budget(null);
-        wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
-        if (wait_budget.deadlineFrom(.{ .deadline_ns = deadline_ns })) |deadline|
-            wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, deadline);
-        while (true) {
-            try wait_budget.checkpoint();
-            if (cancellation) |token| try token.check();
-            // Only certified unpublished ReadUnavailable/busy results retry.
-            // Every attempt closes all partial roots and releases all fences
-            // before waiting; ambiguous transport failures never replay.
-            if (try self.tryCaptureSnapshotCohort(alloc, temp, cuts, participants.items, opts)) break;
-            try wait_budget.sleepNs(std.time.ns_per_ms);
+        if (joined) |join| {
+            var capture = JoinedAcquisition.Capture{ .source = self, .alloc = alloc, .temp = temp, .cuts = cuts, .routes = participants.items, .opts = opts, .joined = join };
+            var options = join.options;
+            options.companion = .{ .ptr = &capture, .capture = JoinedAcquisition.Capture.fork };
+            options.replay_budget = null;
+            options.frontier = null;
+            options.recovery = null;
+            join.result = try @import("search_cohort.zig").acquireRouted(RoutedRankedPin, join.allocator, join.participants, join.prepared.group_ids, options);
+        } else {
+            var wait_budget = self.catalog.budget(null);
+            wait_budget.deadline_ns = wait_budget.nowNs() +| 5 * std.time.ns_per_s;
+            if (wait_budget.deadlineFrom(.{ .deadline_ns = deadline_ns })) |deadline|
+                wait_budget.deadline_ns = @min(wait_budget.deadline_ns.?, deadline);
+            while (true) {
+                try wait_budget.checkpoint();
+                if (cancellation) |token| try token.check();
+                // Only certified unpublished ReadUnavailable/busy results retry.
+                // Every attempt closes all partial roots and releases all fences
+                // before waiting; ambiguous transport failures never replay.
+                if (try self.tryCaptureSnapshotCohort(alloc, temp, cuts, participants.items, opts)) break;
+                try wait_budget.sleepNs(std.time.ns_per_ms);
+            }
         }
-        owned.* = .{ .alloc = alloc, .cuts = cuts, .io = if (self.io_impl) |io| io.io() else null };
+        // A joined query borrows the public request allocator for all
+        // retained clients. Their renewals allocate request bodies and
+        // response buffers, so never run these against that arena in
+        // parallel. All renewals share the original absolute deadline.
+        owned.* = .{ .alloc = alloc, .cuts = cuts, .io = if (joined != null) null else if (self.io_impl) |io| io.io() else null };
         return .{ .ptr = owned, .vtable = &.{ .renew = SnapshotCohort.renew, .contains_table = SnapshotCohort.containsTable, .open = SnapshotCohort.open, .open_guarded = SnapshotCohort.openGuarded, .graph_page = SnapshotCohort.graphPage, .close = SnapshotCohort.close } };
     }
 
@@ -6126,7 +6267,8 @@ pub const ProvisionedTableReadSource = struct {
             if (indexes.len == 0) return error.InvalidQueryRequest;
             reservation = try distributed_reachable.reserveScope(alloc, &input);
         }
-        const shard = (try scopedRankedShardRequest(alloc, statementProjectionInput(input), reachable)) orelse return null;
+        const joining = if (origin.join_statement) |binding| binding.view.join_targets.len > 0 else false;
+        const shard = (try scopedRankedShardRequest(alloc, statementProjectionInput(input), reachable or joining)) orelse return null;
         var adapter: ProvisionedTableReadSource = undefined;
         var borrowed: PreparedSpanRead = undefined;
         const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
@@ -6134,6 +6276,7 @@ pub const ProvisionedTableReadSource = struct {
             if (isDocumentLookupBatch(req)) return null;
             adapter = ProvisionedTableReadSource.init(origin.replica_root_dir, origin.catalog, origin.read_safety_barrier);
             adapter.local_read_source = local;
+            adapter.join_statement = origin.join_statement;
             adapter.io_impl = origin.io_impl;
             _ = adapter.withDistributedRouting(origin.router, origin.executor, origin.internal_service_secret, origin.internal_service_issuer);
             borrowed = .{
@@ -7804,6 +7947,7 @@ const optionalStringsEqual = local_query_contract.optionalStringsEqual;
 const indexSortMembershipEqual = local_query_contract.indexSortMembershipEqual;
 
 pub const HostedProvisionedTableReadSource = struct {
+    join_statement: ?*JoinStatement = null,
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: raft_mod.ReadSafetyBarrier,
@@ -11499,8 +11643,8 @@ pub fn rankedShardRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequ
     return planRankedShard(alloc, req, false);
 }
 
-fn scopedRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest, graph_scope: bool) !?db_mod.types.SearchRequest {
-    if (graph_scope and local_query_contract.primaryMembershipPage(req))
+fn scopedRankedShardRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest, primary_page: bool) !?db_mod.types.SearchRequest {
+    if (primary_page and local_query_contract.primaryMembershipPage(req))
         return planShard(a, req, true, true);
     return ownerRankedShardRequest(a, req);
 }

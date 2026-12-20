@@ -544,7 +544,15 @@ test "retained read client search cohort queues busy captures until release or c
     try std.testing.expect(queue.pending.first == null);
 }
 
+pub const Companion = struct {
+    ptr: *anyopaque,
+    capture: *const fn (*anyopaque) anyerror!void,
+};
+
 pub const Options = struct {
+    /// Extra primary relations require an overlapping current cut. Their
+    /// timestamps are not comparable to this table's logical clock.
+    companion: ?Companion = null,
     capture_turn: ?*CaptureQueue.Turn = null,
     /// Only the storage coordinator enables replay alignment. A null
     /// history is valid, including on the first query after failover.
@@ -930,7 +938,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
         try part.admit(part.ctx);
     }
-    if (opts.required_lineage != null) {
+    if (opts.required_lineage != null and opts.companion == null) {
         // A catalog-bound timeline proves visibility at the intersection
         // of immutable windows. Each range needs only its own capture
         // fence. Never infer this mode from an untrusted first reply.
@@ -945,7 +953,7 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
             };
         }
     } else {
-        // Legacy physical positions require an overlapping cut.
+        // Physical positions and independent table clocks require an overlapping cut.
         const fences = try alloc.alloc(Fence, participants.len);
         defer alloc.free(fences);
         var held: usize = 0;
@@ -964,6 +972,14 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
             pinned += 1;
             try entry.proof.check(opts, part.group_id);
             if (entry.proof.schema_version != readers[0].proof.schema_version) return error.CatalogGenerationChanged;
+        }
+        if (opts.companion) |secondary| {
+            // Never substitute a historical left publication for a fresh
+            // right relation. Drop every fence before waiting for replay.
+            try opts.check();
+            for (readers) |entry| if (entry.proof.read_revision != entry.proof.target_revision)
+                return error.IndexRebuilding;
+            try secondary.capture(secondary.ptr);
         }
         for (participants, fences) |part, fence| {
             try opts.check();
@@ -2237,4 +2253,46 @@ test "retained read client search cohort checks idle close leadership and active
 
 test "retained read client search cohort requires a bound ordered statement envelope" {
     try @import("../data/statement_entry.zig").checkOrderedEnvelope();
+}
+
+test "retained read client search cohort join forks inside overlap and unwinds failed captures" {
+    const Probe = struct {
+        state: *Fixture,
+        calls: usize = 0,
+        reject: bool,
+        fn fork(ptr: *anyopaque) !void {
+            const p: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(p.state.width, p.state.held);
+            try std.testing.expectEqual(p.state.width, p.state.pinned);
+            try std.testing.expectEqual(0, p.state.validated);
+            p.calls += 1;
+            if (p.reject) return error.Backpressured;
+        }
+    };
+    for (0..4) |scenario| {
+        var state = Fixture{};
+        if (scenario == 2) state.fault = .stale;
+        if (scenario == 3) state.fault = .lost;
+        var probe = Probe{ .state = &state, .reject = scenario == 1 };
+        var first = Fixture.Owner{ .state = &state, .id = 10 };
+        var second = Fixture.Owner{ .state = &state, .id = 4 };
+        const parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
+        var opts = Fixture.options;
+        opts.companion = .{ .ptr = &probe, .capture = Probe.fork };
+        const result = acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+        switch (scenario) {
+            0 => {
+                var cohort = try result;
+                defer cohort.deinit();
+                try std.testing.expectEqual(0, state.held);
+                try std.testing.expectEqual(2, state.validated);
+            },
+            1 => try std.testing.expectError(error.Backpressured, result),
+            2 => try std.testing.expectError(error.IndexRebuilding, result),
+            else => try std.testing.expectError(error.ReadUnavailable, result),
+        }
+        try std.testing.expectEqual(@as(usize, if (scenario == 2) 0 else 1), probe.calls);
+        try std.testing.expectEqual(0, state.held);
+        try std.testing.expectEqual(0, state.pinned);
+    }
 }
