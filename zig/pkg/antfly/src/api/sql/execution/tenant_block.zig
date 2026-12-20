@@ -123,6 +123,28 @@ pub const Commit = struct {
         try self.block.validate(root, a);
     }
 
+    /// The overlay folds edits into one final image. For an UPDATE of a
+    /// just-inserted row the original unique absence witness is still in
+    /// force. Its durable operation is INSERT, with SELECT required even
+    /// when the original insert had no RETURNING clause.
+    pub fn finalImages(a: A, tables: []const Request) ![]const Request {
+        var result: ?[]Request = null;
+        for (tables, 0..) |table, i| {
+            var guards: ?[]docs.Predicate = null;
+            for (table.predicates, 0..) |predicate, j| {
+                if (!predicate.unique_absence or !predicate.row_policy_requirement.isUpdate()) continue;
+                if (predicate.expected_version != 0 or predicate.expected_content_digest != null) return error.VersionConflict;
+                if (guards == null) guards = try a.dupe(docs.Predicate, table.predicates);
+                guards.?[j].row_policy_requirement = .insert_select;
+            }
+            if (guards) |updated| {
+                if (result == null) result = try a.dupe(Request, tables);
+                result.?[i].predicates = updated;
+            }
+        }
+        return result orelse tables;
+    }
+
     pub fn seal(self: *Commit, a: A, tables: []const Request) ![]const Request {
         const root = self.root;
         const cuts = root.tenant_policies.?;

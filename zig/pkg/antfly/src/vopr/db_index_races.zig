@@ -2125,6 +2125,33 @@ const TenantBlockRace = struct {
     }
 };
 
-test "DB index request races VOPR replays tenant block and tool grant changes" {
+test "DB index request races VOPR exact replays tenant block and tool grant changes" {
     try replayFiveWithRecovery(TenantBlockRace, "tenant-block-v1");
+}
+
+test "DB index request races VOPR exact replays tenant SQL staged updates with absence predicates" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Commit = @import("../api/sql/execution/tenant_block.zig").Commit;
+    const input = [_]@import("antfly_local_sources").api_distributed_txn_contract.TableCommitRequest{
+        .{ .table_name = "first", .predicates = &.{
+            .{ .key = "a", .unique_absence = true, .expected_version = 0, .row_policy_requirement = .update },
+            .{ .key = "b", .unique_absence = true, .expected_version = 0, .row_policy_requirement = .update_select },
+            .{ .key = "c", .expected_version = 12, .expected_content_digest = @splat(7), .row_policy_requirement = .update_select },
+            .{ .key = "d", .expected_version = 0, .unique_absence = true, .row_policy_requirement = .native },
+        } },
+        .{ .table_name = "second", .predicates = &.{.{ .key = "a", .expected_version = 1, .row_policy_requirement = .delete_select }} },
+    };
+    const rows = try Commit.finalImages(arena.allocator(), &input);
+    for (rows[0].predicates[0..2]) |guard| {
+        try std.testing.expect(guard.row_policy_requirement == .insert_select);
+        try std.testing.expect(guard.unique_absence and guard.expected_version == 0);
+    }
+    try std.testing.expect(input[0].predicates[0].row_policy_requirement == .update);
+    try std.testing.expectEqualDeep(input[0].predicates[2..], rows[0].predicates[2..]);
+    try std.testing.expectEqualDeep(input[1].predicates, rows[1].predicates);
+    try std.testing.expectError(error.VersionConflict, Commit.finalImages(arena.allocator(), &.{
+        .{ .table_name = "first", .predicates = &.{.{ .key = "a", .unique_absence = true, .expected_version = 4, .row_policy_requirement = .update }} },
+    }));
 }

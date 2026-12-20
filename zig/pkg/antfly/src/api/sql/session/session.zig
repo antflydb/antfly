@@ -310,7 +310,10 @@ pub const Coordinator = struct {
         const commit_context = if (sql_scope) |*scope| scope.context() else self.context;
         const tables_view = try request.distributedTables(alloc);
         defer tables_view.deinit();
-        const tables = tables_view.tables;
+        const tables = if (self.tenant_commit != null)
+            try @import("../execution/tenant_block.zig").Commit.finalImages(authorization_arena.allocator(), tables_view.tables)
+        else
+            tables_view.tables;
         try server.validateCommitTablesAgainstSchema(self.context, tables);
         if (try server.validateCommitReadSet(request)) |conflict| {
             if (self.context.sql_command_fence != null) {

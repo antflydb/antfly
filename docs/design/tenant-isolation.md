@@ -108,8 +108,12 @@ the whole block, including repeated modifications.
 At COMMIT rebind each target by name and physical ID. Recheck its privileges,
 the pinned policy versions for every observed table and the grant. Include
 a version and digest predicate for the grant in the same durable decision
-as the SQL writes. A managed target also contributes its original stream
-head predicate, coalesced change events and posting updates. Intermediate
+as the SQL writes. When an insert is updated in the same transaction,
+the owner checks the final image as an insert with SELECT visibility.
+The original absence predicate prevents replacing a concurrently created
+row. An update to an existing row keeps its version and digest predicates.
+A managed target also contributes its original stream head predicate,
+coalesced change events and posting updates. Intermediate
 images from the private overlay never appear on the stream. The private participant inherits the transaction's producer identity.
 The coordinator validates a single origin across all participants
 before sealing this complete list for recovery. A lost acknowledgement
