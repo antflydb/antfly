@@ -9061,3 +9061,87 @@ Retain the same durability, ordered ranking, visibility, recovery and
 isolation requirements across tiers. The driver keeps the existing
 latency thresholds in every report. A faster tier cannot erase a
 failure at another tier.
+
+### Observe consolidation independently of searchable progress
+
+For the Linux 1M + 250K seeded comparison, add `--posting-lifecycle` to
+**both** runs with the same binary, prefix oracle, asynchronous witness,
+read cap and `--recovery-audit vectors`. Use the shipping arm as control.
+Run this command on the two completed directories.
+
+```sh
+python3 vdb_lifecycle_report.py shipping legacy_checkpoint
+```
+
+Shipping now uses the combined checkpoint policy. Eligible sustained
+WAL checkpoints with at least 75% of scan keys changed can rewrite the
+native base sequentially. Other eligible Linux checkpoints can use planned
+reads. The existing WAL thresholds, forced work and row-delta exclusions
+still apply. To restore the prior policy, leave adaptive mode off and set
+both `ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE=0` and
+`ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=0`. Each switch also works alone.
+
+The shipping arm passes no overrides. On this build, `broad_plan` explicitly
+selects the same two defaults. Use `legacy_checkpoint` for the former
+defaults and `broad` or `checkpoint_plan` to isolate each feature. The
+report measures the second arm relative to shipping, so a positive latency
+change for legacy means shipping was faster. Use the original driver and
+binary to reproduce historical four-arm comparisons.
+
+Compare `adaptive_checkpoint` against shipping in another matched pair.
+The adaptive arm estimates full rewrite time from retained bytes and
+observed full-build throughput. It estimates delta time from WAL bytes
+and observed delta service time. Samples include reader preparation and
+exclude deliberate yields. The estimate is a heuristic, with one quarter
+extra delta cost per patch layer capped at double, and a 10% margin
+increased to 25% under recent query or rewrite activity. Explicit,
+capacity and required compactions retain their existing policies.
+A recent full publication can coalesce a growing WAL only within the
+existing deadline and headroom fences. Queued searches veto optional
+broad rewrites. Planned hints use at most 8 MiB per window when idle,
+4 MiB during writes, 1 MiB during the read quiet period and zero during
+active queries or queued reads. The planner reuses the shared try-lock.
+
+Use `adaptive_isolated` to add storage admission and scan rotation,
+then `adaptive_protected` to additionally test the existing 256 MiB
+hot posting setting. The normal cold sequential output policy stays
+in place. Adaptive selection, isolation and residency remain opt-in.
+
+The driver samples file allocation by inode at progress observations.
+Peaks are lower bounds. Linked bytes include both tables. Posting bytes
+include all posting directories. An unlinked mapping prevents a retirement
+claim even when it has no open descriptor. File sampling itself costs
+metadata I/O, so do not mix these runs with previous controls.
+
+After the normal timed schedule and witness, the probe repeats eight
+fixed top-100 queries in order. It compares ordered IDs, samples both
+sides of each wave, and waits five seconds between waves. Pending windows
+may include idle time. Transition windows bracket a frontier or layout
+change. Neither proves that a worker occupied the entire window. The
+probe checks coverage, a single matching segment, zero overlay and row
+debt, and no observed deleted mappings or open deleted bytes. It requires
+an initial stable observation followed by four matching repeats. Times
+are observation bounds from probe start. Coverage already present at
+the first observation may have been achieved earlier. A 300-second
+deadline checked between waves leaves final storage and retirement
+unreported. The normal restart and vector audit still run. Report
+recovery and retirement separately. The probe cannot prove that every
+reader lease has been released or that the filesystem freed every extent.
+
+The offline report additionally checks whether a valid *multi-segment*
+chain remained stable across restart. It requires a matching generation,
+a count matching the published layout, unchanged segment sets and posting
+allocation over consecutive observations and both restart samples, and
+no evidence of deleted mappings. This leaves the original single-segment
+outcome intact. A live delta can be fully covered indefinitely. Compare
+the first four complete waves after the first stable observation across
+arms when available. These short samples include any competing maintenance.
+
+The probe compares the eight ordered rankings with the first eight
+recall results as well as across waves. Keep the effort sweep enabled
+to capture the restart rankings. The paired report requires clean
+shutdowns, recovered witnesses, matching ordered results across arms
+and restarts, and counters for the capped device during both load and
+observation. It checks coverage and zero debt at the warm boundaries
+on either side of restart before labeling a chain stable. A frozen
+lifecycle control includes the exact probe source used for that run.

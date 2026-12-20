@@ -2601,7 +2601,13 @@ class CompareTests(unittest.TestCase):
             arm_args("headroom"), ["-e", "ANTFLY_EXPERIMENT_REPLAY_HEADROOM=1"]
         )
         self.assertEqual(
-            arm_args("broad"), ["-e", "ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE=1"]
+            arm_args("broad"),
+            [
+                "-e",
+                "ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE=1",
+                "-e",
+                "ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=0",
+            ],
         )
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "server.log"
@@ -4708,7 +4714,12 @@ class CompareTests(unittest.TestCase):
             for a in ("shipping", "broad", "checkpoint_plan", "broad_plan")
         }
         self.assertEqual(
-            arm_args("broad_plan"), arm_args("broad") + arm_args("checkpoint_plan")
+            arm_args("broad_plan"),
+            arm_args("broad")[:2] + arm_args("checkpoint_plan")[:2],
+        )
+        self.assertEqual(
+            arm_args("legacy_checkpoint"),
+            arm_args("checkpoint_plan")[2:] + arm_args("broad")[2:],
         )
         calls = "published.delta.page_plan_calls"
         for arm, (_, metrics) in trials.items():
@@ -6029,7 +6040,12 @@ class CompareTests(unittest.TestCase):
     def test_checkpoint_plan_requires_published_savings(self):
         self.assertEqual(
             arm_args("checkpoint_plan"),
-            ["-e", "ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1"],
+            [
+                "-e",
+                "ANTFLY_EXPERIMENT_CHECKPOINT_PAGE_PLAN=1",
+                "-e",
+                "ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE=0",
+            ],
         )
         trials = {a: fixture(a) for a in ("shipping", "checkpoint_plan")}
         for name, (_, m) in trials.items():
