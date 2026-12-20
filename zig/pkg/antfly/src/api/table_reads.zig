@@ -4036,6 +4036,11 @@ pub const ProvisionedTableReadSource = struct {
             binding.coordinator = self.*;
             binding.coordinator.catalog = binding.session.catalog();
             binding.coordinator.join_statement = null;
+            // A self edge forks the driving fence, including its HTTP executor.
+            // Route every participant through the statement-owned adapter
+            // before admission so that the executor and its clock outlive
+            // the ranked dispatch stack, even for a nested return to the left.
+            for (groups) |*group| group.source = &binding.coordinator;
             binding.view.joined_snapshot = try binding.coordinator.openSnapshotInputs(binding.alloc, targets, consistency, req.cancellation, req.execution_deadline_ns, &joined);
             return joined.result.?;
         };
