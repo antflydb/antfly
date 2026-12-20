@@ -177,7 +177,16 @@ Stripped Debug CLI `fa8d91d9b557` passed all four APFS cases in 140.31
 seconds. After each remount, the CLI verified each primary envelope against
 its owner and the replacement keyring before data startup. The reports
 matched the pre-detach results, and the archive and staging repository
-were still absent from the destination. Linux LUKS2 needs a separate run.
+were still absent from the destination.
+
+On Linux ARM64, each of the four LUKS2/ext4 cases passed at least once
+with stripped Debug CLI `9723156efac6`. **Combined qualification remains
+open.** Repeated runs included an unknown metadata mutation outcome during
+aggregate publication and an unconfirmed document transaction during setup.
+Neither outcome is safe to replay automatically. The harness retries only
+an explicit HTTP 503 `backup_decoder_unavailable` rejection at preparation.
+Require all four cases and remounts in one successful report before relying
+on this profile.
 
 The [local dual-signer drill](e2e/antfly/test_hosted_backup_signers.py)
 passed on stripped macOS arm64 CLI `24e714692540` for the data and

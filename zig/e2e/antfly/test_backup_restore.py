@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -596,6 +597,37 @@ def _remote_backup_location(backend: str) -> str:
 
     prefix = f"antfly-backup-e2e/{scheme}/{time.time_ns()}"
     return f"{scheme}://{bucket}/{prefix}"
+
+
+def _create_native_archive(cluster, session, payload):
+    # The decoder gate rejects preparation before publication and releases
+    # the reservation. Never replay a timeout or an ambiguous write.
+    deadline = time.monotonic() + 30
+    while True:
+        response = session.post(
+            f"{cluster.backup_url(timeout_s=30)}/backup", json=payload, timeout=60
+        )
+        if (
+            response.status_code != 503
+            or response.json().get("code") != "backup_decoder_unavailable"
+            or time.monotonic() >= deadline
+        ):
+            try:
+                return _check_response(response)
+            except AssertionError as exc:
+                # Extract only the last phase and error class on each voter.
+                for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
+                    last = None
+                    with log.open(errors="replace") as lines:
+                        for line in lines:
+                            if match := re.search(
+                                r"backup failed phase=\w+ class=\w+", line
+                            ):
+                                last = match.group()
+                    if last:
+                        exc.add_note(f"{log.name}: {last}")
+                raise
+        time.sleep(0.5)
 
 
 def _check_response(response: requests.Response) -> dict:
@@ -1965,7 +1997,9 @@ class ThreeByThreeBackupCluster:
                 assert _check_response(response) == identity
             return True
 
-        assert wait_until(confirmed, timeout_s=20), self.debug_logs()
+        # Poll every metadata voter through delayed prefix application.
+        # An unknown mutation outcome must never cause a second enrollment.
+        assert wait_until(confirmed, timeout_s=60), self.debug_logs()
 
     def metadata_snapshot_response(
         self, index: int, *, request_timeout_s: float
@@ -3145,6 +3179,47 @@ def test_setup_batch_does_not_retry_ambiguous_outcomes(changes):
             timeout_s=0.05,
         )
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "status,code,retry",
+    [
+        (503, "backup_decoder_unavailable", True),
+        (500, "backup_decoder_unavailable", False),
+        (503, "backup_outcome_ambiguous", False),
+        (503, "backup_failed", False),
+    ],
+)
+def test_native_archive_retries_only_rejected_preparation(status, code, retry):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    def response(status, body):
+        result = requests.Response()
+        result.status_code = status
+        result.request = requests.Request("POST", "http://fixture/backup").prepare()
+        result._content = json.dumps(body).encode()
+        return result
+
+    cluster = SimpleNamespace(
+        backup_url=lambda timeout_s: "http://fixture",
+        metadata_log_paths=[],
+        data_log_paths=[],
+    )
+    session = Mock()
+    payload = {"backup_id": "original", "format": "native"}
+    session.post.side_effect = [
+        response(status, {"code": code}),
+        response(200, payload),
+    ]
+    if retry:
+        assert _create_native_archive(cluster, session, payload) == payload
+        assert session.post.call_count == 2
+        assert session.post.call_args_list[0] == session.post.call_args_list[1]
+    else:
+        with pytest.raises(AssertionError, match="POST .* failed"):
+            _create_native_archive(cluster, session, payload)
+        assert session.post.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -6445,12 +6520,10 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                 "location": _file_location(backup_root),
                 "connection": BACKUP_CONNECTION,
             }
-            backup = _check_response(
-                session.post(
-                    f"{cluster.backup_url(timeout_s=30)}/backup",
-                    json={**repository, "format": "native", "table_names": [table]},
-                    timeout=60,
-                )
+            backup = _create_native_archive(
+                cluster,
+                session,
+                {**repository, "format": "native", "table_names": [table]},
             )
             assert backup["status"] == "completed", backup
             aggregate = json.loads(
@@ -7259,28 +7332,17 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         assert [item["row_count"] for item in expected] == [11, middle_rows, 11]
         _seed_cluster_docs_when_writable(cluster, session, table, documents)
         _verify_voter_ranges(cluster, topology, documents, source)
-        try:
-            backup = _check_response(
-                session.post(
-                    f"{cluster.backup_url(timeout_s=30)}/backup",
-                    json={
-                        "backup_id": "multi",
-                        "connection": BACKUP_CONNECTION,
-                        "location": _file_location(repository),
-                        "format": "native",
-                        "table_names": [table],
-                    },
-                    timeout=60,
-                )
-            )
-        except AssertionError as exc:
-            # The public error is intentionally generic. Preserve the internal
-            # phase and error class before teardown removes the encrypted disk.
-            for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
-                for line in log.read_text(errors="replace").splitlines():
-                    if "backup failed phase=" in line:
-                        exc.add_note(f"{log.name}: {line[:200]}")
-            raise
+        backup = _create_native_archive(
+            cluster,
+            session,
+            {
+                "backup_id": "multi",
+                "connection": BACKUP_CONNECTION,
+                "location": _file_location(repository),
+                "format": "native",
+                "table_names": [table],
+            },
+        )
         assert backup["status"] == "completed", backup
     ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     retiring = json.loads(ring.read_text())["active"]
