@@ -1695,10 +1695,21 @@ What changed to get here:
   resident session's tokens by the whole turn, prefill included, so
   Inkling 2 and Qwen4 sessions reported a fraction of their decode rate.
   It now uses the span after the first token. Inkling 2 on Metal decodes
-  at 23 tok/s through the session and 20 to 23 through `inkling2-ops`.
-  The ops forward issued each attention projection separately; it now
-  issues one stacked projection per distinct input, as the session does,
-  with identical token ids and 21.0 tok/s where it had 20.4.
+  at 23.1 tok/s through the session. `inkling2-ops` started at 20.4 and
+  is at 21.9 with identical token ids after three changes: one stacked
+  projection per distinct input instead of one per projection (21.0),
+  one two-query depth mix per bank table shared by the two gated
+  residuals that read it (21.2), and releasing each visit's temporaries
+  at the end of the visit so the frame's buffer pool reuses them instead
+  of allocating about 1,400 buffers per token (21.9). Mixing each whole
+  bank query table once per loop pass, as the session does, instead of
+  once per visit removes 43 of 160 depth-mix kernels per token (22.3).
+  Frame timelines show the host is not the limit: it encodes a step in
+  3.6 ms and then waits on the device, and the step period is 44.5 ms
+  against the session's 43.2.
+  Submitting the frame after every visit is the best interval measured
+  (wider intervals were up to 2% slower, one submit per token 10%
+  slower), and sampling costs 0.16 ms per token.
 - **Split GGUF checkpoints.** `antfly inference pull` selects a split
   checkpoint as its complete shard set, merges it, re-parses the merged
   file and only then removes the shards and writes the receipt.

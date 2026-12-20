@@ -471,8 +471,10 @@ const Step = struct {
     page_ids: [2]?CT = .{ null, null },
     depth: usize = 0,
     prelude_depth: usize = 0,
-    /// The current visit's bank messages, two per query table (attention
-    /// and expert streams, then key and value), mixed in one call each.
+    /// The bank messages of the current loop pass, one tensor per query
+    /// table (attention and expert streams, then key and value) holding a
+    /// row for every looped layer's two queries. The bank changes only at
+    /// a restore, so one mix per table serves every visit until the next.
     bank_pairs: [2]?CT = .{ null, null },
     bank_pairs_declined: bool = false,
 
@@ -489,7 +491,15 @@ const Step = struct {
     fn deinit(self: *Step) void {
         for (self.temps.items) |t| self.cb.free(t);
         self.temps.deinit(self.allocator);
+        self.releaseBankMessages();
         for (self.next) |kinds| for (kinds) |maybe| if (maybe) |t| self.cb.free(t);
+    }
+
+    fn releaseBankMessages(self: *Step) void {
+        for (&self.bank_pairs) |*slot| if (slot.*) |t| {
+            self.cb.free(t);
+            slot.* = null;
+        };
     }
 
     fn hidden(self: *const Step) u32 {
@@ -532,9 +542,9 @@ const Step = struct {
         return self.row(table, 2 * (layer - self.model.text.loop_config.core_start) + lane, self.hidden());
     }
 
-    /// The bank mix one controller of this visit reads, from a mix of both
-    /// queries of its table against the bank, which no visit writes. Null
-    /// where the backend mixes one query at a time.
+    /// The bank mix one controller of this visit reads, a row of the mix of
+    /// its whole query table against the bank. Null where the backend
+    /// mixes one query at a time.
     fn bankMessage(self: *Step, layer: usize, stream: checkpoint.ControllerStream) !?CT {
         if (self.bank_pairs_declined) return null;
         const keyed = stream == .k or stream == .v;
@@ -543,13 +553,12 @@ const Step = struct {
         const slot = &self.bank_pairs[@intFromBool(keyed)];
         if (slot.* == null) {
             const table = if (keyed) self.model.cross_kv_queries else self.model.cross_queries;
-            const first = 2 * (layer - self.model.text.loop_config.core_start);
-            const queries = try self.need(try self.cb.elementView(&.{ .tensor = table, .first = first * width, .rows = 2, .cols = width }));
+            const loop = self.model.text.loop_config;
             const mixed = try self.cb.residualDepthMix(&.{
                 .blocks = try self.row(self.seq.bank, 0, width),
                 .last = try self.row(self.seq.bank, 1, width),
-                .query = queries,
-                .query_count = 2,
+                .query = table,
+                .query_count = 2 * @as(u32, loop.core_end - loop.core_start),
                 .sources = 2,
                 .rows = 1,
                 .width = width,
@@ -558,9 +567,9 @@ const Step = struct {
                 self.bank_pairs_declined = true;
                 return null;
             };
-            slot.* = try self.keep(mixed);
+            slot.* = mixed;
         }
-        return try self.row(slot.*.?, lane, width);
+        return try self.row(slot.*.?, 2 * (layer - self.model.text.loop_config.core_start) + lane, width);
     }
 
     /// The controller blend of a later pass: `destination` (the F32 stack
@@ -692,6 +701,7 @@ const Step = struct {
             .restore => {
                 if (self.depth != self.prelude_depth + 2) return error.InvalidResidualSchedule;
                 try self.copyRows(self.seq.bank, 0, self.seq.stack, self.prelude_depth + 1, 2);
+                self.releaseBankMessages();
                 self.depth = self.prelude_depth;
                 try self.copyRows(self.seq.stack, self.depth, self.seq.prelude, 0, 1);
             },
@@ -845,7 +855,6 @@ const Step = struct {
         const index = visit.weight_layer;
         const layer = &self.model.layers[index];
         const mark = self.temps.items.len;
-        self.bank_pairs = .{ null, null };
         const projected = try self.attention(visit, ordinal);
         const attn = try self.tapConv(ordinal, 2, projected, layer.attn_taps);
         const boundary = index % text.n_layers_per_attn_res_block == 0;
