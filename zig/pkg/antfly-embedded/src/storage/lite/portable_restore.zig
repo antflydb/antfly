@@ -285,38 +285,7 @@ pub fn importStagedIntoLiteDb(
         try stage(context, allocator, &staged_backend, tmp_path, staged_opts);
         profile.markFile("stage_primary", &staged_backend);
     }
-    const can_reactivate = @TypeOf(stage) != @TypeOf(null);
-    configureUnpublishedIndexes(&staged_opts, can_reactivate);
-    const runtime_allocator = unpublishedRuntimeAllocator(allocator);
-    var prepared = activated: while (true) {
-        const store = staged_backend.native_docstore.?;
-        store.file.page_payload_overflow.store(false, .release);
-        var candidate = LiteDb{
-            .db = db_mod.DB.open(runtime_allocator, tmp_path, staged_opts) catch |err| {
-                if (can_reactivate) {
-                    if (try widenAfterActivationOverflow(store, err)) continue;
-                }
-                return err;
-            },
-            .backend = staged_backend,
-            .open_mode = .writer,
-        };
-        profile.markOpen(runtime_allocator);
-        const failure: ?anyerror = if (populate(context, runtime_allocator, &candidate)) |_| null else |err| err;
-        const overflow = store.file.page_payload_overflow.load(.acquire);
-        if (failure != null or (can_reactivate and overflow)) {
-            candidate.db.close();
-            staged_backend = candidate.backend;
-            // The streaming stage authenticated the archive before opening
-            // index runtimes. Activation can now retry from the stored image.
-            if (can_reactivate) {
-                if (try widenAfterActivationOverflow(store, failure)) continue;
-            }
-            return failure orelse error.PageTooLarge;
-        }
-        profile.markTime("populate_generation");
-        break :activated candidate;
-    };
+    var prepared = try activateUnpublishedLite(allocator, &staged_backend, tmp_path, staged_opts, &profile, context, @TypeOf(stage) != @TypeOf(null), populate);
     staged_backend_owned = false;
     var prepared_live = true;
     errdefer if (prepared_live) prepared.close();
@@ -350,6 +319,53 @@ pub fn importStagedIntoLiteDb(
         std.debug.print("antfly_lite_restore phase=adopt_file ns={d} rss_bytes={d} peak_rss_bytes={d} file_bytes=null\n", .{ event.ns, event.rss, event.peak });
     }
     profile.markTime("publish_generation");
+}
+
+/// Activate an exclusive generation. Success transfers the backend to
+/// the returned owner. On failure the caller still owns the backend.
+/// Only a fully staged image can replay activation after a page overflow.
+pub fn activateUnpublishedLite(
+    allocator: Allocator,
+    backend: *@import("backend.zig").Handle,
+    tmp_path: []const u8,
+    options: db_mod.OpenOptions,
+    profile: *RestoreWorkProfile,
+    context: anytype,
+    comptime can_reactivate: bool,
+    comptime populate: anytype,
+) !LiteDb {
+    var staged_opts = options;
+    configureUnpublishedIndexes(&staged_opts, can_reactivate);
+    const runtime_allocator = unpublishedRuntimeAllocator(allocator);
+    return activated: while (true) {
+        const store = backend.native_docstore.?;
+        store.file.page_payload_overflow.store(false, .release);
+        var candidate = LiteDb{
+            .db = db_mod.DB.open(runtime_allocator, tmp_path, staged_opts) catch |err| {
+                if (can_reactivate) {
+                    if (try widenAfterActivationOverflow(store, err)) continue;
+                }
+                return err;
+            },
+            .backend = backend.*,
+            .open_mode = .writer,
+        };
+        profile.markOpen(runtime_allocator);
+        const failure: ?anyerror = if (populate(context, runtime_allocator, &candidate)) |_| null else |err| err;
+        const overflow = store.file.page_payload_overflow.load(.acquire);
+        if (failure != null or (can_reactivate and overflow)) {
+            candidate.db.close();
+            backend.* = candidate.backend;
+            // The streaming stage authenticated the archive before opening
+            // index runtimes. Activation can now retry from the stored image.
+            if (can_reactivate) {
+                if (try widenAfterActivationOverflow(store, failure)) continue;
+            }
+            return failure orelse error.PageTooLarge;
+        }
+        profile.markTime("populate_generation");
+        break :activated candidate;
+    };
 }
 
 fn widenAfterActivationOverflow(store: *@import("docstore.zig").Store, failure: ?anyerror) !bool {

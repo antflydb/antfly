@@ -931,3 +931,29 @@ def test_directory_full_text_survives_background_merge_and_cold_reopen(require_n
     segments = list(root.rglob("*.seg"))
     assert segments
     assert all(b"confidentialterm" not in path.read_bytes() for path in segments)
+
+
+@pytest.mark.parametrize("key_bytes", [4010, 3900])
+def test_streamed_afb_reopens_named_indexes_after_large_keys(require_native, tmp_path, key_bytes):
+    source = tmp_path / "source.aflite"
+    archive = tmp_path / "retained.afb"
+    destination = tmp_path / "recovered.aflite"
+    document_id = "z" * key_bytes
+    marker = "namedindexcanary"
+    with af.create(source) as db:
+        db.batch_json({"inserts": {"first": {"note": "before"}}})
+        db.create_table("patients", {})
+        with db.open_table("patients") as patients:
+            patients.batch_json({"inserts": {document_id: {"note": marker}}})
+        db.backup_to_file(archive)
+    source.unlink()
+    af.restore_file(destination, archive)
+    archive.unlink()
+    with af.open_readonly(destination) as db:
+        assert db.status()["storage"]["page_size"] == (8192 if key_bytes == 4010 else 4096)
+        assert db.check()["valid"]
+        assert db.lookup("first") == {"note": "before"}
+        with db.open_table("patients") as patients:
+            assert patients.lookup(document_id) == {"note": marker}
+            ranked = patients.search({"full_text_search": {"query": marker}})
+            assert ranked["responses"][0]["hits"]["hits"][0]["_id"] == document_id

@@ -193,6 +193,12 @@ Portable `.afb` backups are storage-neutral:
   database while a restore publishes it. `ANTFLY_OUTCOME_UNKNOWN` means the
   new database was published but its crash durability could not be confirmed.
 
+File restore reads the locked AFB through a 256 KiB input buffer. It
+checks the archive digest and exact end of input before activating the
+staged tables. The digest detects corruption and does not establish who
+created the file. Managed archives require the encrypted import path.
+Record size, staging batches, and index rebuilding still affect peak memory.
+
 A backup of either kind restores or imports into either kind.
 `antfly_db_status_json` and `antfly_db_capabilities_json` likewise report on
 any handle; the status `storage.format` is `"aflite"` or `"directory"`.

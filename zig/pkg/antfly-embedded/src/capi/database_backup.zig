@@ -392,8 +392,9 @@ pub const EncryptedInput = struct {
 /// destination. The AFB digest and AFE terminator must both pass before the
 /// generation can be published. No archive-sized payload spans are retained.
 pub const StreamArchive = struct {
-    source: *@import("../storage/encrypted_backup.zig").Opener,
-    authenticated: bool = false,
+    source: ?*@import("../storage/encrypted_backup.zig").Opener,
+    verified: bool = false,
+    plain_buffer: []u8 = &.{},
     has_managed: bool = false,
     authority: ?*protected.Mount = null,
     managed_records: []catalog_mod.Record = &.{},
@@ -405,12 +406,14 @@ pub const StreamArchive = struct {
     remaining: u64,
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
 
-    pub fn init(a: std.mem.Allocator, source: *@import("../storage/encrypted_backup.zig").Opener, input: *std.Io.Reader.Limited, max_payload: u64) !StreamArchive {
+    pub fn init(a: std.mem.Allocator, source: ?*@import("../storage/encrypted_backup.zig").Opener, input: *std.Io.Reader.Limited, max_payload: u64) !StreamArchive {
         var self: StreamArchive = .{ .source = source, .input = input, .arena = .init(a), .remaining = max_payload };
         errdefer self.deinit();
+        if (source == null) self.plain_buffer = try self.arena.allocator().alloc(u8, 256 * 1024);
         var signature: [magic.len]u8 = undefined;
         try self.readAll(&signature, true);
         self.has_managed = std.mem.eql(u8, &signature, managed_magic);
+        if (self.has_managed and source == null) return error.InvalidBackupRequest;
         if (!self.has_managed and !std.mem.eql(u8, &signature, magic)) return error.InvalidBackupRequest;
         const count = try self.int(u32);
         self.next_id = try self.int(u64);
@@ -421,6 +424,7 @@ pub const StreamArchive = struct {
     }
 
     pub fn deinit(self: *StreamArchive) void {
+        std.crypto.secureZero(u8, self.plain_buffer);
         self.arena.deinit();
     }
 
@@ -436,9 +440,19 @@ pub const StreamArchive = struct {
         return .{ .table_id = root.id, .shard_id = root.shard_id, .range_id = root.range_id };
     }
 
+    fn frameSize(self: *StreamArchive) usize {
+        return if (self.source) |opener| opener.buffer.len else self.plain_buffer.len;
+    }
+
+    fn nextFrame(self: *StreamArchive) !?[]const u8 {
+        if (self.source) |opener| return opener.nextFrame();
+        const n = try self.input.interface.readSliceShort(self.plain_buffer);
+        return if (n == 0) null else self.plain_buffer[0..n];
+    }
+
     fn part(self: *StreamArchive, len: usize, hash: bool) ![]const u8 {
         if (len > self.remaining) return error.InvalidBackupRequest;
-        if (self.chunk.len == 0) self.chunk = try self.source.nextFrame() orelse return error.InvalidBackupRequest;
+        if (self.chunk.len == 0) self.chunk = try self.nextFrame() orelse return error.InvalidBackupRequest;
         const n = @min(self.chunk.len, len);
         const bytes = self.chunk[0..n];
         self.chunk = self.chunk[n..];
@@ -475,7 +489,7 @@ pub const StreamArchive = struct {
     }
 
     fn readOwned(self: *StreamArchive, a: std.mem.Allocator, len: usize) ![]u8 {
-        // Grow only after a frame authenticates, even if the inner length
+        // Grow only as input arrives, even if the inner length
         // claims the entire archive and the source ends in this frame.
         if (len == 0) return a.alloc(u8, 0);
         const first = try self.part(len, true);
@@ -483,7 +497,7 @@ pub const StreamArchive = struct {
         // One frame of lookahead covers most split values. Never reserve
         // the entire untrusted length up front. For larger records grow
         // geometrically, capping the last allocation at the exact length.
-        var bytes = try a.alloc(u8, @min(len, first.len +| self.source.buffer.len));
+        var bytes = try a.alloc(u8, @min(len, first.len +| self.frameSize()));
         var used = first.len;
         @memcpy(bytes[0..used], first);
         errdefer {
@@ -497,7 +511,7 @@ pub const StreamArchive = struct {
                 // A key or record header can leave the first frame short.
                 // Round growth to frames and include a final partial frame
                 // when it would otherwise force another full-value copy.
-                const frame = self.source.buffer.len;
+                const frame = self.frameSize();
                 const doubled = std.mem.alignBackward(usize, bytes.len +| (frame - 1), frame) *| 2;
                 const capacity = if (len -| doubled < frame) len else doubled;
                 // A moving realloc could release decrypted bytes without
@@ -529,10 +543,10 @@ pub const StreamArchive = struct {
             try self.readAll(&supplied, false);
             if (!std.crypto.timing_safe.eql([32]u8, supplied, authorityTag(authority.secret, &digest))) return error.Forbidden;
         }
-        if (self.chunk.len != 0 or try self.source.nextFrame() != null) return error.InvalidBackupRequest;
+        if (self.chunk.len != 0 or try self.nextFrame() != null) return error.InvalidBackupRequest;
         var extra: [1]u8 = undefined;
         if (self.input.remaining != .nothing or try self.input.unlimited.readSliceShort(&extra) != 0) return error.SourceFileChanged;
-        self.authenticated = true;
+        self.verified = true;
     }
 };
 
@@ -816,7 +830,7 @@ pub fn stageStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: ?
 /// Populates all namespaces before the caller publishes the enclosing file or
 /// directory generation. The supplied root and backend remain caller-owned.
 pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_backend.Handle, path: []const u8, archive: anytype, directory_keys: ?*DirectoryKeys) !void {
-    if (@TypeOf(archive) == *StreamArchive and !archive.authenticated) return error.InvalidBackupRequest;
+    if (@TypeOf(archive) == *StreamArchive and !archive.verified) return error.InvalidBackupRequest;
     for (archive.images, 0..) |image, ordinal| {
         if (@TypeOf(archive) == *StreamArchive) {
             try populateImage(alloc, root, backend, path, ordinal, image, .activate, {}, directory_keys);
@@ -842,6 +856,19 @@ pub fn populate(alloc: std.mem.Allocator, root: *h.db_mod.DB, backend: ?*h.lite_
     try root.sync(true);
 }
 
+pub fn activateStream(archive: *StreamArchive, alloc: std.mem.Allocator, backend: *h.lite_backend.Handle, path: []const u8, opts: h.db_mod.OpenOptions) !void {
+    const Activate = struct {
+        fn run(backup: *StreamArchive, allocator: std.mem.Allocator, prepared: *lite_restore.LiteDb) !void {
+            try populate(allocator, &prepared.db, &prepared.backend, prepared.db.core.path, backup, null);
+        }
+    };
+    var profile = lite_restore.RestoreWorkProfile.init();
+    try stageStream(archive, alloc, backend, path, opts, null);
+    var prepared = try lite_restore.activateUnpublishedLite(alloc, backend, path, opts, &profile, archive, true, Activate.run);
+    prepared.db.close();
+    backend.* = prepared.backend;
+}
+
 pub fn importLite(handle: *h.Handle, archive: anytype) !void {
     const Populate = struct {
         fn stage(backup: *StreamArchive, alloc: std.mem.Allocator, backend: *h.lite_backend.Handle, path: []const u8, opts: h.db_mod.OpenOptions) !void {
@@ -857,22 +884,28 @@ pub fn importLite(handle: *h.Handle, archive: anytype) !void {
     handle.embedded_catalog_loaded = false;
 }
 
-/// File-backed archive spans avoid an archive-sized allocation during restore.
-/// The import heap holds the catalog and one bounded primary write batch.
-pub const MappedBackup = struct {
+/// Stable storage for the self-referential reader chain. Keep the shared
+/// lock through publication and consume exactly the observed file length.
+pub const PlainInput = struct {
     file: std.Io.File,
-    bytes: []align(std.heap.page_size_min) u8,
-    pub fn open(io: std.Io, path: []const u8) !MappedBackup {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
-        errdefer file.close(io);
-        const stat = try file.stat(io);
-        if (stat.size == 0 or stat.size > lite_restore.max_afb_file_bytes) return error.InvalidBackupRequest;
-        const length = std.math.cast(usize, stat.size) orelse return error.InvalidBackupRequest;
-        const bytes = try std.posix.mmap(null, length, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
-        return .{ .file = file, .bytes = bytes };
+    file_buffer: [8192]u8,
+    reader: std.Io.File.Reader,
+    limit_buffer: [8192]u8,
+    limited: std.Io.Reader.Limited,
+    archive: StreamArchive,
+
+    pub fn init(self: *PlainInput, alloc: std.mem.Allocator, io: std.Io, path: []const u8) !void {
+        self.file = try std.Io.Dir.cwd().openFile(io, path, .{ .lock = .shared });
+        errdefer self.file.close(io);
+        const stat = try self.file.stat(io);
+        if (stat.kind != .file or stat.size == 0 or stat.size > lite_restore.max_afb_file_bytes) return error.InvalidBackupRequest;
+        self.reader = self.file.reader(io, &self.file_buffer);
+        self.limited = self.reader.interface.limited(.limited64(stat.size), &self.limit_buffer);
+        self.archive = try StreamArchive.init(alloc, null, &self.limited, stat.size);
     }
-    pub fn deinit(self: *MappedBackup, io: std.Io) void {
-        std.posix.munmap(self.bytes);
+
+    pub fn deinit(self: *PlainInput, io: std.Io) void {
+        self.archive.deinit();
         self.file.close(io);
     }
 };
@@ -1012,12 +1045,12 @@ test "streamed embedded archive verifies both footers and key ordering across re
         defer reader.deinit();
         reader.reuse_large_values = true;
         try reader.batch.ensureTotalCapacity(reader.alloc, 1);
-        try std.testing.expect(!archive.authenticated);
+        try std.testing.expect(!archive.verified);
         if (case == .truncated_value) {
             // The declared value spans far more than the authenticated
             // input. Exhaust the frames without reserving a gigabyte.
             try std.testing.expectError(error.InvalidBackupRequest, reader.next());
-            try std.testing.expect(!archive.authenticated);
+            try std.testing.expect(!archive.verified);
             continue;
         }
         const first = (try reader.next()).?;
@@ -1029,7 +1062,7 @@ test "streamed embedded archive verifies both footers and key ordering across re
         }
         if (case == .unordered) {
             try std.testing.expectError(error.InvalidBackupRequest, reader.next());
-            try std.testing.expect(!archive.authenticated);
+            try std.testing.expect(!archive.verified);
             continue;
         }
         const second = (try reader.next()).?;
@@ -1045,6 +1078,6 @@ test "streamed embedded archive verifies both footers and key ordering across re
             .trailing => try std.testing.expectError(error.SourceFileChanged, archive.finish()),
             .unordered, .truncated_value => unreachable,
         }
-        try std.testing.expectEqual(case == .valid, archive.authenticated);
+        try std.testing.expectEqual(case == .valid, archive.verified);
     }
 }

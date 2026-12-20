@@ -768,3 +768,35 @@ def test_sql_jsonb_cast_rejects_nul(require_native, aflite_path, payload, bound)
             with closing(database.sql_cursor(f"SELECT {expression} FROM items", parameters)) as cursor:
                 cursor.fetch()
         assert raised.value.sqlstate == "22P05"
+
+
+@pytest.mark.parametrize("storage", [af.Storage.LITE, af.Storage.DIRECTORY])
+def test_streamed_file_restore_checks_tail_before_replacement(require_native, tmp_path, storage):
+    path = tmp_path / ("live.aflite" if storage == af.Storage.LITE else "live")
+    archive = tmp_path / "portable.afb"
+    payload = {"data": "abcd" * 200_000}
+    with af.create(tmp_path / "source.aflite") as source:
+        source.delete_index("full_text_index_v0")
+        source.batch_json({"inserts": {"large": payload}})
+        source.backup_to_file(archive)
+    original = archive.read_bytes()
+    assert len(original) > 2 * 256 * 1024
+    options = af.OpenOptions(storage=storage)
+    opener = af.create_with_options if storage == af.Storage.LITE else af.open_with_options
+    with opener(path, options) as live:
+        live.batch_json({"inserts": {"old": {"keep": True}}})
+    for damaged in (
+        original[:-1],
+        original[:-1] + bytes([original[-1] ^ 1]),
+        original + b"extra",
+        original.replace(b"ANTFLYDBAFB\x00\x01", b"ANTFLYDBAFB\x00\x02", 1),
+    ):
+        archive.write_bytes(damaged)
+        with pytest.raises(af.InvalidArgumentError):
+            af.restore_file(path, archive, storage=storage, replace=True)
+        with af.open_with_options(path, options) as live:
+            assert live.lookup("old") == {"keep": True}
+    archive.write_bytes(original)
+    af.restore_file(path, archive, storage=storage, replace=True)
+    with af.open_with_options(path, options) as live:
+        assert live.lookup("large") == payload

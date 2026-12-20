@@ -5097,9 +5097,10 @@ pub fn restorePortableBackupPathToDirectory(
     replace: bool,
 ) !void {
     if (!std.mem.endsWith(u8, backup_path, ".afb")) return error.InvalidArgument;
-    var backup = try @import("database_backup.zig").MappedBackup.open(io, backup_path);
+    var backup: @import("database_backup.zig").PlainInput = undefined;
+    try backup.init(alloc, io, backup_path);
     defer backup.deinit(io);
-    try restorePortableBackupToDirectory(alloc, io, dest_path, backup.bytes, replace);
+    try restoreDatabaseArchiveToDirectory(alloc, io, dest_path, &backup.archive, if (replace) .replace else .create, null);
 }
 
 pub fn restorePortableBackupPathToLiteFile(
@@ -5110,9 +5111,10 @@ pub fn restorePortableBackupPathToLiteFile(
     replace: bool,
 ) !void {
     if (!std.mem.endsWith(u8, backup_path, ".afb")) return error.InvalidArgument;
-    var backup = try @import("database_backup.zig").MappedBackup.open(io, backup_path);
+    var backup: @import("database_backup.zig").PlainInput = undefined;
+    try backup.init(alloc, io, backup_path);
     defer backup.deinit(io);
-    try restorePortableBackupToLiteFile(alloc, io, null, dest_path, backup.bytes, replace, null);
+    try restorePortableSourceToLiteFile(alloc, io, null, dest_path, replace, &backup.archive, null, null);
 }
 
 pub fn restorePortableSourceToLiteFile(
@@ -5149,8 +5151,11 @@ pub fn restorePortableSourceToLiteFile(
         });
         defer backend.deinit();
 
-        var archive = try @import("database_backup.zig").parse(alloc, context);
-        defer archive.deinit();
+        const archive_mod = @import("database_backup.zig");
+        const streaming = @TypeOf(context) == *archive_mod.StreamArchive;
+        var parsed = if (streaming) {} else try archive_mod.parse(alloc, context);
+        defer if (!streaming) parsed.deinit();
+        const archive = if (streaming) context else &parsed;
         var opts = db_mod.OpenOptions{
             .open_mode = .writer,
             .backend_runtime = backend_runtime,
@@ -5163,13 +5168,16 @@ pub fn restorePortableSourceToLiteFile(
         // implementation merely because the runtime exposes an Io interface.
         if (backend_runtime != null) opts.executor = .{ .backend = .manual };
         try backend.configureDbOpenOptions(&opts);
-
-        var db = try db_mod.DB.open(alloc, staged.path, opts);
-        defer db.close();
-        if (comptime @TypeOf(populate) == @TypeOf(null)) {
-            try @import("database_backup.zig").populate(alloc, &db, &backend, db.core.path, &archive, null);
+        if (streaming) {
+            try archive_mod.activateStream(archive, alloc, &backend, staged.path, opts);
         } else {
-            try populate(context, alloc, &db, &backend, io);
+            var db = try db_mod.DB.open(alloc, staged.path, opts);
+            defer db.close();
+            if (comptime @TypeOf(populate) == @TypeOf(null)) {
+                try archive_mod.populate(alloc, &db, &backend, db.core.path, archive, null);
+            } else {
+                try populate(context, alloc, &db, &backend, io);
+            }
         }
     }
 

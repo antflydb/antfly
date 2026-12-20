@@ -4523,6 +4523,15 @@ an independent destination key. Point lookup and ranked search passed
 after removing the archive and its key.
 [Wide-key recovery drill](e2e/antfly/test_encrypted_volume_recovery.py)
 
+The SDK file restore path reads plaintext AFB in 256 KiB chunks and
+shares the staged Lite activation logic with AFE. The AFB digest and
+exact input length must pass before activation. AFB cannot carry managed
+tables. In the stripped Debug SDK drill (`415e4eefc223`), a named table
+with a 4,010-byte ID reopened with its full-text index on 8 KiB pages.
+The 3,900-byte case retained 4 KiB pages. Both passed lookup and ranked
+search with the archive removed. Truncated or altered archives left
+existing Lite and directory databases intact.
+
 The streaming SDK path checks each batch before writing it to the
 unpublished Lite generation. When a key needs more room, it widens the
 encrypted generation while keeping the archive reader at its current
