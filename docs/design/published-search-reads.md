@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | Exact hourly histograms across 120 batches and 240 reads. Both pinned join races passed on the corrected binary. | Repeat tagged rotations, replacement, permission changes and all operators together. |
-| No avoidable search failures | Automatic migration passed ten split and four failover or loss cases. One cold query failed before route convergence. | Repeat cold creation and sustained ingestion with zero spurious errors. |
-| Bounded readers with writer progress | Nine commits during a 7.16 s scan. All 144 decisions retired. | Sustained memory, compaction and disk bounds, including post-cancellation reclamation. |
+| No mixed revisions | 26 combined cases passed on main. Exact 120k-row histograms, 203 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate, including revocation across real owners. |
+| No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Repeat under sustained replacement and resolve the release-branch timeout. |
+| Bounded readers with writer progress | Batches 12–20 completed entirely inside an 8.46 s scan. All 144 decisions retired. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -191,13 +191,37 @@ server. The injected reranker failure released the binding each time.
 An immediate successful query then acquired that slot, and a further
 write did not change the visible rows when resuming its cursor.
 
-- [ ] Repeat cold seed, concurrent join and split workloads including
-  lost replies. Record every 409, 202 and 503 by phase and preserve
-  ambiguous submissions for reconciliation. Never resubmit a seed.
+**Combined main run, December 19, 2026.** The migration binary from
+`9245a22bc6` passed 26 cases in 832.89 s with the settings above.
+This run predates the forced small fallback change and the subsequent
+join cleanup changes. Both tagged rotations (55 reads on 16 shards,
+148 on four) passed, as did ranked traversal, all five joins, both
+Lake cases (51 and 52 concurrent observations), ten split scenarios,
+owner replacement, restore, catalog migration and participant loss.
+No cold activation probe reported a 503.
+
+On 16 shards with 120,000 rows and 120 concurrent batch rotations,
+four clients completed 244 correct reads in 88.425 s. Of these, 228
+used materialized buckets, 15 forced exact scans and one automatically
+fell back to a scan. All 144 decisions retired. Read p99 was 2.704 s
+on the materialized route and 6.420 s overall. Write p99 was 1.095 s.
+The longest scan spanned 6.420–14.882 s, including nine complete
+logged writes. A concurrent compiler was active. Do not use this run
+as an isolated throughput baseline.
+
+Thirty samples taken eight seconds apart during seeding and rotation
+showed peak RSS of 315,184 KiB for metadata and 1,873,744 KiB for data.
+Peak fixture disk usage was 452,432 KiB. These are sampled process and
+directory totals. They do not establish bounds on retained generations,
+obsolete files or compaction debt.
+
+- [x] Repeat cold seed, concurrent join and split workloads including
+  lost replies on main. No client resubmission of ambiguous seeds.
+- [ ] Record every 409, 202 and 503 by phase on the release candidate.
 - [ ] Verify signed policy admission for every retained right input
   and revoke the grant or policy before delivery. No joined response
   may escape. Lease renewal alone cannot establish permission.
-- [ ] Run automatic migration with `-Dstatement-terminal-trace=true`
+- [x] Run automatic migration on main with `-Dstatement-terminal-trace=true`
   and `ANTFLY_HOURLY_RETIREMENT=1`. Verify coordinator retirement after
   follower acknowledgement without changing automatic table selection.
 

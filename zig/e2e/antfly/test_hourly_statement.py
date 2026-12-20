@@ -236,6 +236,20 @@ def activated_read(response, shards):
     return "active"
 
 
+def check_activation_probes(probes):
+    # Never let eventual readiness erase an earlier user-visible failure.
+    assert probes["active"] and not (probes["http_503"] or probes["query_503"]), dict(
+        probes
+    )
+
+
+def test_activation_failure_survives_successful_probe():
+    check_activation_probes(Counter(legacy=1, active=1))
+    for failure in ("http_503", "query_503"):
+        with pytest.raises(AssertionError):
+            check_activation_probes(Counter([failure, "active"]))
+
+
 def test_activation_requires_a_complete_statement():
     class Probe:
         status_code = 200
@@ -566,6 +580,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                     f" probes={dict(probes)}",
                     flush=True,
                 )
+                check_activation_probes(probes)
                 break
             time.sleep(min(0.25, deadline - now))
     hours = [f"2026-12-01T{h:02}:00:00Z" for h in range(24)]
@@ -983,7 +998,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
     force_scan = mode == "distributed_fallback" or (
         mode == "distributed" and os.getenv("ANTFLY_HOURLY_FORCE_SCAN") == "1"
     )
-    scan_progress = []
+    scan_progress = Counter()
     ready = Barrier(5, timeout=60)
     stop = Event()
 
@@ -1008,7 +1023,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                     assert successful(outcome) and outcome[0].startswith("scan"), (
                         outcome
                     )
-                    scan_progress.append(committed - before)
+                    scan_progress[committed - before] += 1
                 counts[outcome] += 1
                 elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
                 # Separate planner-selected fallbacks from deliberate exact
@@ -1088,9 +1103,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         # A 960-row scan may end before the first commit. The sustained
         # workload must additionally prove overlapping writer progress.
         if mode == "distributed":
-            assert max(scan_progress) > 0, scan_progress
+            # A lone completion could be a write already in flight when
+            # the scan began. Two prove an entire subsequent rotation fit.
+            assert max(scan_progress) >= 2, scan_progress
         print(
-            f"hourly exact scans={len(scan_progress)} "
+            f"hourly exact scans={sum(scan_progress.values())} "
             f"max_commits_during_scan={max(scan_progress)}"
         )
     # End-to-end latency includes JSON validation and pending commit checks.
