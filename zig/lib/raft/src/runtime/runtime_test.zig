@@ -540,6 +540,7 @@ const TransportRecorder = struct {
     batched_peer_count: usize = 0,
     batched_group_count: usize = 0,
     heartbeats: usize = 0,
+    read_heartbeat: ?[16]u8 = null,
     appends: usize = 0,
 
     fn iface(self: *TransportRecorder) runtime.transport_iface.Transport {
@@ -576,6 +577,8 @@ const TransportRecorder = struct {
     fn recordKinds(self: *@This(), messages: []const core.Message) void {
         for (messages) |msg| {
             if (msg.msg_type == .heartbeat or msg.msg_type == .heartbeat_response) self.heartbeats += 1;
+            if (msg.msg_type == .heartbeat and msg.to == 2 and msg.context.len == 16)
+                self.read_heartbeat = msg.context[0..16].*;
             if (msg.msg_type == .append_entries or msg.msg_type == .append_entries_response or msg.msg_type == .request_vote or msg.msg_type == .request_vote_response) self.appends += 1;
         }
     }
@@ -766,9 +769,16 @@ test "multi raft slow async persistence lets a different group certify a read" {
     try std.testing.expect(host.pending_persistence.contains(1));
     try std.testing.expectEqual(@as(u64, 1), try slow.storage().lastIndex());
 
+    // The first group has a single voter. Its new ReadIndex already
+    // covers the outstanding write and cannot use the earlier prefix.
+    try host.readIndex(1, "after-pending");
+    _ = try host.processReady(1);
+    try std.testing.expectEqual(reads + 1, apply.applied_read_states);
     storage.release_persistence = true;
     _ = try drainGroup(&host, 1);
     try std.testing.expectEqual(before + 1, apply.applied_entries);
+    try std.testing.expectEqual(reads + 2, apply.applied_read_states);
+    try std.testing.expectEqual(@as(u64, 2), apply.last_read_index);
     try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
 }
 
@@ -821,17 +831,57 @@ test "multi raft slow async persistence keeps heartbeats live without releasing 
     try std.testing.expectEqual(previous_appends, transport.appends);
     try std.testing.expectEqual(previous_applied, apply.applied_entries);
     try std.testing.expectEqual(@as(u64, 1), try store.storage().lastIndex());
+    // The leader's previous commit is installed. Confirm its prefix
+    // with a real ReadIndex heartbeat while the next append is held.
+    const reads = apply.applied_read_states;
+    try host.readIndex(19, "same-group");
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads, apply.applied_read_states);
+    // A forwarded response at the very same index is not a local
+    // quorum confirmation. It must remain in the regular Ready path.
+    try host.step(19, .{ .msg_type = .read_index_response, .from = 2, .to = 1, .log_index = 1, .context = @constCast("forwarded") });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads, apply.applied_read_states);
+    var context = transport.read_heartbeat orelse return error.MissingReadHeartbeat;
+    // Echoing a context on a rejected heartbeat cannot establish quorum.
+    try host.step(19, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 1, .context = &context, .reject = true });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads, apply.applied_read_states);
+    try host.step(19, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 1, .context = &context });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(reads + 1, apply.applied_read_states);
+    try std.testing.expectEqual(@as(u64, 1), apply.last_read_index);
+    try std.testing.expectEqual(previous_applied, apply.applied_entries);
+    try std.testing.expectEqual(previous_appends, transport.appends);
+    try std.testing.expect(host.pending_persistence.contains(19));
     storage.release_persistence = true;
     _ = try drainGroup(&host, 19);
+    // The deferred response drains exactly once with the normal Ready.
+    try std.testing.expectEqual(reads + 2, apply.applied_read_states);
     try std.testing.expect(!host.persistenceIsStalledAt(pending_started + 12_300 * std.time.ns_per_ms, timeout));
     try std.testing.expectEqual(@as(u64, 0), host.metricsSnapshot().pending_persistence_age_ms);
     try std.testing.expectEqual(@as(u64, 2), try store.storage().lastIndex());
     try std.testing.expect(transport.appends > previous_appends);
+    try host.step(19, .{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 1, .log_index = 2 });
+    _ = try drainGroup(&host, 19);
+    try std.testing.expectEqual(@as(u64, 2), host.group(19).?.status().applied_index);
     // Failure also leaves the barrier closed; repeated rounds cannot retry
     // partial completion or accidentally release the retained responses.
     storage.release_persistence = false;
     try host.propose(19, "failed-sync");
     _ = try host.processReady(19);
+    // Quorum confirmation cannot outlive this leadership while a
+    // second Ready is pending. Step down before the owner drains it.
+    const confirmed = apply.applied_read_states;
+    transport.read_heartbeat = null;
+    try host.readIndex(19, "leadership-lost");
+    _ = try host.processReady(19);
+    context = transport.read_heartbeat orelse return error.MissingReadHeartbeat;
+    try host.step(19, .{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 1, .context = &context });
+    try host.step(19, .{ .msg_type = .heartbeat, .from = 3, .to = 1, .term = 2, .commit_index = 2 });
+    _ = try host.processReady(19);
+    try std.testing.expectEqual(core.types.StateRole.follower, host.group(19).?.status().soft.role);
+    try std.testing.expectEqual(confirmed, apply.applied_read_states);
     const before_failure = transport.appends;
     storage.persist_failures_remaining = 1;
     storage.release_persistence = true;
@@ -1255,6 +1305,19 @@ test "multi raft runRound ticks and drains work" {
 }
 
 test "multi raft compacts active applied log after retained entry window" {
+    try checkAppliedLogWindow(.{
+        .applied_log_retained_entries = 2,
+        .applied_log_compaction_min_interval_entries = 1,
+    });
+}
+
+test "multi raft compacts large applied batches before the entry interval" {
+    // Four nine-byte payloads reach the high water mark. Two remain
+    // after each snapshot. Eight proposals require repeated compaction.
+    try checkAppliedLogWindow(.{ .applied_log_payload_high_water = 36 });
+}
+
+fn checkAppliedLogWindow(cfg: runtime.RuntimeConfig) !void {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
 
@@ -1264,10 +1327,7 @@ test "multi raft compacts active applied log after retained entry window" {
 
     var apply_recorder = ApplyRecorder{ .alloc = std.testing.allocator, .materialize_artifact = true };
 
-    var host = runtime.MultiRaft.init(std.testing.allocator, .{
-        .applied_log_retained_entries = 2,
-        .applied_log_compaction_min_interval_entries = 1,
-    }, .{
+    var host = runtime.MultiRaft.init(std.testing.allocator, cfg, .{
         .group_storage = storage_recorder.iface(),
         .state_machine = apply_recorder.iface(),
     });
@@ -1283,6 +1343,15 @@ test "multi raft compacts active applied log after retained entry window" {
         defer std.testing.allocator.free(payload);
         try host.propose(63, payload);
         try std.testing.expectEqual(@as(usize, 1), try drainGroup(&host, 63));
+        const n = proposal_index + 1;
+        if (cfg.applied_log_payload_high_water != 0 and n >= 4 and n % 2 == 0) {
+            const deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;
+            while (host.group(63).?.raw_node.raft.log.firstIndex() < n and clock.monotonicNs() < deadline) {
+                _ = try host.drainReady(0);
+                sleepOneMillisecond();
+            }
+            try std.testing.expectEqual(n, host.group(63).?.raw_node.raft.log.firstIndex());
+        }
     }
 
     const completion_deadline = clock.monotonicNs() +| 5 * std.time.ns_per_s;

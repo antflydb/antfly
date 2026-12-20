@@ -527,6 +527,9 @@ pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     // messages, responses and committed entries. As on metadata, permit
     // one bounded Ready when the normal shared queue is empty.
     cfg.max_single_persistence_bytes = 7 * data_raft_max_regular_ready_bytes + 1024 * 1024;
+    // Start snapshotting large applied batches well before a retained WAL
+    // image exhausts the single-task persistence budget.
+    cfg.applied_log_payload_high_water = 2 * data_raft_max_regular_ready_bytes;
     cfg.max_pending_snapshot_bytes = data_raft_max_snapshot_transfer_bytes;
     // Chunked snapshot transport is bounded and durable, but mixed-version
     // groups cannot safely compact until every member advertises protocol v2.

@@ -333,11 +333,15 @@ pub const ConfState = struct {
 };
 
 pub const ReadState = struct {
+    // Local evidence only. Forwarded responses and lease reads do not
+    // certify a quorum in this replica's term.
+    local_quorum_term: ?Term = null,
     index: Index,
     request_ctx: []u8,
 
     pub fn clone(self: ReadState, alloc: Allocator) !ReadState {
         return .{
+            .local_quorum_term = self.local_quorum_term,
             .index = self.index,
             .request_ctx = try alloc.dupe(u8, self.request_ctx),
         };

@@ -52,6 +52,27 @@ and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
 
+- **Experimental WAL branch based on f4b917fc22.** The three-voter
+  regression holds the second append for 12.3 simulated seconds.
+  The original runtime withheld a quorum-confirmed local read of the
+  first applied entry. The fix permits that exact durable prefix while
+  keeping replication acknowledgments behind persistence. It requires
+  current leadership, term, membership and incarnation. A synthetic
+  rejection echoing the context initially released one read. Rejects
+  now contribute no votes. Ordinary stale-term rejects carry no context.
+  Forwarded reads wait for normal delivery and leadership loss prevents
+  early release. The serial stripped run passed 431 Raft and 53 snapshot
+  publication tests with zero skips or allocator leaks.
+- **Retention evidence on the same branch.** Recovery scans the WAL for
+  the last checkpoint and streams its suffix. The small-allocator case
+  places a 128 KiB obsolete record before the checkpoint and supplies
+  16 KiB of replica scratch space. Guard and seal errors remain fatal.
+  Eligible data groups also schedule snapshots at 128 MiB of applied
+  payload, aiming to retain at most half that payload at dispatch.
+  This is a scheduling threshold. It cannot bound queued writes during
+  slow snapshot creation or enable compaction on mixed-version groups.
+  Keep the oversized-checkpoint and sustained resource gates open.
+
 - **Read safety.** The broad filter `data raft` also selected metadata
   tests and failed the ownership audit. Selecting the three specific
   filters below reproduced a crash in the frozen-proof test. Its

@@ -66,6 +66,9 @@ pub const RuntimeConfig = struct {
     max_pending_snapshot_bytes: usize = 1 << 30,
     max_apply_tasks_per_round: usize = std.math.maxInt(usize),
     applied_log_retained_entries: u64 = 4096,
+    /// Optional applied payload high water mark. Compact to half this size
+    /// when reached, even if the entry interval has not elapsed.
+    applied_log_payload_high_water: usize = 0,
     applied_log_compaction_min_interval_entries: u64 = 4096,
     applied_log_compaction_single_node_only: bool = true,
 };
@@ -532,6 +535,16 @@ const PendingPersistence = struct {
     started_ns: u64,
     kind: enum { ready, maintenance, snapshot } = .ready,
     failure: ?anyerror = null,
+
+    fn takeReads(self: *const PendingPersistence, alloc: std.mem.Allocator, grp: *group_mod.Group, incarnation: ?u64) ![]core.ReadState {
+        if (self.incarnation != incarnation) return &.{};
+        if (self.kind != .ready) return grp.raw_node.takeDurableReadStates(alloc, self.operation.durable_index);
+        // A new snapshot, membership or unapplied commit must go first.
+        // Keep the entire Ready and all replication responses behind I/O.
+        if (self.ready.snapshot != null or self.ready.conf_state != null or
+            self.ready.committed_entries.len != 0 or MultiRaft.containsConfChange(self.ready.entries)) return &.{};
+        return grp.raw_node.takeConfirmedReadStates(alloc, self.operation.durable_term, self.operation.durable_index);
+    }
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         self.operation.deinit();
@@ -1593,8 +1606,10 @@ pub const MultiRaft = struct {
             defer core.message.freeMessages(self.alloc, heartbeats);
             try outbox.appendMessages(self.alloc, group_id, pending.incarnation, heartbeats);
             var reads_progressed = false;
-            if (pending.kind != .ready and self.hasApplyCapacity(1, approxReadStatesSize(grp.raw_node.raft.read_states.items))) {
-                const reads = try grp.raw_node.takeDurableReadStates(self.alloc, pending.operation.durable_index);
+            if (grp.raw_node.raft.read_states.items.len != 0 and
+                self.hasApplyCapacity(1, approxReadStatesSize(grp.raw_node.raft.read_states.items)))
+            {
+                const reads = try pending.takeReads(self.alloc, grp, self.group_incarnations.get(group_id));
                 defer {
                     for (reads) |*read| read.deinit(self.alloc);
                     self.alloc.free(reads);
@@ -2297,6 +2312,33 @@ pub const MultiRaft = struct {
         self.snapshot_candidates.clearRetainingCapacity();
     }
 
+    fn appliedLogBoundary(cfg: RuntimeConfig, first: u64, entries: []const core.types.Entry, applied: u64) ?u64 {
+        if (cfg.applied_log_retained_entries == 0 or applied < first) return null;
+        const count = applied - first + 1;
+        if (count > entries.len) return null;
+        const by_count = applied -| cfg.applied_log_retained_entries;
+        var boundary: ?u64 = null;
+        if (by_count >= first and by_count - first + 1 >= cfg.applied_log_compaction_min_interval_entries)
+            boundary = by_count;
+        const high = cfg.applied_log_payload_high_water;
+        if (high == 0) return boundary;
+
+        // Only inspect the eligible applied suffix. An in-flight append
+        // cannot justify discarding any more of the replication window.
+        var bytes: usize = 0;
+        var i: usize = @intCast(count);
+        var cut: ?u64 = null;
+        while (i > 0) {
+            i -= 1;
+            const entry = entries[i];
+            if (entry.index <= (boundary orelse 0)) break;
+            bytes +|= entry.data.len;
+            if (bytes > high / 2 and cut == null) cut = entry.index;
+            if (bytes >= high) return cut;
+        }
+        return boundary;
+    }
+
     fn dispatchNextSnapshotCompaction(self: *MultiRaft) !void {
         if (self.cfg.applied_log_retained_entries == 0 or self.snapshot_candidates.count() == 0) return;
         defer self.metrics.snapshot_compaction_candidates = self.snapshot_candidates.count();
@@ -2336,27 +2378,15 @@ pub const MultiRaft = struct {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             };
-            if (last_applied <= self.cfg.applied_log_retained_entries) {
-                self.removeSnapshotCandidate(group_id);
-                continue;
-            }
-            const compact_index = last_applied - self.cfg.applied_log_retained_entries;
             if (self.cfg.applied_log_compaction_single_node_only and grp.status().conf_state.voters.len != 1) {
                 self.removeSnapshotCandidate(group_id);
                 continue;
             }
-            const first_index = grp.raw_node.raft.log.firstIndex();
-            if (compact_index < first_index) {
+            const log = &grp.raw_node.raft.log;
+            const compact_index = appliedLogBoundary(self.cfg, log.firstIndex(), log.entries.items, last_applied) orelse {
                 self.removeSnapshotCandidate(group_id);
                 continue;
-            }
-            const compacted_index = first_index - 1;
-            if (self.cfg.applied_log_compaction_min_interval_entries > 0 and
-                compact_index - compacted_index < self.cfg.applied_log_compaction_min_interval_entries)
-            {
-                self.removeSnapshotCandidate(group_id);
-                continue;
-            }
+            };
             const source = (state_machine.prepareSnapshot(group_id, last_applied) catch |err| {
                 self.metrics.snapshot_compaction_failures += 1;
                 try self.queueSnapshotCandidate(group_id, last_applied, incarnation, selected.conf_state, true);
@@ -3024,7 +3054,7 @@ fn approxMessagesSize(messages: []const core.Message) usize {
 
 fn approxReadStatesSize(read_states: []const core.ReadState) usize {
     var total: usize = 0;
-    for (read_states) |read_state| total += 16 + read_state.request_ctx.len;
+    for (read_states) |read_state| total +|= @sizeOf(core.ReadState) +| read_state.request_ctx.len;
     return total;
 }
 
@@ -3975,4 +4005,20 @@ test "snapshot worker startup failure leaves no task and can be drained" {
     defer worker.deinit();
     try std.testing.expectError(error.ConcurrencyUnavailable, worker.start());
     try std.testing.expect(worker.future == null);
+}
+
+test "applied log payload pressure ignores unstable entries and retains a bounded suffix" {
+    var cfg = RuntimeConfig{ .applied_log_payload_high_water = 10 };
+    var payload: [10]u8 = @splat(0);
+    const entries = [_]core.types.Entry{
+        .{ .index = 41, .data = payload[0..4] },
+        .{ .index = 42, .data = payload[0..2] },
+        .{ .index = 43, .data = payload[0..4] },
+        .{ .index = 44, .data = &payload },
+    };
+    try std.testing.expectEqual(@as(?u64, null), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 42));
+    try std.testing.expectEqual(@as(?u64, 42), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 43));
+    try std.testing.expectEqual(@as(?u64, 44), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 44));
+    cfg.applied_log_retained_entries = 0;
+    try std.testing.expectEqual(@as(?u64, null), MultiRaft.appliedLogBoundary(cfg, 41, &entries, 44));
 }

@@ -593,7 +593,7 @@ pub const Raft = struct {
         if (!containsNode(self.conf_state.voters, self.cfg.id)) return error.NotPromotable;
         if (self.conf_state.voters.len == 1 and self.conf_state.voters[0] == self.cfg.id and self.conf_state.voters_outgoing.len == 0) {
             if (requester == self.cfg.id) {
-                try self.enqueueReadState(self.log.committed, rctx);
+                try self.enqueueReadState(self.log.committed, rctx, null);
             } else {
                 try self.send(.{
                     .msg_type = .read_index_response,
@@ -607,7 +607,7 @@ pub const Raft = struct {
         }
         if (self.cfg.read_only_option == .lease_based) {
             if (requester == self.cfg.id) {
-                try self.enqueueReadState(self.log.committed, rctx);
+                try self.enqueueReadState(self.log.committed, rctx, null);
             } else {
                 try self.send(.{
                     .msg_type = .read_index_response,
@@ -1220,7 +1220,7 @@ pub const Raft = struct {
                 try self.sendAppendWithProbe(msg.from, true);
             }
         }
-        if (msg.context.len > 0) {
+        if (!msg.reject and msg.context.len > 0) {
             try self.handleReadAck(msg.from, msg.context);
         }
     }
@@ -1365,7 +1365,7 @@ pub const Raft = struct {
 
     fn handleReadIndexResponse(self: *Raft, msg: message.Message) !void {
         if (msg.to != self.cfg.id) return;
-        try self.enqueueReadState(msg.log_index, msg.context);
+        try self.enqueueReadState(msg.log_index, msg.context, null);
     }
 
     fn sendVoteResponse(self: *Raft, to: types.NodeId, granted: bool) !void {
@@ -1935,10 +1935,13 @@ pub const Raft = struct {
         }
     }
 
-    fn enqueueReadState(self: *Raft, index: types.Index, context: []const u8) !void {
+    fn enqueueReadState(self: *Raft, index: types.Index, context: []const u8, quorum_term: ?types.Term) !void {
+        const owned = try self.alloc.dupe(u8, context);
+        errdefer self.alloc.free(owned);
         try self.read_states.append(self.alloc, .{
+            .local_quorum_term = quorum_term,
             .index = index,
-            .request_ctx = try self.alloc.dupe(u8, context),
+            .request_ctx = owned,
         });
     }
 
@@ -1954,7 +1957,7 @@ pub const Raft = struct {
             const release_count = i + 1;
             for (self.pending_reads.items[0..release_count]) |pending| {
                 if (pending.requester == self.cfg.id) {
-                    try self.enqueueReadState(pending.index, pending.context);
+                    try self.enqueueReadState(pending.index, pending.context, pending.read_context.term);
                 } else {
                     try self.send(.{
                         .msg_type = .read_index_response,
