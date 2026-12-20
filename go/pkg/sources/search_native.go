@@ -599,6 +599,9 @@ func ReconcileSourceSearch(ctx context.Context, client SearchIndexClient, source
 	if len(audiences) == 1 {
 		audience = audiences[0]
 	}
+	if err := checkPrivateOwner(Binding{ID: source.ID, Table: source.Table, Knowledge: source.Knowledge}); err != nil {
+		return err
+	}
 	if err := ValidateKnowledgeProcessing(source.Knowledge, source.Processing, audience); err != nil {
 		return err
 	}
@@ -608,7 +611,7 @@ func ReconcileSourceSearch(ctx context.Context, client SearchIndexClient, source
 	if err := ReconcileProcessing(ctx, client, source.Table, source.Processing); err != nil {
 		return err
 	}
-	return ValidateInstalledKnowledge(ctx, client, Binding{Table: source.Table, Knowledge: source.Knowledge}, audience)
+	return ValidateInstalledKnowledge(ctx, client, Binding{ID: source.ID, Table: source.Table, Knowledge: source.Knowledge}, audience)
 }
 
 func validateProcessingSecrets(value any) error { return declarations.ValidateProcessingSecrets(value) }

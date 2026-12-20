@@ -317,6 +317,7 @@ pub const Reconciler = struct {
         shard_cooldown_millis: u64 = 60 * std.time.ms_per_s,
         min_shard_merge_age_millis: u64 = 5 * 60 * std.time.ms_per_s,
         median_key_lookup: ?MedianKeyLookup = null,
+        tenant_isolation: ?@import("antfly_local_sources").common_config.TenantProfile = null,
         automatic_split_backend: enum { raft, quepaxa } = .raft,
         clock: platform_clock.Clock = platform_clock.Clock.real(),
         /// Cooldowns use elapsed time independently of wall-clock corrections.
@@ -1191,7 +1192,7 @@ pub const Reconciler = struct {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 };
-                const owned_split_key = (lookup.fetchMedianKey(
+                var owned_split_key = (lookup.fetchMedianKey(
                     self.alloc,
                     range.group_id,
                 ) catch |err| switch (err) {
@@ -1216,6 +1217,16 @@ pub const Reconciler = struct {
                     continue;
                 }
 
+                // Choose the cut before deriving durable transition and
+                // destination IDs. Both planners must use the same bytes.
+                if (self.config.tenant_isolation) |profile| {
+                    const preferred = profile.splitKey(table.table_id, range.start_key, owned_split_key);
+                    if (preferred.len < owned_split_key.len and keyStrictlyInsideRange(preferred, range.start_key, range.end_key)) {
+                        const replacement = try self.alloc.dupe(u8, preferred);
+                        self.alloc.free(owned_split_key);
+                        owned_split_key = replacement;
+                    }
+                }
                 const destination_group_id = deriveAutomaticSplitDestinationId(
                     &planning_index,
                     range.group_id,
@@ -6980,8 +6991,8 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try manager.upsertRange(.{
         .group_id = 4001,
         .table_id = 40,
-        .start_key = "doc:a",
-        .end_key = "doc:z",
+        .start_key = "t/YWxwaGE/",
+        .end_key = "t/eg/",
     });
 
     const tables = try manager.listTables(std.testing.allocator);
@@ -7028,7 +7039,7 @@ test "metadata reconciler plans an automatic split from fresh group status" {
         },
     };
 
-    var lookup = TestMedianKeyLookup{ .median_key = "doc:m" };
+    var lookup = TestMedianKeyLookup{ .median_key = "t/YmV0YQ/eA" };
     var reconciler = Reconciler.initWithConfig(std.testing.allocator, .{
         .max_shard_size_bytes = 100,
         .max_shards_per_table = 8,
@@ -7045,7 +7056,18 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try std.testing.expectEqual(@as(usize, 1), plan.split_admissions.len);
     try std.testing.expectEqual(@as(u64, 4001), plan.split_admissions[0].record.source_group_id);
     try std.testing.expect(plan.split_admissions[0].record.destination_group_id != 0);
-    try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+    try std.testing.expectEqualStrings("t/YmV0YQ/eA", plan.split_admissions[0].record.split_key.?);
+    reconciler.config.tenant_isolation = .{ .tables = &.{.{ .table_id = 40, .tenant_keys = true, .policy_generation = 2, .catalog_epoch = 10 }} };
+    // A pending automatic intent is durable and must keep its original key.
+    // Compare a new plan with identical inputs and no prior intent.
+    var fresh = table_manager.TableManager.init(std.testing.allocator);
+    defer fresh.deinit();
+    try fresh.upsertTable(tables[0]);
+    try fresh.upsertRange(ranges[0]);
+    var placed = try reconciler.computePlan(&fresh, &.{}, &.{}, .{ .tables = tables, .ranges = ranges, .placement_intents = &placements, .stores = &stores });
+    defer placed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), placed.split_admissions.len);
+    try std.testing.expectEqualStrings("t/YmV0YQ/", placed.split_admissions[0].record.split_key.?);
 }
 
 test "metadata reconciler requires fresh matching QuePaxa voters for automatic splits" {

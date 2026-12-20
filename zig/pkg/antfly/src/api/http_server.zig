@@ -2246,6 +2246,9 @@ pub const AuthenticatedIdentity = struct {
     /// intersect the request's admitted permission snapshot with this live
     /// policy source so revocation can take effect within a long request.
     live_user_manager: ?*usermgr.UserManager = null,
+    /// Capture before local authentication. An ACL or credential change
+    /// during a restricted statement invalidates its entire response.
+    admitted_authorization_revision: ?u64 = null,
     bound_policy_roles: ?[32]u8 = null,
     catalog_aliases: []CatalogAlias = &.{},
     /// Stable identity of the credential that authenticated this request.
@@ -2255,6 +2258,17 @@ pub const AuthenticatedIdentity = struct {
     /// Stable binding for a user token verified against the configured
     /// upstream issuer and signing authority.
     trusted_changefeed_owner: ?[32]u8 = null,
+    /// Issued only for a tenant audience after verification with the
+    /// configured external issuer. Internal credentials never set this.
+    gateway_policy: ?struct {
+        revision: u64,
+        expires: i64,
+        write_table: ?u64 = null,
+        // Set only on the request's credential after checking the live grant.
+        write_admitted: bool = false,
+    } = null,
+    tenant_session: []u8 = &.{},
+
     /// True only for an audience-bound node/service credential. A generic
     /// trusted upstream user is deliberately not an internal service.
     is_internal_service: bool = false,
@@ -2265,6 +2279,18 @@ pub const AuthenticatedIdentity = struct {
     row_filter: []usermgr.RowFilterEntry = &.{},
     metadata_json: []u8 = &.{},
     roles: [][]u8 = &.{},
+
+    pub fn bindTenantSession(self: *AuthenticatedIdentity, alloc: std.mem.Allocator) !void {
+        const module = usermgr.row_policy_authority.tenant_scope;
+        const tenant = module.selected(alloc, self.metadata_json) catch |err| switch (err) {
+            error.InvalidTenantClaim => return error.Unauthorized,
+            else => return err,
+        };
+        defer if (tenant) |id| alloc.free(id);
+        if (tenant == null and !std.mem.startsWith(u8, self.username, module.prefix)) return;
+        const session = module.session(self.credential_principal, self.user_instance_id, tenant orelse "", if (self.gateway_policy) |gateway| gateway.revision else 0);
+        self.tenant_session = try alloc.dupe(u8, &session);
+    }
 
     /// Resolve one storage binding before matching logical policy scopes. Keep
     /// this single-hop: a logical table name may itself resemble a storage ID.
@@ -2281,6 +2307,7 @@ pub const AuthenticatedIdentity = struct {
             alloc.free(alias.physical);
         }
         alloc.free(self.catalog_aliases);
+        if (self.tenant_session.len > 0) alloc.free(self.tenant_session);
         alloc.free(self.username);
         if (self.credential_principal.len > 0) alloc.free(self.credential_principal);
         for (self.permissions) |*permission| permission.deinit(alloc);
@@ -4410,6 +4437,9 @@ pub const ApiHttpServer = struct {
     scope_retirement_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_cursor: std.atomic.Value(u64) = .init(0),
     temporary_cleanup_poll_after_ns: std.atomic.Value(u64) = .init(0),
+    /// Mounted tests can stop a completed statement just before its last
+    /// ReadIndex. 0 = disabled, 1 = armed, 2 = waiting for a grant update.
+    tenant_release_test: if (builtin.is_test) std.atomic.Value(u8) else void = if (builtin.is_test) .init(0) else {},
     fk_publication_test_control: if (builtin.is_test) struct {
         paused: std.atomic.Value(bool) = .init(false),
         in_flight: std.atomic.Value(u32) = .init(0),
@@ -4546,6 +4576,8 @@ pub const ApiHttpServer = struct {
     inference_sessions: @import("antfly_local_sources").common_inference_gateway.Sessions = .{},
     connections_cache: connections_api.Cache = .{ .alloc = undefined },
     local_resource_manager: resource_manager_mod.ResourceManager,
+    tenant_admission: common_config.TenantAdmission = .{},
+    tenant_jobs: @import("sql/execution/tenant_jobs.zig").Recovery = .{},
     shared_resource_manager: ?*resource_manager_mod.ResourceManager,
     query_embedding_cache: query_embedding_cache.QueryEmbeddingCache,
     /// Shared immutable SQL plan cache. Plans contain no catalog, auth, or
@@ -5563,6 +5595,7 @@ pub const ApiHttpServer = struct {
         }
         self.embedding_provider_runtime.deinit();
         self.incoming_graph_routes.deinit();
+        self.tenant_admission.deinit(self.owner_alloc);
         self.local_resource_manager.deinit(self.owner_alloc);
         self.table_definition_cache.deinit();
         self.* = undefined;
@@ -6565,6 +6598,10 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
+            error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
+            else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
+        };
         const protocol = @import("../metadata/topology_protocol.zig");
         if (protocol.current_version >= protocol.sql_subscription_apply_version and self.cfg.deployment_mode != .standalone and self.permitPublicationCoordinator()) {
             const io = self.embedding_provider_runtime.io;
@@ -6926,6 +6963,20 @@ pub const ApiHttpServer = struct {
         const table = for (snapshot.tables) |entry| {
             if (entry.table_id == owner_range.table_id) break entry.name;
         } else return;
+        // Admin snapshots include ordinary user tables. A document named
+        // "control" is never a grant to run memory maintenance. Check the
+        // catalog's native owner and incarnation before any data lookup.
+        if (self.source.vtable.system_catalog != null) {
+            if (!self.source.vtable.supports_query_definitions) return;
+            const bytes = self.source.systemCatalog(a, .{ .native_service = .memory }, .{ .query_definition = table }) catch |err| switch (err) {
+                // The catalog compares service ownership before returning
+                // definitions. An ordinary table is outside this worker's remit.
+                error.Forbidden => return,
+                else => return err,
+            };
+            const definition = (try std.json.parseFromSliceLeaky(?system_catalog.QueryDefinition, a, bytes, .{})) orelse return;
+            if (definition.native_service != .memory or definition.table_id != owner_range.table_id) return;
+        } else if (!std.mem.startsWith(u8, table, "memory_")) return;
         const control = (try reader.lookup(a, table, "control", .{}, .read_index)) orelse return;
         const control_json = module.engine.decodeRow(a, control.json) catch return;
         const state = std.json.parseFromSliceLeaky(module.memory.types.State, a, control_json, .{}) catch return;
@@ -9985,7 +10036,31 @@ pub const ApiHttpServer = struct {
         return try self.txn_sessions.cleanupExpired(self.alloc, cutoff_ns);
     }
 
+    pub const TenantLease = common_config.TenantAdmission.Lease;
+
+    pub fn tenantProfile(self: *const ApiHttpServer) ?common_config.TenantProfile {
+        const config = self.cfg.node_config orelse return null;
+        return config.tenant_isolation;
+    }
+
+    pub fn tenantOperator(identity: AuthenticatedIdentity) bool {
+        return identity.tenant_session.len == 0 and identity.live_user_manager != null and
+            permissionsAllow(identity.permissions, .@"*", "*", .admin);
+    }
+
+    pub fn tenantTraffic(self: *const ApiHttpServer, identity: ?AuthenticatedIdentity) bool {
+        return self.tenantProfile() != null and (identity == null or !tenantOperator(identity.?));
+    }
+
     pub fn authenticateRequest(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {
+        var identity = try self.authenticateCredential(request);
+        errdefer identity.deinit(self.alloc);
+        if (identity.live_user_manager != null or identity.gateway_policy != null)
+            try identity.bindTenantSession(self.alloc);
+        return identity;
+    }
+
+    fn authenticateCredential(self: *ApiHttpServer, request: AuthenticatedRequest) !AuthenticatedIdentity {
         if (request.trusted_principal) |trusted_principal| {
             const token = std.mem.trim(u8, trusted_principal, " \t\r\n");
             const secret = self.cfg.trusted_principal_secret orelse return error.Unauthorized;
@@ -9995,6 +10070,7 @@ pub const ApiHttpServer = struct {
 
         const value = request.authorization orelse return error.Unauthorized;
         const manager = self.cfg.user_manager orelse return error.Unauthorized;
+        const admitted_revision = manager.authorization_revision.load(.acquire);
 
         if (std.mem.startsWith(u8, value, "Basic ")) {
             const encoded = value["Basic ".len..];
@@ -10015,6 +10091,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, user.username, credential_principal, manager_permissions, manager_row_filters, user.metadata_json, manager_roles);
             identity.live_user_manager = manager;
+            identity.admitted_authorization_revision = admitted_revision;
             identity.user_instance_id = user.instance_id;
             return identity;
         }
@@ -10032,6 +10109,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(credential_principal);
             var identity = try cloneAuthenticatedIdentity(self.alloc, validated.username, credential_principal, validated.permissions, validated.row_filter, validated.metadata_json, validated.roles);
             identity.live_user_manager = manager;
+            identity.admitted_authorization_revision = admitted_revision;
             identity.user_instance_id = validated.user_instance_id;
             return identity;
         }
@@ -10050,6 +10128,37 @@ pub const ApiHttpServer = struct {
         scope: usermgr.row_policy_authority.Scope,
         permission: usermgr.PermissionType,
     ) ![]u8 {
+        if (identity.gateway_policy) |gateway| {
+            const read = permission == .read and scope.purpose == .ordinary and scope.access == .read;
+            // A SQL mutation uses separate owner checks to find the old
+            // row, normalize its replacement, check relational constraints,
+            // and publish the new image.
+            // Each proof is scoped to one phase on the admitted target.
+            const mutation_phase = switch (scope.purpose) {
+                .update, .update_select, .delete, .delete_select, .normalize, .normalize_select, .integrity => scope.access == .read,
+                .sql_write => scope.access == .write,
+                .ordinary => false,
+            };
+            const write = permission == .write and mutation_phase and
+                gateway.write_admitted and gateway.write_table == scope.table_id and identity.tenant_session.len != 0 and
+                (if (self.tenantProfile()) |profile| profile.gateway_sql_writes else false) and
+                try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read);
+            if ((!read and !write) or
+                identity.is_internal_service or identity.live_user_manager != null or
+                !std.mem.startsWith(u8, identity.credential_principal, "trusted:")) return error.RowPolicyAuthenticationRequired;
+            if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, permission)) return error.Forbidden;
+            const authority = usermgr.row_policy_authority;
+            const tenant = try authority.tenantFromMetadata(self.alloc, identity.metadata_json) orelse return error.RowPolicyAuthenticationRequired;
+            defer self.alloc.free(tenant);
+            // Do not select policies as a same-named local database user.
+            return authority.sign(self.alloc, self.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired, self.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired, .{
+                .principal = identity.credential_principal,
+                .roles = &.{},
+                .tenant_id = tenant,
+                .expires_before = gateway.expires,
+                .auth_revision = gateway.revision,
+            }, scope, @intCast(@divFloor(self.internalAuthRealtimeNs(), std.time.ns_per_s)));
+        }
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
         if (identity.is_internal_service or
             !(std.mem.startsWith(u8, identity.credential_principal, "basic:") or
@@ -10066,6 +10175,8 @@ pub const ApiHttpServer = struct {
             }
         }
         var bound_scope = scope;
+        bound_scope.admitted_instance = identity.user_instance_id;
+        bound_scope.admitted_metadata = identity.metadata_json;
         bound_scope.access = switch (permission) {
             .read => .read,
             .write => .write,
@@ -10149,6 +10260,19 @@ pub const ApiHttpServer = struct {
         defer alloc.free(bytes);
         var parsed = try std.json.parseFromSlice(?@import("antfly_local_sources").system_catalog_policies.PublicationStamp, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
+        if (self.tenantProfile()) |profile| {
+            if (identity == null) return error.Forbidden;
+            if (!tenantOperator(identity.?.*)) {
+                const classification = try profile.lookup(table_id);
+                if (identity.?.tenant_session.len == 0 or (classification.shared_reference and permission != .read))
+                    return error.Forbidden;
+                if (parsed.value) |status| {
+                    if (status.phase != .active and status.phase != .disabled) return error.RowPolicyCatalogChanged;
+                    const active = try status.servingAuthority();
+                    try classification.requireServing(if (active) |v| v.generation else null, if (active) |v| v.catalog_epoch else null);
+                } else try classification.requireServing(null, null);
+            }
+        }
         const publication = parsed.value orelse return null;
         try publication.validateShape();
         if (publication.table_id != table_id or
@@ -10157,13 +10281,18 @@ pub const ApiHttpServer = struct {
         const serving = (try publication.servingAuthority()) orelse return null;
         const authenticated = identity orelse return error.RowPolicyAuthenticationRequired;
         const scope: usermgr.row_policy_authority.Scope = .{
+            .admitted_instance = authenticated.user_instance_id,
+            .admitted_metadata = authenticated.metadata_json,
             .table_id = table_id,
             .table = physical_table,
             .database = database,
             .policy_generation = serving.generation,
             .catalog_epoch = serving.catalog_epoch,
             .purpose = purpose,
-            .access = if (sql_delegation != null and permission == .write and (purpose == .ordinary or purpose == .sql_write)) .write else .read,
+            // Local users derive access when the manager signs. Gateway
+            // credentials have no local manager to perform that conversion.
+            .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose == .sql_write)) or
+                (authenticated.gateway_policy != null and purpose == .sql_write))) .write else .read,
         };
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;
@@ -10375,6 +10504,10 @@ pub const ApiHttpServer = struct {
         else
             try self.alloc.dupe(u8, "{}");
 
+        errdefer self.alloc.free(metadata_json);
+        const tenant_audience = std.mem.eql(u8, jsonStringField(payload.get("aud")) orelse "", "antfly:tenant");
+        const active_tenant = if (tenant_audience) try usermgr.row_policy_authority.tenantFromMetadata(self.alloc, metadata_json) orelse return error.Unauthorized else null;
+        defer if (active_tenant) |tenant| self.alloc.free(tenant);
         const trusted_user_authority = self.cfg.trusted_principal_secret orelse "";
         const trusted_changefeed_owner = if (!is_internal_service and expected_issuer != null and
             std.mem.eql(u8, trusted_user_authority, secret))
@@ -10383,14 +10516,31 @@ pub const ApiHttpServer = struct {
                 .domain = "antfly:trusted-changefeed-owner:v1",
                 .issuer = expected_issuer.?,
                 .subject = subject,
-                .tenant = jsonStringField(payload.get("tenant")) orelse "",
+                .tenant = active_tenant orelse jsonStringField(payload.get("tenant")) orelse "",
             });
             var owner: [32]u8 = undefined;
             std.crypto.auth.hmac.sha2.HmacSha256.create(&owner, &digest, secret);
             break :blk owner;
         } else null;
+        const gateway_policy: @FieldType(AuthenticatedIdentity, "gateway_policy") = if (tenant_audience) blk: {
+            const revision = jsonIntegerField(payload.get("auth_revision")) orelse return error.Unauthorized;
+            const issued = issued_at orelse return error.Unauthorized;
+            if (trusted_changefeed_owner == null or !std.mem.eql(u8, expected_issuer.?, self.cfg.trusted_principal_issuer orelse return error.Unauthorized) or
+                !std.mem.eql(u8, jsonStringField(payload.get("principal_kind")) orelse "", "user") or subject.len == 0 or
+                revision <= 0 or exp <= now or issued > now or exp -| issued > 300) return error.Unauthorized;
+            const tenant = active_tenant.?;
+            if (payload.get("tenant")) |claim| if (claim != .string or !std.mem.eql(u8, claim.string, tenant)) return error.Unauthorized;
+            const write_table: ?u64 = if (payload.get("tenant_sql_write_table_id")) |field| write: {
+                const id = jsonStringValue(field) orelse return error.Unauthorized;
+                if (id.len == 0 or id[0] == '0' or id.len > 20) return error.Unauthorized;
+                for (id) |digit| if (!std.ascii.isDigit(digit)) return error.Unauthorized;
+                break :write std.fmt.parseInt(u64, id, 10) catch return error.Unauthorized;
+            } else null;
+            break :blk .{ .revision = @intCast(revision), .expires = exp, .write_table = write_table };
+        } else null;
         return .{
             .username = try self.alloc.dupe(u8, subject),
+            .gateway_policy = gateway_policy,
             .trusted_changefeed_owner = trusted_changefeed_owner,
             .credential_principal = try std.fmt.allocPrint(
                 self.alloc,
@@ -10712,7 +10862,7 @@ pub const ApiHttpServer = struct {
     };
 
     pub fn queryEmbeddingSecurityScope(authenticated_identity: ?AuthenticatedIdentity) QueryEmbeddingSecurityScope {
-        if (authenticated_identity) |identity| return .{ .domain = .principal, .value = identity.username, .attribution_principal = identity.username, .attribution_metadata_json = identity.metadata_json };
+        if (authenticated_identity) |identity| return .{ .domain = .principal, .value = if (identity.tenant_session.len != 0) identity.tenant_session else identity.username, .attribution_principal = identity.username, .attribution_metadata_json = identity.metadata_json };
         return .{ .domain = .anonymous, .value = "" };
     }
 
@@ -11337,23 +11487,29 @@ pub const ApiHttpServer = struct {
         return if (try self.submitAgentJobPass(runtime, kind, record, if (record.delegation == null) identity else null)) .scheduled else .busy;
     }
 
+    /// Caller holds agent_job_mutex through submission to serialize with shutdown.
+    pub fn reserveBackgroundPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, id: []const u8, tenant: []const u8) !?usize {
+        if (self.agent_jobs_closing.load(.acquire)) return null;
+        var tenant_passes: usize = 0;
+        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
+            if (std.mem.eql(u8, scheduled.job_id, id)) return null;
+            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
+        };
+        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return null;
+        const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
+            if (entry == null) break index;
+        } else return null;
+        if (self.agent_job_owner_id.load(.acquire) == 0) {
+            self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
+        }
+        return slot;
+    }
+
     fn submitAgentJobPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, kind: AgentJobKind, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !bool {
         const tenant = agentJobTenant(record);
         platform_sync.lockYielding(&self.agent_job_mutex);
         defer self.agent_job_mutex.unlock();
-        if (self.agent_jobs_closing.load(.acquire)) return false;
-        var tenant_passes: usize = 0;
-        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
-            if (std.mem.eql(u8, scheduled.job_id, record.job_id)) return false;
-            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
-        };
-        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return false;
-        const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
-            if (entry == null) break index;
-        } else return false;
-        if (self.agent_job_owner_id.load(.acquire) == 0) {
-            self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
-        }
+        const slot = try self.reserveBackgroundPass(runtime, record.job_id, tenant) orelse return false;
         const work = try self.alloc.create(AgentJobWork);
         errdefer self.alloc.destroy(work);
         const job_id = try self.alloc.dupe(u8, record.job_id);
@@ -19600,6 +19756,14 @@ pub const ApiHttpServer = struct {
         return error.NotFound;
     }
 
+    // A protected cut needs a coordinated seal and a fresh policy
+    // publication on restore. Uncoordinated table exports cannot supply it.
+    fn requiresTenantPolicyBackup(self: *const ApiHttpServer, table_id: u64) bool {
+        const profile = self.tenantProfile() orelse return false;
+        const entry = profile.lookup(table_id) catch return false;
+        return !entry.shared_reference;
+    }
+
     fn executePublicTableBackup(
         ptr: *anyopaque,
         _: std.mem.Allocator,
@@ -19628,6 +19792,7 @@ pub const ApiHttpServer = struct {
             }, location, operation_request) catch |err| return switch (err) {
                 error.Canceled, error.DeadlineExceeded, error.NotLeader, error.MetadataCapabilityUnavailable, error.BackupAlreadyExists, error.BackupOutcomeAmbiguous, error.BackupManifestTooLarge, error.MethodNotAllowed, error.InternalFailure => @errorCast(err),
                 error.BackupRepositoryBusy => error.BackupOutcomeAmbiguous,
+                error.TenantPolicyBackupConflict => error.TenantPolicyBackupConflict,
                 error.InvalidRequest => error.UnsupportedBackupFormat,
                 error.NoTables => error.NotFound,
             };
@@ -19652,6 +19817,7 @@ pub const ApiHttpServer = struct {
             };
             defer self.source.freeAdminSnapshot(&authoritative_snapshot);
             const record = tables_api.findTableByName(&authoritative_snapshot, table_name) orelse return error.NotFound;
+            if (self.requiresTenantPolicyBackup(record.table_id)) return error.TenantPolicyBackupConflict;
             if (record.storage_migration != null) return error.UnsupportedBackupMigrationState;
             admitted_fence = backups_api.tableBackupFence(&authoritative_snapshot, record);
             if (expected_fence) |expected| {
@@ -23008,6 +23174,34 @@ pub const ApiHttpServer = struct {
             zig017_return_error = error.NoTables;
             break :zig017_failure error.NoTables;
         };
+        // Check the complete selection before any attempt marker or owner
+        // freeze. Silently omitting a protected table would publish a partial
+        // recovery point, including potentially stale private grant state.
+        var policy_pins: backup_cohort_driver.PolicyPins = .empty;
+        defer policy_pins.deinit(op_alloc);
+        if (self.tenantProfile()) |profile| for (table_names) |name| {
+            const record = tables_api.findTableByName(&authoritative_snapshot, name) orelse continue;
+            const entry = profile.lookup(record.table_id) catch continue;
+            if (entry.shared_reference) continue;
+            if (self.source.vtable.compare_and_set_backup_cohort == null or
+                (if (record.sql_persistence) |native| native.kind == .unlogged else false))
+                return error.TenantPolicyBackupConflict;
+            var internal = operation_request;
+            internal.row_policy_install_authority = true;
+            const bytes = self.source.systemCatalog(op_alloc, internal, .{ .policy_publication_status = record.table_id }) catch |err| switch (err) {
+                error.Canceled, error.Cancelled => return error.Canceled,
+                error.DeadlineExceeded => return error.DeadlineExceeded,
+                else => return error.MetadataCapabilityUnavailable,
+            };
+            defer op_alloc.free(bytes);
+            const Stamp = @import("antfly_local_sources").system_catalog_policies.PublicationStamp;
+            var stamp = std.json.parseFromSlice(Stamp, op_alloc, bytes, .{ .ignore_unknown_fields = true }) catch return error.TenantPolicyBackupConflict;
+            defer stamp.deinit();
+            stamp.value.validateShape() catch return error.TenantPolicyBackupConflict;
+            if (stamp.value.table_id != record.table_id or stamp.value.phase != .active) return error.TenantPolicyBackupConflict;
+            entry.requireServing(stamp.value.generation, stamp.value.catalog_epoch) catch return error.TenantPolicyBackupConflict;
+            policy_pins.put(op_alloc, record.table_id, .{ .generation = stamp.value.generation, .catalog_epoch = stamp.value.catalog_epoch }) catch return error.InternalFailure;
+        };
         const statuses = op_alloc.alloc(backups_api.ClusterTableBackupStatus, table_names.len) catch |err|
             return trace.internal(err) catch |zig017_err| {
                 zig017_return_error = zig017_err;
@@ -23341,7 +23535,7 @@ pub const ApiHttpServer = struct {
             }, self.table_writes orelse return zig017_failure: {
                 zig017_return_error = error.MetadataCapabilityUnavailable;
                 break :zig017_failure error.MetadataCapabilityUnavailable;
-            }, operation_request, router, self.catalogSource(), &authoritative_snapshot, cohort_marker, req.location, connection) catch |err| switch (err) {
+            }, operation_request, router, self.catalogSource(), &authoritative_snapshot, cohort_marker, &policy_pins, req.location, connection) catch |err| switch (err) {
                 error.TableTopologyProtocolUpgradeRequired => return zig017_failure: {
                     zig017_return_error = error.MetadataCapabilityUnavailable;
                     break :zig017_failure error.MetadataCapabilityUnavailable;
@@ -25006,7 +25200,7 @@ pub const ApiHttpServer = struct {
                     .validating => .validated,
                     .canceling => .canceled,
                     else => unreachable,
-                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
+                }, .{ .group_id = range.group_id, .range_id = if (range.range_id == 0) range.group_id else range.range_id, .plan_digest = job.value.plan_digest, .completion_digest = result.receipt, .required_row_policy = if (phase == .validating) result.required_row_policy else null, .restored_document_version = if (phase == .validating) result.restored_document_version else 0, .population = if (phase == .importing) result.population else null }, context) catch |zig017_err| {
                     zig017_return_error = zig017_err;
                     return zig017_err;
                 });
@@ -34914,6 +35108,7 @@ pub fn permissionsAllow(
 
 pub fn transactionPrincipal(authenticated_identity: ?AuthenticatedIdentity) ?[]const u8 {
     const identity = authenticated_identity orelse return null;
+    if (identity.tenant_session.len != 0) return identity.tenant_session;
     if (identity.credential_principal.len == 0) return identity.username;
 
     // Basic authentication has exactly one credential identity per user, and
@@ -43045,7 +43240,7 @@ test "api http server authenticates trusted principal" {
         }
     };
 
-    const secret = "trusted-principal-test-secret";
+    const secret = "trusted-principal-test-secret-more-than-32";
     const now: i64 = @intCast(@divFloor(nowNs(), std.time.ns_per_s));
     const payload = try std.fmt.allocPrint(
         std.testing.allocator,
@@ -43084,6 +43279,24 @@ test "api http server authenticates trusted principal" {
         .catalog_epoch = 1,
     }, .read));
     try std.testing.expectError(error.UnsupportedOperation, server.rowPolicyWriteProof(std.testing.allocator, .{}, 7, "docs", "main", null));
+    const scoped_payload = try std.fmt.allocPrint(std.testing.allocator,
+        \\{{"iss":"trusted-upstream","sub":"alice","principal_kind":"user","aud":"antfly:tenant","metadata":{{"tenant_id":"alpha"}},"auth_revision":3,"tables":["docs"],"operations":["read"],"iat":{d},"exp":{d}}}
+    , .{ now, now + 20 });
+    defer std.testing.allocator.free(scoped_payload);
+    const scoped_token = try encodeTrustedPrincipalToken(std.testing.allocator, secret, scoped_payload);
+    defer std.testing.allocator.free(scoped_token);
+    var gateway = try server.authenticateRequest(.{ .trusted_principal = scoped_token });
+    defer gateway.deinit(std.testing.allocator);
+    const scope: usermgr.row_policy_authority.Scope = .{ .table_id = 7, .table = "docs", .database = "main", .policy_generation = 1, .catalog_epoch = 1 };
+    const proof = try server.signRowPolicyPrincipal(&gateway, scope, .read);
+    defer std.testing.allocator.free(proof);
+    var verified = try usermgr.row_policy_authority.verify(std.testing.allocator, secret, "trusted-upstream", scope, now, proof);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("alpha", verified.value.tenant_id.?);
+    try std.testing.expectEqualStrings("trusted:trusted-upstream:alice", verified.value.principal);
+    try std.testing.expectEqual(@as(u64, 3), verified.value.auth_revision);
+    try std.testing.expectError(error.Forbidden, usermgr.row_policy_authority.verify(std.testing.allocator, secret, "trusted-upstream", scope, now + 20, proof));
+    try std.testing.expectError(error.RowPolicyAuthenticationRequired, server.signRowPolicyPrincipal(&gateway, scope, .write));
 }
 
 test "api http server treats only exact extension prefixes as admin routes" {
@@ -65267,6 +65480,8 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
     owned.user_instance_id = value.user_instance_id;
     owned.is_internal_service = value.is_internal_service;
     owned.trusted_changefeed_owner = value.trusted_changefeed_owner;
+    owned.gateway_policy = value.gateway_policy;
+    owned.tenant_session = try alloc.dupe(u8, value.tenant_session);
     owned.mcp_creation_discovery = value.mcp_creation_discovery;
     owned.live_user_manager = value.live_user_manager;
     owned.bound_policy_roles = value.bound_policy_roles;

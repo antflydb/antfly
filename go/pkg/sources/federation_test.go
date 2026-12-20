@@ -40,6 +40,23 @@ func (f liveFixture) Search(ctx context.Context, q RankedQuery) (RankedPage, err
 func fixtureTarget(id string, p RankedProvider) SearchTarget {
 	return SearchTarget{Source: management.RankedSource{Id: id, Name: id, Provider: "fixture", Mode: "live", Status: "connected", Methods: []string{"keyword"}}, Provider: p, Fence: "first"}
 }
+func TestFederationProfileCatalogLimit(t *testing.T) {
+	targets := make([]SearchTarget, MaxProfileSources)
+	for i := range targets {
+		targets[i] = fixtureTarget(fmt.Sprintf("source-%05d", i), nil)
+	}
+	f := Federation{Scope: "standalone-admin", Resolve: func(context.Context) ([]SearchTarget, error) {
+		return targets, nil
+	}}
+	page, err := f.RankedCatalog(t.Context(), 100, "")
+	require.NoError(t, err)
+	require.Len(t, page.Data, 100)
+	require.NotEmpty(t, page.NextCursor)
+	targets = append(targets, fixtureTarget("extra", nil))
+	_, err = f.RankedCatalog(t.Context(), 100, "")
+	require.Error(t, err)
+}
+
 func TestFederationStandaloneHTTP(t *testing.T) {
 	var calls atomic.Int32
 	target := fixtureTarget("docs", liveFixture(func(_ context.Context, q RankedQuery) (RankedPage, error) {

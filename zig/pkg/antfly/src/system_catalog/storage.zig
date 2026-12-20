@@ -114,6 +114,23 @@ pub fn nextPolicyPublicationWork(alloc: std.mem.Allocator, txn: *docstore.DocSto
     return publication;
 }
 
+pub fn restoredPolicyKey(buf: []u8, group: u64, table: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "\x00\x00__metadata__:system_catalog:{d}:restored-policy:{d}", .{ group, table });
+}
+
+/// Preflight before proposing a publication, then repeat against the exact
+/// immutable bytes in metadata apply. A rejected ENABLE leaves DDL editable.
+pub fn verifyRestoredPolicy(alloc: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, snapshot: policies.InstallSnapshot) !bool {
+    var buf: [160]u8 = undefined;
+    const required = txn.get(try restoredPolicyKey(&buf, group, snapshot.table_id)) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    if (snapshot.phase != .pending_install or !std.mem.eql(u8, required, &try policies.restoreDigest(alloc, snapshot)))
+        return error.RowPolicyCatalogChanged;
+    return true;
+}
+
 pub fn policyInstallSnapshotKeyAlloc(alloc: std.mem.Allocator, group_id: u64, table_id: u64, generation: u64, phase: policies.Publication.Phase) ![]u8 {
     return std.fmt.allocPrint(alloc, "\x00\x00__metadata__:system_catalog:{d}:policy-install:{d}:{d}:{s}", .{ group_id, table_id, generation, @tagName(phase) });
 }
@@ -594,7 +611,7 @@ fn applyPolicyPublicationCommandWithNextId(alloc: std.mem.Allocator, txn: *docst
                 try selected.append(a, record);
             };
             const setting_records = try loadSettings(a, txn, group_id);
-            try putPolicyInstallSnapshot(a, txn, group_id, .{
+            const proposed: policies.InstallSnapshot = .{
                 .table_id = incoming.table_id,
                 .schema_version = incoming.schema_version,
                 .schema_digest = incoming.schema_digest,
@@ -604,7 +621,13 @@ fn applyPolicyPublicationCommandWithNextId(alloc: std.mem.Allocator, txn: *docst
                 .schema_pair = incoming.schema_pair,
                 .records = selected.items,
                 .settings = setting_records,
-            });
+            };
+            const restored = try verifyRestoredPolicy(a, txn, group_id, proposed);
+            try putPolicyInstallSnapshot(a, txn, group_id, proposed);
+            if (restored) {
+                var buf: [160]u8 = undefined;
+                try txn.delete(try restoredPolicyKey(&buf, group_id, incoming.table_id));
+            }
             next = incoming;
         },
         .acknowledge => |input| {

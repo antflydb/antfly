@@ -86,7 +86,8 @@ pub const decider_cascade_reader_version: u32 = 30;
 pub const cascade_agreement_reader_version: u32 = 31;
 pub const candidate_key_prefix_reader_version: u32 = 32;
 pub const dag_constraint_reader_version: u32 = 33;
-pub const supported_reader_version: u32 = dag_constraint_reader_version;
+pub const shared_domain_reader_version: u32 = 34;
+pub const supported_reader_version: u32 = shared_domain_reader_version;
 
 const reader_version_encodings = blk: {
     @setEvalBranchQuota(10000);
@@ -150,7 +151,7 @@ pub fn catalogEncoding(a: Allocator, data: []const u8) !CatalogEncoding {
             }
         }
         if (entry.object.get("candidate_key_prefix")) |prefix| {
-            if (prefix == .string and prefix.string.len > 0) required = @max(required, candidate_key_prefix_reader_version);
+            if (prefix == .string and prefix.string.len > 0) required = @max(required, if (@import("../resolver_domain.zig").isShared(prefix.string)) shared_domain_reader_version else candidate_key_prefix_reader_version);
         }
         if (entry.object.contains("namespace_curation_table_id")) required = @max(required, resolver_projection_bindings_reader_version);
         if (entry.object.contains("namespace_curation_generation")) required = @max(required, namespace_curation_reader_version);
@@ -799,9 +800,24 @@ pub const ResolverConfig = struct {
                 if (std.mem.eql(u8, prior, label)) return error.InvalidResolverConfig;
             }
         }
+        const domains = @import("../resolver_domain.zig");
+        if (try domains.templatePrefix(self.key_template)) |prefix| {
+            if (!std.mem.eql(u8, prefix, self.candidate_key_prefix)) return error.InvalidResolverConfig;
+        }
         if (self.candidate_key_prefix.len > 0) {
-            if (!std.mem.endsWith(u8, self.candidate_key_prefix, "/") or std.mem.indexOfAny(u8, self.candidate_key_prefix, "{}\x00\r\n") != null or !std.mem.startsWith(u8, self.key_template, self.candidate_key_prefix)) return error.InvalidResolverConfig;
-            for (self.aliases) |alias| if (!std.mem.startsWith(u8, alias.key, self.candidate_key_prefix) or !std.mem.startsWith(u8, alias.target, self.candidate_key_prefix)) return error.InvalidResolverConfig;
+            if (domains.isShared(self.candidate_key_prefix)) {
+                if ((try domains.templatePrefix(self.key_template)) == null or self.source_artifact_kind != .asset) return error.InvalidResolverConfig;
+            } else if (!std.mem.endsWith(u8, self.candidate_key_prefix, "/") or std.mem.indexOfAny(u8, self.candidate_key_prefix, "{}\x00\r\n") != null or !std.mem.startsWith(u8, self.key_template, self.candidate_key_prefix)) return error.InvalidResolverConfig;
+            for (self.aliases) |alias| {
+                try domains.require(self.candidate_key_prefix, alias.key);
+                try domains.require(self.candidate_key_prefix, alias.target);
+                if (domains.isShared(self.candidate_key_prefix)) try domains.requireRedirect(alias.key, alias.target);
+            }
+            for (self.merges) |merge| {
+                try domains.require(self.candidate_key_prefix, merge.key);
+                try domains.require(self.candidate_key_prefix, merge.target);
+                if (domains.isShared(self.candidate_key_prefix)) try domains.requireRedirect(merge.key, merge.target);
+            }
         }
         if (self.candidate_search.len > 0 and
             !std.mem.eql(u8, self.candidate_search, "exact_key") and
@@ -1621,6 +1637,9 @@ test "resolver config persists and reader-fences candidate namespaces" {
     defer a.free(encoded);
     try std.testing.expectEqual(candidate_key_prefix_reader_version, try catalogReaderVersion(a, encoded));
     var bad = cfg;
+    bad.merges = &.{.{ .key = "source/ours/a", .target = "source/foreign/b" }};
+    try std.testing.expectError(error.InvalidResolverConfig, bad.validateDefinition());
+    bad = cfg;
     bad.candidate_key_prefix = "source/foreign/";
     try std.testing.expectError(error.InvalidResolverConfig, bad.validate());
     bad.candidate_key_prefix = "source/ours";
