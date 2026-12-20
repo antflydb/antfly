@@ -450,6 +450,10 @@ absence and current grant. At most 128 inserts fit in a single event.
 Commit the rows, index changes, stream and checkpoint together. After a
 lost response the SDK reads progress and continues from the first missing
 key. A new grant, policy, archive or intervening write stops the operation.
+The Go SDK validates the same checkpoint bounds for in-memory and
+streamed restores. Each acknowledged event accounts for one to 128 rows.
+The reported last key must match the committed prefix of the archive.
+A malformed response cannot advance the count returned to the caller.
 
 Pages become visible individually. Keep the destination inaccessible
 to consumers until verified. This protocol provides no atomic table

@@ -23,6 +23,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -561,5 +563,83 @@ func TestTenantBackupRowValidation(t *testing.T) {
 	}
 	if !validArchiveRows(part, meta, rows) {
 		t.Fatal("valid rows rejected")
+	}
+}
+
+func TestTenantRestoreProgressBounds(t *testing.T) {
+	req := tenantRestoreRequest{Total: 300, Archive: "snapshot"}
+	for _, test := range []struct {
+		rows  int
+		head  uint64
+		valid bool
+	}{
+		{0, 0, true}, {0, 1, false}, {128, 1, true}, {129, 1, false}, {129, 2, true}, {129, 129, true}, {129, 130, false}, {301, 3, false}, {1, ^uint64(0), false},
+	} {
+		p := tenantRestoreProgress{Total: req.Total, Rows: test.rows, Head: test.head, Archive: req.Archive, Scope: "grant"}
+		if p.Rows > 0 {
+			p.Last = "t/dDA/a"
+		}
+		if p.validFor(req, tenantRestoreProgress{}) != test.valid {
+			t.Fatal(test)
+		}
+	}
+}
+
+func TestTenantRestoreRejectsUnconfirmedCheckpoint(t *testing.T) {
+	key := bytes.Repeat([]byte{12}, 32)
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]json.RawMessage{"t/dDA/a": json.RawMessage(`{"owner":"t0"}`)}
+	snap := tenantSnapshot{Version: 1, Source: "docs", TenantID: "t0", TenantColumn: "owner", Cursor: TenantLogCursor{Scope: "grant"}, Rows: rows}
+	raw, err := snap.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stream bytes.Buffer
+	w, err := newTenantStreamWriter(&stream, aead, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "grant", WholeTenant: true, Rows: rows, Next: "t/dDA/a"}
+	if err := w.frame(page, 0); err != nil {
+		t.Fatal(err)
+	}
+	page.Rows = map[string]json.RawMessage{}
+	page.Next = ""
+	if err := w.frame(page, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, resume := range []bool{false, true} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var sql SQLRequest
+			var req tenantRestoreRequest
+			if json.NewDecoder(r.Body).Decode(&sql) != nil || len(sql.Parameters) != 2 || json.Unmarshal(sql.Parameters[0], &req) != nil {
+				t.Error("bad restore request")
+				w.WriteHeader(400)
+				return
+			}
+			reply := tenantRestoreProgress{Scope: "grant", Total: req.Total, Archive: req.Archive}
+			if resume || req.After != nil {
+				reply.Rows, reply.Head, reply.Last = 1, 1, "t/dDA/b"
+			}
+			data, _ := json.Marshal(reply)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": "restore", "type": "string"}}, "rows": [][]string{{string(data)}}})
+		}))
+		defer server.Close()
+		c, err := NewAntflyClient(server.URL, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if n, err := c.RestoreTenantDocuments(t.Context(), "dest", raw); n != 0 || err != errTenantDelivery {
+			t.Fatal("document checkpoint", resume, n, err)
+		}
+		if n, err := c.RestoreTenantSnapshot(t.Context(), bytes.NewReader(stream.Bytes()), "t0", "docs", "dest", key); n != 0 || err != errTenantDelivery {
+			t.Fatal("stream checkpoint", resume, n, err)
+		}
 	}
 }

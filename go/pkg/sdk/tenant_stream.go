@@ -243,9 +243,7 @@ func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 		if err := c.tenantWork(ctx, table, "RESTORE TENANT DOCUMENTS", "restore", req, &next); err != nil {
 			return err
 		}
-		if next.Archive != s.archive || next.Scope == "" || next.Total != s.rows || next.Rows < 0 || next.Rows > s.rows ||
-			next.Rows == 0 && (next.Last != "" || next.Head != 0) || next.Rows > 0 && (next.Last == "" || next.Head == 0) ||
-			req.After != nil && (next.Scope != progress.Scope || next.Rows != progress.Rows+len(req.Inserts) || next.Head != progress.Head+1) {
+		if !next.validFor(req, progress) {
 			return errTenantDelivery
 		}
 		progress = next
@@ -255,11 +253,15 @@ func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 		return 0, err
 	}
 	var last string
+	confirmed := 0
 	restored, err := readTenantSnapshot(ctx, r, aead, tenant, source, s.header, func(end int, page *TenantExportPage) error {
 		defer func() { last = page.Next }()
 		if end <= progress.Rows {
-			if end == progress.Rows && page.Next != progress.Last {
-				return errTenantDelivery
+			if end == progress.Rows {
+				if page.Next != progress.Last {
+					return errTenantDelivery
+				}
+				confirmed = end
 			}
 			return nil
 		}
@@ -272,13 +274,11 @@ func (c *AntflyClient) RestoreTenantSnapshot(ctx context.Context, r io.ReadSeeke
 		if err := send(); err != nil {
 			return err
 		}
-		if progress.Last != page.Next {
-			return errTenantDelivery
-		}
+		confirmed = progress.Rows
 		return nil
 	})
 	if err != nil {
-		return progress.Rows, err
+		return confirmed, err
 	}
 	if restored.archive != s.archive || progress.Rows != s.rows {
 		return progress.Rows, errTenantDelivery

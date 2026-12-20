@@ -170,14 +170,11 @@ func ApplyTenantSnapshotSegment(ctx context.Context, dst io.Writer, base io.Read
 	return end, nil
 }
 
-// Output pages can straddle input boundaries. Reserve both braces once
-// per page and count one comma between adjacent entries.
 type tenantSnapshotPageWriter struct {
-	writer       *tenantSegmentWriter
-	page         TenantExportPage
-	ordinal      uint64
-	contentBytes int
-	exact        bool
+	writer  *tenantSegmentWriter
+	page    TenantExportPage
+	ordinal uint64
+	tenantPageBudget
 }
 
 func (w *tenantSnapshotPageWriter) flush(ctx context.Context) error {
@@ -190,50 +187,74 @@ func (w *tenantSnapshotPageWriter) flush(ctx context.Context) error {
 	w.ordinal++
 	clear(w.page.Rows)
 	w.page.Next = ""
-	w.contentBytes = 0
-	w.exact = false
+	w.tenantPageBudget = tenantPageBudget{}
 	return nil
 }
 
+// Snapshot frames and restore requests share the same encoded row limit.
+// Rows have passed validation. Measure the existing map only at the first
+// possible overflow, then count each subsequent entry exactly.
+type tenantPageBudget struct {
+	contentBytes int
+	exact        bool
+}
+
+func tenantRowEncodedSize(k string, v json.RawMessage) (int, error) {
+	single, err := json.Marshal(map[string]json.RawMessage{k: v})
+	if err != nil {
+		return 0, err
+	}
+	if len(single) > maxSnapshotPageBytes {
+		return 0, errors.New("tenant snapshot row exceeds 1 MiB")
+	}
+	return len(single) - 2, nil // exclude the enclosing braces
+}
+
+func (b *tenantPageBudget) add(rows map[string]json.RawMessage, k string, v json.RawMessage) (bool, error) {
+	if len(rows) >= maxSnapshotPageRows {
+		return false, nil
+	}
+	size := tenantRowUpperBound(k, v)
+	if !b.exact && 2+b.contentBytes+size > maxSnapshotPageBytes {
+		raw, err := json.Marshal(rows)
+		if err != nil {
+			return false, err
+		}
+		b.contentBytes = len(raw) - 2
+		b.exact = true
+	}
+	if b.exact {
+		var err error
+		size, err = tenantRowEncodedSize(k, v)
+		if err != nil {
+			return false, err
+		}
+		if len(rows) > 0 {
+			size++
+		}
+		if 2+b.contentBytes+size > maxSnapshotPageBytes {
+			return false, nil
+		}
+	}
+	b.contentBytes += size
+	return true, nil
+}
+
 func (w *tenantSnapshotPageWriter) put(ctx context.Context, k string, v json.RawMessage) error {
-	if len(w.page.Rows) == maxSnapshotPageRows {
+	ok, err := w.add(w.page.Rows, k, v)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		if err := w.flush(ctx); err != nil {
 			return err
 		}
-	}
-	// Rows have already passed validation. Keep conservative accounting
-	// until the first possible overflow, then measure the existing page
-	// once and each subsequent row exactly to preserve page boundaries.
-	size := tenantRowUpperBound(k, v)
-	if !w.exact && 2+w.contentBytes+size > maxSnapshotPageBytes {
-		raw, err := json.Marshal(w.page.Rows)
-		if err != nil {
+		if ok, err := w.add(w.page.Rows, k, v); err != nil {
 			return err
-		}
-		w.contentBytes = len(raw) - 2
-		w.exact = true
-	}
-	if w.exact {
-		single, err := json.Marshal(map[string]json.RawMessage{k: v})
-		if err != nil {
-			return err
-		}
-		if len(single) > maxSnapshotPageBytes {
-			return errors.New("tenant snapshot row exceeds 1 MiB")
-		}
-		size = len(single) - 2
-		if w.contentBytes > 0 {
-			if 2+w.contentBytes+1+size > maxSnapshotPageBytes {
-				if err := w.flush(ctx); err != nil {
-					return err
-				}
-				w.exact = true
-			} else {
-				w.contentBytes++
-			}
+		} else if !ok {
+			return errTenantPageSize
 		}
 	}
-	w.contentBytes += size
 	w.page.Rows[k], w.page.Next = v, k
 	return nil
 }

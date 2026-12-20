@@ -298,6 +298,30 @@ type tenantRestoreProgress struct {
 	Head    uint64 `json:"head"`
 }
 
+// A committed page advances the tenant stream by one event containing
+// one to 128 rows. Validate the response before exposing the new count.
+func (p tenantRestoreProgress) validFor(req tenantRestoreRequest, previous tenantRestoreProgress) bool {
+	if p.Scope == "" || p.Archive != req.Archive || p.Total != req.Total || p.Rows < 0 || p.Rows > p.Total ||
+		(p.Rows == 0) != (p.Last == "") {
+		return false
+	}
+	minHead := (uint64(p.Rows) + maxSnapshotPageRows - 1) / maxSnapshotPageRows
+	if p.Head < minHead || p.Head > uint64(p.Rows) {
+		return false
+	}
+	if req.After == nil {
+		return true
+	}
+	if p.Scope != previous.Scope || p.Rows != previous.Rows+len(req.Inserts) || p.Head != previous.Head+1 {
+		return false
+	}
+	last := previous.Last
+	for k := range req.Inserts {
+		last = max(last, k)
+	}
+	return p.Last == last
+}
+
 // RestoreTenantDocuments loads an archive into a pristine managed tenant
 // destination. Keep that destination private through completion. Each page
 // commits with its checkpoint. Retry with the same bytes after interruption.
@@ -308,42 +332,43 @@ func (c *AntflyClient) RestoreTenantDocuments(ctx context.Context, table string,
 	}
 	s := a.Snapshot
 	keys := make([]string, 0, len(s.Rows))
-	const maxPage = 1 << 20
 	for key, v := range s.Rows {
-		if len(key)+len(v)+8 > maxPage {
-			return 0, errors.New("tenant backup document exceeds restore page limit")
+		if tenantRowUpperBound(key, v)+2 > maxSnapshotPageBytes {
+			if _, err := tenantRowEncodedSize(key, v); err != nil {
+				return 0, err
+			}
 		}
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	req := tenantRestoreRequest{TenantID: s.TenantID, TenantColumn: s.TenantColumn, Archive: a.Checksum, Total: len(keys)}
-	rows := 0
-	var head uint64
+	var progress tenantRestoreProgress
 	for {
 		if err := ctx.Err(); err != nil {
-			return rows, err
+			return progress.Rows, err
 		}
 		var p tenantRestoreProgress
 		if err := c.tenantWork(ctx, table, "RESTORE TENANT DOCUMENTS", "restore", req, &p); err != nil {
-			return rows, err
+			return progress.Rows, err
 		}
-		if p.Scope == "" || p.Archive != a.Checksum || p.Total != len(keys) || p.Rows < 0 || p.Rows > p.Total ||
-			(p.Rows == 0 && (p.Last != "" || p.Head != 0)) || (p.Rows > 0 && (p.Last != keys[p.Rows-1] || p.Head == 0)) ||
-			req.After != nil && (p.Scope != req.Scope || p.Rows != rows+len(req.Inserts) || p.Head != head+1) {
-			return rows, errTenantDelivery
+		if !p.validFor(req, progress) || p.Rows > 0 && p.Last != keys[p.Rows-1] {
+			return progress.Rows, errTenantDelivery
 		}
-		rows, head = p.Rows, p.Head
-		if rows == p.Total {
-			return rows, nil
+		progress = p
+		if p.Rows == p.Total {
+			return p.Rows, nil
 		}
 		req.Scope = p.Scope
-		req.After = &rows
+		req.After = &progress.Rows
 		req.Inserts = make(map[string]json.RawMessage)
-		size := 0
-		for _, key := range keys[rows:] {
+		var budget tenantPageBudget
+		for _, key := range keys[p.Rows:] {
 			v := s.Rows[key]
-			size += len(key) + len(v) + 8
-			if size > maxPage || len(req.Inserts) == 128 {
+			ok, err := budget.add(req.Inserts, key, v)
+			if err != nil {
+				return progress.Rows, err
+			}
+			if !ok {
 				break
 			}
 			req.Inserts[key] = v
