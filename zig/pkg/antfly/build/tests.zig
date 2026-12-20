@@ -894,6 +894,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "native primary readiness commits exact enrolled voters",
             "QuePaxa restore topology admits audience bindings",
             "QuePaxa proof decoder advertisement",
+            "SELinux approvals and authority updates require the ML-DSA-87 decoder",
+            "SELinux snapshot installation preserves the authority epoch after withdrawal",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });

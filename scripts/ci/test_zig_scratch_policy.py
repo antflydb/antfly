@@ -512,7 +512,7 @@ class HybridProofPolicy(unittest.TestCase):
             ],
         )
 
-    def test_embedded_pq_primitives_stay_in_root_signing_identity(self):
+    def test_embedded_pq_primitives_stay_in_shared_codec(self):
         root = ROOT / "antfly-embedded/src"
         direct = []
         for path in root.rglob("*.zig"):
@@ -528,10 +528,10 @@ class HybridProofPolicy(unittest.TestCase):
         self.assertCountEqual(
             direct,
             [
-                ("storage/db/root_signing_identity.zig", "signWithContext"),
-                ("storage/db/root_signing_identity.zig", "verifyWithContext"),
-                ("storage/db/root_signing_identity.zig", "mldsa87"),
-                ("storage/db/root_signing_identity.zig", "pq_verifier"),
+                ("common/mldsa87.zig", "signWithContext"),
+                ("common/mldsa87.zig", "verifyWithContext"),
+                ("common/mldsa87.zig", "mldsa87"),
+                ("common/mldsa87.zig", "pq_verifier"),
             ],
         )
 
@@ -790,6 +790,25 @@ class HybridProofPolicy(unittest.TestCase):
         # after the read and retain the exact term and voter configuration.
         self.assertIn("group_incarnations.get(group_id)", admission[check:grant])
         self.assertIn("group.admitSnapshotTransfer(term,conf)", admission)
+
+    def test_selinux_approval_families_share_mandatory_ml_dsa(self):
+        domain = ROOT / "antfly-embedded/src/system_catalog"
+        approvals = (domain / "security_labels.zig").read_text()
+        for cut in ("KernelCreate", "KernelRelabel"):
+            self.assertIn(f"pub const Approval = ApprovalFor({cut});", approvals)
+        shared = function_flow(approvals, "ApprovalFor")
+        self.assertIn("signature:codec.PqSignature", shared)
+        self.assertIn("codec.sign(key,&digest,approval_context)", shared)
+        self.assertIn(
+            "codec.verify(&verifier,&digest,approval_context,&self.signature)", shared
+        )
+        self.assertIn("verifier:Verifier", shared)
+        for path in (
+            domain / "security_labels.zig",
+            domain / "selinux_linux.zig",
+            ROOT / "antfly/src/pgwire/selinux_bootstrap.zig",
+        ):
+            self.assertNotIn("Ed25519", path.read_text(), path)
 
     def test_native_and_managed_raft_channels_require_enrolled_voters(self):
         root = ROOT / "antfly/src"

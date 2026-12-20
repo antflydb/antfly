@@ -70941,6 +70941,13 @@ fn retainsRootEnrollment(alloc: std.mem.Allocator, key: []const u8, previous: []
 
 /// Never let a snapshot remove the original verifier for an already
 /// admitted proof, even after a reporter or store incarnation changes.
+fn snapshotSelinuxAuthority(a: std.mem.Allocator, raw: []const u8) !system_catalog_storage.SelinuxAuthorityState {
+    return system_catalog_storage.decodeSelinuxAuthorityState(a, raw) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidMetadataSnapshot,
+    };
+}
+
 fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, existing: []const docstore.OwnedKVPair, incoming: []const docstore.OwnedKVPair) !void {
     var buf: [256]u8 = undefined;
     const prefix = try store_root_enrollment.prefix(&buf, group);
@@ -70961,8 +70968,10 @@ fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, exist
     var after_activation: ?[]const u8 = null;
     var sql_buf: [96]u8 = undefined;
     const sql_prefix = try sql_binding_auth.proofPrefix(&sql_buf, group);
+    var selinux_buf: [96]u8 = undefined;
+    const selinux_key = try system_catalog_storage.selinuxAuthorityKey(&selinux_buf, group);
     for (existing) |row| {
-        if (std.mem.startsWith(u8, row.key, sql_prefix)) {
+        if (std.mem.startsWith(u8, row.key, sql_prefix) or std.mem.eql(u8, row.key, selinux_key)) {
             try pins.put(alloc, row.key, row.value);
             continue;
         }
@@ -70999,6 +71008,15 @@ fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, exist
         }
         if (pins.fetchRemove(row.key)) |prior| {
             if (std.mem.eql(u8, prior.value, row.value)) continue;
+            if (std.mem.eql(u8, row.key, selinux_key)) {
+                // Withdrawal is durable. Never resurrect an old signer or
+                // change its verifier or policy without advancing the epoch.
+                const old = try snapshotSelinuxAuthority(alloc, prior.value);
+                const next = try snapshotSelinuxAuthority(alloc, row.value);
+                if (next.epoch < old.epoch or (next.epoch == old.epoch and !std.meta.eql(next.active, old.active)))
+                    return error.InvalidMetadataSnapshot;
+                continue;
+            }
             if (std.mem.startsWith(u8, row.key, prefix)) {
                 if (!try retainsRootEnrollment(alloc, row.key, prior.value, row.value)) return error.InvalidMetadataSnapshot;
                 continue;
@@ -71019,6 +71037,24 @@ fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, exist
         else => return error.InvalidMetadataSnapshot,
     };
     if (pins.count() != 0) return error.InvalidMetadataSnapshot;
+}
+
+test "SELinux snapshot installation preserves the authority epoch after withdrawal" {
+    const a = std.testing.allocator;
+    const group = group_ids.main_metadata_group_id;
+    var buf: [96]u8 = undefined;
+    const key = @constCast(try system_catalog_storage.selinuxAuthorityKey(&buf, group));
+    const withdrawn = try std.json.Stringify.valueAlloc(a, system_catalog_storage.SelinuxAuthorityState{ .epoch = 4 }, .{});
+    defer a.free(withdrawn);
+    const earlier = try std.json.Stringify.valueAlloc(a, system_catalog_storage.SelinuxAuthorityState{ .epoch = 3 }, .{});
+    defer a.free(earlier);
+    const current = [_]docstore.OwnedKVPair{.{ .key = key, .value = withdrawn }};
+    const prior = [_]docstore.OwnedKVPair{.{ .key = key, .value = earlier }};
+    try requireSnapshotRetainsEnrollments(a, group, &prior, &current);
+    try requireSnapshotRetainsEnrollments(a, group, &current, &current);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &current, &prior));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, &current, &.{}));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, &current));
 }
 
 fn validateMetadataSnapshotRows(
@@ -71050,6 +71086,10 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
     }
     var policy_buf: [256]u8 = undefined;
     var minimum_version: u16 = if (has_sql_proofs) ProofPolicy.sql_binding.version() else 0;
+    if (seen.get(try system_catalog_storage.selinuxAuthorityKey(&policy_buf, group_id))) |raw| {
+        _ = try snapshotSelinuxAuthority(alloc, raw);
+        minimum_version = @max(minimum_version, topology_protocol.sql_selinux_approval_version);
+    }
     for (metadata_snapshot_group_policy_floors) |policy| if (seen.get(try policy.key(&policy_buf, group_id))) |marker| {
         if (!std.mem.eql(u8, marker, policy.marker)) return error.InvalidMetadataSnapshot;
         minimum_version = @max(minimum_version, policy.version);
@@ -96484,7 +96524,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
         try txn.commit();
     }
     const Accept = struct {
-        fn bindingObservation(alloc: std.mem.Allocator, target: *ApplyStore, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding, signer: @import("antfly_local_sources").storage_db_root_signing_identity.State, pq: ?*const StoreRootSigning.PqIdentity) !void {
+        fn bindingObservation(alloc: std.mem.Allocator, target: *ApplyStore, proof: @import("../sql/relation_lifecycle/attestation.zig").SignedBinding, signer: @import("antfly_local_sources").storage_db_root_signing_identity.State, signing_key: *const StoreRootSigning.PqIdentity) !void {
             var input = sql_relation_boot_wire.Request{
                 .metadata_group_id = group_ids.main_metadata_group_id,
                 .identity = proof.identity,
@@ -96492,7 +96532,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
                 .native_instance = proof.binding.native_instance,
                 .command = if (proof.kind == .initialized) .{ .initialized = proof } else .{ .adopted = proof },
             };
-            if (pq) |signing_key| {
+            {
                 const legacy = try std.json.Stringify.valueAlloc(alloc, try input.sign(signer), .{});
                 try std.testing.expect(std.mem.indexOf(u8, legacy, "sql_binding_mldsa87") == null);
                 try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, legacy));
@@ -96508,7 +96548,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
                 try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, wrong));
             }
             var request = try input.sign(signer);
-            if (pq) |signing_key| {
+            {
                 const stripped = try std.json.Stringify.valueAlloc(alloc, request, .{});
                 try std.testing.expectError(error.InvalidSqlRelationPersistence, target.sqlRelationBootPreflightJson(alloc, group_ids.main_metadata_group_id, stripped));
                 try request.countersignBoot(signing_key);
@@ -96558,6 +96598,29 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     bad_binding.binding.schema_digest[0] ^= 1;
     bad_binding = try bad_binding.sign(root);
     var bad_request = try (sql_relation_boot_wire.Request{ .metadata_group_id = group, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .native_instance = boot.instance, .command = .{ .initialized = bad_binding } }).sign(root);
+    // The current decoder requires an enrolled verifier even on the
+    // first initialization. A non-enrolled request cannot reach the
+    // independent schema and ownership checks below.
+    const missing_key = try std.json.Stringify.valueAlloc(a, bad_request, .{});
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.sqlRelationBootPreflightJson(a, group, missing_key));
+    const pq_seed: [32]u8 = @splat(71);
+    var keys = try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys.secret_key));
+    const public = keys.public_key.toBytes();
+    const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = StoreRootSigning.pqKeyId(&public) };
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        var enrolled = boot.identity;
+        enrolled.pq_key_id = pq.key_id;
+        var key: [256]u8 = undefined;
+        try txn.put(try store_root_enrollment.key(&key, group, 1, root.root_incarnation), try std.json.Stringify.valueAlloc(a, enrolled, .{}));
+        try txn.put(try store_root_enrollment.pqKey(&key, group, 1, root.root_incarnation), &public);
+        try txn.commit();
+    }
+    try bad_request.countersign(root, &pq);
+    bad_request = try bad_request.sign(root);
+    try bad_request.countersignBoot(&pq);
     const refused_cut = try store.standaloneRevisionState();
     const bad_bytes = try std.json.Stringify.valueAlloc(a, bad_request, .{});
     try std.testing.expect(store.standaloneSqlRelationProjectionNeutral(bad_bytes));
@@ -96565,18 +96628,21 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     try std.testing.expectEqualDeep(refused_cut, try store.standaloneRevisionState());
     bad_request.signature[0] ^= 1;
     try std.testing.expect(!store.standaloneSqlRelationProjectionNeutral(try std.json.Stringify.valueAlloc(a, bad_request, .{})));
-    try Accept.bindingObservation(a, &store, binding, root, null);
+    try Accept.bindingObservation(a, &store, binding, root, &pq);
+    var initial = binding;
+    _ = try initial.signHybrid(root, &pq);
     var runtime: metadata.RuntimeGroupStatusReport = .{ .table_id = table.table_id, .table_name = table.name, .group_id = range.group_id, .store_id = 1, .node_id = 1, .updated_at_ns = 101, .schema_epoch = 1, .source_authority = .{ .kind = .native, .namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{ .table_id = table.table_id, .shard_id = 11, .range_id = 11 }), .sequence = 1 } };
     const Submit = struct {
-        fn request(alloc: std.mem.Allocator, value: sql_relation_boots.Record, report: metadata.RuntimeGroupStatusReport, signer: @import("antfly_local_sources").storage_db_root_signing_identity.State) ![]const u8 {
-            const signed = try (sql_relation_boot_wire.Request{ .metadata_group_id = group_ids.main_metadata_group_id, .identity = value.identity, .reporter_incarnation = value.reporter_incarnation, .native_instance = value.instance, .command = .{ .group_report = .{ .boot_generation = value.generation, .instance = value.instance, .report = report } } }).sign(signer);
+        fn request(alloc: std.mem.Allocator, value: sql_relation_boots.Record, report: metadata.RuntimeGroupStatusReport, signer: @import("antfly_local_sources").storage_db_root_signing_identity.State, pq_signer: *const StoreRootSigning.PqIdentity) ![]const u8 {
+            var signed = try (sql_relation_boot_wire.Request{ .metadata_group_id = group_ids.main_metadata_group_id, .identity = value.identity, .reporter_incarnation = value.reporter_incarnation, .native_instance = value.instance, .command = .{ .group_report = .{ .boot_generation = value.generation, .instance = value.instance, .report = report } } }).sign(signer);
+            try signed.countersignBoot(pq_signer);
             return std.json.Stringify.valueAlloc(alloc, signed, .{});
         }
     };
     const before = try store.standaloneRevisionState();
     for (0..3) |round| {
         runtime.updated_at_ns += 1;
-        const bytes = try Submit.request(a, boot, runtime, root);
+        const bytes = try Submit.request(a, boot, runtime, root, &pq);
         const command: TransitionCommand = .{ .apply_sql_relation_boot = bytes };
         try std.testing.expect(store.relationProofNeutralCommand(command));
         try store.applyStandaloneCommand(group, command);
@@ -96591,7 +96657,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     // The clustered decoder uses the same subtype classification, and still
     // publishes the ordinary runtime signal/readback instead of dropping it.
     runtime.updated_at_ns += 1;
-    const clustered = try encodeTransitionCommand(a, .{ .apply_sql_relation_boot = try Submit.request(a, boot, runtime, root) });
+    const clustered = try encodeTransitionCommand(a, .{ .apply_sql_relation_boot = try Submit.request(a, boot, runtime, root, &pq) });
     var outcome = try MetadataReplayTest.apply(&store, group, &.{.{ .index = 1, .term = 1, .data = clustered }});
     defer outcome.deinit();
     try std.testing.expect(!ApplyStore.outcomeChangesCatalog(outcome.projection_signals.items));
@@ -96604,7 +96670,7 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     try std.testing.expect((try store.standaloneRevisionState()).projection_revision > stable.projection_revision);
     var wrong = boot;
     wrong.generation += 1;
-    const rejected = try Submit.request(a, wrong, runtime, root);
+    const rejected = try Submit.request(a, wrong, runtime, root, &pq);
     {
         var txn = try store.store.beginWriteTxn();
         defer txn.abort();
@@ -96627,25 +96693,8 @@ test "SQL native runtime reports preserve catalog projection and publication pro
     adopted.boot_generation = successor.generation;
     adopted.binding.native_instance = successor.instance;
     adopted.previous_descriptor_fingerprint = try binding.binding.descriptor.fingerprint();
-    adopted.previous_binding_digest = try binding.digest();
+    adopted.previous_binding_digest = try initial.digest();
     adopted = try adopted.sign(root);
-    // The initial v1 receipt remains readable after the same root enrolls
-    // its verifier. Only the new adoption requires a countersignature.
-    const pq_seed: [32]u8 = @splat(71);
-    var keys = try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed);
-    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys.secret_key));
-    const public = keys.public_key.toBytes();
-    const pq: StoreRootSigning.PqIdentity = .{ .root_incarnation = root.root_incarnation, .seed = pq_seed, .key_id = StoreRootSigning.pqKeyId(&public) };
-    {
-        var txn = try store.store.beginWriteTxn();
-        errdefer txn.abort();
-        var enrolled = boot.identity;
-        enrolled.pq_key_id = pq.key_id;
-        var key: [256]u8 = undefined;
-        try txn.put(try store_root_enrollment.key(&key, group, 1, root.root_incarnation), try std.json.Stringify.valueAlloc(a, enrolled, .{}));
-        try txn.put(try store_root_enrollment.pqKey(&key, group, 1, root.root_incarnation), &public);
-        try txn.commit();
-    }
     const policy = try store.sqlRelationBootJson(a, group, .{ .node = 1 });
     const observed_policy = try std.json.parseFromSliceLeaky(sql_relation_boots.Observation, a, policy, .{});
     try std.testing.expectEqualDeep(pq.key_id, observed_policy.sql_binding_pq_key_id.?);

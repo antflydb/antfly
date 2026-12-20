@@ -196,7 +196,7 @@ pub const sql_catalog_completion_version: u16 = 246;
 pub const sql_catalog_reservation_version: u16 = 247;
 pub const sql_catalog_progress_version: u16 = 248;
 pub const sql_catalog_atomic_admission_version: u16 = 249;
-pub const sql_selinux_approval_version: u16 = 250;
+// 250 was reserved for pre-release SELinux approvals.
 pub const sql_idle_session_reenrollment_version: u16 = 251;
 
 /// Immutable, pre-executed statement trigger receipts/results on SQL TRUNCATE.
@@ -575,7 +575,10 @@ pub const parent_boot_loss_version: u16 = 356;
 /// Split publication, successor readiness and native Raft return require
 /// an enrolled ML-DSA-87 proof alongside the classical root signature.
 pub const consensus_proof_version: u16 = 357;
-pub const current_version: u16 = consensus_proof_version;
+/// SELinux authority updates and approvals carry mandatory ML-DSA-87
+/// verifiers and signatures, including reenrollment after withdrawal.
+pub const sql_selinux_approval_version: u16 = 358;
+pub const current_version: u16 = sql_selinux_approval_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

@@ -4006,17 +4006,28 @@ a classical server identity and a missing issuer. Qualify the policy
 against each deployed endpoint.
 [RFC 9881 certificate identifiers](https://www.rfc-editor.org/rfc/rfc9881.html) · [IETF ML-DSA TLS specification](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/)
 
-The separate post-quantum migration in PR #2007 adds ML-DSA-87 for
-initial foreign-key retirement proofs and Linux SELinux approval
-signatures. Its retirement enrollment binds the new verifier to the
-registered physical root. A recovery set includes the enrolled metadata
-snapshot and both root signing checkpoints. The SELinux catalog
-retains its minimum signing algorithm after withdrawal and restart.
-[Post-quantum migration](https://github.com/antflydb/antfly/pull/2007) · [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
+Store roots and SELinux use the same [ML-DSA-87 codec](pkg/antfly-embedded/src/common/mldsa87.zig)
+with independent keys and protocol contexts. SELinux CREATE and relabel
+approvals share the same signing and verification code. Metadata decoder 358 gates enrollment, rotation, withdrawal
+and signed relabel commands. The catalog supplies the trusted 2,592-byte
+verifier and the approval carries a 4,627-byte signature over a commitment
+specific to the operation. A withdrawal keeps its epoch in the snapshot.
+Installation rejects a missing or older authority record and a different
+key or policy at the same epoch. This extends the signing work in
+[PR #2007](https://github.com/antflydb/antfly/pull/2007). The release tree
+at `v0.3.12` contained no SELinux approval type. Recreate unreleased
+fixtures with a dedicated [pgwire seed](pkg/antfly/src/pgwire/README.md#selinux-approval-signing).
+[Approval verification](pkg/antfly-embedded/src/system_catalog/security_labels.zig)
+· [NIST ML-DSA](https://csrc.nist.gov/pubs/fips/204/final)
+
+The local stripped Debug mounted SQL test covered verifier rotation,
+withdrawal, signature rejection and recovery with both active and withdrawn
+authorities. The Linux policy test compiled for x86-64. A live check of
+the Unix peer and kernel decision still requires the enforcing Linux
+[SELinux gate](../docs/design/sql/parity-inventory.md).
 
 The following proof families still include Ed25519 in the encryption branch.
-Track post-quantum-only enforcement for each family independently. SELinux
-can migrate with PR #2007.
+Track post-quantum-only enforcement for each family independently.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
@@ -4031,7 +4042,6 @@ can migrate with PR #2007.
 | Managed table-file offers, work requests and acknowledgments | Fresh managed reads, cohort attestations, reservation offers, installation receipts and rotation confirmations require topology protocol 338 or later and an enrolled ML-DSA-87 verifier. Replicas countersign the first request, including checkpoint authority reads. Missing or stale keys stop the operation. The coordinator checks the assigned verifier and metadata rechecks enrollment at commit. Observing an existing installation requires exact agreement with the durable evidence. Replay reservation and handoff across an owner replacement with keys from both generations. [Managed table files](pkg/antfly/src/metadata/managed_table_file.zig) |
 | Managed Raft capability proofs | Each enrolled voter signs its contribution in the current term. Recover a cohort whose log or snapshots retain a proof issued before rotation. [Managed row log](pkg/antfly/src/data/managed_row_log.zig) |
 | Managed Raft peer and snapshot authorization | The sender proves its enrolled physical root identity at the application layer. Managed cohort checkpoint offers, grants and receipts require an ML-DSA-87 countersignature. Qualify the activated checkpoint floor, cohort channel establishment, and live and pinned snapshot transfers independently of the TLS server certificate. [Cohort transport](pkg/antfly/src/raft/transport/managed_cohort.zig) · [Snapshot grants](pkg/antfly/src/raft/transport/managed_snapshot_peer.zig) |
-| SELinux relabel authorizations | The trusted ingress signs the catalog cut checked at consensus apply. Verify older commands during replay and the current verifier after rotation. [Relabel authorization](pkg/antfly-embedded/src/system_catalog/security_labels.zig) |
 
 Upgrade hot-standby readers before activating the ML-DSA-87 minimum
 for initial foreign-key child receipts. Metadata effects that install

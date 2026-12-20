@@ -3897,12 +3897,20 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             };
             // SQL catalog envelopes can carry an operation-specific command
             // without a generic resource mutation.
-            const Header = struct { mutation: ?Mutation = null, topology: ?CatalogTopologyFeatures = null };
+            const Header = struct {
+                mutation: ?Mutation = null,
+                topology: ?CatalogTopologyFeatures = null,
+                sql_security_label: ?struct { selinux_approval: ?struct {} = null } = null,
+            };
             var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            // A second catalog capability cannot lower the SELinux floor.
+            if (parsed.value.sql_security_label) |label| {
+                if (label.selinux_approval != null) required = @max(required, metadata_topology_protocol.sql_selinux_approval_version);
+            }
             if (parsed.value.topology) |topology| if (topology.create) |create| {
                 required = @max(required, try tableDecoderVersion(a, create.table));
             };
@@ -3986,6 +3994,22 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
         else => {},
     }
     return required;
+}
+
+test "SELinux approvals and authority updates require the ML-DSA-87 decoder" {
+    const a = std.testing.allocator;
+    const version = metadata_topology_protocol.sql_selinux_approval_version;
+    try std.testing.expect(version > metadata_topology_protocol.consensus_proof_version);
+    try std.testing.expectEqual(version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .update_sql_selinux_authority = "{}" }));
+    for ([_][]const u8{
+        \\{"sql_security_label":{"selinux_approval":{"signature":[1]}}}
+        ,
+        \\{"sql_collation_ddl":{},"sql_security_label":{"selinux_approval":{}}}
+        ,
+    }) |bytes| try std.testing.expectEqual(version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = bytes }));
+    try std.testing.expectEqual(metadata_topology_protocol.sql_security_labels_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog =
+        \\{"sql_security_label":{"selinux_approval":null}}
+    }));
 }
 
 test "system catalog schema validation inspects framed manifests for decoder capabilities" {

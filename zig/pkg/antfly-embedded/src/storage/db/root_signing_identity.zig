@@ -65,7 +65,8 @@ pub fn verify(public_key: [32]u8, message: []const u8, signature: [64]u8) !void 
     try verifier.verify();
 }
 
-pub const MLDSA87 = std.crypto.sign.mldsa.MLDSA87;
+const codec = @import("../../common/mldsa87.zig");
+pub const MLDSA87 = codec.MLDSA87;
 pub const PqIdentity = struct {
     root_incarnation: u128,
     seed: [32]u8,
@@ -83,36 +84,16 @@ pub const PqIdentity = struct {
         const public = pair.public_key.toBytes();
         if (!std.crypto.timing_safe.eql([32]u8, self.key_id, pqKeyId(&public)))
             return error.InvalidRootSigningIdentity;
-        const signature = (try pair.signWithContext(message, null, context)).toBytes();
+        const signature = try codec.sign(&pair, message, context);
         if (public_out) |out| out.* = public;
         return signature;
     }
 };
 
-pub const PqPublicKey = [MLDSA87.PublicKey.encoded_length]u8;
-pub const PqSignature = [MLDSA87.Signature.encoded_length]u8;
-
-/// Common ML-DSA codec. The caller selects the public key from its own
-/// trust policy and binds the context for the lifetime of the verifier.
-pub const PqVerifier = struct {
-    key: MLDSA87.PublicKey,
-    context: []const u8,
-
-    pub fn init(public: *const PqPublicKey, context: []const u8) !PqVerifier {
-        return .{ .key = try MLDSA87.PublicKey.fromBytes(public.*), .context = context };
-    }
-
-    pub fn verify(self: *const PqVerifier, message: []const u8, encoded: *const PqSignature) !void {
-        const signature = try MLDSA87.Signature.fromBytes(encoded.*);
-        try signature.verifyWithContext(message, self.key, self.context);
-    }
-};
-
-/// Verify a purpose-bound proof using an already authenticated root verifier.
-pub fn verifyPq(public: *const PqPublicKey, message: []const u8, context: []const u8, encoded: *const PqSignature) !void {
-    const verifier = try PqVerifier.init(public, context);
-    try verifier.verify(message, encoded);
-}
+pub const PqPublicKey = codec.PqPublicKey;
+pub const PqSignature = codec.PqSignature;
+pub const PqVerifier = codec.PqVerifier;
+pub const verifyPq = codec.verify;
 
 pub fn pqKeyId(public: *const PqPublicKey) [32]u8 {
     var digest = std.crypto.hash.sha2.Sha256.init(.{});
