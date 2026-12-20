@@ -16,15 +16,18 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"sort"
 	"strings"
 
 	jsonv2 "github.com/go-json-experiment/json"
+	"github.com/go-json-experiment/json/jsontext"
 )
 
 // The archive contains document data and a logical replication position,
@@ -60,16 +63,47 @@ func validArchiveKey(part TenantPartition, key string) bool {
 }
 
 func validArchiveRows(part TenantPartition, s tenantSnapshot, rows map[string]json.RawMessage) bool {
+	if len(rows) == 0 {
+		return true
+	}
+	// Inspect every field name and the owner without copying the remaining
+	// document values into a second map. Keep strict duplicate-name checks.
+	var input bytes.Reader
+	decoder := jsontext.NewDecoder(&input)
 	for key, doc := range rows {
-		var fields map[string]json.RawMessage
-		var owner string
-		if !validArchiveKey(part, key) || json.Unmarshal(doc, &fields) != nil || json.Unmarshal(fields[s.TenantColumn], &owner) != nil || owner != s.TenantID {
+		if !validArchiveKey(part, key) {
 			return false
 		}
-		for field := range fields {
-			if field == "" || strings.HasPrefix(field, "_") {
+		input.Reset(doc)
+		decoder.Reset(&input)
+		if token, err := decoder.ReadToken(); err != nil || token.Kind() != '{' {
+			return false
+		}
+		found := false
+		for decoder.PeekKind() != '}' {
+			field, err := decoder.ReadToken()
+			if err != nil || field.Kind() != '"' {
 				return false
 			}
+			name := field.String()
+			if name == "" || strings.HasPrefix(name, "_") {
+				return false
+			}
+			if name == s.TenantColumn {
+				owner, err := decoder.ReadToken()
+				if err != nil || owner.Kind() != '"' || owner.String() != s.TenantID {
+					return false
+				}
+				found = true
+			} else if decoder.SkipValue() != nil {
+				return false
+			}
+		}
+		if _, err := decoder.ReadToken(); err != nil || !found {
+			return false
+		}
+		if _, err := decoder.ReadToken(); err != io.EOF {
+			return false
 		}
 	}
 	return true

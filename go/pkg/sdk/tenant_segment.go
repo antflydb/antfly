@@ -78,6 +78,7 @@ func OpenTenantBackup(sealed, key []byte, tenant, source string) ([]byte, error)
 // Each length-prefixed encrypted JSON fragment authenticates that header
 // (including its random nonce) and its ordinal. Reject trailing bytes.
 type tenantSegmentWriter struct {
+	frames   tenantFrameBuffer
 	w        io.Writer
 	aead     cipher.AEAD
 	checksum string
@@ -118,8 +119,10 @@ func (s *tenantSegmentWriter) frame(value any, ordinal uint64) error {
 	if err != nil {
 		return err
 	}
-	// Let Seal append to the prefix without computing a combined capacity.
-	prefix := binary.BigEndian.AppendUint32(nil, uint32(size))
+	// tenantFrameSize limits the payload to 32 MiB, leaving room for
+	// the prefix even on 32-bit hosts. Write consumes the frame synchronously.
+	prefix := s.frames.reserve(4 + size)[:4]
+	binary.BigEndian.PutUint32(prefix, uint32(size))
 	return s.write(s.aead.Seal(prefix, nil, raw, binary.BigEndian.AppendUint64(s.header, ordinal)))
 }
 
@@ -178,13 +181,14 @@ func replayTenantSegment(ctx context.Context, r io.Reader, aead cipher.AEAD, che
 		return errTenantBackup
 	}
 	var first *TenantLogEntry
+	var frames tenantFrameBuffer
 	for cursor.After < head {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		position := cursor.After + 1
 		var e TenantLogEntry
-		if err := readTenantFrame(r, aead, header, position, maxLogFrame, &e); err != nil {
+		if err := frames.read(r, aead, header, position, maxLogFrame, &e); err != nil {
 			return err
 		}
 		page := TenantLogPage{Scope: cursor.Scope, AvailableFrom: 1, Head: head, Cursor: position, Entry: &e}
@@ -207,7 +211,21 @@ func replayTenantSegment(ctx context.Context, r io.Reader, aead cipher.AEAD, che
 	return ctx.Err()
 }
 
-func readTenantFrame(r io.Reader, aead cipher.AEAD, header []byte, position uint64, limit uint32, value any) error {
+// Each sequential reader or writer owns its ciphertext buffer. Reuse up to one
+// snapshot frame, without retaining large log records for the entire replay.
+type tenantFrameBuffer []byte
+
+func (buf *tenantFrameBuffer) reserve(size int) []byte {
+	if size > maxStreamFrame {
+		return make([]byte, size)
+	}
+	if cap(*buf) < size {
+		*buf = make([]byte, min(maxStreamFrame, max(size, cap(*buf)*2)))
+	}
+	return (*buf)[:size]
+}
+
+func (buf *tenantFrameBuffer) read(r io.Reader, aead cipher.AEAD, header []byte, position uint64, limit uint32, value any) error {
 	var size uint32
 	if err := binary.Read(r, binary.BigEndian, &size); err != nil {
 		return err
@@ -215,12 +233,13 @@ func readTenantFrame(r io.Reader, aead cipher.AEAD, header []byte, position uint
 	if size > limit || int(size) <= aead.Overhead() {
 		return errTenantBackup
 	}
-	frame := make([]byte, size)
+	frame := buf.reserve(int(size))
+	defer clear(frame)
 	if _, err := io.ReadFull(r, frame); err != nil {
 		return err
 	}
 
-	// This frame is private to the decoder and is never read again.
+	// Unmarshal copies retained row images before the next read.
 	b, err := aead.Open(frame[:0], nil, frame, binary.BigEndian.AppendUint64(header, position))
 	if err != nil {
 		return errTenantBackup

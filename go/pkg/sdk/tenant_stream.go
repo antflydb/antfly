@@ -31,6 +31,16 @@ const maxStreamFrame = 2 << 20
 const maxSnapshotPageBytes = 1 << 20
 const maxSnapshotPageRows = 128
 
+// Each input byte needs at most six JSON bytes (a Unicode escape).
+// Include the quoted key, colon and a comma. Use the actual encoding
+// whenever the upper bound alone cannot establish that the page fits.
+func tenantRowUpperBound(key string, doc json.RawMessage) int {
+	if len(key) > maxSnapshotPageBytes || len(doc) > maxSnapshotPageBytes {
+		return maxSnapshotPageBytes + 1
+	}
+	return 4 + 6*(len(key)+len(doc))
+}
+
 type tenantStreamInfo struct {
 	tenant, column string
 	cursor         TenantLogCursor
@@ -56,7 +66,9 @@ func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
 		return errTenantBackup
 	}
 	last := ""
-	for k := range page.Rows {
+	upper := 2
+	for k, doc := range page.Rows {
+		upper += tenantRowUpperBound(k, doc)
 		if k <= after {
 			return errTenantBackup
 		}
@@ -65,9 +77,11 @@ func (s *tenantStreamInfo) check(page *TenantExportPage, after string) error {
 	if page.Next != last {
 		return errTenantBackup
 	}
-	data, err := json.Marshal(page.Rows)
-	if err != nil || len(data) > maxSnapshotPageBytes {
-		return errors.New("tenant snapshot page exceeds 1 MiB, reduce page size")
+	if upper > maxSnapshotPageBytes {
+		data, err := json.Marshal(page.Rows)
+		if err != nil || len(data) > maxSnapshotPageBytes {
+			return errors.New("tenant snapshot page exceeds 1 MiB, reduce page size")
+		}
 	}
 	s.rows += len(page.Rows)
 	return nil
@@ -137,12 +151,13 @@ func readTenantSnapshot(ctx context.Context, r io.Reader, aead cipher.AEAD, tena
 		return nil, errTenantBackup
 	}
 	last := ""
+	var frames tenantFrameBuffer
 	for ordinal := uint64(0); ; ordinal++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		var page TenantExportPage
-		if err := readTenantFrame(in, aead, s.header, ordinal, maxStreamFrame, &page); err != nil {
+		if err := frames.read(in, aead, s.header, ordinal, maxStreamFrame, &page); err != nil {
 			return nil, err
 		}
 		if err := s.check(&page, last); err != nil {

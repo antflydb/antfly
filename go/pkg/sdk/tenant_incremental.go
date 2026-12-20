@@ -177,6 +177,7 @@ type tenantSnapshotPageWriter struct {
 	page         TenantExportPage
 	ordinal      uint64
 	contentBytes int
+	exact        bool
 }
 
 func (w *tenantSnapshotPageWriter) flush(ctx context.Context) error {
@@ -190,27 +191,49 @@ func (w *tenantSnapshotPageWriter) flush(ctx context.Context) error {
 	clear(w.page.Rows)
 	w.page.Next = ""
 	w.contentBytes = 0
+	w.exact = false
 	return nil
 }
 
 func (w *tenantSnapshotPageWriter) put(ctx context.Context, k string, v json.RawMessage) error {
-	// Include JSON escaping in the exact serialized byte count.
-	single, err := json.Marshal(map[string]json.RawMessage{k: v})
-	if err != nil {
-		return err
-	}
-	if len(single) > maxSnapshotPageBytes {
-		return errors.New("tenant snapshot row exceeds 1 MiB")
-	}
-	if len(w.page.Rows) == maxSnapshotPageRows || (w.contentBytes > 0 && w.contentBytes+1+len(single) > maxSnapshotPageBytes) {
+	if len(w.page.Rows) == maxSnapshotPageRows {
 		if err := w.flush(ctx); err != nil {
 			return err
 		}
 	}
-	if w.contentBytes > 0 {
-		w.contentBytes++
+	// Rows have already passed validation. Keep conservative accounting
+	// until the first possible overflow, then measure the existing page
+	// once and each subsequent row exactly to preserve page boundaries.
+	size := tenantRowUpperBound(k, v)
+	if !w.exact && 2+w.contentBytes+size > maxSnapshotPageBytes {
+		raw, err := json.Marshal(w.page.Rows)
+		if err != nil {
+			return err
+		}
+		w.contentBytes = len(raw) - 2
+		w.exact = true
 	}
-	w.contentBytes += len(single) - 2
+	if w.exact {
+		single, err := json.Marshal(map[string]json.RawMessage{k: v})
+		if err != nil {
+			return err
+		}
+		if len(single) > maxSnapshotPageBytes {
+			return errors.New("tenant snapshot row exceeds 1 MiB")
+		}
+		size = len(single) - 2
+		if w.contentBytes > 0 {
+			if 2+w.contentBytes+1+size > maxSnapshotPageBytes {
+				if err := w.flush(ctx); err != nil {
+					return err
+				}
+				w.exact = true
+			} else {
+				w.contentBytes++
+			}
+		}
+	}
+	w.contentBytes += size
 	w.page.Rows[k], w.page.Next = v, k
 	return nil
 }

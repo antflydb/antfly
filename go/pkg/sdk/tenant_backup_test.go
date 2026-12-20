@@ -533,3 +533,33 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) 
 		}
 	}
 }
+
+func TestTenantBackupRowValidation(t *testing.T) {
+	part, err := NewTenantPartition("t0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := tenantSnapshot{TenantID: "t0", TenantColumn: "owner"}
+	for _, doc := range []string{
+		`{"owner":"t1","owner":"t0"}`,
+		`{"owner":"t0","own\u0065r":"t0"}`,
+		`{"owner":null}`,
+		`{"nested":{"owner":"t0"}}`,
+		`{"owner":"t0","\u005fid":"other"}`,
+		`{"owner":"t0","":0}`,
+		`{"owner":"t0","nested":[}`,
+		`{"owner":"t0"} {}`,
+		`{"owner":"t0"`,
+	} {
+		if validArchiveRows(part, meta, map[string]json.RawMessage{"t/dDA/YQ": json.RawMessage(doc)}) {
+			t.Fatalf("accepted %s", doc)
+		}
+	}
+	rows := map[string]json.RawMessage{
+		"t/dDA/YQ": json.RawMessage(`{"own\u0065r":"t\u0030","nested":{"_id":1,"items":[true,null,42]}}`),
+		"t/dDA/Yg": json.RawMessage(`{"text":"first","owner":"t0"} `),
+	}
+	if !validArchiveRows(part, meta, rows) {
+		t.Fatal("valid rows rejected")
+	}
+}

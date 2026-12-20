@@ -425,3 +425,68 @@ func BenchmarkTenantEncryptedDeltaMerge(b *testing.B) {
 		}
 	}
 }
+
+func TestTenantSnapshotExactPageLimit(t *testing.T) {
+	page := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "grant", WholeTenant: true, Rows: make(map[string]json.RawMessage)}
+	out := tenantSnapshotPageWriter{page: page}
+	if err := out.put(t.Context(), "t/dDA/a", json.RawMessage(`{"owner":"t0","value":"<>&"}`)); err != nil {
+		t.Fatal(err)
+	}
+	const last = "t/dDA/b"
+	makeDoc := func(n int) json.RawMessage {
+		b := append([]byte(`{"owner":"t0","body":"`), bytes.Repeat([]byte("x"), n)...)
+		return append(b, '"', '}')
+	}
+	page.Rows[last] = makeDoc(0)
+	raw, err := json.Marshal(page.Rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete(page.Rows, last)
+	length := maxSnapshotPageBytes - len(raw)
+	if err := out.put(t.Context(), last, makeDoc(length)); err != nil {
+		t.Fatal(err)
+	}
+	info := tenantStreamInfo{tenant: "t0"}
+	if err := info.check(&out.page, ""); err != nil || info.rows != 2 || out.contentBytes+2 != maxSnapshotPageBytes {
+		t.Fatal(info, err, out.contentBytes)
+	}
+	out.page.Rows[last] = makeDoc(length + 1)
+	if err := info.check(&out.page, ""); err == nil {
+		t.Fatal("accepted oversized page")
+	}
+}
+
+func TestTenantFrameBufferReuse(t *testing.T) {
+	aead, err := tenantBackupCipher(bytes.Repeat([]byte{8}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire bytes.Buffer
+	writer := tenantSegmentWriter{w: &wire, aead: aead, header: []byte("test")}
+	images := []string{`{"owner":"t0"}`, `{"owner":"t1"}`}
+	for n, image := range images {
+		if err := writer.frame(json.RawMessage(image), uint64(n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var scratch tenantFrameBuffer
+	var rows [2]json.RawMessage
+	for n := range rows {
+		if err := scratch.read(&wire, aead, writer.header, uint64(n), maxLogFrame, &rows[n]); err != nil {
+			t.Fatal(err)
+		}
+		if len(scratch) == 0 || !bytes.Equal(scratch, make([]byte, len(scratch))) {
+			t.Fatal("frame was not cleared")
+		}
+	}
+	for i, doc := range rows {
+		if string(doc) != images[i] {
+			t.Fatal("retained row changed during buffer reuse")
+		}
+	}
+	scratch.reserve(maxStreamFrame + 1)
+	if cap(scratch) > maxStreamFrame {
+		t.Fatal("retained oversized record")
+	}
+}

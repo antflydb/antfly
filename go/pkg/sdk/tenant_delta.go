@@ -41,6 +41,7 @@ type tenantDelta struct {
 const tenantRunBuffer = 32 << 10
 
 type tenantRun struct {
+	frames        tenantFrameBuffer
 	reader        *bufio.Reader
 	file          *os.File
 	writer        tenantSegmentWriter
@@ -57,6 +58,7 @@ func (r *tenantRun) seal() error {
 		return err
 	}
 	r.writer.w = nil
+	r.writer.frames = nil
 	return nil
 }
 
@@ -88,7 +90,7 @@ func (r *tenantRun) next() error {
 		}
 		r.reader = bufio.NewReaderSize(r.file, tenantRunBuffer)
 	}
-	if err := readTenantFrame(r.reader, r.writer.aead, r.writer.header, r.offset, maxLogFrame, &r.row); err != nil {
+	if err := r.frames.read(r.reader, r.writer.aead, r.writer.header, r.offset, maxLogFrame, &r.row); err != nil {
 		return err
 	}
 	r.offset++

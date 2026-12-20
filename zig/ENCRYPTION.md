@@ -11099,11 +11099,35 @@ must flush successfully before it can be read. Idle runs retain no I/O
 buffer. On an Apple M4 Max, the median of three three-iteration samples
 of `BenchmarkTenantEncryptedDeltaMerge` for 16,384 rows fell from 200.4
 to 52.3 ms. Allocated bytes per operation fell from 34.0 to 30.5 MB.
-In a separate single iteration of `BenchmarkApplyTenantSnapshotSegment`
-with `GOMEMLIMIT=32MiB`, a 133.5 MiB encrypted base reached 99.86 MB/s
-with a process peak RSS of 31,850,496 bytes. The benchmark discards the
-output and includes no cluster writes. Total allocations over the
-iteration were 3.29 GB. These measurements cover the Go SDK alone.
+
+Snapshot validation reads field names and the owner from each document
+without materializing another field map. It rejects duplicate names and
+reserved top-level fields. Both the reader and the incremental writer
+use a conservative JSON size bound, falling back to exact encoding near
+the 1 MiB page limit. Each active frame reader and writer reuses at most
+2 MiB of scratch. The decoder clears its frame on return. Large log
+records still require temporary space up to the 32 MiB log frame limit.
+
+The Go SDK benchmark `BenchmarkApplyTenantSnapshotSegment` processed a
+133.5 MiB encrypted base on the same Mac with `GOMEMLIMIT=32MiB`. Each
+run used three iterations and allocation profiling.
+
+| Measurement per iteration | Before page and frame reuse | After |
+|---|---:|---:|
+| Throughput | 98.78 MB/s | 184.26 MB/s |
+| Total allocated bytes | 3,300,341,312 | 578,305,930 |
+| Allocation count | 4,203,560 | 1,025,321 |
+
+The optimized process peaked at 33,161,216 resident bytes. Cumulative
+allocation includes memory reused by the garbage collector. The benchmark
+discards output and excludes cluster writes. The Go memory limit is a
+soft target.
+
+```sh
+GOMEMLIMIT=32MiB /usr/bin/time -l zig/zig-out/bin/tenant-stream.test \
+  -test.run '^$' -test.bench '^BenchmarkApplyTenantSnapshotSegment$' \
+  -test.benchtime=3x -test.benchmem -test.memprofile=zig/zig-out/tenant-alloc.pprof
+```
 
 ### Managed directory primaries
 
