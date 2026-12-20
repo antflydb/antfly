@@ -180,8 +180,10 @@ binds the token to the table and credential. An expired key returns HTTP
 Paired agent backups stream the pinned catalog, job projection and command
 history into one private file. The authenticated trailer carries the two
 projection lengths. The writer checks the remaining byte budget at each
-stage and publishes only after sync. Cancellation during WAL replay or
-history export discards the partial file. Readers also accept the earlier
+stage and publishes only after sync. Metadata shutdown signals cancellation
+to the backup worker. WAL replay and history export poll that signal, and a
+final check after file sync prevents publication if cancellation arrived
+during the sync. Readers also accept the earlier
 header-length layouts. Each projection still needs space for its validated
 rows during encoding.
 

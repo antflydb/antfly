@@ -1493,7 +1493,12 @@ pub fn runFromIterator(
 
     var activation: AgentActivation = .{ .server = &server, .backup_path = cli.write_agent_backup_path };
     var activation_tasks: std.Io.Group = .init;
-    defer activation_tasks.cancel(setup_io.io());
+    defer {
+        // WAL replay polls a nonblocking token between records. Task
+        // cancellation alone only reaches the next cancellable I/O call.
+        activation.stopping.store(true, .release);
+        activation_tasks.cancel(setup_io.io());
+    }
     if (server.agent_host) |v| try activation_tasks.concurrent(setup_io.io(), AgentActivation.run, .{ &activation, v });
 
     var metadata_health = HealthSource{
@@ -1589,6 +1594,7 @@ pub fn runFromIterator(
             return supervisor.fail("metadata", "raft-progress", err);
         };
     }
+    activation.stopping.store(true, .release);
     // Keep the Raft driver alive until already-admitted SQL can publish its
     // terminal outcome. The deferred teardown joins the driver afterwards.
     server.server.drainSqlConnections(supervisor.deadline());
@@ -1811,11 +1817,12 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
 const AgentActivation = struct {
     server: *Server,
     backup_path: ?[]const u8,
+    stopping: std.atomic.Value(bool) = .init(false),
     failure: std.atomic.Value(u16) = .init(0),
 
     fn run(self: *@This(), host: *AgentHost) void {
         var last: ?anyerror = null;
-        while (true) {
+        while (!self.stopping.load(.acquire)) {
             host.activate(self.server.server.svc) catch |err| {
                 if (err == error.Canceled) return;
                 if (err == error.AgentPlacementRejected) {
@@ -1854,6 +1861,7 @@ const AgentActivation = struct {
             std.log.info("agent placement verified group={d} local_node={d}", .{ host.profile.group, host.log.config.node });
             break;
         }
+        if (self.stopping.load(.acquire)) return;
         const path = self.backup_path orelse return;
         self.writeBackup(host.genesis.io, path) catch |err| {
             if (err == error.Canceled) return;
@@ -1866,8 +1874,11 @@ const AgentActivation = struct {
         const parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
         defer parent.close(io);
         const limit = @import("agent_backup.zig").max_package_bytes;
+        const request: @import("antfly_local_sources").api_operation.RequestContext = .{
+            .cancellation = .fromAtomic(&self.stopping),
+        };
         while (true) {
-            self.server.writeAgentBackup(parent, std.fs.path.basename(path), limit, .{}) catch |err| switch (err) {
+            self.server.writeAgentBackup(parent, std.fs.path.basename(path), limit, request) catch |err| switch (err) {
                 error.AgentBackupCatalogChanged,
                 error.MetadataLinearizableReadTimeout,
                 error.QuorumUnavailable,

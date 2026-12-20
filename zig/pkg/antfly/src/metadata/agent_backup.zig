@@ -642,6 +642,7 @@ pub fn capture(source: anytype, jobs: anytype, request: RequestContext) !Cut {
     try request.ensureActive();
     const job_pin = try jobs.pinBackup(catalog.grant);
     errdefer job_pin.deinit();
+    try request.ensureActive();
     try source.verifyAgentBackupCatalog(catalog, request);
     return .{ .catalog = catalog, .jobs = job_pin.projection, .job_history = job_pin.history };
 }

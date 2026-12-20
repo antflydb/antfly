@@ -201,6 +201,26 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
             .cancellation = .{ .ptr = &cut, .is_cancelled_fn = CancelDuringReplay.probe, .check_fn = CancelDuringReplay.checkpoint },
         }));
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "canceled", .{}));
+        // Shutdown can race with the final sync. The private file must
+        // disappear and the same pinned cut must remain exportable.
+        const StopOnSync = struct {
+            var stopping: std.atomic.Value(bool) = .init(false);
+            fn sync(userdata: ?*anyopaque, file: std.Io.File) std.Io.File.SyncError!void {
+                try std.testing.io.vtable.fileSync(userdata, file);
+                stopping.store(true, .release);
+            }
+        };
+        StopOnSync.stopping.store(false, .release);
+        var vtable = io.vtable.*;
+        vtable.fileSync = StopOnSync.sync;
+        const stopping_io: std.Io = .{ .userdata = io.userdata, .vtable = &vtable };
+        const stopping: @import("antfly_local_sources").api_operation.RequestContext = .{
+            .cancellation = .fromAtomic(&StopOnSync.stopping),
+        };
+        try std.testing.expectError(error.Canceled, cut.write(alloc, stopping_io, tmp.dir, "shutdown", backup_key, limit, stopping));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "shutdown", .{}));
+        try std.testing.expectError(error.Canceled, servers[0].writeAgentBackup(tmp.dir, "stopped", limit, stopping));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "stopped", .{}));
         try cut.write(alloc, io, tmp.dir, "exact", backup_key, encoded_backup.len, .{});
         try std.testing.expectEqualSlices(u8, encoded_backup, try tmp.dir.readFileAlloc(io, "exact", a, .limited(limit)));
         {
