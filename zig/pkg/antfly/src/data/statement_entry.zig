@@ -315,6 +315,28 @@ pub const Participant = struct {
                 });
             },
         }
+        // Observe successful application on the coordinator shard even
+        // when a later enrichment barrier or lost reply prevents an ACK.
+        // This diagnostic never participates in visibility decisions.
+        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
+            if (ordinal == 0 and self.groups.len > 1) self.traceApplied(table);
+        }
+    }
+
+    fn traceApplied(self: Participant, table: []const u8) void {
+        if (std.c.getenv("ANTFLY_HOURLY_RETIREMENT\x00") == null) return;
+        const event: []const u8 = switch (self.operation) {
+            .begin, .purge => return,
+            .prepare => "prepare",
+            .decision => |decision| if (decision.commit != null) "commit" else "abort",
+            .complete => |ack| if (ack.seal) "seal" else "retire",
+        };
+        var key = std.crypto.hash.Blake3.init(.{});
+        key.update(table);
+        key.update(&self.id);
+        var tag: [16]u8 = undefined;
+        key.final(&tag);
+        std.debug.print("statement_terminal id={s} event={s}\n", .{ std.fmt.bytesToHex(tag, .lower), event });
     }
 };
 
