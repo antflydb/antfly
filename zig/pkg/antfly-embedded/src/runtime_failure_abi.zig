@@ -1115,6 +1115,7 @@ pub const Status = enum(u32) {
     invalid_timeline_position = 1161,
     invalid_timeline_record = 1162,
     invalid_timeline_baseline = 1163,
+    capacity_unavailable = 1164,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

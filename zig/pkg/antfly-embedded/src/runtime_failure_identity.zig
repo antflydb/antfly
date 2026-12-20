@@ -413,6 +413,7 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_timeline_position, .err = error.InvalidTimelinePosition },
     .{ .status = .invalid_timeline_record, .err = error.InvalidTimelineRecord },
     .{ .status = .invalid_timeline_baseline, .err = error.InvalidTimelineBaseline },
+    .{ .status = .capacity_unavailable, .err = error.CapacityUnavailable },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
     .{ .status = .intent_conflict, .err = error.IntentConflict },
@@ -1452,6 +1453,10 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
+    const capacity = failureFromError(error.CapacityUnavailable, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(capacity.status, &capacity, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1164), @backingInt(capacity.status));
+    try std.testing.expectError(error.CapacityUnavailable, statusToError(capacity.status));
     for ([_]anyerror{ error.InvalidDocumentCheckpoint, error.TooManyActiveJobs, error.SqlDatabaseInUse, error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.SequenceAdmissionConflict, error.InvalidTableRetirementManifest, error.ExtensionOwnedObject }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 23);
         try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
