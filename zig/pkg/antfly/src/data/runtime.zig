@@ -41649,6 +41649,9 @@ const RemoteMetadataSource = struct {
             forwarding,
             ctx,
         ) catch |err| {
+            // A lost response can follow a committed write. Fence both
+            // cached snapshots and refreshes begun before this observation.
+            if (@as(anyerror, err) == error.MetadataMutationOutcomeUnknown) self.invalidateCache();
             // The executor proved that no peer observed the child context, so
             // preserve its hop and the single campaign privilege for the next
             // configured endpoint. Every other result crossed the process
@@ -43974,17 +43977,21 @@ const RemoteMetadataSource = struct {
         return result;
     }
 
-    fn remoteDropTableExpected(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, expected_table_id: u64) !void {
-        const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        // A response-less failure may have committed. Retire the cached
-        // pre-mutation view on both success and error so outcome observation
-        // cannot be pinned behind the snapshot TTL.
-        defer self.invalidateCache();
-        try self.withMetadataApiClient(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                try client.dropTableExpected(base_uri, ctx.table_name, ctx.expected_table_id);
+    /// Direct catalog routes do not forward. Give each candidate a private
+    /// client bounded by the remaining budget and preserve the mutation
+    /// driver's stricter failover rules even for replies with a JSON body.
+    fn withDirectTableMutation(self: *RemoteMetadataSource, comptime T: type, comptime callFn: anytype, ctx: anytype) !T {
+        const Adapter = struct {
+            fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, context: @TypeOf(ctx)) !T {
+                var scoped = client.*;
+                scoped.table_mutation_budget = .{
+                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
+                    .io = source.io,
+                };
+                return callFn(source, &scoped, uri, context);
             }
-        }.call, .{ .table_name = table_name, .expected_table_id = expected_table_id });
+        };
+        return self.withMetadataMutationApiClientControlled(T, Adapter.call, ctx, null, .direct);
     }
 
     fn remoteRestoreTable(
@@ -44005,7 +44012,7 @@ const RemoteMetadataSource = struct {
             .manifest = manifest.*,
         }, .{});
         defer alloc.free(body);
-        try self.withMetadataApiClient(void, struct {
+        try self.withDirectTableMutation(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
                 try client.restoreTable(base_uri, ctx.table_name, ctx.body);
             }
@@ -44015,14 +44022,11 @@ const RemoteMetadataSource = struct {
 
     fn remoteUpdateSchema(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) !void {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withMetadataMutationApiClientControlled(void, struct {
-            fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !void {
-                try client.updateSchemaWithBudget(base_uri, ctx.table_name, ctx.schema_json, .{
-                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
-                    .io = source.io,
-                });
+        try self.withDirectTableMutation(void, struct {
+            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
+                try client.updateSchema(base_uri, ctx.table_name, ctx.schema_json);
             }
-        }.call, .{ .table_name = table_name, .schema_json = schema_json }, null, .direct);
+        }.call, .{ .table_name = table_name, .schema_json = schema_json });
         self.invalidateCache();
     }
 
@@ -44042,14 +44046,11 @@ const RemoteMetadataSource = struct {
             body: []const u8,
             expected_version: ?u32,
         };
-        const result = try self.withMetadataMutationApiClientControlled(
+        const result = try self.withDirectTableMutation(
             antfly.public_api.tables.SchemaMutationResult,
             struct {
-                fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: Context) !antfly.public_api.tables.SchemaMutationResult {
-                    var remote = try client.mutateSchemaWithBudget(base_uri, ctx.table_name, ctx.mode, ctx.body, ctx.expected_version, .{
-                        .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
-                        .io = source.io,
-                    });
+                fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: Context) !antfly.public_api.tables.SchemaMutationResult {
+                    var remote = try client.mutateSchema(base_uri, ctx.table_name, ctx.mode, ctx.body, ctx.expected_version);
                     defer remote.deinit(client.alloc);
                     return .{
                         .version = remote.version,
@@ -44064,8 +44065,6 @@ const RemoteMetadataSource = struct {
                 .body = body,
                 .expected_version = expected_version,
             },
-            null,
-            .direct,
         );
         self.invalidateCache();
         return result;
@@ -44099,7 +44098,7 @@ const RemoteMetadataSource = struct {
 
     fn remotePutArtifactEnrichment(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8, enrichment_json: []const u8) !void {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withMetadataApiClient(void, struct {
+        try self.withDirectTableMutation(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
                 try client.putArtifactEnrichment(base_uri, ctx.table_name, ctx.artifact_name, ctx.enrichment_json);
             }
@@ -44109,7 +44108,7 @@ const RemoteMetadataSource = struct {
 
     fn remoteDeleteArtifactEnrichment(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, artifact_name: []const u8) !void {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withMetadataApiClient(void, struct {
+        try self.withDirectTableMutation(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
                 try client.deleteArtifactEnrichment(base_uri, ctx.table_name, ctx.artifact_name);
             }
@@ -44126,7 +44125,7 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const body = try stringifyJsonAlloc(alloc, req);
         defer alloc.free(body);
-        const installed = try self.withMetadataApiClient(antfly.extensions.InstalledExtension, struct {
+        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
                 var parsed = try client.installExtension(base_uri, ctx.extension_name, ctx.body);
                 defer parsed.deinit();
@@ -44146,7 +44145,7 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const body = try stringifyJsonAlloc(alloc, req);
         defer alloc.free(body);
-        const installed = try self.withMetadataApiClient(antfly.extensions.InstalledExtension, struct {
+        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
                 var parsed = try client.updateExtension(base_uri, ctx.extension_name, ctx.body);
                 defer parsed.deinit();
@@ -44166,7 +44165,7 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const body = try stringifyJsonAlloc(alloc, req);
         defer alloc.free(body);
-        try self.withMetadataApiClient(void, struct {
+        try self.withDirectTableMutation(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
                 try client.dropExtension(base_uri, ctx.extension_name, ctx.body);
             }
@@ -44180,7 +44179,7 @@ const RemoteMetadataSource = struct {
         extension_name: []const u8,
     ) !antfly.extensions.InstalledExtension {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const installed = try self.withMetadataApiClient(antfly.extensions.InstalledExtension, struct {
+        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
                 var parsed = try client.enableExtension(base_uri, ctx.extension_name);
                 defer parsed.deinit();
@@ -44197,7 +44196,7 @@ const RemoteMetadataSource = struct {
         extension_name: []const u8,
     ) !antfly.extensions.InstalledExtension {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        const installed = try self.withMetadataApiClient(antfly.extensions.InstalledExtension, struct {
+        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
                 var parsed = try client.disableExtension(base_uri, ctx.extension_name);
                 defer parsed.deinit();
@@ -44217,7 +44216,7 @@ const RemoteMetadataSource = struct {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
         const body = try stringifyJsonAlloc(alloc, req);
         defer alloc.free(body);
-        const installed = try self.withMetadataApiClient(antfly.extensions.InstalledExtension, struct {
+        const installed = try self.withDirectTableMutation(antfly.extensions.InstalledExtension, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !antfly.extensions.InstalledExtension {
                 var parsed = try client.configureExtension(base_uri, ctx.extension_name, ctx.body);
                 defer parsed.deinit();
@@ -44242,7 +44241,7 @@ const RemoteMetadataSource = struct {
             .extension_dependencies = dependencies,
         });
         defer alloc.free(body);
-        try self.withMetadataApiClient(void, struct {
+        try self.withDirectTableMutation(void, struct {
             fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: []const u8) !void {
                 try client.restoreExtensions(base_uri, ctx);
             }
@@ -67089,7 +67088,15 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), source.metadataApiIndexForAttempt(2));
 
             source.cached_head = .{ .metadata_group_id = 9, .metadata_epoch = 17 };
-            source.invalidateCache();
+            const LostReply = struct {
+                fn call(_: *RemoteMetadataSource, _: *antfly.metadata_http_client.MetadataHttpClient, _: []const u8, _: antfly.public_api.raft_mutation_forwarding.Context, _: void) anyerror!void {
+                    return error.MetadataMutationOutcomeUnknown;
+                }
+            };
+            var client = source.metadataClient(std.testing.allocator);
+            var driver = antfly.public_api.raft_mutation_forwarding.AbsoluteDriver.init(source.awakeNs() +| std.time.ns_per_s);
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, source.deliverMetadataMutation(void, LostReply.call, &client, 2, &driver, .direct, {}));
+            try std.testing.expect(source.cached_head == null);
             try std.testing.expectEqual(@as(u64, 1), source.snapshot_fence_generation);
             try std.testing.expectEqual(@as(usize, 2), source.metadataApiIndexForAttempt(0));
             try std.testing.expect(source.statusSource().vtable.linearizable_snapshot != null);

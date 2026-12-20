@@ -129,6 +129,9 @@ pub const MetadataHttpClient = struct {
     internal_service: ?internal_service_auth.Config = null,
     setting_authority_secret: ?[]const u8 = null,
     setting_authority_issuer: ?[]const u8 = null,
+    /// Scoped to one direct delivery. Discovery and all candidate voters
+    /// share the routing layer's absolute deadline.
+    table_mutation_budget: ?RequestBudget = null,
 
     pub fn withSettingAuthority(self: *MetadataHttpClient, secret: ?[]const u8, issuer: ?[]const u8) *MetadataHttpClient {
         self.setting_authority_secret = secret;
@@ -1131,7 +1134,7 @@ pub const MetadataHttpClient = struct {
         base_uri: []const u8,
         body: []const u8,
     ) !void {
-        try self.requestWithBody(base_uri, .POST, routes.Routes.internal_extension_restore, body, error.InvalidExtensionRestoreRequest, null, null);
+        try self.requestLifecycleMutation(void, base_uri, .POST, routes.Routes.internal_extension_restore, body, error.InvalidExtensionRestoreRequest, null, null);
     }
 
     pub fn installExtension(
@@ -1142,7 +1145,7 @@ pub const MetadataHttpClient = struct {
     ) !std.json.Parsed(extension_domain.InstalledExtension) {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}", .{ routes.Routes.internal_extensions_prefix, name });
         defer self.alloc.free(path);
-        return try self.requestJsonWithBody(extension_domain.InstalledExtension, base_uri, .POST, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
+        return try self.requestLifecycleMutation(extension_domain.InstalledExtension, base_uri, .POST, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
     }
 
     pub fn updateExtension(
@@ -1153,7 +1156,7 @@ pub const MetadataHttpClient = struct {
     ) !std.json.Parsed(extension_domain.InstalledExtension) {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ routes.Routes.internal_extensions_prefix, name, routes.Routes.internal_extension_update_suffix });
         defer self.alloc.free(path);
-        return try self.requestJsonWithBody(extension_domain.InstalledExtension, base_uri, .POST, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
+        return try self.requestLifecycleMutation(extension_domain.InstalledExtension, base_uri, .POST, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
     }
 
     pub fn dropExtension(
@@ -1164,7 +1167,7 @@ pub const MetadataHttpClient = struct {
     ) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ routes.Routes.internal_extensions_prefix, name, routes.Routes.internal_extension_drop_suffix });
         defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .POST, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
+        try self.requestLifecycleMutation(void, base_uri, .POST, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
     }
 
     pub fn enableExtension(
@@ -1174,7 +1177,7 @@ pub const MetadataHttpClient = struct {
     ) !std.json.Parsed(extension_domain.InstalledExtension) {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ routes.Routes.internal_extensions_prefix, name, routes.Routes.internal_extension_enable_suffix });
         defer self.alloc.free(path);
-        return try self.requestJsonWithBody(extension_domain.InstalledExtension, base_uri, .POST, path, "{}", error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
+        return try self.requestLifecycleMutation(extension_domain.InstalledExtension, base_uri, .POST, path, "{}", error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
     }
 
     pub fn disableExtension(
@@ -1184,7 +1187,7 @@ pub const MetadataHttpClient = struct {
     ) !std.json.Parsed(extension_domain.InstalledExtension) {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ routes.Routes.internal_extensions_prefix, name, routes.Routes.internal_extension_disable_suffix });
         defer self.alloc.free(path);
-        return try self.requestJsonWithBody(extension_domain.InstalledExtension, base_uri, .POST, path, "{}", error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
+        return try self.requestLifecycleMutation(extension_domain.InstalledExtension, base_uri, .POST, path, "{}", error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
     }
 
     pub fn configureExtension(
@@ -1195,7 +1198,7 @@ pub const MetadataHttpClient = struct {
     ) !std.json.Parsed(extension_domain.InstalledExtension) {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ routes.Routes.internal_extensions_prefix, name, routes.Routes.internal_extension_config_suffix });
         defer self.alloc.free(path);
-        return try self.requestJsonWithBody(extension_domain.InstalledExtension, base_uri, .PUT, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
+        return try self.requestLifecycleMutation(extension_domain.InstalledExtension, base_uri, .PUT, path, body, error.InvalidExtensionLifecycleRequest, error.ExtensionNotInstalled, error.ExtensionAlreadyInstalled);
     }
 
     pub fn createTable(
@@ -2126,30 +2129,13 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         schema_json: []const u8,
     ) !void {
-        return self.updateSchemaWithBudget(base_uri, table_name, schema_json, null);
-    }
-
-    pub fn updateSchemaWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, schema_json: []const u8, budget: ?RequestBudget) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
             routes.Routes.internal_table_schema_suffix,
         });
         defer self.alloc.free(path);
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
-        var response = try self.executeTableMutationOnce(.{
-            .method = .PUT,
-            .uri = uri,
-            .body = schema_json,
-            .content_type = "application/json",
-            .timeout_ms = default_request_timeout_ms,
-        }, budget);
-        defer response.deinit(self.alloc);
-        mapResponseStatus(response, error.InvalidSchemaUpdateRequest, error.TableNotFound, error.TableTransitionActive) catch |err| switch (err) {
-            error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        try self.requestLifecycleMutation(void, base_uri, .PUT, path, schema_json, error.InvalidSchemaUpdateRequest, error.TableNotFound, error.TableTransitionActive);
     }
 
     pub fn mutateSchema(
@@ -2159,18 +2145,6 @@ pub const MetadataHttpClient = struct {
         mode: tables_api.SchemaMutationMode,
         body: []const u8,
         expected_version: ?u32,
-    ) !tables_api.SchemaMutationResult {
-        return self.mutateSchemaWithBudget(base_uri, table_name, mode, body, expected_version, null);
-    }
-
-    pub fn mutateSchemaWithBudget(
-        self: *MetadataHttpClient,
-        base_uri: []const u8,
-        table_name: []const u8,
-        mode: tables_api.SchemaMutationMode,
-        body: []const u8,
-        expected_version: ?u32,
-        budget: ?RequestBudget,
     ) !tables_api.SchemaMutationResult {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
@@ -2204,7 +2178,7 @@ pub const MetadataHttpClient = struct {
             .body = body,
             .content_type = if (mode == .merge_patch) "application/merge-patch+json" else "application/json",
             .timeout_ms = default_request_timeout_ms,
-        }, budget);
+        }, self.table_mutation_budget);
         defer resp.deinit(self.alloc);
         if (resp.status == 409 and
             responseHasHeaderValueAnyStatus(resp, routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed) and
@@ -2399,13 +2373,13 @@ pub const MetadataHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
-        var resp = try self.executeWithRetry(.{
+        var resp = try self.executeTableMutationOnce(.{
             .method = .POST,
             .uri = uri,
             .body = body,
             .content_type = "application/json",
             .timeout_ms = default_request_timeout_ms,
-        });
+        }, self.table_mutation_budget);
         defer resp.deinit(self.alloc);
         if (resp.status == 409) {
             if (responseHeader(resp, routes.Routes.table_mutation_error_header)) |value| {
@@ -2416,7 +2390,10 @@ pub const MetadataHttpClient = struct {
             }
             return error.MetadataMutationOutcomeUnknown;
         }
-        try mapResponseStatus(resp, error.InvalidBackupRequest, null, null);
+        mapResponseStatus(resp, error.InvalidBackupRequest, null, null) catch |err| switch (err) {
+            error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
     }
 
     pub fn createIndex(
@@ -2479,6 +2456,22 @@ pub const MetadataHttpClient = struct {
     }
 
     fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror, budget: ?RequestBudget) !void {
+        var scoped = self.*;
+        scoped.table_mutation_budget = budget;
+        try scoped.requestLifecycleMutation(void, base_uri, method, path, body, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive);
+    }
+
+    fn requestLifecycleMutation(
+        self: *MetadataHttpClient,
+        comptime T: type,
+        base_uri: []const u8,
+        method: http_common.Method,
+        path: []const u8,
+        body: ?[]const u8,
+        bad_request: ?anyerror,
+        not_found_err: ?anyerror,
+        conflict: ?anyerror,
+    ) !(if (T == void) void else std.json.Parsed(T)) {
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
         var response = try self.executeTableMutationOnce(.{
@@ -2487,12 +2480,13 @@ pub const MetadataHttpClient = struct {
             .body = body orelse "",
             .content_type = if (body != null) "application/json" else null,
             .timeout_ms = default_request_timeout_ms,
-        }, budget);
+        }, self.table_mutation_budget);
         defer response.deinit(self.alloc);
-        mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
+        mapResponseStatus(response, bad_request, not_found_err, conflict) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
             else => return err,
         };
+        if (T != void) return parseJson(T, self.alloc, response.body) catch return error.MetadataMutationOutcomeUnknown;
     }
 
     pub fn putArtifactEnrichment(
@@ -2513,7 +2507,7 @@ pub const MetadataHttpClient = struct {
             escaped_enrichment_name,
         });
         defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .PUT, path, enrichment_json, error.InvalidExtensionEnrichment, error.TableNotFound, error.TableTransitionActive);
+        try self.requestLifecycleMutation(void, base_uri, .PUT, path, enrichment_json, error.InvalidExtensionEnrichment, error.TableNotFound, error.TableTransitionActive);
     }
 
     pub fn deleteArtifactEnrichment(
@@ -2533,7 +2527,7 @@ pub const MetadataHttpClient = struct {
             escaped_enrichment_name,
         });
         defer self.alloc.free(path);
-        try self.requestNoBody(base_uri, .DELETE, path, error.EnrichmentNotFound, error.InvalidExtensionEnrichment, error.TableTransitionActive);
+        try self.requestLifecycleMutation(void, base_uri, .DELETE, path, null, error.InvalidExtensionEnrichment, error.EnrichmentNotFound, error.TableTransitionActive);
     }
 
     pub fn requestTableSplit(
@@ -3643,6 +3637,43 @@ fn consumerTests() type {
             executor = .{};
             try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessFencedCatalog(struct {}, uri, endpoint, 4096, true, null, .{}, .{}));
             try std.testing.expectEqual(@as(usize, 1), executor.calls);
+        }
+
+        test "metadata http client never replays ambiguous lifecycle writes" {
+            const Executor = struct {
+                calls: usize = 0,
+                malformed: bool = false,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(req.delivery_tracker != null);
+                    self.calls += 1;
+                    if (!self.malformed) return error.ConnectionResetByPeer;
+                    return .{
+                        .status = 200,
+                        .content_type = try alloc.dupe(u8, "application/json"),
+                        .body = try alloc.dupe(u8, "{"),
+                    };
+                }
+            };
+            var executor = Executor{};
+            var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+            const uri = "http://metadata.test";
+            const unknown = error.MetadataMutationOutcomeUnknown;
+            try std.testing.expectError(unknown, client.putArtifactEnrichment(uri, "docs", "chunks", "{}"));
+            try std.testing.expectError(unknown, client.deleteArtifactEnrichment(uri, "docs", "chunks"));
+            try std.testing.expectError(unknown, client.restoreTable(uri, "docs", "{}"));
+            try std.testing.expectError(unknown, client.restoreExtensions(uri, "{}"));
+            try std.testing.expectError(unknown, client.dropExtension(uri, "test", "{}"));
+            try std.testing.expectError(unknown, client.installExtension(uri, "test", "{}"));
+            try std.testing.expectError(unknown, client.updateExtension(uri, "test", "{}"));
+            try std.testing.expectError(unknown, client.configureExtension(uri, "test", "{}"));
+            try std.testing.expectError(unknown, client.enableExtension(uri, "test"));
+            try std.testing.expectError(unknown, client.disableExtension(uri, "test"));
+            try std.testing.expectEqual(@as(usize, 10), executor.calls);
+            executor.malformed = true;
+            try std.testing.expectError(unknown, client.installExtension(uri, "test", "{}"));
+            try std.testing.expectEqual(@as(usize, 11), executor.calls);
         }
 
         test "metadata http client does not replay schema mutations after ambiguous transport failures" {
