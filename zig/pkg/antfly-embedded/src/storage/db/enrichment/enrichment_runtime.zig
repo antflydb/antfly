@@ -24778,7 +24778,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             var route = recoveryRoute(config, unit.*) orelse continue;
             const denials = if (budgeted_allocator) |*budgeted| budgeted.denialGeneration() else 0;
             var calls: u8 = 0;
-            const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (unit.page_bbox == null or (unit.page_rotation orelse 0) != 0) .unsupported_geometry else if (!document_extraction_mod.hasMeaningfulOcrContent(unit.text)) .missing_reference else outcome: {
+            const outcome: RegionRecoveryOutcome = if (!config.pinned_ocr_reader) .unpinned_reader else if (unit.page_bbox == null or (unit.page_rotation orelse 0) != 0) .unsupported_geometry else if (needsRecoveryReference(route, unit.*)) .missing_reference else outcome: {
                 break :outcome recoverTruncatedPdfPage(runtime, alloc, working_alloc, producer, coordinator, config, batch_policy, source_bytes, source_fingerprint, source_content_type, unit, limit, &calls, &route) catch |err| {
                     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
                     const cause = if (err == error.OutOfMemory) cause: {
@@ -24904,6 +24904,12 @@ test "PDF evidence resume limits alternate timeouts to identical pages and model
     try std.testing.expect(!canResumeRecovery(c, old, old, digest));
 }
 
+// Only detector crops can produce review-only candidates without any
+// literal reference. They never replace page text or clear partial status.
+fn needsRecoveryReference(route: @FieldType(document_extraction_mod.Recovery, "route"), unit: document_extraction_mod.Unit) bool {
+    return route != .detected and !document_extraction_mod.hasMeaningfulOcrContent(unit.text);
+}
+
 fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extraction_mod.Unit) ?@FieldType(document_extraction_mod.Recovery, "route") {
     if ((config.max_ocr_recovery_regions orelse 0) == 0 or unit.ocr_recovery != null) return null;
     if (std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) {
@@ -24919,11 +24925,13 @@ fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extracti
     if (@hasField(document_extraction_mod.Config, "ocr_recovery_generator_json") and config.ocr_recovery_generator_json.len != 0) return null;
     const quality = document_extraction_mod.pageQuality(unit);
     if (quality.status != .needs_review or quality.partial_review) return null;
-    // A crop must not discard the only copy of a quarantined description.
-    if (document_extraction_mod.hasReviewCrop(unit) or std.mem.indexOf(u8, unit.ocr_output_quality orelse "", "\"generated_figure\":true") != null) return null;
-    if (quality.retryReason(unit) == .uncovered_text_regions and document_extraction_mod.hasMissingContactLabels(unit) and unit.page_number != null and std.mem.eql(u8, unit.extraction_status orelse "", "completed") and unit.text_regions.len == 0 and unit.text_blocks.len == 0) return .contact_sheet;
-    if (quality.retryReason(unit) == .identifier_disagreement) return null;
+    if (quality.retryReason(unit) == .identifier_disagreement or document_extraction_mod.hasReviewCrop(unit)) return null;
+    // A located omission is additive. Retain both the original projection
+    // and the description, even when the projection has no literal text.
     if (document_extraction_mod.hasUncoveredDetection(unit)) return .detected;
+    // Other recovery routes can replace the only quarantined description.
+    if (std.mem.indexOf(u8, unit.ocr_output_quality orelse "", "\"generated_figure\":true") != null) return null;
+    if (quality.retryReason(unit) == .uncovered_text_regions and document_extraction_mod.hasMissingContactLabels(unit) and unit.page_number != null and std.mem.eql(u8, unit.extraction_status orelse "", "completed") and unit.text_regions.len == 0 and unit.text_blocks.len == 0) return .contact_sheet;
     if (document_extraction_mod.footerIdentifier(unit.text) or quality.retryReason(unit) == .identifier_unverified) return .photo;
     return null;
 }
@@ -59360,6 +59368,55 @@ test "content aware OCR visual descriptions only publish visual bodies and map t
     }
 }
 
+test "content aware OCR contact sheets retain distinct boxes and enforce aggregate limits atomically" {
+    const a = std.testing.allocator;
+    const visual = @import("visual_descriptions.zig");
+    const fixture = document_extraction_mod.Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("visual_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100 };
+    for ([_]usize{ 9, 16, visual.max_visual_regions, visual.max_visual_regions + 1, 17 }, 0..) |count, k| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(a);
+        var long: [1024]u8 = @splat('a');
+        const body: []const u8 = if (k == 4) &long else "Photo of a box";
+        for (0..count) |j| {
+            const x = j % 10 * 100;
+            const y = j / 10 * 100;
+            try text.print(a, "![image]({d},{d},{d},{d}) {s}\n", .{ x, y, x + 90, y + 90, body });
+        }
+        try text.appendSlice(a, "![image](0,0,90,90) Photo of a box\n![caption](0,900,1000,999) Printed caption");
+        var unit = try cloneDocumentExtractionUnit(a, fixture);
+        defer unit.deinit(a);
+        const result = applyRuntimeGeneratedUnitText(a, a, &unit, try a.dupe(u8, text.items), "ocr_text", "completed", .ocr, .plain_or_generator_object, .{}, visual.prompt);
+        if (k >= 3) {
+            try std.testing.expectError(error.InvalidVisualDescription, result);
+            try std.testing.expectEqual(0, unit.text.len);
+            try std.testing.expectEqual(0, unit.text_regions.len);
+        } else {
+            try result;
+            try std.testing.expectEqual(count, unit.text_regions.len);
+            for (unit.text_regions) |region| try std.testing.expectEqualStrings(body, unit.text[region.span[0]..region.span[1]]);
+        }
+    }
+}
+
+test "content aware OCR contact sheet replay from local grounding fixtures" {
+    const a = std.testing.allocator;
+    const visual = @import("visual_descriptions.zig");
+    const fixture = document_extraction_mod.Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("visual_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100 };
+    const path = platform.env.getenv("ANTFLY_TEST_GROUNDED_SHEETS") orelse return error.SkipZigTest;
+    const input = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(4 * 1024 * 1024));
+    defer a.free(input);
+    const Row = struct { text: []const u8, expected_regions: usize };
+    var parsed = try std.json.parseFromSlice([]const Row, a, input, .{});
+    defer parsed.deinit();
+    for (parsed.value) |item| {
+        var unit = try cloneDocumentExtractionUnit(a, fixture);
+        defer unit.deinit(a);
+        try applyRuntimeGeneratedUnitText(a, a, &unit, try a.dupe(u8, item.text), "ocr_text", "completed", .ocr, .plain_or_generator_object, .{}, visual.prompt);
+        try std.testing.expectEqual(item.expected_regions, unit.text_regions.len);
+        try std.testing.expectEqualStrings(if (item.expected_regions == 0) "visual_abstained" else "visual_description", unit.method);
+    }
+}
+
 test "content aware OCR visual descriptions discard prefixed and boxed abstentions" {
     const a = std.testing.allocator;
     const visual = @import("visual_descriptions.zig");
@@ -59489,6 +59546,33 @@ test "content aware OCR crops PNG under the original wire cap and rejects ambigu
     const decoded = try antfly_image.decodeStillRgbaLimited(a, encoded.?, .inference_default);
     defer a.free(decoded.rgba);
     try std.testing.expectEqual(@as(u32, 192), decoded.width);
+}
+
+test "content aware OCR locates omitted lettering in a generated figure without a literal reference" {
+    const a = std.testing.allocator;
+    const config = document_extraction_mod.Config{ .ocr_recovery_model = "example/alternate", .max_ocr_recovery_regions = 1 };
+    var unit = document_extraction_mod.Unit{
+        .unit_id = @constCast("page:1"),
+        .unit_type = @constCast("page"),
+        .method = @constCast("pdf_text"),
+        .text = &.{},
+        .page_number = 1,
+        .ocr_attempted = true,
+        .extraction_status = @constCast("completed_no_text"),
+        .ocr_output_quality = @constCast("{\"generated_figure\":true}"),
+    };
+    try std.testing.expect(recoveryRoute(config, unit) == null);
+    try grounded_page.save(a, &unit, .{ .width = 500, .height = 400, .detector = "example/det", .missing = &.{.{ 50, 80, 100, 105 }} });
+    defer a.free(unit.grounded_page_json.?);
+    const route = recoveryRoute(config, unit) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(route == .detected and !needsRecoveryReference(route, unit));
+    try std.testing.expect(needsRecoveryReference(.photo, unit) and needsRecoveryReference(.regions, unit));
+    const crops = (try grounded_page.plan(a, unit, 500, 400, 1)).?;
+    try grounded_page.addReview(a, a, &unit, crops.boxes[0].rasterBbox(), "OPEN", "example/alternate");
+    try std.testing.expect(unit.text.len == 0 and document_extraction_mod.pageTasks(unit).?.ocr == .partial);
+    try std.testing.expect(std.mem.indexOf(u8, unit.grounded_page_json.?, "OPEN") != null);
+    unit.ocr_output_quality = @constCast("{\"native_stamp_conflict\":true}");
+    try std.testing.expect(recoveryRoute(config, unit) == null);
 }
 
 test "content aware OCR invokes a separate detector and retains generated evidence" {

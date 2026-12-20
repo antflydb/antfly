@@ -667,6 +667,18 @@ pub const Conv1dAttrs = struct {
     padding: u32,
 };
 
+pub const HardActivationAttrs = struct {
+    swish: bool,
+    alpha: f32 = 1,
+    beta: f32 = 3,
+    // The affine HardSigmoid and ONNX HardSwish have distinct rounding.
+    product: enum { none, gate_first, gate_last } = .none,
+    before: ?Affine = null,
+    after: ?Affine = null,
+
+    pub const Affine = struct { scale: f32, offset: f32, scale_first: bool, offset_first: bool };
+};
+
 pub const Conv2dAttrs = struct {
     batch: u32,
     in_channels: u32,
@@ -901,7 +913,7 @@ pub const OpCode = union(enum) {
     /// Output is weighted_cotangent - probability * row_sum(weighted_cotangent).
     fused_softmax_backward: SoftmaxAttrs,
 
-    fused_hard_activation: struct { swish: bool, alpha: f32 = 1, beta: f32 = 3 },
+    fused_hard_activation: HardActivationAttrs,
 
     pub fn isFused(self: OpCode) bool {
         return switch (self) {

@@ -218,3 +218,54 @@ Use the existing endpoint resolver for each database component. An explicit URL 
 For a managed deployment, prefer a shared CPU reader pool for text detectors and GPU reader pools for grounding and recovery. Let users supply model IDs without URLs. Antfly enrichment submits separate operations so each request has a single destination and an independent admission and usage record. The proxy chooses a compatible replica and enforces credentials, quotas and capacity. It must preserve detection regions and grounding output. It has no document state and cannot decide when OCR is complete.
 
 Before enabling this configuration, publish pinned detector artifacts, advertise the supported task and route each model on both read and write paths. Account for image detection independently of generated tokens. Track queue and execution time, bytes transferred, utilization and cold starts by model. Compare total time including uploads against an isolated sidecar before changing topology. A standalone composed request requires a serving runtime that can resolve and admit both models. A proxy that only authorizes the primary model must reject unsupported composition until it can enforce both models' permissions and account for both stages. Do not silently drop detector options or forward a second model across unrelated trust boundaries.
+
+### Native CPU execution for document readers
+
+Keep preprocessing, graph execution and heatmap decoding separately measurable. The imported ONNX path uses the same convolution, activation and reduction operations as other native models. No operator inspects a checkpoint name. The shared graph interpreter keeps short-lived shape metadata on the stack and falls back to the allocator for larger values.
+
+For ungrouped spatial convolutions, lower complete output-row bands. Aim for 4 MiB of columns, allowing one larger scanline where necessary. Preserve the existing limit on supported geometry. Keep the full reduction dimension within each matrix product. BLAS writes into the original output stride. Portable GEMM uses a contiguous output band before scattering. Pointwise convolution still consumes the original planes directly. This bounds scratch independently of page height. It does not bound the size of the output itself.
+
+Independent planes, rows and activation chunks share the deployed CPU budget. Respect `ANTFLY_INFERENCE_CPU_THREADS` on Linux and macOS. Respect process affinity and cgroup limits on Linux. Use the existing worker lifecycle and join outstanding work before returning an error. A model with a cheap detection stage can still spend most of its time preparing the image or waiting for capacity.
+
+A native backend can temporarily reuse free blocks from a process allocator while a graph is running. Match both length and alignment. Bypass custom, quota and observing allocators. Each outstanding allocation retains its owner, including tensors that outlive the last session. Concurrent graph runs share at most 48 cached blocks and 32 MiB of **free** memory per shared backend. Cache contention falls back to the backing allocator. The last run drains the cache. Keep live tensor bytes and free workspace bytes separate when sizing the service.
+
+### CPU activation fusion
+
+Match a gate product only when it multiplies the very same input that produced the gate. A pooled channel gate has a different input and must remain separate. Preserve the supplied HardSigmoid coefficients, operand order, clipping and intermediate F32 roundings. Apply immutable scalar scale and offset pairs adjacent to the product in the same loop when no other forward consumer needs those intermediates. Count graph outputs as uses. A live branch, channel vector, trainable scale or conversion prevents folding that stage. Keep ONNX HardSwish on its original division path.
+
+Both the graph interpreter and the native partition executor use the same exact GELU operation. Only the last consumer of a unique writable dense tensor can reuse it. Borrowed inputs, weights, aliases and mapped tensors retain independent output storage. Compute the erf form for exact GELU. Substituting tanh changes the detector heatmap.
+
+On macOS 15 or later, eligible large convolutions split lowering and BLAS together by output band. Each worker saves and restores its own BLAS threading mode. Keep the full reduction on one worker and restore settings before returning the worker to the caller. Smaller convolutions keep their normal matrix dispatch.
+
+Further candidates include post-reduction channel offsets, ReLU and exact GELU on single-consumer convolution outputs. For an ONNX Add after Conv, perform the addition after summation. Moving it into the initial bias can change rounding. Validate shared branches, odd tails, retained outputs and dynamic shapes against the unfused graph before enabling each pattern.
+
+In the v5 mobile graph the new gate fusion reduced standalone multiplies from 40 to 16 and separate scalar affine operations from 52 to 4. The 34 hard activations remained. Each v6 graph has 13 different-input gates that cannot use the self-product rule. Never infer the gate identity from the output shape. A four-thread alternating trial on the maintenance branch measured 31.76 → 26.26 ms for mobile, 18.59 → 18.63 ms for tiny and 38.53 → 37.98 ms for small when adding the adjacent scalar stages and using the shared GELU path. The host had competing builds. Treat the v6 differences as noise.
+
+### CPU schedule experiments
+
+The following paired trials used the same local Apple M4 Max under varying background load. Compare only within each trial. Values give warm median milliseconds in v5 mobile, v6 tiny and v6 small order.
+
+| Change | Before | After | Decision |
+|---|---|---|---|
+| Reuse freed workspace blocks with the SMP allocator | 52.26, 29.53, 52.08 | 46.06, 26.77, 47.64 | Keep bounded reuse |
+| Split spatial bands across four workers | 16.32, 11.00, 21.26 | 14.61, 10.17, 19.14 | Keep on supported BLAS |
+| Joinable shared helpers with bounded spinning on macOS | 15.90, 11.08, 20.88 | 19.05, 13.03, 27.50 | Reject |
+
+A separate Darwin dispatch experiment improved tiny from 19.24 to 16.94 ms but regressed small from 31.27 to 36.79 ms. Retain the existing caller-owned scheduler on macOS. Repeat on the deployment CPU before drawing conclusions about hosted throughput.
+
+See the [CPU qualification procedure](../pdf/content-aware-ocr.md#cpu-qualification) for the reference inputs and speed gate.
+
+### Warm detector graph measurements
+
+Apple M4 Max, native CPU, stripped Zig 0.17.0 ReleaseFast, Metal disabled, ORT 1.32.0 CPU execution provider. Each cell is a median over 26 measured samples in the alternating run described above. Other compilations were active on this host. Input SHA-256 was `d428a5e48b9185f5bd8a65c2943b122107fed276b3d8cc2968f358cb2ece9faa`. The comparator checks the weights against the export pins in `scripts/bench/paddle_reference.py`.
+
+| Export | Threads | Native ms | ORT ms | Maximum absolute error |
+|---|---:|---:|---:|---:|
+| v5-mobile | 1 | 20.67 | 30.85 | 1.9e-05 |
+| v6-tiny | 1 | 16.57 | 20.84 | 4.37e-05 |
+| v6-small | 1 | 32.85 | 42.53 | 2.95e-05 |
+| v5-mobile | 4 | 13.60 | 11.37 | 1.79e-05 |
+| v6-tiny | 4 | 10.88 | 7.60 | 4.37e-05 |
+| v6-small | 4 | 19.61 | 14.92 | 2.95e-05 |
+
+No pixel crossed a detection threshold. All single-thread cells met the speed target. The four-thread comparison failed the performance gate. Repeat on an idle deployment-class host before sizing a pool. Graph timing alone cannot establish request latency or text recall.

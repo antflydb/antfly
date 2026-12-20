@@ -487,24 +487,123 @@ const PairFusionResult = struct {
     num_rewrites: u32,
 };
 
+// Only fold immutable scalar literals. In particular, never read a trainable
+// parameter, assume a channel bias is scalar or bypass a dtype conversion.
+fn gateScalar(graph: *const Graph, id: NodeId, shape: Shape) ?f32 {
+    if (id >= graph.nodeCount()) return null;
+    var source = graph.node(id);
+    if (source.op == .broadcast_in_dim and source.num_inputs == 1 and shapesEqual(source.output_shape, shape)) {
+        if (source.inputs[0] >= id) return null;
+        source = graph.node(source.inputs[0]);
+    }
+    if (source.op != .constant or source.output_shape.dtype != .f32 or source.output_shape.rank() > shape.rank() or !isScalarLikeShape(source.output_shape)) return null;
+    const literal = source.op.constant;
+    if (literal.data_len != 1) return null;
+    const value = graph.constantDataAs(f32, literal.data_offset, 1)[0];
+    return if (std.math.isFinite(value)) value else null;
+}
+
+const GateAffine = struct {
+    input: NodeId,
+    attrs: node_mod.HardActivationAttrs.Affine,
+};
+
+fn gateAffine(graph: *const Graph, id: NodeId, shape: Shape, counts: []const u32) ?GateAffine {
+    if (id >= counts.len or shape.dtype != .f32) return null;
+    const add = graph.node(id);
+    if (add.op != .add or add.num_inputs != 2 or !shapesEqual(add.output_shape, shape)) return null;
+    for (0..2) |plus| {
+        const mul_id = add.inputs[1 - plus];
+        if (mul_id >= id or counts[mul_id] != 1) continue;
+        const mul = graph.node(mul_id);
+        if (mul.op != .mul or mul.num_inputs != 2 or !shapesEqual(mul.output_shape, shape)) continue;
+        const offset = gateScalar(graph, add.inputs[plus], shape) orelse continue;
+        for (0..2) |times| {
+            const x = mul.inputs[1 - times];
+            if (x >= mul_id or !shapesEqual(graph.node(x).output_shape, shape)) continue;
+            const scale = gateScalar(graph, mul.inputs[times], shape) orelse continue;
+            return .{ .input = x, .attrs = .{ .scale = scale, .offset = offset, .scale_first = times == 0, .offset_first = plus == 0 } };
+        }
+    }
+    return null;
+}
+
+fn gateWithOutputAffine(graph: *const Graph, id: NodeId, shape: Shape, counts: []const u32) ?Node {
+    const output = gateAffine(graph, id, shape, counts) orelse return null;
+    if (counts[output.input] != 1) return null;
+    const product = graph.node(output.input);
+    if (product.op != .mul or product.num_inputs != 2) return null;
+    const a = product.inputs[0];
+    const b = product.inputs[1];
+    var result = selfGate(graph, a, b, shape, counts, true) orelse selfGate(graph, b, a, shape, counts, false) orelse return null;
+    result.op.fused_hard_activation.after = output.attrs;
+    return result;
+}
+
+// Only collapse a gate that consumes the exact other operand. Channel
+// gates from a pooled branch can have identical shapes but different values.
+// Keep the affine clip and multiplication order, including custom alpha/beta.
+fn selfGate(graph: *const Graph, gate: NodeId, x: NodeId, shape: Shape, counts: []const u32, first: bool) ?Node {
+    if (gate >= counts.len or x >= counts.len or counts[gate] != 1 or shape.dtype != .f32) return null;
+    const node = graph.node(gate);
+    if (node.op != .fused_hard_activation or node.num_inputs != 1 or node.inputs[0] != x or !shapesEqual(node.output_shape, shape) or !shapesEqual(graph.node(x).output_shape, shape)) return null;
+    var attrs = node.op.fused_hard_activation;
+    if (attrs.swish or attrs.product != .none or attrs.before != null or attrs.after != null) return null;
+    attrs.product = if (first) .gate_first else .gate_last;
+    var input = x;
+    // x has two uses in the product, one direct and one through the gate.
+    if (counts[x] == 2) if (gateAffine(graph, x, shape, counts)) |prior| {
+        attrs.before = prior.attrs;
+        input = prior.input;
+    };
+    return .{ .op = .{ .fused_hard_activation = attrs }, .output_shape = shape, .inputs = .{ input, null_node, null_node, null_node }, .num_inputs = 1 };
+}
+
 fn fuseAddMulScalar(allocator: std.mem.Allocator, work: *Graph, reachable: []const bool) !PairFusionResult {
     var redirects = std.ArrayListUnmanaged(Redirect).empty;
     errdefer redirects.deinit(allocator);
     var num_rewrites: u32 = 0;
 
     const count = work.nodeCount();
-    const consumer_counts = try computeInputConsumerCounts(allocator, work);
+    // Count forward uses only. The decomposed HardSigmoid kept for
+    // differentiation reads x again but is unreachable during inference.
+    const consumer_counts = try allocator.alloc(u32, count);
     defer allocator.free(consumer_counts);
+    @memset(consumer_counts, 0);
+    for (reachable, 0..) |live, index| {
+        if (!live) continue;
+        for (work.node(@intCast(index)).getInputs()) |input| {
+            if (input < count) consumer_counts[input] += 1;
+        }
+    }
+    for (work.outputs.items) |output| if (output < count) {
+        consumer_counts[output] += 1;
+    };
 
     for (0..count) |i| {
         if (i >= reachable.len or !reachable[i]) continue;
         const mul_id: NodeId = @intCast(i);
         const n = work.node(mul_id);
+        if (n.op == .add) if (gateWithOutputAffine(work, mul_id, n.output_shape, consumer_counts)) |gate| {
+            const gate_id = try work.addNode(gate);
+            try redirects.append(allocator, .{ .from = mul_id, .to = gate_id });
+            num_rewrites += 1;
+            continue;
+        };
         if (!isMulLike(n.op)) continue;
 
         const lhs = n.inputs[0];
         const rhs = n.inputs[1];
         if (lhs == null_node or rhs == null_node) continue;
+
+        if (isMulLike(n.op) and n.num_inputs == 2) {
+            if (selfGate(work, lhs, rhs, n.output_shape, consumer_counts, true) orelse selfGate(work, rhs, lhs, n.output_shape, consumer_counts, false)) |product| {
+                const product_id = try work.addNode(product);
+                try redirects.append(allocator, .{ .from = mul_id, .to = product_id });
+                num_rewrites += 1;
+                continue;
+            }
+        }
 
         const matched = matchAddMulScalar(work, lhs, rhs, consumer_counts) orelse
             matchAddMulScalar(work, rhs, lhs, consumer_counts) orelse
@@ -3630,6 +3729,64 @@ test "fuse preserves already-optimal graph" {
 
     try std.testing.expectEqual(@as(u32, 0), result.num_rewrites);
     try std.testing.expectEqual(g.nodeCount(), result.graph.nodeCount());
+}
+
+test "fuse hard sigmoid affine stages respect dynamic scales and retained products" {
+    const a = std.testing.allocator;
+    for (0..4) |mode| {
+        var g = Graph.init(a);
+        defer g.deinit();
+        var b = Builder.init(&g);
+        const shape = Shape.init(.f32, &.{ 2, 4 });
+        const x = try b.parameter("x", shape);
+        const scale = try b.scalarConst(.f32, 1.23);
+        const shift = try b.scalarConst(.f32, -0.45);
+        const scaled = try b.add(try b.mul(scale, x), shift);
+        const alt = try b.mul(scaled, shift);
+        const gate = try g.addNode(.{ .op = .{ .fused_hard_activation = .{ .swish = false } }, .output_shape = shape, .inputs = .{ scaled, null_node, null_node, null_node }, .num_inputs = 1, .vjp_alternate = alt });
+        const product = try b.mul(gate, scaled);
+        const factor = if (mode == 1) try b.parameter("scale", Shape.init(.f32, &.{1})) else scale;
+        try g.markOutput(try b.add(shift, try b.mul(product, factor)));
+        if (mode == 2) try g.markOutput(product);
+        if (mode == 3) try g.markOutput(scaled);
+        var result = try fuse(a, &g);
+        defer result.deinit();
+        const op = result.graph.node(result.graph.outputs.items[0]).op;
+        if (mode == 1 or mode == 2) {
+            try std.testing.expect(op != .fused_hard_activation);
+        } else {
+            try std.testing.expect(op == .fused_hard_activation);
+            const attrs = op.fused_hard_activation;
+            try std.testing.expect(attrs.after.?.offset_first and !attrs.after.?.scale_first);
+            try std.testing.expect((attrs.before == null) == (mode == 3));
+            if (attrs.before) |before| try std.testing.expect(before.scale_first and !before.offset_first);
+        }
+    }
+}
+
+test "fuse hard sigmoid self gate preserves order, coefficients and other consumers" {
+    const a = std.testing.allocator;
+    for (0..6) |mode| {
+        var g = Graph.init(a);
+        defer g.deinit();
+        var b = Builder.init(&g);
+        const shape = Shape.init(.f32, &.{ 2, 4 });
+        const x = try b.parameter("x", shape);
+        const y = try b.parameter("y", shape);
+        const gate = try g.addNode(.{ .op = .{ .fused_hard_activation = .{ .swish = mode == 4, .alpha = 0.17, .beta = 0.42, .product = if (mode == 5) .gate_first else .none } }, .output_shape = shape, .inputs = .{ x, null_node, null_node, null_node }, .num_inputs = 1 });
+        const out = if (mode == 0) try b.mul(gate, x) else try b.mul(if (mode == 2) y else x, gate);
+        try g.markOutput(out);
+        if (mode == 3) try g.markOutput(gate);
+        var result = try fuse(a, &g);
+        defer result.deinit();
+        const n = result.graph.node(result.graph.outputs.items[0]);
+        if (mode < 2) {
+            try std.testing.expect(n.op == .fused_hard_activation);
+            const act = n.op.fused_hard_activation;
+            try std.testing.expect(!act.swish and act.alpha == 0.17 and act.beta == 0.42);
+            try std.testing.expect(if (mode == 0) act.product == .gate_first else act.product == .gate_last);
+        } else try std.testing.expect(isMulLike(n.op));
+    }
 }
 
 test "fuse detects add multiplied by scalar" {
