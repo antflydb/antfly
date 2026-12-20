@@ -1124,6 +1124,7 @@ def _native_key(tenant, key):
     return f"t/{_encode(tenant.encode())}/{_encode(key.encode())}"
 
 
+@tenant_replication_backends
 def test_tenant_tools(tenant_cluster):
     c = tenant_cluster
     c.tools = True
@@ -2582,6 +2583,7 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
         target.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_snapshot_and_log(tenant_cluster):
     c = tenant_cluster
     base, peer, third = _install_document_cluster(c, 3, documents=True, delivery=True)
@@ -2677,12 +2679,13 @@ def test_tenant_snapshot_and_log(tenant_cluster):
     page = gateway(base, {"limit": 1})
     assert len(page["rows"]) == 1
     current = command(export, {})
-    _stop(c, True, 0)
-    assert c.metadata_leader_id(timeout_s=45) in (2, 3)
+    catalog = c.wait_for_metadata_work_owner() if c.tenant_data_gateway else 0
+    _stop(c, True, catalog)
+    assert c.wait_for_metadata_work_owner(timeout_s=45) != catalog
     assert gateway(peer, resume(page))["rows"] == {}
     gateway(third, resume(current), 409)
-    c.restart_crashed_node(metadata=True, index=0)
-    assert c.metadata_stable_leader_id(timeout_s=30)
+    c.restart_crashed_node(metadata=True, index=catalog)
+    c.wait_for_metadata_work_owner(timeout_s=30)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     assert command(export, resume(current))["rows"] == {}
     assert read(deleted)["entry"]["sequence"] == deleted["cursor"] + 1
@@ -2953,24 +2956,21 @@ def test_tenant_outage_observation(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_data_only_outage(tenant_cluster):
     c = tenant_cluster
     tenants = int(os.getenv("ANTFLY_TENANT_OUTAGE_SCALE", "24"))
     assert 3 <= tenants <= 100000
     endpoints = _install_document_cluster(c, tenants, rows_per_tenant=4)
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == c.table_ids["tenant_grants"]
-    )
-    owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
+    catalog = c.wait_for_metadata_work_owner()
+    _, owner = _tenant_shard_assignment(c, catalog, "tenant_grants")
+    # On data ingress the failed process also hosts one of the SQL listeners.
+    offline = owner if c.tenant_data_gateway else None
     report = observe_outage(
         endpoints,
-        None,
+        offline,
         lambda tenant: _headers(tenant, "tenant_docs"),
-        data_root=c.data_api_urls[owner],
+        data_root=c.data_api_urls[owner] if offline is None else None,
         minimum=5,
         timeout=100 + tenants / 2,
         max_interruption=45,
@@ -2983,8 +2983,12 @@ def test_tenant_data_only_outage(tenant_cluster):
     )
     assert report["observed_offline_s"] >= 5
     assert report["verified_rows"] == sum(report["verified_pairs"]) * 4
-    assert report["verified_tenants"] == [tenants] * len(endpoints)
-    assert all(n >= tenants for n in report["verified_pairs"])
+    for index in range(len(endpoints)):
+        if index == offline:
+            assert report["verified_pairs"][index] == 0
+            continue
+        assert report["verified_tenants"][index] == tenants
+        assert report["verified_pairs"][index] >= tenants
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     c.assert_processes_alive()
 
