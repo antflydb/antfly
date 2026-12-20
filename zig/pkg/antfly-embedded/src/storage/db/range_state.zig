@@ -274,7 +274,11 @@ pub fn loadSplitImportProgress(alloc: Allocator, store: anytype, expected: docst
     defer runtime.deinit();
     var txn = try runtime.store.beginProbe();
     defer txn.abort();
-    const marker = (try readSplitBootstrapMarker(&txn)) orelse return null;
+    return readSplitImportProgress(&txn, expected);
+}
+
+pub fn readSplitImportProgress(txn: anytype, expected: docstore_mod.ByteRange) !?SplitImportProgress {
+    const marker = (try readSplitBootstrapMarker(txn)) orelse return null;
     const encoded_range = txn.get(range_key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
@@ -282,7 +286,7 @@ pub fn loadSplitImportProgress(alloc: Allocator, store: anytype, expected: docst
     const range = try decodeRangeBorrowed(encoded_range);
     if (!std.mem.eql(u8, range.start, expected.start) or !std.mem.eql(u8, range.end, expected.end))
         return null;
-    const sequence = (try readSplitDeltaFinalSeq(&txn)) orelse return null;
+    const sequence = (try readSplitDeltaFinalSeq(txn)) orelse return null;
     return .{ .marker = marker, .sequence = sequence };
 }
 

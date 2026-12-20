@@ -20,11 +20,15 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
 // SearchRequest intentionally has no arbitrary native query/template override.
@@ -76,6 +80,10 @@ func selectRankedStream(binding Binding, request SearchRequest) (*SearchStream, 
 }
 
 func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
+	return buildSearchQuery(binding, request, false)
+}
+
+func buildSearchQuery(binding Binding, request SearchRequest, published bool) ([]byte, error) {
 	if err := ValidateSearchBindings(binding.SearchVersion, binding.Streams, binding.Artifacts); err != nil {
 		return nil, err
 	}
@@ -183,6 +191,9 @@ func BuildSearchQuery(binding Binding, request SearchRequest) ([]byte, error) {
 	default:
 		return nil, fmt.Errorf("ranked retrieval supports full_text or semantic; exact search requires the exhaustive scanner")
 	}
+	if published {
+		body["consistency"] = map[string]string{"mode": "published"}
+	}
 	return json.Marshal(body)
 }
 
@@ -193,13 +204,53 @@ func (p *Publisher) Search(ctx context.Context, binding Binding, request SearchR
 	return SearchIndexed(ctx, p, binding, request)
 }
 
+var errSearchIndexIncomplete = errors.New("native search index is incomplete")
+var errSearchGenerationChanged = errors.New("native search generation changed during retrieval")
+
+func transientSearchObservation(err error) bool {
+	var conflict interface{ AntflySearchGenerationConflict() bool }
+	return errors.Is(err, errSearchIndexIncomplete) || errors.Is(err, errSearchGenerationChanged) ||
+		(errors.As(err, &conflict) && conflict.AntflySearchGenerationConflict())
+}
+
+// PublishedTextClient wraps a transport for a runtime explicitly advertising
+// query-scoped full-text reads. An older runtime may silently ignore new
+// request fields, so every response still has to prove its read revision.
+type PublishedTextClient struct{ IndexedSearchClient }
+
+func (PublishedTextClient) PublishedTextReads() bool { return true }
+
 // SearchIndexed shares the native generation and publication checks with hosted clients.
 func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest) ([]byte, error) {
+	if capable, ok := p.(interface{ PublishedTextReads() bool }); ok && capable.PublishedTextReads() && request.Mode == "full_text" && !request.RequireSnapshot {
+		// Do not downgrade a failed native read or retry normal index advancement.
+		return searchIndexedOnce(ctx, p, binding, request, true)
+	}
+	// A concurrent write can invalidate the observation or race the query.
+	// Retry a single full read under the same deadline, never a partial result.
+	response, err := searchIndexedOnce(ctx, p, binding, request, false)
+	if err == nil || !transientSearchObservation(err) {
+		return response, err
+	}
+	timer := time.NewTimer(75 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return searchIndexedOnce(ctx, p, binding, request, false)
+	}
+}
+
+func searchIndexedOnce(ctx context.Context, p IndexedSearchClient, binding Binding, request SearchRequest, published bool) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx = scopedSearchContext(ctx, binding)
 	if binding.Status != "searchable" || binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source acquisition/access is not searchable")
 	}
-	raw, err := BuildSearchQuery(binding, request)
+	raw, err := buildSearchQuery(binding, request, published)
 	if err != nil {
 		return nil, err
 	}
@@ -214,45 +265,61 @@ func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, 
 	} else {
 		indexName = selected.Retrieval.FullText.Index
 	}
-	observe := func() ([32]byte, error) {
+	type observation struct {
+		fence, config [32]byte
+		incarnation   string
+	}
+	observe := func() (observation, error) {
 		response, err := p.InspectSearchIndex(ctx, binding.Table, indexName)
 		if err != nil {
-			return [32]byte{}, err
+			return observation{}, err
 		}
 		index, err := decodeSearchIndex(response)
 		if err != nil {
-			return [32]byte{}, err
+			return observation{}, err
 		}
 		if err = checkNativeStream(*selected, index, semantic); err != nil {
-			return [32]byte{}, err
+			return observation{}, err
 		}
 		if !index.Status.Readiness.Complete || !index.Status.Readiness.Queryable {
-			return [32]byte{}, fmt.Errorf("native search index is incomplete")
+			return observation{}, errSearchIndexIncomplete
 		}
-		encoded, err := json.Marshal([]any{index.Config, index.Status.fence})
-		return sha256.Sum256(encoded), err
+		encoded, err := json.Marshal(index.Config)
+		return observation{sha256.Sum256(index.Status.fence), sha256.Sum256(encoded), index.Status.incarnation}, err
 	}
-	before, err := observe()
-	if err != nil {
-		return nil, err
+	var before observation
+	if !published {
+		before, err = observe()
+		if err != nil {
+			return nil, err
+		}
 	}
 	response, err := p.Query(ctx, binding.Table, raw)
 	if err != nil {
 		return nil, err
 	}
-	after, err := observe()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	after := before
+	if !published {
+		after, err = observe()
+	}
 	if err != nil {
 		return nil, err
 	}
 	if time.Now().Unix() >= *binding.ValidUntil {
 		return nil, fmt.Errorf("source access expired during retrieval")
 	}
-	if before != after {
-		return nil, fmt.Errorf("native search generation changed during retrieval")
-	}
 	consistency, err := SearchConsistency(response)
 	if err != nil {
 		return nil, err
+	}
+	// A retained full-text result pins the query read even if ingestion
+	// advanced while we were reading. Both observations must still be ready
+	// and identify the same physical index. Never infer stability from a row filter.
+	if before != after && (semantic || consistency != "retained_snapshot" || before.incarnation == "" || before.incarnation != after.incarnation || before.config != after.config) {
+		return nil, errSearchGenerationChanged
 	}
 	if request.RequireSnapshot && consistency != "retained_snapshot" {
 		return nil, fmt.Errorf("operation requires a retained snapshot; native runtime returned %s", consistency)
@@ -279,12 +346,96 @@ func SearchIndexed(ctx context.Context, p IndexedSearchClient, binding Binding, 
 		return nil, fmt.Errorf("native search hits unavailable")
 	}
 	// Unretained relevance results cannot prove authoritative absence.
-	metadata, err := json.Marshal(map[string]any{"source_id": binding.ID, "stream": selected.Name, "index": indexName, "mode": request.Mode, "purpose": selected.Purpose, "generated": selected.Generated, "consistency": consistency})
+	meta := map[string]any{"source_id": binding.ID, "stream": selected.Name, "index": indexName, "mode": request.Mode, "purpose": selected.Purpose, "generated": selected.Generated, "consistency": consistency}
+	if published {
+		if err := publishedMetadata(result, *selected, indexName, meta); err != nil {
+			return nil, err
+		}
+		meta["consistency"] = "published"
+	}
+	metadata, err := json.Marshal(meta)
 	if err != nil {
 		return nil, err
 	}
 	envelope["source_search"] = metadata
-	return json.Marshal(envelope)
+	encoded, err := json.Marshal(envelope)
+	if err != nil {
+		return nil, err
+	}
+	return deliverSearchResponse(ctx, binding, encoded)
+}
+
+// Large hits can take significant time to encode after the last I/O.
+// A valid native read does not extend the caller's access or deadline.
+func deliverSearchResponse(ctx context.Context, binding Binding, encoded []byte) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if binding.ValidUntil == nil || time.Now().Unix() >= *binding.ValidUntil {
+		return nil, fmt.Errorf("source access expired during retrieval")
+	}
+	return encoded, nil
+}
+
+type publishedObservation struct {
+	GroupID uint64 `json:"group_id"`
+	Proof   struct {
+		Mode   string         `json:"mode"`
+		Index  string         `json:"index"`
+		Config map[string]any `json:"config"`
+		Read   *uint64        `json:"read_revision"`
+	} `json:"consistency"`
+	Freshness struct {
+		Target   *uint64 `json:"target_revision"`
+		CaughtUp *bool   `json:"caught_up"`
+	} `json:"freshness"`
+}
+
+func (o publishedObservation) validate(stream SearchStream, index string) error {
+	p, f := o.Proof, o.Freshness
+	if p.Mode != "published" || p.Index != index || p.Read == nil || f.Target == nil || f.CaughtUp == nil || *p.Read > *f.Target || *f.CaughtUp != (*p.Read == *f.Target) {
+		return fmt.Errorf("missing or incompatible published read evidence")
+	}
+	return checkNativeStream(stream, nativeSearchIndex{Config: p.Config}, false)
+}
+
+// A distributed read has independent counters. Never turn these into a
+// scalar revision or let one valid group attest to another group's stream.
+func publishedMetadata(result map[string]json.RawMessage, stream SearchStream, index string, meta map[string]any) error {
+	raw, distributed := result["shard_reads"]
+	if !distributed {
+		var o publishedObservation
+		if json.Unmarshal(result["consistency"], &o.Proof) != nil || json.Unmarshal(result["freshness"], &o.Freshness) != nil {
+			return fmt.Errorf("invalid published read evidence")
+		}
+		if err := o.validate(stream, index); err != nil {
+			return err
+		}
+		meta["freshness"] = management.ReadFreshness{ReadRevision: *o.Proof.Read, TargetRevision: *o.Freshness.Target, CaughtUp: *o.Freshness.CaughtUp}
+		return nil
+	}
+	var observations []publishedObservation
+	var status int
+	if result["consistency"] != nil || result["freshness"] != nil || json.Unmarshal(result["status"], &status) != nil || status != 200 || json.Unmarshal(raw, &observations) != nil || len(observations) == 0 {
+		return fmt.Errorf("invalid distributed published read evidence")
+	}
+	seen := make(map[uint64]bool, len(observations))
+	shards := make([]management.ShardFreshness, 0, len(observations))
+	for _, o := range observations {
+		if o.GroupID == 0 || seen[o.GroupID] {
+			return fmt.Errorf("invalid published group identity")
+		}
+		seen[o.GroupID] = true
+		if err := o.validate(stream, index); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(o.Proof.Config, observations[0].Proof.Config) {
+			return fmt.Errorf("inconsistent published projections")
+		}
+		shards = append(shards, management.ShardFreshness{GroupId: o.GroupID, ReadRevision: *o.Proof.Read, TargetRevision: *o.Freshness.Target, CaughtUp: *o.Freshness.CaughtUp})
+	}
+	meta["shard_freshness"] = shards
+	return nil
 }
 
 // SearchConsistency reports what the response actually observed, not a blanket

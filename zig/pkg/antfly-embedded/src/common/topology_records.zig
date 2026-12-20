@@ -23,6 +23,8 @@ pub const RelationPersistence = @import("relation_persistence.zig");
 pub const RelationPersistenceCodec = @import("relation_persistence_codec.zig");
 
 pub const TableRecord = struct {
+    /// Internal activation decision. Ordinary table mutations preserve it.
+    statement_timeline: ?StatementTimeline = null,
     /// Server-bound local row lifetime; never accepted as public table input.
     sql_persistence: ?RelationPersistence.Descriptor = null,
     /// Physical backing rows belong to this logical materialized-view identity.
@@ -71,6 +73,44 @@ pub const TableRecord = struct {
             if (!requirements.valid()) return error.InvalidSchemaReaderRequirements;
     }
 
+    pub const StatementTimeline = struct {
+        lineage: [16]u8,
+        activation_epoch: u64,
+
+        // Only activation changes history. Elections, range boundaries
+        // and clock samples never enter this identity.
+        pub fn derive(incarnation: [32]u8, table_id: u64, epoch: u64) !@This() {
+            if (table_id == 0 or epoch == 0 or !@import("../metadata/incarnation.zig").isValid(incarnation))
+                return error.InvalidStatementTimeline;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-lineage/ATL1");
+            hash.update(&incarnation);
+            var key: [16]u8 = undefined;
+            std.mem.writeInt(u64, key[0..8], table_id, .big);
+            std.mem.writeInt(u64, key[8..16], epoch, .big);
+            hash.update(&key);
+            var lineage: [16]u8 = undefined;
+            hash.final(&lineage);
+            const result = @This(){ .activation_epoch = epoch, .lineage = lineage };
+            try result.validate();
+            return result;
+        }
+
+        pub fn requireAuthority(self: @This(), incarnation: ?[32]u8, table_id: u64) !void {
+            const expected = try derive(incarnation orelse return error.InvalidStatementTimeline, table_id, self.activation_epoch);
+            if (!std.meta.eql(expected, self)) return error.InvalidStatementTimeline;
+        }
+
+        pub fn validate(self: @This()) !void {
+            if (self.activation_epoch == 0 or std.mem.allEqual(u8, &self.lineage, 0))
+                return error.InvalidStatementTimeline;
+        }
+    };
+
+    pub fn nativeJsonSkipField(self: TableRecord, comptime name: []const u8) bool {
+        return std.mem.eql(u8, name, "statement_timeline") and self.statement_timeline == null;
+    }
+
     pub fn jsonStringify(self: TableRecord, jw: anytype) !void {
         try jw.beginObject();
         inline for (@typeInfo(TableRecord).@"struct".field_names) |field_name| {
@@ -80,7 +120,7 @@ pub const TableRecord = struct {
             const routing_field = comptime std.mem.eql(u8, field_name, "routing_storage_binding");
             const object_field = comptime std.mem.eql(u8, field_name, "object_storage_generation") or std.mem.eql(u8, field_name, "object_storage_identity");
             const dag_field = comptime std.mem.eql(u8, field_name, "routing_has_dag");
-            if ((!dag_field or self.routing_has_dag) and (!routing_field or self.routing_storage_binding != null) and (!std.mem.eql(u8, field_name, "sql_persistence") or self.sql_persistence != null) and (!std.mem.eql(u8, field_name, "sql_native_indexes_json") or self.sql_native_indexes_json.len != 0) and (!std.mem.eql(u8, field_name, "sql_materialized_view_id") or self.sql_materialized_view_id != null) and (!reader_field or self.schema_reader_requirements != null) and (!text_field or self.full_text_read_index != null) and (!object_field or self.storage.engine == .object) and (!std.mem.eql(u8, field_name, "lake_index_catalog_json") or self.lake_index_catalog_json.len != 0)) {
+            if (!self.nativeJsonSkipField(field_name) and (!dag_field or self.routing_has_dag) and (!routing_field or self.routing_storage_binding != null) and (!std.mem.eql(u8, field_name, "sql_persistence") or self.sql_persistence != null) and (!std.mem.eql(u8, field_name, "sql_native_indexes_json") or self.sql_native_indexes_json.len != 0) and (!std.mem.eql(u8, field_name, "sql_materialized_view_id") or self.sql_materialized_view_id != null) and (!reader_field or self.schema_reader_requirements != null) and (!text_field or self.full_text_read_index != null) and (!object_field or self.storage.engine == .object) and (!std.mem.eql(u8, field_name, "lake_index_catalog_json") or self.lake_index_catalog_json.len != 0)) {
                 try jw.objectField(field_name);
                 try jw.write(@field(self, field_name));
             }

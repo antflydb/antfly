@@ -56,6 +56,7 @@ pub fn decode(a: A, prefix: []const u8, token: []const u8, limit: usize) !Envelo
 }
 pub fn read(store: *stores.ArtifactStore, envelope: Envelope, token: Token) ![]u8 {
     if (envelope.generation) |generation| {
+        try token.check();
         const object = store.providerStore() orelse return error.CloudGenerationStoreUnavailable;
         const suffix = try stores.storageSuffixAlloc(store.allocator, envelope.id);
         defer store.allocator.free(suffix);
@@ -63,8 +64,14 @@ pub fn read(store: *stores.ArtifactStore, envelope: Envelope, token: Token) ![]u
         defer store.allocator.free(path);
         var client = object.client;
         client.allocator = store.allocator;
-        var result = try client.getObject(object.bucket, path, .{ .version_id = generation, .skip_metadata_probe = true, .max_response_bytes = envelope.bytes, .cancellation = @import("objectstore").CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) });
+        var result = client.getObject(object.bucket, path, .{ .version_id = generation, .skip_metadata_probe = true, .max_response_bytes = envelope.bytes, .cancellation = @import("objectstore").CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn) }) catch |err| {
+            // Transport polling flattens deadlines and lease loss to Canceled.
+            // Preserve the caller's fallible checkpoint on both return paths.
+            try token.check();
+            return err;
+        };
         defer result.deinit(store.allocator);
+        try token.check();
         if (result.body.len != envelope.bytes) return error.ArtifactIntegrityMismatch;
         try stores.validatePayloadSha256WithCancellation(result.body, try stores.sha256ChecksumFromArtifactId(envelope.id), token);
         const body = result.body;
@@ -77,8 +84,8 @@ pub fn read(store: *stores.ArtifactStore, envelope: Envelope, token: Token) ![]u
 /// provider generation. Native authority and retention stay with the caller.
 pub fn readCached(store: *stores.ArtifactStore, envelope: Envelope, token: Token, cached: ?@import("lake_index_aggregate_artifact.zig").CachedRead) ![]u8 {
     const cache = cached orelse return read(store, envelope, token);
-    try token.check();
     try cache.context.ensureActive();
+    try token.check();
     const identity = @import("lake_wal_image.zig").digest(.{ .format = "retained-versioned-bytes-v1", .ref = envelope });
     const key = std.fmt.bytesToHex(identity, .lower);
     const Loader = struct {
@@ -93,10 +100,14 @@ pub fn readCached(store: *stores.ArtifactStore, envelope: Envelope, token: Token
         }
     };
     var loader: Loader = .{ .store = store.*, .ref = envelope, .token = token };
-    const value = try cache.cache.readImmutableAlloc(store.allocator, cache.scope, &key, envelope.bytes, try stores.sha256DigestFromChecksum(try stores.sha256ChecksumFromArtifactId(envelope.id)), cache.context, .{ .ptr = &loader, .load = Loader.load });
+    const value = cache.cache.readImmutableAlloc(store.allocator, cache.scope, &key, envelope.bytes, try stores.sha256DigestFromChecksum(try stores.sha256ChecksumFromArtifactId(envelope.id)), cache.context, .{ .ptr = &loader, .load = Loader.load }) catch |err| {
+        try cache.context.ensureActive();
+        try token.check();
+        return err;
+    };
     errdefer store.allocator.free(value);
-    try token.check();
     try cache.context.ensureActive();
+    try token.check();
     return value;
 }
 test "external lake global frontier retained envelopes preserve exact cloud selectors and filesystem identities" {
@@ -133,6 +144,40 @@ test "external lake global frontier retained bytes reuse durable cache after res
     var ref = try store.putScoped(scope, "retained image", .none);
     defer ref.deinit(a);
     const envelope: Envelope = .{ .id = ref.artifact_id, .bytes = @intCast(ref.byte_len) };
+    {
+        const Provider = struct {
+            expired: bool = false,
+            calls: usize = 0,
+            fn check(raw: *const anyopaque) !void {
+                const self: *const @This() = @ptrCast(@alignCast(raw));
+                if (self.expired) return error.DeadlineExceeded;
+            }
+            fn canceled(raw: *const anyopaque) bool {
+                const self: *const @This() = @ptrCast(@alignCast(raw));
+                return self.expired;
+            }
+            fn get(raw: *anyopaque, _: A, _: []const u8, _: []const u8, opts: @import("objectstore").GetOptions) !@import("objectstore").GetResult {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.calls += 1;
+                try std.testing.expectEqualStrings("v1", opts.version_id.?);
+                self.expired = true;
+                try opts.cancellation.?.check();
+                return error.ExpectedTransportCancellation;
+            }
+        };
+        var provider: Provider = .{};
+        const original = backend.implementation.client;
+        defer backend.implementation.client = original;
+        var vtable = original.vtable.*;
+        vtable.get_object = Provider.get;
+        backend.implementation.client = .{ .allocator = a, .ptr = &provider, .vtable = &vtable };
+        var versioned = envelope;
+        versioned.generation = @constCast("v1");
+        const token: Token = .{ .ptr = &provider, .is_cancelled_fn = Provider.canceled, .check_fn = Provider.check };
+        try std.testing.expectError(error.DeadlineExceeded, read(&store, versioned, token));
+        try std.testing.expectError(error.DeadlineExceeded, read(&store, versioned, token));
+        try std.testing.expectEqual(1, provider.calls);
+    }
     const C = local.serverless_query_lake_serving_cache.Cache;
     for (0..2) |pass| {
         var cache = C.init(a);

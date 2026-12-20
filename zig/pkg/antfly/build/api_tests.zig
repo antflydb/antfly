@@ -193,6 +193,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "table contract keeps operational create request failures on the internal error path",
         "api http server rejects unsupported table index before metadata publication",
         "api http server serves table create and drop",
+        "api http server table create waits for every placed leader",
         "api http server serves table metadata routes against real metadata service",
         "api http server create table with replication sources returns encoded table detail",
         "api http server lists cluster backups through public route",
@@ -282,6 +283,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "reranker admission precedes candidate rendering",
         "reranker component paging includes the post-rerank offset",
         "reranker paging preserves the underlying retrieval total",
+        "native join binds the retained right reader",
+        "distributed join pinned shuffle",
         "distributed join context forwards one absolute deadline to every query callback",
         "distributed join ownership and transport failures remain retryable and fail closed",
         "distributed join search hit JSON normalizes non-finite scores",
@@ -1229,6 +1232,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     test_imports.configure(b, raft_transition_runtime_docid_test_mod, true);
     raft_transition_runtime_docid_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
+    const statement_admission = b.step("antfly-statement-admission-test", "Verify the installed routing epoch and ordered transaction completion");
+    // The consumer build excludes transaction implementation tests.
+    inline for (.{ api_table_reads_docid_test_mod, write_implementation_module }, .{ &[_][]const u8{"authoritative write routing pins keys and identity"}, &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator" } }) |admission_module, admission_filters| {
+        const focused = b.addTest(.{
+            .root_module = admission_module,
+            .filters = admission_filters,
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
+        statement_admission.dependOn(&addFilteredTestRunArtifact(b, focused).step);
+    }
     const api_transactions_docid_tests = b.addTest(.{
         .root_module = api_transactions_docid_test_mod,
         .filters = &.{
@@ -1286,6 +1299,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "distributed txn propagates one absolute deadline through ambiguous decision recovery",
             "distributed txn participant fanout is bounded and concurrent",
             "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt",
+            "distributed txn acknowledgement windows preserve the abort routing hint only for ordinary aborts",
             "hosted participant bulk acknowledgements use typed transport and only definite legacy fallback",
             "distributed txn bulk acknowledgement codec owns bounded participant identities and restore authority",
             "distributed txn abort fanout preserves durable ordering contact evidence and bounded recovery",
@@ -1401,7 +1415,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "requiresCoordinatorFusion gates",
             "graphRetrieverFusionRequest widens",
             "union requests keep the coordinator window",
-            "distributed reachable collects",
+            "distributed reachable",
             "retained read owner",
             "retained read RPC",
             "algebraic partial response base64",
@@ -1730,7 +1744,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&api_internal_batch_outcome_tests.run(b).step);
     const api_aborted_prepare_unavailability_tests = b.addTest(.{
         .root_module = api_table_writes_docid_test_mod,
-        .filters = &.{ "distributed txn coordinator aborts only participants that may have begun", "distributed txn coordinator never aborts after durable commit decision" },
+        .filters = &.{
+            "distributed txn coordinator aborts only participants that may have begun",
+            "distributed txn coordinator never aborts after durable commit decision",
+            "distributed txn retries an ambiguous coordinator decision under the same id",
+            "distributed txn bounds unresolved coordinator decision retries",
+            "distributed txn propagates one absolute deadline through ambiguous decision recovery",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-aborted-prepare-unavailability-test", "Run durable-abort retryability classification regression")
@@ -1957,6 +1977,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     );
     const run_api_transactions_docid_tests = addFilteredTestRunArtifact(b, api_transactions_docid_tests);
     b.step("antfly-api-transaction-commit-test", "Run routed transaction commit and entity promotion contracts").dependOn(&run_api_transactions_docid_tests.step);
+    // Keep the two-owner regression runnable without compiling every
+    // distributed writer and all storage test implementations.
+    const ranked_cohort_filters = &.{ "catalog route fence preserves legacy bytes", "retained read client search cohort", "aggregation completeness over pinned ranked rows", "aggregation completeness preserves global ranked", "api query contract published consistency" };
+    const ranked_cohort_tests = b.addTest(.{
+        .name = "api-ranked-cohort-tests",
+        .root_module = write_implementation_module,
+        .filters = ranked_cohort_filters,
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    b.step("antfly-api-ranked-cohort-test", "Verify pinned statistics, aggregation and paging across resident owners")
+        .dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, ranked_cohort_tests, ranked_cohort_filters).step);
+
     const write_implementation_tests = b.addTest(.{
         .name = "api-table-write-implementation-tests",
         .root_module = write_implementation_module,
@@ -1984,10 +2016,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);
     const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPair(b, api_table_reads_linked_tests, write_implementation_tests);
     b.step("antfly-api-table-read-test", "Run table-read routing and internal group contracts").dependOn(&run_api_table_reads_docid_tests.step);
+    const graph_scope_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "distributed reachable", "retained read client admission retries", "retained read owner owns controls" });
+    graph_scope_run.addArg("--require-no-skips");
+    b.step("antfly-api-graph-scope-test", "Verify pinned graph scope admission and owner binding").dependOn(&graph_scope_run.step);
     const normalization_transport_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"retained read client"});
     normalization_transport_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-normalization-transport-test", "Verify exact normalization errors, owned pages and non-replayable retained-read failures")
         .dependOn(&normalization_transport_run.step);
+    const owner_auth_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"remote credential-filtered lookup requires owner acknowledgement"});
+    owner_auth_run.addArg("--require-no-skips");
+    b.step("antfly-api-owner-authorization-test", "Verify filtered projection acknowledgement at the remote owner").dependOn(&owner_auth_run.step);
     const retained_snapshot_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "retained read client", "retained read owner" });
     retained_snapshot_run.addArg("--require-no-skips");
     b.step("antfly-api-retained-snapshot-test", "Verify retained snapshot lifetimes, authenticated renewal and ambiguous transport cleanup")
@@ -2327,6 +2365,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db runtime relabel cannot reuse cached index serviceability",
             "provisioned read cache retirement is allocation-free after entry installation",
             "provisioned group storage prunes stale visible root generations",
+            "provisioned Raft snapshot install retains the right side during an active split",
             "provisioned Raft snapshot install publishes a fenced group generation",
             "provisioned Raft snapshot install rejects a changed catalog contract",
             "prepared generation publication rolls back before serving admission",

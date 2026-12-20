@@ -1391,6 +1391,56 @@ fn placementIntentsEqual(a: raft_reconciler.PlacementIntent, b: raft_reconciler.
         std.mem.eql(u64, a.learner_node_ids, b.learner_node_ids);
 }
 
+test "metadata reconciler keeps serving placement stable as disk usage changes and persists logical progress" {
+    const t = std.testing;
+    const desired: raft_reconciler.PlacementIntent = .{
+        .record = .{ .group_id = 31, .replica_id = 2, .local_node_id = 4 },
+        .store_id = 4,
+        .peer_node_ids = &.{ 6, 4, 5 },
+        .serving_state = .serving,
+    };
+    var serving = desired;
+    serving.record.metadata_version = 2;
+    serving.relocation_doc_count_watermark = 1;
+    serving.relocation_disk_bytes_watermark = 18790;
+    serving.relocation_target_sequence = 5;
+    const state = CurrentMetadataState{
+        .placement_intents = &.{serving},
+        .merged_group_statuses = &.{.{ .group_id = 31, .doc_count = 1, .disk_bytes = 94208, .empty = false }},
+    };
+    var evidence = try StoreEvidenceIndex.init(t.allocator, state);
+    defer evidence.deinit();
+    // Same logical rows, more physical storage during a split.
+    try t.expect(placementIntentsEqual(serving, effectivePlacementIntent(state, &.{}, &.{}, &evidence, desired)));
+    const latest = try evidence.watermarkPtr(31);
+    latest.doc_count = 43;
+    latest.raft_target_index = 62;
+    const updated = effectivePlacementIntent(state, &.{}, &.{}, &evidence, desired);
+    try t.expectEqual(43, updated.relocation_doc_count_watermark);
+    try t.expectEqual(18790, updated.relocation_disk_bytes_watermark);
+    try t.expectEqual(5, updated.relocation_target_sequence);
+    var changed = desired;
+    changed.peer_node_ids = &.{ 6, 4, 7 };
+    try t.expect(!placementIntentsEqual(serving, effectivePlacementIntent(state, &.{}, &.{}, &evidence, changed)));
+    changed.record.local_node_id = 7;
+    changed.record.replica_id = 4;
+    changed.store_id = 7;
+    const newcomer = effectivePlacementIntent(state, &.{}, &.{}, &evidence, changed);
+    try t.expectEqual(.bootstrapping, newcomer.serving_state);
+    try t.expectEqual(43, newcomer.relocation_doc_count_watermark);
+    try t.expectEqual(94208, newcomer.relocation_disk_bytes_watermark);
+    try t.expectEqual(62, newcomer.relocation_target_sequence);
+
+    // Rebuild after losing every source report. The target must still
+    // install all previously observed documents before it can serve.
+    const cold = CurrentMetadataState{ .placement_intents = &.{updated} };
+    var rebuilt = try StoreEvidenceIndex.init(t.allocator, cold);
+    defer rebuilt.deinit();
+    const replacement = effectivePlacementIntent(cold, &.{}, &.{}, &rebuilt, changed);
+    try t.expectEqual(43, replacement.relocation_doc_count_watermark);
+    try t.expectEqual(.bootstrapping, replacement.serving_state);
+}
+
 test "metadata reconciler detects learner membership changes" {
     const current: raft_reconciler.PlacementIntent = .{
         .record = .{ .group_id = 31, .replica_id = 1, .local_node_id = 1 },
@@ -1609,8 +1659,6 @@ fn effectivePlacementIntent(
     }
 
     const watermark = evidence.relocationWatermark(effective.record.group_id);
-    applyRelocationWatermark(&effective, watermark);
-
     if (existing) |current_intent| {
         effective.record.metadata_version = current_intent.record.metadata_version;
         effective.relocation_generation = current_intent.relocation_generation;
@@ -1626,10 +1674,14 @@ fn effectivePlacementIntent(
         applyRelocationWatermark(&effective, watermark);
 
         effective.serving_state = switch (current_intent.serving_state) {
-            // Serving is monotonic for one placement generation. Once the
-            // target has passed data and expanded-membership cutover, final
-            // voter contraction must not temporarily withdraw read service.
-            .serving => .serving,
+            // A serving replica already passed cutover. Disk size can
+            // change on every compaction or split copy. Never bump the
+            // signed placement version for capacity telemetry alone.
+            // Persist the logical floor even if reports disappear later.
+            .serving => blk: {
+                effective.relocation_disk_bytes_watermark = current_intent.relocation_disk_bytes_watermark;
+                break :blk .serving;
+            },
             .draining => .serving,
             // Promotion is monotonic as well. A cutover-ready replica may
             // already be a committed voter by the time a transiently missing
@@ -1643,6 +1695,7 @@ fn effectivePlacementIntent(
         return effective;
     }
 
+    applyRelocationWatermark(&effective, watermark);
     effective.serving_state = relocationTargetServingState(evidence, effective);
     if (effective.serving_state == .serving) return effective;
     if (effective.relocation_generation == 0) effective.relocation_generation = watermark.generation_hint;

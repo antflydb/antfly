@@ -75,7 +75,8 @@ const Adapter = struct {
         var native = try self.participant(group);
         try native.worker().resolveGroup(a, group, table, input);
     }
-    fn resolveUntil(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, input: txn.TxnResolveRequest, deadline: u64) !void {
+    fn resolveUntil(ptr: *anyopaque, a: std.mem.Allocator, group: u64, table: []const u8, input: txn.TxnResolveRequest, deadline: u64, cancellation: db_mod.types.CancellationToken) !void {
+        try cancellation.check();
         const self: *@This() = @ptrCast(@alignCast(ptr));
         var native = try self.participant(group);
         try native.worker().resolveGroupUntil(a, group, table, input, deadline);

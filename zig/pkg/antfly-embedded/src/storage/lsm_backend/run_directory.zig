@@ -111,6 +111,7 @@ const Payload = struct {
     run: Run,
     owner: *anyopaque,
     release_pin: *const fn (*anyopaque, *Run) void,
+    retired_manager: ?*@import("../resource_manager.zig").ResourceManager = null,
     account: *Account,
     bytes: usize,
 };
@@ -160,6 +161,7 @@ const Entry = struct {
         const payload = self.payload orelse return;
         if (payload.refs.fetchSub(1, .acq_rel) != 1) return;
         payload.release_pin(payload.owner, &payload.run);
+        if (payload.retired_manager) |manager| manager.dischargeRetiredFile(payload.run.size_bytes);
         payload.run.deinit(allocator);
         payload.account.discharge(payload.bytes);
         allocator.destroy(payload);
@@ -483,6 +485,16 @@ pub const Directory = struct {
     pub const Handle = struct {
         run: *const Run,
         revision: *const anyopaque,
+
+        // The serial publisher holds this revision through the update. The
+        // final acq_rel reference drop pairs with its subsequent release.
+        // One directory payload can be shared by many pinned generations.
+        pub fn markRetired(self: @This(), manager: *@import("../resource_manager.zig").ResourceManager) void {
+            const payload: *Payload = @ptrCast(@alignCast(@constCast(self.revision)));
+            if (payload.run.path == null or payload.retired_manager != null) return;
+            manager.chargeRetiredFile(payload.run.size_bytes);
+            payload.retired_manager = manager;
+        }
 
         pub fn retain(self: @This()) @This() {
             const payload: *Payload = @ptrCast(@alignCast(@constCast(self.revision)));

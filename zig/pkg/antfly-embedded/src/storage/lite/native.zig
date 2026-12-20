@@ -36065,6 +36065,29 @@ test "lite value cursor initialization errors release borrowed pages" {
     try std.testing.expectEqual(@as(usize, 0), file.page_cache.total_bytes);
 }
 
+test "lite raw value leases gate statement retention until the last retired pin closes" {
+    const a = std.testing.allocator;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.lite_native_page_cache)] = .{ .soft_limit_bytes = 8, .hard_limit_bytes = 8 };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(a);
+    var cache = PageCache{};
+    defer cache.deinit(a);
+    cache.attachResourceManager(&manager);
+    cache.put(a, 1, "original");
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+    {
+        // Promoting the resident page adds the lease header. Eviction cannot
+        // reclaim the bytes until the caller drops its reference.
+        const view = cache.acquireRaw(a, 1, 8).?;
+        defer cache.releaseRaw(a, view);
+        cache.clear(a);
+        try std.testing.expectEqual(view.size(), manager.sliceStats(.lite_native_page_cache).used_bytes);
+        try std.testing.expect(manager.statementRetentionPressureIsHard());
+    }
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
+}
+
 test "lite raw value leases retire under shared hard pressure" {
     const a = std.testing.allocator;
     var budgets = resource_manager_mod.Options.defaultBudgets();

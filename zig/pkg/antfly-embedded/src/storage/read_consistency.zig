@@ -49,7 +49,18 @@ pub const ReadSafetyBarrier = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
+    // Obtained on demand, only after all mutation fences are released.
+    // A registered root without a mounted replica is insufficient.
+    pub const Placement = struct {
+        node: u64,
+        store: u64,
+        replica: u64,
+        version: u64,
+        root: u128,
+    };
+
     pub const VTable = struct {
+        retained_placement: ?*const fn (*anyopaque, u64, FrozenProof) anyerror!?Placement = null,
         wait_read_safe: *const fn (ptr: *anyopaque, group_id: u64, request_ctx: []const u8) anyerror!void,
         wait_read_safe_controlled: ?*const fn (*anyopaque, u64, []const u8, Controls) anyerror!void = null,
         capture_frozen: ?*const fn (*anyopaque, u64) anyerror!FrozenProof = null,
@@ -62,12 +73,27 @@ pub const ReadSafetyBarrier = struct {
     };
 
     pub fn validateRetainedProof(self: ReadSafetyBarrier, group: u64, proof: FrozenProof, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !void {
+        return self.validateRetainedPosition(group, proof, deadline, cancellation, .prefix);
+    }
+
+    pub const Position = enum { prefix, unchanged };
+
+    pub fn validateRetainedPosition(self: ReadSafetyBarrier, group: u64, proof: FrozenProof, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken, position: Position) !void {
+        if (position == .unchanged and (proof.native != null or proof.quepaxa != null or proof.local_mount == null))
+            return error.SqlStatementSnapshotRequired;
         if (proof.quepaxa != null) {
             const validate = self.vtable.validate_retained orelse return error.SqlStatementSnapshotRequired;
             return validate(self.ptr, group, proof, deadline, cancellation);
         }
         const certify = self.vtable.certify_completed_prefix orelse return error.SqlStatementSnapshotRequired;
-        try proof.validateRetained(try certify(self.ptr, group, proof.term, proof.applied_index, deadline, cancellation));
+        const completed = try certify(self.ptr, group, proof.term, proof.applied_index, deadline, cancellation);
+        try proof.validateRetained(completed);
+        // A logical window tolerates newer commits. A physical interval
+        // cannot span even a metadata-only Raft operation such as install.
+        if (position == .unchanged and completed.applied_index != proof.applied_index) {
+            std.log.debug("statement interval advanced group={d} from={d} to={d}", .{ group, proof.applied_index, completed.applied_index });
+            return error.Backpressured;
+        }
     }
 
     pub const CompletedPrefix = struct {
@@ -84,8 +110,11 @@ pub const ReadSafetyBarrier = struct {
             if (self.incarnation == 0 or self.replica_epoch == 0 or self.term == 0 or self.minimum_index == 0) return error.InvalidControlReceiptPosition;
             if (!is_leader or incarnation != self.incarnation or replica_epoch != self.replica_epoch or term != self.term) return error.NotLeader;
             const quorum = quorum_index orelse return null;
-            if (completed_index < @max(self.minimum_index, quorum)) return null;
-            return .{ .incarnation = incarnation, .term = term, .applied_index = completed_index };
+            // Retained reads can observe later commits but a correlated
+            // quorum behind the captured prefix cannot prove ancestry.
+            if (quorum < self.minimum_index) return error.ReadUnavailable;
+            if (completed_index < quorum) return null;
+            return .{ .incarnation = incarnation, .term = term, .applied_index = completed_index, .local_mount = self.replica_epoch };
         }
     };
 
@@ -106,6 +135,11 @@ pub const ReadSafetyBarrier = struct {
         incarnation: u128 = 0,
         term: u64 = 0,
         applied_index: u64 = 0,
+        // Process-local owner continuity. Never persist this value in a
+        // frontier or compare it across hosts.
+        local_mount: ?u64 = null,
+        // Process-local admission evidence only. Never compare across owners.
+        local_catalog: ?u64 = null,
         native: ?NativeCut = null,
         quepaxa: ?QuePaxaCut = null,
 
@@ -122,7 +156,7 @@ pub const ReadSafetyBarrier = struct {
             primary_sequence: u64,
         };
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-            return ((comptime std.mem.eql(u8, field, "native")) and self.native == null) or
+            return (comptime std.mem.eql(u8, field, "local_catalog")) or (comptime std.mem.eql(u8, field, "local_mount")) or ((comptime std.mem.eql(u8, field, "native")) and self.native == null) or
                 ((comptime std.mem.eql(u8, field, "quepaxa")) and self.quepaxa == null);
         }
         pub fn jsonStringify(self: @This(), stream: anytype) @TypeOf(stream.*).Error!void {
@@ -145,6 +179,12 @@ pub const ReadSafetyBarrier = struct {
         /// Later opens require a newly quorum-completed prefix on the same
         /// owner/term, which may include subsequent writes. Never use this to
         /// validate a live capture fence or fabricate completion from Raft tips.
+        pub fn requireMount(self: @This(), current: ?u64) !void {
+            if (self.local_mount) |original| {
+                if (original == 0 or current != original) return error.NotLeader;
+            }
+        }
+
         pub fn validateRetained(self: @This(), completed: FrozenProof) !void {
             if (self.quepaxa != null or completed.quepaxa != null) return error.InvalidControlReceiptPosition;
             if (self.native) |captured| {
@@ -159,6 +199,7 @@ pub const ReadSafetyBarrier = struct {
             if (completed.native != null) return error.SqlRelationOwnerChanged;
             if (self.incarnation == 0 or self.term == 0 or self.applied_index == 0) return error.InvalidControlReceiptPosition;
             if (completed.incarnation != self.incarnation or completed.term != self.term) return error.NotLeader;
+            try self.requireMount(completed.local_mount);
             if (completed.applied_index < self.applied_index) return error.ReadUnavailable;
         }
 
@@ -166,7 +207,10 @@ pub const ReadSafetyBarrier = struct {
             if (self.native != null) return error.SqlRelationOwnerChanged;
             if (self.quepaxa != null) return error.ReadUnavailable;
             if (!is_leader or incarnation != self.incarnation or term != self.term) return error.NotLeader;
-            if (quorum_index > self.applied_index) return error.ReadUnavailable;
+            // A frozen proof is sampled while application is fenced. A
+            // smaller quorum cannot certify a restored or reused completion
+            // cursor ahead of committed history. A larger one needs replay.
+            if (quorum_index != self.applied_index) return error.ReadUnavailable;
         }
     };
 

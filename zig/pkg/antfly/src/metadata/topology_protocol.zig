@@ -631,8 +631,25 @@ pub const Activation = struct {
     member_count: u32,
     membership_fingerprint: @import("reallocation_request.zig").MembershipFingerprint,
 
+    // Independent of the numeric protocol. Only an all-member V5
+    // observation may set this bit. Legacy snapshots carry no such proof.
+    statement_split_v5: bool = false,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "version", "incarnation", "member_count", "membership_fingerprint" }) |key| {
+            try writer.objectField(key);
+            try writer.write(@field(self, key));
+        }
+        if (self.statement_split_v5) {
+            try writer.objectField("statement_split_v5");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
+
     pub fn satisfies(self: @This(), required: @This()) bool {
-        return self.version >= required.version and self.member_count == required.member_count and
+        return (!required.statement_split_v5 or self.statement_split_v5) and self.version >= required.version and self.member_count == required.member_count and
             std.meta.eql(self.incarnation, required.incarnation) and
             std.meta.eql(self.membership_fingerprint, required.membership_fingerprint);
     }

@@ -15,6 +15,145 @@
 
 const std = @import("std");
 
+/// The caller already has the exact split key. Only its digest crosses
+/// the control RPC so arbitrary binary keys cannot inflate the request.
+pub const StatementSourceStep = struct {
+    transition: u64,
+    attempt: u64,
+    destination: u64,
+    boundary: [32]u8,
+    kind: enum { prepare, start, acknowledge },
+
+    pub fn keyDigest(key: []const u8) [32]u8 {
+        var out: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(key, &out, .{});
+        return out;
+    }
+};
+
+pub const StatementBarrierGrant = struct {
+    metadata_group: u64,
+    incarnation: [32]u8,
+    round: [32]u8,
+    receiver: u64,
+    activation: [32]u8,
+};
+
+pub const StatementSourceGrant = struct {
+    metadata_group: u64,
+    incarnation: [32]u8,
+    record: [32]u8,
+    generation: u64,
+    source: u64,
+    step: StatementSourceStep,
+    activation: [32]u8,
+};
+
+pub const StatementPreparationRequest = struct {
+    table: u64,
+    name: []const u8,
+    digest: [32]u8,
+    split_receiver: ?u64 = null,
+    parent: ?enum { freeze, retire } = null,
+    source_step: ?StatementSourceStep = null,
+    barrier_round: ?[32]u8 = null,
+
+    pub fn validate(self: @This()) !void {
+        if (self.barrier_round) |round| {
+            if (self.parent != null or self.source_step != null or self.split_receiver == null or
+                std.mem.allEqual(u8, &round, 0) or std.mem.allEqual(u8, &self.digest, 0)) return error.InvalidTableTransitionFence;
+        }
+        if (self.source_step) |step| {
+            if (self.parent != null or self.split_receiver == null or self.split_receiver == step.destination or
+                step.transition == 0 or step.attempt == 0 or step.destination == 0 or std.mem.allEqual(u8, &self.digest, 0))
+                return error.InvalidTableTransitionFence;
+        }
+        if (self.split_receiver == 0 or (self.parent != null and
+            (self.split_receiver == null or std.mem.allEqual(u8, &self.digest, 0)))) return error.InvalidTableTransitionFence;
+        if (self.table == 0 or self.name.len == 0 or self.name.len > 1024 or
+            !std.unicode.utf8ValidateSlice(self.name) or std.mem.indexOfScalar(u8, self.name, 0) != null)
+            return error.InvalidTableTransitionFence;
+    }
+};
+
+pub const StatementParentReply = struct {
+    receiver: u64,
+    descriptor_base64: []const u8,
+    retirement: ?[32]u8 = null,
+
+    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, retirement: ?[32]u8) !@This() {
+        const encoded = try StatementSplitReply.encode(a, receiver, bytes, @splat(0));
+        return .{ .receiver = receiver, .descriptor_base64 = encoded.decision_base64, .retirement = retirement };
+    }
+
+    pub fn decode(self: @This(), a: std.mem.Allocator, receiver: u64, retire: bool) ![]u8 {
+        if ((self.retirement != null) != retire) return error.InvalidTableTransitionFence;
+        const frame = StatementSplitReply{ .receiver = self.receiver, .decision_base64 = self.descriptor_base64, .parent_key = @splat(0) };
+        return frame.decode(a, receiver);
+    }
+};
+
+/// SSD1 contains arbitrary binary partition keys. Bound decoded bytes
+/// independently of JSON overhead and echo the receiver of this proof.
+pub const StatementSplitReply = struct {
+    receiver: u64,
+    decision_base64: []const u8,
+    parent_key: [32]u8,
+
+    const limit = 4 * 1024 * 1024;
+    pub const wire_limit = std.base64.standard.Encoder.calcSize(limit) + 1024;
+
+    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, parent_key: [32]u8) !@This() {
+        if (receiver == 0 or bytes.len == 0 or bytes.len > limit) return error.InvalidTableTransitionFence;
+        const encoder = std.base64.standard.Encoder;
+        const data = try a.alloc(u8, encoder.calcSize(bytes.len));
+        return .{ .receiver = receiver, .decision_base64 = encoder.encode(data, bytes), .parent_key = parent_key };
+    }
+
+    pub fn decode(self: @This(), a: std.mem.Allocator, receiver: u64) ![]u8 {
+        if (self.receiver != receiver or receiver == 0) return error.InvalidTableTransitionFence;
+        const decoder = std.base64.standard.Decoder;
+        const size = decoder.calcSizeForSlice(self.decision_base64) catch return error.InvalidTableTransitionFence;
+        if (size == 0 or size > limit) return error.InvalidTableTransitionFence;
+        const bytes = try a.alloc(u8, size);
+        errdefer a.free(bytes);
+        decoder.decode(bytes, self.decision_base64) catch return error.InvalidTableTransitionFence;
+        return bytes;
+    }
+};
+
+test "statement split reply binds the receiver and distinguishes freeze from retirement" {
+    const a = std.testing.allocator;
+    var input = StatementPreparationRequest{ .name = "table", .table = 1, .digest = @splat(1), .parent = .freeze };
+    try std.testing.expectError(error.InvalidTableTransitionFence, input.validate());
+    input.split_receiver = 23;
+    try input.validate();
+    const bytes = [_]u8{ 255, 0, 33, 11 };
+    for ([_]bool{ false, true }) |retire| {
+        const reply = try StatementParentReply.encode(a, 23, &bytes, if (retire) @as([32]u8, @splat(1)) else null);
+        defer a.free(reply.descriptor_base64);
+        try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 24, retire));
+        try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 23, !retire));
+        const payload = try reply.decode(a, 23, retire);
+        defer a.free(payload);
+        try std.testing.expectEqualSlices(u8, &bytes, payload);
+    }
+}
+
+test "statement split reply binds the receiver and preserves binary keys" {
+    const a = std.testing.allocator;
+    const raw = [_]u8{ 0, 255, 0x80, 0, 42 };
+    var reply = try StatementSplitReply.encode(a, 3, &raw, @splat(1));
+    const encoded = reply.decision_base64;
+    defer a.free(encoded);
+    const decoded = try reply.decode(a, 3);
+    defer a.free(decoded);
+    try std.testing.expectEqualSlices(u8, &raw, decoded);
+    try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 4));
+    reply.decision_base64 = "....";
+    try std.testing.expectError(error.InvalidTableTransitionFence, reply.decode(a, 3));
+}
+
 pub const TableMutationKind = enum {
     create_table,
     drop_table,
@@ -44,6 +183,7 @@ pub const Routes = struct {
     pub const internal_restore_staging_authority = "/internal/v1/catalog/restore-staging-authority";
     pub const internal_linearizable_routing_snapshot = "/internal/v1/catalog/linearizable-routing-snapshot";
     pub const internal_routing_token = "/internal/v1/catalog/routing-token";
+    pub const internal_statement_preparation = "/internal/v1/catalog/statement-preparation";
     pub const internal_owner_readiness = "/internal/v1/catalog/owner-readiness";
     pub const internal_transaction_admission = "/internal/v1/catalog/transaction-admission";
     pub const internal_decision_admission = "/internal/v1/catalog/decision-admission";

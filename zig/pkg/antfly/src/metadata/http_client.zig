@@ -480,6 +480,100 @@ pub const MetadataHttpClient = struct {
         };
     }
 
+    /// Confirm the exact active drain round after sampling the data prefix.
+    pub fn fetchStatementBarrier(self: *MetadataHttpClient, base_uri: []const u8, input: routes.StatementPreparationRequest, budget: RequestBudget) !routes.StatementBarrierGrant {
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        try input.validate();
+        const round = input.barrier_round orelse return error.InvalidTableTransitionFence;
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementBarrierGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const grant = reply.value;
+        if (grant.receiver != input.split_receiver.? or !std.meta.eql(grant.round, round) or
+            !std.meta.eql(grant.activation, input.digest)) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return grant;
+    }
+
+    pub fn fetchStatementSource(self: *MetadataHttpClient, base_uri: []const u8, input: routes.StatementPreparationRequest, budget: RequestBudget) !routes.StatementSourceGrant {
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        try input.validate();
+        const step = input.source_step orelse return error.InvalidTableTransitionFence;
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementSourceGrant, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const grant = reply.value;
+        if (grant.source != input.split_receiver.? or !std.meta.eql(grant.step, step) or
+            !std.meta.eql(grant.activation, input.digest)) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return grant;
+    }
+
+    pub fn fetchStatementParent(self: *MetadataHttpClient, a: std.mem.Allocator, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, retire: bool, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.ParentGrant {
+        const Freeze = @import("storage/statement_activation.zig").Split.Freeze;
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest, .split_receiver = group, .parent = if (retire) .retire else .freeze };
+        try input.validate();
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementParentReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const bytes = try reply.value.decode(a, group, retire);
+        if (!std.meta.eql(Freeze.identity(bytes), digest)) return error.InvalidTableTransitionFence;
+        const descriptor = try @import("storage/statement_activation.zig").Split.ParentDescriptor.read(a, bytes, retire);
+        if (descriptor.cover().table != table) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return .{ .descriptor = descriptor, .retirement = reply.value.retirement };
+    }
+
+    pub fn fetchStatementSplitDelivery(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.Delivery {
+        const activation = @import("storage/statement_activation.zig");
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest, .split_receiver = group };
+        try input.validate();
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        var reply = try self.fetchCatalogReadAt(routes.StatementSplitReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        defer reply.deinit();
+        const decision = try reply.value.decode(self.alloc, group);
+        errdefer self.alloc.free(decision);
+        if (!std.meta.eql(activation.Split.Publication.identity(decision), digest)) return error.InvalidTableTransitionFence;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const cut = try activation.Split.Decision.read(a, decision);
+        if (cut.prior.table != table) return error.InvalidTableTransitionFence;
+        const plan = try cut.split.prepare(a, activation.Receipt.from(cut.prior), cut.prior);
+        const parent = if (group == plan.destination) plan.source else group;
+        const ordinal = for (cut.prior.ranges, 0..) |range, i| {
+            if (range.group == parent) break i;
+        } else return error.InvalidTableTransitionFence;
+        try cut.proofs[ordinal].verify(&plan, ordinal, cut.sequence, reply.value.parent_key);
+        try ensureRoutingBudget(budget);
+        return .{ .decision = decision, .parent_key = reply.value.parent_key };
+    }
+
+    pub fn fetchStatementPreparation(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, digest: [32]u8, budget: RequestBudget) !std.json.Parsed(@import("storage/statement_activation.zig").Intent) {
+        const Intent = @import("storage/statement_activation.zig").Intent;
+        if (self.internal_service == null) return error.Unauthorized;
+        try ensureRoutingBudget(budget);
+        const input = routes.StatementPreparationRequest{ .table = table, .name = name, .digest = digest };
+        try input.validate();
+        const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        var plan = try self.fetchCatalogReadAt(Intent, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
+        errdefer plan.deinit();
+        if (plan.value.table != table or !std.meta.eql(try plan.value.digest(self.alloc), digest)) return error.InvalidTableTransitionFence;
+        try ensureRoutingBudget(budget);
+        return plan;
+    }
+
     pub fn fetchOwnerReadiness(self: *MetadataHttpClient, base_uri: []const u8, request: metadata_api.OwnerReadinessRequest, budget: ?RequestBudget) !std.json.Parsed(metadata_api.OwnerReadiness) {
         const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
         defer self.alloc.free(body);
@@ -658,7 +752,7 @@ pub const MetadataHttpClient = struct {
             .method = method,
             .uri = uri,
             .timeout_ms = default_request_timeout_ms,
-            .max_response_bytes = if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
+            .max_response_bytes = if (Result == routes.StatementSplitReply or Result == routes.StatementParentReply) routes.StatementSplitReply.wire_limit else if (Result == @import("storage/statement_activation.zig").Intent) 4 * 1024 * 1024 else if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
         };
         if (method == .POST) {
             request.body = body orelse "{}";
@@ -682,6 +776,10 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
+        // A leader rejected this exact prepared cut. Trying another peer
+        // cannot make that obsolete installation request authoritative.
+        if ((Result == @import("storage/statement_activation.zig").Intent or Result == routes.StatementSplitReply or Result == routes.StatementParentReply) and resp.status == 409)
+            return error.InvalidTableTransitionFence;
         try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);
         errdefer parsed.deinit();
@@ -2544,6 +2642,13 @@ pub const MetadataHttpClient = struct {
         // Value-returning endpoints must not borrow response or parser memory.
         // Status has one string field; canonicalize it before either owner is
         // released, including parser-owned storage for escaped JSON strings.
+        if (T == metadata_api.TableTopologyProtocolStatus) {
+            var status = parsed.value;
+            status.statement_frontier_decoder = metadata_api.observedFrontierDecoder(resp.headers);
+            status.statement_timeline_decoder = metadata_api.observedTimelineDecoder(resp.headers);
+            status.statement_split_decoder = status.statement_timeline_decoder and metadata_api.observedStatementSplitDecoder(resp.headers);
+            return status;
+        }
         if (T == metadata_api.MetadataStatus)
             return metadata_api.stabilizeMetadataStatus(parsed.value);
         if (T == metadata_api.MetadataRuntimeTopology)

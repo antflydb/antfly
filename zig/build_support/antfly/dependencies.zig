@@ -225,6 +225,21 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, false);
     const standalone_runtime_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, true, false);
     const production_build_options = makeRootBuildOptions(b, false, with_tla, link_libc, false, true);
+    // Decoder rollout must precede any proposal. Recovery-only nodes
+    // finish durable work but never nominate a new migration.
+    const timeline_mode = b.option(enum { off, recover, migrate }, "statement-timeline", "Distributed statement timeline rollout (off, recover, migrate)") orelse .off;
+    const qualification_table = b.option([]const u8, "statement-qualification-table", "Activate a named table or hourly_* in an isolated Raft qualification cluster") orelse "";
+    if (qualification_table.len != 0 and (!std.mem.startsWith(u8, qualification_table, "hourly_") or qualification_table.len > 96))
+        @panic("statement qualification requires a dedicated hourly_ fixture table");
+    if (qualification_table.len != 0 and timeline_mode != .off)
+        @panic("isolated qualification cannot be combined with production migration");
+    production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off or qualification_table.len != 0);
+    production_build_options.addOption(bool, "statement_migrate", timeline_mode == .migrate);
+    production_build_options.addOption([]const u8, "statement_qualification_table", qualification_table);
+    // Observe the automatic migration path without changing table selection
+    // or enabling qualification fault injection in that binary.
+    const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in coordinator retirement traces for isolated qualification") orelse false;
+    production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal or qualification_table.len != 0);
     const shared_lake_execution = b.option(bool, "shared-lake-execution", "Execute whole lake index attempts in the serverless owner") orelse false;
     const lake_source_options = b.addOptions();
     lake_source_options.addOption(bool, "shared_lake_execution", false);

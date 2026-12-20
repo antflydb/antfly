@@ -278,8 +278,9 @@ fn repairPreparedRestoreUntilComplete(
     // restored generation is admitted into a distinct Raft history even when
     // metadata intentionally preserves the logical group id, so publishing
     // that fence would make the first destination entry look conflicting (or
-    // already applied). Clear it on the isolated candidate before either
-    // portable deferred repair or native inline repair can publish the root.
+    // already applied). This is also the resume path for candidates prepared
+    // by an older binary. Recheck and detach any surviving drained timeline
+    // together with its receipt before repair can publish the root.
     try restored.clearOrderedApplyReceipt();
     // Legacy/portable repair may require table-managed provider wiring and is
     // completed by the provisioning restore job. Native selective repair is

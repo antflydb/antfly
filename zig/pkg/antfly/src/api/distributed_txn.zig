@@ -123,6 +123,421 @@ pub const TxnPrepareRequest = struct {
 
 pub const TxnResolveRequest = contract.TxnResolveRequest;
 
+const StatementFence = @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence;
+const StatementInstallAck = @import("../metadata/storage/statement_activation.zig").Ack;
+
+const OwnerProof = @import("../metadata/storage/statement_activation.zig").OwnerProof;
+const StatementSuccessorAck = @import("../metadata/storage/statement_activation.zig").Split.Installed;
+const SplitFrozen = @import("../metadata/storage/statement_activation.zig").Split.Frozen;
+const SplitRetired = @import("../metadata/storage/statement_activation.zig").Split.Retirement.Reply;
+const CopyProof = @import("../metadata/storage/statement_activation.zig").Split.CopyProof;
+pub const ParentReply = union(enum) { frozen: SplitFrozen, moved: OwnerProof, advanced: CopyProof, retired: SplitRetired };
+
+// Logical times are non-exhaustive enums. Encode their integer values
+// explicitly and keep the largest signed proof within the 1 KiB RPC cap.
+const FrozenWire = struct {
+    lineage: [16]u8,
+    incarnation: [16]u8,
+    term: u64,
+    index: u64,
+    last: u128,
+    closed: u128,
+    plan: [32]u8,
+    bounds: [32]u8,
+    copy: [32]u8,
+    signature: [64]u8,
+
+    fn encode(proof: SplitFrozen) !FrozenWire {
+        const p = proof.progress;
+        const seal = p.seal orelse return error.InvalidInstallRequest;
+        try seal.validate();
+        return .{
+            .lineage = p.owner.lineage,
+            .incarnation = p.owner.incarnation,
+            .term = p.position.term,
+            .index = p.position.index,
+            .last = @backingInt(p.last),
+            .closed = @backingInt(p.closed),
+            .plan = seal.plan,
+            .bounds = seal.bounds,
+            .copy = seal.copy,
+            .signature = proof.signature,
+        };
+    }
+
+    fn decode(self: FrozenWire) !SplitFrozen {
+        const proof = SplitFrozen{ .progress = .{
+            .owner = .{ .lineage = self.lineage, .incarnation = self.incarnation },
+            .position = .{ .term = self.term, .index = self.index },
+            .last = @fromBackingInt(self.last),
+            .closed = @fromBackingInt(self.closed),
+            .seal = .{ .plan = self.plan, .bounds = self.bounds, .copy = self.copy },
+        }, .signature = self.signature };
+        try proof.progress.seal.?.validate();
+        return proof;
+    }
+};
+
+pub const InstallationReply = union(enum) {
+    installed: StatementInstallAck,
+    owner: OwnerProof,
+    successor: StatementSuccessorAck,
+    frozen: FrozenWire,
+    copy: CopyProof,
+    advanced: CopyProof,
+    moved: OwnerProof,
+    retired: SplitRetired,
+
+    fn parentReply(self: @This(), retire: bool) !ParentReply {
+        return switch (self) {
+            .frozen => |wire| if (!retire) .{ .frozen = try wire.decode() } else error.InvalidInstallRequest,
+            .advanced => |proof| if (!retire) .{ .advanced = proof } else error.InvalidInstallRequest,
+            .moved => |proof| if (!retire) .{ .moved = proof } else error.InvalidInstallRequest,
+            .retired => |proof| if (retire) .{ .retired = proof } else error.InvalidInstallRequest,
+            else => error.InvalidInstallRequest,
+        };
+    }
+};
+
+pub const StatementInstaller = struct {
+    copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!CopyProof = null,
+    parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!ParentReply = null,
+    successor: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementSuccessorAck = null,
+    barrier: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!OwnerProof = null,
+    inspect: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!OwnerProof = null,
+    ptr: *anyopaque,
+    install: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64) anyerror!StatementInstallAck,
+};
+
+/// The request identifies durable metadata. It never supplies the
+/// placement, predecessor, signing key or a purported Raft position.
+const StatementInstallRequest = struct {
+    // Older parents only release a seal. They must reject this request
+    // instead of signing before the source restores its raw range.
+    barrier: bool = false,
+    copy: bool = false,
+    parent: ?enum { freeze, restore_and_retire } = null,
+    successor: bool = false,
+    drain: bool = false,
+    inspect: bool = false,
+    group: u64,
+    table: []const u8,
+    table_id: u64,
+    digest: [32]u8,
+
+    fn validate(self: @This(), group_id: u64, table_name: []const u8) !void {
+        if (self.barrier and (self.copy or self.parent != null or self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
+        if (self.copy and (self.parent != null or self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
+        if (self.parent != null and (self.successor or self.inspect or self.drain)) return error.InvalidInstallRequest;
+        if ((self.drain and !self.inspect) or (self.successor and self.inspect)) return error.InvalidInstallRequest;
+        if (group_id == 0 or self.group != group_id or self.table_id == 0 or
+            std.mem.allEqual(u8, &self.digest, 0) or !std.mem.eql(u8, self.table, table_name) or
+            table_name.len == 0 or table_name.len > 1024 or std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
+            std.mem.indexOfAny(u8, table_name, "/\\?#%") != null) return error.InvalidInstallRequest;
+        for (table_name) |byte| if (byte <= 0x20 or byte == 0x7f) return error.InvalidInstallRequest;
+    }
+};
+
+pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !InstallationReply {
+    if (body.len > 4096) return error.InvalidInstallRequest;
+    const parsed = std.json.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
+    defer parsed.deinit();
+    try parsed.value.validate(group_id, table_name);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    if (parsed.value.barrier) {
+        const barrier = installer.barrier orelse return error.InvalidInstallRequest;
+        return .{ .owner = try barrier(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
+    }
+    if (parsed.value.copy) {
+        const inspect = installer.copy orelse return error.InvalidInstallRequest;
+        return .{ .copy = inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) catch |err| {
+            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0) {
+                if (err != error.NotLeader) std.log.warn("statement copy unavailable group={d} err={s}", .{ group_id, @errorName(err) });
+            }
+            return err;
+        } };
+    }
+    if (parsed.value.parent) |action| {
+        const handle = installer.parent orelse return error.InvalidInstallRequest;
+        const reply = try handle(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, action == .restore_and_retire);
+        return switch (reply) {
+            .frozen => |proof| if (action == .freeze) .{ .frozen = try FrozenWire.encode(proof) } else error.InvalidInstallRequest,
+            .advanced => |proof| if (action == .freeze) .{ .advanced = proof } else error.InvalidInstallRequest,
+            .moved => |proof| if (action == .freeze) .{ .moved = proof } else error.InvalidInstallRequest,
+            .retired => |proof| if (action == .restore_and_retire) .{ .retired = proof } else error.InvalidInstallRequest,
+        };
+    }
+    if (parsed.value.successor) {
+        const deliver = installer.successor orelse return error.InvalidInstallRequest;
+        const ack = try deliver(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns);
+        if (ack.mounted.group != group_id) return error.InvalidTimelineOwner;
+        return .{ .successor = ack };
+    }
+    if (parsed.value.inspect) {
+        const inspect = installer.inspect orelse return error.InvalidInstallRequest;
+        return .{ .owner = try inspect(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns, parsed.value.drain) };
+    }
+    return .{ .installed = try installer.install(installer.ptr, alloc, group_id, table_name, parsed.value.table_id, parsed.value.digest, deadline_ns) };
+}
+
+/// The activation owner checks this receipt against the exact preparation
+/// and range signing identity before accepting it.
+pub fn fetchStatementInstall(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !StatementInstallAck {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .installed);
+    return if (reply == .installed) reply.installed else error.InvalidInstallRequest;
+}
+
+pub fn fetchStatementCopy(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !CopyProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .copy);
+    if (reply != .copy) return error.InvalidInstallRequest;
+    return reply.copy;
+}
+
+pub fn fetchStatementBarrier(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, nonce: [32]u8, deadline_ns: u64) !OwnerProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, nonce, deadline_ns, .barrier);
+    return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
+}
+
+pub fn fetchStatementOwner(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, drain: bool) !OwnerProof {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (drain) .drain else .inspect);
+    return if (reply == .owner) reply.owner else error.InvalidInstallRequest;
+}
+
+/// The metadata owner verifies the returned mounted identity and signature
+/// against the pending split decision before publishing the new cover.
+pub fn fetchStatementSuccessor(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64) !StatementSuccessorAck {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, .successor);
+    if (reply != .successor or reply.successor.mounted.group != group_id) return error.InvalidInstallRequest;
+    return reply.successor;
+}
+
+/// The metadata leader verifies the signed proof against the selected
+/// parent slot. The endpoint accepts identifiers only, never a peer plan.
+pub fn fetchStatementParent(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, retire: bool) !ParentReply {
+    const reply = try fetchInstallationReply(client, base_uri, group_id, table_name, table_id, digest, deadline_ns, if (retire) .retire else .freeze);
+    return reply.parentReply(retire);
+}
+
+fn fetchInstallationReply(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, table_id: u64, digest: [32]u8, deadline_ns: u64, mode: enum { installed, inspect, drain, successor, freeze, retire, copy, barrier }) !InstallationReply {
+    const request = StatementInstallRequest{
+        .parent = switch (mode) {
+            .freeze => .freeze,
+            .retire => .restore_and_retire,
+            else => null,
+        },
+        .barrier = mode == .barrier,
+        .copy = mode == .copy,
+        .inspect = mode == .inspect or mode == .drain,
+        .drain = mode == .drain,
+        .successor = mode == .successor,
+        .group = group_id,
+        .table = table_name,
+        .table_id = table_id,
+        .digest = digest,
+    };
+    try request.validate(group_id, table_name);
+    // Omit the new field on existing calls so an older strict decoder can
+    // finish pending installations during a rolling upgrade.
+    const body = try std.json.Stringify.valueAlloc(client.alloc, .{
+        .barrier = if (request.barrier) @as(?bool, true) else null,
+        .copy = if (request.copy) @as(?bool, true) else null,
+        .inspect = request.inspect,
+        .drain = request.drain,
+        .successor = if (request.successor) @as(?bool, true) else null,
+        .parent = request.parent,
+        .group = group_id,
+        .table = table_name,
+        .table_id = table_id,
+        .digest = digest,
+    }, .{ .emit_null_optional_fields = false });
+    defer client.alloc.free(body);
+    if (body.len > 4096) return error.InvalidInstallRequest;
+    var response = try client.fetchGroupStatementInstall(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns));
+    defer response.deinit(client.alloc);
+    if (response.body.len > 1024) return error.InvalidInstallRequest;
+    const parsed = try std.json.parseFromSlice(InstallationReply, client.alloc, response.body, .{});
+    defer parsed.deinit();
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    return parsed.value;
+}
+
+const StatementResult = @import("kernel_owner_abi").StatementParticipantResult;
+
+/// Only a live leader read-index callback may supply a participant observation.
+/// The callback must revalidate the supplied catalog fence at the read boundary.
+pub const StatementParticipantReader = struct {
+    ptr: *anyopaque,
+    read: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, [16]u8, StatementFence, u64) anyerror!StatementResult,
+};
+
+// Distinct from legacy status even if a peer ignores the version header.
+const StatementParticipantRequest = struct {
+    table: []const u8,
+    participant_id_hex: [32]u8,
+    fence: StatementFence,
+
+    fn validate(self: @This(), group_id: u64, table_name: []const u8) ![16]u8 {
+        if (!std.mem.eql(u8, self.table, table_name) or table_name.len == 0 or
+            std.mem.eql(u8, table_name, ".") or std.mem.eql(u8, table_name, "..") or
+            std.mem.indexOfAny(u8, table_name, "/\\?#%") != null or
+            self.fence.route.group_id != group_id or self.fence.statement_timeline == null)
+            return error.InvalidParticipantRequest;
+        for (table_name) |byte| if (byte <= 0x20 or byte == 0x7f) return error.InvalidParticipantRequest;
+        if (comptime @hasField(@TypeOf(self.fence.route), "execution")) {
+            if (self.fence.route.execution != .raft) return error.InvalidParticipantRequest;
+        }
+        self.fence.validate() catch return error.InvalidParticipantRequest;
+        var id: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&id, &self.participant_id_hex) catch return error.InvalidParticipantRequest;
+        if (!std.mem.eql(u8, &self.participant_id_hex, &std.fmt.bytesToHex(id, .lower))) return error.InvalidParticipantRequest;
+        return id;
+    }
+};
+
+fn participantRequestDigest(body: []const u8) [64]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(body, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+pub const StatementParticipantResponse = struct {
+    request_digest: [64]u8,
+    phase: u32,
+    ordinal: u32,
+    count: u32,
+    certified: u32,
+    retired: u32,
+    groups: [64]u64,
+    timestamp: u64,
+    created_at: u64,
+    logical_hex: [32]u8,
+
+    fn decode(self: @This(), group_id: u64, body: []const u8) !StatementResult {
+        if (!std.mem.eql(u8, &self.request_digest, &participantRequestDigest(body)) or self.certified > 1 or
+            self.count > self.groups.len) return error.InvalidParticipantResponse;
+        var result: StatementResult = .{
+            .phase = @fromBackingInt(@intCast(self.phase)),
+            .ordinal = self.ordinal,
+            .count = self.count,
+            .certified = self.certified,
+            .retired = self.retired,
+            .groups = self.groups,
+            .timestamp = self.timestamp,
+            .created_at = self.created_at,
+        };
+        if ((result.phase == .begun or result.phase == .prepared) and result.created_at == 0) return error.InvalidParticipantResponse;
+        _ = std.fmt.hexToBytes(&result.logical, &self.logical_hex) catch return error.InvalidParticipantResponse;
+        result.validate(group_id) catch return error.InvalidParticipantResponse;
+        return result;
+    }
+};
+
+pub fn readStatementParticipant(reader: StatementParticipantReader, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, deadline_ns: u64) !StatementParticipantResponse {
+    const parsed = std.json.parseFromSlice(StatementParticipantRequest, alloc, body, .{}) catch return error.InvalidParticipantRequest;
+    defer parsed.deinit();
+    const id = try parsed.value.validate(group_id, table_name);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    const result = try reader.read(reader.ptr, alloc, group_id, table_name, id, parsed.value.fence, deadline_ns);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    const response: StatementParticipantResponse = .{
+        .request_digest = participantRequestDigest(body),
+        .phase = @backingInt(result.phase),
+        .ordinal = result.ordinal,
+        .count = result.count,
+        .certified = result.certified,
+        .retired = result.retired,
+        .groups = result.groups,
+        .timestamp = result.timestamp,
+        .created_at = result.created_at,
+        .logical_hex = std.fmt.bytesToHex(result.logical, .lower),
+    };
+    _ = try response.decode(group_id, body);
+    return response;
+}
+
+pub fn fetchStatementParticipant(client: *http_client_mod.ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, txn_id: [16]u8, fence: StatementFence, deadline_ns: u64) !StatementResult {
+    const request: StatementParticipantRequest = .{ .table = table_name, .participant_id_hex = std.fmt.bytesToHex(txn_id, .lower), .fence = fence };
+    _ = try request.validate(group_id, table_name);
+    const body = try std.json.Stringify.valueAlloc(client.alloc, request, .{});
+    defer client.alloc.free(body);
+    var response = try client.fetchGroupStatementParticipant(base_uri, group_id, table_name, body, try remainingDeadlineTimeoutMs(deadline_ns));
+    defer response.deinit(client.alloc);
+    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, client.alloc, response.body, .{});
+    defer parsed.deinit();
+    const result = try parsed.value.decode(group_id, body);
+    _ = try remainingDeadlineTimeoutMs(deadline_ns);
+    return result;
+}
+
+test "retained read client search cohort only resamples a busy statement participant" {
+    try http_client_mod.expectStatementParticipantBusyForTest();
+}
+
+test "retained read client search cohort binds participant readback to transaction, table, destination and live deadline" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        calls: usize = 0,
+
+        fn read(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, table: []const u8, id: [16]u8, fence: StatementFence, deadline: u64) anyerror!StatementResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expectEqual(group_id, fence.route.group_id);
+            try std.testing.expectEqual(@as([16]u8, @splat(0xff)), id);
+            try std.testing.expect(deadline > platform_time.monotonicNs());
+            var result: StatementResult = .{ .phase = .prepared, .ordinal = 1, .count = 2, .timestamp = 11, .created_at = 13 };
+            result.groups[0] = 5;
+            result.groups[1] = group_id;
+            std.mem.writeInt(u128, &result.logical, 19, .big);
+            return result;
+        }
+    };
+    var probe: Probe = .{};
+    const reader: StatementParticipantReader = .{ .ptr = &probe, .read = Probe.read };
+    const incarnation: [32]u8 = @splat('a');
+    const Timeline = @typeInfo(@FieldType(StatementFence, "statement_timeline")).optional.child;
+    const req: StatementParticipantRequest = .{
+        .table = "docs",
+        .participant_id_hex = @splat('f'),
+        .fence = .{
+            .metadata_group_id = 1,
+            .metadata_incarnation = incarnation,
+            .catalog_revision = 2,
+            .table_id = 3,
+            .topology_epoch = 4,
+            .statement_timeline = try Timeline.derive(incarnation, 3, 1),
+            .route = .{ .group_id = 6, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 6, .range_id = 6 } },
+        },
+    };
+    const bytes = try std.json.Stringify.valueAlloc(a, req, .{});
+    defer a.free(bytes);
+    const deadline = platform_time.monotonicNs() + std.time.ns_per_s;
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 5, "docs", bytes, deadline));
+    try std.testing.expectError(error.InvalidParticipantRequest, readStatementParticipant(reader, a, 6, "other", bytes, deadline));
+    try std.testing.expectError(error.Timeout, readStatementParticipant(reader, a, 6, "docs", bytes, 0));
+    const response = try readStatementParticipant(reader, a, 6, "docs", bytes, deadline);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    const wire = try std.json.Stringify.valueAlloc(a, response, .{});
+    defer a.free(wire);
+    const parsed = try std.json.parseFromSlice(StatementParticipantResponse, a, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expect((try parsed.value.decode(6, bytes)).phase == .prepared);
+    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(5, bytes));
+    var malformed = parsed.value;
+    malformed.created_at = 0;
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    malformed = parsed.value;
+    malformed.retired = 1;
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    malformed = parsed.value;
+    malformed.certified = 1;
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    malformed = parsed.value;
+    malformed.logical_hex = @splat('0');
+    try std.testing.expectError(error.InvalidParticipantResponse, malformed.decode(6, bytes));
+    try std.testing.expectError(error.InvalidParticipantResponse, parsed.value.decode(6, "other transaction"));
+}
+
 pub const TxnStatusResponse = struct {
     status: db_mod.types.TxnStatus,
 };
@@ -205,13 +620,21 @@ pub fn acknowledgeManyGroupLocalWithRequest(writes: table_writes.TableWriteSourc
 /// cancellation-aware participant callback and serving topology checks.
 pub fn resolveGroupLocalWithRequest(writes: table_writes.TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !?void {
     try validateRestorePlan(req.restore_staging_scope, req.restore_staging_plan_id);
-    if (req.restore_staging_scope != null) {
+    if (req.statement_abort_group != 0) {
+        if (req.statement_abort_group == group_id or req.status != .aborted or req.commit_version == 0 or
+            req.topology_epoch != 0 or req.restore_staging_scope != null or req.restore_staging_plan_id != null)
+            return error.InvalidTxnRequest;
+        if (comptime @hasField(TxnResolveRequest, "external_decision_owner")) {
+            if (req.external_decision_owner != null or req.route_fence != null) return error.InvalidTxnRequest;
+        }
+    }
+    if (req.restore_staging_scope != null or req.statement_abort_group != 0) {
         try cancellation.check();
         const result = try writes.batchGroupLocal(alloc, group_id, table_name, .{
             .restore_staging_scope = req.restore_staging_scope,
             .restore_staging_plan_id = req.restore_staging_plan_id,
             .sync_level = req.sync_level,
-            .transaction = .{ .resolve = .{ .txn_id = req.txn_id, .status = req.status, .commit_version = req.commit_version, .external_decision_owner = req.external_decision_owner } },
+            .transaction = .{ .resolve = .{ .statement_abort_group = req.statement_abort_group, .txn_id = req.txn_id, .status = req.status, .commit_version = req.commit_version, .external_decision_owner = req.external_decision_owner } },
         });
         try cancellation.check();
         return result;
@@ -294,6 +717,7 @@ pub const ParticipantWorker = struct {
             table_name: []const u8,
             req: TxnResolveRequest,
             deadline_ns: u64,
+            cancellation: db_mod.types.CancellationToken,
         ) anyerror!void = null,
         status_group_until: ?*const fn (
             ptr: *anyopaque,
@@ -353,12 +777,17 @@ pub const ParticipantWorker = struct {
     }
 
     pub fn resolveGroupUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+        return self.resolveBarrierUntil(alloc, group_id, table_name, req, deadline_ns, .none);
+    }
+
+    fn resolveBarrierUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+        try cancellation.check();
         try ensureDecisionRecoveryDeadline(deadline_ns);
         // A legacy implementation cannot prove that its routing or transport
         // honors this deadline. Fail closed instead of turning a bounded
         // recovery operation back into an unbounded request.
         const resolve = self.vtable.resolve_group_until orelse return error.CommitDecisionUnknown;
-        try resolve(self.ptr, alloc, group_id, table_name, req, deadline_ns);
+        try resolve(self.ptr, alloc, group_id, table_name, req, deadline_ns, cancellation);
     }
 
     pub fn statusGroupUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: db_mod.types.TxnId, deadline_ns: u64) !db_mod.types.TxnStatus {
@@ -886,14 +1315,14 @@ pub const HostedParticipantWorker = struct {
         try resolveGroupWithin(ptr, alloc, group_id, table_name, req, cancellation, self.recovery_deadline_ns, false);
     }
 
-    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
-        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, .none, deadline_ns, false);
+    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, cancellation, deadline_ns, false);
     }
 
     fn resolveGroupWithin(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken, deadline_ns: ?u64, through_service: bool) !void {
         const self: *HostedParticipantWorker = @ptrCast(@alignCast(ptr));
         if (deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
-        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0 };
+        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0, .parent = cancellation };
         const operation_cancellation = if (deadline_ns != null) deadline_cancellation.token() else cancellation;
         var route = (try (if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
         defer route.deinit(alloc);
@@ -1185,6 +1614,7 @@ fn ensureDecisionRecoveryDeadline(deadline_ns: u64) !void {
 }
 
 const DecisionRecoveryCancellation = struct {
+    parent: db_mod.types.CancellationToken = .none,
     deadline_ns: u64,
 
     fn token(self: *const DecisionRecoveryCancellation) db_mod.types.CancellationToken {
@@ -1193,6 +1623,7 @@ const DecisionRecoveryCancellation = struct {
 
     fn isCancelled(ptr: *const anyopaque) bool {
         const self: *const DecisionRecoveryCancellation = @ptrCast(@alignCast(ptr));
+        self.parent.check() catch return true;
         return platform_time.monotonicNs() >= self.deadline_ns;
     }
 };
@@ -1223,17 +1654,22 @@ pub const LocalTableWriteParticipantWorker = struct {
         return .{
             .supports_transaction_producers = self.writes.supports_transaction_producer_phases,
             .ptr = self,
-            .vtable = &.{
-                .begin_group = beginGroup,
-                .prepare_group = prepareGroup,
-                .resolve_group = resolveGroup,
-                .resolve_group_with_cancellation = resolveGroupWithCancellation,
-                .resolve_group_until = resolveGroupUntil,
-                .status_group = statusGroup,
-                .status_group_scoped = statusGroupScoped,
-                .status_group_until = statusGroupUntil,
-                .acknowledge_group = acknowledgeGroup,
-            },
+            .vtable = if (self.writes.vtable.batch_group_local != null) callbacks(true) else callbacks(false),
+        };
+    }
+
+    fn callbacks(comptime grouped: bool) *const ParticipantWorker.VTable {
+        return &.{
+            .begin_group = beginGroup,
+            .prepare_group = prepareGroup,
+            .resolve_group = resolveGroup,
+            .resolve_group_with_cancellation = resolveGroupWithCancellation,
+            .resolve_group_until = resolveGroupUntil,
+            .status_group = statusGroup,
+            .status_group_scoped = statusGroupScoped,
+            .status_group_until = statusGroupUntil,
+            .acknowledge_group = acknowledgeGroup,
+            .acknowledge_many_group = if (grouped) acknowledgeManyGroup else null,
         };
     }
 
@@ -1270,9 +1706,9 @@ pub const LocalTableWriteParticipantWorker = struct {
         _ = (try resolveGroupLocalWithRequest(self.writes, alloc, group_id, table_name, req, cancellation)) orelse return error.UnknownGroup;
     }
 
-    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
         try ensureDecisionRecoveryDeadline(deadline_ns);
-        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns };
+        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns, .parent = cancellation };
         try resolveGroupWithCancellation(ptr, alloc, group_id, table_name, req, deadline_cancellation.token());
     }
 
@@ -1305,7 +1741,45 @@ pub const LocalTableWriteParticipantWorker = struct {
         const cancellation = if (self.recovery_deadline_ns != null) bound.token() else db_mod.types.CancellationToken.none;
         _ = (try acknowledgeGroupLocalWithRequest(self.writes, alloc, group_id, table_name, req, cancellation)) orelse return error.UnknownGroup;
     }
+
+    fn acknowledgeManyGroup(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnAcknowledgeManyRequest) !void {
+        const self: *LocalTableWriteParticipantWorker = @ptrCast(@alignCast(ptr));
+        if (self.recovery_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
+        var bound = DecisionRecoveryCancellation{ .deadline_ns = self.recovery_deadline_ns orelse 0 };
+        const cancellation = if (self.recovery_deadline_ns != null) bound.token() else db_mod.types.CancellationToken.none;
+        _ = (try acknowledgeManyGroupLocalWithRequest(self.writes, alloc, group_id, table_name, req, cancellation)) orelse return error.UnknownGroup;
+    }
 };
+
+test "retained read client search cohort local worker advertises and delivers atomic participant acknowledgements" {
+    const Probe = struct {
+        calls: usize = 0,
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.TestUnexpectedBatch;
+        }
+        fn local(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, req: db_mod.types.BatchRequest) !?void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(u64, 7), group);
+            try std.testing.expectEqualStrings("docs", table);
+            const txn = req.transaction orelse return error.TestUnexpectedBatch;
+            try std.testing.expect(txn == .acknowledge_many);
+            try std.testing.expectEqual(@as(usize, 2), txn.acknowledge_many.participants.len);
+            self.calls += 1;
+            return {};
+        }
+    };
+    const alloc = std.testing.allocator;
+    var probe = Probe{};
+    var worker = LocalTableWriteParticipantWorker.init(.{ .ptr = &probe, .vtable = &.{ .batch = Probe.batch } });
+    try std.testing.expect(worker.worker().vtable.acknowledge_many_group == null);
+    worker.writes.vtable = &.{ .batch = Probe.batch, .batch_group_local = Probe.local };
+    const first = try participantIdForGroup(alloc, "docs", 7);
+    defer alloc.free(first);
+    const second = try participantIdForGroup(alloc, "docs", 8);
+    defer alloc.free(second);
+    try worker.worker().acknowledgeManyGroup(alloc, 7, "docs", .{ .txn_id = @splat(1), .participants = &.{ first, second } });
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+}
 
 test "distributed txn local participant prepare preserves the guarded catalog route fence" {
     const Probe = struct {
@@ -2561,7 +3035,7 @@ const ParticipantRouting = struct {
             return .{ .compact = cut, .native_pin = native_pin, .execution = cut.execution, .ranges = cut.ranges, .topology_epoch = cut.topology_epoch, .metadata_group_id = cut.snapshot.value.metadata_group_id, .metadata_incarnation = cut.snapshot.value.metadata_incarnation };
         }
         var cut = (try table_catalog.transactionRoutingSnapshotWithBudget(a, catalog, name, budget)) orelse return null;
-        for (cut.snapshot.tables) |table| if (std.mem.eql(u8, table.name, name) and table.sql_persistence != null) {
+        for (cut.snapshot.tables) |table| if (std.mem.eql(u8, table.name, name) and (table.sql_persistence != null or table.statement_timeline != null)) {
             cut.deinit(a);
             return init(a, catalog, name, true, budget);
         };
@@ -2798,7 +3272,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
         // Match all enlisted owner proofs in one traversal of this table's
         // ranges. Guarded reads keep their observed fence and bound writes get
         // a fence from the same routing snapshot used to choose their group.
-        if (bound_incarnation != null or table.range_guards.len != 0) {
+        if (bound_incarnation != null or table.range_guards.len != 0 or (routing.compact != null and routing.compact.?.statement_timeline != null)) {
             var remaining = groups.count();
             for (routing.ranges) |range| {
                 if (remaining == 0) break;
@@ -2808,6 +3282,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 const range_id = manager.rangeDocIdentityRangeId(range.*);
                 const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
                     .metadata_group_id = routing.metadata_group_id,
+                    .statement_timeline = if (routing.compact) |cut| cut.statement_timeline else null,
                     .metadata_incarnation = routing.metadata_incarnation,
                     .catalog_revision = 0,
                     .table_id = range.table_id,
@@ -2816,8 +3291,9 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
                 };
                 if (participant.route_fence) |observed| {
                     if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
+                        !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
                         !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
-                } else if (bound_incarnation != null) {
+                } else if (bound_incarnation != null or fence.statement_timeline != null) {
                     participant.route_fence = fence;
                 }
                 remaining -= 1;
@@ -2867,7 +3343,7 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             // Hidden restore activation uses its existing scoped transaction
             // protocol. A public native route would require an external SQL
             // decision owner and is deliberately incompatible with that scope.
-            if (participant.restore_staging_scope == null and (freeze_routes or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0 or routing.execution == .native_local)) {
+            if (participant.restore_staging_scope == null and (freeze_routes or (routing.compact != null and routing.compact.?.statement_timeline != null) or table.trigger_receipts.len != 0 or table.document_revision_handoffs.len != 0 or routing.execution == .native_local)) {
                 const range = for (routing.ranges) |candidate| {
                     if (candidate.group_id == participant.group_id) break candidate;
                 } else return error.TopologyChanged;
@@ -3081,6 +3557,12 @@ fn executeMultiTableCommitOnce(
         }
     }
 
+    // Before BEGIN, reject a mixed timeline or an owner incapable of
+    // the ordered completion round. Do not discover it after commit.
+    if (try statementParticipants(participants.items)) {
+        if (worker.vtable.acknowledge_many_group == null) return error.TimelineDecisionRequired;
+    }
+
     const participant_ids = try alloc.alloc([]const u8, participants.items.len);
     var participant_ids_initialized: usize = 0;
     defer {
@@ -3163,7 +3645,14 @@ fn executeMultiTableCommitOnce(
                 abort_on_error = false;
                 return reason;
             }
+            // A certified pre-dispatch miss on a fresh ID cannot have a
+            // prior decision. This holds for labelled producers too.
+            if (!options.retain_terminal and beginDefinitelyCreatedNoState(err)) {
+                abort_on_error = false;
+                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
+            }
             if (participant.source_producer != .unlabelled and err != error.DecisionConflict) {
+                std.log.warn("transaction producer BEGIN unconfirmed group_id={} err={s}", .{ participant.group_id, @errorName(err) });
                 // An older peer can reject the envelope while still exposing
                 // an unlabelled committed record. Plain status is not origin
                 // evidence. Retry BEGIN until the original class is checked.
@@ -3210,19 +3699,15 @@ fn executeMultiTableCommitOnce(
                 abort_on_error = false;
                 return error.CommitDecisionUnknown;
             }
-            if (!options.retain_terminal and (err == error.UnknownGroup or err == error.PreDecisionNotProposed)) {
-                abort_on_error = false;
-                return .{ .conflict = participantUnavailableConflict(participant, .begin) };
-            }
             // The failed call may have applied before its response failed,
             // so include it in abort delivery. A retained ID may also have
             // prepared followers in an earlier execution: only fresh IDs can
             // use this invocation's contact evidence to elide phase two.
             abort_on_error = false;
-            try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, if (options.retain_terminal) participants.items.len else 1, fanout_slots, options);
             std.log.warn("transaction begin failed table={s} group_id={} err={s}", .{
                 participant.table_name, participant.group_id, @errorName(err),
             });
+            try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, if (options.retain_terminal) participants.items.len else 1, fanout_slots, options);
             return error.TransactionBeginFailed;
         };
         begun_count = 1;
@@ -3321,7 +3806,7 @@ fn executeMultiTableCommitOnce(
                     // not-proposed for the individual participant RPC. An
                     // uncertain abort above retains AbortDecisionNotDurable.
                     if (err == error.RowPolicyDenied) return error.TransactionPrepareAbortedRowPolicyDenied;
-                    return if (err == error.StorageReadTemporarilyUnavailable or err == error.ConstraintActivationInProgress or err == error.IntegrityTopologyBusy)
+                    return if (err == error.ReadUnavailable or err == error.StorageReadTemporarilyUnavailable or err == error.ConstraintActivationInProgress or err == error.IntegrityTopologyBusy)
                         error.TransactionPrepareAbortedUnavailable
                     else
                         err;
@@ -3433,18 +3918,29 @@ fn executeMultiTableCommitOnce(
                     });
                     return error.CommitDecisionUnknown;
                 };
-                switch (durable_status) {
-                    .committed => {
+                switch (durable_status.status) {
+                    .committed => barrier: {
                         abort_on_error = false;
-                        // The decision is durable, but the requested sync or
-                        // visibility barrier did not complete. Preserve that
-                        // failure while finishing best-effort propagation.
+                        var failure = durable_status.barrier_failure orelse break :barrier;
+                        // A status lookup may find the durable decision after
+                        // leadership changes. Reissue only that same decision
+                        // with its original epoch and sync level, once.
+                        if (retryStatementDelivery(failure)) retry: {
+                            allowStatementRediscovery(options) catch break :retry;
+                            const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+                            const deadline = @min(limit, options.external_deadline_ns orelse limit);
+                            worker.resolveBarrierUntil(alloc, participant.group_id, participant.table_name, decision, deadline, options.post_commit_cancellation) catch |retry_err| {
+                                failure = retry_err;
+                                break :retry;
+                            };
+                            break :barrier;
+                        }
                         std.log.warn("transaction commit visibility barrier failed table={s} group_id={} err={s}", .{
-                            participant.table_name, participant.group_id, @errorName(err),
+                            participant.table_name, participant.group_id, @errorName(failure),
                         });
                         visibility_pending = true;
-                        visibility_repair_required = err == error.EnrichmentWorkerFailed;
-                        visibility_retry_pending = err != error.EnrichmentWorkerFailed;
+                        visibility_repair_required = failure == error.EnrichmentWorkerFailed;
+                        visibility_retry_pending = !visibility_repair_required;
                     },
                     .pending => {
                         // Once the commit submission may have crossed the
@@ -3480,8 +3976,9 @@ fn executeMultiTableCommitOnce(
         fanout_slots,
         options,
     );
-    const follower_start: usize = @min(fanout_slots.len, 1);
-    for (fanout_slots[follower_start..], follower_start..) |slot, participant_index| {
+    // All slots were reset before follower delivery. Slot zero may now
+    // carry a failed coordinator seal or retirement, even with no followers.
+    for (fanout_slots, 0..) |slot, participant_index| {
         if (slot.err) |err| {
             const participant = participants.items[participant_index];
             const visibility_error = isPostCommitVisibilityError(err);
@@ -3573,13 +4070,20 @@ const coordinator_resolution_retry_ns: u64 = 25 * std.time.ns_per_ms;
 /// identity. Status is probed after every failed submission; retries are
 /// idempotent and occur only on this failure path, keeping the normal commit
 /// path at one Raft round trip.
+// Durable status alone says nothing about completion of a requested
+// visibility barrier. Only an exact resolve response proves both.
+const DecisionRecovery = struct {
+    status: db_mod.types.TxnStatus,
+    barrier_failure: ?anyerror,
+};
+
 fn resolveCoordinatorDecisionAfterFailure(
     alloc: std.mem.Allocator,
     worker: ParticipantWorker,
     participant: ParticipantTxn,
     decision: TxnResolveRequest,
     initial_resolve_error: anyerror,
-) !db_mod.types.TxnStatus {
+) !DecisionRecovery {
     return try resolveCoordinatorDecisionAfterFailureUntil(
         alloc,
         worker,
@@ -3597,7 +4101,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
     decision: TxnResolveRequest,
     initial_resolve_error: anyerror,
     deadline_ns: u64,
-) !db_mod.types.TxnStatus {
+) !DecisionRecovery {
     var attempts: usize = 1;
     var last_resolve_error = initial_resolve_error;
     var last_status_error: ?anyerror = null;
@@ -3613,7 +4117,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             break :status_failure null;
         };
         if (status) |observed| switch (observed) {
-            .committed, .aborted => return observed,
+            .committed, .aborted => return .{ .status = observed, .barrier_failure = last_resolve_error },
             .pending => {},
         };
         if (platform_time.monotonicNs() >= deadline_ns) {
@@ -3637,7 +4141,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             if (now_ns < deadline_ns) sleepNs(@min(coordinator_resolution_retry_ns, deadline_ns - now_ns));
             continue;
         };
-        return .committed;
+        return .{ .status = .committed, .barrier_failure = null };
     }
 }
 
@@ -3915,6 +4419,27 @@ fn runPrepareFanout(
     }
 }
 
+// Only after an irrevocable decision. A retry sends the same decision or
+// proof request to the same group. Never repeat a proposal or prepare.
+fn retryStatementDelivery(err: anyerror) bool {
+    return switch (err) {
+        error.LeaderUnavailable,
+        error.GroupLeaderUnavailable,
+        error.NotLeader,
+        error.ReadUnavailable,
+        error.RaftApplyWriterUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+fn allowStatementRediscovery(options: ExecuteOptions) !void {
+    try options.post_commit_cancellation.check();
+    try options.completion_context.ensureActive();
+    if (options.external_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+}
+
 const ResolveFollowerFanoutTask = struct {
     fn run(
         worker: ParticipantWorker,
@@ -3977,7 +4502,10 @@ fn runResolveFollowerFanout(
 ) void {
     std.debug.assert(participants.len == participant_ids.len and participants.len == slots.len);
     for (slots) |*slot| slot.reset();
-    if (participants.len <= 1) return;
+    if (participants.len <= 1) {
+        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, true, options);
+        return;
+    }
     const width = fanoutWidth(options, participants.len - 1);
     var start: usize = 1;
     while (start < participants.len) : (start += width) {
@@ -4024,7 +4552,19 @@ fn runResolveFollowerFanout(
                 &slots[i],
             );
         }
-        acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true);
+        // Revisit only unavailable, unacknowledged followers. All fanout
+        // tasks have joined, so no two dispatches can own the same slot.
+        if (participants[0].route_fence) |route| if (route.statement_timeline != null) {
+            for (start..end) |i| {
+                const err = slots[i].err orelse continue;
+                if (slots[i].acknowledgement_ready or !retryStatementDelivery(err)) continue;
+                allowStatementRediscovery(options) catch break;
+                slots[i].reset();
+                ResolveFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, commit_version, sync_level, resume_committed, options.post_commit_cancellation, &slots[i]);
+            }
+        };
+        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, true, options))
+            acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true);
     }
 }
 
@@ -4214,11 +4754,12 @@ fn validateParticipantEpochs(alloc: std.mem.Allocator, catalog: table_catalog.Ca
     }
 }
 
-fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, bound: bool) !void {
+fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity, topology_epoch: u64, range: *const TableRoutes.manager.RangeRecord, timeline: @FieldType(StatementFence, "statement_timeline"), bound: bool) !void {
     const manager = @import("../metadata/table_manager.zig");
     const range_id = manager.rangeDocIdentityRangeId(range.*);
     const fence: @import("../metadata/api.zig").CatalogRouteFence = .{
         .metadata_group_id = identity.group_id,
+        .statement_timeline = timeline,
         .metadata_incarnation = identity.incarnation,
         .catalog_revision = 0,
         .table_id = range.table_id,
@@ -4227,8 +4768,9 @@ fn bindParticipantRoute(participant: *ParticipantTxn, identity: RoutingIdentity,
     };
     if (participant.route_fence) |observed| {
         if (observed.table_id != fence.table_id or observed.route.range_id != range_id or
+            !std.meta.eql(observed.statement_timeline, fence.statement_timeline) or
             !std.meta.eql(observed.route.identity_namespace, fence.route.identity_namespace)) return error.TopologyChanged;
-    } else if (bound) {
+    } else if (bound or timeline != null) {
         participant.route_fence = fence;
     }
 }
@@ -4406,19 +4948,22 @@ fn routeParticipants(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSou
         if (identity.verified_revision != null and groups.count() != 0)
             try enlisted.append(alloc, .{ .table_name = table.table_name, .table_id = routes.ranges[0].table_id, .topology_epoch = topology_epoch });
         const decision_epoch = table_catalog.decisionEpochForAuthority(identity.group_id, identity.incarnation, topology_epoch);
-        if (bound_incarnation != null or routes.guard_owners.count() != 0) {
+        // A verified generation supplies the timeline through its indexed
+        // route. Unbound ordinary writes still need ordered completion.
+        if (identity.verified_revision != null or bound_incarnation != null or routes.guard_owners.count() != 0 or routes.descriptor.?.statement_timeline != null) {
             if (identity.verified_revision != null) {
                 for (groups.values()) |index| {
                     const participant = &participants.items[index];
                     const range = try generation.?.indexed.rangeForGroup(routes.ranges[0].table_id, participant.group_id, budget);
-                    try bindParticipantRoute(participant, identity, topology_epoch, range, bound_incarnation != null);
+                    const participant_route = try table_catalog.generationDecisionRoute(generation.?, table.table_name, participant.group_id, budget);
+                    try bindParticipantRoute(participant, identity, topology_epoch, range, participant_route.statement_timeline, bound_incarnation != null);
                 }
             } else {
                 var remaining = groups.count();
                 for (routes.ranges) |range| {
                     if (remaining == 0) break;
                     const index = groups.get(range.group_id) orelse continue;
-                    try bindParticipantRoute(&participants.items[index], identity, topology_epoch, range, bound_incarnation != null);
+                    try bindParticipantRoute(&participants.items[index], identity, topology_epoch, range, routes.descriptor.?.statement_timeline, bound_incarnation != null);
                     remaining -= 1;
                 }
                 if (remaining != 0) return error.TopologyChanged;
@@ -4879,6 +5424,11 @@ pub fn encodeTxnResolveRequest(alloc: std.mem.Allocator, req: TxnResolveRequest)
     defer out.deinit(alloc);
     if (req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-resolve-v1\",");
     try out.appendSlice(alloc, base);
+    if (req.statement_abort_group != 0) {
+        if (req.status != .aborted or req.restore_staging_scope != null or req.restore_staging_plan_id != null) return error.InvalidTxnRequest;
+        if (comptime @hasField(TxnResolveRequest, "external_decision_owner")) if (req.external_decision_owner != null) return error.InvalidTxnRequest;
+        try out.print(alloc, ",\"statement_abort_group\":{d}", .{req.statement_abort_group});
+    }
     if (req.external_decision_owner) |owner| {
         try owner.validate();
         try out.print(alloc, ",\"_external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
@@ -5741,7 +6291,11 @@ pub fn parseTxnResolveRequest(alloc: std.mem.Allocator, body: []const u8) !TxnRe
         route = parsed_route.value;
     }
     const restore_scope = if (obj.get("restore_staging_scope")) |value| try integrity_wire.parseGenerationSet(value) else null;
+    const abort_group = try optionalU64(obj, "statement_abort_group");
+    if (abort_group != 0 and (restore_scope != null or obj.contains("_external_decision_owner") or
+        !std.mem.eql(u8, requireString(obj, "status"), "aborted"))) return error.InvalidTxnRequest;
     return .{
+        .statement_abort_group = abort_group,
         .route_fence = route,
         .external_decision_owner = owner,
         .restore_staging_scope = restore_scope,
@@ -6163,7 +6717,8 @@ fn abortParticipantsWithOptions(
         // the client it lost until the coordinator decision is committed and
         // applied; follower delivery remains recoverable from that record.
         .sync_level = .write,
-    }) catch {
+    }) catch |delivery_err| {
+        std.log.warn("transaction abort decision requires readback group_id={} err={s}", .{ coordinator.group_id, @errorName(delivery_err) });
         const status = worker.statusGroupWithRequest(
             alloc,
             coordinator.group_id,
@@ -6204,7 +6759,8 @@ fn abortParticipantsWithContactMask(
         .status = .aborted,
         .commit_version = timestamp,
         .sync_level = .write,
-    }) catch {
+    }) catch |delivery_err| {
+        std.log.warn("transaction abort decision requires readback group_id={} err={s}", .{ coordinator.group_id, @errorName(delivery_err) });
         const status = worker.statusGroupWithRequest(alloc, coordinator.group_id, coordinator.table_name, coordinator.statusRequest(txn_id), null) catch
             return error.AbortDecisionNotDurable;
         if (status != .aborted) return error.AbortDecisionNotDurable;
@@ -6228,15 +6784,17 @@ const AbortFollowerFanoutTask = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         slot.reset();
-        if (resolve) worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, .{
+        const timeline = if (coordinator.route_fence) |fence| fence.statement_timeline != null else false;
+        if (resolve or timeline) worker.resolveGroup(arena.allocator(), participant.group_id, participant.table_name, .{
             .restore_staging_scope = participant.restore_staging_scope,
             .restore_staging_plan_id = participant.restore_staging_plan_id,
             .txn_id = txn_id,
+            .statement_abort_group = if (timeline) coordinator.group_id else 0,
             .status = .aborted,
             .commit_version = timestamp,
             .sync_level = .write,
         }) catch |err| {
-            if (!allow_missing_state or err != error.TxnNotFound) {
+            if (timeline or !allow_missing_state or err != error.TxnNotFound) {
                 slot.err = err;
                 return;
             }
@@ -6244,10 +6802,74 @@ const AbortFollowerFanoutTask = struct {
         // Join the independently proven resolutions before constructing a
         // bounded coordinator command. Failed followers retain recovery debt.
         slot.acknowledgement_ready = true;
-        _ = coordinator;
         _ = participant_id;
     }
 };
+
+fn statementParticipants(participants: []const ParticipantTxn) !bool {
+    var activated: usize = 0;
+    for (participants) |member| {
+        const fence = member.route_fence orelse continue;
+        const timeline = fence.statement_timeline orelse continue;
+        const first = participants[0].route_fence orelse return error.IncompatibleTimeline;
+        if (member.group_id != fence.route.group_id or fence.table_id != first.table_id or
+            !std.mem.eql(u8, member.table_name, participants[0].table_name) or
+            !std.meta.eql(first.statement_timeline orelse return error.IncompatibleTimeline, timeline) or
+            member.restore_staging_scope != null or member.restore_staging_plan_id != null) return error.IncompatibleTimeline;
+        activated += 1;
+    }
+    if (activated != 0 and (activated != participants.len or activated > 64)) return error.IncompatibleTimeline;
+    return activated != 0;
+}
+
+/// All follower windows must finish before sealing the coordinator.
+/// Each owner independently verifies its peers. A transport success
+/// alone cannot authorize retirement. Never split a seal into ACKs.
+fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []const ParticipantFanoutSlot, options: ExecuteOptions, pending: *usize) !void {
+    pending.* = 0;
+    if (participants.len == 0 or participants.len > 64 or participants.len != ids.len or slots.len != ids.len)
+        return error.InvalidTxnRequest;
+    for (slots[1..], 1..) |slot, i| if (!slot.acknowledgement_ready) {
+        pending.* = i;
+        return error.IncompleteDelivery;
+    };
+    const send = worker.vtable.acknowledge_many_group orelse return error.TimelineDecisionRequired;
+    for (0..participants.len + 1) |step| {
+        const i = if (step == participants.len) 0 else step;
+        pending.* = i;
+        const member = participants[i];
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        // First ask the coordinator to certify delivery. The full roster
+        // identifies a retirement request on every subsequent call.
+        const req = TxnAcknowledgeManyRequest{ .txn_id = txn_id, .participants = if (step == 0) ids[0..1] else ids };
+        send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req) catch |err| {
+            // Resolve the leader again for just this idempotent seal or
+            // retirement. Never repeat BEGIN, a mutation or the decision.
+            // Each independently routed step may rediscover its own leader once.
+            // Local Raft dispatch returns LeaderUnavailable directly. The
+            // routed HTTP handler maps it to GroupLeaderUnavailable.
+            if (!retryStatementDelivery(err)) return err;
+            try allowStatementRediscovery(options);
+            _ = arena.reset(.free_all);
+            try send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req);
+        };
+    }
+}
+
+fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []ParticipantFanoutSlot, end: usize, committed: bool, options: ExecuteOptions) bool {
+    if (participants.len == 0 or participants[0].route_fence == null or participants[0].route_fence.?.statement_timeline == null) return false;
+    if (end == participants.len) {
+        var pending: usize = 0;
+        finishStatementParticipants(worker, txn_id, participants, ids, slots, options, &pending) catch |err| {
+            // The decision has one outstanding delivery barrier. Attribute
+            // the failure to its actual target, not every roster member.
+            slots[pending].acknowledgement_err = err;
+            if (committed) slots[pending].propagation_pending = true;
+        };
+    }
+    return true;
+}
 
 fn acknowledgeFollowerWindow(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, participant_ids: []const []const u8, slots: []ParticipantFanoutSlot, start: usize, end: usize, committed: bool) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -6290,7 +6912,11 @@ fn runAbortFollowerFanout(
     options: ExecuteOptions,
 ) void {
     std.debug.assert(participants.len == participant_ids.len and participants.len == slots.len);
-    if (participants.len <= 1) return;
+    if (participants.len == 0) return;
+    slots[0].reset();
+    if (participants.len == 1) {
+        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, false, options);
+    }
     const width = fanoutWidth(options, participants.len - 1);
     var start: usize = 1;
     while (start < participants.len) : (start += width) {
@@ -6307,11 +6933,15 @@ fn runAbortFollowerFanout(
             }
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
-        acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, false);
+        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, false, options))
+            acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, false);
     }
-    for (slots[1..], 1..) |slot, i| {
+    for (slots, 0..) |slot, i| {
         if (slot.err) |err| std.log.warn("transaction abort delivery failed table={s} group_id={} err={s}", .{ participants[i].table_name, participants[i].group_id, @errorName(err) });
-        if (slot.acknowledgement_err) |err| std.log.warn("transaction abort acknowledgement deferred table={s} group_id={} err={s}", .{ participants[0].table_name, participants[0].group_id, @errorName(err) });
+        if (slot.acknowledgement_err) |err| {
+            const target = if (participants[0].route_fence != null and participants[0].route_fence.?.statement_timeline != null) i else 0;
+            std.log.warn("transaction abort acknowledgement deferred table={s} group_id={} err={s}", .{ participants[target].table_name, participants[target].group_id, @errorName(err) });
+        }
     }
 }
 
@@ -6417,8 +7047,267 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!@import("builtin").is_test or @import("storage_source_options").control_only) return struct {};
     const Suite = struct {
+        test "distributed txn acknowledgement windows reject misdirected and expired installations before dispatch" {
+            const Receiver = struct {
+                calls: usize = 0,
+                wrong_reply: bool = false,
+                moved: bool = false,
+
+                fn receiveParent(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64, retire: bool) !ParentReply {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    _ = try accept(ptr, alloc, group, name, table_id, digest, until);
+                    const proof = OwnerProof{
+                        .placement = .{
+                            .node = std.math.maxInt(u64),
+                            .store = std.math.maxInt(u64),
+                            .replica = std.math.maxInt(u64),
+                            .version = std.math.maxInt(u64),
+                            .root = std.math.maxInt(u128),
+                        },
+                        .primary_root = std.math.maxInt(u128) - 1,
+                        .term = std.math.maxInt(u64),
+                        .signature = @splat(255),
+                    };
+                    if (self.moved) return .{ .moved = proof };
+                    if (retire != self.wrong_reply) return .{ .retired = .{
+                        .placement = proof.placement,
+                        .primary_root = proof.primary_root,
+                        .ack = .{ .term = proof.term, .index = std.math.maxInt(u64), .signature = proof.signature },
+                    } };
+                    return .{ .frozen = .{ .progress = .{
+                        .owner = .{ .lineage = @splat(255), .incarnation = @splat(255) },
+                        .position = .{ .term = std.math.maxInt(u64), .index = std.math.maxInt(u64) },
+                        .last = @fromBackingInt(std.math.maxInt(u128) - 1),
+                        .closed = @fromBackingInt(std.math.maxInt(u128) - 2),
+                        .seal = .{ .plan = @splat(255), .bounds = @splat(255), .copy = @splat(255) },
+                    }, .signature = @splat(255) } };
+                }
+
+                fn receiveSplit(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, until: u64) !StatementSuccessorAck {
+                    const ack = try accept(ptr, alloc, group, name, table_id, digest, until);
+                    return .{
+                        .mounted = .{ .group = group, .shard = 41, .range = 41, .primary_root = std.math.maxInt(u128), .bounds = @splat(255), .placement = .{ .node = 1, .store = 2, .replica = 3, .version = 4, .root = std.math.maxInt(u128) } },
+                        .ack = .{ .term = ack.term, .index = ack.index, .signature = @splat(255) },
+                    };
+                }
+                fn accept(ptr: *anyopaque, _: std.mem.Allocator, group: u64, name: []const u8, table_id: u64, digest: [32]u8, _: u64) !StatementInstallAck {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    try std.testing.expect(group == 42 and table_id == 7 and std.mem.eql(u8, name, "docs"));
+                    try std.testing.expectEqualDeep(@as([32]u8, @splat(9)), digest);
+                    return .{ .term = 3, .index = 17, .signature = @splat(1) };
+                }
+            };
+            var receiver = Receiver{};
+            const installer = StatementInstaller{ .ptr = &receiver, .install = Receiver.accept };
+            const a = std.testing.allocator;
+            const deadline = platform_time.monotonicNs() +| std.time.ns_per_s;
+            const command = StatementInstallRequest{ .group = 42, .table = "docs", .table_id = 7, .digest = @splat(9) };
+            const body = try std.json.Stringify.valueAlloc(a, command, .{});
+            defer a.free(body);
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 43, "docs", body, deadline));
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "other", body, deadline));
+            try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, 0));
+            try std.testing.expectEqual(0, receiver.calls);
+            const ack = try installStatement(installer, a, 42, "docs", body, deadline);
+            try std.testing.expectEqual(17, ack.installed.index);
+            var copy_request = command;
+            copy_request.copy = true;
+            try copy_request.validate(42, "docs");
+            const copy_body = try std.json.Stringify.valueAlloc(a, copy_request, .{});
+            defer a.free(copy_body);
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", copy_body, deadline));
+            for (0..4) |field| {
+                var bad_copy = copy_request;
+                switch (field) {
+                    0 => bad_copy.parent = .freeze,
+                    1 => bad_copy.successor = true,
+                    2 => bad_copy.inspect = true,
+                    else => bad_copy.drain = true,
+                }
+                try std.testing.expectError(error.InvalidInstallRequest, bad_copy.validate(42, "docs"));
+            }
+            var split_request = command;
+            split_request.successor = true;
+            const split_body = try std.json.Stringify.valueAlloc(a, split_request, .{});
+            defer a.free(split_body);
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", split_body, deadline));
+            var enabled = installer;
+            enabled.successor = Receiver.receiveSplit;
+            for ([_]u2{ 1, 2, 3 }) |flags| {
+                var invalid = split_request;
+                invalid.inspect = flags & 1 != 0;
+                invalid.drain = flags & 2 != 0;
+                const mixed = try std.json.Stringify.valueAlloc(a, invalid, .{});
+                defer a.free(mixed);
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed, deadline));
+            }
+            try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 41, "docs", split_body, deadline));
+            try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", split_body, 0));
+            try std.testing.expectEqual(1, receiver.calls);
+            const reply = try installStatement(enabled, a, 42, "docs", split_body, deadline);
+            try std.testing.expectEqual(2, receiver.calls);
+            try std.testing.expectEqual(42, reply.successor.mounted.group);
+            const encoded = try std.json.Stringify.valueAlloc(a, reply, .{});
+            defer a.free(encoded);
+            try std.testing.expect(encoded.len <= 1024);
+            const parsed = try std.json.parseFromSlice(InstallationReply, a, encoded, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualDeep(reply, parsed.value);
+            enabled.parent = Receiver.receiveParent;
+            for ([_]bool{ false, true }) |retire| {
+                var parent = command;
+                parent.parent = if (retire) .restore_and_retire else .freeze;
+                const input = try std.json.Stringify.valueAlloc(a, parent, .{});
+                defer a.free(input);
+                const before = receiver.calls;
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", input, deadline));
+                try std.testing.expectError(error.Timeout, installStatement(enabled, a, 42, "docs", input, 0));
+                for (1..8) |flags| {
+                    var invalid = parent;
+                    invalid.inspect = flags & 1 != 0;
+                    invalid.drain = flags & 2 != 0;
+                    invalid.successor = flags & 4 != 0;
+                    const mixed = try std.json.Stringify.valueAlloc(a, invalid, .{});
+                    defer a.free(mixed);
+                    try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", mixed, deadline));
+                }
+                try std.testing.expectEqual(before, receiver.calls);
+                const result = try installStatement(enabled, a, 42, "docs", input, deadline);
+                const wire = try std.json.Stringify.valueAlloc(a, result, .{});
+                defer a.free(wire);
+                try std.testing.expect(wire.len <= 1024);
+                const response = try std.json.parseFromSlice(InstallationReply, a, wire, .{});
+                defer response.deinit();
+                const received = try response.value.parentReply(retire);
+                if (retire) {
+                    try std.testing.expectEqualDeep(result.retired, received.retired);
+                } else {
+                    try std.testing.expectEqual(std.math.maxInt(u128) - 1, @backingInt(received.frozen.progress.last));
+                    try std.testing.expectEqualDeep(result.frozen, try FrozenWire.encode(received.frozen));
+                }
+                try std.testing.expectError(error.InvalidInstallRequest, response.value.parentReply(!retire));
+                try std.testing.expectError(error.InvalidInstallRequest, ack.parentReply(retire));
+                try std.testing.expectError(error.InvalidInstallRequest, reply.parentReply(retire));
+                receiver.wrong_reply = true;
+                try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, deadline));
+                receiver.wrong_reply = false;
+                receiver.moved = true;
+                defer receiver.moved = false;
+                if (retire) {
+                    try std.testing.expectError(error.InvalidInstallRequest, installStatement(enabled, a, 42, "docs", input, deadline));
+                } else {
+                    const moved = try installStatement(enabled, a, 42, "docs", input, deadline);
+                    const bytes = try std.json.Stringify.valueAlloc(a, moved, .{});
+                    defer a.free(bytes);
+                    try std.testing.expect(bytes.len <= 1024);
+                    const decoded = try std.json.parseFromSlice(InstallationReply, a, bytes, .{});
+                    defer decoded.deinit();
+                    try std.testing.expectEqualDeep(moved.moved, (try decoded.value.parentReply(false)).moved);
+                    try std.testing.expectError(error.InvalidInstallRequest, decoded.value.parentReply(true));
+                    const advanced = InstallationReply{ .advanced = .{ .owner = moved.moved, .sequence = std.math.maxInt(u64) } };
+                    const raw = try std.json.Stringify.valueAlloc(a, advanced, .{});
+                    defer a.free(raw);
+                    try std.testing.expect(raw.len <= 1024);
+                    const back = try std.json.parseFromSlice(InstallationReply, a, raw, .{});
+                    defer back.deinit();
+                    try std.testing.expectEqualDeep(advanced.advanced, (try back.value.parentReply(false)).advanced);
+                    try std.testing.expectError(error.InvalidInstallRequest, back.value.parentReply(true));
+                    const inspection = InstallationReply{ .owner = moved.moved };
+                    try std.testing.expectError(error.InvalidInstallRequest, inspection.parentReply(false));
+                    try std.testing.expectError(error.InvalidInstallRequest, inspection.parentReply(true));
+                }
+            }
+        }
+
+        test "distributed txn acknowledgement windows bind ordinary writes without explicit catalog guards" {
+            const manager = @import("../metadata/table_manager.zig");
+            const Fixture = struct {
+                tables: [1]manager.TableRecord,
+                delivered: usize = 0,
+
+                fn snapshot(ptr: *anyopaque) !@import("../metadata/api.zig").AdminSnapshot {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    return .{
+                        .status = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('1'), .metrics = .{} },
+                        .tables = self.tables[0..],
+                        .ranges = @constCast((&[_]manager.RangeRecord{
+                            .{ .group_id = 7001, .table_id = 7, .start_key = "", .end_key = "doc:m" },
+                            .{ .group_id = 7002, .table_id = 7, .start_key = "doc:m", .end_key = null },
+                        })[0..]),
+                        .stores = &.{},
+                        .placement_intents = &.{},
+                        .split_transitions = &.{},
+                        .merge_transitions = &.{},
+                    };
+                }
+
+                fn release(_: *anyopaque, _: *@import("../metadata/api.zig").AdminSnapshot) void {}
+
+                fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnBeginRequest) !void {
+                    try std.testing.expectEqual(2, req.participants.len);
+                }
+
+                fn prepare(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnPrepareRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const route = req.route_fence orelse return error.MissingTimeline;
+                    try std.testing.expectEqualDeep(self.tables[0].statement_timeline, route.statement_timeline);
+                    try std.testing.expectEqual(group, route.route.group_id);
+                }
+
+                fn resolve(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest) !void {
+                    try std.testing.expect(req.status == .committed);
+                }
+
+                fn status(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
+                    return .pending;
+                }
+
+                fn legacy(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnAcknowledgeRequest) !void {
+                    return error.UnexpectedLegacyAck;
+                }
+
+                fn complete(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(self.delivered < 3);
+                    try std.testing.expectEqual(@as(u64, if (self.delivered == 1) 7002 else 7001), group);
+                    try std.testing.expectEqual(@as(usize, if (self.delivered == 0) 1 else 2), req.participants.len);
+                    self.delivered += 1;
+                }
+            };
+            var fixture = Fixture{ .tables = .{.{ .table_id = 7, .name = "docs", .placement_role = "data", .statement_timeline = try manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1) }} };
+            const source = table_catalog.CatalogSource{ .ptr = &fixture, .vtable = &.{ .admin_snapshot = Fixture.snapshot, .free_admin_snapshot = Fixture.release } };
+            const worker = ParticipantWorker{ .ptr = &fixture, .vtable = &.{ .begin_group = Fixture.begin, .prepare_group = Fixture.prepare, .resolve_group = Fixture.resolve, .status_group = Fixture.status, .acknowledge_group = Fixture.legacy, .acknowledge_many_group = Fixture.complete } };
+            const outcome = try executeMultiTableCommitWithOptions(std.testing.allocator, source, worker, @splat(7), 10_000, 10_001, &.{.{
+                .table_name = "docs",
+                .writes = &.{ .{ .key = "doc:a", .value = "{}" }, .{ .key = "doc:z", .value = "{}" } },
+            }}, .write, null, .{ .report_post_commit_failure = true });
+            try std.testing.expect(outcome == .committed);
+            try std.testing.expectEqual(3, fixture.delivered);
+        }
+
+        test "distributed txn acknowledgement windows preserve the abort routing hint only for ordinary aborts" {
+            const a = std.testing.allocator;
+            var request = TxnResolveRequest{ .txn_id = @splat(41), .status = .aborted, .commit_version = 25, .statement_abort_group = 21 };
+            const payload = try encodeTxnResolveRequest(a, request);
+            defer a.free(payload);
+            const recovered = try parseTxnResolveRequest(a, payload);
+            try std.testing.expectEqual(21, recovered.statement_abort_group);
+            request.status = .committed;
+            try std.testing.expectError(error.InvalidTxnRequest, encodeTxnResolveRequest(a, request));
+            request.statement_abort_group = 0;
+            const legacy = try encodeTxnResolveRequest(a, request);
+            defer a.free(legacy);
+            try std.testing.expect(std.mem.indexOf(u8, legacy, "statement_abort_group") == null);
+            try std.testing.expectEqual(0, (try parseTxnResolveRequest(a, legacy)).statement_abort_group);
+        }
+
         test "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" {
             const Recorder = struct {
+                order: [6]u64 = @splat(0),
+                unavailable: u8 = 0,
+                other_unavailable: bool = false,
+                leader_error: anyerror = error.GroupLeaderUnavailable,
                 batches: usize = 0,
                 singles: usize = 0,
                 members: usize = 0,
@@ -6436,9 +7325,18 @@ fn implementationTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.singles += 1;
                 }
-                fn many(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
+                fn many(ptr: *anyopaque, _: std.mem.Allocator, group: u64, _: []const u8, req: TxnAcknowledgeManyRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.batches < self.order.len) self.order[self.batches] = group;
                     self.batches += 1;
+                    if (group == 9 and self.other_unavailable) {
+                        self.other_unavailable = false;
+                        return self.leader_error;
+                    }
+                    if (group == 8 and self.unavailable != 0) {
+                        self.unavailable -= 1;
+                        return self.leader_error;
+                    }
                     try std.testing.expect(req.participants.len <= 64);
                     for (req.participants) |id| try std.testing.expect(!std.mem.eql(u8, id, "excluded"));
                     if (self.failure) |err| return err;
@@ -6452,6 +7350,46 @@ fn implementationTests() type {
             var slots: [132]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
             slots[2] = .{ .err = error.GroupLeaderUnavailable };
             const txn: db_mod.types.TxnId = @splat(1);
+            var pending: usize = 0;
+            var ordered_recorder = Recorder{};
+            var ordered_members = participants[0..3].*;
+            ordered_members[1].group_id = 8;
+            ordered_members[2].group_id = 9;
+            const roster = [_][]const u8{ "leader", "one", "two" };
+            try std.testing.expectError(error.IncompleteDelivery, finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, slots[0..3], .{}, &pending));
+            try std.testing.expectEqual(0, ordered_recorder.batches);
+            const ready: [3]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
+            try finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, ordered_recorder.order[0..4]);
+            var transient = Recorder{ .unavailable = 1 };
+            try finishStatementParticipants(transient.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, transient.order[0..transient.batches]);
+            try std.testing.expectEqual(10, transient.members);
+            try std.testing.expect(!retryStatementDelivery(error.RaftBatchWriteOutcomeUnknown));
+            try std.testing.expect(!retryStatementDelivery(error.DecisionConflict));
+            try std.testing.expect(!retryStatementDelivery(error.UnexpectedHttpStatus));
+            var busy = Recorder{ .unavailable = 1, .leader_error = error.ReadUnavailable };
+            try finishStatementParticipants(busy.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, busy.order[0..busy.batches]);
+            var local_loss = Recorder{ .unavailable = 1, .leader_error = error.LeaderUnavailable };
+            try finishStatementParticipants(local_loss.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, local_loss.order[0..local_loss.batches]);
+            try std.testing.expectEqual(10, local_loss.members);
+            var separate = Recorder{ .unavailable = 1, .other_unavailable = true, .leader_error = error.ReadUnavailable };
+            try finishStatementParticipants(separate.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 9, 7 }, &separate.order);
+            try std.testing.expectEqual(10, separate.members);
+            var offline = Recorder{ .unavailable = 2 };
+            try std.testing.expectError(error.GroupLeaderUnavailable, finishStatementParticipants(offline.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending));
+            try std.testing.expectEqual(3, offline.batches);
+            try std.testing.expectEqual(1, pending);
+            var seal_lost = Recorder{ .failure = error.ConnectionRefused };
+            try std.testing.expectError(error.ConnectionRefused, finishStatementParticipants(seal_lost.worker(), txn, ordered_members[0..1], roster[0..1], ready[0..1], .{}, &pending));
+            try std.testing.expectEqual(0, pending);
+            var expired = Recorder{ .unavailable = 1 };
+            try std.testing.expectError(error.DeadlineExceeded, finishStatementParticipants(expired.worker(), txn, &ordered_members, &roster, &ready, .{ .external_deadline_ns = 1 }, &pending));
+            try std.testing.expectEqual(2, expired.batches);
+            try std.testing.expectEqual(10, ordered_recorder.members);
             acknowledgeFollowerWindow(recorder.worker(), txn, &participants, &ids, &slots, 1, slots.len, true);
             try std.testing.expectEqual(@as(usize, 3), recorder.batches);
             try std.testing.expectEqual(@as(usize, 130), recorder.members);
@@ -7716,7 +8654,8 @@ fn consumerTests() type {
                     self.status_calls += 1;
                     return error.InjectedStatusFailure;
                 }
-                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     try ensureDecisionRecoveryDeadline(deadline_ns);
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
@@ -7735,7 +8674,8 @@ fn consumerTests() type {
                 .{ .txn_id = txn_id, .commit_version = 10_001, .status = .committed, .topology_epoch = 0, .sync_level = .write },
                 error.InjectedResolveFailure,
             );
-            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status);
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status.status);
+            try std.testing.expect(status.barrier_failure == null);
             try std.testing.expectEqual(@as(usize, 1), recorder.status_calls);
             try std.testing.expectEqual(@as(usize, 1), recorder.resolve_calls);
         }
@@ -7768,7 +8708,8 @@ fn consumerTests() type {
                     self.status_calls += 1;
                     return error.InjectedStatusFailure;
                 }
-                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     try ensureDecisionRecoveryDeadline(deadline_ns);
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
@@ -7823,7 +8764,8 @@ fn consumerTests() type {
                     try std.testing.expectEqual(self.expected_deadline_ns, deadline_ns);
                     return error.InjectedStatusFailure;
                 }
-                fn resolveUntil(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.resolve_until_calls += 1;
                     try std.testing.expectEqual(self.expected_deadline_ns, deadline_ns);
@@ -7842,7 +8784,8 @@ fn consumerTests() type {
                 error.InjectedResolveFailure,
                 deadline_ns,
             );
-            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status);
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status.status);
+            try std.testing.expect(status.barrier_failure == null);
             try std.testing.expectEqual(@as(usize, 1), recorder.status_until_calls);
             try std.testing.expectEqual(@as(usize, 1), recorder.resolve_until_calls);
 
@@ -8422,7 +9365,7 @@ fn consumerTests() type {
 
             const Recorder = struct {
                 reject_origin: bool = false,
-                ambiguous_labelled_begin: bool = false,
+                labelled_begin_failure: ?anyerror = null,
                 status_calls: usize = 0,
                 begins: std.ArrayListUnmanaged(u64) = .empty,
                 prepares: std.ArrayListUnmanaged(u64) = .empty,
@@ -8450,7 +9393,7 @@ fn consumerTests() type {
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{
-                        .supports_transaction_producers = self.ambiguous_labelled_begin,
+                        .supports_transaction_producers = self.labelled_begin_failure != null,
                         .ptr = self,
                         .vtable = &.{
                             .begin_group = begin,
@@ -8465,7 +9408,7 @@ fn consumerTests() type {
                 fn begin(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnBeginRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.reject_origin) return error.SourceTransactionIdentityConflict;
-                    if (self.ambiguous_labelled_begin) return error.UnexpectedHttpStatus;
+                    if (self.labelled_begin_failure) |failure| return failure;
                     try std.testing.expectEqual(@as(usize, if (self.includes_audit) 3 else 2), req.participants.len);
                     if (self.includes_audit) {
                         try std.testing.expectEqualStrings("table2:00000004:docs:7002", req.participants[0]);
@@ -8535,7 +9478,7 @@ fn consumerTests() type {
                 fn status(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.status_calls += 1;
-                    return if (self.reject_origin or self.ambiguous_labelled_begin) .committed else .pending;
+                    return if (self.reject_origin or self.labelled_begin_failure != null) .committed else .pending;
                 }
 
                 fn acknowledge(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, _: []const u8, req: TxnAcknowledgeRequest) !void {
@@ -8571,13 +9514,20 @@ fn consumerTests() type {
                     try std.testing.expectEqual(producer == .ordinary, intent.completion_ordinary_producer);
                     try std.testing.expectEqual(producer == .legacy_cdc, intent.completion_legacy_producer);
                 }
-                {
-                    var ambiguous: Recorder = .{ .ambiguous_labelled_begin = true };
-                    defer ambiguous.deinit(a);
-                    try std.testing.expectError(error.CommitDecisionUnknown, executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), ambiguous.worker(), @splat(28), 10, 11, &labelled, .write, null, .{ .retain_terminal = true }));
-                    try std.testing.expectEqual(@as(usize, 0), ambiguous.status_calls);
-                    try std.testing.expectEqual(@as(usize, 0), ambiguous.prepares.items.len);
-                    try std.testing.expectEqual(@as(usize, 0), ambiguous.resolves.items.len);
+                for ([_]anyerror{ error.PreDecisionNotProposed, error.UnknownGroup, error.UnexpectedHttpStatus }) |failure| {
+                    for ([_]bool{ false, true }) |retain| {
+                        var rec: Recorder = .{ .labelled_begin_failure = failure };
+                        defer rec.deinit(a);
+                        const outcome = executeMultiTableCommitWithOptions(a, FakeCatalog.iface(), rec.worker(), @splat(28), 10, 11, &labelled, .write, null, .{ .retain_terminal = retain });
+                        if (retain or failure == error.UnexpectedHttpStatus) {
+                            try std.testing.expectError(error.CommitDecisionUnknown, outcome);
+                        } else {
+                            try std.testing.expect((try outcome) == .conflict);
+                        }
+                        try std.testing.expectEqual(@as(usize, 0), rec.status_calls);
+                        try std.testing.expectEqual(@as(usize, 0), rec.prepares.items.len);
+                        try std.testing.expectEqual(@as(usize, 0), rec.resolves.items.len);
+                    }
                 }
                 var untouched = Recorder{};
                 defer untouched.deinit(a);
@@ -9346,7 +10296,7 @@ fn consumerTests() type {
                     try std.testing.expectError(error.AbortDecisionNotDurable, executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null));
                 }
             }
-            for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.ConstraintActivationInProgress, error.IntegrityTopologyBusy }) |prepare_failure| {
+            for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.ConstraintActivationInProgress, error.IntegrityTopologyBusy }) |prepare_failure| {
                 recorder.prepare_failure = prepare_failure;
                 recorder.abort_failure = false;
                 recorder.observed_status = .aborted;
@@ -9690,6 +10640,7 @@ fn consumerTests() type {
                 abort_calls: usize = 0,
                 second_conflict: bool = false,
                 retry_ambiguous_coordinator: bool = false,
+                lost_leader: bool = false,
                 worker_failure: bool = false,
                 post_commit_policy_failure: ?anyerror = null,
                 follower_retry_pending: bool = false,
@@ -9721,6 +10672,13 @@ fn consumerTests() type {
                     }
                     if (group_id == 7001) {
                         self.coordinator_resolve_calls += 1;
+                        if (self.lost_leader) {
+                            self.first_committed = true;
+                            if (self.coordinator_resolve_calls == 1) return error.LeaderUnavailable;
+                            self.coordinator_retry_sync_level = req.sync_level;
+                            if (self.worker_failure) return error.EnrichmentWorkerFailed;
+                            return;
+                        }
                         if (self.retry_ambiguous_coordinator) {
                             if (self.coordinator_resolve_calls == 1) return error.InjectedPostCommitAckFailure;
                             self.coordinator_retry_sync_level = req.sync_level;
@@ -9742,7 +10700,8 @@ fn consumerTests() type {
                     if (group_id == 7001 and self.first_committed) return .committed;
                     return .pending;
                 }
-                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     try ensureDecisionRecoveryDeadline(deadline_ns);
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
@@ -9985,7 +10944,31 @@ fn consumerTests() type {
                 .{ .report_post_commit_failure = false },
             );
             try std.testing.expect(ambiguous == .committed);
+            try std.testing.expect(!ambiguous.committed.visibility_pending);
             try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .write), recorder.coordinator_retry_sync_level);
+            for ([_]bool{ false, true }) |repair_required| {
+                recorder = .{ .lost_leader = true, .worker_failure = repair_required };
+                const recovered = try executeMultiTableCommitWithOptions(
+                    std.testing.allocator,
+                    FakeCatalog.iface(),
+                    recorder.worker(),
+                    ambiguous_txn_id,
+                    40_000,
+                    40_001,
+                    &.{.{ .table_name = "docs", .writes = &.{
+                        .{ .key = "doc:a", .value = "{}" },
+                        .{ .key = "doc:z", .value = "{}" },
+                    } }},
+                    .enrichments,
+                    null,
+                    .{ .report_post_commit_failure = false },
+                );
+                try std.testing.expectEqual(repair_required, recovered.committed.visibility_pending);
+                try std.testing.expectEqual(repair_required, recovered.committed.visibility_repair_required);
+                try std.testing.expectEqual(@as(usize, 2), recorder.coordinator_resolve_calls);
+                try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .enrichments), recorder.coordinator_retry_sync_level);
+                try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
+            }
             try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
         }
 

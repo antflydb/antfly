@@ -294,6 +294,11 @@ pub const AdminSource = struct {
         ensure_schema_reader_readiness: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.StoreDecoderReadiness = null,
         linearizable_snapshot: ?*const fn (ptr: *anyopaque, request: operation.RequestContext) anyerror!metadata_api.AdminSnapshot = null,
         provisioning_snapshot: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, node_id: u64) anyerror!@import("restore_staging.zig").ProvisioningSnapshot = null,
+        statement_barrier: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementBarrierGrant = null,
+        statement_source: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSourceGrant = null,
+        statement_parent: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementParentReply = null,
+        statement_split_delivery: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!routes.StatementSplitReply = null,
+        statement_preparation: ?*const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, routes.StatementPreparationRequest) anyerror!@import("storage/statement_activation.zig").Intent = null,
         restore_staging_authority: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) anyerror!@import("restore_staging.zig").AuthorityResponse = null,
         runtime_topology: ?*const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataRuntimeTopology = null,
         status: *const fn (ptr: *anyopaque) anyerror!metadata_api.MetadataStatus,
@@ -825,6 +830,11 @@ pub const AdminSource = struct {
                 .planning_snapshot = metadataHttpServicePlanningSnapshot,
                 .admin_snapshot = metadataHttpServiceAdminSnapshot,
                 .provisioning_snapshot = metadataHttpServiceProvisioningSnapshot,
+                .statement_preparation = metadataHttpServiceStatementPreparation,
+                .statement_barrier = metadataHttpServiceStatementBarrier,
+                .statement_source = metadataHttpServiceStatementSource,
+                .statement_parent = metadataHttpServiceStatementParent,
+                .statement_split_delivery = metadataHttpServiceStatementSplitDelivery,
                 .restore_staging_authority = metadataHttpServiceRestoreStagingAuthority,
                 .routing_snapshot = metadataHttpServiceRoutingSnapshot,
                 .table_routing_snapshot = metadataHttpServiceTableRoutingSnapshot,
@@ -1051,6 +1061,65 @@ pub const AdminSource = struct {
     fn metadataServiceRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
         const svc: *service.MetadataService = @ptrCast(@alignCast(ptr));
         return captureRestoreStagingAuthority(service.MetadataService, svc, alloc, request, input);
+    }
+
+    fn metadataHttpServiceStatementBarrier(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementBarrierGrant {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return svc.statementBarrierGrant(alloc, try svc.statementLeaderTerm(request), input, request);
+    }
+    fn metadataHttpServiceStatementSource(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSourceGrant {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        return svc.statementSourceGrant(alloc, try svc.statementLeaderTerm(request), input, request);
+    }
+
+    fn metadataHttpServiceStatementParent(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementParentReply {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        const action = input.parent orelse return error.InvalidTableTransitionFence;
+        const term = try svc.statementLeaderTerm(request);
+        const grant = try svc.statementParentGrant(alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
+        return routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
+    }
+
+    fn metadataHttpServiceStatementSplitDelivery(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !routes.StatementSplitReply {
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        const receiver = input.split_receiver orelse return error.InvalidTableTransitionFence;
+        try request.ensureActive();
+        const term = try svc.statementLeaderTerm(request);
+        const delivery = try svc.loadStatementSplitDelivery(alloc, term, input.table, receiver, input.digest, request);
+        defer alloc.free(delivery.decision);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const record = try store.getTable(alloc, svc.metadata_group_id, input.table) orelse return error.InvalidTableTransitionFence;
+        if (record.table_id != input.table or record.statement_timeline == null or !std.mem.eql(u8, record.name, input.name))
+            return error.InvalidTableTransitionFence;
+        const reply = try routes.StatementSplitReply.encode(alloc, receiver, delivery.decision, delivery.parent_key);
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return reply;
+    }
+
+    fn metadataHttpServiceStatementPreparation(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: routes.StatementPreparationRequest) !@import("storage/statement_activation.zig").Intent {
+        const activation = @import("storage/statement_activation.zig");
+        const svc: *service.MetadataHttpService = @ptrCast(@alignCast(ptr));
+        try request.ensureActive();
+        const term = try svc.statementLeaderTerm(request);
+        try svc.ensureLinearizableReadWithContext(request);
+        const store = svc.projectedStore() orelse return error.MissingMetadataStore;
+        const budget = @import("antfly_local_sources").api_routing_budget.RoutingBudget{
+            .deadline_ns = request.deadline_ns orelse return error.InvalidArgument,
+            .cancellation = request.cancellation,
+        };
+        const group = svc.metadata_group_id;
+        const bytes = try store.getStatementPreparationWithBudget(alloc, group, input.table, budget) orelse return error.MissingStatementPreparation;
+        const plan = try activation.decode(alloc, activation.Intent, bytes);
+        if (plan.metadata_group != group or plan.table != input.table or !std.meta.eql(try plan.digest(alloc), input.digest))
+            return error.InvalidTableTransitionFence;
+        const record = try store.getTable(alloc, group, input.table) orelse return error.MissingStatementPreparation;
+        if (record.table_id != input.table or record.statement_timeline != null or !std.mem.eql(u8, record.name, input.name))
+            return error.InvalidTableTransitionFence;
+        if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
+        try request.ensureActive();
+        return plan;
     }
 
     fn metadataHttpServiceRestoreStagingAuthority(ptr: *anyopaque, alloc: std.mem.Allocator, request: operation.RequestContext, input: @import("restore_staging.zig").AuthorityRequest) !@import("restore_staging.zig").AuthorityResponse {
@@ -2876,6 +2945,7 @@ pub const MetadataHttpServer = struct {
         try server.post(routes.Routes.internal_linearizable_routing_snapshot, httpx.Handler.bind(self, metadataLinearizableRoutingSnapshot));
         try server.post(routes.Routes.internal_linearizable_table_routing_snapshot, httpx.Handler.bind(self, metadataLinearizableTableRoutingSnapshot));
         try server.post(routes.Routes.internal_routing_token, httpx.Handler.bind(self, metadataRoutingToken));
+        try server.post(routes.Routes.internal_statement_preparation, httpx.Handler.bind(self, metadataStatementPreparation));
         try server.post(routes.Routes.internal_owner_readiness, httpx.Handler.bind(self, metadataOwnerReadiness));
         try server.post(routes.Routes.internal_decision_admission, httpx.Handler.bind(self, metadataDecisionAdmission));
         try server.post(routes.Routes.internal_transaction_admission, httpx.Handler.bind(self, metadataDecisionAdmission));
@@ -2911,6 +2981,72 @@ pub const MetadataHttpServer = struct {
         const token = capture(self.source.ptr, request) catch |err| return metadataReadError(ctx, err);
         request.ensureActive() catch |err| return metadataReadError(ctx, err);
         return ctx.json(token);
+    }
+
+    fn metadataStatementPreparation(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
+        // Host middleware validates the service signature. Never accept its
+        // unsigned migration allowance for an installation authority read.
+        const token = ctx.header(@import("../api/internal_service_auth.zig").header_name) orelse return ctx.status(403).text("authenticated service required");
+        if (token.len == 0 or self.internal_service_auth_capability == null) return ctx.status(403).text("authenticated service required");
+        if (ctx.header(routes.routing_remaining_ms_header) == null or ctx.application_deadline_invalid)
+            return ctx.status(400).text("shared budget required");
+        applyRoutingBudget(ctx) catch |err| return metadataReadError(ctx, err);
+        const body = (try ctx.body()) orelse "";
+        if (body.len == 0 or body.len > 8192) return ctx.status(400).text("invalid preparation request");
+        var parsed = std.json.parseFromSlice(routes.StatementPreparationRequest, ctx.allocator, body, .{}) catch return ctx.status(400).text("invalid preparation request");
+        defer parsed.deinit();
+        parsed.value.validate() catch return ctx.status(400).text("invalid preparation request");
+        var scratch = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer scratch.deinit();
+        const request = requestContext(ctx);
+        if (parsed.value.barrier_round != null) {
+            const lookup = self.source.vtable.statement_barrier orelse return ctx.status(503).text("split barrier unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split barrier changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        if (parsed.value.source_step != null) {
+            const lookup = self.source.vtable.statement_source orelse return ctx.status(503).text("split source unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split source changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        if (parsed.value.parent != null) {
+            const lookup = self.source.vtable.statement_parent orelse return ctx.status(503).text("split parent unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split phase changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        if (parsed.value.split_receiver != null) {
+            const lookup = self.source.vtable.statement_split_delivery orelse return ctx.status(503).text("split delivery unavailable");
+            const reply = lookup(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+                error.InvalidTableTransitionFence, error.InvalidTimelineOwner => return ctx.status(409).text("split decision changed"),
+                else => return metadataReadError(ctx, err),
+            };
+            try ctx.setHeader("Cache-Control", "no-store");
+            request.ensureActive() catch |err| return metadataReadError(ctx, err);
+            return ctx.json(reply);
+        }
+        const capture = self.source.vtable.statement_preparation orelse return ctx.status(503).text("statement preparation unavailable");
+        const plan = capture(self.source.ptr, scratch.allocator(), request, parsed.value) catch |err| switch (err) {
+            error.InvalidTableTransitionFence, error.MissingStatementPreparation => return ctx.status(409).text("statement preparation changed"),
+            else => return metadataReadError(ctx, err),
+        };
+        try ctx.setHeader("Cache-Control", "no-store");
+        request.ensureActive() catch |err| return metadataReadError(ctx, err);
+        return ctx.json(plan);
     }
 
     fn metadataOwnerReadiness(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
@@ -3184,6 +3320,9 @@ pub const MetadataHttpServer = struct {
 
     pub fn metadataStatus(self: *MetadataHttpServer, ctx: *httpx.Context) !httpx.Response {
         const result = self.readOperations().status(requestContext(ctx)) catch |err| return metadataReadError(ctx, err);
+        try ctx.setHeader(metadata_api.frontier_decoder_header, "1");
+        if (metadata_api.timeline_decoder_ready) try ctx.setHeader(metadata_api.timeline_decoder_header, "1");
+        if (metadata_api.statement_split_decoder_ready) try ctx.setHeader(metadata_api.statement_split_decoder_header, "1");
         if (self.internal_service_auth_capability) |capability| {
             try ctx.setHeader("X-Antfly-Internal-Service-Auth", capability);
         }
@@ -8063,6 +8202,20 @@ test "restore staging authority HTTP rejects unscoped requests and preserves lea
     };
     var fake: Fake = .{};
     var server = MetadataHttpServer.init(std.testing.allocator, .{}, fake.source());
+    // Even a legacy-permissive host must not expose pending activation
+    // receipts to an unsigned caller, regardless of the request body.
+    {
+        server.internal_service_auth_capability = "v1; mode=migration";
+        defer server.internal_service_auth_capability = null;
+        const lookup = try std.json.Stringify.valueAlloc(std.testing.allocator, routes.StatementPreparationRequest{ .table = 7, .name = "docs", .digest = @splat(1), .split_receiver = 11 }, .{});
+        defer std.testing.allocator.free(lookup);
+        var denied = try server.executeTypedHandlerWithBodyForTest(.POST, routes.Routes.internal_statement_preparation, &.{}, lookup, MetadataHttpServer.metadataStatementPreparation);
+        defer denied.deinit();
+        try std.testing.expectEqual(@as(u16, 403), denied.status.code);
+        var response = try server.executeTypedHandlerWithBodyForTest(.POST, routes.Routes.internal_statement_preparation, &.{}, "{}", MetadataHttpServer.metadataStatementPreparation);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 403), response.status.code);
+    }
     const valid: staging.AuthorityRequest = .{ .node_id = 4, .plan_id = @splat(255) };
     const encoded = try std.json.Stringify.valueAlloc(std.testing.allocator, valid, .{});
     defer std.testing.allocator.free(encoded);

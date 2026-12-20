@@ -1560,6 +1560,7 @@ pub const IndexManager = struct {
     analysis_contributions_enabled: bool = true,
     analysis_contributions_mutex: std.atomic.Mutex = .unlocked,
     owned_resource_manager: ?*resource_manager_mod.ResourceManager,
+    fallback_dense_files: resource_manager_mod.DenseFileBudget = .init(resource_manager_mod.default_dense_retained_file_bytes),
     bind_cache_resource_manager: bool,
     retained_vector_cache_enabled: ?bool,
     dense_native_migration_policy_source: ?db_config.DenseNativeMigrationPolicySource,
@@ -1627,6 +1628,9 @@ pub const IndexManager = struct {
     test_resolver_query_proof_builds: usize = 0,
     test_resolver_reservation_visits: usize = 0,
     catalog_mutex: apply_rw_lock_mod.ApplyRwLock = .{},
+    cohort_mutex: std.atomic.Mutex = .unlocked,
+    next_vector_group: u64 = 1,
+    text_cut_sweep: @import("antfly_platform").atomic.Value(u64) = .init(0),
     artifact_semantic_cache: @import("../artifact_inventory.zig").SemanticDigestCache = .{},
     /// Serialize local receipt counter preparation through its physical commit.
     /// Acquire after primary/graph/index guards; never acquire an index guard
@@ -1995,7 +1999,47 @@ pub const IndexManager = struct {
         }
     };
 
+    /// One native primary/index pair for an actively queried projection.
+    /// The catalog owns one reference. Readers fork their own cursor state.
+    // A primary transaction may serve text, dense or both. Dense-only
+    // publications have no text snapshot and cannot satisfy a text read.
+    pub const TextCut = StatementCut;
+    pub const StatementCut = struct {
+        alloc: Allocator,
+        refs: std.atomic.Value(usize) = .init(1),
+        primary: docstore_mod.DocStore.Txn,
+        snapshot: ?*index_mod.IndexSnapshot,
+        revision: u64,
+        identity: u64,
+        binding: Binding,
+
+        pub const Binding = struct {
+            root: u64,
+            schema: u64,
+            version: ?u32,
+            projection: u64,
+            instance: u64,
+        };
+
+        pub fn release(self: *TextCut) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (self.snapshot) |view| view.release();
+            self.primary.abort();
+            self.alloc.destroy(self);
+        }
+    };
+
     pub const TextIndex = struct {
+        cut_mutex: std.atomic.Mutex = .unlocked,
+        cut: ?*TextCut = null,
+        pending_cut: ?*PendingCut = null,
+        text_requested: std.atomic.Value(u64) = .init(0),
+        text_group: std.atomic.Value(u64) = .init(0),
+        cohort_cut: ?*TextCut = null,
+        // Protected by cut_mutex. A replay reader can select a newer
+        // primary while a candidate transaction is being opened.
+        replay_read_epoch: u64 = 0,
+
         /// Monotonic catalog identity. Admission planning may release the
         /// catalog lock while it waits, then reject a delete/recreate ABA
         /// before publishing a plan derived from the old schema.
@@ -2097,6 +2141,194 @@ pub const IndexManager = struct {
             // Generated members use encoded artifact keys.
             return self.coversPrimaryDocuments() and (internal_keys.isStoredDocumentRowKey(key) or
                 (!internal_keys.isInternalUserKey(key) and docstore_mod.KeyEncoder.parseEdgeKey(key) == null));
+        }
+
+        pub const PendingCut = struct {
+            // A statement that witnessed this exact primary can finish
+            // even when a subsequent replay immediately replaces the cut.
+            // One producer, immutable after publication, lifetime shared
+            // with the pending primary transaction.
+            ready: std.atomic.Value(?*index_mod.IndexSnapshot) = .init(null),
+
+            refs: std.atomic.Value(usize) = .init(1),
+            alloc: Allocator,
+            binding: TextCut.Binding,
+            revision: u64,
+            identity: u64,
+            primary: docstore_mod.DocStore.Txn,
+
+            pub fn complete(self: *PendingCut, view: *index_mod.IndexSnapshot) void {
+                if (!view.private_visibility or view.read_context != null or self.refs.load(.acquire) == 1) return;
+                self.ready.store(view.retain(), .release);
+            }
+
+            pub fn release(self: *PendingCut) void {
+                if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+                if (self.ready.load(.acquire)) |view| view.release();
+                self.primary.abort();
+                self.alloc.destroy(self);
+            }
+        };
+
+        fn coalesces(pin: *const PendingCut, binding: TextCut.Binding, revision: u64, applied: u64) bool {
+            // Registry replacement advances the namespace even when a
+            // schema version and the physical text writer are reused.
+            if (pin.binding.schema > binding.schema) return true;
+            return std.meta.eql(pin.binding, binding) and pin.revision > applied and
+                revision -| pin.revision <= max_text_cut_lag;
+        }
+
+        pub threadlocal var test_before_enqueue: ?struct { ptr: *anyopaque, run: *const fn (*anyopaque) anyerror!void } = null;
+        // Readers coalesce on the first outstanding primary pin. Replacing
+        // it on every read would move the goal faster than replay can run.
+        pub fn requestCut(self: *TextIndex, a: Allocator, store: *docstore_mod.DocStore, binding: TextCut.Binding, revision: u64, identity: u64, applied: u64) void {
+            const epoch = blk: {
+                while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+                defer self.cut_mutex.unlock();
+                if (self.pending_cut) |existing| if (coalesces(existing, binding, revision, applied)) return;
+                break :blk self.replay_read_epoch;
+            };
+            const pin = a.create(PendingCut) catch return;
+            pin.* = .{
+                .alloc = a,
+                .binding = binding,
+                .revision = revision,
+                .identity = identity,
+                .primary = store.beginReadTxn() catch {
+                    a.destroy(pin);
+                    return;
+                },
+            };
+            const pinned_revision = store.lastReplaySequenceFromTxn(&pin.primary, 0) catch {
+                pin.release();
+                return;
+            };
+            if (pinned_revision != revision) {
+                // Group commit may finish between sampling the target and
+                // taking the native read. Keep the last compatible pair.
+                pin.release();
+                return;
+            }
+            if (builtin.is_test) if (test_before_enqueue) |hook| hook.run(hook.ptr) catch @panic("could not advance replay fixture");
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            const old = self.pending_cut;
+            // A foreground reader can publish while beginReadTxn runs.
+            // No replay callback will complete a reservation for that cut.
+            const covered = if (self.cut) |cut| cut.revision >= revision and std.meta.eql(cut.binding, binding) else false;
+            const install = !covered and self.replay_read_epoch == epoch and
+                (old == null or !coalesces(old.?, binding, revision, applied));
+            if (install) self.pending_cut = pin;
+            self.cut_mutex.unlock();
+            if (!install) pin.release() else if (old) |prev| prev.release();
+        }
+
+        fn retainPendingForReplay(self: *TextIndex, sequence: u64, binding: ?TextCut.Binding, retired: *?*PendingCut) ?*PendingCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            self.replay_read_epoch +%= 1;
+            const pin = self.pending_cut orelse return null;
+            if (binding == null or !std.meta.eql(pin.binding, binding.?)) {
+                retired.* = pin;
+                self.pending_cut = null;
+                return null;
+            }
+            if (pin.revision < sequence) return null;
+            _ = pin.refs.fetchAdd(1, .monotonic);
+            return pin;
+        }
+
+        pub fn reservePending(self: *TextIndex, revision: u64, binding: TextCut.Binding) ?*PendingCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const pin = self.pending_cut orelse return null;
+            if (pin.revision != revision or !std.meta.eql(pin.binding, binding)) return null;
+            _ = pin.refs.fetchAdd(1, .monotonic);
+            return pin;
+        }
+
+        pub fn pendingRevision(self: *TextIndex) ?u64 {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            return if (self.pending_cut) |pin| pin.revision else null;
+        }
+
+        pub fn takePendingThrough(self: *TextIndex, revision: u64) ?*PendingCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const pin = self.pending_cut orelse return null;
+            if (pin.revision > revision) return null;
+            self.pending_cut = null;
+            return pin;
+        }
+
+        pub fn acquireCut(self: *TextIndex) ?*TextCut {
+            return self.acquireTextCut(false);
+        }
+
+        pub fn acquireTextCut(self: *TextIndex, common: bool) ?*TextCut {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.cut_mutex.unlock();
+            const cut = (if (common) self.cohort_cut else self.cut) orelse return null;
+            _ = cut.refs.fetchAdd(1, .monotonic);
+            return cut;
+        }
+
+        // Only the pointer exchange is serialized. Backend cleanup can wait
+        // for pending I/O and must happen after dropping this mutex.
+        pub fn retireCutBefore(self: *TextIndex, revision: ?u64) void {
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            const old = self.cut;
+            const common = self.cohort_cut;
+            const drop_common = common != null and (revision == null or common.?.revision < revision.?);
+            if (drop_common) self.cohort_cut = null;
+            defer if (drop_common) common.?.release();
+            const pending = self.pending_cut;
+            const discard = pending != null and (revision == null or pending.?.revision < revision.?);
+            if (discard) self.pending_cut = null;
+            defer if (discard) pending.?.release();
+            if (old == null or (revision != null and old.?.revision >= revision.?)) {
+                self.cut_mutex.unlock();
+                return;
+            }
+            self.cut = null;
+            self.cut_mutex.unlock();
+            old.?.release();
+        }
+
+        pub fn publishCut(self: *TextIndex, a: Allocator, primary: *docstore_mod.DocStore.Txn, snapshot: *index_mod.IndexSnapshot, revision: u64, identity: u64, binding: TextCut.Binding) void {
+            if (!snapshot.private_visibility) return;
+            if (self.acquireCut()) |old| {
+                defer old.release();
+                if (old.revision >= revision and std.meta.eql(old.binding, binding)) return;
+            }
+            const candidate = a.create(TextCut) catch return;
+            const fork = primary.forkStatementRead() catch {
+                a.destroy(candidate);
+                return;
+            };
+            candidate.* = .{ .alloc = a, .primary = fork, .snapshot = snapshot.retain(), .revision = revision, .identity = identity, .binding = binding };
+            while (!self.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            const old = self.cut;
+            // A delayed callback must not evict a newer namespace or
+            // consume its reservation. Detach only our own binding under
+            // the same lock as publication. Retire native pins outside it.
+            const install = old == null or (old.?.binding.schema <= binding.schema and
+                (old.?.revision < revision or !std.meta.eql(old.?.binding, binding)));
+            if (install) self.cut = candidate;
+            const handoff = if (self.pending_cut) |pin|
+                (if (pin.revision <= revision and std.meta.eql(pin.binding, binding)) pin else null)
+            else
+                null;
+            if (handoff != null) self.pending_cut = null;
+            self.cut_mutex.unlock();
+            if (handoff) |pending| {
+                // A foreground capture may publish before the replay
+                // callback. It owns the same handoff obligation, but a
+                // newer or rebuilt projection cannot fulfill this pin.
+                defer pending.release();
+                if (pending.revision == revision and pending.identity == identity) pending.complete(snapshot);
+            }
+            if (!install) candidate.release() else if (old) |cut| cut.release();
         }
 
         pub fn lockAnalysisShared(self: *TextIndex) void {
@@ -2509,6 +2741,12 @@ pub const IndexManager = struct {
         bytes: u64 = 0,
     };
 
+    // Charge additional generations by logical file extent. Compaction
+    // can shrink the successor without invalidating older active readers.
+    fn denseFileBudget(self: *IndexManager) *resource_manager_mod.DenseFileBudget {
+        return if (self.resource_manager) |manager| &manager.dense_retained_files else &self.fallback_dense_files;
+    }
+
     pub const DenseAppendWindow = struct {
         floor: u64 = 0,
         through: u64 = 0,
@@ -2531,14 +2769,21 @@ pub const IndexManager = struct {
         }
     };
 
-    // A source/posting pair may be shared by any number of concurrent queries.
-    // Two slots allow a checkpoint to publish while a cold reader is paused.
-    // Newer cuts use synchronized search when old readers exhaust the budget.
+    // Share a source/posting pair across queries. Retained predecessors
+    // consume the dense file budget until their last reader releases them.
     const DenseSnapshotPins = struct {
         const Slot = struct {
             source: *SharedVectorBlockGeneration,
             ann: hbc_mod.HBCIndex.QuerySnapshot,
             users: usize = 1,
+            next: ?*Slot = null,
+            budget: *resource_manager_mod.DenseFileBudget,
+            charged: usize = 0,
+
+            fn uncharge(self: *Slot) void {
+                self.budget.release(self.charged);
+                self.charged = 0;
+            }
 
             fn fileBytes(self: *const Slot) u64 {
                 var total = self.ann.retainedFileBytes() +| openedBytes(&self.source.opened);
@@ -2551,43 +2796,171 @@ pub const IndexManager = struct {
                 return total;
             }
         };
-        slots: [2]?Slot = .{ null, null },
+        head: ?*Slot = null,
         mu: std.atomic.Mutex = .unlocked,
 
-        fn acquire(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot) ?usize {
-            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
-            defer self.mu.unlock();
-            var empty: ?usize = null;
-            var occupied: ?*const Slot = null;
-            for (&self.slots, 0..) |*slot, i| {
-                if (slot.*) |*pin| {
-                    if (pin.source == source and pin.ann.generation == ann.generation and pin.ann.sourceSequence() == ann.sourceSequence()) {
-                        pin.users += 1;
-                        return i;
-                    }
-                    occupied = pin;
-                } else empty = i;
+        fn shareLocked(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot) ?*Slot {
+            var cursor = self.head;
+            while (cursor) |pin| : (cursor = pin.next) {
+                if (pin.source == source and pin.ann.generation == ann.generation and pin.ann.sourceSequence() == ann.sourceSequence()) {
+                    pin.users += 1;
+                    return pin;
+                }
             }
-            const index = empty orelse return null;
-            const next: Slot = .{ .source = source, .ann = ann };
-            // Count full logical extents, conservatively including shared files.
-            // Only overlapping generations require this comparison. Reading
-            // descriptor lengths performs no file I/O.
-            if (occupied) |old| if (old.fileBytes() > next.fileBytes()) return null;
-            self.slots[index] = next;
-            return index;
+            return null;
         }
-        fn release(self: *@This(), index: usize) void {
+
+        fn acquire(self: *@This(), source: *SharedVectorBlockGeneration, ann: hbc_mod.HBCIndex.QuerySnapshot, budget: *resource_manager_mod.DenseFileBudget) ?*Slot {
+            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
+            const shared = self.shareLocked(source, ann);
+            self.mu.unlock();
+            if (shared) |pin| return pin;
+
+            const fresh = source.alloc.create(Slot) catch return null;
+            var installed = false;
+            defer if (!installed) source.alloc.destroy(fresh);
+            fresh.* = .{ .source = source, .ann = ann, .budget = budget };
             while (!self.mu.tryLock()) std.atomic.spinLoopHint();
             defer self.mu.unlock();
-            const slot = &self.slots[index].?;
+            if (self.shareLocked(source, ann)) |pin| return pin;
+            // Order by sequence even when two concurrent captures finish in
+            // reverse. The newest pair is the serving baseline. Charge each
+            // predecessor exactly once until it retires or becomes the head.
+            var link = &self.head;
+            while (link.*) |pin| {
+                if (pin.ann.sourceSequence() <= ann.sourceSequence()) break;
+                link = &pin.next;
+            }
+            const older = if (link == &self.head) self.head else fresh;
+            if (older) |pin| {
+                const bytes = std.math.cast(usize, pin.fileBytes() +| @sizeOf(Slot)) orelse return null;
+                if (!pin.budget.tryReserve(bytes)) return null;
+                pin.charged = bytes;
+            }
+            fresh.next = link.*;
+            link.* = fresh;
+            installed = true;
+            return fresh;
+        }
+
+        fn release(self: *@This(), slot: *Slot) void {
+            while (!self.mu.tryLock()) std.atomic.spinLoopHint();
             slot.users -= 1;
-            if (slot.users == 0) self.slots[index] = null;
+            if (slot.users != 0) {
+                self.mu.unlock();
+                return;
+            }
+            var link = &self.head;
+            while (link.* != slot) link = &link.*.?.next;
+            link.* = slot.next;
+            slot.uncharge();
+            if (link == &self.head) {
+                if (self.head) |pin| pin.uncharge();
+            }
+            self.mu.unlock();
+            slot.source.alloc.destroy(slot);
+        }
+    };
+
+    // One last compatible pair per dense owner. Keep only immutable
+    // references here. Sessions, thread bindings and cursors are per query.
+    // DenseIndex can move with the catalog, so never cache its address.
+    pub const DenseGeneration = union(enum) {
+        postings: hbc_mod.HBCIndex.QuerySnapshot,
+        namespace: *hbc_mod.HBCIndex.NamespaceRead,
+
+        pub fn sourceSequence(self: *const @This()) u64 {
+            return switch (self.*) {
+                .postings => |*pin| pin.sourceSequence(),
+                .namespace => |pin| pin.revision,
+            };
+        }
+        fn owner(self: *const @This()) *hbc_mod.HBCIndex {
+            return switch (self.*) {
+                .postings => |pin| pin.index,
+                .namespace => |pin| pin.owner,
+            };
+        }
+        fn forkStatement(self: *const @This()) @This() {
+            return switch (self.*) {
+                .postings => |*pin| .{ .postings = pin.forkStatement() },
+                .namespace => |pin| .{ .namespace = pin.retain() },
+            };
+        }
+        fn deinit(self: *@This()) void {
+            switch (self.*) {
+                .postings => |*pin| pin.deinit(),
+                .namespace => |pin| pin.release(),
+            }
+        }
+        fn retainBlocks(self: *const @This(), entry: *DenseIndex, blocks: ?*SharedVectorBlockGeneration) ?*DenseSnapshotPins.Slot {
+            if (self.* == .namespace) return null;
+            const pins = &entry.snapshot_pins;
+            while (!pins.mu.tryLock()) std.atomic.spinLoopHint();
+            defer pins.mu.unlock();
+            const slot = pins.shareLocked(blocks.?, self.postings) orelse unreachable;
+            blocks.?.retain();
+            return slot;
+        }
+    };
+
+    pub const HybridCut = struct {
+        text: *TextCut,
+        blocks: ?*SharedVectorBlockGeneration,
+        ann: DenseGeneration,
+        slot: ?*DenseSnapshotPins.Slot,
+        incarnation: u64,
+
+        fn retain(entry: *DenseIndex, text: *TextCut, blocks: ?*SharedVectorBlockGeneration, ann: DenseGeneration) HybridCut {
+            // The caller owns a pin on this exact pair.
+            const slot = ann.retainBlocks(entry, blocks);
+            _ = text.refs.fetchAdd(1, .monotonic);
+            return .{ .text = text, .blocks = blocks, .ann = ann.forkStatement(), .slot = slot, .incarnation = entry.capture_incarnation };
+        }
+
+        pub fn release(self: *@This(), entry: *DenseIndex) void {
+            if (self.slot) |slot| entry.snapshot_pins.release(slot);
+            self.ann.deinit();
+            if (self.blocks) |blocks| blocks.release();
+            self.text.release();
+            self.* = undefined;
+        }
+
+        pub fn forkDense(self: *const @This(), entry: *DenseIndex) !DenseReadSnapshot {
+            const context = entry.vector_loader_context orelse return error.IndexRebuilding;
+            const txn = try self.text.primary.forkStatementRead();
+            const slot = self.ann.retainBlocks(entry, self.blocks);
+            const manager = context.manager;
+            return .{ .entry = entry, .pin_slot = slot, .ann = self.ann.forkStatement(), .source = .{
+                .context = context,
+                .read_txn = txn,
+                .read_txn_kind = .snapshot,
+                .snapshot_generation = self.blocks,
+                .snapshot_native_only = self.ann == .postings and (if (manager.resource_manager) |rm| rm.dense_query_snapshot_native_only else false),
+                .working_slice = .dense_search_working_set,
+                .recycle_raw_reads = false,
+                .cache_raw_values = false,
+                .cache_vectors = false,
+                .cache_decoded_vectors = false,
+            } };
         }
     };
 
     pub const DenseIndex = struct {
         snapshot_pins: DenseSnapshotPins = .{},
+        hybrid_mutex: std.atomic.Mutex = .unlocked,
+        // Coalesce demand without retaining a pre-replay primary. Vector
+        // mappings become durable only when that worker finishes replay.
+        statement_requested: std.atomic.Value(u64) = .init(0),
+        test_miss_capture: if (builtin.is_test) std.atomic.Value(bool) else void = if (builtin.is_test) .init(false) else {},
+        hybrid_cut: ?HybridCut = null,
+        // Share the last common generation while independent replay moves
+        // the current cuts forward. These references own no new snapshots.
+        cohort_cut: ?HybridCut = null,
+        cohort_until: std.atomic.Value(u64) = .init(0),
+        vector_group: std.atomic.Value(u64) = .init(0),
+        text_cohort_revision: std.atomic.Value(u64) = .init(0),
+        text_group: std.atomic.Value(u64) = .init(0),
         append_snapshot_reported: std.atomic.Value(bool) = .init(false),
         apply_mutex: *std.atomic.Mutex,
         capture_incarnation: u64 = 0,
@@ -2665,6 +3038,110 @@ pub const IndexManager = struct {
                 verified.generation == checkpoint.generation and
                 verified.config_hash == checkpoint.config_hash and
                 verified.published_count == certified_count;
+        }
+
+        pub fn hasStatement(self: *DenseIndex, instance: ?u64) bool {
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.hybrid_mutex.unlock();
+            return self.pairLocked(instance, false) != null;
+        }
+
+        fn pairLocked(self: *DenseIndex, instance: ?u64, common: bool) ?*const HybridCut {
+            const slot = if (common) &self.cohort_cut else &self.hybrid_cut;
+            const pair = if (slot.*) |*value| value else return null;
+            if (instance) |id| if (pair.text.snapshot == null or pair.text.binding.instance != id) return null;
+            if (pair.incarnation != self.capture_incarnation or pair.ann.owner() != self.index) return null;
+            return pair;
+        }
+
+        pub fn acquireHybrid(self: *DenseIndex, instance: u64) ?HybridCut {
+            return self.acquireStatement(instance);
+        }
+        pub fn acquireStatement(self: *DenseIndex, instance: ?u64) ?HybridCut {
+            return self.acquirePair(instance, false);
+        }
+
+        pub fn acquirePair(self: *DenseIndex, instance: ?u64, common: bool) ?HybridCut {
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.hybrid_mutex.unlock();
+            const pair = self.pairLocked(instance, common) orelse return null;
+            return HybridCut.retain(self, pair.text, pair.blocks, pair.ann);
+        }
+
+        pub fn publishVector(self: *DenseIndex, dense: *DenseReadSnapshot, identity: u64, root: u64, schema: u64, version: ?u32) void {
+            const a = dense.source.context.manager.alloc;
+            const txn = if (dense.source.read_txn) |*txn| txn else return;
+            const candidate = a.create(StatementCut) catch return;
+            candidate.* = .{ .alloc = a, .primary = txn.forkStatementRead() catch {
+                a.destroy(candidate);
+                return;
+            }, .snapshot = null, .identity = identity, .revision = dense.ann.sourceSequence(), .binding = .{ .root = root, .schema = schema, .version = version, .instance = 0, .projection = 0 } };
+            defer candidate.release();
+            self.publishHybrid(candidate, dense);
+        }
+
+        pub fn publishHybrid(self: *DenseIndex, text: *TextCut, dense: *DenseReadSnapshot) void {
+            if (dense.append_lag != 0 or text.revision != dense.ann.sourceSequence()) return;
+            // Both engines can write vector ID mappings during replay. A
+            // text transaction at the same document revision can predate
+            // those mappings. Keep the primary validated with this vector
+            // generation for ordinal selection on subsequent statements.
+            if (text.snapshot != null) {
+                if (self.acquireHybrid(text.binding.instance)) |retained| {
+                    var old = retained;
+                    defer old.release(self);
+                    if (old.text.revision >= text.revision and std.meta.eql(old.text.binding, text.binding)) return;
+                }
+                const txn = dense.documentReadTxn() catch return;
+                const a = text.alloc;
+                const pair = a.create(StatementCut) catch return;
+                pair.* = .{
+                    .alloc = a,
+                    .primary = txn.forkStatementRead() catch {
+                        a.destroy(pair);
+                        return;
+                    },
+                    .snapshot = text.snapshot.?.retain(),
+                    .revision = text.revision,
+                    .identity = text.identity,
+                    .binding = text.binding,
+                };
+                defer pair.release();
+                return self.installHybrid(pair, dense);
+            }
+            self.installHybrid(text, dense);
+        }
+
+        fn installHybrid(self: *DenseIndex, text: *TextCut, dense: *const DenseReadSnapshot) void {
+            const blocks = dense.source.snapshot_generation;
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            var old = self.hybrid_cut;
+            // A standalone read must not evict the last compatible hybrid
+            // generation while the text worker is behind.
+            if (text.snapshot == null and old != null and old.?.text.snapshot != null) {
+                self.hybrid_mutex.unlock();
+                return;
+            }
+            const install = old == null or old.?.text.revision < text.revision or
+                !std.meta.eql(old.?.text.binding, text.binding) or old.?.incarnation != self.capture_incarnation;
+            if (install) self.hybrid_cut = HybridCut.retain(self, text, blocks, dense.ann);
+            self.hybrid_mutex.unlock();
+            if (install) if (old) |*pair| pair.release(self);
+        }
+
+        fn retireHybrid(self: *DenseIndex, before: ?u64, instance: ?u64) void {
+            while (!self.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            var old = self.hybrid_cut;
+            const discard = old != null and (before == null or old.?.text.revision < before.?) and
+                (instance == null or old.?.text.binding.instance == instance.?);
+            if (discard) self.hybrid_cut = null;
+            var common = self.cohort_cut;
+            const drop_common = common != null and (before == null or common.?.text.revision < before.?) and
+                (instance == null or common.?.text.binding.instance == instance.?);
+            if (drop_common) self.cohort_cut = null;
+            self.hybrid_mutex.unlock();
+            if (discard) old.?.release(self);
+            if (drop_common) common.?.release(self);
         }
 
         pub fn memberBacked(self: *const DenseIndex) bool {
@@ -4870,6 +5347,12 @@ pub const IndexManager = struct {
         return incarnation;
     }
 
+    pub fn publishedVectorSequence(self: *IndexManager) ?u64 {
+        const generation = self.acquireVectorBlockGeneration() orelse return null;
+        defer generation.release();
+        return generation.opened.store.covered_source_sequence;
+    }
+
     fn vectorBlockReadyAtSequence(self: *IndexManager, source_sequence: u64) bool {
         // Environment flags are process bootstrap inputs, not mutable runtime
         // truth. Once storage is attached, every mutation/readiness decision
@@ -5059,6 +5542,38 @@ pub const IndexManager = struct {
             entry,
             expected_count,
         );
+    }
+
+    /// Sample the affected postings once after enrichment, including
+    /// generated artifacts. Replay can already be beyond the primary write.
+    /// The vector file is shared, so only the highest local target matters.
+    /// The caller pins the catalog for this short observation.
+    pub fn vectorPublicationTarget(self: *IndexManager, through: u64, scope: ?[]const types.IndexTargetVisibility) u64 {
+        if (self.vector_block_storage == null or through == 0) return 0;
+        var target: u64 = 0;
+        for (self.dense_indexes.items) |*entry| {
+            if (!denseIndexUsesVectorBlocks(entry) or !entry.index.experimentalPostingWalAuthoritative() or self.repairUnavailable(entry.config.name)) continue;
+            if (scope) |identities| {
+                for (identities) |id| {
+                    if (std.mem.eql(u8, id.index_name, entry.config.name)) break;
+                } else continue;
+            }
+            const posted = entry.index.experimentalPostingDurableAppliedSequence() orelse continue;
+            if (posted >= through) target = @max(target, posted);
+        }
+        return target;
+    }
+
+    fn supportsDenseSnapshot(generation: *const SharedVectorBlockGeneration, sequence: u64) bool {
+        return vectorBlockGenerationExactAtSequence(generation, sequence) and generation.opened.scorePrecision() == .authoritative_float32;
+    }
+
+    pub fn vectorPublicationReached(self: *IndexManager, target: u64) bool {
+        if (target == 0) return true;
+        const generation = self.acquireVectorBlockGeneration() orelse return false;
+        defer generation.release();
+        const seq = generation.opened.store.covered_source_sequence;
+        return seq >= target and supportsDenseSnapshot(generation, seq);
     }
 
     pub fn vectorBlockBaseMaintenanceNeeded(self: *IndexManager) bool {
@@ -6447,7 +6962,279 @@ pub const IndexManager = struct {
         self.deinitTextIndexEntry(entry, true);
     }
 
+    // Bound inactive cuts as the journal advances, including indexes whose
+    // replay has stopped. Existing readers own independent pins.
+    pub const max_text_cut_lag = types.max_statement_lag;
+    pub fn beginTextReplayRead(self: *IndexManager, store: *docstore_mod.DocStore, name: []const u8, sequence: u64) !docstore_mod.DocStore.Txn {
+        // Take a stable fallback before checking for a pending publication.
+        // Selecting the input fences overlapping pin requests. Otherwise
+        // a group commit can advance this fallback beyond a candidate
+        // opened earlier but still waiting to enter the pending slot.
+        var current = try store.beginReadTxn();
+        var retired: ?*TextIndex.PendingCut = null;
+        defer if (retired) |old| old.release();
+        const pin = blk: {
+            self.catalog_mutex.lockShared();
+            defer self.catalog_mutex.unlockShared();
+            const entry = self.textIndexEntry(name) orelse return current;
+            // Validate before feeding replay. A publication-time check alone
+            // cannot undo postings collected from a retired primary.
+            const locked = entry.analysis_mutex.tryLockShared();
+            defer if (locked) entry.unlockAnalysisShared();
+            const binding: ?TextCut.Binding = if (locked and self.schema_registry != null and
+                self.primary_store == store) .{
+                .root = self.lsm_root_generation,
+                .schema = self.schema_registry.?.namespace_generation.load(.acquire),
+                .version = self.activeSchemaVersion(),
+                .projection = entry.projection_revision,
+                .instance = entry.instance_id,
+            } else null;
+            break :blk entry.retainPendingForReplay(sequence, binding, &retired) orelse return current;
+        };
+        defer pin.release();
+        current.abort();
+        return pin.primary.forkStatementRead();
+    }
+
+    // Caller holds cohort_mutex. Each index belongs to one connected set
+    // of requested readers at a revision. Merge overlapping sets without
+    // retaining per-request metadata or creating any new snapshots.
+    pub fn registerTextGroupLocked(self: *IndexManager, revision: u64, texts: []const *TextIndex, vectors: []const *DenseIndex) void {
+        if (revision == 0) return;
+        var group = texts[0].instance_id;
+        for (texts) |entry| {
+            const previous = entry.text_requested.load(.acquire);
+            if (previous > revision) return;
+            if (previous == revision) group = @min(group, entry.text_group.load(.acquire));
+        }
+        for (vectors) |entry| {
+            const previous = entry.text_cohort_revision.load(.acquire);
+            if (previous > revision) return;
+            if (previous == revision) group = @min(group, entry.text_group.load(.acquire));
+        }
+        for (texts) |entry| {
+            if (entry.text_requested.load(.acquire) == revision)
+                self.joinTextGroupLocked(revision, entry.text_group.load(.acquire), group);
+            entry.text_group.store(group, .release);
+            entry.text_requested.store(revision, .release);
+        }
+        for (vectors) |entry| {
+            if (entry.text_cohort_revision.load(.acquire) == revision)
+                self.joinTextGroupLocked(revision, entry.text_group.load(.acquire), group);
+            entry.text_group.store(group, .release);
+            entry.text_cohort_revision.store(revision, .release);
+        }
+    }
+
+    fn joinTextGroupLocked(self: *IndexManager, revision: u64, previous: u64, group: u64) void {
+        if (previous == group) return;
+        for (self.text_indexes.items) |*entry| {
+            if (entry.text_requested.load(.acquire) == revision and entry.text_group.load(.acquire) == previous)
+                entry.text_group.store(group, .release);
+        }
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) == revision and entry.text_group.load(.acquire) == previous)
+                entry.text_group.store(group, .release);
+        }
+    }
+
+    // Keep only the last jointly readable cut on active text indexes.
+    // Physical projection IDs can differ. Document, identity and schema
+    // revisions must agree before exchanging the references.
+    pub fn refreshTextCohort(self: *IndexManager, revision: u64, group: u64) void {
+        if (self.text_indexes.items.len < 2 or revision == 0 or self.textCutPressure()) return;
+        const Slot = struct { entry: *TextIndex, cut: ?*TextCut };
+        var slots: std.ArrayListUnmanaged(Slot) = .empty;
+        defer {
+            for (slots.items) |slot| if (slot.cut) |cut| cut.release();
+            slots.deinit(self.alloc);
+        }
+        for (self.text_indexes.items) |*entry| {
+            if (entry.text_requested.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
+            slots.ensureUnusedCapacity(self.alloc, 1) catch return;
+            const cut = entry.acquireCut() orelse return;
+            slots.appendAssumeCapacity(.{ .entry = entry, .cut = cut });
+            const first = slots.items[0].cut.?;
+            if (cut.revision != revision or cut.identity != first.identity or cut.binding.root != first.binding.root or
+                cut.binding.schema != first.binding.schema or cut.binding.version != first.binding.version) return;
+        }
+        if (slots.items.len < 2) return;
+        // A mixed request needs one exchange for the text and vector
+        // slots. A faster component must not evict its previous partner.
+        const VectorSlot = struct { entry: *DenseIndex, pair: ?HybridCut };
+        var vectors: std.ArrayListUnmanaged(VectorSlot) = .empty;
+        defer {
+            for (vectors.items) |*slot| if (slot.pair) |*pair| pair.release(slot.entry);
+            vectors.deinit(self.alloc);
+        }
+        const primary = slots.items[0].cut.?;
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
+            vectors.ensureUnusedCapacity(self.alloc, 1) catch return;
+            const pair = entry.acquireStatement(null) orelse return;
+            vectors.appendAssumeCapacity(.{ .entry = entry, .pair = pair });
+            if (pair.text.revision != revision or pair.text.identity != primary.identity or pair.text.binding.root != primary.binding.root or
+                pair.text.binding.schema != primary.binding.schema or pair.text.binding.version != primary.binding.version) return;
+        }
+        while (!self.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.cohort_mutex.unlock();
+        if (self.textCutPressure()) return;
+        // Demand can change during capture. Revalidate only this set so a
+        // disjoint admission cannot cause a missed publication.
+        var seen: usize = 0;
+        for (self.text_indexes.items) |*entry| {
+            if (entry.text_requested.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
+            if (seen == slots.items.len or slots.items[seen].entry != entry) return;
+            seen += 1;
+        }
+        if (seen != slots.items.len) return;
+        seen = 0;
+        for (self.dense_indexes.items) |*entry| {
+            if (entry.text_cohort_revision.load(.acquire) != revision or entry.text_group.load(.acquire) != group) continue;
+            if (seen == vectors.items.len or vectors.items[seen].entry != entry) return;
+            seen += 1;
+        }
+        if (seen != vectors.items.len) return;
+        for (slots.items) |slot| {
+            const entry = slot.entry;
+            while (!entry.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.cut_mutex.unlock();
+            if (entry.cut != slot.cut) return;
+        }
+        for (vectors.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            if (entry.hybrid_cut == null or entry.hybrid_cut.?.text != slot.pair.?.text) return;
+        }
+        for (vectors.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            std.mem.swap(?HybridCut, &slot.pair, &entry.cohort_cut);
+        }
+        for (slots.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.cut_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.cut_mutex.unlock();
+            std.mem.swap(?*TextCut, &slot.cut, &entry.cohort_cut);
+        }
+    }
+
+    // Standalone vector and single-text hybrid demand can survive
+    // multiple replay steps. Keep unrelated windows independent.
+    pub fn registerVectorGroupLocked(self: *IndexManager, revision: u64, entries: []const *DenseIndex) void {
+        const until = revision +| max_text_cut_lag;
+        var group: u64 = 0;
+        for (entries) |entry| {
+            if (entry.cohort_until.load(.acquire) < revision) continue;
+            const previous = entry.vector_group.load(.acquire);
+            if (previous != 0 and (group == 0 or previous < group)) group = previous;
+        }
+        if (group == 0) {
+            // An expired member may still have former peers in an active
+            // group. Never reuse its old group identifier.
+            group = self.next_vector_group;
+            self.next_vector_group += 1;
+        }
+        for (entries) |entry| {
+            const previous = entry.vector_group.load(.acquire);
+            if (previous != 0 and previous != group and entry.cohort_until.load(.acquire) >= revision) {
+                for (self.dense_indexes.items) |*peer| {
+                    if (peer.vector_group.load(.acquire) == previous and peer.cohort_until.load(.acquire) >= revision)
+                        peer.vector_group.store(group, .release);
+                }
+            }
+            entry.vector_group.store(group, .release);
+            _ = entry.cohort_until.fetchMax(until, .release);
+        }
+    }
+
+    fn participatesInVectorGroup(entry: *DenseIndex, revision: u64, group: u64) bool {
+        return entry.text_cohort_revision.load(.acquire) != revision and
+            entry.cohort_until.load(.acquire) >= revision and entry.vector_group.load(.acquire) == group;
+    }
+
+    pub fn refreshVectorCohort(self: *IndexManager, entry: *DenseIndex) void {
+        if (entry.cohort_until.load(.acquire) == 0) return;
+        var pair = entry.acquireStatement(null) orelse return;
+        defer pair.release(entry);
+        self.refreshHybridCohort(pair.text, entry.vector_group.load(.acquire));
+    }
+
+    // Callers hold catalog admission. Only active multi-index readers
+    // request a common cut. Exchange references under a short lock and
+    // release displaced readers after unlocking.
+    pub fn refreshHybridCohort(self: *IndexManager, text: *const TextCut, group: u64) void {
+        if (group == 0 or self.dense_indexes.items.len < 2 or self.textCutPressure()) return;
+        const Slot = struct { entry: *DenseIndex, pair: ?HybridCut };
+        var slots: std.ArrayListUnmanaged(Slot) = .empty;
+        defer {
+            for (slots.items) |*slot| if (slot.pair) |*pair| pair.release(slot.entry);
+            slots.deinit(self.alloc);
+        }
+        for (self.dense_indexes.items) |*entry| {
+            if (!participatesInVectorGroup(entry, text.revision, group)) continue;
+            slots.ensureUnusedCapacity(self.alloc, 1) catch return;
+            const pair = entry.acquireStatement(if (text.snapshot != null) text.binding.instance else null) orelse return;
+            slots.appendAssumeCapacity(.{ .entry = entry, .pair = pair });
+            if (pair.text.snapshot != text.snapshot or pair.text.revision != text.revision or
+                pair.text.identity != text.identity or !std.meta.eql(pair.text.binding, text.binding)) return;
+        }
+        if (slots.items.len < 2) return;
+        while (!self.cohort_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.cohort_mutex.unlock();
+        if (self.textCutPressure()) return;
+        var seen: usize = 0;
+        for (self.dense_indexes.items) |*entry| {
+            if (!participatesInVectorGroup(entry, text.revision, group)) continue;
+            if (seen == slots.items.len or slots.items[seen].entry != entry) return;
+            seen += 1;
+        }
+        if (seen != slots.items.len) return;
+        for (slots.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            if (entry.cohort_cut) |old| if (old.text.revision > text.revision) return;
+        }
+        for (slots.items) |*slot| {
+            const entry = slot.entry;
+            while (!entry.hybrid_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer entry.hybrid_mutex.unlock();
+            std.mem.swap(?HybridCut, &slot.pair, &entry.cohort_cut);
+        }
+    }
+
+    pub fn textCutPressure(self: *IndexManager) bool {
+        const rm = self.resource_manager orelse return false;
+        return rm.statementRetentionPressureIsHard();
+    }
+
+    pub fn expireTextCuts(self: *IndexManager, sequence: u64) void {
+        // Age sweeps can be batched. Hard pressure needs immediate relief
+        // even on a quiet vector-only database. Retire owner references
+        // only, so in-flight statements can finish on their pinned cuts.
+        const pressured = self.textCutPressure();
+        const swept = self.text_cut_sweep.load(.acquire);
+        if ((!pressured and sequence -| swept < 64) or !self.catalog_mutex.tryLockShared()) return;
+        defer self.catalog_mutex.unlockShared();
+        self.text_cut_sweep.store(sequence, .release);
+        const threshold: ?u64 = if (pressured) null else sequence -| max_text_cut_lag;
+        for (self.dense_indexes.items) |*entry| entry.retireHybrid(threshold, null);
+        for (self.text_indexes.items) |*entry| entry.retireCutBefore(threshold);
+    }
+
+    /// Drop owner pins before portable publication drains primary readers.
+    /// The caller has exclusive apply admission.
+    pub fn releaseTextCuts(self: *IndexManager) void {
+        for (self.dense_indexes.items) |*entry| entry.retireHybrid(null, null);
+        for (self.text_indexes.items) |*entry| entry.retireCutBefore(null);
+    }
+
     fn deinitTextIndexEntry(self: *IndexManager, entry: *TextIndex, abandon_after_crash: bool) void {
+        for (self.dense_indexes.items) |*owner| owner.retireHybrid(null, entry.instance_id);
+        entry.retireCutBefore(null);
         entry.detachAllMergeDeletionStates();
         entry.merge_deletion_states.deinit(self.alloc);
         entry.analysis_mutex.lockExclusive();
@@ -7699,6 +8486,7 @@ pub const IndexManager = struct {
     }
 
     fn deinitDenseIndexEntry(self: *IndexManager, entry: *DenseIndex, abandon_after_crash: bool) void {
+        entry.retireHybrid(null, null);
         if (abandon_after_crash) {
             entry.index.abandonAfterCrash();
         } else {
@@ -7827,6 +8615,7 @@ pub const IndexManager = struct {
 
         if (self.primary_store) |store| try apply_state.invalidateProjectionCompletion(self.alloc, store);
 
+        entry.retireHybrid(null, null);
         entry.index.close();
         if (entry.vector_loader_context) |ctx| {
             ctx.deinit(self.alloc);
@@ -8095,6 +8884,7 @@ pub const IndexManager = struct {
     /// rollback. This fence must precede device.crash(); abandonAfterCrash()
     /// may then safely release the stale in-memory generation.
     pub fn prepareForCrashRollback(self: *IndexManager) void {
+        self.releaseTextCuts();
         for (self.text_indexes.items) |*entry| {
             entry.persistent.prepareForCrashRollback();
         }
@@ -18259,6 +19049,16 @@ pub const IndexManager = struct {
         return .refreshed;
     }
 
+    /// A scalar text asset has one logical output, independent of the input
+    /// field or template used by its producer. Unqualified indexes retain
+    /// the legacy source-field projection.
+    /// Caller holds catalog_mutex while resolving the producer and selector.
+    pub fn selectsScalarAssetTextLocked(self: *IndexManager, name: []const u8, key: []const u8) bool {
+        const entry = self.textIndexEntry(name) orelse return false;
+        const field = textIndexSelectedFieldForKey(entry, key) orelse return false;
+        return std.mem.eql(u8, field, "text");
+    }
+
     pub fn textIndexEntry(self: *IndexManager, name: ?[]const u8) ?*TextIndex {
         // An empty name selects the default, as null does: named text lists
         // without their own index carry "" through the wire.
@@ -18289,7 +19089,7 @@ pub const IndexManager = struct {
         const entry = self.textIndexEntry(name) orelse return null;
         entry.analysis_mutex.lockShared();
         defer entry.analysis_mutex.unlockShared();
-        const snapshot = entry.persistent.acquireSnapshot();
+        const snapshot = entry.persistent.acquireQuerySnapshot();
         errdefer snapshot.release();
 
         const analyzers = try alloc.alloc(OwnedFieldAnalyzer, fields.len);
@@ -20922,29 +21722,64 @@ pub const IndexManager = struct {
     /// helper tasks only borrow immutable read requests and never this scope.
     pub const DenseReadSnapshot = struct {
         entry: *DenseIndex,
-        pin_slot: usize,
-        append_lag: u64,
-        ann: hbc_mod.HBCIndex.QuerySnapshot,
+        pin_slot: ?*DenseSnapshotPins.Slot,
+        ann: DenseGeneration,
+        namespace_entry: ?*DenseIndex = null,
+        append_lag: u64 = 0,
         source: DenseVectorLoadSession,
         previous: ?*DenseVectorLoadSession = null,
         active: bool = false,
+
+        /// Build the scoring runtime outside apply. The catalog lease
+        /// protects the descriptor and loader while this statement runs.
+        pub fn prepareReader(self: *@This()) !void {
+            if (self.ann != .namespace or self.namespace_entry != null) return;
+            const manager = self.source.context.manager;
+            const a = manager.alloc;
+            const view = try a.create(DenseIndex);
+            errdefer a.destroy(view);
+            // The immutable posting root owns one read-only runtime. Never
+            // wait on a builder under apply or publish partially bound loaders.
+            const root = self.ann.namespace;
+            const index = root.runtime.load(.acquire) orelse blk: {
+                const built = try root.owner.alloc.create(hbc_mod.HBCIndex);
+                errdefer root.owner.alloc.destroy(built);
+                built.* = try root.reader();
+                built.setIo(manager.io);
+                if (manager.resource_manager) |rm| built.attachResourceManagerWithSharedCacheBinding(rm, false);
+                bindDenseLoaders(built, self.source.context);
+                if (root.runtime.cmpxchgStrong(null, built, .acq_rel, .acquire)) |winner| {
+                    built.close();
+                    root.owner.alloc.destroy(built);
+                    break :blk winner.?;
+                }
+                break :blk built;
+            };
+            const entry = self.entry;
+            view.* = .{ .config = entry.config, .field_name = entry.field_name, .dims = entry.dims, .metric = entry.metric, .external = entry.external, .managed_direct_field = entry.managed_direct_field, .chunk_name = null, .embedding_name = entry.embedding_name, .index = index, .apply_mutex = entry.apply_mutex, .vector_loader_context = self.source.context };
+            self.namespace_entry = view;
+        }
 
         pub fn activate(self: *@This()) void {
             std.debug.assert(!self.active);
             self.previous = active_dense_vector_load_session;
             active_dense_vector_load_session = &self.source;
-            self.ann.activate();
+            if (self.ann == .postings) self.ann.postings.activate();
             self.active = true;
         }
         pub fn deactivate(self: *@This()) void {
             std.debug.assert(self.active and active_dense_vector_load_session == &self.source);
-            self.ann.deactivate();
+            if (self.ann == .postings) self.ann.postings.deactivate();
             active_dense_vector_load_session = self.previous;
             self.active = false;
         }
         pub fn deinit(self: *@This()) void {
             std.debug.assert(!self.active);
-            self.entry.snapshot_pins.release(self.pin_slot);
+            if (self.pin_slot) |slot| self.entry.snapshot_pins.release(slot);
+            if (self.namespace_entry) |view| {
+                const a = self.source.context.manager.alloc;
+                a.destroy(view);
+            }
             self.source.deinit();
             self.ann.deinit();
             self.* = undefined;
@@ -20961,33 +21796,85 @@ pub const IndexManager = struct {
             const manager = self.source.context.manager;
             const txn = try self.documentReadTxn();
             const name = self.entry.config.name;
-            const id = (try manager.lookupDenseVectorIdTxn(txn, name, document)) orelse return error.DenseSnapshotNeedsPrimary;
+            const id = (try manager.lookupDenseVectorIdTxn(txn, name, document)) orelse {
+                // A document can participate in text without having any
+                // embedding. Check both historical unmapped ID schemes
+                // against this ANN generation before declaring absence.
+                const ordinal = (try doc_identity.lookupLiveOrdinalTxn(manager.alloc, txn, document)) orelse return error.DenseSnapshotNeedsPrimary;
+                if (try manager.lookupDenseVectorIdByOrdinalTxn(txn, name, ordinal)) |mapped| {
+                    if (!try self.memberMatches(mapped, document)) return error.DenseSnapshotNeedsPrimary;
+                    return mapped;
+                }
+                if (try self.memberMatches(ordinal, document)) return ordinal;
+                const preferred = deterministicDenseVectorId(document);
+                if (try self.memberMatches(preferred, document)) return preferred;
+                return null;
+            };
             const key = (try manager.lookupDenseDocKeyByVectorIdTxn(txn, name, id)) orelse return error.DenseSnapshotNeedsPrimary;
             defer manager.alloc.free(key);
-            if (!std.mem.eql(u8, key, document) or !try self.ann.memberMatches(manager.alloc, id, document)) return error.DenseSnapshotNeedsPrimary;
+            if (!std.mem.eql(u8, key, document)) return error.DenseSnapshotNeedsPrimary;
+            if (!try self.memberMatches(id, document)) return error.DenseSnapshotNeedsPrimary;
             return id;
         }
+        fn memberMatches(self: *@This(), id: u64, document: []const u8) !bool {
+            const manager = self.source.context.manager;
+            switch (self.ann) {
+                .postings => |*pin| return pin.memberMatches(manager.alloc, id, document),
+                .namespace => {
+                    try self.prepareReader();
+                    const metadata = try self.namespace_entry.?.index.getMetadata(id) orelse return false;
+                    defer manager.alloc.free(metadata);
+                    return std.mem.eql(u8, metadata, document);
+                },
+            }
+        }
         pub fn lookupOrdinalMembers(self: *@This(), alloc: Allocator, ordinals: []const u32) ![]u64 {
+            return self.lookupOrdinalMembersControlled(alloc, ordinals, .{});
+        }
+        pub fn lookupOrdinalMembersControlled(self: *@This(), alloc: Allocator, ordinals: []const u32, control: @import("../../../search/query.zig").ExecutionControl) ![]u64 {
+            try control.check();
             if (!std.sort.isSorted(u32, ordinals, {}, std.sort.asc(u32))) return error.DenseSnapshotNeedsPrimary;
             const ids = try alloc.alloc(u64, ordinals.len);
             errdefer alloc.free(ids);
             const txn = try self.documentReadTxn();
             var values: [256]?[]const u8 = undefined;
             var start: usize = 0;
+            var used: usize = 0;
             while (start < ids.len) {
+                try control.check();
                 const end = start + @min(values.len, ids.len - start);
                 const batch = values[0 .. end - start];
                 var permit = try resource_manager_mod.StorageIo.acquireFor(self.source.context.manager.resource_manager, resource_manager_mod.StorageIo.current, self.source.context.manager.io);
                 defer permit.release();
                 try readDenseOrdinalMappings(alloc, txn, self.entry.config.name, ordinals[start..end], batch);
-                for (ids[start..end], batch) |*id, raw| {
-                    const bytes = raw orelse return error.DenseSnapshotNeedsPrimary;
+                // Consume borrowed batch values before issuing point reads
+                // for unmapped ordinals on the same transaction.
+                var decoded: [256]?u64 = undefined;
+                for (batch, decoded[0..batch.len]) |raw, *id| {
+                    const bytes = raw orelse {
+                        id.* = null;
+                        continue;
+                    };
                     if (bytes.len != 8) return error.InvalidDenseVectorMetadata;
                     id.* = std.mem.readInt(u64, bytes[0..8], .little);
                 }
+                for (ordinals[start..end], decoded[0..batch.len]) |ordinal, mapped| {
+                    ids[used] = mapped orelse value: {
+                        try control.check();
+                        const state = try doc_identity.lookupStateTxn(txn, ordinal) orelse return error.DenseSnapshotNeedsPrimary;
+                        if (!state.isLive()) continue;
+                        const key = (try doc_identity.lookupDocIdTxn(alloc, txn, ordinal)) orelse return error.DenseSnapshotNeedsPrimary;
+                        defer alloc.free(key);
+                        const live = (try doc_identity.lookupLiveOrdinalTxn(alloc, txn, key)) orelse return error.DenseSnapshotNeedsPrimary;
+                        if (live != ordinal) return error.DenseSnapshotNeedsPrimary;
+                        break :value (try self.lookupScopedVectorId(key)) orelse continue;
+                    };
+                    used += 1;
+                }
                 start = end;
             }
-            return ids;
+            try control.check();
+            return if (used == ids.len) ids else try alloc.realloc(ids, used);
         }
         pub fn lookupDocKey(self: *@This(), vector_id: u64) !?[]u8 {
             if (self.source.snapshot_native_only) return error.DenseSnapshotNeedsPrimary;
@@ -21062,13 +21949,53 @@ pub const IndexManager = struct {
         return self.captureDenseReadSnapshotWithPrimary(entry, sequence, false);
     }
 
+    /// Pin the posting namespace and a primary transaction at exactly the
+    /// same replay sequence. The caller owns a catalog lease.
+    pub fn captureNamespaceDense(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
+        if (active_dense_vector_load_session != null or !entry.apply_mutex.tryLock()) return declineSnapshotCapture("namespace_busy", sequence);
+        defer entry.apply_mutex.unlock();
+        const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
+        const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
+        const checkpoint = denseProjectionCheckpointMetadataForEntry(entry) orelse return declineSnapshotCapture("no_checkpoint", sequence);
+        if (checkpoint.applied_sequence != sequence or checkpoint.status != .clean) return declineSnapshotCapture("namespace_checkpoint", sequence);
+        const root = try entry.index.captureNamespaceRead(sequence) orelse return declineSnapshotCapture("namespace_root", sequence);
+        var owned = true;
+        defer if (owned) root.release();
+        var primary = try store.beginReadTxn();
+        defer if (owned) primary.abort();
+        if (try store.lastReplaySequenceFromTxn(&primary, 0) != sequence) return declineSnapshotCapture("namespace_primary", sequence);
+        owned = false;
+        return .{ .entry = entry, .pin_slot = null, .ann = .{ .namespace = root }, .source = .{
+            .context = context,
+            .read_txn = primary,
+            .read_txn_kind = .snapshot,
+            .working_slice = .dense_search_working_set,
+            .recycle_raw_reads = false,
+            .cache_raw_values = false,
+            .cache_vectors = false,
+            .cache_decoded_vectors = false,
+        } };
+    }
+
     /// Candidate authority requires the committed primary snapshot as part of
     /// the generation bundle even when native vector reads need no primary IO.
     pub fn captureDenseReadSnapshotWithPrimary(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool) !?DenseReadSnapshot {
         return self.captureDenseReadSnapshotForSearch(entry, sequence, require_primary, .exact);
     }
 
-    pub fn captureDenseReadSnapshotForSearch(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool, mode: enum { exact, append_only, either }) !?DenseReadSnapshot {
+    const DenseCaptureMode = enum { exact, append_only, either };
+
+    pub fn captureDenseReadSnapshotForSearch(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool, mode: DenseCaptureMode) !?DenseReadSnapshot {
+        return self.captureDenseSnapshot(entry, sequence, require_primary, mode, .replace);
+    }
+
+    /// A speculative cohort may never align. Leave its serving pair intact
+    /// even when the new generation would fit after retiring the old one.
+    pub fn reserveDenseSnapshot(self: *IndexManager, entry: *DenseIndex, sequence: u64) !?DenseReadSnapshot {
+        return self.captureDenseSnapshot(entry, sequence, true, .exact, .reserve);
+    }
+
+    fn captureDenseSnapshot(self: *IndexManager, entry: *DenseIndex, sequence: u64, require_primary: bool, mode: DenseCaptureMode, policy: enum { replace, reserve }) !?DenseReadSnapshot {
         if (active_dense_vector_load_session != null) return declineSnapshotCapture("nested_session", sequence);
         const store = self.primary_store orelse return declineSnapshotCapture("no_primary", sequence);
         const context = entry.vector_loader_context orelse return declineSnapshotCapture("no_loader", sequence);
@@ -21091,9 +22018,7 @@ pub const IndexManager = struct {
         const vector_cut = generation.opened.store.covered_source_sequence;
         const compatible = append and vector_cut >= ann.sourceSequence() and vector_cut <= sequence;
         if (append and self.vector_block_projection_dirty.load(.acquire)) return declineSnapshotCapture("dirty_append_source", sequence);
-        if (!vectorBlockGenerationExactAtSequence(generation, if (compatible) vector_cut else sequence) or
-            generation.opened.scorePrecision() != .authoritative_float32)
-        {
+        if (!supportsDenseSnapshot(generation, if (compatible) vector_cut else sequence)) {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=vector target={d} actual={d} precision={s}", .{ sequence, generation.opened.store.covered_source_sequence, @tagName(generation.opened.scorePrecision()) });
             return null;
         }
@@ -21111,7 +22036,14 @@ pub const IndexManager = struct {
             if (benchMetricsEnabled()) std.log.info("antfly_bench_snapshot_cut reason=primary target={d} actual={d}", .{ sequence, primary_sequence });
             return null;
         }
-        const pin_slot = entry.snapshot_pins.acquire(generation, ann) orelse return declineSnapshotCapture("pin_budget", sequence);
+        const pin_slot = entry.snapshot_pins.acquire(generation, ann, self.denseFileBudget()) orelse blk: {
+            // A lagging ANN cut cannot replace an exact statement cohort.
+            if (policy == .reserve or append) return declineSnapshotCapture("pin_budget", sequence);
+            // Drop an idle owner reference before retrying admission.
+            // References held by active statements remain valid.
+            entry.retireHybrid(sequence, null);
+            break :blk entry.snapshot_pins.acquire(generation, ann, self.denseFileBudget()) orelse return declineSnapshotCapture("pin_budget", sequence);
+        };
         if (!retain_primary) txn.abort();
         txn_owned = false;
         ann_owned = false;
@@ -21120,7 +22052,7 @@ pub const IndexManager = struct {
             .entry = entry,
             .pin_slot = pin_slot,
             .append_lag = sequence - ann.sourceSequence(),
-            .ann = ann,
+            .ann = .{ .postings = ann },
             .source = .{
                 .context = context,
                 .read_txn = if (retain_primary) txn else null,
@@ -22127,6 +23059,14 @@ pub const IndexManager = struct {
 
     pub fn graphIndexes(self: *const IndexManager) []const GraphIndex {
         return self.graph_indexes.items;
+    }
+
+    /// Replay can catch up on the empty canonical namespace while a managed
+    /// generation is still building. Only the published namespace may serve
+    /// queries. Maintenance still needs algebraicIndex to access blocked entries.
+    pub fn servingAlgebraicIndex(self: *IndexManager, name: ?[]const u8) ?*AlgebraicIndex {
+        const entry = self.algebraicIndex(name) orelse return null;
+        return if (self.repairUnavailable(entry.config.name)) null else entry;
     }
 
     pub fn algebraicIndex(self: *IndexManager, name: ?[]const u8) ?*AlgebraicIndex {
@@ -28761,6 +29701,11 @@ pub const IndexManager = struct {
 
     /// Some index still owes a refresh from the tip: merges planned for it
     /// wait, and a synchronous drain is not done.
+    /// Requires the apply lock, like the scheduler's dispatch and completion.
+    pub fn textMergeInFlight(self: *const IndexManager) bool {
+        return self.text_merge_scheduler.in_flight.items.len != 0;
+    }
+
     pub fn textTipRefreshPending(self: *IndexManager) bool {
         self.catalog_mutex.lockShared();
         defer self.catalog_mutex.unlockShared();
@@ -57985,10 +58930,8 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                     try std.testing.expectEqualStrings(expected_route, gone.profiled.profile.search_route);
                     try std.testing.expectEqual(@as(usize, 0), gone.profiled.result.hits.len);
                 } else db.core.unlockApply();
-                // One paused reader and one successor pin consume the two
-                // distinct generation slots. A third independent owner must
-                // wait for ordinary synchronized search, while another reader
-                // of the successor can share its slot.
+                // A third independent pair must fit the same file budget.
+                // Sharing the exact pair needs no further reservation.
                 var second_pin = (try manager.captureDenseReadSnapshot(entry, 1)) orelse return error.MissingSuccessorPin;
                 defer second_pin.deinit();
                 var extra = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
@@ -57997,7 +58940,39 @@ fn testDenseSnapshotProjection(native_only: bool, with_authority: bool, with_sco
                     return err;
                 };
                 defer third_owner.release();
-                try std.testing.expect(entry.snapshot_pins.acquire(third_owner, second_pin.ann) == null);
+                // The standalone fixture owns this descriptor exclusively.
+                // Model WAL compaction without changing any persisted bytes.
+                {
+                    const original = third_owner.opened.store.wal_committed_bytes;
+                    third_owner.opened.store.wal_committed_bytes +|= 4096;
+                    defer third_owner.opened.store.wal_committed_bytes = original;
+                    var pins = IndexManager.DenseSnapshotPins{};
+                    var limit = resource_manager_mod.DenseFileBudget.init(0);
+                    const older = pins.acquire(third_owner, second_pin.ann.postings, &limit) orelse return error.MissingOldPin;
+                    defer pins.release(older);
+                    const smaller = second_pin.source.snapshot_generation.?;
+                    try std.testing.expect(pins.acquire(smaller, second_pin.ann.postings, &limit) == null);
+                    try std.testing.expectEqual(@as(usize, 0), limit.stats().used_bytes);
+                    const bytes: usize = @intCast(older.fileBytes() + @sizeOf(@TypeOf(older.*)));
+                    limit.max_bytes = bytes;
+                    {
+                        const fresh = pins.acquire(smaller, second_pin.ann.postings, &limit) orelse return error.SmallerGenerationRejected;
+                        defer pins.release(fresh);
+                        try std.testing.expect(fresh.fileBytes() < older.fileBytes());
+                        try std.testing.expectEqual(bytes, limit.stats().used_bytes);
+                    }
+                    try std.testing.expectEqual(@as(usize, 0), limit.stats().used_bytes);
+                }
+                const budget = manager.denseFileBudget();
+                const before = budget.stats().used_bytes;
+                const third = entry.snapshot_pins.acquire(third_owner, second_pin.ann.postings, budget) orelse return error.MissingThirdPin;
+                const charged = budget.stats().used_bytes;
+                try std.testing.expect(charged > before);
+                const shared = entry.snapshot_pins.acquire(third_owner, second_pin.ann.postings, budget) orelse return error.MissingSharedPin;
+                try std.testing.expectEqual(charged, budget.stats().used_bytes);
+                entry.snapshot_pins.release(shared);
+                entry.snapshot_pins.release(third);
+                try std.testing.expectEqual(before, budget.stats().used_bytes);
                 var other = tenant;
                 other.filter_query_json = "{\"term\":{\"tenant\":\"beta\"}}";
                 var second = try db.searchDenseProfiledWithCapturedRequest(alloc, other, dense);

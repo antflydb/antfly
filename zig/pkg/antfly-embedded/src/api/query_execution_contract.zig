@@ -3107,6 +3107,15 @@ pub fn mergeDistributedTextStats(
     alloc: std.mem.Allocator,
     groups: []const []const distributed_stats_mod.TextFieldStats,
 ) ![]const distributed_stats_mod.TextFieldStats {
+    return mergeDistributedTextStatsForRequest(alloc, groups, null);
+}
+
+pub fn mergeDistributedTextStatsForRequest(
+    alloc: std.mem.Allocator,
+    groups: []const []const distributed_stats_mod.TextFieldStats,
+    req: ?*const db_mod.types.SearchRequest,
+) ![]const distributed_stats_mod.TextFieldStats {
+    if (req) |request| try checkQueryDeadline(request.*);
     var fields = std.StringHashMapUnmanaged(struct {
         doc_count: u32 = 0,
         total_field_len: u64 = 0,
@@ -3115,29 +3124,24 @@ pub fn mergeDistributedTextStats(
     defer {
         var it = fields.iterator();
         while (it.next()) |entry| {
-            var term_it = entry.value_ptr.terms.keyIterator();
-            while (term_it.next()) |term| alloc.free(term.*);
+            // Map keys borrow the shard inputs until the owned output is
+            // constructed. Only the result outlives this call.
             entry.value_ptr.terms.deinit(alloc);
-            alloc.free(entry.key_ptr.*);
         }
         fields.deinit(alloc);
     }
 
     for (groups) |items| {
         for (items) |item| {
+            if (req) |request| try checkQueryDeadline(request.*);
             const gop = try fields.getOrPut(alloc, item.field);
-            if (!gop.found_existing) {
-                gop.key_ptr.* = try alloc.dupe(u8, item.field);
-                gop.value_ptr.* = .{};
-            }
+            if (!gop.found_existing) gop.value_ptr.* = .{};
             gop.value_ptr.doc_count +|= item.global_doc_count;
             gop.value_ptr.total_field_len +|= item.global_total_field_len;
-            for (item.term_doc_freqs) |term| {
+            for (item.term_doc_freqs, 0..) |term, i| {
+                if (i % 64 == 0) if (req) |request| try checkQueryDeadline(request.*);
                 const term_gop = try gop.value_ptr.terms.getOrPut(alloc, term.term);
-                if (!term_gop.found_existing) {
-                    term_gop.key_ptr.* = try alloc.dupe(u8, term.term);
-                    term_gop.value_ptr.* = 0;
-                }
+                if (!term_gop.found_existing) term_gop.value_ptr.* = 0;
                 term_gop.value_ptr.* +|= term.doc_freq;
             }
         }
@@ -3151,6 +3155,7 @@ pub fn mergeDistributedTextStats(
     }
     var it = fields.iterator();
     while (it.next()) |entry| {
+        if (req) |request| try checkQueryDeadline(request.*);
         const term_doc_freqs = try alloc.alloc(distributed_stats_mod.TermDocFreq, entry.value_ptr.terms.count());
         var initialized_terms: usize = 0;
         errdefer {
@@ -3159,6 +3164,7 @@ pub fn mergeDistributedTextStats(
         }
         var term_it = entry.value_ptr.terms.iterator();
         while (term_it.next()) |term_entry| {
+            if (initialized_terms % 64 == 0) if (req) |request| try checkQueryDeadline(request.*);
             term_doc_freqs[initialized_terms] = .{
                 .term = try alloc.dupe(u8, term_entry.key_ptr.*),
                 .doc_freq = term_entry.value_ptr.*,
@@ -3173,6 +3179,7 @@ pub fn mergeDistributedTextStats(
         };
         initialized += 1;
     }
+    if (req) |request| try checkQueryDeadline(request.*);
     return out;
 }
 
@@ -3380,7 +3387,26 @@ pub fn encodeQueryRequestWithOptions(
     include_aggregations: bool,
     preserve_projection: bool,
 ) ![]u8 {
-    if (searchRequestHasUnserializableResolvedDocFilter(req)) return error.UnsupportedQueryRequest;
+    return encodeOwnerQuery(alloc, req, include_aggregations, preserve_projection, false);
+}
+
+/// A graph owner must check access to intermediate vertices before the
+/// coordinator can finish constructing the user's filter.
+pub fn encodeRankedGraphRequest(a: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
+    return encodeOwnerQuery(a, req, true, true, true);
+}
+
+fn encodeOwnerQuery(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    include_aggregations: bool,
+    preserve_projection: bool,
+    graph_authority: bool,
+) ![]u8 {
+    // Native key visibility and tie ordering are caller-owned callbacks.
+    // A remote owner cannot reconstruct either from a JSON request.
+    if (req.native_key_predicate != null or req.native_text_tie_rank != null or
+        searchRequestHasUnserializableResolvedDocFilter(req)) return error.UnsupportedQueryRequest;
     if (req.dense != null and req.dense_queries.len > 0) return error.UnsupportedQueryRequest;
     if (req.sparse != null and req.sparse_queries.len > 0) return error.UnsupportedQueryRequest;
     // Cross-table authorization is a request-local callback and has no trusted
@@ -3499,6 +3525,18 @@ pub fn encodeQueryRequestWithOptions(
         try out.appendSlice(alloc, encoded);
     }
     if (req.remote_snapshot) |snapshot| try appendJsonFieldString(alloc, &out, &first, "remote_snapshot", snapshot);
+    if (req.read_mode) |mode| {
+        try appendJsonFieldName(alloc, &out, &first, "consistency");
+        try out.append(alloc, '{');
+        var inner = true;
+        try appendJsonFieldString(alloc, &out, &inner, "mode", @tagName(mode));
+        if (req.minimum_revision_token) |token| {
+            try appendJsonFieldString(alloc, &out, &inner, "minimum_revision_token", token);
+        } else if (req.minimum_revision) |minimum| {
+            try appendJsonFieldU64(alloc, &out, &inner, "minimum_revision", minimum);
+        } else if (req.hasDistributedFloor()) return error.InvalidQueryRequest;
+        try out.append(alloc, '}');
+    }
     if (req.response_live_read) try appendJsonFieldBool(alloc, &out, &first, "_response_live_read", true);
     if (req.count_only) {
         try appendJsonFieldBool(alloc, &out, &first, "count", true);
@@ -3576,7 +3614,7 @@ pub fn encodeQueryRequestWithOptions(
     try appendFilterWireField(alloc, &out, &first, "_filter_predicate", "_filter_query_json", req.filter_query_json, req.parsed_filter, req.doc_filter_bindings.len > 0);
     // Exact paging can verify a principal's stored predicate on the owner.
     // Carry the policy separately so it can be evaluated before user filters.
-    if (hasPrincipalScopedValueVerification(req)) {
+    if ((graph_authority and req.authorization_filter_query_json.len != 0) or hasPrincipalScopedValueVerification(req)) {
         try appendJsonFieldString(alloc, &out, &first, "_authorization_filter_query_json", req.authorization_filter_query_json);
     }
     try appendFilterWireField(alloc, &out, &first, "_exclusion_predicate", "_exclusion_query_json", req.exclusion_query_json, req.parsed_exclusion, req.doc_filter_bindings.len > 0);
@@ -5369,15 +5407,21 @@ pub fn parseRemoteSearchResultWithScratch(alloc: std.mem.Allocator, scratch: std
 }
 
 fn parseRemoteSearchResultInnerWithScratch(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8) !db_mod.types.SearchResult {
-    return parseRemoteSearchResultOwned(alloc, scratch, body, null, null);
+    return parseRemoteSearchResultOwned(alloc, scratch, body, null, null, null);
 }
 
 /// Private authenticated transport: decode the proof from wire and copy only
 /// the document range into its final owner, never an intermediate envelope.
 pub fn parseRemoteSearchResultWithAuthority(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, group: u64, document_allocator: ?std.mem.Allocator) !db_mod.types.SearchResult {
-    return parseRemoteSearchResultOwned(alloc, scratch, body, group, document_allocator) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
+    return parseRemoteSearchResultOwned(alloc, scratch, body, group, document_allocator, null) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
 }
-fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, authority_group: ?u64, document_allocator: ?std.mem.Allocator) !db_mod.types.SearchResult {
+/// A retained shard must prove its pinned cut in the scored response.
+/// Keep the ordinary remote decoder permissive for older peers.
+pub fn parsePinnedSearchResult(a: std.mem.Allocator, body: []const u8, revision: u64, target: u64) !db_mod.types.SearchResult {
+    return parseRemoteSearchResultOwned(a, a, body, null, null, .{ .revision = revision, .target = target }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidRemoteResponse;
+}
+
+fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Allocator, body: []const u8, authority_group: ?u64, document_allocator: ?std.mem.Allocator, pinned: ?struct { revision: u64, target: u64 }) !db_mod.types.SearchResult {
     var parser: RemoteSearchParser = .{
         .authority_group = authority_group,
         .source_workspace = .init(@import("antfly_platform").allocator.reclaimingScratch(scratch)),
@@ -5406,6 +5450,17 @@ fn parseRemoteSearchResultOwned(alloc: std.mem.Allocator, scratch: std.mem.Alloc
     errdefer {
         result.hits = &.{};
         result.deinit();
+    }
+    if (pinned) |expected| {
+        const revision = expected.revision;
+        const observed = response.consistency orelse return error.InvalidRemoteResponse;
+        const freshness = response.freshness orelse return error.InvalidRemoteResponse;
+        if (response.status != 200 or response.@"error" != null or response.shard_reads != null or
+            !std.mem.eql(u8, observed.mode, "published") or observed.read_revision != revision or
+            expected.target < revision or freshness.target_revision != expected.target or freshness.caught_up != (revision == expected.target)) return error.InvalidRemoteResponse;
+        result.read_revision = observed.read_revision;
+        result.target_revision = freshness.target_revision;
+        if (observed.config) |config| result.read_projection = try std.json.Stringify.valueAlloc(alloc, config, .{});
     }
     if (authority_group) |group| {
         if (result.document_authority_version != 1) return result;
@@ -7870,8 +7925,112 @@ test "api query contract worker computed spans preserve numbers and reject malfo
     try std.testing.expectError(error.InvalidRemoteResponse, parseRemoteSearchResult(a, prefix ++ "{\"x\":NaN}" ++ suffix));
 }
 
+// A complete primary reduction has no relevance lists. The same cohort
+// owns its rows and the ordinary global reducer consumes the pinned bodies.
+pub fn primaryReduction(req: db_mod.types.SearchRequest) bool {
+    return req.aggregations_json.len != 0 and (req.count_only or req.limit == 0) and
+        req.index_name == null and req.primary_text_index_name == null and
+        (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and
+        req.highlight == null and supportsPrimaryRowFilters(req) and
+        (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
+        req.query == .match_all and req.dense == null and req.dense_queries.len == 0 and
+        req.sparse == null and req.sparse_queries.len == 0 and req.graph_queries.len == 0 and
+        req.distributed_text_stats.len == 0 and req.offset == 0;
+}
+
+/// A ranked owner can answer bound graph membership directly from the
+/// primary transaction. Its physical key order supplies the ID tiebreaker.
+pub fn statementPrimaryComponent(req: db_mod.types.SearchRequest) ?usize {
+    if (req.full_text_queries.len <= 1) return 0;
+    const primary = req.primary_text_index_name orelse return null;
+    if (primary.len == 0) return null;
+    for (req.full_text_queries, 0..) |list, i|
+        if (std.mem.eql(u8, list.index_name, primary)) return i;
+    return null;
+}
+
+pub fn hasBackgroundAnchor(req: db_mod.types.SearchRequest) bool {
+    return statementPrimaryComponent(req) != null;
+}
+
+pub fn hasUniqueHybridPrimary(req: db_mod.types.SearchRequest) bool {
+    const primary = statementPrimaryComponent(req) orelse return false;
+    const lists = req.full_text_queries;
+    if (lists.len < 2) return false;
+    for (lists[primary + 1 ..]) |list| {
+        if (std.mem.eql(u8, list.index_name, lists[primary].index_name)) return false;
+    }
+    if (req.index_name) |name| {
+        if (name.len != 0 and !std.mem.eql(u8, name, lists[0].index_name) and
+            !std.mem.eql(u8, name, lists[primary].index_name)) return false;
+    }
+    return true;
+}
+
+pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
+    if (req.order_by.len != 0 and (req.order_by.len != 1 or req.order_by[0].desc or
+        !std.mem.eql(u8, req.order_by[0].field, "_id"))) return false;
+    return req.limit != 0 and !req.count_only and req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
+        req.search_after.len == 0 and req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
+        (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
+        req.highlight == null and supportsPrimaryRowFilters(req) and req.query == .match_all and
+        (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
+        req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and
+        req.graph_queries.len == 0 and req.graph_retrievers.len == 0 and req.distributed_text_stats.len == 0 and
+        req.doc_filter_bindings.len == 0 and req.list_filters.len == 0;
+}
+
+test "local query contract recognizes an ID ordered graph-only statement across the retained wire" {
+    const a = std.testing.allocator;
+    var parsed = try query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"fields":[],"limit":10,"order_by":[{"field":"_id"}],"query":{"bool":{"filter":[{"reachable":{"index":"cites","start":{"keys":["a"]}}}]}}}
+    );
+    defer parsed.deinit(a);
+    try std.testing.expect(primaryMembershipPage(parsed.req));
+    var modes = parsed.req;
+    modes.return_mode = .member;
+    try std.testing.expect(primaryMembershipPage(modes));
+    modes.return_mode = .unit;
+    try std.testing.expect(!primaryMembershipPage(modes));
+    var reservation = parsed.req;
+    reservation.filter_query_json = "{\"match_none\":{}}";
+    reservation.parsed_filter = null;
+    const wire = try encodeQueryRequest(a, reservation);
+    defer a.free(wire);
+    var remote = try query_contract.parseQueryRequest(a, null, "docs", wire);
+    defer remote.deinit(a);
+    try std.testing.expect(primaryMembershipPage(remote.req));
+    try std.testing.expect(!remote.req.include_stored);
+    try std.testing.expectEqualStrings("_id", remote.req.order_by[0].field);
+    reservation.order_by = &.{.{ .field = "_id", .desc = true }};
+    try std.testing.expect(!primaryMembershipPage(reservation));
+    reservation.order_by = &.{};
+    reservation.full_text = .{ .match = .{ .field = "body", .text = "hello" } };
+    try std.testing.expect(!primaryMembershipPage(reservation));
+}
+
+pub fn supportsPrimaryRowFilters(req: db_mod.types.SearchRequest) bool {
+    if (req.filter_text) |text| if (!query_contract.statementRowPredicate(text)) return false;
+    if (req.exclusion_text) |text| if (!query_contract.statementRowPredicate(text)) return false;
+    return true;
+}
+
 /// A range can be eliminated from the document predicate only when every output
 /// uses that exact range and both boundaries are complete materialized buckets.
+/// A complete histogram partitions every matching timestamp once.
+/// Only this shape can derive an exact hit total from the reduced cells.
+pub fn temporalStatementConstraints(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
+    if (req.limit != 0 or req.offset != 0 or !canConsiderAlgebraicAggregations(req) or req.aggregations_json.len == 0) return null;
+    const requests = try query_contract.parseAggregationRequestsJson(a, req.aggregations_json);
+    defer query_contract.freeAggregationRequests(a, requests);
+    if (requests.len == 0) return null;
+    for (requests) |h| {
+        if (!std.mem.eql(u8, h.type, "date_histogram") or h.min_doc_count > 1 or h.size != 0 or h.from != 0 or
+            h.algebraic_join != null or h.aggregations.len != 0) return null;
+    }
+    return temporalMaterializedConstraintsAlloc(a, req);
+}
+
 fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.SearchRequest) !?[]db_mod.aggregations.FixedConstraint {
     if (req.query != .match_all or (if (req.full_text) |text| text != .match_all else false) or req.aggregations_json.len == 0) return null;
     const requests = query_contract.parseAggregationRequestsJson(a, req.aggregations_json) catch return null;

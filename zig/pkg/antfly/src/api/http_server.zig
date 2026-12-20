@@ -1701,6 +1701,8 @@ test "cold serving session maintenance activation follows current range leadersh
 }
 
 pub const ApiHttpServerConfig = struct {
+    statement_install: ?@import("distributed_txn.zig").StatementInstaller = null,
+    statement_participant: ?@import("distributed_txn.zig").StatementParticipantReader = null,
     /// Optional query-role distributed SQL service; scoped by authenticated capabilities.
     distributed_sql: ?@import("../serverless/sql/runtime.zig").Factory = null,
     sql_deployment: ?@import("../serverless/sql/deployment.zig").Config = null,
@@ -6190,8 +6192,80 @@ pub const ApiHttpServer = struct {
         resolver: *CatalogQueryResolver,
         identity: ?AuthenticatedIdentity,
 
+        request: api_operation.RequestContext = .{},
+        policies: std.StringHashMapUnmanaged(Admission) = .empty,
+
+        const Admission = struct {
+            table_id: u64,
+            schema_version: u32,
+            database: []const u8,
+            proof: ?[]const u8,
+        };
+
+        fn rightPolicy(ptr: *anyopaque, table: []const u8, id: ?u64, version: u32) anyerror!distributed_join.JoinContext.ReadPolicy {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.request.ensureActive();
+            if (!try tablePermissionCurrentlyAllowed(self.identity, table, .read)) return error.Forbidden;
+            if (self.server.source.vtable.system_catalog == null) {
+                const a = self.resolver.arena;
+                if (!self.policies.contains(table))
+                    try self.policies.put(a, try a.dupe(u8, table), .{ .table_id = id orelse 0, .schema_version = version, .database = "", .proof = null });
+                return .{};
+            }
+            const table_id = id orelse return error.RowPolicyCatalogChanged;
+            if (self.policies.get(table)) |prior| {
+                if (prior.table_id != table_id or prior.schema_version != version) return error.RowPolicyCatalogChanged;
+                return .{ .proof = prior.proof orelse "", .database = if (prior.proof != null) prior.database else "" };
+            }
+
+            // Resolve the database from the catalog key, never from the public
+            // label. A replacement under the same name must fail admission.
+            var tables = self.resolver.tables.iterator();
+            const database = while (tables.next()) |entry| {
+                const bound = entry.value_ptr.* orelse continue;
+                if (!std.mem.eql(u8, table, bound.name)) continue;
+                if (bound.table_id != table_id) return error.RowPolicyCatalogChanged;
+                break (try system_catalog.Target.parse(entry.key_ptr.*)).database;
+            } else return error.RowPolicyCatalogChanged;
+            const a = self.resolver.arena;
+            const proof = try self.server.rowPolicyReadProof(a, if (self.identity) |*identity| identity else null, self.request, table_id, table, database, version);
+            try self.policies.put(a, try a.dupe(u8, table), .{ .table_id = table_id, .schema_version = version, .database = database, .proof = proof });
+            return .{ .proof = proof orelse "", .database = if (proof != null) database else "" };
+        }
+
+        fn validateDelivery(self: *@This()) !void {
+            // Renewing a retained reader validates only its lease. Re-admit
+            // against current grants and policy publication before delivery.
+            const a = self.server.alloc;
+            var entries = self.policies.iterator();
+            while (entries.next()) |entry| {
+                try self.request.ensureActive();
+                const table = entry.key_ptr.*;
+                const prior = entry.value_ptr.*;
+                var guard = PublicReadHandoff{ .identity = self.identity, .table = table, .request = self.request };
+                try PublicReadHandoff.check(&guard);
+                if (self.server.source.vtable.system_catalog == null) continue;
+                var scope: usermgr.row_policy_authority.Scope = undefined;
+                const current = try self.server.rowPolicyProof(a, if (self.identity) |*identity| identity else null, self.request, prior.table_id, table, prior.database, prior.schema_version, .read, null, .ordinary, null, &scope);
+                defer if (current) |proof| a.free(proof);
+                if ((prior.proof == null) != (current == null)) return error.RowPolicyCatalogChanged;
+                const admitted = prior.proof orelse continue;
+                const secret = self.server.cfg.trusted_principal_secret orelse return error.RowPolicyAuthenticationRequired;
+                const issuer = self.server.cfg.trusted_principal_issuer orelse return error.RowPolicyAuthenticationRequired;
+                const now: i64 = @intCast(@divFloor(self.server.internalAuthRealtimeNs(), std.time.ns_per_s));
+                var original = try usermgr.row_policy_authority.verify(a, secret, issuer, scope, now, admitted);
+                defer original.deinit();
+                var fresh = try usermgr.row_policy_authority.verify(a, secret, issuer, scope, now, current.?);
+                defer fresh.deinit();
+                if (original.value.auth_revision != fresh.value.auth_revision or
+                    !std.mem.eql(u8, original.value.principal, fresh.value.principal) or
+                    !std.mem.eql(u8, original.value.tenant_id orelse "", fresh.value.tenant_id orelse "")) return error.Forbidden;
+            }
+            try self.request.ensureActive();
+        }
+
         fn context(self: *@This()) distributed_join.JoinContext.QueryExecution {
-            return .{ .ptr = self, .plain = plain, .dispatch = dispatch, .build = build };
+            return .{ .ptr = self, .plain = plain, .dispatch = dispatch, .build = build, .right_policy = rightPolicy };
         }
         fn plain(ptr: *anyopaque, alloc: std.mem.Allocator, source: table_reads.TableReadSource, table: []const u8, body: []const u8, filter: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) anyerror!query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -10212,12 +10286,12 @@ pub const ApiHttpServer = struct {
         database: []const u8,
         schema_version: ?u32,
     ) !?[]u8 {
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, null, .ordinary, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, null, .ordinary, null, null);
     }
 
     pub fn rowPolicyMutationReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: ?*const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose) !?[]u8 {
         if (purpose == .ordinary or purpose == .sql_write) return error.RowPolicyAuthenticationRequired;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null, null);
     }
 
     pub const ViewPolicyDelegation = struct {
@@ -10226,7 +10300,7 @@ pub const ApiHttpServer = struct {
     };
     pub fn rowPolicyViewReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, delegation: ViewPolicyDelegation) !?[]u8 {
         if (!try tablePermissionCurrentlyAllowed(identity.*, delegation.grant.logical_view, .read)) return error.Forbidden;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, delegation, .ordinary, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .read, delegation, .ordinary, null, null);
     }
 
     pub const SqlPolicyDelegation = struct {
@@ -10234,7 +10308,7 @@ pub const ApiHttpServer = struct {
         grant: usermgr.UserManager.SqlDelegation,
     };
     pub fn rowPolicySqlProof(self: *ApiHttpServer, alloc: std.mem.Allocator, identity: *const AuthenticatedIdentity, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8, schema_version: u32, purpose: usermgr.row_policy_authority.Purpose, delegation: SqlPolicyDelegation) !?[]u8 {
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, if (purpose == .ordinary) .read else .write, null, purpose, delegation);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, if (purpose == .ordinary) .read else .write, null, purpose, delegation, null);
     }
 
     fn rowPolicyProof(
@@ -10250,6 +10324,7 @@ pub const ApiHttpServer = struct {
         delegation: ?ViewPolicyDelegation,
         purpose: usermgr.row_policy_authority.Purpose,
         sql_delegation: ?SqlPolicyDelegation,
+        scope_out: ?*usermgr.row_policy_authority.Scope,
     ) !?[]u8 {
         if (table_id == 0 or physical_table.len == 0 or database.len == 0) return error.RowPolicyCatalogChanged;
         var internal_context = context;
@@ -10292,6 +10367,7 @@ pub const ApiHttpServer = struct {
             .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose == .sql_write)) or
                 (authenticated.gateway_policy != null and purpose == .sql_write))) .write else .read,
         };
+        if (scope_out) |out| out.* = scope;
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;
             const manager = authenticated.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
@@ -10336,7 +10412,7 @@ pub const ApiHttpServer = struct {
             const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(credential));
             break :blk if (admitted.*) |*value| value else null;
         } else null;
-        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null);
+        return self.rowPolicyProof(alloc, identity, context, table_id, physical_table, database, schema_version, .write, null, purpose, null, null);
     }
 
     pub fn rowPolicyIntegrityReadProof(self: *ApiHttpServer, alloc: std.mem.Allocator, context: api_operation.RequestContext, table_id: u64, physical_table: []const u8, database: []const u8) !?[]u8 {
@@ -12289,6 +12365,15 @@ pub const ApiHttpServer = struct {
         return try self.maybeRouteQueryToReadSchema(table_name, req);
     }
 
+    pub fn refreshLakePublication(self: *ApiHttpServer, alloc: std.mem.Allocator, table: metadata_table_manager.TableRecord, context: api_operation.RequestContext) !metadata_table_manager.TableRecord {
+        const fresh = try self.queryTableDefinition(alloc, null, table.name, context) orelse return error.CatalogGenerationChanged;
+        if (fresh.table_id != table.table_id or fresh.object_storage_generation != table.object_storage_generation or
+            fresh.storage.engine != table.storage.engine or !std.mem.eql(u8, fresh.schema_json, table.schema_json) or
+            !std.mem.eql(u8, fresh.read_schema_json, table.read_schema_json) or !try @import("lake_index_selection.zig").preservesDefinitions(alloc, table.indexes_json, fresh.indexes_json) or
+            !std.mem.eql(u8, fresh.full_text_read_index orelse "", table.full_text_read_index orelse "")) return error.CatalogGenerationChanged;
+        return fresh;
+    }
+
     fn queryTableDefinition(self: *ApiHttpServer, alloc: std.mem.Allocator, resolver: ?*CatalogQueryResolver, table_name: []const u8, context: api_operation.RequestContext) !?metadata_table_manager.TableRecord {
         if (resolver) |cache| if (cache.definitions.get(table_name)) |definition| return .{
             .storage = .{ .engine = definition.storage_engine },
@@ -12333,7 +12418,8 @@ pub const ApiHttpServer = struct {
             defer binding.deinit(self.alloc);
             if (binding.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
         }
-        tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
+        const joined_page = if (resolver) |cache| cache.joined_statement and @import("antfly_local_sources").api_local_query_contract.primaryMembershipPage(query_req.*) else false;
+        if (!joined_page) tables_api.routeQueryRequestToActiveReadIndex(self.alloc, &table, query_req) catch |err| switch (err) {
             error.IndexNotFound => return error.QueryIndexNotFound,
             else => return err,
         };
@@ -13727,14 +13813,21 @@ pub const ApiHttpServer = struct {
         return .absent;
     }
 
-    pub fn waitForProjectedTablePresence(self: *ApiHttpServer, table_name: []const u8) !void {
-        const timeout_ns = 10 * std.time.ns_per_s;
-        const poll_interval_ns = 50 * std.time.ns_per_ms;
-        const start_ns = platform_time.monotonicNs();
+    // Presence alone can precede the first election on a newly placed
+    // range. Share one deadline across projection and quorum observation.
+    pub fn waitForLocalTableCreate(self: *ApiHttpServer, table_name: []const u8) !void {
+        const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
         while (true) {
-            if (try self.tableExists(table_name)) return;
-            if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            sleepNs(poll_interval_ns);
+            var maybe_snapshot = try self.source.adminSnapshot();
+            if (maybe_snapshot) |*snapshot| {
+                defer self.source.freeAdminSnapshot(snapshot);
+                if (tables_api.findTableByName(snapshot, table_name)) |table| {
+                    if (self.cfg.deployment_mode.isStandalone() or snapshot.tableReady(table, .quorum)) return;
+                }
+            }
+            const remaining = deadline -| platform_time.monotonicNs();
+            if (remaining == 0) return error.TableVisibilityTimeout;
+            sleepNs(@min(remaining, 50 * std.time.ns_per_ms));
         }
     }
 
@@ -13747,23 +13840,6 @@ pub const ApiHttpServer = struct {
             if (maybe_snapshot) |*snapshot| {
                 defer self.source.freeAdminSnapshot(snapshot);
                 if (tableWriteQuorumReady(snapshot, table_name) or metadataOnlyTableReady(snapshot, table_name)) return;
-            } else {
-                return;
-            }
-            if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            sleepNs(poll_interval_ns);
-        }
-    }
-
-    pub fn waitForProjectedTableWriteQuorum(self: *ApiHttpServer, table_name: []const u8) !void {
-        const timeout_ns = 30 * std.time.ns_per_s;
-        const poll_interval_ns = 50 * std.time.ns_per_ms;
-        const start_ns = platform_time.monotonicNs();
-        while (true) {
-            var maybe_snapshot = try self.source.adminSnapshot();
-            if (maybe_snapshot) |*snapshot| {
-                defer self.source.freeAdminSnapshot(snapshot);
-                if (tableWriteQuorumReady(snapshot, table_name)) return;
             } else {
                 return;
             }
@@ -13791,55 +13867,12 @@ pub const ApiHttpServer = struct {
 
     fn tableWriteQuorumReady(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
         const table = tables_api.findTableByName(snapshot, table_name) orelse return false;
-        var table_range_count: usize = 0;
-        var placed_range_count: usize = 0;
-        for (snapshot.ranges) |range| {
-            if (range.table_id != table.table_id) continue;
-            table_range_count += 1;
-            const placement_count = countPlacementIntentsForGroup(snapshot.placement_intents, range.group_id);
-            if (placement_count == 0) continue;
-            placed_range_count += 1;
-            const quorum = @divTrunc(placement_count, 2) + 1;
-            if (countHealthyVoterReportsForGroup(snapshot.stores, range.group_id) < quorum) return false;
-            if (!mergedGroupHasLeader(snapshot.merged_group_statuses, range.group_id)) return false;
-        }
-        return table_range_count > 0 and placed_range_count > 0;
+        return snapshot.tableReady(table, .quorum);
     }
 
     fn metadataOnlyTableReady(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
         _ = tables_api.findTableByName(snapshot, table_name) orelse return false;
         return snapshot.stores.len == 0 and snapshot.placement_intents.len == 0;
-    }
-
-    fn mergedGroupHasLeader(statuses: []const metadata_reconciler.MergedGroupStatus, group_id: u64) bool {
-        for (statuses) |status| {
-            if (status.group_id == group_id and status.leader_known and status.leader_store_id != 0) return true;
-        }
-        return false;
-    }
-
-    fn countPlacementIntentsForGroup(intents: []const raft_reconciler.PlacementIntent, group_id: u64) usize {
-        var count: usize = 0;
-        for (intents) |intent| {
-            if (intent.record.group_id == group_id) count += 1;
-        }
-        return count;
-    }
-
-    fn countHealthyVoterReportsForGroup(stores: []const metadata_table_manager.StoreRecord, group_id: u64) usize {
-        var count: usize = 0;
-        for (stores) |store| {
-            if (!store.live) continue;
-            if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-            var counted_store = false;
-            for (store.group_statuses) |status| {
-                if (status.group_id != group_id or !status.local_voter) continue;
-                counted_store = true;
-                break;
-            }
-            if (counted_store) count += 1;
-        }
-        return count;
     }
 
     pub fn waitForMetadataProjection(
@@ -18473,6 +18506,7 @@ pub const ApiHttpServer = struct {
             => return err,
             else => {
                 if (normalizeQueryOperationalError(err)) |normalized| return normalized;
+                if (distributed_join.normalizeJoinPolicyError(err)) |policy| return policy;
                 std.log.err("foreign public table query execution failed table={s} err={}", .{ table_name, err });
                 return error.InternalFailure;
             },
@@ -18495,10 +18529,18 @@ pub const ApiHttpServer = struct {
             if (bound_join == null) if (authenticated_identity) |identity| {
                 try applyAuthenticatedIdentityToJoinRequest(alloc, identity, &parsed_join.join);
             };
-            var execution = CatalogJoinExecution{ .server = self, .resolver = resolver, .identity = authenticated_identity };
+            var execution = CatalogJoinExecution{
+                .server = self,
+                .resolver = resolver,
+                .identity = authenticated_identity,
+                .request = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none, .request_id = resolver.request_id },
+            };
             var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation).withResponseLabel(response_label);
             join_ctx.query_execution = execution.context();
-            return .{ .json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources) };
+            const response = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources);
+            errdefer alloc.free(response);
+            try execution.validateDelivery();
+            return .{ .json = response };
         }
 
         const result = self.executePlainPublicTableQueryWithDelivery(
@@ -18996,6 +19038,72 @@ pub const ApiHttpServer = struct {
         return self.executePlainPublicTableQueryWithDelivery(alloc, source, table_name, body, row_filter_json, authenticated_identity, request_deadline_ns, query_embedding_security_scope, cancellation, response_label, catalog_resolver, null);
     }
 
+    /// Retain ownership across encoding and the final response callback.
+    /// Requests and nodes live in the outer catalog arena. Failed inner
+    /// attempts still clean up immediately, before any readiness retry.
+    const FirstPageScope = struct {
+        const Node = struct {
+            repo: @import("native_query_repository.zig").Repository,
+            request: @import("antfly_local_sources").storage_db_native_query_cut.Request,
+            next: ?*Node,
+        };
+        first: ?*Node = null,
+        composed_leaf: bool = false,
+        exposed: bool = false,
+
+        fn finish(scope: *@This()) void {
+            while (scope.first) |node| {
+                scope.first = node.next;
+                node.repo.finishFirstPage(node.request, scope.exposed);
+                node.repo.deinit();
+            }
+        }
+    };
+
+    const PublicReadHandoff = struct {
+        const Validation = @import("antfly_local_sources").api_query_response.DeliveryValidation;
+        identity: ?AuthenticatedIdentity,
+        table: []const u8,
+        request: api_operation.RequestContext,
+        parent: ?Validation = null,
+        delivery_authorized: bool = false,
+
+        fn beforeDelivery(raw: *anyopaque) !void {
+            const guard: *@This() = @ptrCast(@alignCast(raw));
+            try check(raw);
+            // Delivery can fail after a partial write. Once validated,
+            // conservatively keep the cursor until expiry.
+            guard.delivery_authorized = true;
+        }
+
+        fn check(raw: *anyopaque) !void {
+            const guard: *@This() = @ptrCast(@alignCast(raw));
+            if (guard.parent) |parent| try parent.validate();
+            if (guard.identity) |identity| {
+                if (!permissionsAllow(identity.permissions, .table, guard.table, .read)) return error.Forbidden;
+                if (identity.live_user_manager) |manager| {
+                    if (!try manager.readPolicyCurrent(identity.username, identity.credential_principal, identity.user_instance_id, .{
+                        .table = identity.logicalTableName(guard.table),
+                        .filters = identity.row_filter,
+                        .roles = identity.roles,
+                        .metadata = identity.metadata_json,
+                    })) return error.Forbidden;
+                }
+            }
+            try guard.request.ensureActive();
+        }
+
+        fn finish(guard: *@This(), alloc: std.mem.Allocator, result: query_api.QueryResponse) !query_api.QueryResponse {
+            // Synchronous consumers already crossed the handoff in the encoder.
+            if (result.delivered_bytes == null) {
+                var owned = result;
+                errdefer owned.deinit(alloc);
+                try check(guard);
+            }
+            return result;
+        }
+    };
+
     fn executePlainPublicTableQueryWithDelivery(
         self: *ApiHttpServer,
         alloc: std.mem.Allocator,
@@ -19017,6 +19125,11 @@ pub const ApiHttpServer = struct {
         const resolver = catalog_resolver orelse &local_catalog;
 
         defer resolver.native_capture_token = null;
+        const was_joined = resolver.joined_statement;
+        resolver.joined_statement = source.joined_statement;
+        defer resolver.joined_statement = was_joined;
+        // A token for just the driving table cannot cover the other inputs.
+        // Keep sorted first pages on the joint owner transaction.
         try ensureRequestActive(cancellation);
         var semantic_resolver = self.semanticStatusResolver(query_embedding_security_scope.domain, query_embedding_security_scope.value);
         semantic_resolver.attribution_principal = query_embedding_security_scope.attribution_principal;
@@ -19074,7 +19187,9 @@ pub const ApiHttpServer = struct {
             const context: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
             if (try self.queryTableDefinition(resolver.arena, resolver, table_name, context)) |table| {
                 const external = try @import("antfly_local_sources").serverless_external_source_schema_binding.externalBindingFromSchemaJsonAlloc(resolver.arena, table.schema_json);
-                if (external == null and table.storage.engine != .object and !self.cfg.native_retained_cuts and !resolver.prefer_retained_snapshot) {
+                if (external == null and table.storage.engine != .object and !resolver.prefer_retained_snapshot and
+                    (resolver.joined_statement or !self.cfg.native_retained_cuts or try tables_api.primaryReachablePage(resolver.arena, query_req.req)))
+                {
                     query_req.req.response_live_read = true;
                 } else if (external == null and table.storage.engine != .object) {
                     var store = try @import("lake_index_store.zig").Store.openNativeWithTransport(resolver.arena, self.cfg.node_config, self.cfg.secret_store, false, self.cfg.deployment_mode, self.cfg.native_lake_artifact_base_dir, try self.lakeProviderTransport());
@@ -19116,16 +19231,44 @@ pub const ApiHttpServer = struct {
             attachGraphTableReadAuthorizer(&query_req.req, identity);
         }
         const lake_request: api_operation.RequestContext = .{ .deadline_ns = request_deadline_ns, .cancellation = cancellation orelse .none };
+        var guard = PublicReadHandoff{ .identity = authenticated_identity, .table = table_name, .request = lake_request };
+        var guarded_delivery = delivery;
+        if (guarded_delivery) |*sink| {
+            guard.parent = sink.authorization;
+            sink.authorization = .{ .ptr = &guard, .check = PublicReadHandoff.beforeDelivery };
+        }
         if (try self.queryTableDefinition(resolver.arena, resolver, table_name, lake_request)) |table| {
-            if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, delivery, resolver.lake_scope)) |result| return result;
+            if (try @import("lake_index_text_query.zig").executeScopedWithDelivery(alloc, self, table, query_req.req, lake_request, guarded_delivery, resolver.lake_scope)) |result| return guard.finish(alloc, result);
         }
         if (query_req.req.remote_snapshot != null and query_req.req.native_query_cut == null) return error.InvalidQueryRequest;
         // Source-program preparation is a physical delivery choice, not a
         // change to every ordinary public query. Wire consumers keep the native
         // reader's owned-response shortcut; lake delivery was handled above.
-        const native_delivery = if (delivery) |sink| (if (sink.typed_result != null or sink.native_graph_result != null) sink else null) else null;
+        const native_delivery = if (guarded_delivery) |sink| (if (sink.typed_result != null or sink.native_graph_result != null) sink else null) else null;
         if (native_delivery != null) try query_req.prepareEncodedDelivery(alloc);
-        return (queryWithTransientReadRetryAndDelivery(
+        // A borrowed cursor can already have readers. Only own newly
+        // minted pages and retire them before any possible handoff.
+        const CutRepository = @import("native_query_repository.zig").Repository;
+        var pending: ?CutRepository = null;
+        var handed_off = false;
+        defer if (pending) |*repo| {
+            const exposed = if (resolver.first_pages) |pages| pages.exposed else guard.delivery_authorized;
+            repo.finishFirstPage(query_req.req.native_query_cut.?, handed_off or exposed);
+            repo.deinit();
+        };
+        // create is derived from the server-minted capability, including
+        // tokens minted by a composed leaf before it enters this function.
+        if (self.cfg.deployment_mode == .standalone) {
+            if (query_req.req.native_query_cut) |request| {
+                if (request.create) {
+                    var repo = try CutRepository.init(self.alloc, self.cfg.node_config, self.cfg.secret_store, self.cfg.deployment_mode, self.cfg.native_lake_artifact_base_dir);
+                    errdefer repo.deinit();
+                    query_req.req.native_query_cut = try repo.beginFirstPage(request, cancellation orelse .none);
+                    pending = repo;
+                }
+            }
+        }
+        const result = (queryWithTransientReadRetryAndDelivery(
             alloc,
             self.sharedApiIo(),
             source,
@@ -19146,6 +19289,19 @@ pub const ApiHttpServer = struct {
             error.InvalidArgument => return error.InvalidQueryRequest,
             else => return err,
         }) orelse return error.TableNotFound;
+        const owned_result = try guard.finish(alloc, result);
+        if (pending) |repo| if (resolver.first_pages) |pages| {
+            const node = resolver.arena.create(FirstPageScope.Node) catch |err| {
+                var failed = owned_result;
+                failed.deinit(alloc);
+                return err;
+            };
+            node.* = .{ .repo = repo, .request = query_req.req.native_query_cut.?, .next = pages.first };
+            pages.first = node;
+            pending = null;
+        };
+        handed_off = true;
+        return owned_result;
     }
 
     const CatalogGraphReadContext = struct {
@@ -19457,6 +19613,11 @@ pub const ApiHttpServer = struct {
         return queryWithTransientReadRetryAndDelivery(alloc, retry_io, source, table_name, req, consistency, missing_index_lifecycle, null);
     }
 
+    fn retainedContinuation(req: db_mod.types.SearchRequest) bool {
+        if (req.native_query_cut) |cut| if (!cut.create) return true;
+        return req.remote_snapshot != null or req.search_after.len != 0 or req.search_before.len != 0;
+    }
+
     fn queryWithTransientReadRetryAndDelivery(
         alloc: std.mem.Allocator,
         retry_io: ?std.Io,
@@ -19509,6 +19670,12 @@ pub const ApiHttpServer = struct {
                     try sleepNsCancellable(retry_io, sleep_ns, req.cancellation);
                     continue;
                 },
+                // An ambiguous owner failure is terminal for this statement.
+                // Do not reissue a cursor or silently replace a retained cut.
+                error.RetainedReadRestartRequired => {
+                    if (retainedContinuation(req)) return error.RetainedQuerySnapshotUnavailable;
+                    return error.DistributedQueryUnavailable;
+                },
                 // FileNotFound surfaces when a read-only replica open races
                 // with the writer reclaiming obsolete LSM runs; reopening
                 // picks up a fresh manifest. TableReadChurn: the read cache
@@ -19521,6 +19688,7 @@ pub const ApiHttpServer = struct {
                 error.IdentityReadGenerationChanged,
                 error.TopologyChanged,
                 => {
+                    if (err == error.TopologyChanged and retainedContinuation(req)) return error.RetainedQuerySnapshotUnavailable;
                     if (err == error.IdentityReadGenerationChanged and req.identity_read_generation != null) return err;
                     std.log.warn("public table query read failed table={s} err={} attempt={d}", .{ table_name, err, attempts + 1 });
                     const now_ns = retryMonotonicNs(retry_io);
@@ -26691,11 +26859,13 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        joined_statement: bool = false,
         prefer_retained_snapshot: bool = false,
         scope_tables: ?[]const []const u8 = null,
         query_embedding_retry_not_before_ns: u64 = 0,
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
+        first_pages: ?*FirstPageScope = null,
         native_capture_token: ?[]const u8 = null,
         readiness: db_mod.types.QueryReadiness = .{},
         lake_scope: ?*@import("lake_index_text_query.zig").Scope = null,
@@ -27675,20 +27845,10 @@ pub const ApiHttpServer = struct {
         }
         const local_handled = local_outcome == .applied;
         if (local_handled) {
-            self.waitForProjectedTablePresence(table_name) catch |err| switch (err) {
-                else => {
-                    std.log.warn("MCP table create committed before projected presence was observable table={s} err={s}", .{ table_name, @errorName(err) });
-                    return try contextualCommittedCreateOutcomeResponse(self.alloc, .visibility_pending);
-                },
+            self.waitForLocalTableCreate(table_name) catch |err| {
+                std.log.warn("MCP table create committed before readiness was observable table={s} err={s}", .{ table_name, @errorName(err) });
+                return try contextualCommittedCreateOutcomeResponse(self.alloc, .visibility_pending);
             };
-            if (!self.cfg.deployment_mode.isStandalone()) {
-                self.waitForProjectedTableWriteQuorum(table_name) catch |err| switch (err) {
-                    else => {
-                        std.log.warn("MCP table create committed before write quorum was observable table={s} err={s}", .{ table_name, @errorName(err) });
-                        return try contextualCommittedCreateOutcomeResponse(self.alloc, .visibility_pending);
-                    },
-                };
-            }
         } else {
             const metadata_wait_handled = self.source.waitTableLifecycle(table_name, .present) catch |err| lifecycle: {
                 break :lifecycle switch (err) {
@@ -27915,13 +28075,17 @@ pub const ApiHttpServer = struct {
         const deadline = query_contract.queryExecutionDeadlineNsFromBody(self.alloc, body) catch return self.publicQueryOperationErrorResponse(table_name, body, error.InvalidQueryRequest);
         var catalog_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer catalog_arena.deinit();
+        var pages: FirstPageScope = .{};
+        defer pages.finish();
         const Bridge = struct {
+            pages: *FirstPageScope,
             server: *ApiHttpServer,
             table_name: []const u8,
             target: @import("antfly_local_sources").api_query_response.Delivery,
             fn start(raw: *anyopaque, length: usize) !void {
                 const self_: *@This() = @ptrCast(@alignCast(raw));
                 try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, length);
+                self_.pages.exposed = true;
                 try self_.target.start_fn(self_.target.ptr, length);
             }
             fn write(raw: *anyopaque, bytes: []const u8) !void {
@@ -27932,11 +28096,12 @@ pub const ApiHttpServer = struct {
                 const self_: *@This() = @ptrCast(@alignCast(raw));
                 try self_.server.reachQueryResultLifecycle("public.table.query", self_.table_name, 0);
                 const target = self_.target.typed_result.?;
+                self_.pages.exposed = true;
                 try target.consume(target.ptr, result);
             }
         };
-        var bridge: ?Bridge = if (delivery) |target| .{ .server = self, .table_name = table_name, .target = target } else null;
-        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
+        var bridge: ?Bridge = if (delivery) |target| .{ .pages = &pages, .server = self, .table_name = table_name, .target = target } else null;
+        var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = catalog_arena.allocator(), .request_id = request_id, .query_started_ns = public_started, .prefer_retained_snapshot = if (delivery) |d| d.prefer_retained_snapshot else false, .delivery = if (bridge) |*value| .{ .ptr = value, .typed_result = if (value.target.typed_result != null) .{ .ptr = value, .consume = Bridge.consume } else null, .start_fn = Bridge.start, .write_fn = Bridge.write, .max_bytes = value.target.max_bytes, .preparation_bytes = value.target.preparation_bytes, .spill_io = self.embedding_provider_runtime.io, .consume_columns = value.target.typed_result == null } else null };
         var binding = bind: {
             const started = platform_time.monotonicNs();
             defer public_profile.record(&self.lake_query_metrics, .public_binding, started);
@@ -28206,6 +28371,7 @@ pub const ApiHttpServer = struct {
                 lake_scope: @import("lake_index_text_query.zig").Scope,
                 lanes: [16]*SourceLane = undefined,
                 lane_count: usize = 0,
+                cursor_requested: bool = false,
                 overlay: bool,
                 deadline: ?u64,
                 identity: ?AuthenticatedIdentity,
@@ -28215,6 +28381,10 @@ pub const ApiHttpServer = struct {
                 const SourceLane = struct {
                     runner: *Self,
                     name: []const u8,
+                    // A lane owns its first cut through the outer response.
+                    // Refills and graph traversal borrow that cut.
+                    pages: FirstPageScope = .{ .composed_leaf = true },
+                    page_arena: std.heap.ArenaAllocator,
                     scope: @import("lake_index_text_query.zig").Scope,
                     profile: @import("lake_query_metrics.zig").ComposedProfile = .{},
                     cancellation: http_common.RequestCancellation,
@@ -28232,7 +28402,7 @@ pub const ApiHttpServer = struct {
                     errdefer a_.destroy(lane);
                     const owned_name = try a_.dupe(u8, name);
                     errdefer a_.free(owned_name);
-                    lane.* = .{ .runner = coordinator, .name = owned_name, .scope = undefined, .cancellation = .fromToken(if (coordinator.cancellation) |cancel| cancel.token() else .none) };
+                    lane.* = .{ .runner = coordinator, .name = owned_name, .page_arena = std.heap.ArenaAllocator.init(coordinator.server.alloc), .scope = undefined, .cancellation = .fromToken(if (coordinator.cancellation) |cancel| cancel.token() else .none) };
                     try coordinator.lake_scope.initChild(&lane.scope);
                     coordinator.lanes[coordinator.lane_count] = lane;
                     coordinator.lane_count += 1;
@@ -28298,7 +28468,16 @@ pub const ApiHttpServer = struct {
                     } else query;
                     var identity = try cloneCatalogIdentity(a, runner.identity);
                     defer if (identity) |*owned| owned.deinit(a);
-                    var resolver = CatalogQueryResolver{ .arena = scratch, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
+                    // Only the minting request needs a longer-lived resolver.
+                    // Keep the descriptor and its borrowed cover alive until
+                    // the coordinator knows whether a cursor escaped.
+                    const initial = lane.pages.first == null;
+                    defer if (initial and lane.pages.first == null) {
+                        _ = lane.page_arena.reset(.free_all);
+                    };
+                    var pages: FirstPageScope = .{ .composed_leaf = true };
+                    defer pages.finish();
+                    var resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = if (initial) lane.page_arena.allocator() else scratch, .lake_scope = &lane.scope, .request_id = runner.request_id, .query_started_ns = leaf_started };
                     const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = runner.deadline, .cancellation = lane.cancellation.token() };
                     var binding = binding: {
                         const started = @import("antfly_platform").time.monotonicNs();
@@ -28355,6 +28534,11 @@ pub const ApiHttpServer = struct {
                     const encoded = try std.json.Stringify.valueAlloc(runner.server.alloc, parsed, .{});
                     runner.server.alloc.free(response.body);
                     response.body = encoded;
+                    if (pages.first != null) {
+                        if (!initial) return error.CatalogGenerationChanged;
+                        lane.pages.first = pages.first;
+                        pages.first = null;
+                    }
                     return response;
                 }
                 fn saveCursor(raw: *anyopaque, a: std.mem.Allocator, bytes: []const u8) ![]const u8 {
@@ -28362,6 +28546,9 @@ pub const ApiHttpServer = struct {
                     const started = @import("antfly_platform").time.monotonicNs();
                     defer runner.profile.record(&runner.server.lake_query_metrics, .composed_cursor, started);
                     try checkpoint(raw);
+                    // Graph execution, encoding and the final checkpoint can
+                    // still fail after a cursor has been prepared.
+                    runner.cursor_requested = true;
                     const durable = try runner.lake_scope.publishCursorSources(a, runner.server, bytes);
                     defer a.free(durable);
                     if (try runner.lake_scope.sealCursor(a, durable)) |inline_cursor| return inline_cursor;
@@ -28393,11 +28580,17 @@ pub const ApiHttpServer = struct {
                 composed_profile.io = runner.lake_scope.ioSnapshot();
                 runner.lake_scope.deinit();
                 for (runner.lanes[0..runner.lane_count]) |lane| {
+                    lane.pages.finish();
+                    lane.page_arena.deinit();
                     runner.lake_scope.budget.allocator().free(lane.name);
                     runner.lake_scope.budget.allocator().destroy(lane);
                 }
             }
-            return composed.execute(self.alloc, composed_body, .{ .ptr = &runner, .execute = Runner.execute, .execute_many = Runner.executeMany, .checkpoint = Runner.checkpoint, .save_cursor = Runner.saveCursor, .load_cursor = Runner.loadCursor }) catch |err| return self.publicQueryOperationErrorResponse("", body, err);
+            const response = composed.execute(self.alloc, composed_body, .{ .ptr = &runner, .execute = Runner.execute, .execute_many = Runner.executeMany, .checkpoint = Runner.checkpoint, .save_cursor = Runner.saveCursor, .load_cursor = Runner.loadCursor }) catch |err| return self.publicQueryOperationErrorResponse("", body, err);
+            if (response.status == 200 and runner.cursor_requested) {
+                for (runner.lanes[0..runner.lane_count]) |lane| lane.pages.exposed = true;
+            }
+            return response;
         }
         return try self.handlePublicTableMultiQueryWithCancellation(null, body, authenticated_identity, cancellation, null, null, request_id);
     }
@@ -28440,6 +28633,10 @@ pub const ApiHttpServer = struct {
             error.LibpqUnavailable => try contextualForeignSourceFailureResponse(self.alloc, table_name, .driver),
             error.ObjectTableJoinUnsupported => try contextual_operations.textAlloc(self.alloc, 400, "object table joins are not supported"),
             error.Forbidden => try contextual_operations.jsonErrorAlloc(self.alloc, 403, "forbidden"),
+            error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => try contextual_operations.jsonErrorAlloc(self.alloc, 403, "row policy authentication required"),
+            error.RowPolicyCatalogChanged, error.RowPolicyReadersActive => try contextual_operations.jsonErrorAlloc(self.alloc, 409, "row policy publication changed"),
+            error.RowPolicyUnsupported, error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => try contextual_operations.jsonErrorAlloc(self.alloc, 409, "row policy does not support this query"),
+            error.RowPolicyAuthorityUnavailable => try contextual_operations.jsonErrorAlloc(self.alloc, 503, "row policy authority unavailable"),
             error.RetainedQuerySnapshotUnavailable => contextual_operations.jsonWithStatus(409, try self.alloc.dupe(u8, public_table_http.retained_snapshot_unavailable_body), false),
             error.ReadReceiptGenerationMismatch => contextual_operations.jsonWithStatus(409, try self.alloc.dupe(u8, public_table_http.read_receipt_generation_mismatch_body), false),
             error.PreparedGenerationChanged, error.CatalogGenerationChanged, error.TableGenerationChanged, error.LakeSourceOwnerRequired => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .storage_read_temporarily_unavailable),
@@ -28663,7 +28860,11 @@ pub const ApiHttpServer = struct {
             query_response.deinit(self.alloc);
             return err;
         };
-        return contextual_operations.json(query_response.json, false);
+        const success = contextual_operations.json(query_response.json, false);
+        if (catalog_resolver) |resolver| if (resolver.first_pages) |pages| {
+            if (!pages.composed_leaf) pages.exposed = true;
+        };
+        return success;
     }
 
     fn handlePublicTableMultiQuery(
@@ -28692,7 +28893,11 @@ pub const ApiHttpServer = struct {
         var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
-        var catalog_resolver = CatalogQueryResolver{ .arena = arena, .request_id = request_id };
+        // Lines share a single buffered response. A later failure discards
+        // earlier cursors before the client can receive any of them.
+        var pages: FirstPageScope = .{};
+        defer pages.finish();
+        var catalog_resolver = CatalogQueryResolver{ .first_pages = &pages, .arena = arena, .request_id = request_id };
 
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
@@ -28791,7 +28996,12 @@ pub const ApiHttpServer = struct {
 
         if (emitted == 0) return try contextual_operations.textAlloc(self.alloc, 400, "invalid query request");
         try out.writer.writeAll("]}");
-        return contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
+        ensureRequestActive(if (cancellation) |value| value.token() else null) catch |err| {
+            return try self.publicQueryOperationErrorResponse(route_table_name orelse "", body, err);
+        };
+        const response = contextual_operations.json(try self.alloc.dupe(u8, out.written()), false);
+        pages.exposed = true;
+        return response;
     }
 
     pub fn createStorageMigration(self: *ApiHttpServer, table_name: []const u8, body: []const u8) ![]u8 {
@@ -35884,6 +36094,7 @@ pub fn normalizeQueryEmbeddingOperationalError(err: anyerror) ?anyerror {
 }
 
 pub fn normalizeQueryOperationalError(err: anyerror) ?anyerror {
+    if (err == error.Forbidden or err == error.RowPolicyCatalogChanged) return err;
     if (err == error.RetainedQuerySnapshotUnavailable) return err;
     if (public_table_http.queryCancellationError(err)) |operation| return operation;
     if (err == error.ValueSearchRequiresScan or err == error.ValueSearchLimitExceeded or err == error.MetricNotReady or err == error.MetricStale or err == error.DecisionLimitExceeded) return err;
@@ -42973,6 +43184,81 @@ test "ordinary reads and writes distinguish absent policy from unavailable autho
     }
 }
 
+test "native join binds the retained right reader to its database and denies delivery after revocation" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        active: bool = true,
+
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 77, .metrics = .{} };
+        }
+
+        fn catalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(call == .policy_publication_status and call.policy_publication_status == 7);
+            try std.testing.expect(context.row_policy_install_authority);
+            if (!self.active) return alloc.dupe(u8, "null");
+            return std.json.Stringify.valueAlloc(alloc, @import("antfly_local_sources").system_catalog_policies.PublicationStamp{
+                .table_id = 7,
+                .schema_version = 1,
+                .generation = 2,
+                .catalog_epoch = 3,
+                .phase = .active,
+            }, .{});
+        }
+    };
+    const secret = "0123456789abcdef0123456789abcdef";
+    var fixture = Fixture{};
+    var server = ApiHttpServer.init(a, .{ .trusted_principal_secret = secret, .trusted_principal_issuer = "test" }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
+    defer server.deinit();
+    inline for (.{
+        .{ error.RowPolicyDenied, 403, "row policy authentication required" },
+        .{ error.RowPolicyCatalogChanged, 409, "row policy publication changed" },
+        .{ error.RowPolicyUnsupported, 409, "row policy does not support this query" },
+        .{ error.RowPolicyAuthorityUnavailable, 503, "row policy authority unavailable" },
+    }) |case| {
+        const policy_error = distributed_join.normalizeJoinPolicyError(case[0]).?;
+        var response = try server.publicQueryOperationErrorResponse("docs", "{}", policy_error);
+        defer response.deinit(a);
+        try std.testing.expectEqual(@as(u16, case[1]), response.status);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, case[2]) != null);
+    }
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var grant = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer grant.deinit(a);
+    var user = try auth.manager.createUser("reader", "secret", &.{grant});
+    defer user.deinit(a);
+    var permissions = [_]usermgr.Permission{grant};
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var resolver = ApiHttpServer.CatalogQueryResolver{ .arena = arena.allocator() };
+    const target = system_catalog.Target{ .database = "tenant", .table = "docs" };
+    try resolver.tables.put(resolver.arena, try target.resourceNameAlloc(resolver.arena), .{ .table_id = 7, .name = "docs" });
+    var execution = ApiHttpServer.CatalogJoinExecution{
+        .server = &server,
+        .resolver = &resolver,
+        .identity = .{ .username = @constCast("reader"), .credential_principal = @constCast("basic:reader"), .permissions = &permissions, .user_instance_id = user.instance_id, .metadata_json = user.metadata_json, .live_user_manager = &auth.manager },
+    };
+    const bound = execution.context();
+    const policy = try bound.right_policy.?(bound.ptr, "docs", 7, 1);
+    try std.testing.expectEqualStrings("tenant", policy.database);
+    try std.testing.expect(policy.proof.len > 0);
+    try std.testing.expectError(error.RowPolicyCatalogChanged, bound.right_policy.?(bound.ptr, "docs", 8, 1));
+    try execution.validateDelivery();
+    fixture.active = false;
+    try std.testing.expectError(error.RowPolicyCatalogChanged, execution.validateDelivery());
+    fixture.active = true;
+    try auth.manager.setRowFilter("reader", "docs", "{\"term\":{\"region\":\"west\"}}");
+    try std.testing.expectError(error.Forbidden, execution.validateDelivery());
+    try auth.manager.removeRowFilter("reader", "docs");
+    try auth.manager.removePermissionFromUser("reader", "docs", .table);
+    try std.testing.expectError(error.Forbidden, execution.validateDelivery());
+}
+
 test "distributed txn public commit preparation signs physical participants and rechecks revoked grants" {
     const a = std.testing.allocator;
     const Fixture = struct {
@@ -43021,7 +43307,7 @@ test "distributed txn public commit preparation signs physical participants and 
     var user = try auth.manager.createUser("writer", "secret", &.{grant});
     defer user.deinit(a);
     var permissions = [_]usermgr.Permission{grant};
-    const identity: ?AuthenticatedIdentity = .{ .username = @constCast("writer"), .credential_principal = @constCast("basic:writer"), .permissions = &permissions, .live_user_manager = &auth.manager };
+    const identity: ?AuthenticatedIdentity = .{ .username = @constCast("writer"), .credential_principal = @constCast("basic:writer"), .permissions = &permissions, .user_instance_id = user.instance_id, .metadata_json = user.metadata_json, .live_user_manager = &auth.manager };
     const context: api_operation.RequestContext = .{ .row_policy_credential = &identity };
     const tables = [_]distributed_txn.TableCommitRequest{
         .{ .table_name = "docs", .writes = &.{.{ .key = "row", .value = "{}" }} },
@@ -51452,6 +51738,7 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.MetricNotReady, .status = 503, .body = "", .json = true, .unavailable_code = "metric_not_ready", .unavailable_message = "graph metric has no published generation" },
         .{ .query_error = error.MetricStale, .status = 503, .body = "", .json = true, .unavailable_code = "metric_stale", .unavailable_message = "graph metric is awaiting a fresh generation" },
         .{ .query_error = error.ReadUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "standby_read_unavailable", .unavailable_message = "standby read unavailable" },
+        .{ .query_error = error.RetainedReadRestartRequired, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.DistributedQueryUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.GroupLeaderUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.LeaderUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
@@ -51459,6 +51746,8 @@ test "api http server preserves public query availability errors" {
         .{ .query_error = error.UnknownGroup, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.ReadIndexTimeout, .status = 503, .body = "", .json = true, .unavailable_code = "distributed_query_unavailable", .unavailable_message = "distributed query unavailable" },
         .{ .query_error = error.ReadRequiresPrimary, .status = 503, .body = "", .json = true, .unavailable_code = "read_requires_primary", .unavailable_message = "read requires primary" },
+        .{ .query_error = error.Forbidden, .status = 403, .body = "{\"error\":\"forbidden\"}", .json = true },
+        .{ .query_error = error.RowPolicyCatalogChanged, .status = 409, .body = "{\"error\":\"row policy publication changed\"}", .json = true },
         .{ .query_error = error.RetainedQuerySnapshotUnavailable, .status = 409, .body = "{\"error\":\"retained_query_snapshot_unavailable\"}", .json = true },
         .{ .query_error = error.StorageReadTemporarilyUnavailable, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
         .{ .query_error = error.StorageKernelOwnerStaleDescriptor, .status = 503, .body = "", .json = true, .unavailable_code = "storage_read_temporarily_unavailable", .unavailable_message = "storage read temporarily unavailable" },
@@ -51480,6 +51769,20 @@ test "api http server preserves public query availability errors" {
         var server = ApiHttpServer.init(alloc, .{}, FakeSource.iface(), reads.source(), null);
         defer server.deinit();
 
+        if (case.query_error == error.RetainedReadRestartRequired) {
+            for ([_]anyerror{ error.RetainedReadRestartRequired, error.TopologyChanged }) |err| {
+                var continuation = FakeReads{ .query_error = err };
+                try std.testing.expectError(error.RetainedQuerySnapshotUnavailable, ApiHttpServer.queryWithTransientReadRetry(
+                    alloc,
+                    std.testing.io,
+                    continuation.source(),
+                    "docs",
+                    .{ .remote_snapshot = "existing" },
+                    .read_index,
+                    .none,
+                ));
+            }
+        }
         if (case.query_error == error.StorageKernelOwnerStaleDescriptor) {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifest(&server, alloc, "docs", "doc:a", "chunks", .{}));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, ApiHttpServer.executePublicDocumentArtifactManifests(&server, alloc, "docs", "doc:a", .{}));
@@ -54536,6 +54839,71 @@ test "api http server serves provisioned index runtime backfill status across sh
     if (parsed_detail.value.shard_status.@"7002") |right_shard| {
         try std.testing.expectEqual(@as(?u64, 0), right_shard.doc_count);
     }
+}
+
+test "api http server table create waits for every placed leader and current voter report" {
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs", .indexes_json = tables_api.default_indexes_json, .placement_role = "data" }};
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .group_id = 10, .table_id = 1, .start_key = "", .end_key = "m" },
+        .{ .group_id = 11, .table_id = 1, .start_key = "m", .end_key = null },
+    };
+    var reports = [_]metadata_table_manager.GroupStatusReport{
+        .{ .group_id = 10, .local_voter = true },
+        .{ .group_id = 11, .local_voter = true },
+    };
+    var peer_reports = [_]metadata_table_manager.GroupStatusReport{.{ .group_id = 11, .local_voter = true }};
+    var stores = [_]metadata_table_manager.StoreRecord{
+        .{ .store_id = 20, .node_id = 30, .group_statuses = &reports },
+        .{ .store_id = 21, .node_id = 31, .group_statuses = &peer_reports },
+        .{ .store_id = 22, .node_id = 32, .live = false, .group_statuses = &peer_reports },
+    };
+    var placements = [_]raft_reconciler.PlacementIntent{
+        .{ .store_id = 20, .record = .{ .group_id = 10, .replica_id = 1, .local_node_id = 30 } },
+        .{ .store_id = 20, .record = .{ .group_id = 11, .replica_id = 2, .local_node_id = 30 }, .relocation_generation = 1 },
+        .{ .store_id = 21, .record = .{ .group_id = 11, .replica_id = 3, .local_node_id = 31 } },
+        .{ .store_id = 22, .record = .{ .group_id = 11, .replica_id = 4, .local_node_id = 32 } },
+    };
+    var statuses = [_]metadata_reconciler.MergedGroupStatus{
+        .{ .group_id = 10, .leader_known = true, .leader_store_id = 20 },
+        .{ .group_id = 11, .leader_known = true, .leader_store_id = 20 },
+    };
+    var snapshot = metadata_api.AdminSnapshot{
+        .status = .{ .metadata_group_id = 1, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &ranges,
+        .stores = &stores,
+        .placement_intents = placements[0..1],
+        .merged_group_statuses = &statuses,
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+    };
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    snapshot.placement_intents = placements[0..2];
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    reports[1].relocation_generation = 1;
+    statuses[1].leader_store_id = 21;
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    statuses[1].leader_store_id = 20;
+    statuses[1].leader_known = false;
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    statuses[1].leader_known = true;
+    try std.testing.expect(ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    snapshot.placement_intents = &placements;
+    statuses[1].voter_count_known = true;
+    statuses[1].voter_count = 2;
+    try std.testing.expect(!snapshot.rangeReady(11, .quorum));
+    statuses[1].voter_count = 3;
+    try std.testing.expect(snapshot.rangeReady(11, .quorum));
+    try std.testing.expect(!snapshot.rangeReady(11, .all));
+    stores[2].live = true;
+    statuses[1].updated_at_millis = 1;
+    statuses[1].healthy_voter_reports = 3;
+    try std.testing.expect(snapshot.rangeReady(11, .all));
+    statuses[1].leader_known = false;
+    placements[1].record.bootstrap_mode = .quepaxa_genesis;
+    try std.testing.expect(!snapshot.rangeReady(11, .quorum));
+    for (placements[2..]) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
+    try std.testing.expect(snapshot.rangeReady(11, .all));
 }
 
 test "api http server serves table create and drop" {
@@ -65279,7 +65647,6 @@ pub fn cloneCatalogIdentity(alloc: std.mem.Allocator, identity: ?AuthenticatedId
     owned.tenant_session = try alloc.dupe(u8, value.tenant_session);
     owned.mcp_creation_discovery = value.mcp_creation_discovery;
     owned.live_user_manager = value.live_user_manager;
-    owned.user_instance_id = value.user_instance_id;
     owned.bound_policy_roles = value.bound_policy_roles;
     for (value.catalog_aliases) |alias| try appendCatalogAlias(alloc, &owned, alias.logical, alias.physical);
     return owned;
@@ -65491,9 +65858,40 @@ test "system catalog physical aliases retain live permission revocation after cl
     var cloned = (try cloneCatalogIdentity(alloc, identity)).?;
     defer cloned.deinit(alloc);
     try std.testing.expect(try tablePermissionCurrentlyAllowed(cloned, "table:stable", .read));
+    var guard = ApiHttpServer.PublicReadHandoff{ .identity = cloned, .table = "table:stable", .request = .{} };
+    try ApiHttpServer.PublicReadHandoff.check(&guard);
+    const table = "unrelated";
+    try auth.manager.setRowFilter("reader", table, "{\"term\":{\"team\":\"other\"}}");
+    try ApiHttpServer.PublicReadHandoff.check(&guard);
+    try auth.manager.setRowFilter("reader", "*", "{\"term\":{\"team\":\"engineering\"}}");
+    try std.testing.expect(try tablePermissionCurrentlyAllowed(cloned, "table:stable", .read));
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.PublicReadHandoff.check(&guard));
+    const narrower = usermgr.RowFilterEntry{ .table = @constCast("*"), .filter = @constCast("{\"term\":{\"region\":\"west\"}}") };
+    var key = try auth.manager.createApiKey("reader", "dashboard", &.{}, &.{narrower}, null);
+    defer key.deinit(alloc);
+    var admitted = try auth.manager.validateApiKey(key.key.key_id, key.key_secret);
+    defer admitted.deinit(alloc);
+    const principal = try std.fmt.allocPrint(alloc, "api-key:{s}", .{key.key.key_id});
+    defer alloc.free(principal);
+    const policy: usermgr.UserManager.ReadPolicy = .{
+        .table = cloned.logicalTableName("table:stable"),
+        .filters = admitted.row_filter,
+        .metadata = admitted.metadata_json,
+        .roles = admitted.roles,
+    };
+    try std.testing.expectEqualSlices(u8, &user.instance_id, &admitted.user_instance_id);
+    try std.testing.expect(try auth.manager.readPolicyCurrent("reader", principal, admitted.user_instance_id, policy));
+    try std.testing.expect(!try auth.manager.readPolicyCurrent("reader", principal, @as([16]u8, @splat(0)), policy));
+    try auth.manager.removeRowFilter("reader", "*");
+    try std.testing.expect(!try auth.manager.readPolicyCurrent("reader", principal, admitted.user_instance_id, policy));
+    try ApiHttpServer.PublicReadHandoff.check(&guard);
     try std.testing.expect(!try tablePermissionCurrentlyAllowed(cloned, "table:stable", .write));
     try auth.manager.removePermissionFromUser("reader", "\x00catalog:9:analytics6:public*", .table);
     try std.testing.expect(!try tablePermissionCurrentlyAllowed(cloned, "table:stable", .read));
+    try std.testing.expectError(error.Forbidden, ApiHttpServer.PublicReadHandoff.check(&guard));
+    try std.testing.expect(normalizeQueryOperationalError(error.Forbidden).? == error.Forbidden);
+    try std.testing.expect(normalizeQueryOperationalError(error.RowPolicyCatalogChanged).? == error.RowPolicyCatalogChanged);
+    try std.testing.expectError(error.Forbidden, guard.finish(alloc, .{ .json = try alloc.dupe(u8, "{}") }));
 }
 
 test "system catalog restore listing shares one projection and honors legacy renames" {

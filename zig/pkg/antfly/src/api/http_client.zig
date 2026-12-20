@@ -699,6 +699,32 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
     ) !u16 {
+        return (try self.fetchDataRaftCapabilities(base_uri, timeout_ms, cancellation)).data_raft_batch_protocol_version;
+    }
+
+    pub const DataRaftCapabilities = struct {
+        data_raft_batch_protocol_version: u16 = 0,
+        statement_v1: u16 = 0,
+    };
+
+    test "statement decoder capability is independent of numeric batch version" {
+        for ([_][]const u8{
+            "{\"data_raft_batch_protocol_version\":65535}",
+            "{\"data_raft_batch_protocol_version\":82,\"statement_v1\":0}",
+            "{\"data_raft_batch_protocol_version\":31,\"statement_v1\":1}",
+        }, 0..) |body, i| {
+            const parsed = try std.json.parseFromSlice(DataRaftCapabilities, std.testing.allocator, body, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(u16, @intFromBool(i == 2)), parsed.value.statement_v1);
+        }
+    }
+
+    pub fn fetchDataRaftCapabilities(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+    ) !DataRaftCapabilities {
         const uri = try self.joinRoute(base_uri, routes.Routes.internal_capabilities);
         defer self.alloc.free(uri);
         var resp = try self.executeRequest(.{
@@ -709,12 +735,12 @@ pub const ApiHttpClient = struct {
         });
         defer resp.deinit(self.alloc);
         if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
-        const Parsed = struct { data_raft_batch_protocol_version: u16 = 0 };
+        const Parsed = DataRaftCapabilities;
         const parsed = try std.json.parseFromSlice(Parsed, self.alloc, resp.body, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
-        return parsed.value.data_raft_batch_protocol_version;
+        return parsed.value;
     }
 
     pub fn fetchLookup(
@@ -5350,6 +5376,37 @@ pub const ApiHttpClient = struct {
         body: []const u8,
         timeout_ms: ?u32,
     ) !QueryResponse {
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .status);
+    }
+
+    pub const statement_participant_busy = "statement participant busy";
+    pub const statement_participant_header = "X-Antfly-Statement-Participant";
+
+    pub fn fetchGroupStatementParticipant(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: u32,
+    ) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .participant);
+    }
+
+    pub fn fetchGroupStatementInstall(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
+    }
+
+    fn fetchGroupTxnControl(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        operation: enum { status, participant, install },
+    ) !QueryResponse {
         const server_budget_ms = if (timeout_ms) |value| blk: {
             if (value <= txn_contract.status_server_response_reserve_ms) return error.Timeout;
             break :blk @min(
@@ -5362,14 +5419,21 @@ pub const ApiHttpClient = struct {
             try std.fmt.bufPrint(&timeout_buffer, "{d}", .{value})
         else
             null;
-        const headers = if (timeout_value) |value|
-            &[_]http_common.RequestHeader{.{ .name = txn_contract.status_remaining_ms_header, .value = value }}
-        else
-            &[_]http_common.RequestHeader{};
+        var status_headers: [2]http_common.RequestHeader = undefined;
+        var header_count: usize = 0;
+        if (timeout_value) |value| {
+            status_headers[header_count] = .{ .name = txn_contract.status_remaining_ms_header, .value = value };
+            header_count += 1;
+        }
+        if (operation == .participant) {
+            status_headers[header_count] = .{ .name = statement_participant_header, .value = "1" };
+            header_count += 1;
+        }
+        const headers = status_headers[0..header_count];
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
-            routes.Routes.txn_status_suffix,
+            if (operation == .install) routes.Routes.statement_install_suffix else routes.Routes.txn_status_suffix,
         });
         defer self.alloc.free(suffix);
         const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
@@ -5383,13 +5447,18 @@ pub const ApiHttpClient = struct {
             .content_type = "application/json",
             .body = body,
             .headers = headers,
+            .max_response_bytes = if (operation == .install) 1024 else null,
             .timeout_ms = timeout_ms,
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
             409 => return remoteGroupConflictError(resp.body),
-            503 => return error.GroupLeaderUnavailable,
+            // Only a read-only participant probe can ask for a fresh sample.
+            503 => return if (operation == .participant and std.mem.eql(u8, resp.body, statement_participant_busy))
+                error.ReadUnavailable
+            else
+                error.GroupLeaderUnavailable,
             else => return error.UnexpectedHttpStatus,
         }
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
@@ -6544,6 +6613,25 @@ pub fn expectGroupArtifactRepairRunMapsCancelUnavailableForTest() !void {
         error.RepairCancelUnavailable,
         client.fetchGroupArtifactRepairRun("http://127.0.0.1:1", 7, "docs", "{\"target\":\"index\"}"),
     );
+}
+
+pub fn expectStatementParticipantBusyForTest() !void {
+    const Busy = struct {
+        body: []const u8 = ApiHttpClient.statement_participant_busy,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .status = 503, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var busy = Busy{};
+    var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &busy, .vtable = &.{ .execute = Busy.execute } });
+    const uri = "http://127.0.0.1:7777";
+    try std.testing.expectError(error.ReadUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .status));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+    busy.body = "statement participant unavailable";
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
 }
 
 // Shared control tests belong to the consumer root, even when the physical

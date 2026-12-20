@@ -88,7 +88,12 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 146 carries pre-compute artifact work authority across the owner ABI.
 // Version 147 holds a recovery context for one transaction record across the owner ABI.
 // Version 148 combines startup publication fencing with replica-local repair controls.
-pub const abi_version: u32 = 148;
+// Timeline installation now requires the prepared range digest.
+// Adds nonblocking timeline recovery submission to the owner configuration.
+// Pending participant readback carries its durable creation time.
+// Version 152 identifies both split endpoints and carries the source
+// boundary and original upper bound across the synchronous owner call.
+pub const abi_version: u32 = 152;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -575,6 +580,8 @@ pub const MetadataProjectionKind = enum(u32) {
     resolver_namespace_replacement_matches = 69,
     resolver_catalog_read = 70,
     resolver_projection_valid = 71,
+    has_statement_frontier = 87,
+    statement_frontier = 88,
     /// Opaque binary AFSC bytes (empty = absent), unlike JSON projections.
     secret_collection = 42,
     job_state = 72,
@@ -801,6 +808,12 @@ pub const DataApplyProjectionKind = enum(u32) {
     group_state_keys_page = 7,
     topology_rejection = 8,
     merge_membership = 9,
+    /// after_sequence=index, through_sequence=term, after_key=exact projected entry.
+    statement_route = 16,
+    /// Read the installed cut after log compaction. Never authorizes apply.
+    statement_baseline = 17,
+    /// Validate prospective handoff at next position without changing state.
+    check_statement_successor = 18,
     /// Raw retained normal entry; after_sequence=index, through_sequence=term.
     committed_normal_entry = 10,
     quepaxa_work_assignment = 11,
@@ -1005,6 +1018,10 @@ pub const TransactionRecoveryConfig = extern struct {
     completion_ctx: ?*anyopaque = null,
     open_scope_fn: ?TransactionRecoveryOpenScopeFn = null,
     close_scope_fn: ?TransactionRecoveryCloseScopeFn = null,
+    // Separate context survives replacement of callback_ctx by a scoped
+    // recovery owner. Both arguments are borrowed only during submission.
+    timeline_ctx: ?*anyopaque = null,
+    enqueue_timeline_fn: ?*const fn (?*anyopaque, *const StatementParticipantRequest, *const StatementParticipantResult, u64) callconv(.c) Status = null,
 };
 
 /// One candidate entity borrowed for a synchronous resolution callback.
@@ -1348,6 +1365,135 @@ pub const JsonOperationRequest = extern struct {
     table_name: BorrowedBytes = .{},
     request_json: BorrowedBytes = .{},
 };
+
+pub const StatementParticipantRequest = extern struct {
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    group_id: u64,
+    lineage: [16]u8,
+    domain: [16]u8,
+    id: [16]u8,
+};
+
+pub const StatementParticipantResult = extern struct {
+    /// Identical validation for local ABI and authenticated peer replies.
+    pub fn validate(self: *const @This(), group_id: u64) !void {
+        const std = @import("std");
+        if (self.phase == .absent) {
+            if (!std.meta.eql(self.*, @This(){})) return error.InvalidTimelineDecision;
+            return;
+        }
+        if (self.count > self.groups.len or self.ordinal >= self.count or self.groups[self.ordinal] != group_id or self.timestamp == 0 or self.certified > 1) return error.InvalidTimelineDecision;
+        if (self.created_at != 0 and self.phase != .begun and self.phase != .prepared) return error.InvalidTimelineDecision;
+        if (self.certified != 0 and (self.ordinal != 0 or (self.phase != .committed and self.phase != .aborted))) return error.InvalidTimelineDecision;
+        if (self.retired > 1 or (self.retired != 0 and
+            ((self.ordinal == 0 and self.certified == 0) or (self.phase != .committed and self.phase != .aborted)))) return error.InvalidTimelineDecision;
+        for (self.groups[0..self.count], 0..) |member, i| {
+            if (member == 0 or std.mem.indexOfScalar(u64, self.groups[0..i], member) != null) return error.InvalidTimelineDecision;
+        }
+        for (self.groups[self.count..]) |member| if (member != 0) return error.InvalidTimelineDecision;
+        const instant = std.mem.readInt(u128, &self.logical, .big);
+        switch (self.phase) {
+            .prepared, .committed => if (instant == 0 or instant == std.math.maxInt(u128)) return error.InvalidTimelineDecision,
+            .begun, .aborted => if (instant != 0) return error.InvalidTimelineDecision,
+            else => return error.InvalidTimelineDecision,
+        }
+    }
+
+    phase: enum(u32) { absent, begun, prepared, committed, aborted, _ } = .absent,
+    ordinal: u32 = 0,
+    count: u32 = 0,
+    certified: u32 = 0,
+    retired: u32 = 0,
+    groups: [64]u64 = @splat(0),
+    timestamp: u64 = 0,
+    logical: [16]u8 = @splat(0),
+    created_at: u64 = 0,
+};
+
+pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, request: *const StatementParticipantRequest, result: *StatementParticipantResult) callconv(.c) Status;
+
+pub const StatementProgressRequest = extern struct {
+    version: u32 = abi_version,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, _ } = .binding,
+    table_name: BorrowedBytes = .{},
+    group_id: u64 = 0,
+    lineage: [16]u8 = @splat(0),
+    domain: [16]u8 = @splat(0),
+    term: u64 = 0,
+    index: u64 = 0,
+    predecessor: u64 = 0,
+    baseline: [16]u8 = @splat(0),
+    bounds: [32]u8 = @splat(0),
+};
+
+pub const StatementProgressResult = extern struct {
+    root: [16]u8 = @splat(0),
+    table_id: u64 = 0,
+    shard_id: u64 = 0,
+    range_id: u64 = 0,
+    term: u64 = 0,
+    index: u64 = 0,
+    last: [16]u8 = @splat(0),
+    closed: [16]u8 = @splat(0),
+};
+
+/// A transition probe may return a sealed head. Keep the ordinary
+/// progress ABI unchanged so a writer cannot mistake it for admission.
+pub const StatementParentResult = extern struct {
+    progress: StatementProgressResult = .{},
+    plan: [32]u8 = @splat(0),
+    bounds: [32]u8 = @splat(0),
+    copy: [32]u8 = @splat(0),
+};
+
+/// Internal Raft apply boundary. The host authenticates the complete
+/// transition cover. The mounted owner validates its own evidence again.
+pub const StatementSuccessorRequest = extern struct {
+    header: StatementProgressRequest = .{},
+    count: u32 = 0,
+    // One-based retained parent slot. Zero denotes a split endpoint.
+    retained: u32 = 0,
+    parents: [2]Parent = @splat(.{}),
+    copy: Copy = .{},
+    // Present only for the source. An empty end means an unbounded parent.
+    split_key: BorrowedBytes = .{},
+    original_end: BorrowedBytes = .{},
+
+    pub const Parent = extern struct {
+        domain: [16]u8 = @splat(0),
+        term: u64 = 0,
+        index: u64 = 0,
+        last: [16]u8 = @splat(0),
+        closed: [16]u8 = @splat(0),
+        plan: [32]u8 = @splat(0),
+        bounds: [32]u8 = @splat(0),
+        copy: [32]u8 = @splat(0),
+    };
+    pub const Copy = extern struct {
+        transition: u64 = 0,
+        attempt: u64 = 0,
+        source: u64 = 0,
+        destination: u64 = 0,
+        sequence: u64 = 0,
+    };
+};
+
+pub extern fn antfly_storage_owner_statement_successor(owner: ?*anyopaque, request: *const StatementSuccessorRequest, result: *StatementProgressResult) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_statement_parent(owner: ?*anyopaque, request: *const StatementProgressRequest, result: *StatementParentResult) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_statement_progress(owner: ?*anyopaque, request: *const StatementProgressRequest, result: *StatementProgressResult) callconv(.c) Status;
+
+/// Internal ordered apply only. The fence comes from the descriptor
+/// lease at this position, independently of the replicated stamp.
+pub const StatementAtRaftEntryRequest = extern struct {
+    entry: ReplicatedBatchAtRaftEntryRequest = .{},
+    fence_json: BorrowedBytes = .{},
+    stamp: [128]u8 = @splat(0),
+};
+
+pub extern fn antfly_storage_owner_statement_at_raft_entry(owner: ?*anyopaque, request: *const StatementAtRaftEntryRequest) callconv(.c) Status;
 
 /// One committed data-Raft mutation. The log identity is persisted atomically
 /// with the document mutation so replay after a crash is idempotent even for

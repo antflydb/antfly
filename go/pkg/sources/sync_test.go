@@ -389,3 +389,39 @@ func TestSyncWriterRestoresOnlyMatchingPublicationProofs(t *testing.T) {
 	require.False(t, restored)
 	require.Empty(t, changed.verified)
 }
+
+type failingSourceRead struct {
+	SyncClient
+	at      int
+	calls   int
+	failure error
+}
+
+func (c *failingSourceRead) Query(ctx context.Context, table string, body []byte) ([]byte, error) {
+	c.calls++
+	if c.calls == c.at {
+		return nil, c.failure
+	}
+	return c.SyncClient.Query(ctx, table, body)
+}
+
+func TestSourceReadFailureStage(t *testing.T) {
+	for i, stage := range []string{"source merge preflight", "source merge visibility"} {
+		t.Run(stage, func(t *testing.T) {
+			runner, connector, _ := runnerFixture(t)
+			item := connector.inventory.Objects[0]
+			doc, err := Normalize(testSourceID, item, connector.data[item.ID], *runner.Profile.Sources[0].Permissions, time.Now())
+			require.NoError(t, err)
+			key, err := RecordKey(testSourceID, item.ID)
+			require.NoError(t, err)
+			failure := fmt.Errorf("query_candidate_budget_exceeded")
+			client := &failingSourceRead{SyncClient: runner.Publisher, at: i + 1, failure: failure}
+			writer, err := NewSyncWriter(client, "sources", testSourceID, []string{item.ID}, true)
+			require.NoError(t, err)
+			_, err = writer.Upsert(t.Context(), map[string]Document{key: doc})
+			require.ErrorIs(t, err, failure)
+			require.EqualError(t, err, stage+": "+failure.Error())
+			require.Equal(t, i+1, client.calls)
+		})
+	}
+}

@@ -7031,6 +7031,7 @@ pub const ProvisionedTableWriteSource = struct {
         };
     }
 
+    capture_queue: ?*@import("search_cohort.zig").CaptureQueue = null,
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     local_db_mutex: SourceStateMutex = .{},
@@ -11752,7 +11753,7 @@ pub const ProvisionedTableWriteSource = struct {
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
     ) !RoutedWriteAdmission {
-        return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, false);
+        return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, .ordinary);
     }
 
     pub fn acquireProposalAdmission(
@@ -11762,8 +11763,9 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        decision: bool,
+        phase: enum { ordinary, begin, decision },
     ) !RoutedWriteAdmission {
+        const decision = phase == .decision;
         try fence.validate();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
             @min(deadline_ns, fence_deadline)
@@ -11809,13 +11811,13 @@ pub const ProvisionedTableWriteSource = struct {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,
             };
-        } else try table_catalog.validateCatalogRouteFenceUntil(
+        } else table_catalog.validateCatalogRouteFenceUntil(
             alloc,
             self.catalog,
             table_name,
             fence,
             admission_deadline_ns,
-        );
+        ) catch |err| return table_catalog.catalogAdmissionFailure(phase == .begin, err);
         try cancellation.check();
         try fence.admission_cancellation.check();
         return admission;
@@ -14620,6 +14622,17 @@ pub const ProvisionedTableWriteSource = struct {
         }
     };
 
+    // Descriptor acquisition shares the repair scheduler's slice. If that
+    // slice expires during routing, retain the exact queue key as for a
+    // yield before lookup. A timeout inside an unexpired slice still fails.
+    fn repairAdmissionFailure(err: anyerror, budget: table_catalog.RoutingBudget, cancelled: bool) !StartupCatchUpResult {
+        if (err != error.CatalogRoutingSnapshotTimeout) return err;
+        if (cancelled) return error.Canceled;
+        const deadline = budget.deadline_ns orelse return err;
+        if (budget.nowNs() < deadline) return err;
+        return .{ .had_debt = true, .busy = true, .index_repair_pending = true };
+    }
+
     fn catchUpKernelOwnerGroup(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -14653,7 +14666,7 @@ pub const ProvisionedTableWriteSource = struct {
         // the descriptor and before opening the owner. A batch can arrive
         // after group admission but before either expensive operation.
         options.yield_check = .{ .ptr = &repair_yield, .is_requested = StartupCatchUpYield.requested };
-        var observation = (try local_source.reconcileTableGroupLocalObserved(
+        var observation = (local_source.reconcileTableGroupLocalObserved(
             alloc,
             group_id,
             table_name,
@@ -14661,7 +14674,10 @@ pub const ProvisionedTableWriteSource = struct {
             metadata.advance_index_repairs,
             options,
             false,
-        )) orelse return error.StorageKernelOwnerUnavailable;
+        ) catch |err| {
+            if (!metadata.advance_index_repairs) return err;
+            return repairAdmissionFailure(err, self.catalog.budget(options.admission_deadline_ns), options.cancelled());
+        }) orelse return error.StorageKernelOwnerUnavailable;
         defer observation.deinit(alloc);
         if (observation.result.state == .busy) {
             // The compiled owner has a separate admission fence. Keep the
@@ -17961,8 +17977,8 @@ pub const ProvisionedTableWriteSource = struct {
 
             if (!raft_apply_marker_reset) {
                 // A restored generation contains document state, not the
-                // destination replica's Raft history. Reset the group-local
-                // replay fence before this isolated generation is sealed.
+                // destination replica's Raft history. A resumed candidate
+                // must pass the same timeline drain check before sealing.
                 try db.clearOrderedApplyReceipt();
                 raft_apply_marker_reset = true;
             }
@@ -23241,6 +23257,15 @@ pub const ProvisionedTableWriteSource = struct {
         const atomic_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, cancellation)) |outcome| return outcome;
         if (try self.commitSingleGroupBatch(alloc, tables, sync_level, cancellation)) |outcome| return outcome;
+        // A cache refresh can split readers and writers across different
+        // projections. Share only the local scheduler, never routing proof.
+        if (self.capture_queue) |queue| {
+            var budget = self.catalog.budget(null);
+            budget.cancellation = cancellation;
+            for (tables) |table| {
+                if (try queue.yieldToHead(table.table_name, budget)) break;
+            }
+        }
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
         return commitProvisionedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, cancellation) catch |err| {
@@ -23988,8 +24013,11 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
-        if (!std.mem.eql(u8, state.byte_range.start, catalog_contract.range.start_key) or
-            !std.mem.eql(u8, state.byte_range.end, catalog_contract.range.end_key orelse ""))
+        // A split's raw route can already be narrowed. Only restore the
+        // document span still owned by this catalog generation.
+        const documents = try state.documentRange(group_id);
+        if (!std.mem.eql(u8, documents.start, catalog_contract.range.start_key) or
+            !std.mem.eql(u8, documents.end, catalog_contract.range.end_key orelse ""))
         {
             return error.SnapshotRangeMismatch;
         }
@@ -24049,9 +24077,9 @@ pub const ProvisionedTableWriteSource = struct {
                 if (chunk_len == 0) break;
                 const writes = writes_buffer[0..chunk_len];
                 if (parsed_schema) |schema| try tables_api.validateWritesAgainstTableSchema(alloc, schema, writes);
-                try staged_db.appendStagedSnapshotDocuments(&staged, state.byte_range, writes);
+                try staged_db.appendStagedSnapshotDocuments(&staged, documents, writes);
             }
-            try staged_db.finishStagedSnapshotRange(&staged, state.byte_range);
+            try staged_db.finishStagedSnapshotRange(&staged, documents);
             try staged_db.sync(true);
             try staged_db.syncIndexes(true);
         }
@@ -24135,8 +24163,11 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
         );
         defer catalog_contract.deinit(alloc);
-        if (!std.mem.eql(u8, state.byte_range.start, catalog_contract.range.start_key) or
-            !std.mem.eql(u8, state.byte_range.end, catalog_contract.range.end_key orelse ""))
+        // A split's raw route can already be narrowed. Only restore the
+        // document span still owned by this catalog generation.
+        const documents = try state.documentRange(group_id);
+        if (!std.mem.eql(u8, documents.start, catalog_contract.range.start_key) or
+            !std.mem.eql(u8, documents.end, catalog_contract.range.end_key orelse ""))
         {
             return error.SnapshotRangeMismatch;
         }
@@ -24402,7 +24433,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (context.route_fence) |fence| {
             if (context.restore_staging_scope != null or fence.route.group_id != group_id or fence.topology_epoch != topology_epoch) return error.TopologyChanged;
             const deadline = self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse self.catalog.budget(null).nowNs() +| std.time.ns_per_s * 5;
-            guarded_admission = try self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation);
+            guarded_admission = self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation) catch |err| return table_catalog.catalogAdmissionFailure(true, err);
         }
         // Keep the epoch check and durable begin in the same transition
         // admission window. Otherwise a split can publish after validation
@@ -24422,7 +24453,7 @@ pub const ProvisionedTableWriteSource = struct {
         // The exact route lease already validates this table's epoch. Avoid
         // waiting for an unrelated full administrative projection to catch up.
         if (context.route_fence == null)
-            try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
+            table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(true, err);
         try ensurePreDecisionContextActive(context);
         if (context.route_fence) |fence| if (fence.route.execution == .native_local) {
             if (context.external_decision_owner == null) return error.InvalidExternalDecisionOwner;
@@ -28188,6 +28219,7 @@ pub const HostedProvisionedTableWriteSource = struct {
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try ensurePreDecisionContextActive(context);
+        const is_begin = if (req.transaction) |mutation| mutation == .begin else false;
         if (comptime control_only_storage_sources) {
             if (context.route_fence != null or req.range_guards.len != 0) return error.CatalogRouteFenceUnsupported;
             const local_source = self.groupLocalWriteSource() orelse
@@ -28199,7 +28231,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 const decision = transaction.resolve;
                 return local_source.txnResolveGroupLocalWithCancellation(alloc, group_id, table_name, decision.txn_id, decision.status, decision.commit_version, topology_epoch, req.sync_level, context.cancellation);
             };
-            if (topology_epoch != 0) try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
+            if (topology_epoch != 0) table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
             return try local_source.batchGroupLocal(alloc, group_id, table_name, req);
         }
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
@@ -28215,12 +28247,12 @@ pub const HostedProvisionedTableWriteSource = struct {
         if ((req.range_guards.len != 0 or dag_prepare) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         if (context.route_fence) |fence| {
             if (fence.route.group_id != group_id or fence.topology_epoch != topology_epoch) return error.TopologyChanged;
-            try table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }));
+            table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io })) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
         }
         if (topology_epoch != 0 and context.route_fence == null) {
             if (req.transaction != null and req.transaction.? == .resolve) {
                 _ = try table_catalog.localDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, context.cancellation);
-            } else try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
+            } else table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
         }
         if (!try batchUsesDurableTransactionContract(alloc, cached.db, req))
             try validateTableBatchAgainstSchemaJson(alloc, cached.db, cached.schema_json, req.writes, req.deletes, req.transforms);
@@ -29135,7 +29167,13 @@ pub const HostedProvisionedTableWriteSource = struct {
         var result = try cached.db.repairArtifactIssuesWithRequestOptions(alloc, req, options);
         errdefer result.deinit(alloc);
         if (result.scanned > 0 and !result.observed_only) {
-            try drainManagedDbBeforeClose(cached.db);
+            if (options.defer_durable_index_repair_execution) {
+                // runUntilIdle would execute queued repairs under the group guard.
+                // Flush index changes and leave provider work to the maintenance owner.
+                try cached.db.core.index_manager.syncAll(true);
+            } else {
+                try drainManagedDbBeforeClose(cached.db);
+            }
             self.invalidateManagedCache(table_name);
         }
         return result;
@@ -29213,6 +29251,42 @@ fn ensureGroupBatch(
     return &grouped.items[grouped.items.len - 1];
 }
 
+test "retained read client search cohort repair slice retains exact debt only on local deadline" {
+    const classify = ProvisionedTableWriteSource.repairAdmissionFailure;
+    const expired = table_catalog.RoutingBudget.init(0);
+    const timeout = error.CatalogRoutingSnapshotTimeout;
+    const deferred = try classify(timeout, expired, false);
+    try std.testing.expect(deferred.busy and deferred.had_debt and deferred.index_repair_pending);
+    try std.testing.expect(!deferred.made_progress and !deferred.index_repair_attempted);
+    try std.testing.expectError(error.Canceled, classify(timeout, expired, true));
+    try std.testing.expectError(timeout, classify(timeout, .init(null), false));
+    try std.testing.expectError(timeout, classify(timeout, .init(std.math.maxInt(u64)), false));
+    try std.testing.expectError(error.StorageFailure, classify(error.StorageFailure, expired, false));
+}
+
+test "retained read client search cohort raw fanout requires a timeline decision before submission" {
+    const alloc = std.testing.allocator;
+    var grouped = std.ArrayListUnmanaged(GroupBatch).empty;
+    defer {
+        for (grouped.items) |*group| group.deinit(alloc);
+        grouped.deinit(alloc);
+    }
+    var fence: metadata_api.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .catalog_revision = 2,
+        .table_id = 7,
+        .topology_epoch = 3,
+        .statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(@splat('1'), 7, 1),
+        .route = .{ .group_id = 9, .range_id = 10, .identity_namespace = .{ .table_id = 7, .shard_id = 9, .range_id = 10 } },
+    };
+    _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
+    _ = try ensureRoutedGroupBatch(alloc, &grouped, fence);
+    fence.route = .{ .group_id = 11, .range_id = 12, .identity_namespace = .{ .table_id = 7, .shard_id = 11, .range_id = 12 } };
+    try std.testing.expectError(error.TimelineDecisionRequired, ensureRoutedGroupBatch(alloc, &grouped, fence));
+    try std.testing.expectEqual(@as(usize, 1), grouped.items.len);
+}
+
 fn ensureRoutedGroupBatch(
     alloc: std.mem.Allocator,
     grouped: *std.ArrayListUnmanaged(GroupBatch),
@@ -29231,6 +29305,9 @@ fn ensureRoutedGroupBatch(
         }
         return group;
     }
+    // Hosted and provisioned raw batches submit groups independently. An
+    // activated multi-group write must first go through the decision owner.
+    if (grouped.items.len != 0 and fence.statement_timeline != null) return error.TimelineDecisionRequired;
     try grouped.append(alloc, .{
         .group_id = route.group_id,
         .identity_namespace = identity_namespace,
@@ -42289,6 +42366,45 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(@import("builtin").is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        fn fixtureEmbeddingProvider(provider: anytype) managed_embedder.AntflyProvider {
+            const Fake = @TypeOf(provider.*);
+            const Adapter = struct {
+                const Work = @import("antfly_inference_work");
+
+                fn capabilities(_: *anyopaque, _: std.mem.Allocator, _: []const u8, task: Work.Task) anyerror!Work.InferenceCapabilities {
+                    return .{
+                        .task = task,
+                        .input_modalities = .{ .text = true },
+                        .accepted_mime_types = .{ .text_plain = true },
+                        .input_granularity = .item,
+                        .output = .embedding,
+                    };
+                }
+
+                fn controlledCapabilities(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, task: Work.Task, context: managed_embedder.RequestContext) anyerror!Work.InferenceCapabilities {
+                    try context.check();
+                    return capabilities(ptr, alloc, model, task);
+                }
+
+                fn controlledDense(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, texts: []const []const u8, context: managed_embedder.EmbeddingRequestContext) anyerror![][]f32 {
+                    try context.check();
+                    return Fake.dense(ptr, alloc, model, texts);
+                }
+
+                fn sparse(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const []const u8) anyerror![]db_embedder.SparseEmbedding {
+                    return alloc.alloc(db_embedder.SparseEmbedding, 0);
+                }
+            };
+            return .{
+                .ptr = provider,
+                .embed_dense_texts = Fake.dense,
+                .embed_dense_texts_with_context = Adapter.controlledDense,
+                .embed_sparse_texts = Adapter.sparse,
+                .model_capabilities = Adapter.capabilities,
+                .model_capabilities_with_context = Adapter.controlledCapabilities,
+            };
+        }
+
         test "history page wire owns binary images through every allocation failure" {
             try @import("antfly_local_sources").api_local_table_writes.table_write_source.history_page_wire.test_support.allocationFailures();
         }
@@ -43274,9 +43390,15 @@ fn implementationTests() type {
             try std.testing.expect(try owner.db.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
             _ = try owner.db.finishRestoreStaging(alloc, scope.digest(), .validated);
             _ = try owner.db.finishRestoreStaging(alloc, scope.digest(), .published);
-            var result = try owner.db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "keyword" } }, .limit = 1 });
-            defer result.deinit();
-            try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+            // The first admission publishes the cut. Reuse must preserve
+            // coverage even when the executor checkpoint is still behind.
+            for (0..2) |_| {
+                var result = try owner.db.search(alloc, .{ .index_name = "text", .full_text = .{ .match = .{ .field = "text", .text = "keyword" } }, .limit = 1 });
+                defer result.deinit();
+                try std.testing.expectEqual(@as(u32, 1), result.total_hits);
+                try std.testing.expectEqual(@as(?u64, owner.db.core.nextDerivedSequence()), result.read_revision);
+                try std.testing.expectEqual(result.read_revision, result.target_revision);
+            }
         }
 
         test "restore staging private provisioning rebuilds both migration read mappings after restart" {
@@ -45688,6 +45810,51 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("{\"name\":\"alpha\"}", result.json);
         }
 
+        test "provisioned Raft snapshot install retains the right side during an active split" {
+            const alloc = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const replica_root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/split-replica", .{tmp.sub_path});
+            defer alloc.free(replica_root);
+            const raw_path = try std.fmt.allocPrintSentinel(alloc, ".zig-cache/tmp/{s}/split-raw", .{tmp.sub_path}, 0);
+            defer alloc.free(raw_path);
+            const raw = @import("antfly_local_sources").storage_docstore;
+            var projected = try raw.DocStore.open(alloc, raw_path.ptr, .{});
+            defer projected.close();
+            const row = "{\"name\":\"right\"}";
+            try shard_state_store.replaceGroupSnapshot(&projected, alloc, 7001, .{ .start = "", .end = "" }, &.{.{ .key = "doc:z", .value = row }});
+            var writes: std.ArrayListUnmanaged(raw.OwnedKVPair) = .empty;
+            defer shard_state_store.freeOwnedWrites(alloc, &writes);
+            var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (deletes.items) |key| alloc.free(key);
+                deletes.deinit(alloc);
+            }
+            try shard_state_store.appendOperationEffects(&projected, alloc, 7001, &.{
+                .{ .prepare_split = .{ .transition_id = 1, .attempt_epoch = 1, .new_shard_id = 7002, .split_key = @constCast("doc:m") } },
+                .{ .start_split = .{ .transition_id = 1, .attempt_epoch = 1, .new_shard_id = 7002, .split_key = @constCast("doc:m") } },
+            }, &writes, &deletes);
+            try shard_state_store.putOwnedBatch(&projected, alloc, writes.items, deletes.items);
+            const encoded = try shard_state_store.buildSnapshot(&projected, alloc, 7001);
+            defer alloc.free(encoded);
+            const snapshot = try shard_state_store.GroupStateSnapshotStream.init(encoded);
+            try std.testing.expectEqualStrings("doc:m", snapshot.byte_range.end);
+
+            var catalog = RaftSnapshotInstallTestCatalog{};
+            var generations = RaftSnapshotInstallGenerationTracker{};
+            var source = ProvisionedTableWriteSource.init(replica_root, catalog.iface());
+            defer source.deinit();
+            _ = source.withGroupVisibleRootGeneration(generations.iface());
+            try source.installRaftSnapshotGroupLocal(alloc, 7001, encoded);
+            const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, replica_root, 7001);
+            defer alloc.free(path);
+            var db = try openManagedDbForTableGroupWithRuntime(alloc, path, catalog.iface(), "docs", 7001, null);
+            defer db.close();
+            var result = (try db.lookup(alloc, "doc:z", .{})) orelse return error.MissingSplitDocument;
+            defer result.deinit(alloc);
+            try std.testing.expectEqualStrings(row, result.json);
+        }
+
         test "provisioned single-group commit batch uses atomic shard fast path" {
             const alloc = std.testing.allocator;
             var path_tmp = try TestDirectory.init("antfly-api-provisioned-single-group-commit-fast-path");
@@ -45996,23 +46163,6 @@ fn implementationTests() type {
                     _ = self.rate_limited_count.fetchAdd(1, .monotonic);
                     return error.ResourceTemporarilyUnavailable;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
 
             const indexes_json =
@@ -46029,7 +46179,7 @@ fn implementationTests() type {
                 null,
                 .default,
                 null,
-                provider.interface(),
+                fixtureEmbeddingProvider(&provider),
                 null,
                 null,
             );
@@ -46561,6 +46711,31 @@ fn implementationTests() type {
 
             _ = (try source.source().acknowledgeTransactionCommit(alloc, txn_id, 0, "docs")) orelse return error.TestUnexpectedResult;
             try std.testing.expect(!try db.hasTopologySensitiveTransactions());
+        }
+
+        test "bound source admission only certifies stale catalog rejection before BEGIN" {
+            const Stale = struct {
+                fn capture(_: *anyopaque) anyerror!metadata_api.AdminSnapshot {
+                    return error.TopologyChanged;
+                }
+                fn release(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {
+                    unreachable;
+                }
+            };
+            var source = ProvisionedTableWriteSource.init("unused-begin-admission", .{
+                .ptr = undefined,
+                .vtable = &.{ .admin_snapshot = Stale.capture, .free_admin_snapshot = Stale.release },
+            });
+            defer source.deinit();
+            const writes = source.source();
+            const alloc = std.testing.allocator;
+            try std.testing.expectError(error.GroupLeaderUnavailable, writes.txnBeginGroupLocalWithPreDecisionContext(alloc, 7, "docs", @splat(1), 1, 2, false, &.{"participant"}, .{ .source_producer = .ordinary }));
+            try std.testing.expectError(error.TopologyChanged, writes.txnPrepareGroupLocal(alloc, 7, "docs", @splat(1), 2, .{
+                .writes = &.{.{ .key = "k", .value = "{}" }},
+            }));
+            try std.testing.expect(table_catalog.catalogAdmissionFailure(false, error.TopologyChanged) == error.TopologyChanged);
+            try std.testing.expect(table_catalog.catalogAdmissionFailure(true, error.RaftBatchWriteOutcomeUnknown) == error.RaftBatchWriteOutcomeUnknown);
+            try std.testing.expect(table_catalog.catalogAdmissionFailure(true, error.Canceled) == error.Canceled);
         }
 
         test "bound source admission survives receipt eviction and restart without repeating transforms" {
@@ -54772,23 +54947,6 @@ fn implementationTests() type {
                     }
                     return vectors;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
 
             var provider = Provider{};
@@ -54805,7 +54963,7 @@ fn implementationTests() type {
                 null,
                 .default,
                 null,
-                provider.interface(),
+                fixtureEmbeddingProvider(&provider),
                 null,
                 null,
             );
@@ -60131,23 +60289,6 @@ fn implementationTests() type {
                     }
                     return vectors;
                 }
-
-                fn sparse(
-                    _: *anyopaque,
-                    allocator: std.mem.Allocator,
-                    _: []const u8,
-                    _: []const []const u8,
-                ) anyerror![]db_embedder.SparseEmbedding {
-                    return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                }
-
-                fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                    return .{
-                        .ptr = self,
-                        .embed_dense_texts = dense,
-                        .embed_sparse_texts = sparse,
-                    };
-                }
             };
             var provider = Provider{};
 
@@ -60162,7 +60303,7 @@ fn implementationTests() type {
                     null,
                     .default,
                     null,
-                    provider.interface(),
+                    fixtureEmbeddingProvider(&provider),
                     null,
                     null,
                     identity_namespace,
@@ -60185,7 +60326,7 @@ fn implementationTests() type {
             defer source.deinit();
             source.bindWriteCaches(&write_cache, &startup_cache);
             source.runtime_status_cache = &snapshot_cache;
-            _ = source.withAntflyProvider(provider.interface());
+            _ = source.withAntflyProvider(fixtureEmbeddingProvider(&provider));
 
             const result = try source.catchUpTableGroupBestEffortWithMetadata(alloc, 7001, "docs", .{
                 .indexes_json = indexes_json,
@@ -63275,23 +63416,6 @@ fn implementationTests() type {
                         }
                         return vectors;
                     }
-
-                    fn sparse(
-                        _: *anyopaque,
-                        allocator: std.mem.Allocator,
-                        _: []const u8,
-                        _: []const []const u8,
-                    ) anyerror![]db_embedder.SparseEmbedding {
-                        return try allocator.alloc(db_embedder.SparseEmbedding, 0);
-                    }
-
-                    fn interface(self: *@This()) managed_embedder.AntflyProvider {
-                        return .{
-                            .ptr = self,
-                            .embed_dense_texts = dense,
-                            .embed_sparse_texts = sparse,
-                        };
-                    }
                 };
 
                 const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/create-managed-runtime-race/{t}", .{ tmp.sub_path, open_mode });
@@ -63365,7 +63489,7 @@ fn implementationTests() type {
                 var source = ProvisionedTableWriteSource.init(replica_root_dir, Catalog.iface());
                 defer source.deinit();
                 source.write_cache = &write_cache;
-                _ = source.withAntflyProvider(provider.interface());
+                _ = source.withAntflyProvider(fixtureEmbeddingProvider(&provider));
 
                 {
                     var stale_owner = try write_cache.getOrOpenLockedMode(
@@ -63431,6 +63555,14 @@ fn implementationTests() type {
                 defer artifact_result.deinit();
                 try std.testing.expectEqual(@as(usize, 1), artifact_result.hits.len);
                 try std.testing.expectEqualStrings("doc:a", artifact_result.hits[0].id);
+                // An empty replacement is still a publication. The two
+                // previous results stay alive until the end of this scope.
+                _ = try source.source().batch(alloc, "docs", .{ .deletes = &.{"doc:a"}, .sync_level = .full_index });
+                for ([_][]const u8{ "title_body", "artifact_vectors" }) |name| {
+                    var empty = try entry.db.search(alloc, .{ .index_name = name, .dense = .{ .vector = query_vec[0..], .k = 1 }, .limit = 1 });
+                    defer empty.deinit();
+                    try std.testing.expectEqual(@as(usize, 0), empty.hits.len);
+                }
             }
         }
 
@@ -64874,7 +65006,8 @@ fn implementationTests() type {
                     const checkpoint = writer.db.async_context.index_repair_checkpoint.?;
                     var state = try repair_state.loadAt(alloc, checkpoint);
                     defer state.deinit(alloc);
-                    const existing = state.entries.items[state.findIndex("text").?];
+                    const pending_index = state.findIndex("text") orelse return error.MissingDeferredRepairIntent;
+                    const existing = state.entries.items[pending_index];
                     const old = existing.intent;
                     var terminal = existing;
                     terminal.intent.phase = .terminal;

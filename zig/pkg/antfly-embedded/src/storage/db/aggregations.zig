@@ -82,16 +82,74 @@ pub fn cloneSearchAggregationResultLabelsDeep(alloc: Allocator, result: *SearchA
 
 pub const containsDateHistogram = contract.containsDateHistogram;
 
+/// A borrowed domain. Each participant has its own ordinal space.
+pub const StatementText = struct {
+    snapshot: *const @import("../../index.zig").IndexSnapshot,
+    scope: ?*const doc_set.ResolvedDocFilter = null,
+    analysis: ?*const introducer_mod.TextAnalysisConfig = null,
+
+    const Control = @import("../../search/query.zig").ExecutionControl;
+    fn backgroundBitmap(domain: StatementText, alloc: Allocator, background_query: BackgroundQuery, background_analyzer: ?*const analysis_mod.Analyzer, control: Control) !roaring.RoaringBitmap {
+        try control.check();
+        const snap = domain.snapshot;
+        var background_docs = try executeBackgroundQueryBitmap(
+            alloc,
+            snap,
+            background_query,
+            background_analyzer,
+        );
+        errdefer background_docs.deinit();
+        if (domain.scope) |scope| {
+            if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys)
+                return error.UnsupportedAggregation;
+            const Membership = struct {
+                filter: *const doc_set.ResolvedDocFilter,
+                pub fn contains(self: @This(), ordinal: u32) bool {
+                    return self.filter.include.containsOrdinal(ordinal) and !self.filter.exclude.containsOrdinal(ordinal);
+                }
+            };
+            var visible = try snap.tryDocNumBitmapForOrdinalMembershipWithCoverageAlloc(alloc, Membership{ .filter = scope }, control, true) orelse return error.UnsupportedAggregation;
+            defer visible.deinit();
+            background_docs.andWith(&visible);
+        }
+        return background_docs;
+    }
+
+    /// Only counts leave this owner. Use the same visibility bitmap
+    /// as the in-process significant terms reduction.
+    pub fn countBackground(domain: StatementText, alloc: Allocator, request: contract.BackgroundCandidates, control: Control) !contract.BackgroundCounts {
+        try request.validate();
+        const analyzer = switch (request.query) {
+            .match => |match| try analyzerForConfig(domain.analysis, match.field),
+            else => null,
+        };
+        var visible = try domain.backgroundBitmap(alloc, request.query, analyzer, control);
+        defer visible.deinit();
+        const counts = try alloc.alloc(u32, request.terms.len);
+        errdefer alloc.free(counts);
+        for (request.terms, counts) |term, *count| {
+            try control.check();
+            count.* = std.math.cast(u32, try domain.snapshot.countFilterIntersection(alloc, .{ .term = .{ .field = request.field, .term = term } }, &visible)) orelse return error.QueryCandidateBudgetExceeded;
+        }
+        try control.check();
+        return .{ .documents = std.math.cast(u32, visible.cardinality()) orelse return error.QueryCandidateBudgetExceeded, .frequencies = counts };
+    }
+};
+
 pub const Context = struct {
     histogram_output_budget: ?*contract.HistogramOutputBudget = null,
     /// Scoped to one histogram; nested histograms establish their own reservation.
     histogram_budget_reserved: ?*bool = null,
     temporal_materializations_exact: bool = false,
+    /// Borrowed through the last materialized expression in this statement.
+    statement_txn: ?*docstore_mod.DocStore.Txn = null,
     temporal_scan_budget: ?*algebraic_mod.index.TemporalScanBudget = null,
     control: @import("../../search/query.zig").ExecutionControl = .{},
     index_manager: ?*index_manager_mod.IndexManager = null,
     doc_store: ?*docstore_mod.DocStore = null,
     full_text_index_name: ?[]const u8 = null,
+    /// Borrowed from the ranked statement through the final nested bucket.
+    statement_texts: []const StatementText = &.{},
     algebraic_index_name: ?[]const u8 = null,
     algebraic_scope: AlgebraicScope = .disabled,
     algebraic_available: bool = false,
@@ -102,6 +160,7 @@ pub const Context = struct {
     /// index manager from which to acquire a generation-pinned text lease.
     text_analysis: ?*const introducer_mod.TextAnalysisConfig = null,
     distributed_text_stats: []const distributed_stats_mod.TextFieldStats = &.{},
+    statement_background: bool = false,
     distributed_background_text_stats: []const DistributedBackgroundTextStats = &.{},
 };
 
@@ -170,6 +229,42 @@ const HistogramBucketAccum = struct {
     }
 };
 
+pub const supportsStatementRows = contract.supportsStatementRows;
+pub const supportsStatementDomain = contract.supportsStatementDomain;
+
+/// Result labels must survive release of the request arena. Keep ownership
+/// transfer and cleanup identical for embedded and Lake statements.
+pub fn reduceStatementRows(alloc: Allocator, requests: []const SearchAggregationRequest, rows: types.SearchResult, ctx: Context) ![]SearchAggregationResult {
+    if (!supportsStatementDomain(requests, ctx.statement_texts.len != 0)) return error.UnsupportedQueryRequest;
+    const results = try computeSearchAggregations(alloc, requests, rows, ctx);
+    errdefer deinitResults(alloc, results);
+    for (results) |*result| {
+        try ctx.control.check();
+        try cloneSearchAggregationResultLabelsDeep(alloc, result);
+    }
+    return results;
+}
+
+/// Assign slots once in the same preorder used for collecting candidates.
+/// Bucket expansion and pipeline splitting copy requests and retain the slot.
+fn bindStatementBackground(a: Allocator, requests: []const SearchAggregationRequest, ctx: Context, cursor: *usize) ![]const SearchAggregationRequest {
+    if (requests.len == 0) return &.{};
+    const bound = try a.dupe(SearchAggregationRequest, requests);
+    for (bound) |*node| {
+        try ctx.control.check();
+        if (std.mem.eql(u8, node.type, "significant_terms")) {
+            if (cursor.* >= ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+            const stats = ctx.distributed_background_text_stats[cursor.*];
+            if (!std.mem.eql(u8, stats.aggregation_name, node.name) or !std.mem.eql(u8, stats.field, node.field))
+                return error.InvalidAggregation;
+            node.statement_background_slot = cursor.*;
+            cursor.* += 1;
+        }
+        node.aggregations = try bindStatementBackground(a, node.aggregations, ctx, cursor);
+    }
+    return bound;
+}
+
 pub fn computeSearchAggregations(
     alloc: Allocator,
     requests: []const SearchAggregationRequest,
@@ -182,6 +277,14 @@ pub fn computeSearchAggregations(
     var budget = contract.HistogramOutputBudget{};
     var controlled = ctx;
     if (controlled.histogram_output_budget == null) controlled.histogram_output_budget = &budget;
+    if (ctx.statement_background) {
+        var plan = std.heap.ArenaAllocator.init(alloc);
+        defer plan.deinit();
+        var cursor: usize = 0;
+        const bound = try bindStatementBackground(plan.allocator(), requests, controlled, &cursor);
+        if (cursor != ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+        return try computeSearchAggregationsAtDepth(alloc, bound, result, controlled, true);
+    }
     return try computeSearchAggregationsAtDepth(alloc, requests, result, controlled, true);
 }
 
@@ -729,7 +832,7 @@ fn computeAlgebraicAggregation(
 }
 
 fn resolveAlgebraicIndex(manager: *index_manager_mod.IndexManager, preferred_name: ?[]const u8) ?*index_manager_mod.IndexManager.AlgebraicIndex {
-    return manager.algebraicIndex(preferred_name);
+    return manager.servingAlgebraicIndex(preferred_name);
 }
 
 pub fn resolveTemporalAlgebraicIndex(
@@ -737,13 +840,13 @@ pub fn resolveTemporalAlgebraicIndex(
     preferred_name: ?[]const u8,
 ) ?*index_manager_mod.IndexManager.AlgebraicIndex {
     if (preferred_name) |name| {
-        if (manager.algebraicIndex(name)) |entry| return entry;
+        if (manager.servingAlgebraicIndex(name)) |entry| return entry;
         // A captured retrieval name is not an aggregate-index hint. Reuse a
         // unique aggregate index only for an ordinary full-primary projection.
         const text = manager.textIndexEntry(name) orelse return null;
         if (text.isPrivacyProjection() or !text.coversPrimaryDocuments()) return null;
     }
-    return manager.algebraicIndex(null);
+    return manager.servingAlgebraicIndex(null);
 }
 
 fn isAlgebraicMetricType(agg_type: []const u8) bool {
@@ -7070,48 +7173,88 @@ fn computeNumericMetricAggregation(
 ) !SearchAggregationResult {
     if (request.field.len == 0) return error.InvalidAggregation;
 
-    var sum: f64 = 0;
-    var sum_squares: f64 = 0;
-    var count: i64 = 0;
-    var min_value: f64 = std.math.inf(f64);
-    var max_value: f64 = -std.math.inf(f64);
-
+    var metric: NumericMetric = .{};
     for (hits) |hit| {
         const stored = hit.stored_data orelse continue;
-        var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
-        defer field.deinit();
-        const value = field.value;
-        accumulateNumericJsonValue(value, &sum, &sum_squares, &count, &min_value, &max_value);
+        try metric.add(alloc, request.field, stored);
+    }
+    return metric.finish(alloc, request, kind);
+}
+
+/// One accumulator per requested metric, independent of row or batch count.
+/// Reuse the ordinary source-value parser and serializer in both paths.
+pub const NumericMetric = struct {
+    sum: f64 = 0,
+    sum_squares: f64 = 0,
+    count: i64 = 0,
+    min_value: f64 = std.math.inf(f64),
+    max_value: f64 = -std.math.inf(f64),
+
+    pub fn supports(requests: []const SearchAggregationRequest) bool {
+        if (requests.len == 0 or !supportsStatementRows(requests)) return false;
+        for (requests) |request| {
+            if (request.aggregations.len != 0 or request.field.len == 0 or std.meta.stringToEnum(NumericMetricKind, request.type) == null) return false;
+        }
+        return true;
     }
 
-    const value_json = switch (kind) {
-        .sum => try std.fmt.allocPrint(alloc, "{d}", .{sum}),
-        .min => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{min_value}),
-        .max => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{max_value}),
-        .avg => if (count == 0)
-            try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0}")
-        else
-            try std.fmt.allocPrint(alloc, "{{\"count\":{d},\"sum\":{d},\"avg\":{d}}}", .{ count, sum, sum / @as(f64, @floatFromInt(count)) }),
-        .sumsquares => try std.fmt.allocPrint(alloc, "{d}", .{sum_squares}),
-        .stats => blk: {
-            if (count == 0) break :blk try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0,\"min\":null,\"max\":null,\"sum_squares\":0,\"variance\":0,\"std_dev\":0}");
-            const avg = sum / @as(f64, @floatFromInt(count));
-            const variance = (sum_squares / @as(f64, @floatFromInt(count))) - (avg * avg);
-            const non_negative_variance = if (variance < 0) 0 else variance;
-            break :blk try std.fmt.allocPrint(
-                alloc,
-                "{{\"count\":{d},\"sum\":{d},\"avg\":{d},\"min\":{d},\"max\":{d},\"sum_squares\":{d},\"variance\":{d},\"std_dev\":{d}}}",
-                .{ count, sum, avg, min_value, max_value, sum_squares, non_negative_variance, @sqrt(non_negative_variance) },
-            );
-        },
-    };
-    return .{
-        .name = request.name,
-        .field = request.field,
-        .type = request.type,
-        .value_json = value_json,
-    };
-}
+    pub fn add(self: *@This(), alloc: Allocator, path: []const u8, stored: []const u8) !void {
+        var field = try storedFieldValue(alloc, stored, path) orelse return;
+        defer field.deinit();
+        accumulateNumericJsonValue(field.value, &self.sum, &self.sum_squares, &self.count, &self.min_value, &self.max_value);
+    }
+
+    pub fn results(alloc: Allocator, requests: []const SearchAggregationRequest, metrics: []const NumericMetric) ![]SearchAggregationResult {
+        const out = try alloc.alloc(SearchAggregationResult, metrics.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (out[0..initialized]) |*item| item.deinit(alloc);
+            alloc.free(out);
+        }
+        for (requests, metrics, out) |request, metric, *item| {
+            const kind = std.meta.stringToEnum(NumericMetricKind, request.type) orelse return error.InvalidAggregation;
+            item.* = try metric.finish(alloc, request, kind);
+            initialized += 1;
+            try cloneSearchAggregationResultLabelsDeep(alloc, item);
+        }
+        return out;
+    }
+
+    fn finish(self: @This(), alloc: Allocator, request: SearchAggregationRequest, kind: NumericMetricKind) !SearchAggregationResult {
+        const sum = self.sum;
+        const sum_squares = self.sum_squares;
+        const count = self.count;
+        const min_value = self.min_value;
+        const max_value = self.max_value;
+        const value_json = switch (kind) {
+            .sum => try std.fmt.allocPrint(alloc, "{d}", .{sum}),
+            .min => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{min_value}),
+            .max => if (count == 0) try alloc.dupe(u8, "null") else try std.fmt.allocPrint(alloc, "{d}", .{max_value}),
+            .avg => if (count == 0)
+                try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0}")
+            else
+                try std.fmt.allocPrint(alloc, "{{\"count\":{d},\"sum\":{d},\"avg\":{d}}}", .{ count, sum, sum / @as(f64, @floatFromInt(count)) }),
+            .sumsquares => try std.fmt.allocPrint(alloc, "{d}", .{sum_squares}),
+            .stats => blk: {
+                if (count == 0) break :blk try alloc.dupe(u8, "{\"count\":0,\"sum\":0,\"avg\":0,\"min\":null,\"max\":null,\"sum_squares\":0,\"variance\":0,\"std_dev\":0}");
+                const avg = sum / @as(f64, @floatFromInt(count));
+                const variance = (sum_squares / @as(f64, @floatFromInt(count))) - (avg * avg);
+                const non_negative_variance = if (variance < 0) 0 else variance;
+                break :blk try std.fmt.allocPrint(
+                    alloc,
+                    "{{\"count\":{d},\"sum\":{d},\"avg\":{d},\"min\":{d},\"max\":{d},\"sum_squares\":{d},\"variance\":{d},\"std_dev\":{d}}}",
+                    .{ count, sum, avg, min_value, max_value, sum_squares, non_negative_variance, @sqrt(non_negative_variance) },
+                );
+            },
+        };
+        return .{
+            .name = request.name,
+            .field = request.field,
+            .type = request.type,
+            .value_json = value_json,
+        };
+    }
+};
 
 fn computeCardinalityAggregation(
     alloc: Allocator,
@@ -7169,6 +7312,7 @@ fn computeTermsAggregation(
     defer child_aggs.deinit(alloc);
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
         defer field.deinit();
@@ -7202,6 +7346,7 @@ fn computeTermsAggregation(
         alloc.free(buckets);
     }
     for (entries.items[0..limit], 0..) |entry, idx| {
+        try ctx.control.check();
         const grouped_hits = grouped.get(entry.key).?.items;
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -7211,6 +7356,7 @@ fn computeTermsAggregation(
                 .total_hits = @intCast(grouped_hits.len),
             }, ctx, false);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.json.Stringify.valueAlloc(alloc, entry.key, .{}),
             .count = entry.count,
@@ -7262,6 +7408,7 @@ fn computeCompositeTermsAggregation(
     defer child_aggs.deinit(alloc);
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var components = try alloc.alloc(CompositeTermComponents, request.fields.len);
         var components_filled: usize = 0;
@@ -7311,6 +7458,7 @@ fn computeCompositeTermsAggregation(
         alloc.free(buckets);
     }
     for (entries.items[0..limit], 0..) |entry, idx| {
+        try ctx.control.check();
         const grouped_hits = grouped.get(entry.key).?.items;
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -7337,6 +7485,15 @@ fn computeCompositeTermsAggregation(
     };
 }
 
+// Keep borrowed tokens out of the owning maps, including on OOM.
+fn insertOwnedTerm(comptime Value: type, alloc: Allocator, map: *std.StringHashMap(Value), term: []const u8, initial: Value) !*Value {
+    if (map.getPtr(term)) |slot| return slot;
+    const key = try alloc.dupe(u8, term);
+    errdefer alloc.free(key);
+    try map.putNoClobber(key, initial);
+    return map.getPtr(key).?;
+}
+
 fn computeSignificantTermsAggregation(
     alloc: Allocator,
     request: SearchAggregationRequest,
@@ -7347,10 +7504,17 @@ fn computeSignificantTermsAggregation(
     const size: usize = @intCast(if (request.size > 0) request.size else 10);
     const candidate_limit = try significantTermsCandidateLimit(size);
     const manager = ctx.index_manager;
+    if (ctx.statement_texts.len != 0 and (manager != null or ctx.distributed_text_stats.len != 0 or ctx.distributed_background_text_stats.len != 0))
+        return error.UnsupportedAggregation;
+    // Even an implicit whole-index background must obey statement visibility.
+    const background: ?BackgroundQuery = if ((ctx.statement_background or ctx.statement_texts.len > 1 or (ctx.statement_texts.len == 1 and ctx.statement_texts[0].scope != null)) and request.background_query == null)
+        .{ .match_all = {} }
+    else
+        request.background_query;
     var analyzer_fields_buf: [2][]const u8 = undefined;
     analyzer_fields_buf[0] = request.field;
     var analyzer_field_count: usize = 1;
-    if (request.background_query) |background_query| switch (background_query) {
+    if (background) |background_query| switch (background_query) {
         .match => |match| if (!std.mem.eql(u8, match.field, request.field)) {
             analyzer_fields_buf[1] = match.field;
             analyzer_field_count = 2;
@@ -7362,14 +7526,18 @@ fn computeSignificantTermsAggregation(
     else
         null;
     defer if (text_lease) |*lease| lease.deinit();
-    const snapshot = if (text_lease) |*lease| lease.snapshot else null;
+    const snapshot: ?*const @import("../../index.zig").IndexSnapshot = if (text_lease) |*lease| lease.snapshot else if (ctx.statement_texts.len != 0) ctx.statement_texts[0].snapshot else null;
     const field_analyzer = if (text_lease) |*lease|
         lease.analyzerForField(request.field) orelse return error.InvalidIndexConfig
     else
         try aggregationAnalyzerForField(ctx, request.field);
     const distributed_stats = findDistributedTextStats(ctx.distributed_text_stats, request.field);
-    const distributed_background_stats = findDistributedBackgroundTextStats(ctx.distributed_background_text_stats, request.name, request.field);
-    if (text_lease == null and distributed_stats == null and distributed_background_stats == null) return error.UnsupportedAggregation;
+    const distributed_background_stats: ?DistributedBackgroundTextStats = if (ctx.statement_background) blk: {
+        const slot = request.statement_background_slot orelse return error.InvalidAggregation;
+        if (slot >= ctx.distributed_background_text_stats.len) return error.InvalidAggregation;
+        break :blk ctx.distributed_background_text_stats[slot];
+    } else findDistributedBackgroundTextStats(ctx.distributed_background_text_stats, request.name, request.field);
+    if (snapshot == null and distributed_stats == null and distributed_background_stats == null) return error.UnsupportedAggregation;
 
     var foreground = std.StringHashMap(i64).init(alloc);
     defer {
@@ -7392,25 +7560,21 @@ fn computeSignificantTermsAggregation(
     else
         0;
 
-    if (request.background_query != null) {
+    if (background != null) {
         if (distributed_background_stats) |stats| {
             background_doc_count = @intCast(stats.background_doc_count);
             for (stats.term_doc_freqs) |term| {
-                if (!background_counts.contains(term.term) and background_counts.count() >= candidate_limit)
+                if (!background_counts.contains(term.term) and background_counts.count() >= (if (ctx.statement_background) contract.max_significant_terms_candidates else candidate_limit))
                     return error.QueryCandidateBudgetExceeded;
-                const bg_entry = try background_counts.getOrPut(term.term);
-                if (bg_entry.found_existing) {
-                    bg_entry.value_ptr.* = @intCast(term.doc_freq);
-                } else {
-                    bg_entry.key_ptr.* = try alloc.dupe(u8, term.term);
-                    bg_entry.value_ptr.* = @intCast(term.doc_freq);
-                }
+                const slot = try insertOwnedTerm(i64, alloc, &background_counts, term.term, 0);
+                slot.* = @intCast(term.doc_freq);
             }
         } else _ = snapshot orelse return error.UnsupportedAggregation;
     }
 
     var foreground_memberships: usize = 0;
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
         defer field.deinit();
@@ -7442,19 +7606,15 @@ fn computeSignificantTermsAggregation(
                 return error.QueryCandidateBudgetExceeded;
             if (foreground_memberships > max_significant_terms_memberships)
                 return error.QueryCandidateBudgetExceeded;
-            const count_entry = try foreground.getOrPut(term);
-            if (count_entry.found_existing) {
-                count_entry.value_ptr.* += 1;
-            } else {
-                count_entry.key_ptr.* = try alloc.dupe(u8, term);
-                count_entry.value_ptr.* = 1;
-            }
+            const slot = try insertOwnedTerm(i64, alloc, &foreground, term, 0);
+            slot.* += 1;
         }
     }
 
-    if (request.background_query) |background_query| {
+    if (background) |background_query| {
         if (distributed_background_stats == null) {
-            const snap = snapshot orelse return error.UnsupportedAggregation;
+            const single = [_]StatementText{.{ .snapshot = snapshot orelse return error.UnsupportedAggregation }};
+            const domains = if (ctx.statement_texts.len != 0) ctx.statement_texts else &single;
             const background_analyzer: ?*const analysis_mod.Analyzer = switch (background_query) {
                 .match => |match| if (text_lease) |*lease|
                     lease.analyzerForField(match.field) orelse return error.InvalidIndexConfig
@@ -7462,26 +7622,28 @@ fn computeSignificantTermsAggregation(
                     try aggregationAnalyzerForField(ctx, match.field),
                 else => null,
             };
-            var background_docs = try executeBackgroundQueryBitmap(
-                alloc,
-                snap,
-                background_query,
-                background_analyzer,
-            );
-            defer background_docs.deinit();
-            background_doc_count = @intCast(background_docs.cardinality());
+            // Consume one local bitmap at a time. Aggregate counts, never
+            // ordinal IDs, before computing a single global significance score.
+            background_doc_count = 0;
+            for (domains) |domain| {
+                try ctx.control.check();
+                const snap = domain.snapshot;
+                var background_docs = try domain.backgroundBitmap(alloc, background_query, background_analyzer, ctx.control);
+                defer background_docs.deinit();
+                background_doc_count += @intCast(background_docs.cardinality());
 
-            var foreground_it = foreground.keyIterator();
-            while (foreground_it.next()) |term_ptr| {
-                const term = term_ptr.*;
-                if ((foreground.get(term) orelse 0) < min_doc_count) continue;
-                const count = try snap.countFilterIntersection(alloc, .{ .term = .{
-                    .field = request.field,
-                    .term = term,
-                } }, &background_docs);
-                const bg_entry = try background_counts.getOrPut(term);
-                if (!bg_entry.found_existing) bg_entry.key_ptr.* = try alloc.dupe(u8, term);
-                bg_entry.value_ptr.* = @intCast(count);
+                var foreground_it = foreground.keyIterator();
+                while (foreground_it.next()) |term_ptr| {
+                    try ctx.control.check();
+                    const term = term_ptr.*;
+                    if ((foreground.get(term) orelse 0) < min_doc_count) continue;
+                    const count = try snap.countFilterIntersection(alloc, .{ .term = .{
+                        .field = request.field,
+                        .term = term,
+                    } }, &background_docs);
+                    const slot = try insertOwnedTerm(i64, alloc, &background_counts, term, 0);
+                    slot.* += @intCast(count);
+                }
             }
         }
     }
@@ -7497,20 +7659,27 @@ fn computeSignificantTermsAggregation(
 
     var it = foreground.iterator();
     while (it.next()) |entry| {
+        try ctx.control.check();
         const term = entry.key_ptr.*;
         const fg_count = entry.value_ptr.*;
         if (fg_count < min_doc_count) continue;
 
-        const bg_count: i64 = if (request.background_query != null)
-            background_counts.get(term) orelse 0
+        const bg_count: i64 = if (background != null)
+            background_counts.get(term) orelse (if (ctx.statement_background) return error.InvalidAggregation else 0)
         else blk: {
             var whole_bg_count: i64 = if (distributed_stats) |stats|
                 @intCast(stats.termDocFreq(term) orelse 0)
             else blk2: {
                 const snap = snapshot orelse return error.UnsupportedAggregation;
-                break :blk2 @intCast(try snap.termDocFreq(alloc, request.field, term));
+                // Dictionary frequencies used by BM25 include superseded
+                // postings until compaction. Bucket counts must use the same
+                // live documents as the denominator, even without a filter.
+                break :blk2 @intCast(try snap.countFilter(alloc, .{ .term = .{
+                    .field = request.field,
+                    .term = term,
+                } }));
             };
-            if (whole_bg_count == 0) whole_bg_count = fg_count;
+            if (distributed_stats != null and whole_bg_count == 0) whole_bg_count = fg_count;
             break :blk whole_bg_count;
         };
 
@@ -7550,6 +7719,7 @@ fn computeSignificantTermsAggregation(
         for (scored.items[0..limit]) |entry| try grouped.put(entry.key, .empty);
         var selected_memberships: usize = 0;
         for (hits) |hit| {
+            try ctx.control.check();
             const stored = hit.stored_data orelse continue;
             var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
             defer field.deinit();
@@ -7633,7 +7803,17 @@ pub fn significantTermsCandidateLimit(size: usize) !usize {
 }
 
 fn aggregationAnalyzerForField(ctx: Context, field: []const u8) !*const analysis_mod.Analyzer {
-    const cfg = ctx.text_analysis orelse return &analysis_mod.default_analyzer;
+    if (ctx.statement_texts.len == 0) return analyzerForConfig(ctx.text_analysis, field);
+    const first = try analyzerForConfig(ctx.statement_texts[0].analysis, field);
+    for (ctx.statement_texts[1..]) |domain| {
+        try ctx.control.check();
+        if (try analyzerForConfig(domain.analysis, field) != first) return error.InvalidIndexConfig;
+    }
+    return first;
+}
+
+fn analyzerForConfig(config: ?*const introducer_mod.TextAnalysisConfig, field: []const u8) !*const analysis_mod.Analyzer {
+    const cfg = config orelse return &analysis_mod.default_analyzer;
     var analyzer_name: ?[]const u8 = null;
     for (cfg.field_analyzers) |item| {
         if (!std.mem.eql(u8, item.field_name, field)) continue;
@@ -7712,6 +7892,7 @@ fn computeHistogramAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         var field = try storedFieldValue(alloc, stored, request.field) orelse continue;
         defer field.deinit();
@@ -7748,11 +7929,13 @@ fn computeHistogramAggregation(
     defer if (keys.len > 0) alloc.free(keys);
 
     var buckets = try alloc.alloc(SearchAggregationBucket, keys.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets[0..keys.len]) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (keys, 0..) |bucket_index, i| {
+        try ctx.control.check();
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
             if (grouped.get(bucket_index)) |list| {
@@ -7764,11 +7947,13 @@ fn computeHistogramAggregation(
             }
             break :blk try alloc.alloc(SearchAggregationResult, 0);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[i] = .{
             .key_json = try std.fmt.allocPrint(alloc, "{d}", .{@as(f64, @floatFromInt(bucket_index)) * request.interval}),
             .count = bucket_counts.get(bucket_index) orelse 0,
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -7799,6 +7984,7 @@ fn computeDateHistogramAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
         const value = try extractTimestampFieldFromStoredJson(alloc, stored, request.field);
         if (value) |ns| {
@@ -7834,7 +8020,7 @@ fn computeDateHistogramAggregation(
     var buckets = try alloc.alloc(SearchAggregationBucket, keys.len);
     var filled: usize = 0;
     errdefer {
-        for (buckets[0..filled]) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (keys, 0..) |key, idx| {
@@ -7877,17 +8063,20 @@ fn computeRangeAggregation(
 
     if (has_numeric) {
         var buckets = try alloc.alloc(SearchAggregationBucket, request.ranges.len);
+        var filled: usize = 0;
         errdefer {
-            for (buckets) |*bucket| bucket.deinit(alloc);
+            for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
             alloc.free(buckets);
         }
         for (request.ranges, 0..) |range_spec, idx| {
+            try ctx.control.check();
             var count: i64 = 0;
             var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
             defer matched.deinit(alloc);
             for (hits) |hit| {
+                try ctx.control.check();
                 const stored = hit.stored_data orelse continue;
-                const value = extractNumericFieldFromStoredJson(alloc, stored, request.field) catch null;
+                const value = try extractNumericFieldFromStoredJson(alloc, stored, request.field);
                 if (value) |numeric| {
                     if (matchesNumericRangeValue(numeric, range_spec)) {
                         count += 1;
@@ -7900,11 +8089,13 @@ fn computeRangeAggregation(
                 .hits = matched.items,
                 .total_hits = @intCast(matched.items.len),
             }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+            errdefer deinitResults(alloc, nested);
             buckets[idx] = .{
                 .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
                 .count = count,
                 .aggregations = nested,
             };
+            filled += 1;
         }
         try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
         return .{
@@ -7917,19 +8108,22 @@ fn computeRangeAggregation(
 
     if (has_date) {
         var buckets = try alloc.alloc(SearchAggregationBucket, request.date_ranges.len);
+        var filled: usize = 0;
         errdefer {
-            for (buckets) |*bucket| bucket.deinit(alloc);
+            for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
             alloc.free(buckets);
         }
         for (request.date_ranges, 0..) |range_spec, idx| {
+            try ctx.control.check();
             var count: i64 = 0;
             var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
             defer matched.deinit(alloc);
             const start_ns = if (range_spec.start) |start| try parseRfc3339ToSignedNs(start) else null;
             const end_ns = if (range_spec.end) |end| try parseRfc3339ToSignedNs(end) else null;
             for (hits) |hit| {
+                try ctx.control.check();
                 const stored = hit.stored_data orelse continue;
-                const value = extractTimestampFieldFromStoredJson(alloc, stored, request.field) catch null;
+                const value = try extractTimestampFieldFromStoredJson(alloc, stored, request.field);
                 if (value) |timestamp| {
                     if (matchesDateRangeValue(timestamp, start_ns, end_ns)) {
                         count += 1;
@@ -7942,11 +8136,13 @@ fn computeRangeAggregation(
                 .hits = matched.items,
                 .total_hits = @intCast(matched.items.len),
             }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+            errdefer deinitResults(alloc, nested);
             buckets[idx] = .{
                 .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
                 .count = count,
                 .aggregations = nested,
             };
+            filled += 1;
         }
         try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
         return .{
@@ -7960,6 +8156,7 @@ fn computeRangeAggregation(
     var bands = try alloc.alloc(search_agg_mod.GeoDistanceRange, request.distance_ranges.len);
     defer alloc.free(bands);
     for (request.distance_ranges, 0..) |range_spec, idx| {
+        try ctx.control.check();
         bands[idx] = .{
             .from = if (range_spec.from) |from| try distanceToMeters(from, request.distance_unit) else null,
             .to = if (range_spec.to) |to| try distanceToMeters(to, request.distance_unit) else null,
@@ -7973,26 +8170,30 @@ fn computeRangeAggregation(
     defer agg.deinit();
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
-        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+        const point = try extractGeoPointFieldFromStoredJson(alloc, stored, request.field);
         if (point) |geo_point| {
             agg.collect(geo_point);
         }
     }
 
     var buckets = try alloc.alloc(SearchAggregationBucket, request.distance_ranges.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (request.distance_ranges, 0..) |range_spec, idx| {
+        try ctx.control.check();
         var matched = std.ArrayListUnmanaged(types.SearchHit).empty;
         defer matched.deinit(alloc);
         const from_meters = if (range_spec.from) |from| try distanceToMeters(from, request.distance_unit) else null;
         const to_meters = if (range_spec.to) |to| try distanceToMeters(to, request.distance_unit) else null;
         for (hits) |hit| {
+            try ctx.control.check();
             const stored = hit.stored_data orelse continue;
-            const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+            const point = try extractGeoPointFieldFromStoredJson(alloc, stored, request.field);
             if (point) |geo_point| {
                 const dist = geo_mod.haversineDistance(.{ .lat = request.center_lat, .lon = request.center_lon }, geo_point);
                 if (matchesGeoDistanceValue(dist, from_meters, to_meters)) try matched.append(alloc, hit);
@@ -8003,11 +8204,13 @@ fn computeRangeAggregation(
             .hits = matched.items,
             .total_hits = @intCast(matched.items.len),
         }, ctx, false) else try alloc.alloc(SearchAggregationResult, 0);
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{range_spec.name}),
             .count = @intCast(agg.bands[idx].count),
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -8024,7 +8227,7 @@ fn computeGeohashGridAggregation(
     hits: []const types.SearchHit,
     ctx: Context,
 ) anyerror!SearchAggregationResult {
-    if (request.field.len == 0 or request.geohash_precision == 0) return error.InvalidAggregation;
+    if (request.field.len == 0 or request.geohash_precision == 0 or request.geohash_precision > 12) return error.InvalidAggregation;
     const child_aggs = try splitAggregationRequests(alloc, request.aggregations);
     defer child_aggs.deinit(alloc);
 
@@ -8041,14 +8244,16 @@ fn computeGeohashGridAggregation(
     }
 
     for (hits) |hit| {
+        try ctx.control.check();
         const stored = hit.stored_data orelse continue;
-        const point = extractGeoPointFieldFromStoredJson(alloc, stored, request.field) catch null;
+        const point = try extractGeoPointFieldFromStoredJson(alloc, stored, request.field);
         if (point) |geo_point| {
             try agg.collect(geo_point);
             const hash = geo_mod.encode(geo_point, request.geohash_precision);
             const key = hash[0..request.geohash_precision];
             const gop = try grouped.getOrPut(key);
             if (!gop.found_existing) {
+                errdefer _ = grouped.remove(key);
                 gop.key_ptr.* = try alloc.dupe(u8, key);
                 gop.value_ptr.* = .empty;
             }
@@ -8061,11 +8266,13 @@ fn computeGeohashGridAggregation(
     defer alloc.free(entries);
 
     var buckets = try alloc.alloc(SearchAggregationBucket, entries.len);
+    var filled: usize = 0;
     errdefer {
-        for (buckets) |*bucket| bucket.deinit(alloc);
+        for (buckets[0..@min(filled, buckets.len)]) |*bucket| bucket.deinit(alloc);
         alloc.free(buckets);
     }
     for (entries, 0..) |entry, idx| {
+        try ctx.control.check();
         const nested = blk: {
             if (child_aggs.primary.len == 0) break :blk try alloc.alloc(SearchAggregationResult, 0);
             const grouped_hits = grouped.get(entry.geohash) orelse break :blk try alloc.alloc(SearchAggregationResult, 0);
@@ -8075,11 +8282,13 @@ fn computeGeohashGridAggregation(
                 .total_hits = @intCast(grouped_hits.items.len),
             }, ctx, false);
         };
+        errdefer deinitResults(alloc, nested);
         buckets[idx] = .{
             .key_json = try std.fmt.allocPrint(alloc, "\"{s}\"", .{entry.geohash}),
             .count = @intCast(entry.count),
             .aggregations = nested,
         };
+        filled += 1;
     }
     try applyPipelineAggregations(alloc, child_aggs.pipeline, &buckets);
     return .{
@@ -8641,14 +8850,33 @@ fn collectSignificantTermsFromValue(
             for (tokens) |tok| {
                 if (!seen_terms.contains(tok.term) and seen_terms.count() >= candidate_limit)
                     return error.QueryCandidateBudgetExceeded;
-                const entry = try seen_terms.getOrPut(tok.term);
-                if (entry.found_existing) continue;
-                entry.key_ptr.* = try alloc.dupe(u8, tok.term);
-                entry.value_ptr.* = {};
+                _ = try insertOwnedTerm(void, alloc, seen_terms, tok.term, {});
             }
         },
         else => {},
     }
+}
+
+test "published text query pins owned term allocation and candidate limits" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var counts = std.StringHashMap(i64).init(a);
+            defer {
+                var keys = counts.keyIterator();
+                while (keys.next()) |key| a.free(key.*);
+                counts.deinit();
+            }
+            const count = try insertOwnedTerm(i64, a, &counts, "one", 3);
+            try std.testing.expectEqual(count, try insertOwnedTerm(i64, a, &counts, "one", 9));
+            try std.testing.expectEqual(@as(i64, 3), count.*);
+            var hits = [_]types.SearchHit{.{ .id = @constCast("a"), .stored_data = @constCast("{\"v\":1}") }};
+            const results = try reduceStatementRows(a, &.{.{ .name = "metric", .type = "sum", .field = "v" }}, .{ .alloc = a, .hits = &hits, .total_hits = 1 }, .{});
+            defer deinitResults(a, results);
+            try std.testing.expect(results[0].owns_labels);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, significantTermsCandidateLimit(max_significant_terms_candidates + 1));
 }
 
 fn matchesNumericRangeValue(value: f64, range_spec: NumericRangeRequest) bool {
@@ -8928,6 +9156,74 @@ test "significant_terms uses the configured field analyzer for foreground and ba
     try std.testing.expectEqualStrings("New \"York", parsed_key.value.string);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[0].bg_count.?);
     try std.testing.expectEqual(@as(i64, 1), aggregations[0].buckets[1].bg_count.?);
+}
+
+test "nested statement histogram and grouped reductions unwind allocation failures" {
+    const Fixture = struct {
+        const hits = [_]types.SearchHit{
+            .{ .id = @constCast("a"), .stored_data = @constCast("{\"n\":1,\"s\":\"alpha\",\"p\":{\"lat\":40,\"lon\":10}}") },
+            .{ .id = @constCast("b"), .stored_data = @constCast("{\"n\":2,\"s\":\"beta\",\"p\":{\"lat\":-20,\"lon\":30}}") },
+        };
+        fn run(a: Allocator, req: SearchAggregationRequest) !void {
+            var result = if (std.mem.eql(u8, req.type, "terms"))
+                try computeTermsAggregation(a, req, &hits, .{})
+            else if (std.mem.eql(u8, req.type, "range"))
+                try computeRangeAggregation(a, req, &hits, .{})
+            else if (std.mem.eql(u8, req.type, "histogram"))
+                try computeHistogramAggregation(a, req, &hits, .{})
+            else
+                try computeGeohashGridAggregation(a, req, &hits, .{});
+            defer result.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), result.buckets.len);
+        }
+    };
+    try std.testing.expectError(error.InvalidAggregation, computeGeohashGridAggregation(std.testing.allocator, .{ .name = "cells", .type = "geohash_grid", .field = "p", .geohash_precision = 13 }, &Fixture.hits, .{}));
+    for ([_]SearchAggregationRequest{
+        .{ .name = "numbers", .type = "histogram", .field = "n", .interval = 1 },
+        .{ .name = "terms", .type = "terms", .field = "s" },
+        .{ .name = "pairs", .type = "terms", .field = "s", .fields = &.{ "s", "n" } },
+        .{ .name = "ranges", .type = "range", .field = "n", .ranges = &.{ .{ .name = "low", .end = 2 }, .{ .name = "high", .start = 2 } } },
+        .{ .name = "cells", .type = "geohash_grid", .field = "p", .geohash_precision = 3 },
+    }) |parent| {
+        var request = parent;
+        request.aggregations = &.{.{ .name = "labels", .type = "terms", .field = "s" }};
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{request});
+    }
+}
+
+test "nested statement histogram unwinds after partial child reduction" {
+    const a = std.testing.allocator;
+    var hits: [258]types.SearchHit = undefined;
+    var rows: [hits.len][64]u8 = undefined;
+    for (&hits, &rows, 0..) |*hit, *row, i| {
+        hit.* = .{ .id = @constCast("doc"), .stored_data = try std.fmt.bufPrint(row, "{{\"n\":{d},\"body\":\"term{d}\"}}", .{ @intFromBool(i != 0), i }) };
+    }
+    const request: SearchAggregationRequest = .{ .name = "numbers", .type = "histogram", .field = "n", .interval = 1, .aggregations = &.{.{ .name = "sig", .type = "significant_terms", .field = "body", .size = 10 }} };
+    var ctx: Context = .{ .distributed_text_stats = &.{.{ .field = "body", .global_doc_count = hits.len, .global_total_field_len = 0, .term_doc_freqs = &.{} }} };
+    try std.testing.expectError(error.QueryCandidateBudgetExceeded, computeHistogramAggregation(a, request, &hits, ctx));
+    const Counter = struct {
+        left: usize,
+        fn cancelled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.left == 0) return true;
+            self.left -= 1;
+            return false;
+        }
+    };
+    var canceled: usize = 0;
+    for (0..64) |stop| {
+        var counter = Counter{ .left = stop };
+        ctx.control = .{ .cancellation = .{ .ptr = &counter, .is_cancelled_fn = Counter.cancelled } };
+        var result = computeHistogramAggregation(a, request, hits[0..2], ctx) catch |err| {
+            try std.testing.expectEqual(error.Canceled, err);
+            canceled += 1;
+            continue;
+        };
+        defer result.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), result.buckets.len);
+        break;
+    }
+    try std.testing.expect(canceled >= 4 and canceled < 64);
 }
 
 test "significant_terms rejects candidate growth at the admission boundary" {
@@ -15986,6 +16282,7 @@ fn appendTermAggregationValues(
             if (count_entry.found_existing) {
                 count_entry.value_ptr.* += 1;
             } else {
+                errdefer _ = counts.remove(key);
                 count_entry.key_ptr.* = try alloc.dupe(u8, key);
                 count_entry.value_ptr.* = 1;
             }
@@ -16042,6 +16339,7 @@ fn appendCompositeTermAggregationValuesAt(
         if (count_entry.found_existing) {
             count_entry.value_ptr.* += 1;
         } else {
+            errdefer _ = counts.remove(key);
             count_entry.key_ptr.* = try alloc.dupe(u8, key);
             count_entry.value_ptr.* = 1;
         }
@@ -16335,18 +16633,7 @@ fn wholeStoredFieldValue(alloc: Allocator, stored: []const u8, field_path: []con
     return .{ .parsed = parsed, .value = value };
 }
 
-fn extractValueAtPath(root: std.json.Value, field_path: []const u8) ?std.json.Value {
-    if (root != .object and std.mem.eql(u8, field_path, "body")) return root;
-    var current = root;
-    var parts = std.mem.splitScalar(u8, field_path, '.');
-    while (parts.next()) |part| {
-        switch (current) {
-            .object => |obj| current = obj.get(part) orelse return null,
-            else => return null,
-        }
-    }
-    return current;
-}
+const extractValueAtPath = contract.extractValueAtPath;
 
 test "time series fixed buckets preserve offsets origin empty metrics and bounds" {
     const alloc = std.testing.allocator;
@@ -16820,7 +17107,10 @@ fn computeTemporalMaterializedAggregation(a: Allocator, index: *algebraic_mod.in
     // The bounded scanner enforces configured and request-wide limits in one pass.
     var local_scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     const scan_budget = ctx.temporal_scan_budget orelse &local_scan_budget;
-    const materialized = (index.scanMaterializedExpressionRowsBounded(store, names, scan_budget) catch |err| switch (err) {
+    const materialized = ((if (ctx.statement_txn) |txn|
+        index.scanMaterializedExpressionRowsBudgetedTxn(txn, names, scan_budget)
+    else
+        index.scanMaterializedExpressionRowsBounded(store, names, scan_budget)) catch |err| switch (err) {
         error.QueryCandidateBudgetExceeded => return null,
         else => return err,
     }) orelse return null;
@@ -16864,6 +17154,12 @@ pub fn tryTemporalMaterializedAggregations(a: Allocator, requests: []const Searc
     };
     var budget = contract.HistogramOutputBudget{};
     var controlled = ctx;
+    var local_txn: ?docstore_mod.DocStore.Txn = null;
+    defer if (local_txn) |*txn| txn.abort();
+    if (controlled.statement_txn == null) {
+        local_txn = try store.beginReadTxn();
+        controlled.statement_txn = &local_txn.?;
+    }
     controlled.histogram_output_budget = &budget;
     var scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     if (controlled.temporal_scan_budget == null) controlled.temporal_scan_budget = &scan_budget;
@@ -17026,6 +17322,21 @@ test "time series grouped materializations merge globally and reduce extra dimen
     legacy_pipeline.min_doc_count = 0;
     legacy_pipeline.aggregations = &legacy_pipeline_children;
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), LegacyAllocation.run, .{ &left, &left_store, legacy_pipeline });
+    {
+        // A commit between the local fold and owner export must not move
+        // either operation beyond the caller's existing statement.
+        var txn = try left_store.beginReadTxn();
+        defer txn.abort();
+        try left.applyBatch(&left_store, .{ .documents = &.{
+            .{ .key = "new_axis", .action = .upsert, .cleaned_value = "{\"device\":\"s4\",\"region\":\"west\",\"ts\":\"2026-11-06T12:01:00Z\",\"v\":70}" },
+        } });
+        const pinned = (try temporalPartialsAlloc(a, &left, &left_store, request, &constraints, .{ .statement_txn = &txn })) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(pinned));
+        const current = (try temporalPartialsAlloc(a, &left, &left_store, request, &constraints, .{})) orelse return error.MissingTemporalResult;
+        defer algebraic_mod.distributed.freePartials(a, @constCast(current));
+        try std.testing.expectEqual(lp.len, pinned.len);
+        try std.testing.expectEqual(lp.len + 3, current.len);
+    }
     const limited_config = try std.fmt.allocPrint(a, "{{\"max_result_buckets\":1,{s}", .{config[1..]});
     defer a.free(limited_config);
     var limited = try algebraic_mod.index.Index.open(a, "limited", limited_config);
@@ -17047,7 +17358,10 @@ pub fn temporalPartialsAlloc(a: Allocator, index: *algebraic_mod.index.Index, st
     // The bounded scanner enforces configured and request-wide limits in one pass.
     var local_scan_budget = algebraic_mod.index.TemporalScanBudget{ .control = ctx.control };
     const scan_budget = ctx.temporal_scan_budget orelse &local_scan_budget;
-    const rows = (index.scanMaterializedExpressionRowsBounded(store, names, scan_budget) catch |err| switch (err) {
+    const rows = ((if (ctx.statement_txn) |txn|
+        index.scanMaterializedExpressionRowsBudgetedTxn(txn, names, scan_budget)
+    else
+        index.scanMaterializedExpressionRowsBounded(store, names, scan_budget)) catch |err| switch (err) {
         error.QueryCandidateBudgetExceeded => return null,
         else => return err,
     }) orelse return null;

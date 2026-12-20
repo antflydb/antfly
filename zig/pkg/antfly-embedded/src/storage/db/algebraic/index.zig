@@ -12588,7 +12588,9 @@ pub const Index = struct {
         if (scanned >= (self.config().max_planner_scan_rows orelse std.math.maxInt(usize)) or width > budget.remaining_cells) return error.QueryCandidateBudgetExceeded;
     }
 
-    fn scanMaterializedExpressionRowsBudgetedTxn(self: *Index, txn: anytype, materializations: []const []const u8, budget: ?*TemporalScanBudget) !?[]MaterializedExpressionRowEntry {
+    /// Borrow the statement transaction. Every expression and namespace
+    /// must be observed through the same cursor visibility boundary.
+    pub fn scanMaterializedExpressionRowsBudgetedTxn(self: *Index, txn: anytype, materializations: []const []const u8, budget: ?*TemporalScanBudget) !?[]MaterializedExpressionRowEntry {
         if (materializations.len == 0) return null;
         if (budget) |limit| try limit.control.check();
         const first_mat_idx = self.materializationIndex(materializations[0]) orelse return null;

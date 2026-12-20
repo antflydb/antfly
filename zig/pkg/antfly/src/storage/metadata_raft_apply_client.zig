@@ -84,6 +84,7 @@ const ListenerRegistration = struct {
 };
 
 pub const RaftApplyStore = struct {
+    frontier_admission: physical_metadata.FrontierAdmission = .{},
     alloc: std.mem.Allocator,
     handle: ?*anyopaque,
     listeners: std.ArrayListUnmanaged(*ListenerRegistration) = .empty,
@@ -126,8 +127,14 @@ pub const RaftApplyStore = struct {
         self.* = undefined;
     }
 
+    fn bindMetadataAdmission(ptr: *anyopaque, group: u64) !@import("raft_engine").core.ProposalAdmission {
+        const self: *RaftApplyStore = @ptrCast(@alignCast(ptr));
+        return self.frontier_admission.bind(self, group);
+    }
+
     pub fn snapshotBuilder(self: *RaftApplyStore) raft_state_machine.SnapshotBuilder {
         return .{ .ptr = self, .vtable = &.{
+            .proposal_admission = bindMetadataAdmission,
             .build_snapshot = buildSnapshot,
             .prepare_snapshot = prepareSnapshot,
             .install_snapshot = installSnapshot,
@@ -143,6 +150,7 @@ pub const RaftApplyStore = struct {
             .commit_index = batch.commit_index,
             .entries = .fromSlice(batch.entries_bytes),
         }));
+        self.frontier_admission.afterApply(self, batch.group_id, batch.commit_index, batch.entries_bytes);
     }
 
     pub fn enrollQuePaxaGroup(self: *RaftApplyStore, group: u64) !void {
@@ -155,6 +163,7 @@ pub const RaftApplyStore = struct {
             .commit_index = index,
             .entries = .fromSlice(entries),
         }, &prior, &next));
+        self.frontier_admission.afterApply(self, group, index, entries);
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
@@ -177,6 +186,7 @@ pub const RaftApplyStore = struct {
             .commit_index = index,
             .snapshot = .fromSlice(bytes),
         }, if (prior) |*p| p else null, &next));
+        self.frontier_admission.afterApply(self, group, 0, null);
     }
 
     fn installSnapshot(
@@ -192,6 +202,7 @@ pub const RaftApplyStore = struct {
             .commit_index = commit_index,
             .snapshot = .fromSlice(snapshot),
         }));
+        self.frontier_admission.afterApply(self, group_id, 0, null);
     }
 
     const PreparedSnapshot = struct {
@@ -360,6 +371,7 @@ pub const RaftApplyStore = struct {
         return self.projection(u64, .{ .kind = .resolve_table_create_identity, .group_id = group_id, .arg0 = initial });
     }
     pub fn applyStandaloneCommand(self: *RaftApplyStore, group_id: u64, command: physical_metadata.TransitionCommand) !void {
+        defer if (command == .publish_statement_frontier or command == .prepare_statement_timeline or command == .activate_statement_timeline) self.frontier_admission.afterApply(self, group_id, 0, null);
         const encoded = try physical_metadata.encodeTransitionCommand(self.alloc, command);
         defer self.alloc.free(encoded);
         _ = try self.projection(bool, .{ .kind = .standalone_command, .group_id = group_id, .key = .fromSlice(encoded) });
@@ -406,6 +418,138 @@ pub const RaftApplyStore = struct {
     }
 
     pub fn ownerReadiness(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: @import("../metadata/api.zig").OwnerReadinessRequest, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !@import("../metadata/api.zig").OwnerReadiness {
+        return self.controlledProjection(@import("../metadata/api.zig").OwnerReadiness, alloc, group_id, .{ .owner_readiness = request }, budget);
+    }
+
+    const StatementBase = @import("../metadata/storage/statement_frontier.zig").Base;
+    const ProjectionBudget = @import("antfly_local_sources").api_routing_budget.RoutingBudget;
+
+    pub fn statementProtocol(self: *RaftApplyStore, group: u64, budget: ProjectionBudget) !contract.StatementProtocolObservation {
+        return self.controlledProjection(contract.StatementProtocolObservation, self.alloc, group, .statement_protocol, budget);
+    }
+
+    pub fn statementBase(self: *RaftApplyStore, group: u64, incarnation: [32]u8, table: u64, ids: []const u64, ranges: []StatementBase.Range, budget: ProjectionBudget) !?StatementBase {
+        if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        var base = try self.controlledProjection(?StatementBase, arena.allocator(), group, .{ .statement_base = .{ .incarnation = incarnation, .table = table, .ids = ids } }, budget) orelse return null;
+        if (base.ranges.len != ids.len) return error.StorageKernelFailure;
+        for (ids, base.ranges) |id, entry| if (id != entry.group) return error.StorageKernelFailure;
+        @memcpy(ranges, base.ranges);
+        base.ranges = ranges;
+        return base;
+    }
+
+    pub fn requireStatementActivation(self: *RaftApplyStore, group: u64, intent: @import("../metadata/storage/statement_activation.zig").Intent, budget: ProjectionBudget) !void {
+        const receipt = @import("../metadata/storage/statement_activation.zig").Receipt.from(intent).encode();
+        if (!try self.controlledProjection(bool, self.alloc, group, .{ .statement_activation_matches = .{ .table = intent.table, .receipt = receipt } }, budget))
+            return error.InvalidTableTransitionFence;
+    }
+
+    pub const ActivationScan = contract.ActivationScan;
+
+    pub fn nextActivationCandidate(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, prefix: ?[]const u8, scan: *ActivationScan, budget: ProjectionBudget) !?contract.ActivationCandidate {
+        const page = try self.controlledProjection(contract.ActivationScanPage, a, group, .{ .statement_activation_page = .{ .prefix = prefix, .scan = scan.* } }, budget);
+        try page.scan.validate();
+        if (page.found) {
+            const candidate = try page.scan.candidate();
+            if (prefix) |filter| {
+                if (page.scan.database.id != system_catalog.default_database_id or page.scan.namespace.id != system_catalog.default_namespace_id or
+                    !std.mem.startsWith(u8, candidate.target.table, filter)) return error.StorageKernelFailure;
+            }
+        }
+        scan.* = page.scan;
+        return if (page.found) try scan.candidate() else null;
+    }
+
+    pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
+        return self.statementPage(group, after, .{ .statement_pending_page = after.* }, budget);
+    }
+
+    pub fn nextDecidedStatementSplit(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
+        return self.statementPage(group, after, .{ .statement_split_page = after.* }, budget);
+    }
+
+    const StatementSplit = @import("../metadata/storage/statement_activation.zig").Split;
+
+    pub fn statementSplitBase(self: *RaftApplyStore, group: u64, table: u64, ids: []const u64, ranges: []StatementBase.Range, budget: ProjectionBudget) !?contract.StatementSplitBase {
+        if (ids.len == 0 or ids.len > 4096 or ids.len != ranges.len) return null;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const input = contract.CatalogProjectionRequest{ .statement_split_base = .{ .table = table, .ids = ids } };
+        var base = try self.controlledProjection(?contract.StatementSplitBase, arena.allocator(), group, input, budget) orelse return null;
+        if (base.ranges.len != ids.len) return error.StorageKernelFailure;
+        for (ids, base.ranges) |id, item| if (item.group != id or item.previous != null) return error.StorageKernelFailure;
+        const activation = @import("../metadata/storage/statement_activation.zig");
+        const receipt = try activation.Receipt.read(&base.receipt) orelse return error.StorageKernelFailure;
+        if (receipt.table != table or !std.meta.eql(receipt.digest, activation.Intent.cutDigest(receipt.incarnation, receipt.definition, group, table, receipt.generation, receipt.baseline, base.ranges))) return error.StorageKernelFailure;
+        @memcpy(ranges, base.ranges);
+        base.ranges = ranges;
+        return base;
+    }
+
+    pub fn pendingStatementFreeze(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_freeze = table }, budget);
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        const bytes = response.slice();
+        if (bytes.len > 4 * 1024 * 1024 or !std.mem.startsWith(u8, bytes, "SSF1")) return error.StorageKernelFailure;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    pub fn decidedStatementSplit(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_decision = table }, budget);
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        const bytes = response.slice();
+        if (bytes.len > 4 * 1024 * 1024 or !std.mem.startsWith(u8, bytes, "SSD1")) return error.StorageKernelFailure;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    pub fn statementSplitDelivery(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, receiver: u64, expected: [32]u8, budget: ProjectionBudget) !StatementSplit.Delivery {
+        var response = try self.controlledProjection(abi.OwnedBytes, self.alloc, group, .{ .statement_split_delivery = .{ .table = table, .receiver = receiver, .expected = expected } }, budget);
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const bytes = response.slice();
+        if (bytes.len < 36 or bytes.len > 32 + 4 * 1024 * 1024 or !std.mem.startsWith(u8, bytes[32..], "SSD1")) return error.StorageKernelFailure;
+        if (!std.meta.eql(StatementSplit.Publication.identity(bytes[32..]), expected)) return error.InvalidTableTransitionFence;
+        try budget.checkpoint();
+        return .{ .parent_key = bytes[0..32].*, .decision = try alloc.dupe(u8, bytes[32..]) };
+    }
+
+    pub fn statementSplitBasis(self: *RaftApplyStore, group: u64, table: u64, budget: ProjectionBudget) !?contract.SplitBasis {
+        return self.controlledProjection(?contract.SplitBasis, self.alloc, group, .{ .statement_split_basis = table }, budget);
+    }
+
+    pub fn statementSplitMatches(self: *RaftApplyStore, group: u64, expected: contract.StatementSplitStepCheck, budget: ProjectionBudget) !bool {
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_split_matches = expected }, budget);
+    }
+
+    pub fn statementSplitPublished(self: *RaftApplyStore, group: u64, table: u64, decision: [32]u8, budget: ProjectionBudget) !bool {
+        return self.controlledProjection(bool, self.alloc, group, .{ .statement_split_published = .{ .table = table, .decision = decision } }, budget);
+    }
+
+    fn statementPage(self: *RaftApplyStore, group: u64, after: *u64, request: contract.CatalogProjectionRequest, budget: ProjectionBudget) !?u64 {
+        const page = try self.controlledProjection(contract.PendingStatementPage, self.alloc, group, request, budget);
+        if (page.table) |table| if (table == 0 or table != page.after) return error.StorageKernelFailure;
+        after.* = page.after;
+        return page.table;
+    }
+
+    pub fn getStatementPreparationWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const bytes = try self.controlledProjection(?[]u8, arena.allocator(), group, .{ .statement_preparation = table }, budget) orelse return null;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    pub fn getStatementFrontierWithBudget(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64, budget: ProjectionBudget) !?[]u8 {
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const bytes = try self.controlledProjection(?[]u8, arena.allocator(), group, .{ .statement_frontier = table }, budget) orelse return null;
+        return try alloc.dupe(u8, bytes);
+    }
+
+    fn controlledProjection(self: *RaftApplyStore, comptime T: type, alloc: std.mem.Allocator, group_id: u64, request: contract.CatalogProjectionRequest, budget: ProjectionBudget) !T {
         try budget.checkpoint();
         const deadline = (@import("antfly_local_sources").api_routing_budget.RoutingBudget{}).deadlineFrom(budget);
         const Callback = struct {
@@ -414,14 +558,22 @@ pub const RaftApplyStore = struct {
                 return @intFromBool(token.isCancelled());
             }
         };
-        const bytes = try std.json.Stringify.valueAlloc(alloc, contract.CatalogProjectionRequest{ .owner_readiness = request }, .{});
+        const bytes = try std.json.Stringify.valueAlloc(alloc, request, .{});
         defer alloc.free(bytes);
-        const result = try self.projectionWithAllocator(@import("../metadata/api.zig").OwnerReadiness, alloc, .{
+        const input = abi.MetadataProjectionRequest{
             .kind = .system_catalog,
             .group_id = group_id,
             .key = .fromSlice(bytes),
             .control = .{ .execution_deadline_ns = deadline orelse 0, .has_execution_deadline = @intFromBool(deadline != null), .cancellation_ctx = @ptrCast(@constCast(&budget.cancellation)), .cancellation_fn = Callback.cancelled },
-        });
+        };
+        if (T == abi.OwnedBytes) {
+            var raw: abi.OwnedBytes = .{};
+            try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &input, &raw));
+            errdefer abi.antfly_storage_owner_buffer_destroy(&raw);
+            try budget.checkpoint();
+            return raw;
+        }
+        const result = try self.projectionWithAllocator(T, alloc, input);
         try budget.checkpoint();
         return result;
     }
@@ -1661,6 +1813,18 @@ pub const RaftApplyStore = struct {
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         return alloc.dupe(u8, response.slice());
     }
+    pub fn hasStatementFrontier(self: *RaftApplyStore, group: u64, table: u64) !bool {
+        return self.projectionWithAllocator(bool, self.alloc, .{ .kind = .has_statement_frontier, .group_id = group, .arg0 = table });
+    }
+
+    pub fn getStatementFrontier(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, table: u64) !?[]u8 {
+        var response: abi.OwnedBytes = .{};
+        try statusToError(abi.antfly_metadata_apply_store_projection(self.handle, &.{ .kind = .statement_frontier, .group_id = group, .arg0 = table }, &response));
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        return try alloc.dupe(u8, response.slice());
+    }
+
     pub fn resolverProjectionValid(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, table: metadata.TableRecord) !bool {
         const bytes = try std.json.Stringify.valueAlloc(alloc, table, .{});
         defer alloc.free(bytes);

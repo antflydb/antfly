@@ -140,7 +140,14 @@ pub fn errorStatus(err: anyerror) u16 {
 }
 
 pub const Request = struct {
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open },
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background, ranked_fence, ranked_bind_scope, ranked_graph_keys },
+    ranked_scope: ?owner_mod.Owner.RankedScope = null,
+    ranked_graph_keys: ?[]const []const u8 = null,
+    ranked_body: ?[]const u8 = null,
+    ranked_capture: ?registry.Token = null,
+    ranked_component: ?usize = null,
+    temporal_shards: ?[]const u8 = null,
+    ranked_lists: ?[]const @FieldType(types.SearchRequest, "distributed_text_stats") = null,
     schema_version: u32,
     frozen: ?reads.FrozenBinding = null,
     graph_indexes: []const []const u8 = &.{},
@@ -194,7 +201,7 @@ pub const Request = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            const omit = ((comptime std.mem.eql(u8, field, "frozen")) and self.frozen == null) or (comptime std.mem.eql(u8, field, "graph_indexes")) and self.graph_indexes.len == 0 or
+            const omit = (comptime std.mem.startsWith(u8, field, "ranked_")) and @field(self, field) == null or ((comptime std.mem.eql(u8, field, "frozen")) and self.frozen == null) or (comptime std.mem.eql(u8, field, "graph_indexes")) and self.graph_indexes.len == 0 or
                 (comptime std.mem.eql(u8, field, "graph")) and self.graph == null or
                 (comptime std.mem.eql(u8, field, "graph_page_request")) and self.graph_page_request == null or
                 (comptime std.mem.eql(u8, field, "required_sql_indexes")) and self.required_sql_indexes.len == 0;
@@ -211,7 +218,60 @@ pub const Request = struct {
 
 const native_page = @import("retained_read_page.zig");
 
+// ranked_prepare has no page sequence. Its sequence slot carries a
+// capability mask so a strict legacy JSON decoder can still parse the
+// reply. Legacy owners send zero. Never probe an unadvertised operation
+// on a retained token, since a protocol error invalidates that pin.
+pub const ranked_placement_capability: u64 = 1;
+pub const ranked_background_capability: u64 = 2;
+pub const ranked_window_capability: u64 = 4;
+// Echo this bit only for a preparation that reserved a one-shot bind.
+pub const ranked_scope_capability: u64 = 8;
+pub const ranked_graph_keys_capability: u64 = 16;
+pub const GraphDecisions = struct {
+    token: registry.Token,
+    allowed: []const bool,
+};
+
+fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevision, capabilities: u64) ![]u8 {
+    // A migrated owner cannot let an older coordinator certify this pin
+    // using only its physical revision, even when every replica is current.
+    if (revision.visibility_window != null and capabilities & ranked_window_capability == 0)
+        return error.RetainedReadScopeChanged;
+    return encode(alloc, .{ .ranked_revision = revision });
+}
+
+test "retained read client search cohort negotiates logical intervals with strict legacy peers" {
+    const a = std.testing.allocator;
+    const clock = @import("antfly_local_sources").storage_statement_read_fence.timeline;
+    const rev = owner_mod.Owner.RankedRevision{
+        .schema_version = 3,
+        .read_revision = 17,
+        .target_revision = 19,
+        .identity_generation = 12,
+        .range_digest = @splat(1),
+        .sequence_domain = @splat(2),
+        .visibility_window = clock.Window.init(@splat(1), @splat(2), try clock.Interval.point(try clock.Time.tick(100).next()), 2, 3),
+    };
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, rev, 0));
+    var empty = rev;
+    empty.visibility_window.?.since = @splat(0);
+    empty.visibility_window.?.upper = @splat(0);
+    try std.testing.expectError(error.RetainedReadScopeChanged, rankedReply(a, empty, ranked_placement_capability));
+    var old = rev;
+    old.visibility_window = null;
+    const legacy = try rankedReply(a, old, 0);
+    defer a.free(legacy);
+    try std.testing.expect(std.mem.indexOf(u8, legacy, "visibility_window") == null);
+    const modern = try rankedReply(a, rev, ranked_window_capability);
+    defer a.free(modern);
+    var parsed = try std.json.parseFromSlice(Response, a, modern, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualDeep(rev, parsed.value.ranked_revision.?);
+}
+
 pub const Response = struct {
+    ranked_revision: ?owner_mod.Owner.RankedRevision = null,
     graph_page: ?GraphRead.Page = null,
     text_filter_digest: ?[32]u8 = null,
     required_indexes_digest: ?[32]u8 = null,
@@ -227,7 +287,7 @@ pub const Response = struct {
     pub fn jsonStringify(self: @This(), writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            const omit = (comptime std.mem.eql(u8, field, "graph_page")) and self.graph_page == null or
+            const omit = (comptime std.mem.eql(u8, field, "ranked_revision")) and self.ranked_revision == null or (comptime std.mem.eql(u8, field, "graph_page")) and self.graph_page == null or
                 (comptime std.mem.eql(u8, field, "text_filter_digest")) and self.text_filter_digest == null or
                 (comptime std.mem.eql(u8, field, "required_indexes_digest")) and self.required_indexes_digest == null;
             if (!omit) {
@@ -245,6 +305,15 @@ pub const Response = struct {
 pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry.Scope, table: []const u8, input: Request) ![]u8 {
     if ((input.operation == .open_frozen) != (input.frozen != null)) return error.InvalidRetainedReadQuery;
     if (input.operation != .open and input.required_sql_indexes.len != 0) return error.InvalidRetainedReadQuery;
+    if (input.operation != .ranked_temporal and input.temporal_shards != null) return error.InvalidRetainedReadQuery;
+    // Reuse the existing body slot to preserve the strict legacy wire shape.
+    // A null background body requests the pinned analyzer recipe.
+    if ((input.operation != .ranked_background and (input.operation == .ranked_prepare) != (input.ranked_body != null)) or
+        (input.operation == .ranked_bind_scope) != (input.ranked_scope != null) or
+        (input.operation == .ranked_graph_keys) != (input.ranked_graph_keys != null) or
+        (input.operation == .ranked_pin) != (input.ranked_capture != null) or
+        (input.operation == .ranked_stats) != (input.ranked_component != null) or
+        (input.operation == .ranked_search) != (input.ranked_lists != null)) return error.InvalidRetainedReadQuery;
     if (input.schema_version != scope.schema_version) return error.RetainedReadScopeChanged;
     if (input.lease_ms == 0 or input.lease_ms > max_lease_ms) return error.InvalidRetainedReadLease;
     const deadline = time.monotonicNs() +| @as(u64, input.lease_ms) * std.time.ns_per_ms;
@@ -269,12 +338,12 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             }
             return encode(alloc, .{});
         },
-        .capture => {
+        .capture, .ranked_fence => {
             if (!owner.source.remote_statement_fences_safe) return error.SqlStatementSnapshotRequired;
             // Mutation freeze has a shorter safety ceiling than read snapshots.
             if (input.lease_ms > 5000) return error.InvalidRetainedReadLease;
             const route = owner.source.route_fence orelse return error.CatalogRouteFenceRequired;
-            const token = try owner.capture(scope, input.connection, route, table, deadline);
+            const token = try owner.captureFor(scope, input.connection, route, table, deadline, input.operation == .ranked_fence);
             errdefer if (token) |value| owner.registry.close(value, scope) catch {};
             return encode(alloc, .{ .token = token, .busy = token == null });
         },
@@ -309,6 +378,55 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             errdefer alloc.free(response);
             try owner.registry.renewSnapshot(input.token orelse return error.InvalidRetainedReadToken, scope, input.connection, time.monotonicNs(), deadline);
             return response;
+        },
+        .ranked_align => {
+            const revision = try owner.alignRanked(scope, input.token orelse return error.InvalidRetainedReadToken);
+            return encode(alloc, .{ .ranked_revision = revision });
+        },
+        .ranked_placement => {
+            const placement = try owner.rankedPlacement(scope, input.token orelse return error.InvalidRetainedReadToken);
+            return std.json.Stringify.valueAlloc(alloc, placement, .{});
+        },
+        .ranked_validate => {
+            try owner.validateRanked(scope, input.token orelse return error.InvalidRetainedReadToken);
+            return encode(alloc, .{});
+        },
+        .ranked_prepare => {
+            if (input.sequence != 0 and input.sequence != ranked_scope_capability) return error.InvalidRetainedReadQuery;
+            const token = try owner.prepareRankedFor(scope, input.connection, table, input.ranked_body.?, deadline, input.sequence == ranked_scope_capability);
+            errdefer owner.registry.close(token, scope) catch {};
+            const graph_keys: u64 = if (input.sequence == ranked_scope_capability) ranked_graph_keys_capability else 0;
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence | graph_keys });
+        },
+        .ranked_graph_keys => {
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            const allowed = try owner.authorizeRankedGraphKeys(scope, token, input.connection, alloc, input.ranked_graph_keys.?);
+            defer alloc.free(allowed);
+            return std.json.Stringify.valueAlloc(alloc, GraphDecisions{ .token = token, .allowed = allowed }, .{});
+        },
+        .ranked_bind_scope => {
+            try owner.bindRankedScope(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_scope.?);
+            return encode(alloc, .{ .sequence = ranked_scope_capability });
+        },
+        .ranked_pin => {
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            const revision = try owner.pinRanked(scope, token, input.ranked_capture.?);
+            errdefer owner.registry.close(token, scope) catch {};
+            return rankedReply(alloc, revision, input.sequence);
+        },
+        .ranked_stats, .ranked_search, .ranked_temporal, .ranked_background => {
+            const token = input.token orelse return error.InvalidRetainedReadToken;
+            var budget: @import("antfly_local_sources").sql_memory_budget = .{ .backing = alloc, .limit = max_response_bytes };
+            return (switch (input.operation) {
+                .ranked_temporal => owner.rankedTemporal(scope, token, budget.allocator(), input.temporal_shards),
+                .ranked_background => owner.rankedBackground(scope, token, budget.allocator(), input.ranked_body),
+                .ranked_stats => owner.rankedStats(scope, token, budget.allocator(), input.ranked_component.?),
+                .ranked_search => owner.rankedSearch(scope, token, budget.allocator(), input.ranked_lists.?),
+                else => unreachable,
+            }) catch |err| {
+                if (budget.exhausted) return error.RetainedReadPageTooLarge;
+                return err;
+            };
         },
         .graph_snapshot => {
             const graph = input.graph orelse return error.InvalidRetainedReadQuery;

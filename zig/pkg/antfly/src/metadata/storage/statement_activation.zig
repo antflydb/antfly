@@ -1,0 +1,1208 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! A prepared cut is a migration record, never a search witness. It is
+//! retained only while legacy writers are fenced. The coordinator can
+//! recover the exact owner set and collect acknowledgments again.
+const std = @import("std");
+const local = @import("antfly_local_sources");
+const Timeline = local.common_topology_records.TableRecord.StatementTimeline;
+const Placement = local.storage_read_consistency.ReadSafetyBarrier.Placement;
+const visibility = local.storage_db_apply_receipts.visibility;
+const Time = @FieldType(visibility.Progress, "closed");
+const root_signing = local.storage_db_root_signing_identity;
+
+pub const Range = struct {
+    group: u64,
+    shard: u64,
+    range: u64,
+    bounds: [32]u8,
+    /// Per-database root_identity.checkpoint. placement.root identifies
+    /// the enclosing store's enrollment, shared by several databases.
+    primary_root: u128,
+    placement: Placement,
+
+    pub fn domain(self: Range, table: u64) ![16]u8 {
+        const binding = visibility.Binding{ .root = self.primary_root, .namespace = .{
+            .table_id = table,
+            .shard_id = self.shard,
+            .range_id = self.range,
+        } };
+        return binding.domain() orelse error.InvalidTimelineOwner;
+    }
+};
+
+pub const Intent = struct {
+    metadata_group: u64,
+    incarnation: [32]u8,
+    table: u64,
+    generation: u64,
+    definition: [32]u8,
+    baseline: u64,
+    ranges: []const Range,
+    placement_epoch: u64 = 0,
+    previous: ?[32]u8 = null,
+
+    // Replacement can change the signer, never the logical owner cut,
+    // activation epoch, definition or baseline. Force new signatures.
+    pub fn sameCut(self: Intent, prior: Intent) bool {
+        if (self.metadata_group != prior.metadata_group or self.table != prior.table or
+            self.generation != prior.generation or self.baseline != prior.baseline or
+            !std.meta.eql(self.definition, prior.definition) or !std.meta.eql(self.incarnation, prior.incarnation) or
+            self.ranges.len != prior.ranges.len) return false;
+        for (self.ranges, prior.ranges) |r, p| {
+            if (std.meta.eql(r.placement, p.placement) and r.primary_root != p.primary_root) return false;
+            if (r.group != p.group or r.shard != p.shard or r.range != p.range or !std.meta.eql(r.bounds, p.bounds)) return false;
+        }
+        return true;
+    }
+
+    /// Apply the committed range baseline on each replica. The caller
+    /// resolves the local member and database under the apply lease at this
+    /// position. Only the selected placement can sign the metadata receipt.
+    pub fn installReplica(self: Intent, a: std.mem.Allocator, mounted: Range, db: anytype, position: local.storage_db_apply_receipts.OrderedApplyReceipt, predecessor: u64) !visibility.InstalledBaseline {
+        _ = try self.digest(a);
+        const expected = try self.validateMountedRange(mounted);
+        return db.applyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = (try self.timeline()).lineage, .incarnation = try mounted.domain(self.table) },
+            .term = position.term,
+            .index = position.index,
+            .predecessor = predecessor,
+        }, Time.tick(self.baseline), expected.bounds);
+    }
+
+    pub fn validateMountedRange(self: Intent, mounted: Range) !Range {
+        const expected = for (self.ranges) |r| {
+            if (r.group == mounted.group) break r;
+        } else return error.InvalidTimelineOwner;
+        const p = mounted.placement;
+        if (p.node == 0 or p.store == 0 or p.replica == 0 or p.version == 0 or p.root == 0 or
+            mounted.shard != expected.shard or mounted.range != expected.range or !std.meta.eql(mounted.bounds, expected.bounds))
+            return error.InvalidTimelineOwner;
+        // Moving the selected database requires a new metadata preparation.
+        // A different replica must never adopt its peer's physical root.
+        if (p.replica == expected.placement.replica) {
+            if (!std.meta.eql(mounted, expected)) return error.InvalidTimelineOwner;
+        } else {
+            if (p.root == expected.placement.root) return error.InvalidTimelineOwner;
+            // Split siblings share a document namespace. A different
+            // replica must not reuse either sibling's selected owner.
+            for (self.ranges) |peer| {
+                if (mounted.primary_root == peer.primary_root and mounted.shard == peer.shard and mounted.range == peer.range)
+                    return error.InvalidTimelineOwner;
+            }
+        }
+        return expected;
+    }
+
+    pub fn timeline(self: Intent) !Timeline {
+        // Reserve the next fence generation for prepare and the following
+        // generation for publication. Never recycle the reserved epoch.
+        if (self.generation == 0 or self.generation > std.math.maxInt(u64) - 2)
+            return error.InvalidTableTransitionFence;
+        return Timeline.derive(self.incarnation, self.table, self.generation + 1);
+    }
+
+    /// Bind every logical range in order. Placement and physical roots
+    /// are checked separately against the current accepted preparation.
+    pub fn logicalDigest(self: Intent) [32]u8 {
+        return cutDigest(self.incarnation, self.definition, self.metadata_group, self.table, self.generation, self.baseline, self.ranges);
+    }
+
+    pub fn cutDigest(cluster: [32]u8, definition_at_install: [32]u8, group: u64, table_id: u64, epoch: u64, initial: u64, routes: anytype) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-logical-cut/v1");
+        hash.update(&cluster);
+        hash.update(&definition_at_install);
+        for ([_]u64{ group, table_id, epoch, initial, routes.len }) |n| number(&hash, n);
+        for (routes) |r| {
+            for ([_]u64{ r.group, r.shard, r.range }) |n| number(&hash, n);
+            hash.update(&r.bounds);
+        }
+        var out: [32]u8 = undefined;
+        hash.final(&out);
+        return out;
+    }
+
+    pub fn digest(self: Intent, a: std.mem.Allocator) ![32]u8 {
+        _ = try self.timeline();
+        if (self.metadata_group == 0 or self.baseline == 0 or self.ranges.len == 0 or self.ranges.len > 4096)
+            return error.InvalidTableTransitionFence;
+        var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer groups.deinit(a);
+        var domains: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
+        defer domains.deinit(a);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-prepare/v1");
+        hash.update(&self.incarnation);
+        hash.update(&self.definition);
+        if ((self.placement_epoch == 0) != (self.previous == null)) return error.InvalidTableTransitionFence;
+        number(&hash, self.placement_epoch);
+        if (self.previous) |prior| hash.update(&prior);
+        for ([_]u64{ self.metadata_group, self.table, self.generation, self.baseline, self.ranges.len }) |n| number(&hash, n);
+        for (self.ranges) |r| {
+            const p = r.placement;
+            if ((try groups.getOrPut(a, r.group)).found_existing or
+                (try domains.getOrPut(a, try r.domain(self.table))).found_existing)
+                return error.InvalidTableTransitionFence;
+            hash.update(&r.bounds);
+            for ([_]u64{ r.group, r.shard, r.range, p.node, p.store, p.replica, p.version }) |n| {
+                if (n == 0) return error.InvalidTableTransitionFence;
+                number(&hash, n);
+            }
+            var signer: [16]u8 = undefined;
+            if (p.root == 0) return error.InvalidTimelineOwner;
+            std.mem.writeInt(u128, &signer, p.root, .big);
+            hash.update(&signer);
+            const domain = try r.domain(self.table);
+            hash.update(&domain);
+        }
+        var out: [32]u8 = undefined;
+        hash.final(&out);
+        return out;
+    }
+};
+
+fn number(hash: *std.crypto.hash.Blake3, n: u64) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, n, .big);
+    hash.update(&buf);
+}
+
+// The active epoch identifies the timeline, but does not commit to the
+// baseline, definition or exact range cut. Replace the pending intent at
+// the same projected key with a compact retry receipt when activating.
+// Placement changes do not change the logical cut.
+pub const Receipt = struct {
+    table: u64,
+    generation: u64,
+    incarnation: [32]u8,
+    digest: [32]u8,
+    // Preserve only the inputs a cold receiver cannot derive from
+    // the current routes. Ordinary schema changes may follow activation.
+    definition: [32]u8,
+    baseline: u64,
+
+    pub const Encoded = [124]u8;
+
+    pub fn from(intent: Intent) @This() {
+        return .{ .table = intent.table, .generation = intent.generation, .incarnation = intent.incarnation, .digest = intent.logicalDigest(), .definition = intent.definition, .baseline = intent.baseline };
+    }
+
+    pub fn encode(self: @This()) Encoded {
+        var bytes: Encoded = undefined;
+        bytes[0..4].* = "SAC2".*;
+        std.mem.writeInt(u64, bytes[4..12], self.table, .big);
+        std.mem.writeInt(u64, bytes[12..20], self.generation, .big);
+        bytes[20..52].* = self.incarnation;
+        bytes[52..84].* = self.digest;
+        bytes[84..116].* = self.definition;
+        std.mem.writeInt(u64, bytes[116..124], self.baseline, .big);
+        return bytes;
+    }
+
+    // A split adds one immutable birth certificate per additional live
+    // range. No query, election or replay tick appends to this lineage.
+    pub const Birth = struct {
+        parent: [32]u8,
+        decision: [32]u8,
+        fence: u64,
+        source: u64,
+        child: u64,
+        prior_epoch: u64,
+        next_epoch: u64,
+
+        pub const size = 104;
+        pub fn at(bytes: []const u8, i: usize) Birth {
+            const b = bytes[i * size ..][0..size];
+            return .{ .parent = b[0..32].*, .decision = b[32..64].*, .fence = std.mem.readInt(u64, b[64..72], .big), .source = std.mem.readInt(u64, b[72..80], .big), .child = std.mem.readInt(u64, b[80..88], .big), .prior_epoch = std.mem.readInt(u64, b[88..96], .big), .next_epoch = std.mem.readInt(u64, b[96..104], .big) };
+        }
+    };
+
+    pub fn lineage(bytes: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, bytes, "SAC4")) {
+            const stride = Birth.size + 32;
+            if (bytes.len <= 124 or (bytes.len - 124) % stride != 0) return error.InvalidTableTransitionFence;
+            const count = (bytes.len - 124) / stride;
+            if (count >= 4096) return error.InvalidTableTransitionFence;
+            return bytes[124..][0 .. count * Birth.size];
+        }
+        if (!std.mem.startsWith(u8, bytes, "SAC3")) return &.{};
+        if (bytes.len <= 124 or (bytes.len - 124) % Birth.size != 0 or (bytes.len - 124) / Birth.size >= 4096) return error.InvalidTableTransitionFence;
+        return bytes[124..];
+    }
+
+    pub fn successor(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8) ![]u8 {
+        return self.successorWithFreeze(a, previous, cut, decision, null);
+    }
+
+    // Keep SAC3 birth offsets stable. SAC4 appends one SSF1 digest per
+    // birth. A zero prefix identifies pre-SSF1 entries during migration.
+    pub fn freezeHistory(bytes: []const u8) ![]const u8 {
+        const history = try lineage(bytes);
+        if (!std.mem.startsWith(u8, bytes, "SAC4")) return &.{};
+        return bytes[124 + history.len ..];
+    }
+
+    pub fn successorWithFreeze(self: @This(), a: std.mem.Allocator, previous: []const u8, cut: Split, decision: [32]u8, freeze: ?[32]u8) ![]u8 {
+        const prior = try read(previous) orelse return error.InvalidTableTransitionFence;
+        const history = try lineage(previous);
+        const old = try freezeHistory(previous);
+        if (old.len != 0 and freeze == null) return error.InvalidTableTransitionFence;
+        if (history.len >= 4095 * Birth.size) return error.InvalidTableTransitionFence;
+        const base = 124 + history.len + Birth.size;
+        const result = try a.alloc(u8, base + if (freeze != null) (history.len / Birth.size + 1) * 32 else 0);
+        result[0..124].* = self.encode();
+        result[0..4].* = "SAC3".*;
+        if (freeze) |digest| {
+            result[0..4].* = "SAC4".*;
+            @memset(result[base..], 0);
+            @memcpy(result[base..][0..old.len], old);
+            result[result.len - 32 ..][0..32].* = digest;
+        }
+        @memcpy(result[124..][0..history.len], history);
+        const entry = result[124 + history.len ..];
+        entry[0..32].* = prior.digest;
+        entry[32..64].* = decision;
+        inline for (.{ cut.fence_generation, cut.source, cut.destination.group, cut.prior_epoch, cut.next_epoch }, 0..) |v, i| std.mem.writeInt(u64, entry[64 + i * 8 ..][0..8], v, .big);
+        return result;
+    }
+
+    pub fn read(raw: []const u8) !?@This() {
+        const history = try lineage(raw);
+        const bytes = if (history.len != 0) raw[0..124] else raw;
+        if (history.len == 0 and !std.mem.startsWith(u8, bytes, "SAC2")) return null;
+        if (bytes.len != @sizeOf(Encoded)) return error.InvalidTableTransitionFence;
+        const receipt = @This(){
+            .table = std.mem.readInt(u64, bytes[4..12], .big),
+            .generation = std.mem.readInt(u64, bytes[12..20], .big),
+            .incarnation = bytes[20..52].*,
+            .digest = bytes[52..84].*,
+            .definition = bytes[84..116].*,
+            .baseline = std.mem.readInt(u64, bytes[116..124], .big),
+        };
+        if (receipt.baseline == 0 or receipt.generation == 0 or receipt.generation > std.math.maxInt(u64) - 2 or receipt.table == 0) return error.InvalidTableTransitionFence;
+        return receipt;
+    }
+};
+
+/// Derive the entire next cover from the current Raft receipt. A split
+/// changes the route epoch of surviving ranges too. Never accept a caller
+/// supplied replacement cover, or re-derive the activation generation from
+/// the current table generation. The caller owns next.ranges.
+pub const Split = struct {
+    fence_generation: u64,
+    prior_epoch: u64,
+    next_epoch: u64,
+    transition: u64,
+    attempt: u64,
+    source: u64,
+    destination: Range,
+    start: []const u8,
+    boundary: []const u8,
+    end: []const u8,
+
+    /// Caller owns the encoded decision. The verification key comes from
+    /// historical enrollment in the same metadata snapshot as the cut.
+    pub const Delivery = struct {
+        decision: []u8,
+        parent_key: [32]u8,
+    };
+
+    pub const Prepared = struct {
+        plan: [32]u8,
+        prior_cut: [32]u8,
+        prior_epoch: u64,
+        next_epoch: u64,
+        // Borrow the already checked activation cover. Never deserialize
+        // Prepared from a peer. Recompute it under the metadata fence.
+        prior: Intent,
+        next: Intent,
+        source: u64,
+        destination: u64,
+        boundary: []const u8,
+        end: []const u8,
+        destination_bounds: [32]u8,
+        transition: u64,
+        attempt: u64,
+    };
+
+    /// Persist before asking any parent to freeze. The sequence and
+    /// physical placements must survive a metadata leadership change.
+    /// Resolved after capturing the data-leader prefix. Only rollback
+    /// carries a challenge for an unsealed acknowledgment.
+    pub const ParentGrant = struct {
+        descriptor: ParentDescriptor,
+        retirement: ?[32]u8,
+    };
+
+    // An early abort has no successor topology or seal sequence. Bind
+    // the current owner cover to the exact rolling-back Raft row. The
+    // split key lives outside JSON because range keys need not be UTF-8.
+    pub const EarlyAbort = struct {
+        prior: Intent,
+        generation: u64,
+        transition: u64,
+        attempt: u64,
+        source: u64,
+        destination: u64,
+        row: [32]u8,
+    };
+
+    pub const ParentDescriptor = union(enum) {
+        frozen: Freeze,
+        aborting: struct { header: EarlyAbort, start: []const u8, boundary: []const u8, end: []const u8 },
+
+        pub fn cover(self: @This()) Intent {
+            return switch (self) {
+                .frozen => |value| value.prior,
+                .aborting => |value| value.header.prior,
+            };
+        }
+
+        pub fn generation(self: @This()) u64 {
+            return switch (self) {
+                .frozen => |value| value.split.fence_generation,
+                .aborting => |value| value.header.generation,
+            };
+        }
+
+        pub fn encode(self: @This(), a: std.mem.Allocator) ![]u8 {
+            if (self == .frozen) return self.frozen.encode(a);
+            const value = self.aborting;
+            const json = try std.json.Stringify.valueAlloc(a, value.header, .{});
+            defer a.free(json);
+            // This transient grant can precede the very first projection
+            // of the source range. Bind the original binary keys as well.
+            const length = 16 + json.len + value.start.len + value.boundary.len + value.end.len;
+            if (value.boundary.len == 0 or length > Decision.limit) return error.InvalidTableTransitionFence;
+            const bytes = try a.alloc(u8, length);
+            @memcpy(bytes[0..4], "SAR2");
+            var pos: usize = 16;
+            for ([_][]const u8{ json, value.start, value.end }, 0..) |part, i| {
+                std.mem.writeInt(u32, bytes[4 + i * 4 ..][0..4], @intCast(part.len), .big);
+                @memcpy(bytes[pos..][0..part.len], part);
+                pos += part.len;
+            }
+            @memcpy(bytes[pos..], value.boundary);
+            return bytes;
+        }
+
+        pub fn read(a: std.mem.Allocator, bytes: []const u8, retire: bool) !@This() {
+            if (!std.mem.startsWith(u8, bytes, "SAR2")) return .{ .frozen = try Freeze.read(a, bytes) };
+            if (!retire or bytes.len <= 16 or bytes.len > Decision.limit) return error.InvalidTableTransitionFence;
+            var parts: [3][]const u8 = undefined;
+            var pos: usize = 16;
+            for (&parts, 0..) |*part, i| {
+                const n: usize = std.mem.readInt(u32, bytes[4 + i * 4 ..][0..4], .big);
+                if (n >= bytes.len - pos) return error.InvalidTableTransitionFence;
+                part.* = bytes[pos..][0..n];
+                pos += n;
+            }
+            const h = try decode(a, EarlyAbort, parts[0]);
+            if (h.transition == 0 or h.attempt == 0 or h.source == 0 or h.destination == 0 or h.source == h.destination)
+                return error.InvalidTableTransitionFence;
+            _ = try h.prior.digest(a);
+            return .{ .aborting = .{ .header = h, .start = parts[1], .end = parts[2], .boundary = bytes[pos..] } };
+        }
+    };
+
+    /// The source can advance between copy selection and the ordered
+    /// seal. Only a signed, strictly later cursor authorizes cancellation.
+    /// A generic owner inspection cannot mint either copy assertion.
+    pub const CopyProof = struct {
+        sequence: u64,
+        owner: OwnerProof,
+
+        pub const Role = enum { advanced, source, destination };
+
+        // Each side derives this from its own linearizable row. Neither
+        // an old attempt nor the opposite side can answer the challenge.
+        pub fn challengeFor(nonce: [32]u8, row: anytype) ![32]u8 {
+            const contract = row.table_contract;
+            try contract.validateForSplit();
+            if (row.phase != .replay_deltas or row.rollback_reason != null or row.transition_id == 0 or row.attempt_epoch == 0 or
+                row.source_group_id == 0 or row.destination_group_id == 0 or row.source_group_id == row.destination_group_id or
+                std.mem.allEqual(u8, &nonce, 0)) return error.InvalidTableTransitionFence;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-copy-attempt/v1");
+            hash.update(&nonce);
+            for ([_]u64{ row.transition_id, row.attempt_epoch, row.source_group_id, row.destination_group_id, contract.table_id, contract.source_identity.shard_id, contract.source_identity.range_id, contract.target_identity.shard_id, contract.target_identity.range_id, @backingInt(contract.integrity_protocol) }) |n| number(&hash, n);
+            for ([_][]const u8{ contract.table_name, contract.schema_json, contract.read_schema_json, contract.indexes_json, row.split_key orelse return error.InvalidTableTransitionFence, row.source_range_end orelse "" }) |bytes| {
+                number(&hash, bytes.len);
+                hash.update(bytes);
+            }
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            return digest;
+        }
+
+        fn message(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64) ![32]u8 {
+            if (self.owner.drained or std.mem.allEqual(u8, &challenge, 0)) return error.InvalidTimelineOwner;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update(&challenge);
+            number(&hash, self.sequence);
+            var digest: [32]u8 = undefined;
+            hash.final(&digest);
+            return self.owner.domainMessage(digest, table, group, switch (role) {
+                .advanced => "antfly/statement-copy-advanced/v1",
+                .source => "antfly/statement-copy-source/v1",
+                .destination => "antfly/statement-copy-destination/v1",
+            });
+        }
+
+        pub fn sign(role: Role, sequence: u64, challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State) !@This() {
+            if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+            var proof = @This(){ .sequence = sequence, .owner = .{ .placement = placement, .primary_root = primary_root, .term = term, .signature = @splat(0) } };
+            const payload = try proof.message(role, challenge, table, group);
+            proof.owner.signature = try signer.sign(&payload);
+            return proof;
+        }
+
+        pub fn verify(self: @This(), role: Role, challenge: [32]u8, table: u64, group: u64, key: [32]u8) !void {
+            const payload = try self.message(role, challenge, table, group);
+            root_signing.verify(key, &payload, self.owner.signature) catch return error.InvalidTimelineOwner;
+        }
+
+        pub fn verifyAdvance(self: @This(), id: [32]u8, table: u64, route: Range, selected: u64, key: [32]u8) !void {
+            if (self.sequence <= selected or self.owner.primary_root != route.primary_root or
+                !std.meta.eql(self.owner.placement, route.placement)) return error.InvalidTimelineOwner;
+            try self.verify(.advanced, id, table, route.group, key);
+        }
+    };
+
+    pub const Freeze = struct {
+        prior: Intent,
+        split: Split,
+        sequence: u64,
+
+        pub fn identity(bytes: []const u8) [32]u8 {
+            var out: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(bytes, &out, .{});
+            return out;
+        }
+
+        fn writeHeader(self: Freeze, a: std.mem.Allocator, w: *std.Io.Writer, magic: *const [4]u8) !Prepared {
+            const prior = self.prior;
+            const cut = self.split;
+            const plan = try cut.prepare(a, Receipt.from(prior), prior);
+            errdefer a.free(plan.next.ranges);
+            try w.writeAll(magic);
+            try w.writeAll(&prior.incarnation);
+            try w.writeAll(&prior.definition);
+            for ([_]u64{ prior.metadata_group, prior.table, prior.generation, prior.baseline, prior.placement_epoch }) |n| try w.writeInt(u64, n, .big);
+            if (prior.previous) |previous| try w.writeAll(&previous);
+            for ([_]u64{ cut.fence_generation, cut.prior_epoch, cut.next_epoch, cut.transition, cut.attempt, cut.source, self.sequence }) |n| try w.writeInt(u64, n, .big);
+            try Decision.writeRange(w, cut.destination);
+            for ([_][]const u8{ cut.start, cut.boundary, cut.end }) |key| {
+                if (key.len > Decision.limit or w.end + key.len > Decision.limit) return error.InvalidTableTransitionFence;
+                try w.writeInt(u32, @intCast(key.len), .big);
+                try w.writeAll(key);
+            }
+            try w.writeInt(u32, @intCast(prior.ranges.len), .big);
+            // Reserve room for every signature, position and clock pair.
+            if (w.end + prior.ranges.len * (120 + 112) > Decision.limit) return error.InvalidTableTransitionFence;
+            return plan;
+        }
+
+        pub fn encode(self: Freeze, a: std.mem.Allocator) ![]u8 {
+            var buf: std.Io.Writer.Allocating = .init(a);
+            defer buf.deinit();
+            const plan = try self.writeHeader(a, &buf.writer, "SSF1");
+            defer a.free(plan.next.ranges);
+            for (self.prior.ranges) |route| try Decision.writeRange(&buf.writer, route);
+            return buf.toOwnedSlice();
+        }
+
+        fn parseHeader(a: std.mem.Allocator, r: *std.Io.Reader, comptime signed: bool) !struct { request: Freeze, ranges: []Range } {
+            var prior: Intent = undefined;
+            prior.incarnation = (try r.take(32))[0..32].*;
+            prior.definition = (try r.take(32))[0..32].*;
+            prior.metadata_group = try r.takeInt(u64, .big);
+            prior.table = try r.takeInt(u64, .big);
+            prior.generation = try r.takeInt(u64, .big);
+            prior.baseline = try r.takeInt(u64, .big);
+            prior.placement_epoch = try r.takeInt(u64, .big);
+            prior.previous = if (prior.placement_epoch != 0) (try r.take(32))[0..32].* else null;
+            var cut: Split = undefined;
+            cut.fence_generation = try r.takeInt(u64, .big);
+            cut.prior_epoch = try r.takeInt(u64, .big);
+            cut.next_epoch = try r.takeInt(u64, .big);
+            cut.transition = try r.takeInt(u64, .big);
+            cut.attempt = try r.takeInt(u64, .big);
+            cut.source = try r.takeInt(u64, .big);
+            const sequence = try r.takeInt(u64, .big);
+            cut.destination = try Decision.readRange(r);
+            inline for (.{ "start", "boundary", "end" }) |field| {
+                const len = try r.takeInt(u32, .big);
+                if (len > r.bufferedLen()) return error.InvalidTableTransitionFence;
+                @field(cut, field) = try a.dupe(u8, try r.take(len));
+            }
+            const count = try r.takeInt(u32, .big);
+            if (count == 0 or count >= 4096 or r.bufferedLen() != @as(usize, count) * (if (signed) 232 else 120))
+                return error.InvalidTableTransitionFence;
+            const ranges = try a.alloc(Range, count);
+            prior.ranges = ranges;
+            return .{ .request = .{ .prior = prior, .split = cut, .sequence = sequence }, .ranges = ranges };
+        }
+
+        /// Arena owned. This checks framing, not metadata authority.
+        pub fn read(a: std.mem.Allocator, bytes: []const u8) !Freeze {
+            if (bytes.len > Decision.limit or !std.mem.startsWith(u8, bytes, "SSF1")) return error.InvalidTableTransitionFence;
+            var r: std.Io.Reader = .fixed(bytes[4..]);
+            const header = parseHeader(a, &r, false) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidTableTransitionFence,
+            };
+            const freeze = header.request;
+            if (bytes.len + freeze.prior.ranges.len * 112 > Decision.limit) return error.InvalidTableTransitionFence;
+            for (header.ranges) |*route| route.* = try Decision.readRange(&r);
+            const plan = try freeze.split.prepare(a, Receipt.from(freeze.prior), freeze.prior);
+            defer a.free(plan.next.ranges);
+            return freeze;
+        }
+    };
+
+    /// The Raft proposal and the in-flight recovery record use one bounded
+    /// canonical encoding. Keys are arbitrary bytes and clocks are u128.
+    /// Neither a derived next cover nor a peer-selected signer is authority.
+    pub const Decision = struct {
+        prior: Intent,
+        split: Split,
+        sequence: u64,
+        proofs: []const Frozen,
+
+        const limit = 4 * 1024 * 1024;
+        fn writeRange(w: *std.Io.Writer, route: Range) !void {
+            const p = route.placement;
+            for ([_]u64{ route.group, route.shard, route.range, p.node, p.store, p.replica, p.version }) |n| try w.writeInt(u64, n, .big);
+            try w.writeInt(u128, route.primary_root, .big);
+            try w.writeInt(u128, p.root, .big);
+            try w.writeAll(&route.bounds);
+        }
+
+        fn readRange(r: *std.Io.Reader) !Range {
+            const group = try r.takeInt(u64, .big);
+            const shard = try r.takeInt(u64, .big);
+            const range = try r.takeInt(u64, .big);
+            const node = try r.takeInt(u64, .big);
+            const store = try r.takeInt(u64, .big);
+            const replica = try r.takeInt(u64, .big);
+            const version = try r.takeInt(u64, .big);
+            const primary_root = try r.takeInt(u128, .big);
+            const root = try r.takeInt(u128, .big);
+            return .{ .group = group, .shard = shard, .range = range, .primary_root = primary_root, .bounds = (try r.take(32))[0..32].*, .placement = .{ .node = node, .store = store, .replica = replica, .version = version, .root = root } };
+        }
+
+        pub fn freezeRequest(self: Decision) Freeze {
+            return .{ .prior = self.prior, .split = self.split, .sequence = self.sequence };
+        }
+
+        pub fn encode(self: Decision, a: std.mem.Allocator) ![]u8 {
+            const prior = self.prior;
+            if (self.proofs.len != prior.ranges.len) return error.InvalidTableTransitionFence;
+            var buf: std.Io.Writer.Allocating = .init(a);
+            defer buf.deinit();
+            const w = &buf.writer;
+            const plan = try self.freezeRequest().writeHeader(a, w, "SSD1");
+            defer a.free(plan.next.ranges);
+            for (prior.ranges, self.proofs, 0..) |route, proof, i| {
+                const point = proof.progress;
+                _ = try Frozen.message(&plan, i, point, self.sequence);
+                try writeRange(w, route);
+                try w.writeInt(u64, point.position.term, .big);
+                try w.writeInt(u64, point.position.index, .big);
+                try w.writeInt(u128, @backingInt(point.last), .big);
+                try w.writeInt(u128, @backingInt(point.closed), .big);
+                try w.writeAll(&proof.signature);
+            }
+            if (w.end > limit) return error.InvalidTableTransitionFence;
+            return buf.toOwnedSlice();
+        }
+
+        /// Arena-owned. Reconstruct omitted fields from the authenticated
+        /// cut. Apply must still compare the live fence and verify every
+        /// signature against the enrolled placement in its metadata txn.
+        pub fn read(a: std.mem.Allocator, bytes: []const u8) !Decision {
+            if (bytes.len > limit or !std.mem.startsWith(u8, bytes, "SSD1")) return error.InvalidTableTransitionFence;
+            var r: std.Io.Reader = .fixed(bytes[4..]);
+            return parse(a, &r) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidTableTransitionFence,
+            };
+        }
+
+        fn parse(a: std.mem.Allocator, r: *std.Io.Reader) !Decision {
+            const header = try Freeze.parseHeader(a, r, true);
+            const freeze = header.request;
+            const prior = freeze.prior;
+            const sequence = freeze.sequence;
+            const cut = freeze.split;
+            const ranges = header.ranges;
+            const count = ranges.len;
+            const proofs = try a.alloc(Frozen, count);
+            for (ranges, proofs) |*route, *proof| {
+                route.* = try readRange(r);
+                proof.progress.position.term = try r.takeInt(u64, .big);
+                proof.progress.position.index = try r.takeInt(u64, .big);
+                proof.progress.last = @fromBackingInt(try r.takeInt(u128, .big));
+                proof.progress.closed = @fromBackingInt(try r.takeInt(u128, .big));
+                proof.signature = (try r.take(64))[0..64].*;
+            }
+            if (r.bufferedLen() != 0) return error.InvalidTableTransitionFence;
+            const plan = try cut.prepare(a, Receipt.from(prior), prior);
+            defer a.free(plan.next.ranges);
+            for (proofs, 0..) |*proof, i| {
+                proof.progress.owner = .{ .lineage = (try prior.timeline()).lineage, .incarnation = try ranges[i].domain(prior.table) };
+                proof.progress.seal = try Frozen.expectedSeal(&plan, ranges[i], sequence);
+                _ = try Frozen.message(&plan, i, proof.progress, sequence);
+            }
+            return .{ .prior = prior, .split = cut, .sequence = sequence, .proofs = proofs };
+        }
+    };
+
+    pub const Successor = struct {
+        entry: visibility.Entry,
+        parent: visibility.Progress,
+        receiver: visibility.Receiver,
+        bounds: [32]u8,
+
+        pub fn apply(self: Successor, db: anytype) !visibility.InstalledBaseline {
+            return db.applyOrderedTimelineSuccessor(self.entry, self.bounds, &.{self.parent}, self.receiver);
+        }
+    };
+
+    /// Called only after metadata committed the verified frozen cover.
+    /// A follower retains its own database identity. Its native transaction
+    /// compares every other parent field with its own persisted freeze.
+    /// A newly copied destination instead starts its own ordered cursor.
+    pub fn successor(
+        prepared: *const Prepared,
+        mounted: Range,
+        proof: Frozen,
+        enrolled_key: [32]u8,
+        sequence: u64,
+        copy_predecessor: u64,
+        position: local.storage_db_apply_receipts.OrderedApplyReceipt,
+    ) !Successor {
+        const next = try prepared.next.validateMountedRange(mounted);
+        const destination = mounted.group == prepared.destination;
+        // A copied child has its own ordered bootstrap log. Never
+        // substitute its parent's Raft index or the host applied cursor.
+        if ((!destination and copy_predecessor != 0) or copy_predecessor >= position.index)
+            return error.InvalidTimelinePosition;
+        const parent_group = if (destination) prepared.source else mounted.group;
+        const ordinal = for (prepared.prior.ranges, 0..) |range, i| {
+            if (range.group == parent_group) break i;
+        } else return error.InvalidTimelineOwner;
+        try proof.verify(prepared, ordinal, sequence, enrolled_key);
+        if (position.index == 0 or position.term == 0) return error.InvalidTimelinePosition;
+        const owner = visibility.Owner{ .lineage = (try prepared.next.timeline()).lineage, .incarnation = try mounted.domain(prepared.next.table) };
+        var parent = proof.progress;
+        if (!destination) {
+            if (position.index <= parent.position.index or position.term < parent.position.term) return error.InvalidTimelinePosition;
+            parent.owner = owner;
+        }
+        return .{
+            .entry = .{ .owner = owner, .term = position.term, .index = position.index, .predecessor = if (destination) copy_predecessor else parent.position.index },
+            .parent = parent,
+            .receiver = if (destination) .{ .split_destination = .{
+                .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = parent_group, .destination_group_id = next.group, .bootstrap_complete = true },
+                .sequence = sequence,
+            } } else if (mounted.group == prepared.source) .{ .split_source = .{
+                .key = prepared.boundary,
+                .end = prepared.end,
+                .cut = .{
+                    .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = parent_group, .destination_group_id = prepared.destination, .bootstrap_complete = true },
+                    .sequence = sequence,
+                },
+            } } else .{ .retained = 0 },
+            .bounds = next.bounds,
+        };
+    }
+
+    pub const Publication = struct {
+        table: u64,
+        decision: [32]u8,
+        owners: []const Installed,
+
+        pub fn identity(bytes: []const u8) [32]u8 {
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-split-decision/v1");
+            hash.update(bytes);
+            var out: [32]u8 = undefined;
+            hash.final(&out);
+            return out;
+        }
+    };
+
+    /// A signed freeze is not proof that the receiving group installed
+    /// the successor. Bind the local owner and the exact parent record
+    /// before allowing the metadata leader to consume an acknowledgment.
+    /// The ordinary baseline signature cannot be reused for this purpose.
+    pub const Installed = struct {
+        mounted: Range,
+        copy_predecessor: u64 = 0,
+        ack: Ack,
+
+        fn digest(plan: *const Prepared, range: Range, cut: Successor) ![32]u8 {
+            _ = try plan.next.validateMountedRange(range);
+            if (!std.meta.eql(cut.bounds, range.bounds) or !std.meta.eql(cut.entry.owner.incarnation, try range.domain(plan.next.table)) or
+                !std.meta.eql(cut.entry.owner.lineage, (try plan.next.timeline()).lineage)) return error.InvalidTimelineOwner;
+            const record = try visibility.successorRecord(cut.entry, cut.bounds, &.{cut.parent}, cut.receiver);
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-installed-split/v1");
+            hash.update(&plan.plan);
+            hash.update(&record);
+            hash.update(&cut.entry.owner.incarnation);
+            const place = range.placement;
+            for ([_]u64{ range.group, place.node, place.store, place.replica, place.version }) |n| number(&hash, n);
+            var root: [16]u8 = undefined;
+            std.mem.writeInt(u128, &root, place.root, .big);
+            hash.update(&root);
+            var result: [32]u8 = undefined;
+            hash.final(&result);
+            return result;
+        }
+
+        /// Called after an independent raw-route check and an ordered native
+        /// read. Recovery must not repair a missing installation by signing
+        /// a later sample that happens to have the same logical time.
+        pub fn sign(plan: *const Prepared, range: Range, cut: Successor, installed: visibility.InstalledBaseline, signer: root_signing.State) !Installed {
+            const position = installed.progress.position;
+            const floor = try visibility.successorFloor(cut.entry.owner, &.{cut.parent});
+            if (signer.root_incarnation != range.placement.root or installed.binding.root != range.primary_root or
+                !std.meta.eql(installed.binding.domain() orelse return error.InvalidTimelineOwner, cut.entry.owner.incarnation) or
+                !std.meta.eql(installed.progress.owner, cut.entry.owner) or installed.progress.seal != null or
+                position.term != cut.entry.term or position.index != cut.entry.index or
+                installed.progress.last != floor or installed.progress.closed != floor) return error.InvalidTimelineBaseline;
+            const message = try Ack.message(try digest(plan, range, cut), range.group, position.term, position.index);
+            return .{ .mounted = range, .copy_predecessor = if (range.group == plan.destination) cut.entry.predecessor else 0, .ack = .{ .term = position.term, .index = position.index, .signature = try signer.sign(&message) } };
+        }
+
+        pub fn recover(a: std.mem.Allocator, plan: *const Prepared, range: Range, proof: Frozen, parent_key: [32]u8, sequence: u64, record: anytype, db: anytype, signer: root_signing.State) !Installed {
+            if (record.fence.route.group_id != range.group) return error.InvalidTimelineOwner;
+            try record.verifySplitSide(a, plan, .next);
+            const cut = try successor(plan, range, proof, parent_key, sequence, record.copy_predecessor, record.installed);
+            const checked = try db.verifyOrderedTimelineSuccessor(cut.entry, cut.bounds, &.{cut.parent}, cut.receiver);
+            return sign(plan, range, cut, checked, signer);
+        }
+
+        /// Resolve the parent key from durable historical enrollment and the
+        /// child key from the current serving placement in the same transaction.
+        pub fn verify(self: Installed, plan: *const Prepared, ordinal: usize, proof: Frozen, parent_key: [32]u8, sequence: u64, current_key: [32]u8) !void {
+            if (ordinal >= plan.next.ranges.len or plan.next.ranges[ordinal].group != self.mounted.group) return error.InvalidTimelineOwner;
+            const cut = try successor(plan, self.mounted, proof, parent_key, sequence, self.copy_predecessor, .{ .term = self.ack.term, .index = self.ack.index });
+            try self.ack.verify(try digest(plan, self.mounted, cut), self.mounted, current_key);
+        }
+    };
+
+    /// One ordered barrier per original group, even if no freeze was seen.
+    /// The challenge includes the exact rolling_back row and physical cover.
+    /// Never reuse a freeze, installation or prior attempt acknowledgment.
+    pub const Retirement = struct {
+        prior: Intent,
+        acknowledgments: []const Ack,
+
+        pub const Reply = struct {
+            ack: Ack,
+            placement: Placement,
+            primary_root: u128,
+
+            pub fn mounted(self: @This(), original: Range) Range {
+                var actual = original;
+                actual.placement = self.placement;
+                actual.primary_root = self.primary_root;
+                return actual;
+            }
+        };
+
+        // Keep the seal authority immutable across a data election. Only
+        // a rollback acknowledgment may switch the physical signer. Bind
+        // that signature to the exact mounted root and voter version.
+        pub fn mountedChallenge(base: [32]u8, original: Range, actual: Range) ![32]u8 {
+            if (std.meta.eql(original, actual)) return base;
+            if (original.group != actual.group or original.shard != actual.shard or original.range != actual.range or
+                !std.meta.eql(original.bounds, actual.bounds) or std.meta.eql(original.placement, actual.placement))
+                return error.InvalidTimelineOwner;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-retirement-mount/v1");
+            hash.update(&base);
+            const place = actual.placement;
+            for ([_]u64{ actual.group, place.node, place.store, place.replica, place.version }) |n| {
+                if (n == 0) return error.InvalidTimelineOwner;
+                number(&hash, n);
+            }
+            for ([_]u128{ place.root, actual.primary_root }) |root| {
+                if (root == 0) return error.InvalidTimelineOwner;
+                var bytes: [16]u8 = undefined;
+                std.mem.writeInt(u128, &bytes, root, .big);
+                hash.update(&bytes);
+            }
+            var out: [32]u8 = undefined;
+            hash.final(&out);
+            return out;
+        }
+
+        pub fn challenge(physical: [32]u8, generation: u64, rolling_back: [32]u8, freeze: ?[]const u8) [32]u8 {
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-split-retirement/v1");
+            hash.update(&physical);
+            number(&hash, generation);
+            hash.update(&rolling_back);
+            if (freeze) |bytes| hash.update(&Freeze.identity(bytes));
+            var out: [32]u8 = undefined;
+            hash.final(&out);
+            return out;
+        }
+
+        /// Capture before_index on the data leader before checking rollback
+        /// authority. Wait for a release or ordered close under that authority.
+        pub fn sign(digest: [32]u8, prior: Intent, ordinal: usize, placement: Placement, before_index: u64, point: visibility.Progress, raw: anytype, signer: root_signing.State) !Ack {
+            if (ordinal >= prior.ranges.len) return error.InvalidTableTransitionFence;
+            const route = prior.ranges[ordinal];
+            const owner = visibility.Owner{ .lineage = (try prior.timeline()).lineage, .incarnation = try route.domain(prior.table) };
+            if (!std.meta.eql(placement, route.placement) or placement.root != signer.root_incarnation or
+                !std.meta.eql(owner, point.owner) or point.seal != null or raw.seal != null or
+                !std.meta.eql(point.position, raw.position) or before_index == 0 or point.position.index <= before_index)
+                return error.InvalidTimelineOwner;
+            const position = point.position;
+            const payload = try Ack.message(digest, route.group, position.term, position.index);
+            return .{ .term = position.term, .index = position.index, .signature = try signer.sign(&payload) };
+        }
+    };
+
+    /// One receipt per old range, including neighbors whose bounds do
+    /// not change. The destination must never sign as a parent.
+    pub const Frozen = struct {
+        progress: visibility.Progress,
+        signature: [64]u8,
+
+        pub fn expectedSeal(prepared: *const Prepared, range: Range, sequence: u64) !visibility.SourceSeal {
+            const copy = if (range.group == prepared.source)
+                try visibility.SourceSeal.splitCopy(prepared.destination_bounds, .{
+                    .marker = .{ .transition_id = prepared.transition, .attempt_epoch = prepared.attempt, .source_group_id = range.group, .destination_group_id = prepared.destination, .bootstrap_complete = true },
+                    .sequence = sequence,
+                })
+            else
+                @as([32]u8, @splat(0));
+            return .{ .plan = prepared.plan, .bounds = range.bounds, .copy = copy };
+        }
+
+        fn message(prepared: *const Prepared, ordinal: usize, point: visibility.Progress, sequence: u64) ![32]u8 {
+            if (ordinal >= prepared.prior.ranges.len) return error.InvalidTableTransitionFence;
+            const range = prepared.prior.ranges[ordinal];
+            const expected = visibility.Owner{
+                .lineage = (try prepared.prior.timeline()).lineage,
+                .incarnation = try range.domain(prepared.prior.table),
+            };
+            if (!std.meta.eql(point.owner, expected)) return error.InvalidTimelineOwner;
+            _ = try visibility.successorFloor(expected, &.{point});
+            const seal = point.seal orelse return error.InvalidTimelineOwner;
+            if (!std.meta.eql(seal, try expectedSeal(prepared, range, sequence))) return error.InvalidTableTransitionFence;
+            var hash = std.crypto.hash.Blake3.init(.{});
+            hash.update("antfly/statement-frozen-range/v1");
+            hash.update(&prepared.plan);
+            hash.update(&seal.bounds);
+            hash.update(&seal.copy);
+            hash.update(&expected.lineage);
+            hash.update(&expected.incarnation);
+            for ([_]u64{ range.group, point.position.term, point.position.index }) |n| number(&hash, n);
+            var times: [32]u8 = undefined;
+            std.mem.writeInt(u128, times[0..16], @backingInt(point.last), .big);
+            std.mem.writeInt(u128, times[16..32], @backingInt(point.closed), .big);
+            hash.update(&times);
+            var result: [32]u8 = undefined;
+            hash.final(&result);
+            return result;
+        }
+
+        /// Only the local owner supplies the independently mounted native
+        /// progress and raw group head, under a completed apply barrier.
+        pub fn sign(prepared: *const Prepared, ordinal: usize, placement: Placement, point: visibility.Progress, raw_head: anytype, sequence: u64, signer: root_signing.State) !Frozen {
+            if (ordinal >= prepared.prior.ranges.len or
+                !std.meta.eql(prepared.prior.ranges[ordinal].placement, placement) or signer.root_incarnation != placement.root or
+                !std.meta.eql(point.position, raw_head.position) or !std.meta.eql(point.seal, raw_head.seal))
+                return error.InvalidTimelineOwner;
+            const payload = try message(prepared, ordinal, point, sequence);
+            return .{ .progress = point, .signature = try signer.sign(&payload) };
+        }
+
+        /// Keys come from the metadata apply owner's current enrollment
+        /// lookup in cover order, never from the submitted receipts.
+        pub fn verifyCover(prepared: *const Prepared, sequence: u64, proofs: []const Frozen, keys: []const [32]u8) !void {
+            if (proofs.len != prepared.prior.ranges.len or proofs.len != keys.len) return error.InvalidTableTransitionFence;
+            for (proofs, keys, 0..) |proof, key, i| try proof.verify(prepared, i, sequence, key);
+        }
+
+        pub fn verify(self: Frozen, prepared: *const Prepared, ordinal: usize, sequence: u64, key: [32]u8) !void {
+            const payload = try message(prepared, ordinal, self.progress, sequence);
+            root_signing.verify(key, &payload, self.signature) catch return error.InvalidTimelineOwner;
+        }
+    };
+
+    pub fn prepare(self: Split, a: std.mem.Allocator, active: Receipt, current: Intent) !Prepared {
+        const prior = try current.digest(a);
+        if (!std.meta.eql(active, Receipt.from(current)) or current.ranges.len >= 4096 or
+            self.fence_generation <= active.generation + 2 or self.fence_generation == std.math.maxInt(u64) or
+            self.prior_epoch == 0 or self.next_epoch == 0 or self.prior_epoch == self.next_epoch or
+            self.transition == 0 or self.attempt == 0 or
+            !std.mem.lessThan(u8, self.start, self.boundary) or
+            (self.end.len != 0 and !std.mem.lessThan(u8, self.boundary, self.end)))
+            return error.InvalidTableTransitionFence;
+        const digest = local.storage_statement_read_fence.RankedRead.rangeDigest;
+        if (!std.meta.eql(self.destination.bounds, digest(self.boundary, self.end)))
+            return error.InvalidTableTransitionFence;
+        var source_index: ?usize = null;
+        for (current.ranges, 0..) |r, i| {
+            if (r.group == self.destination.group) return error.InvalidTableTransitionFence;
+            if (r.group == self.source) source_index = i;
+        }
+        const slot = source_index orelse return error.InvalidTableTransitionFence;
+        // Splits preserve the namespace of copied rows. The destination
+        // receives a distinct owner domain through its own primary root.
+        if (current.ranges[slot].shard != self.destination.shard or
+            current.ranges[slot].range != self.destination.range or
+            current.ranges[slot].primary_root == self.destination.primary_root)
+            return error.InvalidTableTransitionFence;
+        if (!std.meta.eql(current.ranges[slot].bounds, digest(self.start, self.end)))
+            return error.InvalidTableTransitionFence;
+        const ranges = try a.alloc(Range, current.ranges.len + 1);
+        errdefer a.free(ranges);
+        @memcpy(ranges[0 .. slot + 1], current.ranges[0 .. slot + 1]);
+        ranges[slot].bounds = digest(self.start, self.boundary);
+        ranges[slot + 1] = self.destination;
+        @memcpy(ranges[slot + 2 ..], current.ranges[slot + 1 ..]);
+        var next = current;
+        next.ranges = ranges;
+        const prepared = try next.digest(a);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-split/v2");
+        for ([_]u64{ self.fence_generation, self.prior_epoch, self.next_epoch }) |n| number(&hash, n);
+        hash.update(&prior);
+        hash.update(&prepared);
+        for ([_]u64{ self.transition, self.attempt, self.source, self.destination.group }) |n| number(&hash, n);
+        var plan: [32]u8 = undefined;
+        hash.final(&plan);
+        return .{
+            .plan = plan,
+            .prior_cut = active.digest,
+            .prior_epoch = self.prior_epoch,
+            .next_epoch = self.next_epoch,
+            .prior = current,
+            .next = next,
+            .source = self.source,
+            .destination = self.destination.group,
+            .boundary = self.boundary,
+            .end = self.end,
+            .destination_bounds = self.destination.bounds,
+            .transition = self.transition,
+            .attempt = self.attempt,
+        };
+    }
+};
+
+/// A read-barrier observation permits selecting a different signer for
+/// the same logical cut. It is never evidence of an installed baseline.
+/// Bind pre-copy acknowledgements to the installed cut and a fresh
+/// challenge. An ordinary discovery response cannot certify a barrier.
+pub fn splitBarrierChallenge(nonce: [32]u8, activation: [32]u8) [32]u8 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/statement-pre-copy/v1");
+    hash.update(&nonce);
+    hash.update(&activation);
+    var result: [32]u8 = undefined;
+    hash.final(&result);
+    return result;
+}
+
+pub const OwnerProof = struct {
+    drained: bool = false,
+    placement: Placement,
+    primary_root: u128,
+    term: u64,
+    signature: [64]u8,
+
+    fn message(self: @This(), challenge: [32]u8, table: u64, group: u64) ![32]u8 {
+        return self.domainMessage(challenge, table, group, if (self.drained) "antfly/statement-drained/v1" else "antfly/statement-owner/v1");
+    }
+
+    fn domainMessage(self: @This(), challenge: [32]u8, table: u64, group: u64, domain: []const u8) ![32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update(domain);
+        hash.update(&challenge);
+        const p = self.placement;
+        for ([_]u64{ table, group, self.term, p.node, p.store, p.replica, p.version }) |n| {
+            if (n == 0) return error.InvalidTimelineOwner;
+            number(&hash, n);
+        }
+        for ([_]u128{ p.root, self.primary_root }) |root| {
+            if (root == 0) return error.InvalidTimelineOwner;
+            var bytes: [16]u8 = undefined;
+            std.mem.writeInt(u128, &bytes, root, .big);
+            hash.update(&bytes);
+        }
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    pub fn sign(challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State) !@This() {
+        return signPhase(challenge, table, group, placement, primary_root, term, signer, false);
+    }
+
+    pub fn signPhase(challenge: [32]u8, table: u64, group: u64, placement: Placement, primary_root: u128, term: u64, signer: root_signing.State, drained: bool) !@This() {
+        if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        var proof = @This(){ .drained = drained, .placement = placement, .primary_root = primary_root, .term = term, .signature = @splat(0) };
+        const payload = try proof.message(challenge, table, group);
+        proof.signature = try signer.sign(&payload);
+        return proof;
+    }
+
+    pub fn verify(self: @This(), challenge: [32]u8, table: u64, group: u64, key: [32]u8) !void {
+        const payload = try self.message(challenge, table, group);
+        root_signing.verify(key, &payload, self.signature) catch return error.InvalidTimelineOwner;
+    }
+
+    pub fn successor(self: @This(), a: std.mem.Allocator, prior: Intent, group: u64, key: [32]u8) !Intent {
+        const challenge = try prior.digest(a);
+        try self.verify(challenge, prior.table, group, key);
+        if (prior.placement_epoch == std.math.maxInt(u64)) return error.InvalidTableTransitionFence;
+        const routes = try a.dupe(Range, prior.ranges);
+        errdefer a.free(routes);
+        for (routes) |*r| {
+            if (r.group != group) continue;
+            if (std.meta.eql(self.placement, r.placement)) return error.InvalidTimelineOwner;
+            r.placement = self.placement;
+            r.primary_root = self.primary_root;
+            break;
+        } else return error.InvalidTimelineOwner;
+        var next = prior;
+        next.ranges = routes;
+        next.placement_epoch += 1;
+        next.previous = challenge;
+        if (!next.sameCut(prior)) return error.InvalidTableTransitionFence;
+        _ = try next.digest(a);
+        return next;
+    }
+};
+
+pub const Ack = struct {
+    term: u64,
+    index: u64,
+    signature: [64]u8,
+
+    fn message(digest: [32]u8, group: u64, term: u64, index: u64) ![32]u8 {
+        if (term == 0 or index == 0) return error.InvalidTimelinePosition;
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/statement-baseline/v1");
+        hash.update(&digest);
+        number(&hash, group);
+        number(&hash, term);
+        number(&hash, index);
+        var out: [32]u8 = undefined;
+        hash.final(&out);
+        return out;
+    }
+
+    /// Called by the ordered apply owner with a committed prepare and its
+    /// independently resolved local placement. Never derive the physical
+    /// target from a caller's proposed acknowledgment.
+    pub fn install(a: std.mem.Allocator, intent: Intent, group: u64, placement: Placement, db: anytype, position: local.storage_db_apply_receipts.OrderedApplyReceipt, predecessor: u64, signer: root_signing.State) !Ack {
+        const i = for (intent.ranges, 0..) |r, n| {
+            if (r.group == group) break n;
+        } else return error.InvalidTimelineOwner;
+        const route = intent.ranges[i];
+        if (placement.root != signer.root_incarnation or !std.meta.eql(route.placement, placement))
+            return error.InvalidTimelineOwner;
+        const installed = try intent.installReplica(a, route, db, position, predecessor);
+        return sign(a, intent, i, installed, signer);
+    }
+
+    /// Reissue a lost receipt after election or log compaction. The raw
+    /// route and primary checkpoint must independently identify the cut.
+    /// This operation cannot install a baseline on a missing replica.
+    pub fn recover(a: std.mem.Allocator, intent: Intent, accepted: [32]u8, record: anytype, placement: Placement, db: anytype, signer: root_signing.State) !Ack {
+        const group = record.fence.route.group_id;
+        try record.verifyPreparation(a, intent, accepted);
+        const ordinal = for (intent.ranges, 0..) |route, i| {
+            if (route.group == group) break i;
+        } else return error.InvalidTimelineOwner;
+        const route = intent.ranges[ordinal];
+        if (!std.meta.eql(route.placement, placement) or signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        const installed = try db.verifyOrderedTimelineBaseline(.{
+            .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) },
+            .term = record.installed.term,
+            .index = record.installed.index,
+            .predecessor = 0,
+        }, Time.tick(intent.baseline), route.bounds);
+        return sign(a, intent, ordinal, installed, signer);
+    }
+
+    /// Only the ordered baseline installer supplies this result. A
+    /// progress sample from an ordinary write is not an installation.
+    pub fn sign(a: std.mem.Allocator, intent: Intent, ordinal: usize, installed: visibility.InstalledBaseline, signer: root_signing.State) !Ack {
+        if (ordinal >= intent.ranges.len) return error.InvalidTableTransitionFence;
+        const route = intent.ranges[ordinal];
+        const point = installed.progress;
+        const owner = visibility.Owner{ .lineage = (try intent.timeline()).lineage, .incarnation = try route.domain(intent.table) };
+        if (!std.meta.eql(owner, point.owner) or signer.root_incarnation != route.placement.root or installed.binding.root != route.primary_root or
+            !std.meta.eql(installed.binding.domain(), @as(?[16]u8, owner.incarnation)) or
+            point.closed != Time.tick(intent.baseline) or point.last != point.closed)
+            return error.InvalidTimelineBaseline;
+        const pos = point.position;
+        const payload = try message(try intent.digest(a), route.group, pos.term, pos.index);
+        return .{ .term = pos.term, .index = pos.index, .signature = try signer.sign(&payload) };
+    }
+
+    /// The key is loaded from the current enrolled root in metadata
+    /// apply. The submitted command cannot supply its own verifier.
+    pub fn verify(self: Ack, digest: [32]u8, route: Range, public_key: [32]u8) !void {
+        const payload = try message(digest, route.group, self.term, self.index);
+        root_signing.verify(public_key, &payload, self.signature) catch return error.InvalidTimelineBaseline;
+    }
+};
+
+/// Rebuild the entire command from the Raft projection. Never carry a
+/// partial set of signatures across attempts. The range receiver must
+/// independently verify the accepted preparation before mutating storage.
+pub fn collect(a: std.mem.Allocator, group: u64, table: u64, pending: []const u8, driver: anytype) ![]u8 {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    const intent = try decode(arena, Intent, pending);
+    if (intent.metadata_group != group or intent.table != table) return error.InvalidTableTransitionFence;
+    const digest = try intent.digest(arena);
+    const replies = try arena.alloc(Ack, intent.ranges.len);
+    try driver.installAll(intent, digest, replies);
+    try driver.checkpoint();
+    const result = try std.json.Stringify.valueAlloc(a, Activation{ .intent = intent, .acknowledgments = replies }, .{});
+    errdefer a.free(result);
+    if (result.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence;
+    return result;
+}
+
+pub const Activation = struct {
+    intent: Intent,
+    acknowledgments: []const Ack,
+};
+
+pub fn decode(a: std.mem.Allocator, comptime T: type, bytes: []const u8) !T {
+    if (bytes.len == 0 or bytes.len > 4 * 1024 * 1024) return error.InvalidTableTransitionFence;
+    return std.json.parseFromSliceLeaky(T, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidTableTransitionFence,
+    };
+}

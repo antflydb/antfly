@@ -872,8 +872,12 @@ pub const WalReplicaState = struct {
         const task = try self.alloc.create(AppendTask);
         task.* = .{ .owner = self, .encoded = &.{}, .checkpoint = checkpoint, .watermark = watermark, .applied = self.applied_index, .completed_applied = self.completed_applied_index, .cleanup = self.cleanup_snapshot, .wake = wake };
         errdefer AppendTask.deinit(task);
-        if (checkpoint) task.encoded = try self.encodeCurrentState();
-        if (!admission.admits(task.encoded.len +| @sizeOf(AppendTask))) {
+        if (checkpoint) {
+            task.encoded = try self.encodeCheckpoint(null, null, admission) orelse {
+                AppendTask.deinit(task);
+                return null;
+            };
+        } else if (!admission.admits(@sizeOf(AppendTask))) {
             AppendTask.deinit(task);
             return null;
         }
@@ -898,11 +902,10 @@ pub const WalReplicaState = struct {
             .bytes => null,
         }, .applied = self.applied_index, .completed_applied = self.completed_applied_index, .cleanup = self.cleanup_snapshot, .wake = wake };
         errdefer AppendTask.deinit(task);
-        task.encoded = try self.encodeCheckpoint(metadata, compact_index);
-        if (!admission.admits(task.encoded.len +| @sizeOf(AppendTask))) {
+        task.encoded = try self.encodeCheckpoint(metadata, compact_index, admission) orelse {
             AppendTask.deinit(task);
             return null;
-        }
+        };
         return try task.start();
     }
 
@@ -1208,10 +1211,10 @@ pub const WalReplicaState = struct {
     }
 
     fn encodeCurrentState(self: *WalReplicaState) ![]u8 {
-        return self.encodeCheckpoint(null, null);
+        return (try self.encodeCheckpoint(null, null, null)).?;
     }
 
-    fn encodeCheckpoint(self: *WalReplicaState, snapshot_override: ?raft_engine.core.types.SnapshotMetadata, compact_override: ?u64) ![]u8 {
+    fn encodeCheckpoint(self: *WalReplicaState, snapshot_override: ?raft_engine.core.types.SnapshotMetadata, compact_override: ?u64, admission: ?*storage_iface.PersistenceAdmission) !?[]u8 {
         var buffer = std.ArrayListUnmanaged(u8).empty;
         errdefer buffer.deinit(self.alloc);
 
@@ -1229,14 +1232,12 @@ pub const WalReplicaState = struct {
         try appendInt(u64, self.alloc, &buffer, self.completed_applied_index);
         try encodeConfState(self.alloc, &buffer, if (snapshot_override) |metadata| metadata.conf_state else initial_state.conf_state);
 
+        // Encoding is synchronous under the replica owner. Borrow the
+        // immutable inputs for this call. Only the encoded bytes escape.
         const snapshot = if (snapshot_override) |metadata|
-            try (raft_engine.core.types.Snapshot{ .metadata = metadata, .data = &.{} }).clone(self.alloc)
+            raft_engine.core.types.Snapshot{ .metadata = metadata, .data = &.{} }
         else
-            try self.store.storage().snapshot(self.alloc);
-        defer {
-            var owned = snapshot;
-            owned.deinit(self.alloc);
-        }
+            self.store.snapshot_state;
         const has_snapshot = snapshot.metadata.index != 0 or snapshot.metadata.term != 0 or snapshot.data.len > 0 or snapshot.metadata.conf_state.voters.len > 0;
         try appendBool(self.alloc, &buffer, has_snapshot);
         if (has_snapshot) try encodeSnapshot(self.alloc, &buffer, snapshot);
@@ -1244,16 +1245,28 @@ pub const WalReplicaState = struct {
         try appendInt(u64, self.alloc, &buffer, if (compact_override) |index| try self.store.storage().term(index) else self.store.compactedTerm());
 
         const first_index = if (compact_override) |index| index + 1 else try self.store.storage().firstIndex();
-        const last_index = try self.store.storage().lastIndex();
-        const persisted_entries = if (last_index + 1 > first_index)
-            try self.store.storage().entries(self.alloc, first_index, last_index + 1, 0)
-        else
-            try self.alloc.dupe(raft_engine.core.Entry, &.{});
-        defer raft_engine.core.types.freeEntries(self.alloc, persisted_entries);
-
+        var persisted_entries: []const raft_engine.core.Entry = self.store.entries_state.items;
+        while (persisted_entries.len != 0 and persisted_entries[0].index < first_index) {
+            persisted_entries = persisted_entries[1..];
+        }
         try appendInt(u32, self.alloc, &buffer, @intCast(persisted_entries.len));
-        for (persisted_entries) |entry| try encodeEntry(self.alloc, &buffer, entry);
 
+        // A busy persistence queue can reject this image repeatedly. Charge
+        // the complete suffix before allocating or copying any of its data.
+        var total = buffer.items.len;
+        for (persisted_entries) |entry| {
+            // encodeEntry writes term, index, tag and a length-prefixed payload.
+            total = total +| (2 * @sizeOf(u64) + 1 + @sizeOf(u32)) +| entry.data.len;
+        }
+        if (admission) |budget| {
+            if (!budget.admits(total +| @sizeOf(AppendTask))) {
+                buffer.deinit(self.alloc);
+                return null;
+            }
+        }
+        try buffer.ensureTotalCapacityPrecise(self.alloc, total);
+        for (persisted_entries) |entry| try encodeEntry(self.alloc, &buffer, entry);
+        std.debug.assert(buffer.items.len == total);
         return try buffer.toOwnedSlice(self.alloc);
     }
 
@@ -1964,6 +1977,47 @@ test "wal replica state migrates legacy checkpoints and delta tails" {
 
 test "wal replica state defaults to lsm backend" {
     try std.testing.expectEqual(wal_mod.StorageBackend.lsm, ((WalReplicaStateConfig{}).wal).resolvedBackend());
+}
+
+test "wal replica state admits the exact checkpoint suffix before copying payloads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/wal-budget", .{tmp.sub_path});
+    defer alloc.free(root);
+    var layout = try storage_mod.ReplicaPathLayout.initForReplica(alloc, root, 177, 3);
+    defer layout.deinit(alloc);
+    var state = try WalReplicaState.init(alloc, layout, .{});
+    defer state.deinit();
+    const payload = try alloc.alloc(u8, 65536);
+    defer alloc.free(payload);
+    @memset(payload, 7);
+    try state.store.append(&.{
+        .{ .term = 1, .index = 1, .entry_type = .normal, .data = payload },
+        .{ .term = 1, .index = 2, .entry_type = .normal, .data = @constCast("suffix") },
+    });
+    const bytes = try state.encodeCurrentState();
+    defer alloc.free(bytes);
+    const need = bytes.len + @sizeOf(WalReplicaState.AppendTask);
+    var admission = storage_iface.PersistenceAdmission{ .max_bytes = need - 1 };
+    {
+        // A payload clone or full checkpoint allocation would exhaust this.
+        var scratch: [4096]u8 = undefined;
+        var small = std.heap.FixedBufferAllocator.init(&scratch);
+        const original = state.alloc;
+        state.alloc = small.allocator();
+        defer state.alloc = original;
+        try std.testing.expect(try state.encodeCheckpoint(null, null, &admission) == null);
+    }
+    try std.testing.expectEqual(need, admission.observed_bytes);
+    admission.max_bytes = need;
+    const admitted = (try state.encodeCheckpoint(null, null, &admission)).?;
+    defer alloc.free(admitted);
+    try std.testing.expectEqualSlices(u8, bytes, admitted);
+    const suffix = (try state.encodeCheckpoint(.{ .index = 1, .term = 1 }, 1, &admission)).?;
+    defer alloc.free(suffix);
+    try std.testing.expectEqual(suffix.len + @sizeOf(WalReplicaState.AppendTask), admission.observed_bytes);
+    try std.testing.expect(suffix.len < 4096);
 }
 
 test "wal replica state persists ready updates across reopen" {

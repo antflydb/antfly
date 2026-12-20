@@ -33,11 +33,42 @@ const Source = struct {
     methods: []const Str = &.{},
     filters: []const Str = &.{},
     last_sync: i64 = 0,
+    sync_state: Str = "",
+    unavailable_files: usize = 0,
 };
 const Page = struct { revision: Str, data: []const Source, next_cursor: Str = "" };
+const Freshness = struct {
+    read_revision: u64,
+    target_revision: u64,
+    caught_up: bool,
+    group_id: ?u64 = null,
+
+    fn check(self: Freshness) !void {
+        if (self.read_revision > self.target_revision or self.caught_up != (self.read_revision == self.target_revision))
+            return error.InvalidSourceResponse;
+    }
+};
+
+fn laggingShards(a: A, scalar: ?Freshness, shards: []const Freshness) !usize {
+    if (scalar) |f| {
+        if (shards.len != 0 or f.group_id != null) return error.InvalidSourceResponse;
+        try f.check();
+    }
+    var seen = std.AutoHashMapUnmanaged(u64, void).empty;
+    defer seen.deinit(a);
+    var lagging: usize = 0;
+    for (shards) |shard| {
+        const id = shard.group_id orelse return error.InvalidSourceResponse;
+        if (id == 0 or (try seen.getOrPut(a, id)).found_existing) return error.InvalidSourceResponse;
+        try shard.check();
+        if (!shard.caught_up) lagging += 1;
+    }
+    return lagging;
+}
+
 const Response = struct {
     hits: []const struct { source_id: Str, item_id: Str, title: Str, uri: Str = "", snippet: Str = "", probability: ?f64 = null },
-    outcomes: []const struct { source_id: Str, status: Str, truncated: bool = false, retry_after: u32 = 0, method: Str = "" },
+    outcomes: []const struct { source_id: Str, status: Str, freshness: ?Freshness = null, shard_freshness: []const Freshness = &.{}, truncated: bool = false, retry_after: u32 = 0, method: Str = "" },
     answer: Str = "",
     answer_status: Str = "",
     partial: bool,
@@ -114,27 +145,40 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
         for (cursor) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return error.InvalidSourceResponse;
     } else return error.InvalidSourceResponse;
     const rows = sources.items;
-    if (o.doctor) {
-        std.debug.print("Connected to the source service. {d} authorized sources.\n", .{rows.len});
-        for (rows) |s| if (!eq(s.mode, "live")) {
-            var db = try connection.Session.init(a, io, profile, o.table_token);
-            defer db.deinit();
-            _ = try @import("catalog.zig").discoverOutput(a, io, profile.url, o.source_table, o.table_token, o.source_principals.items, o.timeout_ms, &db, @import("catalog.zig").Output.fromOptions(o));
-            break;
-        };
-    }
     const stdout = std.Io.File.stdout();
     var output: std.Io.Writer.Allocating = .init(a);
     const writer = &output.writer;
     if (o.source_list) {
         if (o.json) try writer.print("{s}\n", .{try std.json.Stringify.valueAlloc(a, rows, .{})}) else {
-            try writer.writeAll("SOURCE\tPROVIDER\tMODE\tSTATUS\n");
-            for (rows) |s| try writer.print("{s}\t{s}\t{s}\t{s}\n", .{ try clean(a, s.name), try clean(a, s.provider), s.mode, try clean(a, s.status) });
+            try writer.writeAll("SOURCE\tPROVIDER\tMODE\tSTATUS\tREFRESH\tUNAVAILABLE FILES\tMETHODS\n");
+            for (rows) |s| {
+                try writer.print("{s}\t{s}\t{s}\t{s}\t{s}\t{d}\t", .{ try clean(a, s.name), try clean(a, s.provider), s.mode, try clean(a, s.status), try clean(a, s.sync_state), s.unavailable_files });
+                for (s.methods, 0..) |method, i| {
+                    if (i != 0) try writer.writeAll(",");
+                    try writer.writeAll(try clean(a, method));
+                }
+                if (s.methods.len == 0 and eq(s.mode, "indexed")) try writer.writeAll("no ranked method");
+                try writer.writeByte('\n');
+            }
         }
         if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
         try stdout.writeStreamingAll(io, output.written());
         if (o.doctor) {
-            for (rows) |s| if (!eq(s.status, "connected") and !eq(s.status, "searchable")) return 2;
+            // Diagnose the same authorized catalog used for ranked search. The
+            // exact-search database may expose different sources and credentials.
+            std.debug.print("Connected to the source service. {d} authorized sources.\n", .{rows.len});
+            var unhealthy: usize = 0;
+            for (rows) |s| {
+                const missing_method = eq(s.mode, "indexed") and s.methods.len == 0;
+                const failed_refresh = eq(s.sync_state, "failed") or eq(s.sync_state, "partial");
+                if ((eq(s.status, "connected") or eq(s.status, "searchable")) and !missing_method and s.unavailable_files == 0 and !failed_refresh) continue;
+
+                unhealthy += 1;
+                const name = try clean(a, s.name);
+                std.debug.print("{s}: status={s}, refresh={s}, unavailable files={d}\n", .{ name, try clean(a, s.status), try clean(a, s.sync_state), s.unavailable_files });
+                if (missing_method) std.debug.print("{s}: configure a ranked search index and sync this source.\n", .{name});
+            }
+            if (unhealthy != 0) return 2;
         }
         return 0;
     }
@@ -182,7 +226,9 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     const response = try std.json.parseFromSliceLeaky(Response, a, raw_response, .{ .ignore_unknown_fields = true });
     if (response.outcomes.len != ids.items.len or response.hits.len > 20) return error.InvalidSourceResponse;
     var partial = false;
-    for (response.outcomes, ids.items) |item, id| {
+    var lagging: [16]usize = undefined;
+    for (response.outcomes, ids.items, 0..) |item, id, i| {
+        lagging[i] = try laggingShards(a, item.freshness, item.shard_freshness);
         if (!eq(item.source_id, id)) return error.InvalidSourceResponse;
         if (!eq(item.status, "ok")) partial = true;
     }
@@ -210,8 +256,12 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
             if (h.snippet.len != 0) try writer.print("   {s}\n", .{try clean(a, h.snippet)});
         }
         var source_truncated = false;
-        for (response.outcomes) |s| {
+        for (response.outcomes, 0..) |s, i| {
+            if (lagging[i] != 0) std.debug.print("{s} is catching up on {d} of {d} shards.\n", .{ try clean(a, try label(rows, s.source_id)), lagging[i], s.shard_freshness.len });
             source_truncated = source_truncated or s.truncated;
+            if (s.freshness) |f| {
+                if (!f.caught_up) std.debug.print("{s} is catching up (revision {d} of {d}).\n", .{ try clean(a, try label(rows, s.source_id)), f.read_revision, f.target_revision });
+            }
             if (s.retry_after > 0) std.debug.print("Retry {s} in {d}s\n", .{ try clean(a, try label(rows, s.source_id)), s.retry_after });
             if (!eq(s.status, "ok") or s.truncated or eq(s.method, "keyword")) std.debug.print("{s}: {s} {s}{s}\n", .{ try clean(a, try label(rows, s.source_id)), try clean(a, s.status), try clean(a, s.method), if (s.truncated) " (truncated)" else "" });
         }
@@ -220,4 +270,14 @@ pub fn run(a: A, io: std.Io, env: *const std.process.Environ.Map, profile: conne
     if (output.written().len > o.max_output_bytes) return error.OutputLimitExceeded;
     try stdout.writeStreamingAll(io, output.written());
     return if (response.partial or unavailable) 2 else if (response.hits.len == 0) 1 else 0;
+}
+
+test "ranked freshness validates independent shard counters" {
+    const a = std.testing.allocator;
+    const one: Freshness = .{ .group_id = 19, .read_revision = 103, .target_revision = 105, .caught_up = false };
+    var two: Freshness = .{ .group_id = 23, .read_revision = 8, .target_revision = 8, .caught_up = true };
+    try std.testing.expectEqual(@as(usize, 1), try laggingShards(a, null, &.{ one, two }));
+    try std.testing.expectError(error.InvalidSourceResponse, laggingShards(a, null, &.{ one, one }));
+    two.read_revision = 7;
+    try std.testing.expectError(error.InvalidSourceResponse, laggingShards(a, null, &.{ one, two }));
 }

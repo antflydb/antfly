@@ -16,6 +16,7 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/html/charset"
 )
@@ -543,7 +545,10 @@ func (c *CollaborationConnector) readWorkspaceDrive(ctx context.Context, r Reque
 	if err != nil {
 		return nil, err
 	}
-	if configString(item.Metadata, "export_mime_type") != "" || !extractBinary {
+	if configString(item.Metadata, "export_mime_type") != "" {
+		return data, nil
+	}
+	if !extractBinary && bytes.IndexByte(data, 0) < 0 && utf8.Valid(data) {
 		return data, nil
 	}
 	extract := c.Extractor

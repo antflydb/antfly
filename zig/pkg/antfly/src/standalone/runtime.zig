@@ -2369,7 +2369,7 @@ const LocalStandaloneMetadata = struct {
         var stable = view.table_id == request.table_id;
         if (stable) if (request.route_check) |check| {
             const fence = try antfly.public_api.table_catalog.generationDecisionRoute(generation, request.table_name, check.route.group_id, budget);
-            stable = fence.topology_epoch == check.topology_epoch and std.meta.eql(fence.route, check.route);
+            stable = check.matches(fence.topology_epoch, fence.statement_timeline, fence.route);
         };
         return .{ .stable = stable, .route_checked = request.route_check != null, .catalog_revision = catalog.catalog_revision, .metadata_group_id = catalog.metadata_group_id, .metadata_incarnation = catalog.metadata_incarnation };
     }

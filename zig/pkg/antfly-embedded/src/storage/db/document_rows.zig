@@ -344,7 +344,7 @@ pub const Implementation = struct {
                 if (session.policy) |evaluation| if (!try evaluation.permitsDocument(bytes)) return .@"continue";
                 const visible = if (session.privacy) |policy| try Source.privacy_read.project(temporary, policy, key, bytes, &session.txn) else bytes;
                 const root = try std.json.parseFromSliceLeaky(std.json.Value, temporary, visible, .{ .parse_numbers = false });
-                if (session.filter) |*filter| if (!try filter.matchesJson(temporary, key, root)) return .@"continue";
+                if (session.filter) |*filter| if (!try filter.compiled.matchesPreservedNumbers(temporary, key, root)) return .@"continue";
                 if (session.conditions.len != 0) {
                     const condition_row = try session.condition_projection.projectValue(temporary, key, 0, root);
                     for (session.conditions) |condition| {

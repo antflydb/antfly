@@ -2010,6 +2010,18 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (phase_value != .string or txn_value != .string or txn_value.string.len != 32) return error.InvalidBatchRequest;
         var txn_id: db_types.TxnId = undefined;
         _ = std.fmt.hexToBytes(&txn_id, txn_value.string) catch return error.InvalidBatchRequest;
+        // A routing hint only. The receiving leader verifies the durable
+        // coordinator decision before resolving a participant without BEGIN.
+        if (std.mem.eql(u8, phase_value.string, "resolve_statement_abort_v1")) {
+            if (object.count() != 5 or out.req.restore_staging_scope != null) return error.InvalidBatchRequest;
+            const status = object.get("status") orelse return error.InvalidBatchRequest;
+            const group = try parseInternalU64(object.get("statement_abort_group") orelse return error.InvalidBatchRequest);
+            const version = try parseInternalU64(object.get("commit_version") orelse return error.InvalidBatchRequest);
+            if (status != .string or !std.mem.eql(u8, status.string, "aborted") or group == 0 or version == 0)
+                return error.InvalidBatchRequest;
+            break :transaction .{ .resolve = .{ .txn_id = txn_id, .status = .aborted, .statement_abort_group = group, .commit_version = version } };
+        }
+        if (object.get("statement_abort_group") != null) return error.InvalidBatchRequest;
         const external_history_begin = std.mem.eql(u8, phase_value.string, "external_begin_completion_v1");
         const external_history_prepare = std.mem.eql(u8, phase_value.string, "external_prepare_completion_v1");
         const external_vote_admitted_at_ns = if (object.get("external_vote_admitted_at_ns")) |admission_value| admitted: {
@@ -3359,36 +3371,44 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                 }
             },
             .resolve => |resolve| {
-                const dag_resolve = resolve.dag_source_acceptances.len != 0;
-                if (resolve.dag_publication_cycle and (dag_resolve or resolve.status != .aborted or
-                    resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
-                    return error.InvalidBatchRequest;
-                if (dag_resolve and (resolve.dag_source_acceptances.len > 64 or resolve.status != .committed or
-                    resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
-                    return error.InvalidBatchRequest;
-                if (resolve.external_decision_owner != null and (resolve.source_purpose != null or resolve.source_scope != null)) return error.InvalidBatchRequest;
-                try validateSourceCompletionPurpose(resolve.source_purpose, resolve.completion_owner);
-                if (resolve.external_decision_owner) |external| {
-                    if (resolve.completion_owner) |owner| try validateExternalCompletionOwner(external, owner);
+                if (resolve.statement_abort_group != 0) {
+                    if (resolve.status != .aborted or resolve.commit_version == 0 or req.restore_staging_scope != null or resolve.external_decision_owner != null or resolve.completion_owner != null or resolve.source_scope != null or resolve.source_purpose != null or resolve.dag_publication_cycle or resolve.dag_source_acceptances.len != 0)
+                        return error.InvalidBatchRequest;
+                    try writer.print("\"phase\":\"resolve_statement_abort_v1\",\"txn_id\":\"{s}\",\"status\":\"aborted\",\"commit_version\":\"{d}\",\"statement_abort_group\":\"{d}\"", .{
+                        &std.fmt.bytesToHex(resolve.txn_id, .lower), resolve.commit_version, resolve.statement_abort_group,
+                    });
+                } else {
+                    const dag_resolve = resolve.dag_source_acceptances.len != 0;
+                    if (resolve.dag_publication_cycle and (dag_resolve or resolve.status != .aborted or
+                        resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
+                        return error.InvalidBatchRequest;
+                    if (dag_resolve and (resolve.dag_source_acceptances.len > 64 or resolve.status != .committed or
+                        resolve.external_decision_owner == null or resolve.completion_owner != null or req.restore_staging_scope != null))
+                        return error.InvalidBatchRequest;
+                    if (resolve.external_decision_owner != null and (resolve.source_purpose != null or resolve.source_scope != null)) return error.InvalidBatchRequest;
+                    try validateSourceCompletionPurpose(resolve.source_purpose, resolve.completion_owner);
+                    if (resolve.external_decision_owner) |external| {
+                        if (resolve.completion_owner) |owner| try validateExternalCompletionOwner(external, owner);
+                    }
+                    if (resolve.source_scope) |scope| {
+                        try scope.validate();
+                        if (resolve.source_purpose == null) return error.InvalidBatchRequest;
+                    }
+                    const txn_hex = std.fmt.bytesToHex(resolve.txn_id, .lower);
+                    if (resolve.completion_owner) |owner| {
+                        try owner.validate();
+                        try validateCompletionControlRequest(req);
+                        if (resolve.status == .pending or resolve.commit_version == 0) return error.InvalidBatchRequest;
+                    }
+                    try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
+                        if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) "external_resolve_dag_v1" else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
+                    });
+                    if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
+                    if (resolve.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
+                    if (resolve.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});
+                    if (resolve.source_scope) |scope| try writer.print(",\"source_scope\":{f}", .{std.json.fmt(scope, .{})});
+                    if (resolve.source_purpose) |purpose| try writer.print(",\"source_purpose\":{f}", .{std.json.fmt(purpose, .{})});
                 }
-                if (resolve.source_scope) |scope| {
-                    try scope.validate();
-                    if (resolve.source_purpose == null) return error.InvalidBatchRequest;
-                }
-                const txn_hex = std.fmt.bytesToHex(resolve.txn_id, .lower);
-                if (resolve.completion_owner) |owner| {
-                    try owner.validate();
-                    try validateCompletionControlRequest(req);
-                    if (resolve.status == .pending or resolve.commit_version == 0) return error.InvalidBatchRequest;
-                }
-                try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"status\":{f},\"commit_version\":\"{d}\"", .{
-                    if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) "external_resolve_dag_v1" else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
-                });
-                if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
-                if (resolve.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
-                if (resolve.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});
-                if (resolve.source_scope) |scope| try writer.print(",\"source_scope\":{f}", .{std.json.fmt(scope, .{})});
-                if (resolve.source_purpose) |purpose| try writer.print(",\"source_purpose\":{f}", .{std.json.fmt(purpose, .{})});
             },
             .publish_completion => |publication| {
                 try validateCompletionControlRequest(req);
@@ -5852,4 +5872,23 @@ test "completion begin wire nonhistory producer phases cannot downgrade or acqui
             try std.testing.expectError(error.InvalidBatchRequest, parseInternalBatchRequest(a, promoted));
         }
     }
+}
+
+test "routed statement abort preserves coordinator only for typed recovery" {
+    const a = std.testing.allocator;
+    var request: db_types.BatchRequest = .{ .transaction = .{ .resolve = .{ .txn_id = @splat(5), .status = .aborted, .commit_version = 21, .statement_abort_group = 42 } } };
+    const raw = try encodeBatchRequest(a, request);
+    defer a.free(raw);
+    var decoded = try parseInternalBatchRequest(a, raw);
+    defer decoded.deinit(a);
+    try std.testing.expectEqualDeep(request.transaction, decoded.req.transaction);
+    var json = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer json.deinit();
+    const transaction = json.value.object.getPtr("_transaction").?;
+    try transaction.object.put(json.arena.allocator(), "phase", .{ .string = "resolve" });
+    const invalid = try std.json.Stringify.valueAlloc(a, json.value, .{});
+    defer a.free(invalid);
+    try std.testing.expectError(error.InvalidBatchRequest, parseInternalBatchRequest(a, invalid));
+    request.transaction.?.resolve.status = .committed;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
 }

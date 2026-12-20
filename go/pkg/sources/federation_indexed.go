@@ -214,6 +214,36 @@ func projectedString(raw json.RawMessage, path string) string {
 func indexedPage(raw []byte, r SearchRequest, fields *DocumentFields, memberField string) (RankedPage, error) {
 	return viewerPage(context.Background(), raw, r, fields, memberField, nil)
 }
+
+// A proof keeps only the provider identities and revisions admitted for
+// this page. Recheck before release and after each blocking model call.
+type viewerProof struct {
+	check ViewerAuthorizer
+	items []ViewerItem
+}
+
+func (p RankedPage) verifyViewers(ctx context.Context) *SearchFailure {
+	for _, proof := range p.proofs {
+		if ctx.Err() != nil {
+			return &SearchFailure{Code: "timeout"}
+		}
+		allowed, err := proof.check(ctx, proof.items)
+		if ctx.Err() != nil {
+			return &SearchFailure{Code: "timeout"}
+		}
+		if failure, ok := err.(*SearchFailure); ok && failure.Code == "throttled" {
+			return &SearchFailure{Code: "throttled", RetryAfter: max(0, min(86400, failure.RetryAfter))}
+		}
+		if err != nil || len(allowed) != len(proof.items) {
+			return &SearchFailure{Code: "unavailable"}
+		}
+		if slices.Contains(allowed, false) {
+			return &SearchFailure{Code: "access_changed"}
+		}
+	}
+	return nil
+}
+
 func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *DocumentFields, memberField string, viewer ViewerAuthorizer) (RankedPage, error) {
 	if fields == nil {
 		fields = CanonicalDocumentFields()
@@ -239,7 +269,11 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 	var env struct {
 		response
 		Responses []response
-		Info      struct{ Consistency string } `json:"source_search"`
+		Info      struct {
+			Consistency    string
+			Freshness      *management.ReadFreshness
+			ShardFreshness []management.ShardFreshness `json:"shard_freshness"`
+		} `json:"source_search"`
 	}
 	if len(raw) > 8<<20 || json.Unmarshal(raw, &env) != nil || len(env.Responses) > 1 {
 		return RankedPage{}, fmt.Errorf("invalid ranked response")
@@ -250,7 +284,7 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 	if env.Hits.Hits == nil || len(env.Hits.Hits) > r.Limit {
 		return RankedPage{}, fmt.Errorf("invalid ranked hits")
 	}
-	page := RankedPage{Method: r.Mode, Consistency: env.Info.Consistency, Truncated: env.Hits.Total.Value > uint64(len(env.Hits.Hits)) || env.Hits.Total.Relation == "gte"}
+	page := RankedPage{Method: r.Mode, Consistency: env.Info.Consistency, Freshness: env.Info.Freshness, ShardFreshness: env.Info.ShardFreshness, Truncated: env.Hits.Total.Value > uint64(len(env.Hits.Hits)) || env.Hits.Total.Relation == "gte"}
 	var allowed []bool
 	if viewer != nil {
 		items := make([]ViewerItem, len(env.Hits.Hits))
@@ -272,6 +306,15 @@ func viewerPage(ctx context.Context, raw []byte, r SearchRequest, fields *Docume
 		}
 		if err != nil || len(allowed) != len(items) || ctx.Err() != nil {
 			return RankedPage{}, &SearchFailure{Code: "unavailable"}
+		}
+		var admitted []ViewerItem
+		for i, ok := range allowed {
+			if ok {
+				admitted = append(admitted, items[i])
+			}
+		}
+		if len(admitted) > 0 {
+			page.proofs = []viewerProof{{check: viewer, items: admitted}}
 		}
 		// Native totals include denied items. Never forward them.
 		page.Truncated = false

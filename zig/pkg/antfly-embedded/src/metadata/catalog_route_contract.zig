@@ -18,6 +18,8 @@ const std = @import("std");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const MetadataClusterIncarnation = @import("catalog_mutation_stamp.zig").MetadataClusterIncarnation;
 
+const StatementTimeline = @import("../common/topology_records.zig").TableRecord.StatementTimeline;
+
 pub const CatalogIdentityNamespace = struct {
     table_id: u64,
     shard_id: u64,
@@ -85,6 +87,7 @@ pub const CatalogRouteFence = struct {
     table_id: u64,
     topology_epoch: u64,
     route: CatalogGroupRoute,
+    statement_timeline: ?StatementTimeline = null,
     /// Immutable initialized image pinned before native participant admission.
     /// It authorizes no user work and never changes with a process restart.
     native_participant: ?@import("../common/relation_persistence.zig").PhysicalPin = null,
@@ -118,9 +121,11 @@ pub const CatalogRouteFence = struct {
         table_id: u64,
         topology_epoch: u64,
         route: CatalogGroupRoute,
+        statement_timeline: ?StatementTimeline = null,
         native_participant: ?@import("../common/relation_persistence.zig").PhysicalPin = null,
 
         pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+            if (comptime std.mem.eql(u8, field, "statement_timeline")) return self.statement_timeline == null;
             return (comptime std.mem.eql(u8, field, "native_participant")) and self.native_participant == null;
         }
         pub fn jsonStringify(self: @This(), writer: anytype) !void {
@@ -144,6 +149,7 @@ pub const CatalogRouteFence = struct {
             .table_id = self.table_id,
             .topology_epoch = self.topology_epoch,
             .route = self.route,
+            .statement_timeline = self.statement_timeline,
             .native_participant = self.native_participant,
         };
     }
@@ -168,6 +174,7 @@ pub const CatalogRouteFence = struct {
             .table_id = value.table_id,
             .topology_epoch = value.topology_epoch,
             .route = value.route,
+            .statement_timeline = value.statement_timeline,
             .native_participant = value.native_participant,
         };
     }
@@ -176,6 +183,7 @@ pub const CatalogRouteFence = struct {
         if (self.protocol != catalog_route_fence_protocol_current and self.protocol != decision_protocol) return error.UnsupportedCatalogRouteFence;
         if (self.metadata_group_id == 0 or self.table_id == 0 or self.route.group_id == 0) return error.InvalidCatalogRouteFence;
         if (self.route.identity_namespace.table_id != self.table_id) return error.InvalidCatalogRouteFence;
+        if (self.statement_timeline) |timeline| timeline.requireAuthority(self.metadata_incarnation, self.table_id) catch return error.InvalidCatalogRouteFence;
         try self.route.execution.validate();
         if (self.native_participant) |pin| {
             try pin.validate();
@@ -195,6 +203,7 @@ pub const CatalogRouteFence = struct {
             .table_id = parsed.table_id,
             .topology_epoch = parsed.topology_epoch,
             .route = parsed.route,
+            .statement_timeline = parsed.statement_timeline,
             .native_participant = parsed.native_participant,
         };
     }
@@ -233,4 +242,65 @@ test "native local catalog route binds exact owner while ordinary wire and local
     var replaced = decoded.value.route;
     replaced.execution.native_local.data_generation += 1;
     try std.testing.expect(!std.meta.eql(fence.route, replaced));
+}
+
+test "catalog route fence preserves legacy bytes and binds statement activation" {
+    const a = std.testing.allocator;
+    const Durable = struct {
+        value: CatalogRouteFence,
+        pub fn jsonStringify(self: @This(), stream: anytype) !void {
+            return @import("../storage/db/relational/integrity/json.zig").write(self.value, stream);
+        }
+    };
+    const legacy =
+        \\{"protocol":1,"metadata_group_id":1,"metadata_incarnation":null,"catalog_revision":2,"table_id":3,"topology_epoch":4,"route":{"group_id":5,"range_id":6,"identity_namespace":{"table_id":3,"shard_id":5,"range_id":6}}}
+    ;
+    var parsed = try std.json.parseFromSlice(CatalogRouteFence, a, legacy, .{});
+    defer parsed.deinit();
+    var fence = parsed.value;
+    try std.testing.expect(fence.statement_timeline == null);
+    fence.admission_deadline_ns = 42;
+    const plain = try std.json.Stringify.valueAlloc(a, fence, .{});
+    defer a.free(plain);
+    const durable = try std.json.Stringify.valueAlloc(a, Durable{ .value = fence }, .{});
+    defer a.free(durable);
+    try std.testing.expectEqualStrings(legacy, plain);
+    try std.testing.expectEqualStrings(legacy, durable);
+
+    const incarnation: [32]u8 = @splat('a');
+    const activation = try StatementTimeline.derive(incarnation, fence.table_id, 7);
+    fence.statement_timeline = activation;
+    try std.testing.expectError(error.InvalidCatalogRouteFence, fence.validate());
+    fence.metadata_incarnation = @splat('b');
+    try std.testing.expectError(error.InvalidCatalogRouteFence, fence.validate());
+    fence.metadata_incarnation = incarnation;
+    for ([_]StatementTimeline{
+        try StatementTimeline.derive(incarnation, fence.table_id + 1, 7),
+        .{ .activation_epoch = 8, .lineage = activation.lineage },
+    }) |wrong| {
+        fence.statement_timeline = wrong;
+        try std.testing.expectError(error.InvalidCatalogRouteFence, fence.validate());
+    }
+    fence.statement_timeline = activation;
+    const wire = try std.json.Stringify.valueAlloc(a, fence, .{});
+    defer a.free(wire);
+    const native = try std.json.Stringify.valueAlloc(a, Durable{ .value = fence }, .{});
+    defer a.free(native);
+    for ([_][]const u8{ wire, native }) |bytes| {
+        var decoded = try std.json.parseFromSlice(CatalogRouteFence, a, bytes, .{});
+        defer decoded.deinit();
+        try decoded.value.validate();
+        try std.testing.expectEqualDeep(fence.statement_timeline, decoded.value.statement_timeline);
+        try std.testing.expect(decoded.value.admission_deadline_ns == null);
+        var tree = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer tree.deinit();
+        var from_value = try std.json.parseFromValue(CatalogRouteFence, a, tree.value, .{});
+        defer from_value.deinit();
+        try from_value.value.validate();
+        try std.testing.expectEqualDeep(fence.statement_timeline, from_value.value.statement_timeline);
+    }
+    fence.statement_timeline.?.activation_epoch = 0;
+    try std.testing.expectError(error.InvalidCatalogRouteFence, fence.validate());
+    fence.statement_timeline = .{ .lineage = @splat(0), .activation_epoch = 7 };
+    try std.testing.expectError(error.InvalidCatalogRouteFence, fence.validate());
 }

@@ -37,10 +37,117 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
+test "metadata table topology protocol requires exact independent frontier decoder proof" {
+    const H = struct { name: []const u8 = frontier_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{}));
+    try std.testing.expect(observedFrontierDecoder(&[_]H{.{ .name = "x-antfly-statement-frontier-decoder" }}));
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{.{ .value = "10" }}));
+    try std.testing.expect(!observedFrontierDecoder(&[_]H{ .{}, .{} }));
+}
+
+pub const frontier_decoder_header = "X-Antfly-Statement-Frontier-Decoder";
+
+pub const timeline_decoder_header = "X-Antfly-Statement-Timeline-Decoder";
+pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V5";
+/// Enable only with prepare and activate decoders, snapshot support, and
+/// durable downgrade protection. A legacy witness decoder is insufficient.
+// The dedicated live-voter test root exercises the decoder before
+// advertising it from any shipping binary.
+pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
+    (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
+// Older timeline-capable voters cannot decode split decisions.
+pub const statement_split_decoder_ready = timeline_decoder_ready;
+
+pub fn observedFrontierDecoder(headers: anytype) bool {
+    return observedDecoder(headers, frontier_decoder_header);
+}
+
+pub fn observedTimelineDecoder(headers: anytype) bool {
+    return observedDecoder(headers, timeline_decoder_header);
+}
+
+pub fn observedStatementSplitDecoder(headers: anytype) bool {
+    return observedDecoder(headers, statement_split_decoder_header);
+}
+
+fn observedDecoder(headers: anytype, name: []const u8) bool {
+    var seen = false;
+    for (headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, name)) continue;
+        if (seen or !std.mem.eql(u8, header.value, "1")) return false;
+        seen = true;
+    }
+    return seen;
+}
+
+pub const StatementDecoders = struct {
+    frontier: bool = false,
+    timeline: bool = false,
+    split: bool = false,
+
+    pub fn required(self: StatementDecoders) bool {
+        return self.frontier or self.timeline or self.split;
+    }
+
+    pub fn accepts(self: StatementDecoders, status: TableTopologyProtocolStatus) bool {
+        return (!self.frontier or status.statement_frontier_decoder) and
+            (!(self.timeline or self.split) or status.statement_timeline_decoder) and
+            (!self.split or status.statement_split_decoder);
+    }
+};
+
+test "metadata table topology protocol requires independent timeline proof on every member" {
+    const H = struct { name: []const u8 = timeline_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{}));
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .name = frontier_decoder_header }}));
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{.{ .value = "10" }}));
+    try std.testing.expect(!observedTimelineDecoder(&[_]H{ .{}, .{} }));
+    try std.testing.expect(observedTimelineDecoder(&[_]H{.{ .name = "x-antfly-statement-timeline-decoder" }}));
+    const both = StatementDecoders{ .frontier = true, .timeline = true };
+    const timeline = StatementDecoders{ .timeline = true };
+    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_frontier_decoder = true };
+    try std.testing.expect(!timeline.accepts(peer));
+    try std.testing.expect(!both.accepts(peer));
+    peer.statement_timeline_decoder = true;
+    try std.testing.expect(both.accepts(peer));
+    peer.statement_frontier_decoder = false;
+    try std.testing.expect(timeline.accepts(peer));
+    try std.testing.expect(!both.accepts(peer));
+}
+
+test "statement split decisions require both timeline and split capability on every voter" {
+    const H = struct { name: []const u8 = statement_split_decoder_header, value: []const u8 = "1" };
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = timeline_decoder_header }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .value = "10" }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{ .{}, .{} }));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder" }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v2" }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v3" }}));
+    try std.testing.expect(!observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v4" }}));
+    try std.testing.expect(observedStatementSplitDecoder(&[_]H{.{ .name = "x-antfly-statement-split-decoder-v5" }}));
+    const split = StatementDecoders{ .split = true };
+    const timeline = StatementDecoders{ .timeline = true };
+    try std.testing.expect(split.required());
+    var peer = TableTopologyProtocolStatus{ .metadata_group_id = 1, .table_topology_protocol_version = 65535, .statement_frontier_decoder = true };
+    try std.testing.expect(!split.accepts(peer));
+    peer.statement_split_decoder = true;
+    try std.testing.expect(!split.accepts(peer));
+    peer.statement_timeline_decoder = true;
+    try std.testing.expect(split.accepts(peer));
+    peer.statement_split_decoder = false;
+    try std.testing.expect(!split.accepts(peer));
+    try std.testing.expect(timeline.accepts(peer));
+}
+
 /// Allocation-free subset of `/status` used by rolling-upgrade admission
 /// probes. Keeping this separate from MetadataStatus avoids parsing and
 /// retaining unrelated status strings on every table DDL operation.
 pub const TableTopologyProtocolStatus = struct {
+    statement_frontier_decoder: bool = false,
+    statement_timeline_decoder: bool = false,
+    statement_split_decoder: bool = false,
+
     metadata_group_id: u64,
     table_topology_protocol_version: u16 = 0,
     metadata_incarnation: ?MetadataClusterIncarnation = null,
@@ -296,6 +403,59 @@ pub const AdminSnapshot = struct {
     split_observations: []transition_state.SplitObservationRecord = &.{},
     merge_observations: []transition_state.MergeObservationRecord = &.{},
     merged_group_statuses: []metadata_reconciler.MergedGroupStatus = &.{},
+
+    pub const Readiness = enum { quorum, all };
+
+    pub fn tableReady(snapshot: *const AdminSnapshot, table: *const table_manager.TableRecord, required: Readiness) bool {
+        if (table.storage.engine == .object or table.sql_persistence != null) return true;
+        var has_range = false;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != table.table_id) continue;
+            has_range = true;
+            if (!snapshot.rangeReady(range.group_id, required)) return false;
+        }
+        return has_range;
+    }
+
+    // Structural reconciliation can publish the catalog entry before all
+    // groups can serve. QuePaxa publishes voter evidence without a Raft leader.
+    pub fn rangeReady(snapshot: *const AdminSnapshot, group_id: u64, required: Readiness) bool {
+        const merged = for (snapshot.merged_group_statuses) |status| {
+            if (status.group_id == group_id) break status;
+        } else return false;
+        if (merged.joint_consensus or merged.transition_pending or merged.restore_pending or
+            (merged.replay_required and !merged.replay_caught_up)) return false;
+        if (required == .all and (merged.updated_at_millis == 0 or
+            (merged.voter_count_known and merged.healthy_voter_reports < merged.voter_count))) return false;
+        var quepaxa: ?bool = null;
+        var placed: usize = 0;
+        var healthy: usize = 0;
+        var leader_ready = false;
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id != group_id) continue;
+            const leaderless = intent.record.bootstrap_mode == .quepaxa_genesis;
+            if (quepaxa != null and quepaxa.? != leaderless) return false;
+            quepaxa = leaderless;
+            placed += 1;
+            const owner = for (snapshot.stores) |store| {
+                if (store.store_id == intent.store_id) break store;
+            } else continue;
+            if (!owner.live or !std.mem.eql(u8, owner.health_class, "healthy")) continue;
+            for (owner.group_statuses) |status| {
+                if (status.group_id != group_id or !status.local_voter or
+                    status.relocation_generation != intent.relocation_generation) continue;
+                healthy += 1;
+                if (merged.leader_known and merged.leader_store_id != 0 and owner.store_id == merged.leader_store_id) leader_ready = true;
+                break;
+            }
+        }
+        if (merged.voter_count_known and merged.voter_count != placed) return false;
+        if (placed == 0 or (!quepaxa.? and !leader_ready)) return false;
+        return switch (required) {
+            .quorum => healthy > placed / 2,
+            .all => healthy == placed,
+        };
+    }
 };
 
 /// Atomic projected catalog view used only for table-to-group routing. It
@@ -329,8 +489,13 @@ pub const DecisionAdmissionRequest = struct {
     pub const RouteCheck = struct {
         topology_epoch: u64,
         route: CatalogGroupRoute,
+        statement_timeline: ?table_manager.TableRecord.StatementTimeline = null,
         // The caller already verified this exact route on this revision.
         verified_revision: ?u64 = null,
+
+        pub fn matches(self: @This(), epoch: u64, timeline: ?table_manager.TableRecord.StatementTimeline, route: CatalogGroupRoute) bool {
+            return self.topology_epoch == epoch and std.meta.eql(self.statement_timeline, timeline) and std.meta.eql(self.route, route);
+        }
     };
 };
 pub const DecisionAdmission = struct {

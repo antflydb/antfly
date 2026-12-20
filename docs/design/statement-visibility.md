@@ -1,0 +1,1553 @@
+# Statement visibility and replay coverage
+
+Design target for [#2172](https://github.com/antflydb/antfly/issues/2172)
+on main and v0.3.x. Track deployment and evidence in the
+[release checklist](published-search-reads.md). The shared commit timeline
+below requires a storage migration. Existing databases cannot advertise it.
+
+## Decision and evidence
+
+Move the proof of visibility to commit and replay. A new coordinator must
+be able to read a previously unseen cut from the participants alone.
+
+| Question | Finding and decision |
+| --- | --- |
+| Can we use the existing commit version? | No. Embedded `api/table_writes.zig:nextTxnTimestamp` uses realtime for recovery age. Main's `api/transaction_contract.zig:commitVersion` and the v0.3.x table write paths derive begin plus one. Starts can collide and decisions can reorder. Preserve these fields for recovery. |
+| Can both write paths share an order? | Use the same range-local admission rule on fast Raft commits and distributed prepares. Reuse the durable decision in `antfly/src/api/distributed_txn.zig`. Only participating ranges exchange bounds. |
+| Which history can we read? | Today the storage APIs retain exact pins. Advertise disjoint points first. Widen only with proof of unchanged visibility or complete version reconstruction. |
+| What advances safety? | Replicated admission floors, applied prefixes, resolved transactions and gap-free replay. A leader's wall clock, a local replay high-water mark or a decision ACK alone is insufficient. |
+| Must queries write metadata? | No. Owners advance floors on writes and idle heartbeats. Read admission inspects existing state and takes bounded native references. Explicitly requested retained snapshots have their own lifetime. |
+
+Today overlapping primary fences, resolution checks and route validation
+can establish a coexisting cut. A metadata log orders records about cuts.
+It does not order user commits. Keep exact legacy evidence readable during
+migration. Do not roll out a replicated history of observed combinations.
+An old proof cannot certify different readers. A legacy miss must acquire
+a valid cut, wait within budget or fail closed.
+
+## Write protocol
+
+1. Track a persistent logical clock and closed-through floor per range
+   incarnation. Order logical instants lexicographically by physical tick
+   and logical counter with checked overflow. Equal instants on disjoint
+   ranges form one visibility boundary. Use transaction IDs for identity.
+   Import causal dependencies and prior session floors. Independent local
+   sequences are never compared. This provides snapshot visibility without
+   claiming external real-time ordering.
+2. Serialize proposal admission with floor advancement in the Raft state
+   machine. A single-range write chooses an instant strictly above its
+   dependencies, last assignment and floor. Validate at apply, rejecting
+   or reproposing stale assignments before success. Atomically persist
+   versions, tombstones, identity changes and replay input with that instant.
+   Include transforms, direct batches, background writes and schema changes.
+3. Multi-range prepare reserves keys and durably records each participant's
+   earliest legal instant before voting. The coordinator takes the maximum
+   of all votes and dependencies, records one immutable decision with that
+   instant and participant set, then resolves everywhere idempotently.
+   Preserve conflict ordering through resolution. A late resolution can
+   install an older reserved version. A close cannot invalidate a vote.
+   Never advance past an unresolved lower bound until resolution is applied.
+   A lost response requires decision recovery, never timestamp reassignment.
+4. A replicated close through C bars new reservations and writes at or
+   below C. Replicas require the corresponding applied Raft position.
+   The exclusive visibility upper is the lesser of successor(C) and the
+   earliest unresolved reservation, also capped by incomplete apply work.
+   A durable decision waiting on local installation still counts as debt.
+   Retain the highest contiguous completed prefix even when replay processes
+   events out of order. Idle owners close periodically without query traffic.
+5. Snapshot, restore, leader transfer and splits carry floors, unresolved
+   votes, lineage, retention bounds and replay positions. Fence stale leaders.
+   Merge only after reconciling all parent debts and proving complete key
+   coverage. Replacement owners catch up before advertising readiness.
+   Revalidate placement and schema on admission. Retry the whole acquisition
+   on mismatch. Never splice a new owner into an executing statement.
+
+## Replicated storage owner boundary
+
+A prepared range identifies both a physical root and its logical namespace.
+While holding the descriptor lease, sample the binding for the drain plan.
+Apply the ordered baseline only to that planned domain and predecessor.
+Sign the resulting installed baseline. Inspection and progress probes are
+read-only and cannot substitute for this installation receipt. Preserve
+the full 128 bits of each logical instant across the kernel boundary.
+
+A nonblocking owner probe can miss its apply turn. Treat that as
+contention and resample before submission. An absent durable baseline
+is a distinct failure. Never construct a new baseline or submit an
+abort based on a missed sample. A local response callback belongs to
+the proposing process and cannot enter replicated effect validation.
+
+An idle-close dispatch can reuse an authoritative routing snapshot for
+consecutive ranges of one table. Drop it on a table change or dispatch
+exit. Only the route lookup is shared. Each close requires fresh local
+evidence, write admission, placement validation and a matching Raft prefix.
+Finish the sweep before revisiting a contended range. A missed append
+window shortens the next idle pause without involving a query coordinator.
+
+Keep the exact reader after retrying a displaced owner or aligning windows.
+The planner may fall back to scanning that reader when a projection is
+pending. Discarding the whole cut to seek acceleration can starve reads.
+
+For row and idle-close entries, acquire the route and descriptor for the
+log position independently of the command. Reject mixed legacy envelopes
+at every decoder. Validate the stamp against the route again inside the
+owner, then advance the primary receipt and timeline in the same commit.
+An unavailable probe yields to the apply driver. After restart derive
+progress from durable state and the matching applied receipt.
+
+This interface is internal. Keep all-member advertisement disabled until
+every append, projection, retry, terminal rejection, transaction decision,
+split, standby and restore path preserves these invariants. A successful
+owner test alone does not qualify a live data group.
+
+## One read transaction
+
+Each participant describes the logical times it can serve in a common
+lineage and schema epoch. For dense history, [since, upper) includes since
+and excludes upper. Since reflects reclamation. Upper is the first instant
+without proven completeness. A retained point T covers [T, successor(T)).
+Two pins with a gap never license reads inside it. One pin can cover an
+unchanged span only if the owner proves no relevant mutation throughout.
+
+Intersect these sets across primary rows, identities, schema, all ranges
+and required operators. For dense sets choose the predecessor of the
+minimum upper if it meets the maximum since and requested floor. For
+sparse sets walk backward over gaps until every component contains the
+same instant. Reject a missing participant or incomparable lineage.
+Revalidate and pin that instant atomically at each owner before execution.
+On a race release every reference and rediscover under the same deadline.
+No apply lock spans execution. A slow reader can delay reclamation.
+
+- **Visibility** fixes the rows and atomic batches at the chosen instant.
+  Ranked, scoped, hybrid and aggregation-only plans share it through joins,
+  statistics, highlighting, hydration and distributed reduction.
+- **Coverage** describes how each operator answers at that instant.
+  Accept a complete reader, a base plus complete bounded changes, or an exact
+  scan of the pinned rows. Mask deletes and superseded identities, repair
+  corpus statistics, merge pending vectors and subtract old temporal bucket
+  contributions. A replacement or missing materialization cannot move the
+  hourly histogram to a newer transaction. Reject unsupported partial plans.
+- **Freshness** reports the observed opaque revision and lag separately.
+  Published chooses the newest provable common view. At-least enforces a
+  database-issued lower bound, releasing insufficient pins before waiting.
+  A revision token owns no storage. Snapshot reuse checks expiry, scope,
+  current permissions and retention budget. Recheck revocation before output.
+
+### Revision floors across owner replacement
+
+An activated statement issues an opaque minimum revision containing the
+table identity, the Raft descriptor's timeline lineage and the selected
+128-bit logical instant. The encoding checksum detects damage. It grants
+no authority. Admission derives the required lineage independently from
+the pinned metadata incarnation and table descriptor, then validates
+every owner against it. A reader must reach the requested instant on
+the common interval or release the entire cohort before bounded waiting.
+Delivery checks the selected instant and lineage again.
+
+Replica-local sequence domains remain useful for diagnostics and older
+physical tokens. Never translate a local counter to another replica's
+counter. A new leader on the same timeline can honor a logical floor
+even when its storage identity differs. A restored or recreated history
+must reject a foreign lineage. Idle closes may advance the logical floor
+without changing any row. Clients must not compare token bytes for data
+equality. No reader or coordinator history is retained by this token.
+
+
+Lite retains a checkpoint and redo boundary. LSM retains mutable visibility,
+memtables and runs. Lake retains manifest, objects and WAL boundary. Text
+and vector readers retain compatible immutable segments, graphs and masks.
+Charge shared resources once, including obsolete files and compaction debt.
+Coalesce replay targets, retain a usable predecessor during replacement and
+release on cancellation, timeout or last reference. Sparse points alone
+may have empty intersection even on healthy shards. Before activation,
+prove overlapping retention under skew or provide exact reconstruction.
+
+### First-page failure and durable cursor ownership
+
+An ordinary statement releases its native readers on unwind. A sorted
+first page can also create a durable continuation before reranking or
+final authorization. The following ownership protocol is required before
+that path qualifies for release.
+
+1. Track every newly minted descriptor at the outer operation, including
+   all composed leaves. Record the original namespace, physical generation
+   ID and expiry per range before dispatch. Exclude borrowed tokens.
+2. At the last authorization check, transfer only the tokens selected
+   for delivery. Treat uncertain delivery as exposure. Preserve those
+   generations through expiry, including after transport failure.
+3. On failure before handoff, fence late publishers and reuse. Under
+   the namespace guard, check aliases and active readers before retiring
+   a physical generation. Equal expiry does not imply shared ownership.
+   Object storage requires conditional retirement of the exact manifest.
+4. Reclaim within a separate cleanup budget. Compare the inventory and
+   expiry when releasing the matching ledger entry. On uncertainty,
+   preserve the charge and let bounded recovery finish after restart.
+
+A one-slot test must admit an unrelated first page immediately after a
+failed rerank, preserve an exposed cursor through another failure, and
+deny a competing allocation while that cursor remains usable.
+
+### Permission changes and field projection
+
+A statement owns its data history. Each delivery still requires current
+authorization. Bind authorization to the caller and the pinned logical
+document before selecting output fields. For a row with a tenant field
+and a display name, requesting the name alone must evaluate the tenant
+predicate on the full logical row. Load primary columns and derived
+fields through that same read transaction. Require the remote owner to
+acknowledge the filter. If it cannot, withhold the row.
+
+For continued reads, recheck the current grant on each request and at
+the delivery boundary. Revocation invalidates reuse even if the snapshot
+remains readable. Do not renew a permission lease by reissuing a revision
+token or reloading the same historical row. A query that fails before
+delivering a new cursor must release its own provisional references.
+A failed continuation cannot invalidate a different caller's readers.
+
+## Range persistence and activation boundary
+
+The versioned storage path reserves global replay family 0x5d. It stores
+one checksummed head per physical range incarnation, one vote keyed by
+transaction ID and one ordered entry keyed by big-endian vote and ID.
+Only unresolved transactions occupy the two vote indexes. An owner reads
+the oldest reservation by seeking the ordered prefix in its native read
+transaction. It checks the reverse mapping before using the result.
+The range head binds the lineage, incarnation, last assignment, close,
+close position, local ordered receipt, outstanding count and oldest
+vote. Reject a mismatch between this minimum and the ordered index.
+The draft bounds unresolved votes at 65,536 per range. This provisional
+limit needs resource qualification before enabling the protocol. It supplies
+a visibility bound. Each physical reader separately proves the versions
+it can serve. Never infer those versions from the head.
+
+An opted-in first prepare persists its vote in the batch that installs intents. Resolution
+retires both keys in the batch that installs or aborts those intents.
+The decision may predate a subsequent close because its reservation
+continues to cap visibility. Replaying the same ordered receipt is a
+no-op at the dispatcher. A discontinuity with the previous timeline
+receipt invalidates the range until recovery. A dropped acknowledgment
+must never generate another decision time.
+
+The participant stores the chosen logical instant with its terminal
+record. Zero represents a recorded abort. Absence represents no evidence.
+The value is checksummed with the transaction ID. A retry at a later log
+position verifies the outcome and advances the ordered receipt without
+reinstalling data or consuming a second reservation. Metadata cleanup
+retires the outcome with the transaction. The sidecar answers a decision
+recovery question only. It cannot certify a read frontier or substitute
+for the coordinator's immutable roster and decision.
+
+Until the replicated command and decision formats are negotiated, keep
+the new entry points internal. Do not derive a vote from a recovery
+timestamp or silently bootstrap a range on a read. Enabling the protocol
+requires the prior baseline, all writer paths, range transfer, full
+replay coverage and a durable coordinator decision carrying the exact
+same instant to every participant.
+
+An ordered acknowledgment or metadata cleanup advances the applied
+position without changing logical time, reservations or close. Compute
+the paired receipt and range head under the owner apply lock, then commit
+them with the metadata change, including skipped cleanup or a missing
+transaction. Reject a discontinuity. The protocol must authenticate
+remote completion before accepting an ACK and fence stale retries after
+metadata retirement.
+
+### Installation and recovery after compaction
+
+A pending preparation describes the logical cut and the currently selected
+physical owners. The maintenance leader reloads that preparation by table
+ID. A destination independently reads the preparation, derives the
+post-activation routing epoch over all sorted ranges and verifies the
+mounted primary identity. Its Raft leader observes the predecessor and
+checks the decoder capabilities of every applying member. Recheck term,
+mount, catalog revision, configuration and the exact applied prefix at
+proposal. Discard the observation on a change. Keep metadata RPCs and
+owner acquisition outside the Raft mutex.
+
+An accepted proposal can outlive its caller. Recover its signed reply from
+the applied route and the native installation receipt, even after the log
+is pruned. The raw projection tracks the last required native effect
+separately from the installed route. A later no-op can advance the applied
+cursor without moving that effect. Reject a restored primary older than
+the required effect. A missing route permits a first installation only
+after checking the native owner for an existing timeline and transaction
+debt. Storage errors must propagate.
+
+### Ordered participant entries
+
+BEGIN and PREPARE use the same fenced log position and owner as a row
+commit. A participant command binds an ordered roster of unique Raft
+groups to the table, the transaction and the operation. Derive participant
+names from that roster on the receiver. Before proposing a reservation,
+validate current-term leadership and the mounted owner, drain the log
+suffix and check the assignment against durable progress. A follower
+must reject a changed roster before staging the reservation or intents.
+
+Keep private command bytes separate from the committed batch projection.
+Raw split replay may run before native apply. It must never treat a vote
+as a row. A commit needs an authoritative resolved image for projection,
+including retries after native apply. Do not independently reconstruct
+postimages from the proposal or replay a second ordinary write. On roots
+with producer enforcement, replicated BEGIN and PREPARE must agree on
+ordinary producer identity.
+
+Transaction routing needs a single authoritative view of transition
+records, timeline identity and sorted ranges. Remote owners must not
+derive BEGIN or decision epochs from the diagnostic cache. A coordinator
+may repeat a read-only observation of a busy peer under the same deadline.
+After fanout it samples the local prefix again and discards the plan
+if the participant, binding, owner, leadership, mount or catalog changed.
+A newer applied prefix alone can carry the same immutable vote through
+an idle close. The proposal gate validates that refreshed prefix again
+at append. An ambiguous mutation response never licenses a fresh write.
+
+The leader encodes a literal PREPARE outside the shared Raft mutex.
+It validates duplicate keys and serializes borrowed immutable rows once
+per attempt. Encoding grants no authority to append. Inside the lock,
+the leader checks the exact prefix and current-term barrier, owner
+digest, participant, transaction ID, row slices and negotiated envelope.
+The buffer belongs to the attempt until a successful check transfers
+it once. Cancellation or resampling frees any unconsumed buffer.
+
+### Delivery and retirement
+
+Treat an acknowledgement as a request to inspect durable state. Seal the
+decision after every participant reports the matching roster, ordinal,
+outcome and timestamp. Followers verify the coordinator seal before
+retiring. The coordinator retires last. Cleanup on a follower preserves
+a compact receipt bound to its storage identity so a replacement
+coordinator can verify retirement after a lost reply. To reclaim that
+receipt, first fence retries and verify the coordinator's exact retired
+decision. Until all followers finish reclamation the coordinator must
+retain the evidence. Absence never proves delivery or retirement.
+
+### Cold recovery and coverage
+
+In the participant-coordinator protocol the durable BEGIN roster fixes
+the participant order. The first participant coordinates. Validate all
+vote identities against that roster in the transaction applying the
+decision. Each must match the transaction, occur exactly once and carry a
+valid instant. Verify the local vote against its reservation. The maximum
+is the only acceptable commit time. Recover the terminal status,
+logical instant, legacy version and ordered roster from one pinned
+primary read. Only a trusted decision channel may propagate this value.
+The storage hook does not authenticate network messages.
+
+A coordinator can abort after BEGIN and before every participant votes.
+Only a known pending record with no prepare and zero intent revision
+may take the unprepared abort path. Persist its abort and receipt in
+one transaction. Leave other reservations untouched. A prepared record
+with a missing vote is inconsistent and cannot take this path. An
+identical retry at a later position confirms the original outcome.
+
+A recovery page distinguishes legacy rows, pending work, participants,
+valid decisions and inconsistent evidence. Bind a terminal decision to
+its owner, transaction ID, status, version, logical instant and ordered
+roster. Recheck them under one native read before delivery. A terminal
+abort has an explicit outcome with no commit time. Carry its durable
+finalization timestamp separately from its zero commit version. Validate
+the timestamp on page reread, duplicate replay and confirmation at a
+later position so a retry cannot reset the retention clock. An absent outcome
+cannot substitute for an abort. Follow the original authenticated
+decision path through acknowledgment and retirement. Defer delivery
+if the receiving executor cannot process logical decisions.
+
+For the current primary root, keep the assignment clock separate from
+the greatest committed row instant. The former orders proposals. The
+latter bounds which versions the current image contains. Compute the
+half-open primary interval from the pinned head and the same transaction's
+verified debt index.
+
+    since = max(baseline, all installed row commit instants)
+    upper = min(successor(durable close), first unresolved vote or infinity)
+
+A vote at 6 after a baseline at 1 and a close at 9 allows reads in
+[1, 6). A new row at 8 empties this interval. A late decision at 7
+cannot move the lower endpoint back from 8. Aborting the vote removes
+its constraint without inventing a row change. The reader still needs
+a compatible immutable index and identity mapping. An empty interval
+requires older compatible history or bounded waiting. An ordinary
+legacy participant with no clock proof still blocks admission.
+
+### Contention during acquisition
+
+Complete expensive owner admission before collecting the first native
+fence. Once any fence is held a descriptor drain, registry collision
+or busy cold-open slot must release the partial cohort before waiting.
+Waiting for a writer can otherwise block that same writer on an earlier
+shard. Keep the same deadline across retries. Never classify a timeout
+as permission to omit a shard, skip a prepared transaction or return
+an incompatible generation.
+
+A failed attempt owns no pins. A queued peer may need different indexes
+or bounds, so give it a turn before retrying the failed acquisition.
+Distinguish contention on primary mutation and replay gates from durable
+transaction debt at the native owner. Report lock and transaction causes
+separately from coordinator queue delay. These signals diagnose admission.
+A reader still needs a valid visibility interval on every participant.
+
+### Independent capture after activation
+
+The catalog fixes the lineage before contacting any owner. Admit all
+participants, then capture, pin and validate each range in turn. Release
+its fence before contacting the next range. Only immutable readers cross
+that boundary. Check schema and namespace, intersect the proven logical
+intervals and apply the requested revision floors. If a later validation
+fails, unwind the current fence and every previously acquired reference.
+An absent or foreign window on an activated route is a hard failure.
+
+This path bypasses the table-wide capture queue. Keep overlapping fences
+on legacy routes even if a participant unexpectedly returns a window.
+A reader cannot choose independent acquisition based on a partial reply.
+
+A displaced prefix or a busy range during independent capture can
+retry that participant with a fresh admission while retaining earlier
+immutable windows. Release its rejected reader, fence and unused remote
+preparation before reusing the participant. Never retry a changed
+lineage or a wrong owner as contention. Bound both attempts and total
+elapsed time by the original admission budget.
+
+When individually valid intervals do not intersect, keep the readers
+that can still cover the latest lower bound. Refresh an empty interval,
+one whose exclusive upper bound is at or before that lower bound, or
+one beyond the permitted replay lag. Recompute the intersection over
+**all** readers after replacement. Keep at most one extra pin during
+a swap. A changed domain, range, publication or schema invalidates
+the acquisition. Both the admission deadline and cancellation apply
+while aligning. No fence or structural admission survives the wait.
+This prevents a busy range from moving the target every time an idle
+peer catches up. Independent hot ranges can still require retained
+history when no combination of current readers overlaps.
+
+### Admission from a pinned range
+
+Use the durable head at the previous **applied primary receipt**. Raft
+can skip positions that have no primary effect. A voter derives a row
+instant from a separate ordered row clock carrying the lineage, physical
+sample and imported dependency. Storage checks the lineage and advances
+past the dependency, prior assignment and closed floor. A migrated owner
+rejects a legacy row command, even one with a nonzero document timestamp.
+Keep document times for TTL and versioning. The Raft sender must validate
+the dependency and route before proposing the clock. Live activation stays
+disabled until every writer and recovery path can carry this evidence.
+A prepared transaction instead takes its
+instant from the shared decision. Never substitute the local clock at
+replay, or use a document version as a transaction timestamp.
+
+Commit the new head, ordered receipt and row effects together. A repeated
+increment cannot execute twice. The fast duplicate check validates the
+same incarnation and receipt in one probe. A metadata acknowledgment
+moves the receipt without inventing a row instant. A single-range commit
+can close through its own assignment since all future local assignments
+must exceed it. Outstanding reservations still limit readable coverage.
+
+For idle ranges a leader samples the clock and proposes a close through
+the greater of that sample and the last assignment only when it advances
+the floor. An ordinary heartbeat carries no ordered position. An ordered
+close overtaken by a newer floor consumes its receipt without weakening
+the floor. A close after pinning cannot widen a reader's proof. The
+storage apply operation alone does not schedule a proposal. Leader
+scheduling, capability negotiation and fencing during topology changes
+remain activation prerequisites.
+
+The recovery scan classifies each record against the ordered head in
+its own native read. A pending vote cannot authorize an abort. A terminal
+coordinator decision binds its transaction, version, logical time, owner
+and a digest of the original ordered participant list. Recheck those
+bindings on a fresh read before delivery. The replicated recovery adapter
+must authenticate the active coordinator and send the original decision
+to each participant. Without this adapter, keep the debt outstanding.
+The version-only resolver cannot represent this decision.
+
+### Closing a distributed decision
+
+When a participant applies a commit at T, persist the row changes,
+decision, receipt and a floor of at least T together. Future proposals
+must exceed the local assignment and closed floor. Previously reserved
+votes still cap the exclusive upper bound at the oldest unresolved vote.
+A follower that has already closed past T keeps that stronger floor.
+Until all necessary participants resolve, the coordinator must reject
+an empty intersection. Once they resolve, a fully covered batch can
+be read without waiting for another heartbeat. Untouched ranges still
+advance through ordered idle closes.
+
+A displaced observation before proposal can be sampled again after
+releasing all admission state. A receipt that might have reached Raft
+requires decision recovery. A displaced reader releases every acquired
+pin before waiting. A retained reader verifies the same mount, term,
+authority and completed prefix under its original deadline.
+
+### Binding an idle close to cached readers
+
+An unchanged replay sequence does not prove row equality. A participant
+can resolve at its vote instant and install rows without appending to the
+ordinary replay journal. Store the last row-changing receipt in the owner
+head together with the greatest row instant (STL3) in the same primary commit. Baseline, row apply and committed
+resolution advance it. Prepare, abort, ACK and idle close preserve it.
+Treat a validated older STL1 head conservatively as possibly changing
+rows through its last receipt. STL1 and STL2 both use their greatest
+assignment as a conservative initial row instant. Enable writes of the new format only on
+compatible owners.
+
+A fresh statement can use a later close with an immutable cached reader
+when the admission transaction proves equal row position, replay sequence,
+identity generation, schema and physical owner. The probe must support
+stable cursor reads of unresolved votes. The statement copies the proven
+interval before releasing admission and keeps the original mapping and
+index readers. Never widen an issued proof, including a retained cursor.
+When rows differ, retain the cached proof. A hole in coverage stays a hole.
+
+### Preparing and recovering a participant
+
+An existing BEGIN fixes the participant roster and coordinator role.
+For literal writes and deletes, the native ordered owner enters the
+replicated intent pipeline with a separate typed vote. Reuse the schema,
+predicate and index checks there. The transaction manager stages the
+reservation, prepared rows and the sole ordered receipt atomically.
+Neither a marker-only completion nor the ordinary row projector may
+acknowledge a prepare. A duplicate immutable Raft entry may skip work
+after the decision. A lost **vote reply** requires a separate read of
+the mounted owner, pending record, exact roster and original reservation
+in one transaction. A resolved vote cannot be reissued.
+
+A ranked reader can safely encounter an unresolved reservation if the
+pinned visibility interval ends at or before that vote. An ordinary
+intent without such evidence still blocks capture. When the coordinator
+already exposes the decision but another owner is awaiting delivery,
+their current primary intervals may be disjoint. Release all readers
+and retry admission within budget. Recovery delivers the same logical
+decision even when both owners have since advanced their closes.
+
+This database interface does not authorize network callers to choose
+timestamps. Bind the vote to the participant's authenticated route and
+Raft entry before exposing it through the distributed worker. Keep
+prepared intents out of split row projections. Only resolution may
+publish committed post-images. External decision owners, provisional
+graph writes and publication commands need their own effect validation.
+
+The BEGIN receipt advances the physical cursor and preserves the row
+interval in the same batch as the roster. A recoverable reservation stores
+the vote time and local roster ordinal. Check both the ordered debt key
+and the participant identity when recovering it. Old time-only entries
+can resolve, but cannot issue a new reply. A coordinator-role bit alone
+cannot distinguish two followers.
+
+On resolution, move the participant ordinal into the outcome in the
+same transaction that removes its reservation. Include it in the checksum.
+The original 24-byte outcome is valid only for an unbound legacy retry.
+A 28-byte outcome includes its ordinal, including zero for the coordinator.
+An acknowledgment must match the roster, ordinal, status, timestamp and
+logical decision even when the ordered receipt covers the entry. A
+confirmation at a later log position checks the same evidence. Missing
+destination evidence cannot downgrade a routed delivery into a legacy one.
+
+To redeliver, pin the coordinator's durable authority and decision together.
+Identify the receiving group from its authenticated route and look it up
+in the recovered roster. Reject absent or repeated members, coordinator
+loopback and unrelated timelines. The owner of the receiving range has
+its own physical incarnation. It must not inherit the coordinator's local
+receipt position.
+
+The coordinator entry carries votes in BEGIN order. Its chosen logical
+time equals the maximum verified reservation. A follower receives the
+stored decision without votes and validates its own reservation. Neither
+the transport nor a retry supplies a new commit time. PREPARE never
+projects user rows. A committed participant invalidates the raw split
+projection proof in the same batch as the raw cursor. Before handoff,
+reconcile the projection from the applied native owner, including deletes.
+An active split must exclude new enlistment before append.
+
+A lost BEGIN requires a durable negative decision at the participant.
+An authenticated abort records the terminal state and roster, prevents
+late enlistment and advances the visibility receipt atomically. Only an
+exact terminal outcome at every enlisted owner permits retiring delivery
+debt. An append receipt alone cannot establish that fact. After replacement
+reconstruct completion from the durable outcomes. Keep enough evidence to
+reject late deliveries until the transaction identity can no longer recur.
+
+The coordinator seals delivery at an ordered position before issuing
+any follower release. A 29-byte coordinator outcome adds a certification
+byte covered by the checksum, retaining the original logical time and
+ordinal zero. A seal advances the ordered cursor and leaves the roster
+unresolved so ordinary GC cannot remove it. Restarted delivery reads
+the seal without requiring a follower that has already retired to
+reconstruct its terminal state. Release followers first and retire the
+coordinator last. A covered immutable Raft entry can skip mutation after
+cleanup. A new acknowledgement still requires its exact local outcome.
+
+At admission, the baseline drain and atomic prohibition on unstamped
+prepares allow a ranked owner to verify the oldest debt once per root.
+An activated owner must still prove its interval from the actual pin.
+The external read barrier remains authoritative. Avoid walking all votes
+under the apply fence or imposing the external transaction count limit
+on ordinary ranked reads.
+
+The remote `ranked_fence` operation requires a timeline-bound route.
+It retains ordinary ownership, cancellation, lease and sequence validation.
+The compiled provider and remote registry reject converting that fence
+into a relational scan, snapshot or graph traversal. Legacy routes keep
+the existing capture operation. No public query flag selects this path.
+
+### Durable phase two and idle progress
+
+For a stamped decision, the native transaction manager owns the only
+ordered receipt. Commit the row mutations, replay append, reservation
+release and terminal evidence together. This rule includes an abort
+before preparation and a commit that discovers another resolver already
+removed the intents. A duplicate receipt alone proves position, not the
+decision. Before acknowledging a retry, verify the mounted lineage and
+the durable transaction outcome, logical commit and document version.
+If the evidence has been reclaimed, return an error. Recovery must use
+the durable transaction protocol rather than infer an outcome.
+
+The leader reads participant state through a deadline-bound, authenticated
+internal request. Bind the reply to the request digest, table, group,
+transaction, timeline and route. Revalidate the read barrier after the
+owner returns. The primary read includes the ordered roster, ordinal,
+vote or decision, and the resolved participant set. A terminal record
+without resolution entries still owes acknowledgments. A missing
+transaction never counts as a vote or a delivery receipt.
+
+A COMMIT uses the maximum durable reservation on the exact BEGIN roster.
+A follower verifies its slot and the coordinator decision before local
+delivery. An ABORT can arrive before a follower's BEGIN. Persist a
+negative outcome at that slot to reject a delayed BEGIN. After verifying
+delivery everywhere, persist a coordinator seal. A follower can then
+retire its own recovery debt. The coordinator requires evidence of each
+follower's retirement before it can release its own record. A lost reply
+between follower cleanup and coordinator retirement still requires a
+durable retirement proof or coordinated retention. Keep activation off
+until the recovery worker can finish that case after a fresh election.
+
+The gated maintenance worker visits up to eight ranges per turn with
+a 100 ms admission budget. Its cursor is only a discovery hint. Take an
+authoritative route, acquire a matching owner lease within the
+remaining deadline, and release it before peer I/O or proposal. Acquire ordinary routed
+write admission and revalidate the catalog. Under proposal serialization
+require a current-term barrier, an unchanged mount, an empty Raft suffix
+and the exact replicated target. Compare the canonical descriptor and
+stamp identity independent of the command payload. A new worker can
+therefore suppress another close after a lost reply without remembering
+a prior proposal. Unresolved votes continue to bound readable time.
+
+Cold owners, split and restore exclusion, leader churn, shutdown under
+contention and automatic progress without any queries require live
+qualification. The production decoder gate stays closed. The native
+decision path also needs replicated vote and resolution dispatch.
+
+### Routed row admission
+
+For an activated Raft group, preflight the resident owner and obtain its
+progress under the routed mutation admission. Verify the completed
+current-term barrier and the same local mount at append. The physical
+clock sample seeds the logical assignment. Apply advances the assignment
+past the durable prior row and close even if another row overtook the
+probe. The optional history timestamp remains a separate field.
+Scope the in-process permit to the exact stamped bytes and installed
+target. Never downgrade a failed stamped write to legacy encoding.
+
+Qualification still excludes identified return requests, transforms,
+predicates, policy-bound batches and transaction control commands. These
+require an authoritative ordered outcome before projecting effects.
+Keep activation disabled until those paths and topology handoff work.
+
+### Internal range commands
+
+Use the ordered route at the entry's position to validate the internal
+stamp. ATS1 binds the table timeline, topology epoch, metadata group,
+owner group, range and identity namespace. The clock sample, caller
+dependency and optional history timestamp are independent. Bind an idle
+close to the same identity. Each replica derives the physical incarnation
+from its own admitted root. The checksum detects corruption. Authority
+comes from the replicated route, owner lease and authenticated proposal.
+
+Do not enable issuance on the strength of a numeric protocol version.
+Both branches must negotiate explicit writer and recovery capabilities,
+including the linked owner ABI, before accepting a tagged envelope.
+Legacy apply must reject that envelope before row projection. A split
+must transfer the row position and unresolved reservations or drain
+during the ownership handoff. A restore into a new history requires a
+new activation. Never infer these transitions from a wall clock.
+
+For readers already bound to the exact primary revision by native
+statement admission, carry the owner's closed suffix in the internal
+ranked-read reply. The prepare response advertises support and the pin
+request echoes the capability. An unmigrated owner omits the field for strict
+legacy decoders. A migrated owner declines a pin from a coordinator
+that did not negotiate the window, including when the history is empty.
+Encode endpoints as fixed-width, big-endian logical
+instants. Bind the reply to the range incarnation, routing and table
+lineage. An absent field denotes legacy capability. An empty suffix
+denotes a migrated owner without admissible history. Neither permits
+interpolating history across a gap. A future reader that does its own
+delta evaluation must first prove complete coverage at that revision.
+
+After releasing acquisition fences, intersect the pinned intervals.
+A nonempty intersection supplies the latest common instant. Preserve
+each owner's independent revision and target for freshness. When any
+participant advertises a logical window, require one from every owner.
+Validate lineage, incarnation and applied close positions even for empty
+histories. Equal read and target revisions on every owner do not prove
+atomic decision visibility. If the intervals are disjoint or empty, or
+a minimum excludes a reader, release every pin before bounded admission
+retries. Only an entirely legacy cohort may align to physical fences or
+use previously witnessed cuts. The logical instant stays internal until the write protocol
+and every participating operator negotiate the same timeline.
+
+### Retirement of query-driven publication
+
+Metadata service rounds no longer drain a candidate queue. There is no
+background writer for shard combinations. Existing Raft commands still
+decode and replay against their original incarnation, route and predecessor.
+An explicit legacy publication may advance that head. Ordinary rounds
+may advance the shared Raft checkpoint for unrelated maintenance, so the
+regression compares the table predecessor and protocol activation directly.
+Legacy fallback remains isolated from timeline admission. Once activated,
+an owner with no compatible interval must release its pins and wait within
+budget. A historical proof cannot fill a gap in transaction visibility.
+
+## Migration and failure tests
+
+Negotiate timeline support explicitly. At the #2180 and #2181 bases,
+`common/data_raft_protocol.zig` advertises batch protocol 82 on main
+and 31 on v0.3.x. Even the same scalar-window retirement feature has
+different values (76 and 31). A numeric comparison across these branches
+cannot prove timeline support. Require the same named format and lineage
+on the full voting and recovery set before writing a baseline. Replicas
+that cannot interpret a close must reject the entry before advancing
+their applied position. Enforce the activated lineage on read admission
+even if every replacement owner omits its window.
+
+Data Raft probes return a separate `statement_v1` codec profile. Zero
+or absence means unsupported. Profiles 1 and 2 predate the drain
+command. Experimental profiles 3 and 4 could drain with only the
+native snapshot decoder. Profiles 5 (main) and 6 (v0.3.x) require
+batch versions 82 and 31 respectively before drain. A raw protocol
+barrier cannot follow installation, so the floor covers PREPARE,
+resolution and retirement before the first transaction. Enforce it at
+proposal, ordered apply and snapshot import. Require an exact profile
+match because descriptor and history clock formats differ. Ordinary
+release builds still advertise zero.
+
+Fresh groups may lack a numeric native snapshot floor. Keep inspection
+read-only. After verifying the durable preparation, placement and replica
+capabilities, serialize a protocol barrier with the existing group upgrade
+owner. Wait for application outside the Raft mutex. Reacquire the mount,
+position, signed plan and membership evidence before draining. On a follower
+the barrier, drain and install can share a Ready. Check the floor in log
+order inside the projection transaction. A later barrier cannot admit an
+earlier command.
+
+Collect these profiles in the existing batch capability round across
+the union of current and outgoing voters, learners and next learners.
+Never cache a positive result across attempts. Under proposal
+serialization recheck membership, leader term, mount and deadline.
+An unapplied or co-proposed configuration invalidates an installation.
+Joining replicas must have compatible decoders before receiving the
+activated log. The preflight result alone cannot authorize an append.
+
+Activation follows a durable prepare and one metadata Raft
+compare-and-swap on the table definition.
+
+1. Negotiate the timeline decoder independently on all voters, learners
+   and recovery targets. A frontier decoder only handles legacy records.
+   Keep the capability disabled until the durable floor survives restart,
+   downgrade attempts and snapshot installation.
+2. Reserve a nonreusable epoch under the expected metadata incarnation,
+   table generation and definition fingerprint. Replicate a pending fence
+   with the ordered contiguous range cover, owner placements and baseline
+   instant. Stop new legacy admissions. Allow decisions already owed to
+   drain. A successor must resume this intent after a lost reply.
+3. Each owner rechecks legacy transaction debt in the same primary write
+   transaction that installs the baseline and ordered apply receipt.
+   A pending BEGIN is debt even without any rows. A duplicate baseline
+   must match the applied term, index and instant. Later progress cannot
+   attest an earlier baseline. Bind the reply to the prepared route,
+   enrolled root and document namespace.
+4. Revalidate the exact frozen cut, decoder membership and every durable
+   acknowledgment in metadata apply. Replace the fence with the active
+   lineage, retire legacy publication evidence and invalidate cached routes
+   atomically. No partial cut is readable. After the first owner adopts
+   the baseline, recovery must roll forward or explicitly restore to a
+   new lineage. Never clear the fence on timeout.
+
+### Recovering the activation plan
+
+The Raft prepare and activate operations reserve tags 117 and 118. A
+pending record exists only during migration. Its identity binds the
+metadata incarnation, table, definition, transition generation, ordered
+range cover and baseline. Each range binds its logical document identity,
+bounds, placement version and enrolled store root. The signature also
+covers the applied term and index. The signer belongs to the enrolled
+store. Each database has a separate physical root checkpoint. Bind both
+identities to the plan and derive the visibility domain from the database
+root and document namespace. Resolve placement under the owner lease and
+compare the mounted database inside ordered apply. Reissuing a receipt
+requires the same durable baseline. Validate the current enrolled key at
+apply. A retry with an obsolete owner or an incomplete set of signatures
+must leave the pending fence intact.
+
+Apply the ordered baseline to every replica using the member, store
+and physical database resolved under the local apply lease. Match the
+group, shard, range and bounds against the committed plan. A follower
+uses its own incarnation and cannot acknowledge the selected placement.
+When it takes over, rebind the placement in metadata before signing the
+existing receipt. Never transfer a signature or reuse a peer's root.
+
+On activation the metadata transaction replaces the pending value
+with one fixed-size receipt for the active cut. Its digest binds the
+logical plan independently of placement. A retried activation must
+compare this receipt even when the derived timeline matches. Snapshot
+installation preserves it and dropping the table removes it. This is
+one record per active table, independent of queries and replay progress.
+
+The pre-release SAC2 receipt retains the original definition hash and
+baseline alongside the cut digest. On cold install, group the incoming
+ranges by activated table, sort by lower key and recompute that digest
+using the incoming group IDs, document identity namespaces and bounds.
+Reject a missing, shifted or extra range even if the activation epoch and
+voter set still match. A later schema change cannot invalidate the
+original baseline. The current membership count alone cannot prove it.
+
+Legacy range commands cannot transfer that proof. Keep the range cover
+fixed across prepare and activation until a successor protocol installs
+and verifies a replacement cut. Replaying an already materialized split
+or merge must leave the active ranges unchanged. This guard still leaves
+online splits and merges of active tables as a release dependency.
+
+A recovery job can advance the coordinator log itself by sealing a
+decision and retiring it. Check the current completed position against
+the last one seen by the worker. Require monotone completion, unchanged
+term, incarnation and local mount, local leadership and a current-term
+entry. This check establishes continuity between operations only. Do
+not reuse it as proposal authority. Reread the decision and roster and
+use exact append admission at each destination.
+
+Idle close dispatch has a short scheduling window. Once a lookup starts,
+give each owner operation a separate deadline. Recovery is bounded by
+the validated roster and at most three follower passes. Revalidate the
+initial leader and mount between operations, stop on cancellation or
+authority loss and resume from durable participant records. Never make
+the time to reread completed participants a single timeout for a roster.
+
+An unbound transaction must carry the same timeline as a transaction
+with explicit range guards. Resolve the route from the snapshot that
+selected each participant. If an abort reaches a participant before
+BEGIN, preserve the coordinator group across every forwarding hop.
+The receiver reads the decision and confirms roster membership before
+applying it. A forwarded group number alone grants no authority.
+
+### Resuming on another metadata leader
+
+A maintenance worker scans at most 32 metadata keys per pass, advancing
+an exclusive cursor even when a selected range is offline. The cursor
+is disposable. A fresh process starts at the beginning. Neither replay
+nor client reads need to request a scan. Each owner can have one such
+job in flight and the request has a five-second budget.
+
+The leader resolves the exact node, store and enrolled root before
+sending the table name, table ID, group and plan digest over authenticated
+internal transport. The data leader independently reads that preparation
+from the metadata leader before installation and repeats the check after
+decoder negotiation. Recheck term, placement and native storage receipt
+on recovery. Signed acknowledgements are verified against the selected
+root and checked again in the metadata state machine. A missing reply
+cannot authorize promotion. A changed placement requires a new signed
+round for the same logical cut.
+
+### Serializing installation with data membership
+
+Reserve the canonical install discriminator in the statement envelope.
+An installation may originate only on the current leader under the
+prepared configuration. Bind authorization to the exact proposed bytes
+within that leader turn. A peer's forwarded proposal cannot carry this
+authority. Reject joint configurations, unacknowledged projection state,
+missing retained history, overlapping merges and concurrent membership
+changes in either append order. Track the pending installation by
+folding the retained suffix on every relevant append. This survives
+leader change and disappears on log truncation without a side table.
+
+After apply, read the checksummed group route and watermark under one
+store lock. Removal and joint exit remain legal. Additions and merge
+acquisition need a new decoder proof and ordered handoff.
+
+The local append helper rechecks the mount, a completed current-term
+barrier, configuration fingerprint, peer decoder floor, preparation
+digest and deadline. Its permit covers exactly one synchronous proposal
+and is cleared on every return. Each replica derives its own physical
+root from its mount and validates the range against the frozen route.
+The raw projection folds a committed install before later operations
+in the same Ready. These checks do not themselves authorize activation.
+The maintenance caller identifies a table by metadata incarnation,
+table ID, expected transition generation and definition fingerprint.
+The metadata leader obtains the sorted range cover and validates it
+against the durable membership in a single storage read. A new lineage
+starts at tick one. This is a logical floor for the sealed legacy state,
+independent of the local Raft positions. No query starts a migration.
+
+Before reserving a table, probe each serving data leader. Check all
+applying peers, the current configuration and legacy transaction debt.
+A probe signs the logical cut, table, group, term, placement and primary
+root. It cannot certify installation. The leader repeats admission at
+installation because writes and configuration changes can race discovery.
+A lost reply may leave an installed primary behind a still-pending catalog.
+Compare its descriptor with the projected activation epoch before asking
+for a new receipt.
+
+### Draining legacy transactions
+
+A metadata preparation alone cannot stop a forwarded BEGIN racing an
+installation. Before installing any range, append a separate drain command
+on every data group. Require an empty unapplied suffix, the exact append
+permit, a current leader and a verified pending digest. Persist the logical
+cut with the raw apply watermark. Block new transaction enrollment from
+the moment the barrier enters the log, including after elections. Continue
+to admit resolution and cleanup. A signed drain response binds its own
+phase. Never substitute a discovery response or an installation receipt.
+
+After the last group drains, recheck the mounted predecessor and outstanding
+debt at install. The drain alone has no native position. Native snapshots
+include its digest even before installation. Reject snapshots dropping
+that digest or installing another cut. When the installed route is present,
+it supersedes the temporary admission rule and must match the drain.
+
+Host recovery can revisit an install after native rows or idle closes
+already committed. Require exact agreement with the projected install,
+physical identity, bounds, ordered marker and native visibility head.
+A later matching head allows replay to skip the install. It can never
+sign a baseline acknowledgment. A version increase on the same mounted
+replica is acceptable for replay only.
+
+When an owner moves, verify its enrollment and signature against the
+pending digest. Rediscover every signer in a single round so simultaneous
+leader changes can converge. Advance the placement epoch by compare-and-swap and
+discard the entire old acknowledgment round. A replacement metadata
+leader needs only the durable preparation and a fresh round of signed
+receipts. On completion require the activation receipt and active table
+lineage. Replaying the same maintenance request must avoid every data RPC.
+A conflicting request must fail even after the original reply was lost.
+
+Keep shipping decoder advertisement disabled until the activated protocol
+passes failover, admission, replay, topology and resource qualification.
+The focused test roots can exercise the protocol without enabling clients
+to turn on an unqualified decoder.
+
+The installation envelope carries the frozen preparation, its digest,
+the owner descriptor, the route, the decoder profile and the previous
+ordered primary receipt index. The previous receipt may precede the
+previous Raft index because control entries need not touch the database.
+Use the committed entry for the installation term and index. In one
+Ready, the projection fold uses the new route only for subsequent
+entries. Stage the control with the watermark and all projected effects.
+On retry, skip already projected entries and require their recorded
+identity before native apply. A follower derives its physical database
+root from its own lease and its placement from the local replica catalog.
+Only the selected member may attest the installation. A follower may
+replay the same command but must never adopt the selected member's root.
+The ordered command does not by itself authorize an append. The leader
+must still recheck the pending cut, peer capabilities, mount, term and
+membership under proposal serialization.
+
+### Replay across owner changes
+
+The data group owns one current route record for the applied prefix.
+Install the table name, replicated catalog fence, storage descriptor and
+installation term and index together with the activation watermark.
+A checksum detects damaged storage. Authority comes from ordered
+installation after the metadata preparation and member validation.
+Neither a checksum nor a descriptor copied from a row can confer it.
+
+Replay resolves the binding effective immediately before the entry.
+A position at or before installation, a regressing term or a foreign
+group fails closed. Preserve the control in the same snapshot as the
+native primary. A pending topology transition needs an ordered handoff
+before it may change this binding. Recovery of an older prefix requires
+its matching snapshot. Current routing caches cannot supply missing
+history. Query execution never writes this record.
+
+The raw projection retains the entry identity with its applied watermark.
+Private projection operation 16 accepts a group, term, index and exact
+normal-entry bytes. Missing or pruned identities fail closed. A matching
+entry may recover only the installed route effective at that position.
+The native owner rechecks the stamp, table and descriptor before applying
+the ordered receipt. A close has no split delta or document notification.
+
+Bind the approved range digest to the native installation and its raw
+control. Check the live database bounds under the apply lock before
+persisting a baseline, including duplicate delivery. A matching namespace
+and physical root can survive a range change. A first-open range hint
+alone is insufficient. Repeat the bounds check on the staged database
+before a restored primary is allowed to serve.
+
+On snapshot transfer, verify the installation position against the
+snapshot cursor. Before publishing either owner, open the staged primary
+and compare its durable head, ordered receipt, namespace and physical
+visibility domain with the route. A legacy pair may have neither head
+nor binding. A one-sided migration must fail even on a fresh follower.
+
+Activation still requires coordinated baseline installation, explicit
+all-member decoder negotiation and ordered topology transitions. Limit
+raw-first row projection to literal changes. Conditional writes, policy
+checks and transforms require the durable native outcome, including
+rejections and resolved post-images, before publishing split deltas.
+A deterministic refusal cannot be treated as successful replay or
+retried indefinitely. Keep the capability off until the in-flight
+outcome survives a crash between the two stores.
+
+Recover the pending record from the metadata owner under a bounded read
+transaction. Check the logical cover even if a signer has moved. Rebind
+with a compare-and-swap on the previous digest and the next placement
+epoch. Require fresh acknowledgments over that digest. A split changes
+the logical cover and must wait. Keep ordinary topology and definition
+edits fenced. Release the fence and remove the intent in the same write
+that activates the table.
+
+Activation may wait for a busy local Raft round within its existing
+operation deadline when it holds no frozen apply fence. Wait only for
+the mutex. Recheck the original term, placement, configuration and
+ordered receipt under their normal guards. A competing activation that
+already holds the protocol mutex keeps the nonblocking lock order.
+Query capture always tries once, then releases the cohort on contention.
+No mutex wait authorizes a replay of a proposal or a relaxation of proof
+requirements.
+
+
+An activation record cannot certify a query. It establishes the shared
+lineage once. Each subsequent statement selects a time from the owners'
+readable intervals without recording a query or a successful combination.
+Keep decoder advertisement disabled until owner admission, ordered replay,
+crash recovery and replacement are qualified as a unit.
+
+Persist a server-owned format, monotonic activation epoch and lineage.
+Derive the lineage once from the metadata incarnation, table ID, epoch
+and format. Preserve it across placement changes. A restore that forks
+history needs a fresh lineage. Ordinary schema updates must preserve it.
+Include activation in the routing epoch, compact projections, borrowed
+routes and participant fences. A coordinator must know the required
+lineage before collecting pins. Agreement among replacement replicas
+alone cannot establish which history is authoritative.
+
+During metadata snapshot install, validate every encoded table identity
+against its key and the snapshot's metadata incarnation before taking
+the apply lock. Activated tables require the cluster decoder floor.
+Under the serialized install recheck compare each surviving active table
+ID with the incoming timeline. Missing activation or a different epoch
+invalidates the whole snapshot. Dropping an ID and creating a distinct
+ID is separate from changing a surviving table's lineage. A cold replica
+can check a supplied activation but still needs authenticated snapshot
+provenance to detect an omitted one. The decoder floor alone cannot prove
+which tables were activated.
+
+Fence admission while draining legacy intents, invalidating pre-baseline
+publications and installing matching owner receipts. Keep an interrupted
+transition fenced until recovery verifies every receipt against the
+committed descriptor. Reject old freshness tokens and retained snapshots
+across this boundary, even when the physical sequence numbers coincide.
+Test complete owner replacement with absent proofs and with unanimous
+proofs for another lineage. Neither case may use a cached witness.
+
+Version the Raft command, durable decision, replay record and storage
+snapshot together. Require every writer and recovery path to support the
+protocol. Drain legacy intents and establish a fenced baseline for all
+ranges before enabling the new lineage. Reject old writers after activation.
+Exercise rolling upgrades, restoration and rollback before cutover.
+
+Prepare A, decide B first, interleave a fast single-range write, delay A's
+last resolution and restart the coordinator. Vary replay order and replace
+an owner. Every admitted view must see all or none of A. Repeat with clock
+rollback, a stale proposal, a missing history point, split and compaction.
+Check that ordinary reads append zero metadata commands and that idle
+frontiers advance. Compare #2164 hourly buckets and batch versions with an
+exact statement oracle under ingestion and replacement on both branches.
+
+
+### Replacing an activated range
+
+The catalog topology epoch covers the entire partition map. A split or
+merge therefore rotates the admission target of every surviving group,
+including groups whose bounds stay unchanged. The transition must bind the
+previous logical cut, the proposed cover, the attempt and both route epochs.
+Freeze the affected participant set before copying the final rows. Exclude
+idle closes and new enlistment while resolving prior work. Under the mount
+lock check the physical owner and bounds and pin the primary transaction.
+Release the lock before inspecting transaction journals. A reservation,
+unretired decision, or unacknowledged delivery blocks handoff even when
+the visible rows already match.
+
+A drained owner records the ordered freeze with the prior term and index, plan,
+original bounds and optional copy digest in the checksummed STF1 head.
+Freezing advances only the applied cursor. The row image and its safe
+interval stay readable. New row mutations, votes and idle closes are fenced
+until a matching ordered release (STR1) or a verified successor replaces
+the head. A lost reply can be recovered after reopening. Release is valid
+only under the committed decision for that same plan. A stale seal by
+itself cannot authorize a child after rollback.
+
+Derive a split from the active Raft receipt and the original ordered
+range cover. Replace exactly one range by its left and right intervals.
+Preserve the activation lineage and the identities of all other ranges.
+A split preserves the parent document namespace on the right. A distinct
+database root and group identify its new owner. Bind both complete
+preparations, the transition, attempt, source and destination groups,
+active table fence generation and both topology epochs in the plan
+digest. Compute the epochs with the same ordered range hash as routing.
+A physical range ID change can move that epoch even when the logical
+document namespace survives unchanged.
+
+Before consuming frozen proofs, read the active split record, source
+attempt, table contract, complete range cover and signer enrollments
+in the same metadata transaction. Require cutover pending with a single
+active transition. Releasing a seal after rollback must retire the
+attempt. A new attempt needs new signatures even on unchanged routes.
+Obtain fresh authority after a placement change. Every survivor must advance its route fence,
+because the topology epoch covers the entire table. Deriving this plan
+does not grant permission to propose it.
+
+The group owner checks for uncommitted freezes and releases before
+admitting a new proposal, including after leader replacement. Followers
+persist any prefix before evaluating a freeze. This lets them read the
+same final delta and acknowledgment even when Raft groups entries
+differently across replicas. The raw projection retains the seal alongside
+the ordered position. Checkpoint transfer must verify the timeline, seal,
+and exact split evidence before installing the projection. Repair may only
+publish the projection after checking the native owner and matching seal.
+
+The Raft delegate verifies each replayed entry against its stored identity
+before dispatching it. Equal positions require the exact same seal bytes.
+A newer verified native head may already contain a subsequent release and
+another transaction. Replaying the older prefix must leave that head alone
+and cannot require the newer transaction to drain.
+
+During a split, the routing boundary and document boundary differ. A
+checkpoint must restore the original document span through finalization
+while keeping the raw left-hand route intact. Losing right-hand documents
+would make resumed transfers incomplete even with a valid sequence.
+
+Require one signed frozen position for every group in the previous cover.
+The next cover gains a destination which cannot substitute for a parent.
+The enrolled signer attests the plan, namespace, physical root, original
+bounds, copy digest, Raft term and index, last assignment and closed time.
+Verify these in cover order using enrollment keys resolved at metadata
+apply. A changed attempt, parent or delta invalidates collection.
+A complete frozen cover is necessary for preparing successors. Publication
+also needs evidence of their installation and a committed metadata decision.
+
+Store one decision per table while a split is committed and unpublished.
+The SSD1 command binds the old activation, ordered placements, copied
+sequence, transition boundaries and signed parent positions. Decode keys
+as bytes. Recompute ownership, seals and the successor from those inputs.
+Resolve live placement keys on admission and immutable root enrollments
+on a cold snapshot. A failed or competing command cannot overwrite a
+decision. A committed decision requires forward recovery.
+
+Keep the current routing receipt until the successor cover is complete.
+No reader writes this record. The decision authorizes installation only.
+The final publication must atomically replace the routing receipt and
+range membership, consume the decision and retire the split. Snapshot
+replacement must reject a missing or changed in-flight decision unless
+it can prove that publication. Keep online split admission disabled until
+the full leader and failover path passes qualification.
+
+Publication requires the enrolled receiving owners to attest the same
+decision at their mounted positions. The applied metadata index alone
+cannot confirm success because a stale proposal can apply as a no-op.
+The leader reads back the decision identity from the installed receipt.
+
+SAC3 extends the current activation with one fixed 104-byte record per
+additional live range. It binds the decision digest, predecessor cut,
+transition fence, two group IDs and both physical topology epochs.
+On snapshot installation, walk daughter ranges back into adjacent
+parents and recompute the physical and logical cuts. Existing lineage
+must be an exact prefix. The first new record must consume any local
+decision. A cold replica validates the partition and the lineage from
+Raft state alone. The size is bounded by the 4096-range cover limit.
+These records cover split-only growth. Merges require separate lineage
+handling. No query or ordinary write creates a topology record.
+
+Metadata commands 119 and 120 require the split decoder on all voters. Version
+seven of the metadata incarnation record carries decoder bits 7, even
+when an admitted command proves stale at apply. This protects a later
+leader from replaying undecodable commands.
+
+Admission and phase changes use metadata command 123. Require the V4
+split decoder on every voter. The first step persists incarnation version
+ten with bits 63, even if its compare-and-set fails. Commands 121 and 122
+remain replay-only under their original decoder floors. A legacy admission
+or phase update has no authority over
+an installed timeline. Validate the active receipt digest, table fence
+generation and source attempt. Compare the preceding phase too, since
+the fence generation can remain constant through intermediate steps.
+Allow only prepare, peer bootstrap, delta replay and pending cutover in
+order. A rollback first wins an ordered transition to rolling back.
+A committed decision excludes rollback and subsequent phase changes.
+Only catalog publication can finalize the split. The ordinary reconciler
+must stay gated until it can deliver these commands and the ordered
+freeze, copy and release operations end to end.
+
+For a timeline BEGIN, capture the applied data prefix and then check
+the metadata leader's transaction admission index. An active split can
+leave both the route and its epoch unchanged. Even a cached route must
+pass the transition check. Repeat the check whenever the prefix changes.
+The data leader consumes the next empty slot under its Raft mutex.
+
+A reader can encounter the topology change before it has pinned the
+entire cohort. Only an acknowledged 503 with the exact owner response
+`TopologyChanged` during admission, ranked preparation, fencing or
+pinning can restart route acquisition. Poison the failed handle, unwind
+all owners and resolve the whole statement under its original deadline.
+A refusal during evaluation, including temporal reduction or final
+validation, cannot authorize replay. Report loss of the distributed
+read as unavailable. An existing snapshot or paging continuation must
+report loss of its cut and cannot switch to the new cover.
+
+Before copying, the metadata leader reconstructs the old cover from
+the active receipt. It challenges every prior owner on a round bound to
+the leader term, transition record, activation and fence generation.
+The data leader captures its Raft prefix before asking the metadata
+leader for a linearizable grant. That grant requires the exact active
+PREPARE row, current round and prior group. A delayed request cannot
+obtain a new grant once the round ends.
+
+Each owner reasserts its existing close at the exact next Raft position.
+A BEGIN authorized before admission closed has either lost its slot
+or left transaction debt visible to the native parent check. A later
+PREPARE requires a local BEGIN. The signed result binds the round,
+installed activation, mounted root and placement. The leader must verify
+the entire roster. A transient read failure cannot attest to debt.
+An unresolved transaction requires ordered rollback because decision
+delivery can itself need a stable topology. Only a clean round enables
+source PREPARE. The term-scoped result is disposable. A new leader
+repeats the round from the replicated split record.
+
+The startup selector chooses which logical name to migrate in the
+qualification binary. Once committed, the physical table ID, storage name
+and durable timeline determine the split protocol. A new leader must be
+able to finish that work without resolving the original public alias.
+If the active split basis is unavailable, discard stale copy observations
+and reject new admissions or cancellation proposals. Never translate
+either proposal into an ordinary range mutation.
+
+A placement version is part of the signed owner identity. Serving
+placements retain the physical byte watermark from cutover. Compaction
+and copying can change disk usage without changing a single document.
+Bumping the version for those changes invalidates a frozen owner even
+when the same replica remains leader. Logical document count advances
+still update the persisted relocation floor in case store reports
+disappear. New targets and draining sources sample current evidence.
+Membership, store, root and actual serving-state changes still require
+the ordinary placement checks.
+
+The V5 split header additionally certifies decoding of a named capability
+in the existing Raft topology activation. Before ordering a freeze the
+leader probes every protected member. It records the named
+capability alongside the numeric floor, cluster incarnation, protected
+member count and membership fingerprint. An ordinary numeric proposal
+cannot create that capability or erase it for an unchanged roster.
+The split decision and owner receipts keep their existing SSD1 identity.
+
+Once a freeze is durable, an election can leave the previous leader
+unreachable while the source is already sealed. Allow a replacement to
+use the proof for a matching decision, ordered rollback, retirement or
+publication. Never require a downed voter to sign off on its own absence.
+New work still requires a live probe. Recheck current membership and
+term under the runtime lock at append. A different roster, incarnation,
+legacy activation or mixed decoder requirement needs fresh evidence.
+A numeric version alone never proves split support. Installing a
+snapshot cannot discard the named proof for the same incarnation and
+roster. Before restoring replicas, the executable hosting Raft reads
+the applied metadata incarnation and rejects missing timeline or split
+decoders. This also applies with a separate storage process. The older
+publication frontier bit alone does not imply a timeline. A stale or
+empty local projection cannot establish the cluster's current floor.
+Keep automatic activation disabled pending rejoin qualification.
+
+Entering pending cutover stores a canonical SSF1 request and its digest
+on the table fence atomically. It records the exact prior placement,
+destination, epochs, binary bounds and acknowledged copy sequence. It
+authorizes collecting seals while the transition remains pending. Only
+the matching signed SSD1 can consume it for installation. Rolling back
+keeps SSF1 until every prior owner has retired the request. A replacement
+leader reads the descriptor from Raft state even before a decision exists.
+
+Snapshot installation checks the descriptor against the fence, transition
+and physical cover. A rollback cannot return to cutover at the same fence.
+SAC4 appends one request digest per split birth so an install that skipped
+SSD1 can still verify which request produced the new range. SAC3 history
+is preserved with zero entries for earlier births. This cost scales with
+range creation, independently of writes and reads.
+
+Rollback must retire delayed freezes. Capture the data leader term,
+configuration, owner and applied prefix before checking the exact
+pending cutover under a linearizable metadata read. A freeze proposal
+can consume only the next position on that unchanged prefix. Require
+an empty speculative suffix. Discard authorization on a retry.
+
+The coordinator sends the table, group, SSF1 digest and requested action
+over the authenticated installation RPC. Each recipient independently
+resolves that descriptor at the current metadata leader after capturing
+its own applied prefix. It verifies the table identity, phase, descriptor
+and active transition before acting. Requests cannot supply a seal,
+signing key or purported applied position. The owner checks authority
+again before replying. A lost response can be reconstructed from the
+exact seal under the same plan.
+
+A data election can replace the physical signer before SSD1. The new
+leader may attest the change against the request digest, table and group.
+The controller verifies its store root, voter placement, membership
+version and signature before requesting rollback. An unreachable peer
+alone does not establish replacement. Never transplant a seal into a new
+plan. Release checks the original seal and copy sequence with the current
+mount's native owner domain. Each changed signer's acknowledgment also
+binds the actual store, replica, placement version and primary root. The
+terminal metadata check verifies those mounts under the unchanged logical
+cut. A committed SSD1 continues through successor installation instead.
+
+Rollback can start before any parent received a freeze. In this case
+the leader recovers the logical cut from the activation receipt, ordered
+range cover and current transition fence in one metadata transaction.
+Each serving voter proves its current mount against that cut. SAR2 carries
+the resulting cover, exact rolling-back row digest, attempt, original
+interval and binary boundary for a single delivery round. It has no
+successor or seal authority. If the first PREPARE never ran, the source
+can lack a raw range projection. Validate the interval against the
+installed route digest before writing both the missing projection and
+cancellation tombstone in the same Raft application. An existing range
+must agree after restoring any narrowed suffix. A replay cannot replace
+a conflicting projection or reopen the canceled attempt. The leader serves these bytes only in the originating term
+and rechecks the durable transition under a linearizable read for every
+grant. Losing the bytes or changing a signer requires fresh discovery.
+No read or recovery probe writes publication history.
+
+Profile 10 lets the source record an ordered cancellation when PREPARE
+never arrived. Require the original full range, no seal and no conflicting
+attempt. Clear any earlier finalized attempt's acknowledgment when
+recording the cancellation. Delayed PREPARE then observes the terminal
+record. Between PREPARE and START a snapshot may omit the delta counter
+only if there are no deltas or acknowledgments.
+
+After metadata enters rolling back, every original owner needs a new
+ordered barrier. Release a matching seal or append a close at the current
+floor if unsealed. Both consume a position. An earlier freeze either
+won and must be released or can no longer match its captured prefix.
+Read the effect position and seal with the raw membership watermark.
+Compare them with the native head after apply. A no-op can advance
+the watermark without changing the effect position.
+
+Sign the unsealed position against the physical cover digest, fence
+generation, exact rolling-back row digest and any retained SSF1. A later
+unsealed write at the same owner and term can satisfy readback when both
+heads agree. Resample lagging heads within the original deadline without
+reproposing. Apply verifies every
+signature against current enrolled owners in cover order, in the same
+transaction as the active receipt, complete range cover, decision
+absence and final transition. Missing evidence leaves rollback pending.
+A replacement leader can collect fresh barriers after a lost reply.
+These are topology operations only. Ordinary queries need no receipts.
+
+For every step, verify the outcome with a single metadata read
+transaction. Compare the expected activation, resulting fence generation,
+active count and digest of the exact transition record. Refuse a step if
+a decision is already durable. Check leadership before and after this
+read. Duplicate delivery can acknowledge the same state without adding
+a new admission or consuming another attempt.
+
+The stored drain and installation commands retain decoder format 5.
+Peer profile 8 introduced atomic narrowing and bound the daughter
+checkpoint position. Profile 9 also restores the raw source range on
+rollback. Check every applying replica again before any transition.
+Only the qualification build advertises this capability.
+
+Profile 11 carries PREPARE, START and source acknowledgment in ordered
+close entries. They leave the native document range intact. Admission
+samples the data prefix before asking the metadata leader to check the
+active receipt, phase, attempt, parent, daughter and split key digest.
+A live owner with no unresolved debt must match the raw position. The
+permit covers exactly one next log slot. A competing write, configuration
+change or leader transfer requires a new sample. Ordinary BEGIN also
+samples its slot before checking transition admission, and a vote requires
+that participant's BEGIN. No raw FINALIZE command can publish a child.
+
+The retained parent keeps its lineage and incarnation. A complete
+participant journal can survive that cut if the ordinal and durable
+roster match and every participant is resolved. Ordinal zero also needs
+certification. Local follower compaction to a retry receipt must not
+change eligibility. Rebinding to a different incarnation still requires
+ordered removal of both full and compact evidence. Retry retention is
+independent of the split lifetime.
+
+Profile 12 includes the original range in the ordered source PREPARE.
+The installed digest authenticates both bounds. A voter without a raw
+range stages those bounds together with preparation and its watermark.
+An existing conflicting range fails admission. This keeps followers
+independent of projection seeding done only by the proposing leader.
+
+Replay isolates each source action inside a batched Raft delivery. START
+requires the prepared identity. A nonzero acknowledgment must name a
+real delta entry because writes to the retained half leave holes in the
+Raft positions. Only an acknowledgment at the current delta head can seal.
+After a transactional delete, a follower may reach START without having
+rebuilt its document projection. The native owner can then repair the
+whole original range at the matching effect position while preserving
+the narrowed routing range and delta log. The root marker stays absent
+until the last repair page commits. A statement route rejects legacy
+unverified captures even after a failed repair releases its mutex.
+Verified capture requires both the root marker and the current watermark.
+
+Destination checkpoints establish the typed destination protocol before
+copy verification. Inspection must never upgrade an owner. An ordered
+split starts its private copy at delta sequence zero. A new proposer
+can recopy from the first page without changing that reservation.
+While the child is hidden, replay all changes since START. Filter puts
+and deletes to the child interval and deliver empty sequence barriers
+for left-only entries. The final matching acknowledgment is the first
+point at which the copy can be sealed.
+
+Standalone metadata voters use the same recovery scans as co-located
+voters, with remote delivery for every participant. Each scan has its
+own cursor. The ordinary transition driver still observes progress
+and schedules preparation and copying. It rechecks the active attempt
+before dispatch and leaves publication and rollback to the signed
+timeline protocol.
+
+An already committed successor replays against the mounted receipt.
+For a source that still owns the pre-split range, compare the complete
+frozen parent, including the plan, range and copy digests. The replay
+probe uses the parent result layout so these fields survive the storage
+ABI. It retains replay's ordered receipt validation and admission rules.
+The normal progress probe still refuses sealed ranges.
+
+A raw source can be locally finalized before its peers have installed
+the successor. The control loop must not infer a catalog update from
+that observation. Only atomic publication can replace the current
+ranges, install the new activation and mark the transition finalized.
+The same distinction applies to local cancellation and signed retirement.
+
+A catch-up acknowledgment leaves writes enabled. If the source advances
+beyond the selected cursor before the ordered seal, the current voter
+can sign the higher cursor against the exact freeze request. Metadata
+checks the source group, mount, signer and strictly increasing sequence
+before ordering rollback. Delayed replies for other cuts and inspection
+signatures have no authority to cancel. A timeout leaves the attempt
+retryable. If a write wins the next log slot, the seal must resample.
+
+In the qualification build, reconciliation resolves the exact public
+binding to its table ID and physical name. It samples the activation
+digest and transition fence together in one storage read. Both the
+sequential and batched planners submit the same conditional command.
+Source preparation, bootstrap and replay advance separately, even if
+the first reported copy is caught up. Observations never finalize a
+split. A full cover of 4,096 ranges has no room for another daughter.
+
+During replay the metadata leader reconstructs the sorted parent cover.
+It requests independent signed positions from the current voters for
+the source and hidden destination. The challenge binds the activation,
+term, fence, row, attempt, namespaces and binary bounds. The destination
+reads its bootstrap marker and cursor through a lease on the exact
+hidden mount. The source needs an explicit acknowledgment at its delta
+head, even at zero. The roles have distinct signing domains. A new
+leader can repeat selection without a history of earlier probes.
+
+These observations guide selection only. The ordered source seal
+checks the cursor again. The apply path independently verifies the
+old and projected routing epochs, membership and frozen parent
+receipts. Each successor checks the native copy before installation.
+Only the final metadata command publishes the routes.
+
+The metadata leader requests `restore_and_retire` so an older owner
+cannot acknowledge by releasing the seal alone. The source pairs the
+ordered release or unsealed close with the exact transition, attempt,
+destination, prior cut and binary boundary. Both proposal and replay
+check the original range digest against the installed route. Restore
+the raw range, remove delta and acknowledgment state and persist the
+terminal identity in the same raw batch as the new effect position.
+The native owner retained the original range throughout. Wait for its
+matching applied position before signing. A retry after a lost reply
+uses a new close and requires the matching rolled-back terminal plus
+full restored bounds. Other parent groups need only their ordinary
+release or close.
+
+A delivery request names a table, group and decision digest. The data
+leader resolves the committed SSD1 and historical parent key together
+under a metadata read barrier. The daughter uses its source's signer.
+The current receiving owner signs its own acknowledgment. Project the
+new bounds and descriptor from the old authoritative route and the
+committed split. Preflight the raw controls and run the native transition
+in an aborted transaction. A probe can reject a proposal but can never
+supply an installation receipt.
+
+After peer checks, reread the metadata decision and recheck the exact
+data term, mount, configuration and applied prefix. Append one control.
+The leader permit is specific to either a sealed predecessor or a copied
+destination. It cannot authorize a forwarded entry or a batch. Replicas
+derive the successor from the committed bytes and their own local mount.
+The raw projection may become durable before the native transaction.
+Recovery signs only after both match at the same term and index. Retry a
+lost reply by reading back that installation. A stale reply cannot
+publish the cover after the decision or receiving enrollment changes.
+
+The receiving group can have an ordered checkpoint before it acquires
+a timeline. Read its native predecessor under the projected descriptor.
+Bind that position to the successor command, raw installation record,
+native receipt and signed acknowledgment. The destination compares its
+own checkpoint on apply. Retained owners must instead use the frozen
+parent position. No-op entries can make the host applied index larger
+than the native checkpoint.
+
+The retained source still has its original native bounds when frozen.
+The raw projection has already moved to the left interval and retains
+the split marker, delta sequence and acknowledged copy. Validate those
+controls before staging raw cleanup together with the new route, ordered
+head and applied watermark. The native transaction compares the original
+bounds, boundary, signed right interval and copy sequence. It commits
+the narrowed range, history cut, index coverage, cardinality and successor
+receipt together. Only after commit may the in-memory range change.
+A separate finalize entry would consume the predecessor needed by the
+successor. On replay, the original range is admissible only with the
+exact frozen parent. An already installed receipt requires the new range.
+
+Raw snapshots carry a bounded chain of route changes for lagging replicas.
+Each 224-byte transition records the two route digests, original drain,
+frozen control and new local position. Check the existing prefix and the
+first unseen transition against the local owner before accepting a newer
+snapshot. This history changes on topology transitions alone. Ordinary
+queries neither append to it nor consult it to choose a read timestamp.
+
+The successor starts at the greatest logical assignment or close of every
+parent. A child receives no history before this instant. A retained parent
+database must match the exact drained receipt and clock again at install.
+New roots install the same floor through ordinary baseline apply. Both
+paths atomically bind the local ordered receipt, row floor and close.
+The checksummed STL4 installation head includes the destination bounds,
+local predecessor, retained receiver ordinal (if any) and ordered parent
+receipts with their owners and both clocks. Truncation cannot turn it
+into an initial activation. The next ordered effect replaces this head
+with an ordinary STL3 record, reclaiming the 235 extra bytes. All replicas
+must recognize the seal, release and installation formats before admitting
+handoffs. Validate this head on
+duplicate apply and read-only acknowledgment recovery. Equal floors alone
+cannot distinguish a different contributing parent or an initial baseline.
+The first new assignment must exceed the inherited floor. Never compare
+Raft indices from different groups to determine this time.
+
+These storage operations alone do not authorize route publication.
+In particular, the split destination can mark a bootstrap complete before
+catch-up has finished. A repeated completion can even be a no-op. Seal
+the drained source at its final delta sequence. During initial install
+the destination verifies the persisted range, completed bootstrap,
+transition, attempt, group pair and exact copied sequence in the native
+baseline write transaction. The parent proof binds the destination
+bounds and copy evidence to the same transition. Duplicate apply and acknowledgment
+recovery use that evidence even after bootstrap marker cleanup.
+Acknowledging pages cannot substitute for the source seal. Use the raw
+Raft split delta sequence, which can advance by sparse log indices. Even
+zero requires an explicit sequence and acknowledgment. Validate the
+attempt and predecessor at the same cut. The embedded delta allocator can
+reserve numbers before commit. A participant decision can invalidate the
+projection, so a matching sequence alone is insufficient. Reconcile the
+authoritative native rows and verify projection root continuity first.
+Metadata must bind the transition attempt and prior activation to the
+exact new cover, final copy and destination receipts. Publish the cover,
+activation receipt and new route fences together and invalidate the prior
+frontier. A partial install cannot expose a child. Keep the old route
+fenced while recovering the attempt. Legacy split and merge commands
+cannot certify this change and remain blocked on activated tables.

@@ -1833,7 +1833,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var encoded: []u8 = undefined;
                 const index = blk: {
                     const decision = fence.protocol == metadata.CatalogRouteFence.decision_protocol;
-                    var admission = try source.acquireProposalAdmission(a, table, fence, deadline, cancellation, decision);
+                    var admission = try source.acquireProposalAdmission(a, table, fence, deadline, cancellation, if (decision) .decision else .ordinary);
                     defer admission.deinit();
                     var routing = (try catalog.authoritativeTableRoutingSnapshot(a, source.catalog, table, deadline)) orelse return error.TopologyChanged;
                     defer routing.deinit(a);

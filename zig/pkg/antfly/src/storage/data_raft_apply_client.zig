@@ -231,6 +231,34 @@ pub const RaftApplyStore = struct {
         return try decodeLatest(result);
     }
 
+    pub fn installedStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !std.json.Parsed(@import("../data/statement_route.zig").Record) {
+        var response = try self.projection(.{ .kind = .statement_baseline, .group_id = group_id });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr == null) return error.MissingTimelineBaseline;
+        return @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
+    }
+
+    pub fn checkStatementHandoff(self: *RaftApplyStore, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+        var response = try self.projection(.{ .kind = .check_statement_successor, .group_id = group, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr != null) return error.InvalidDataApplyBatch;
+    }
+
+    pub fn statementRouteForEntry(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, bytes: []const u8) !std.json.Parsed(@import("../data/statement_route.zig").Record) {
+        var response = try self.projection(.{ .kind = .statement_route, .group_id = group_id, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.ptr == null) return error.MissingTimelineBaseline;
+        var parsed = try @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
+        errdefer parsed.deinit();
+        if (@import("../data/statement_route.zig").changesRoute(bytes)) {
+            if (parsed.value.installed.term != term or parsed.value.installed.index != index)
+                return error.InvalidTimelinePosition;
+        } else {
+            _ = try parsed.value.forEntry(group_id, .{ .term = term, .index = index });
+        }
+        return parsed;
+    }
+
     pub fn raftBatchProtocolVersionForRequest(self: *RaftApplyStore, group_id: u64) !u16 {
         var version: u16 = 0;
         try statusToError(abi.antfly_data_apply_store_raft_batch_protocol_version(

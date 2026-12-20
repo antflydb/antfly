@@ -9147,6 +9147,7 @@ pub const HBCIndex = struct {
     construction_cancellation: ?@import("antfly_cancellation").CancellationToken = null,
     alloc: Allocator,
     env_owner: EnvOwner,
+    borrowed_env: bool = false,
     store: vectorindex_store.NamespaceStore,
     config: HBCConfig,
     metadata: IndexMetadata,
@@ -9842,6 +9843,83 @@ pub const HBCIndex = struct {
 
     fn mapBackendNamespace(namespace: vectorindex_store.Namespace) !backend_types.Namespace {
         return runtimeNamespace(namespace);
+    }
+
+    /// A reference to the posting namespace at replay publication.
+    /// An isolated read runtime owns its caches and borrows the live backend
+    /// lifetime. Its only store entry point forks this immutable transaction.
+    pub const NamespaceRead = struct {
+        const Root = union(enum) {
+            catalog: @typeInfo(@typeInfo(@TypeOf(native_catalog_backend.Backend.beginRead)).@"fn".return_type.?).error_union.payload,
+            lsm: @typeInfo(@typeInfo(@TypeOf(lsm_backend.Backend.beginRead)).@"fn".return_type.?).error_union.payload,
+        };
+        refs: std.atomic.Value(usize) = .init(1),
+        owner: *HBCIndex,
+        revision: u64,
+        root: Root,
+        runtime: std.atomic.Value(?*HBCIndex) = .init(null),
+
+        pub fn retain(self: *@This()) *@This() {
+            _ = self.refs.fetchAdd(1, .monotonic);
+            return self;
+        }
+        pub fn release(self: *@This()) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (self.runtime.load(.acquire)) |index| {
+                index.close();
+                self.owner.alloc.destroy(index);
+            }
+            switch (self.root) {
+                inline else => |*txn| txn.abort(),
+            }
+            self.owner.alloc.destroy(self);
+        }
+        fn beginRead(alloc: Allocator, ptr: *anyopaque) anyerror!vectorindex_store.NamespaceReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (self.root) {
+                inline else => |*txn| {
+                    var child = try txn.forkRead();
+                    errdefer child.abort();
+                    return vectorindex_store.namespaceReadTxnFrom(alloc, child, backend_types.Namespace, mapBackendNamespace);
+                },
+            }
+        }
+        const vtable: vectorindex_store.NamespaceStore.VTable = .{
+            .deinit = NativeStoreShell.deinit,
+            .begin_read = beginRead,
+            .begin_write = NativeStoreShell.beginWrite,
+            .begin_batch = NativeStoreShell.beginBatch,
+        };
+        pub fn reader(self: *@This()) !HBCIndex {
+            const src = self.owner;
+            var store = vectorindex_store.NamespaceStore{ .allocator = src.alloc, .ptr = self, .vtable = &vtable };
+            var txn = try store.beginRead();
+            defer txn.abort();
+            const metadata = IndexMetadata.decode(try txn.get(.meta, meta_key));
+            var config = src.config;
+            config.max_cached_nodes = @min(config.max_cached_nodes, 64);
+            config.max_cached_metadata = 0;
+            config.max_cached_vectors = 0;
+            var result = try initOwnedRuntime(src.alloc, src.cache_path, config, src.env_owner, store, metadata);
+            result.borrowed_env = true;
+            return result;
+        }
+    };
+
+    pub fn supportsNamespaceRead(self: *const HBCIndex) bool {
+        return self.env_owner != .native and self.leann == null and !self.experimentalPostingWalAuthoritative();
+    }
+
+    pub fn captureNamespaceRead(self: *HBCIndex, revision: u64) !?*NamespaceRead {
+        if (!self.supportsNamespaceRead()) return null;
+        const result = try self.alloc.create(NamespaceRead);
+        errdefer self.alloc.destroy(result);
+        result.* = .{ .owner = self, .revision = revision, .root = switch (self.env_owner) {
+            .native_catalog => |backend| .{ .catalog = try backend.beginRead() },
+            .lsm => |handle| .{ .lsm = try handle.backend.beginRead() },
+            .native => unreachable,
+        } };
+        return result;
     }
 
     const NativeStoreShell = struct {
@@ -12576,10 +12654,8 @@ pub const HBCIndex = struct {
         self.quantizer.deinit();
         self.alloc.free(self.cache_path);
         self.store.deinit();
-        if (abandon_after_crash) {
-            self.env_owner.abandonAfterCrash(self.alloc);
-        } else {
-            self.env_owner.close(self.alloc);
+        if (!self.borrowed_env) {
+            if (abandon_after_crash) self.env_owner.abandonAfterCrash(self.alloc) else self.env_owner.close(self.alloc);
         }
         self.* = undefined;
     }
@@ -25302,6 +25378,11 @@ pub const HBCIndex = struct {
         source_sequence: u64,
         previous: ?*@This() = null,
         active: bool = false,
+
+        pub fn forkStatement(self: *const @This()) @This() {
+            self.generation.retain();
+            return .{ .index = self.index, .generation = self.generation, .cache_fill_epoch = self.cache_fill_epoch, .source_sequence = self.source_sequence };
+        }
 
         pub fn retainedFileBytes(self: *const @This()) u64 {
             var total = self.generation.wal_committed_bytes.load(.acquire);

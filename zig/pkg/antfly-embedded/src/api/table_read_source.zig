@@ -122,6 +122,9 @@ pub const RoutingSessionHandle = opaque {};
 pub const IncomingGraphRouteCache = opaque {};
 
 pub const JoinReadView = struct {
+    /// The statement binding owns this fork until join delivery or rollback.
+    join_targets: []RelationalSnapshotTarget = &.{},
+    joined_snapshot: ?RelationalStatementSnapshot = null,
     /// Server-owned routing lease; only server adapters interpret this handle.
     routing_session: ?*RoutingSessionHandle = null,
     source: TableReadSource,
@@ -292,6 +295,8 @@ pub const TableReadSource = struct {
     /// Provider guarantees read_index never downgrades to a stale read. Only
     /// such a successful lookup may certify absence to another replica.
     strict_read_index_absence: bool = false,
+    // The driving page must share the owner cut with its secondary inputs.
+    joined_statement: bool = false,
     // Local diagnostics only. Routed sources forward the same observer.
     opening_observer: ?struct {
         ptr: *anyopaque,
@@ -300,6 +305,9 @@ pub const TableReadSource = struct {
 
     /// Requires a retained Raft ownership proof, not only a local apply lock.
     remote_statement_fences_safe: bool = false,
+    /// One non-replicated process owns all participating ranges. This
+    /// never authorizes a remote capture or a standby read.
+    standalone_statement_owner: bool = false,
     /// Retained statement snapshots carry durable native range observations.
     /// Callback availability alone does not certify serializable reads.
     supports_sql_range_guards: bool = false,

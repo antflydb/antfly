@@ -29,21 +29,7 @@ const source_owner = @import("lake_source_owner.zig");
 const owner_capability = @import("lake_owner_capability.zig");
 const OwnedLeaf = struct { cut: source_owner.admission.Cut, expires_ms: u64 };
 const overlay_api = @import("lake_search_overlay.zig");
-fn retainedCancellation(context: *const Context) @import("antfly_cancellation").CancellationToken {
-    const Check = struct {
-        fn check(raw: *const anyopaque) !void {
-            const self: *const Context = @ptrCast(@alignCast(raw));
-            try self.ensureActive();
-        }
-        fn canceled(raw: *const anyopaque) bool {
-            const self: *const Context = @ptrCast(@alignCast(raw));
-            return self.isCancelled();
-        }
-    };
-    // Artifact checkpoints preserve the precise deadline error; cloud
-    // transports also need the boolean adapter during an in-flight request.
-    return .{ .ptr = context, .check_fn = Check.check, .is_cancelled_fn = Check.canceled };
-}
+const retainedCancellation = @import("lake_index_selection.zig").readCancellation;
 
 pub fn execute(a: A, server: *server_api.ApiHttpServer, table: local.common_topology_records.TableRecord, req: types.SearchRequest, request: local.api_operation.RequestContext) !?local.api_query.QueryResponse {
     return executeWithDelivery(a, server, table, req, request, null);
@@ -61,8 +47,13 @@ pub fn executeScopedWithDelivery(a: A, server: *server_api.ApiHttpServer, table:
             break :rebuilding error.IndexRebuilding;
         },
         error.LakeIndexArtifactUnavailable, error.InvalidLogicalRowIdentity, error.ExternalLakeIndexDefinitionChanged, error.ExternalLakeIndexStoreChanged, error.ExternalLakeIndexCredentialsChanged, error.ExternalLakeIndexSourceChanged, error.ExternalLakeSnapshotMismatch => changed: {
+            server.lake_query_metrics.recordUnavailable(err);
             try server.requestLakePublication(table.name);
             break :changed error.CatalogGenerationChanged;
+        },
+        error.CatalogGenerationChanged => changed: {
+            server.lake_query_metrics.recordUnavailable(err);
+            break :changed err;
         },
         error.LakeIndexReaderLeaseExpired, error.NativeLakeTextCacheBusy, error.NativeLakeRuntimeCacheBusy, error.LakeSnapshotReadLeaseExpired, error.LakeSnapshotRetired, error.LakeOverlayCoverageUnavailable => unavailable: {
             server.lake_query_metrics.recordUnavailable(err);
@@ -232,9 +223,7 @@ pub const Scope = struct {
             if (entry.table.table_id != table.table_id or entry.table.object_storage_generation != table.object_storage_generation or entry.table.storage.engine != table.storage.engine or
                 !std.mem.eql(u8, &(try local.metadata_lake_index_catalog.desiredFingerprint(self.budget.allocator(), entry.table)), &(try local.metadata_lake_index_catalog.desiredFingerprint(self.budget.allocator(), table)))) return error.CatalogGenerationChanged;
             if (entry.published_only != (if (req.lake_read) |read| read.visibility == .published else false)) return error.CatalogGenerationChanged;
-            const expiry = if (entry.native_cut != null) entry.native_expires_ms else if (entry.retained) |cut| cut.expires_ms else entry.cut_expires_ms;
-            if (expiry <= @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) return error.CatalogGenerationChanged;
-            try entry.context.ensureActive();
+            try entry.checkServingCut();
             if (req.lake_read) |read| {
                 if (entry.schema.binding.write_policy != .iceberg_writer) return error.UnsupportedQueryRequest;
                 if (read.through) |receipt| {
@@ -247,7 +236,188 @@ pub const Scope = struct {
         return null;
     }
 };
+// The WAL position is independent of the immutable archive generation.
+// Only a managed owner with verified queue coverage can attest to it.
+// A published WAL receipt is a lower bound, not a retained reader.
+// Rebind only a definitively rejected first acquisition. The new table
+// must still pass identity, authority and receipt coverage checks.
+fn mayAdvanceBeforeLease(req: types.SearchRequest, scoped: bool) bool {
+    if (req.remote_snapshot != null) return false;
+    const read = req.lake_read orelse return true;
+    return req.minimum_revision != null or
+        (!scoped and req.native_query_cut == null and req.search_after.len == 0 and req.search_before.len == 0 and read.visibility == .published and read.through != null);
+}
+
+test "external lake bounded WAL published receipt can advance only before lease acquisition" {
+    var req = types.SearchRequest{ .lake_read = .{
+        .visibility = .published,
+        .through = .{ .table_id = 10, .object_generation = 20, .wal_lsn = 30 },
+    } };
+    try std.testing.expect(mayAdvanceBeforeLease(req, false));
+    try std.testing.expect(!mayAdvanceBeforeLease(req, true));
+    req.search_after = &.{.null};
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+    req.search_after = &.{};
+    req.remote_snapshot = "retained";
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+    req.remote_snapshot = null;
+    req.lake_read.?.visibility = .accepted;
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+    req.lake_read.?.visibility = .published;
+    req.lake_read.?.through = null;
+    try std.testing.expect(!mayAdvanceBeforeLease(req, false));
+}
+
+fn compatiblePublication(a: A, table: local.common_topology_records.TableRecord, previous: anytype, next: @TypeOf(previous)) !bool {
+    return std.meta.eql(next.namespace, previous.namespace) and
+        (std.meta.eql(next.signature.desired, previous.signature.desired) or std.meta.eql(next.signature.desired, try local.metadata_lake_index_catalog.desiredFingerprint(a, table))) and
+        std.meta.eql(next.signature.credentials, previous.signature.credentials) and
+        std.meta.eql(next.signature.store, previous.signature.store);
+}
+
+// Refresh only before admission. The server checks table identity, schema and
+// index definitions. Also bind the selected archive to the original authority.
+fn refreshFloorTable(a: A, server: *server_api.ApiHttpServer, table: local.common_topology_records.TableRecord, request: local.api_operation.RequestContext) !local.common_topology_records.TableRecord {
+    const updated = try server.refreshLakePublication(a, table, request);
+    const json = updated.lake_index_catalog_json;
+    var before = try local.metadata_lake_index_catalog.parse(a, table.lake_index_catalog_json);
+    defer before.deinit();
+    var after = try local.metadata_lake_index_catalog.parse(a, json);
+    defer after.deinit();
+    const previous = before.value.published orelse return error.ExternalLakeIndexNotPublished;
+    const next = after.value.published orelse return error.ExternalLakeIndexNotPublished;
+    if (next.generation < previous.generation or !try compatiblePublication(a, updated, previous, next)) return error.CatalogGenerationChanged;
+    if (next.generation == previous.generation) return table;
+    return updated;
+}
+
+fn lakeExecutionContext(request: local.api_operation.RequestContext, req: types.SearchRequest) !local.api_operation.RequestContext {
+    var bounded = try request.platformDeadline();
+    if (req.execution_deadline_ns) |limit| bounded.deadline_ns = @min(bounded.deadline_ns orelse limit, limit);
+    try bounded.ensureActive();
+    return bounded;
+}
+
+fn lakeAdmissionContext(request: local.api_operation.RequestContext, req: types.SearchRequest) !local.api_operation.RequestContext {
+    var bounded = try lakeExecutionContext(request, req);
+    if (req.minimum_revision != null) {
+        const cap = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
+        bounded.deadline_ns = @min(bounded.deadline_ns orelse cap, cap);
+    }
+    try bounded.ensureActive();
+    return bounded;
+}
+
+test "external lake bounded WAL admission limits floor waits independently from execution" {
+    try std.testing.expectError(error.DeadlineExceeded, lakeAdmissionContext(.{}, .{ .execution_deadline_ns = 0 }));
+    const ordinary = try lakeAdmissionContext(.{}, .{});
+    try std.testing.expect(ordinary.deadline_ns == null);
+    const wait = try lakeAdmissionContext(ordinary, .{ .minimum_revision = 10, .read_mode = .at_least });
+    try std.testing.expect(wait.deadline_ns != null);
+    const earlier = wait.deadline_ns.? -| std.time.ns_per_s;
+    const limited = try lakeAdmissionContext(.{ .deadline_ns = earlier }, .{ .minimum_revision = 10, .read_mode = .at_least });
+    try std.testing.expectEqual(earlier, limited.deadline_ns.?);
+}
+
+const WalObservation = struct {
+    domain: [16]u8,
+    visible: u64,
+    target: u64,
+
+    fn from(reader: *const Prepared) !?WalObservation {
+        const owner = reader.native_owner orelse return reader.queue_position;
+        if (owner.kind != .managed_iceberg or reader.schema.binding.write_policy != .iceberg_writer) return null;
+        if (reader.wal_cut == null and reader.retained == null and !reader.published_only) return null;
+        if (reader.native_cut) |cut| {
+            if (cut.wal_lsn != reader.pending.lsn or cut.base_lsn != reader.pending.base_lsn) return error.CatalogGenerationChanged;
+        }
+        return try init(owner, reader.table, reader.pending.base_lsn, reader.pending.lsn);
+    }
+
+    // A managed writer may use the native WAL without optional serving
+    // cuts. Its pinned suffix already establishes the accepted frontier.
+    // Neither archive generation nor a cache key identifies that history.
+    fn fromQueue(table: local.common_topology_records.TableRecord, uuid: []const u8, bucket: []const u8, prefix: []const u8, base: u64, visible: u64) !WalObservation {
+        if (uuid.len == 0 or prefix.len == 0 or base > visible) return error.CatalogGenerationChanged;
+        const id = @import("lake_wal_image.zig").digest(.{
+            .format = "antfly.statement.iceberg-queue.v1",
+            .table = table.table_id,
+            .generation = table.object_storage_generation,
+            .uuid = uuid,
+            .bucket = bucket,
+            .prefix = prefix,
+        });
+        return .{ .domain = id[0..16].*, .visible = visible, .target = visible };
+    }
+
+    fn init(owner: source_owner.admission.State, table: local.common_topology_records.TableRecord, base: u64, visible: u64) !WalObservation {
+        if (base > visible or owner.object_generation != table.object_storage_generation)
+            return error.CatalogGenerationChanged;
+        const id = @import("lake_wal_image.zig").digest(.{
+            .format = "antfly.statement.managed-iceberg.v1",
+            .table = table.table_id,
+            .generation = owner.object_generation,
+            .owner = owner.owner,
+            .source = owner.source,
+            .uuid = owner.source_uuid,
+        });
+        return .{ .domain = id[0..16].*, .visible = visible, .target = @max(visible, owner.accepted_lsn) };
+    }
+
+    fn check(observation: ?WalObservation, req: types.SearchRequest) !void {
+        if (req.hasDistributedFloor()) return error.InvalidQueryRequest;
+        const minimum = req.minimum_revision orelse return;
+        const current = observation orelse return error.UnsupportedQueryRequest;
+        try req.validateScalarDomain(current.domain);
+        if (current.visible < minimum) return error.LakeStatementFloorPending;
+    }
+};
+
+// The lease, snapshots and object-store contexts copy their parent.
+// Keep the shorter admission deadline in one stable, request-owned gate.
+const AdmissionGate = struct {
+    parent: local.api_operation.CancellationToken,
+    until: u64,
+    admitted: std.atomic.Value(bool) = .init(false),
+
+    fn expired(self: *const AdmissionGate) bool {
+        return !self.admitted.load(.acquire) and @import("antfly_platform").time.monotonicNs() >= self.until;
+    }
+
+    fn stopped(raw: *const anyopaque) bool {
+        const self: *const AdmissionGate = @ptrCast(@alignCast(raw));
+        if (self.expired()) return true;
+        const ptr = self.parent.ptr orelse return false;
+        const probe = self.parent.is_cancelled_fn orelse return false;
+        return probe(ptr);
+    }
+
+    fn checkpoint(raw: *const anyopaque) !void {
+        const self: *const AdmissionGate = @ptrCast(@alignCast(raw));
+        try self.parent.check();
+        if (self.expired()) return error.DeadlineExceeded;
+    }
+
+    fn token(self: *const AdmissionGate) local.api_operation.CancellationToken {
+        return .{ .ptr = self, .is_cancelled_fn = stopped, .check_fn = checkpoint };
+    }
+};
+
+test "external lake native admission gate releases only the floor deadline" {
+    var signal = std.atomic.Value(bool).init(false);
+    var gate: AdmissionGate = .{ .parent = .fromAtomic(&signal), .until = 0 };
+    const clone = gate.token();
+    try std.testing.expectError(error.DeadlineExceeded, clone.check());
+    gate.admitted.store(true, .release);
+    try clone.check();
+    try std.testing.expect(!clone.isCancelled());
+    signal.store(true, .release);
+    try std.testing.expect(clone.isCancelled());
+    try std.testing.expectError(error.Canceled, clone.check());
+}
+
 const Prepared = struct {
+    admission_gate: AdmissionGate = undefined,
     opening_pending: @import("lake_publication_opening.zig").Pending = .{},
     request_limit: @import("httpx").RequestLimit = .{ .capacity = 8, .max_bytes = 32 * 1024 * 1024 },
     transport: local.serverless_object_store_support.Transport = .{},
@@ -267,6 +437,7 @@ const Prepared = struct {
     state: std.json.Parsed(local.metadata_lake_index_catalog.State) = undefined,
     lease: *@import("lake_index_reader_lease.zig").Handle = undefined,
     store: Store = undefined,
+    queue_position: ?WalObservation = null,
     wal_cut: ?@import("lake_wal_cut_cache.zig").Pin = null,
     overlay: ?overlay_api.Overlay = null,
     pending: @import("../serverless/lake_ingestion.zig").Pending = undefined,
@@ -290,6 +461,12 @@ const Prepared = struct {
         try io.randomSecure(&nonce);
         return std.fmt.allocPrint(self.arena.allocator(), "request-lake:{s}:{d:0>18}", .{ std.fmt.bytesToHex(nonce, .lower), self.local_id });
     }
+    fn checkServingCut(self: *Prepared) !void {
+        const expiry = if (self.native_cut != null) self.native_expires_ms else if (self.retained) |cut| cut.expires_ms else self.cut_expires_ms;
+        if (expiry <= @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) return error.CatalogGenerationChanged;
+        try self.context.ensureActive();
+    }
+
     fn publish(self: *Prepared, server: *server_api.ApiHttpServer) ![]const u8 {
         try self.context.ensureActive();
         const retained_api = @import("lake_retained_cut.zig");
@@ -297,6 +474,7 @@ const Prepared = struct {
         if (self.durable_token) |token| return token;
         var artifacts = self.store.artifactStore();
         _ = server.lake_query_metrics.cursor_publications.fetchAdd(1, .monotonic);
+        try self.lease.retainThrough(self.cut_expires_ms);
         self.durable_token = try retained_api.saveCached(self.arena.allocator(), &artifacts, self.store.identity, server.embedding_provider_runtime.io, .{
             .expires_ms = self.cut_expires_ms,
             .table_id = self.table.table_id,
@@ -327,6 +505,9 @@ const Prepared = struct {
     }
 };
 fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.common_topology_records.TableRecord, req: types.SearchRequest, request: local.api_operation.RequestContext, request_profile: ?*@import("lake_query_metrics.zig").ComposedProfile, is_lake: *bool, allow_owned: bool, scope: ?*Scope) !?*Prepared {
+    return prepareBounded(backing, server, current_table, req, request, request_profile, is_lake, allow_owned, scope, try lakeExecutionContext(request, req));
+}
+fn prepareBounded(backing: A, server: *server_api.ApiHttpServer, current_table: local.common_topology_records.TableRecord, req: types.SearchRequest, request: local.api_operation.RequestContext, request_profile: ?*@import("lake_query_metrics.zig").ComposedProfile, is_lake: *bool, allow_owned: bool, scope: ?*Scope, execution: local.api_operation.RequestContext) !?*Prepared {
     const prepared = try backing.create(Prepared);
     prepared.* = .{ .backing = backing, .arena = .init(backing) };
     var transferred = false;
@@ -352,7 +533,11 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     var retained: ?retained_api.Descriptor = null;
     var retained_pin: ?retained_api.Pinned = null;
     defer if (!transferred) if (retained_pin) |pin| pin.deinit();
-    const normalized = try request.platformDeadline();
+    var normalized = execution;
+    if (req.minimum_revision != null) {
+        prepared.admission_gate = .{ .parent = execution.cancellation, .until = request.deadline_ns orelse std.math.maxInt(u64) };
+        normalized.cancellation = prepared.admission_gate.token();
+    }
     prepared.retained_context = .{ .trace = &prepared.io_trace, .io = server.embedding_provider_runtime.io, .deadline_ns = normalized.deadline_ns, .cancellation = local.storage_object_storage.CancellationToken.fromCallback(normalized.cancellation.ptr, normalized.cancellation.is_cancelled_fn) };
     try server.prepareLakeCache();
     const retained_cancellation = retainedCancellation(&prepared.retained_context);
@@ -384,9 +569,9 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
             }
         };
     }
-    // Graph and search aggregation execution require their own native ports;
+    // Graph queries require their own native port;
     // reject them before selecting a publication rather than dropping clauses.
-    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.aggregations_json.len != 0) return error.UnsupportedQueryRequest;
+    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0) return error.UnsupportedQueryRequest;
     if (req.full_text != null and req.query != .match_all) return error.UnsupportedQueryRequest;
     // Reject unavailable serving authority before resolving storage or credentials.
     const authority = server.source.lakeIndexLifecycleAuthority(request) orelse return error.ExternalLakeIndexUnavailable;
@@ -416,11 +601,34 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     var context: Context = .{ .trace = &prepared.io_trace, .io = server.embedding_provider_runtime.io, .deadline_ns = normalized.deadline_ns, .cancellation = local.storage_object_storage.CancellationToken.fromCallback(normalized.cancellation.ptr, normalized.cancellation.is_cancelled_fn) };
     var state = try local.metadata_lake_index_catalog.parse(a, table.lake_index_catalog_json);
     defer if (!transferred) state.deinit();
-    const publication = state.value.published orelse return error.ExternalLakeIndexNotPublished;
+    var publication = state.value.published orelse return error.ExternalLakeIndexNotPublished;
     const lease = admitted: {
         const admission_started = @import("antfly_platform").time.monotonicNs();
         defer if (request_profile) |profile| profile.record(&server.lake_query_metrics, .admission, admission_started);
-        break :admitted try server.lake_reader_leases.acquireRetained(server.embedding_provider_runtime.io, authority, table.table_id, publication.generation, context, if (retained) |cut| cut.reader_token else null);
+        // Catalog lookup can race the storage owner's publication CAS. Only
+        // renegotiate a rejected first admission, never an acquired reader,
+        // retained cursor, or an operation with an ambiguous write outcome.
+        var advances: u8 = 0;
+        while (true) {
+            const reader = server.lake_reader_leases.acquireRetained(server.embedding_provider_runtime.io, authority, table.table_id, publication.generation, context, if (retained) |cut| cut.reader_token else null) catch |err| {
+                if (err != error.ExternalLakeSnapshotMismatch or advances >= 3 or retained != null or
+                    !mayAdvanceBeforeLease(req, scope != null) or prepared.native_cut != null) return err;
+                try context.ensureActive();
+                const updated = try server.refreshLakePublication(a, table, request);
+                const json = updated.lake_index_catalog_json;
+                var fresh = try local.metadata_lake_index_catalog.parse(a, json);
+                errdefer fresh.deinit();
+                const next = fresh.value.published orelse return err;
+                if (next.generation <= publication.generation or !try compatiblePublication(a, updated, publication, next)) return err;
+                state.deinit();
+                state = fresh;
+                publication = next;
+                table = updated;
+                advances += 1;
+                continue;
+            };
+            break :admitted reader;
+        }
     };
     defer if (!transferred) lease.deinit();
     context = lease.readContext();
@@ -457,6 +665,8 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     }
     if (retained) |cut| {
         if (cut.published_only != published_only) return error.CatalogGenerationChanged;
+        if (schema.binding.write_policy == .iceberg_writer and server.cfg.node_config != null and cut.catalog_metadata == null)
+            return error.CatalogGenerationChanged;
         retained_pending = cut.pending;
         overlay = retained_pin.?.overlay;
     }
@@ -489,8 +699,14 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
             var identity: [32]u8 = undefined;
             std.crypto.hash.Blake3.hash(authority_bytes, &identity, .{});
             wal_cut = try server.lake_wal_cuts.acquire(identity, .{ .client = queue.client, .bucket = queue.bucket, .prefix = queue_prefix, .context = context }, cut, context);
-            break :shared wal_cut.?.overlay().pending;
-        } else @import("../serverless/lake_ingestion.zig").Pending{ .lsn = cut, .key_fields = &.{}, .changes = &.{} };
+            const pinned = wal_cut.?.overlay().pending;
+            if (prepared.native_owner == null and schema.binding.catalog != null and schema.binding.catalog.?.type == .managed) {
+                const uuid = try catalog.metadata.str(try catalog.metadata.get(root, "table-uuid"));
+                prepared.queue_position = try WalObservation.fromQueue(table, uuid, queue.bucket, queue_prefix, cut, pinned.lsn);
+            }
+            break :shared pinned;
+        } else @import("../serverless/lake_ingestion.zig").Pending{ .base_lsn = cut, .lsn = cut, .key_fields = &.{}, .changes = &.{} };
+        try overlay_api.requireFrontier(cut, pending, published_only);
         retained_pending = pending;
         if (req.lake_read) |read| if (read.through) |receipt| if (pending.lsn < receipt.wal_lsn) return error.IndexRebuilding;
         if (pending.count() != 0) {
@@ -525,12 +741,18 @@ fn prepare(backing: A, server: *server_api.ApiHttpServer, current_table: local.c
     var sql_table = try server.sql_schema_cache.resolve(server.embedding_provider_runtime.io, ca, table.schema_json, table.table_id, table.name);
     sql_table.external_indexes = .{ .object_generation = table.object_storage_generation, .schema_json = table.schema_json, .catalog_json = table.lake_index_catalog_json, .indexes_json = table.indexes_json, .desired = try local.metadata_lake_index_catalog.desiredFingerprint(a, table) };
     server.attachLakeRepairHint(&source);
+    const discovered_files = source.fileCount();
     var selected = blk: {
         const publication_started = @import("antfly_platform").time.monotonicNs();
         defer if (request_profile) |profile| profile.record(&server.lake_query_metrics, .publication, publication_started);
-        break :blk (try @import("lake_index_selection.zig").selectCachedWithLeasePipelined(ca, sql_table, &source, store, context, .required, &server.lake_read_cache, lease, &prepared.opening_pending)) orelse return error.ExternalLakeIndexUnavailable;
+        break :blk (try @import("lake_index_selection.zig").selectCachedWithLeasePipelined(ca, sql_table, &source, store, context, .required, &server.lake_read_cache, lease, &prepared.opening_pending, table)) orelse return error.ExternalLakeIndexUnavailable;
     };
     defer if (!transferred) selected.deinit();
+    // An append may have left a complete, readable older prefix. Preserve
+    // the coalesced publication wakeup even though projection succeeded.
+    // Reopening a retained cursor never schedules work on its own.
+    if (req.remote_snapshot == null and discovered_files > source.fileCount())
+        server.requestLakePublication(table.name) catch {};
 
     prepared.table = table;
     prepared.retained = retained;
@@ -735,6 +957,19 @@ fn refreshOwnedCutExclusive(backing: A, server: *server_api.ApiHttpServer, table
     const warm = (try prepare(a, server, table, .{}, request, &profile, &is_lake, true, null)) orelse return;
     warm.deinit();
 }
+// A prepared reader can outlive an individual leaf. The caller deadline
+// and cancellation remain specific to this execution even on a cache hit.
+const LakeHandoff = struct {
+    request: local.api_operation.RequestContext,
+    prepared: *Prepared,
+
+    fn check(ptr: *anyopaque) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        try self.request.ensureActive();
+        try self.prepared.checkServingCut();
+    }
+};
+
 fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.common_topology_records.TableRecord, req: types.SearchRequest, request: local.api_operation.RequestContext, delivery: ?local.api_query_response.Delivery, build_recent: bool, scope: ?*Scope) !?local.api_query.QueryResponse {
     try request.ensureActive();
     const total_started = @import("antfly_platform").time.monotonicNs();
@@ -757,7 +992,7 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     const reused = if (shared) |owner| try owner.find(current_table, req) else null;
     if (reused != null) {
         is_lake = true;
-        if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.aggregations_json.len != 0) return error.UnsupportedQueryRequest;
+        if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0) return error.UnsupportedQueryRequest;
         if (req.full_text != null and req.query != .match_all) return error.UnsupportedQueryRequest;
     }
     const cache = shared != null and reused == null and shared.?.reserveSlot();
@@ -771,7 +1006,51 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
                 leaf.preparations +|= 1;
             };
         };
-        break :prepared try prepare(if (cache) shared.?.budget.allocator() else a, server, current_table, req, request, &request_profile, &is_lake, !build_recent, scope) orelse return null;
+        const clock = @import("antfly_platform").time;
+        const execution = try lakeExecutionContext(request, req);
+        const admission = try lakeAdmissionContext(execution, req);
+        const backing = if (cache) shared.?.budget.allocator() else a;
+        var delay: u64 = std.time.ns_per_ms;
+        var refresh = false;
+        while (true) {
+            try admission.ensureActive();
+            var scratch = std.heap.ArenaAllocator.init(backing);
+            defer scratch.deinit();
+            const selected_table = if (refresh) try refreshFloorTable(scratch.allocator(), server, current_table, admission) else current_table;
+            try admission.ensureActive();
+            const rejected_io = request_profile.io;
+            const candidate = (prepareBounded(backing, server, selected_table, req, admission, &request_profile, &is_lake, !build_recent, scope, execution) catch |err| {
+                try admission.ensureActive();
+                return err;
+            }) orelse return null;
+            admission.ensureActive() catch |err| {
+                candidate.deinit();
+                return err;
+            };
+            const observed = WalObservation.from(candidate) catch |err| {
+                candidate.deinit();
+                return err;
+            };
+            WalObservation.check(observed, req) catch |err| {
+                candidate.deinit();
+                if (err != error.LakeStatementFloorPending) return err;
+                if (req.remote_snapshot != null) return error.IndexRebuilding;
+                refresh = if (req.lake_read) |read| read.visibility == .published else false;
+                const remaining = admission.deadline_ns.? -| clock.monotonicNs();
+                if (remaining == 0) return error.DeadlineExceeded;
+                try server.embedding_provider_runtime.io.sleep(.fromNanoseconds(@intCast(@min(delay, remaining))), .awake);
+                delay = @min(delay * 2, 25 * std.time.ns_per_ms);
+                continue;
+            };
+            // The wait budget ends here. Execution keeps its original deadline.
+            admission.ensureActive() catch |err| {
+                candidate.deinit();
+                return err;
+            };
+            if (req.minimum_revision != null) candidate.admission_gate.admitted.store(true, .release);
+            if (cache) shared.?.recordIo(null, rejected_io);
+            break :prepared candidate;
+        }
     };
     if (scope) |owner| prepared.io_trace.read_ahead_shared = &(owner.parent orelse owner).read_ahead_budget;
     trace_owner = prepared;
@@ -783,8 +1062,14 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
         prepared.deferred_cursor = req.remote_snapshot == null;
     }
     defer if (shared == null or (reused == null and !cache)) prepared.deinit();
+    const observation = try WalObservation.from(prepared);
+    // A reused leaf cannot be advanced within an already admitted statement.
+    if (reused != null) WalObservation.check(observation, req) catch |err| switch (err) {
+        error.LakeStatementFloorPending => return error.IndexRebuilding,
+        else => return err,
+    };
     const retained_api = @import("lake_retained_cut.zig");
-    const normalized = try request.platformDeadline();
+    const normalized = try lakeExecutionContext(request, req);
     const retained_cancellation = retainedCancellation(&prepared.retained_context);
     const table = prepared.table;
     const context = prepared.context;
@@ -932,12 +1217,20 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     const started = @import("antfly_platform").time.monotonicNs();
     var result = blk: {
         defer request_profile.record(&server.lake_query_metrics, .ranking, started);
-        break :blk if (execution_req.full_text_queries.len != 0 or execution_req.sparse_queries.len != 0 or execution_req.dense_queries.len != 0)
-            try search.searchComposed(a, execution_req, .{ .ctx = &owner, .search_components = Execution.searchComponents, .search_text_query = Execution.searchText, .search_text = Execution.dispatchText, .search_dense = Execution.searchDense, .search_sparse = Execution.searchSparse, .clone_named_set = Execution.cloneSet, .fuse_named_sets = Execution.fuseSets, .attach_graph_results = Execution.attachGraph })
-        else if (execution_req.dense) |dense| try Execution.searchDense(&owner, a, execution_req, dense) else if (execution_req.sparse) |sparse| try Execution.searchSparse(&owner, a, execution_req, sparse) else if (execution_req.full_text) |text| try Execution.searchText(&owner, a, execution_req, text) else try Execution.dispatchText(&owner, a, execution_req);
+        execution_req.aggregations_json = "";
+        break :blk try owner.rankPinned(a, execution_req);
     };
     defer result.deinit();
     const search_finished = @import("antfly_platform").time.monotonicNs();
+    if (observation) |position| {
+        result.read_domain = position.domain;
+        result.read_revision = position.visible;
+        result.target_revision = position.target;
+    }
+    var meta: local.api_query.QueryResponseMeta = .{ .shard_count = 1 };
+    defer meta.deinit(a);
+    if (effective.aggregations_json.len != 0)
+        try aggregatePinned(a, effective, &meta, AggregationRows{ .owner = &owner });
     if (!owner.typed_delivery) try owner.attachHighlights(a, effective, &result);
     try context.ensureActive();
     // Retain only immutable serving metadata and recent row images. The archive
@@ -954,12 +1247,12 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
             var artifacts = store.artifactStore();
             if (cut_expires_ms <= @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) return error.DeadlineExceeded;
             _ = server.lake_query_metrics.cursor_publications.fetchAdd(1, .monotonic);
+            try lease.retainThrough(cut_expires_ms);
             break :cut try retained_api.saveCached(ra, &artifacts, store.identity, server.embedding_provider_runtime.io, .{ .expires_ms = cut_expires_ms, .table_id = table.table_id, .object_generation = table.object_storage_generation, .desired = try local.metadata_lake_index_catalog.desiredFingerprint(a, current_table), .publication = publication, .reader_token = lease.retainedToken(), .pending = prepared.pending, .catalog_metadata = prepared.metadata, .published_only = prepared.published_only, .recent = owner.recent_declarations, .recent_cloud = owner.recent_cloud, .recent_runs = owner.recent_runs }, retained_cancellation, &server.lake_retained_payloads);
         };
     };
     if (prepared.serving_token == null) prepared.serving_token = try prepared.arena.allocator().dupe(u8, serving_token);
-    var meta: local.api_query.QueryResponseMeta = .{ .remote_snapshot = serving_token, .shard_count = 1, .took_ms = @intCast((@import("antfly_platform").time.monotonicNs() -| total_started) / std.time.ns_per_ms) };
-    defer meta.deinit(a);
+    meta.remote_snapshot = serving_token;
     // Source-dependent transforms consume the globally selected candidate pool,
     // never every admitted segment's local pool. Preserve hidden input fields.
     const candidate_sources_loaded = owner.typed_delivery and needsCandidateSource(effective);
@@ -990,7 +1283,8 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     const response = delivery_result: {
         const delivery_started = @import("antfly_platform").time.monotonicNs();
         defer request_profile.record(&server.lake_query_metrics, .result_delivery, delivery_started);
-        break :delivery_result try local.api_query.encodeQueryResponsesWithDelivery(a, table.name, effective, meta, result, prepared_delivery);
+        var handoff = LakeHandoff{ .request = request, .prepared = prepared };
+        break :delivery_result try local.api_query.encodeValidatedQueryResponses(a, table.name, effective, meta, result, prepared_delivery, .{ .ptr = &handoff, .check = LakeHandoff.check });
     };
     const finished = @import("antfly_platform").time.monotonicNs();
     server.lake_read_cache.recordQuery(.{
@@ -1002,7 +1296,71 @@ fn executePinned(a: A, server: *server_api.ApiHttpServer, current_table: local.c
     });
     return response;
 }
+const AggregationRows = struct {
+    owner: *Execution,
+
+    pub fn search(self: *@This(), a: A, req: types.SearchRequest) !types.SearchResult {
+        // A paged text pass records locations and may retain a delivery
+        // pin. Its scratch must not overwrite the ranked page's readers.
+        const owner = self.owner;
+        const pin = owner.delivery_pin;
+        const locations = owner.delivery_locations;
+        const index = owner.delivery_index;
+        const highlights = owner.use_stored_highlights;
+        owner.delivery_pin = null;
+        owner.delivery_locations = .empty;
+        owner.delivery_index = null;
+        owner.use_stored_highlights = false;
+        defer {
+            if (owner.delivery_pin) |*temporary| temporary.deinit();
+            owner.delivery_locations.deinit(owner.arena);
+            owner.delivery_pin = pin;
+            owner.delivery_locations = locations;
+            owner.delivery_index = index;
+            owner.use_stored_highlights = highlights;
+        }
+        var ids = req;
+        ids.include_stored = false;
+        ids.doc_value_aggregations_json = "";
+        return self.owner.rankPinned(a, ids);
+    }
+
+    fn hydrate(self: @This(), a: A, req: types.SearchRequest, hits: []types.SearchHit) !void {
+        // Batch only the unique keys after domain union. No page projection
+        // or early transform may hide a metric field from the reduction.
+        try self.owner.hydrateTransformCandidates(a, req, null, hits);
+    }
+};
+
+fn aggregatePinned(a: A, req: types.SearchRequest, meta: *local.api_query.QueryResponseMeta, reader: anytype) !void {
+    const plan = local.api_aggregation_plan;
+    const aggs = local.storage_db_aggregations;
+    try search.checkSearchRequestDeadline(req);
+    const requests = try local.api_query.parseAggregationRequestsJson(a, req.aggregations_json);
+    defer local.api_query.freeAggregationRequests(a, requests);
+    if (!aggs.supportsStatementRows(requests)) return error.UnsupportedQueryRequest;
+    var full = plan.aggregationCollectionRequest(retrievalRequest(req), plan.aggregationFullResultBudget(), req.identity_read_generation);
+    full.include_all_fields = true;
+    full.fields = &.{};
+    full.highlight = null;
+    full.aggregations_json = "";
+    var rows = try plan.collectAggregationFullResult(a, req, full, reader, "lake");
+    defer rows.deinit();
+    try search.checkSearchRequestDeadline(req);
+    try reader.hydrate(a, full, rows.hits);
+    const results = try aggs.reduceStatementRows(a, requests, rows, .{ .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns } });
+    errdefer aggs.deinitResults(a, results);
+    try search.checkSearchRequestDeadline(req);
+    meta.aggregation_results = results;
+}
+
 const Execution = struct {
+    fn rankPinned(self: *Execution, a: A, execution_req: types.SearchRequest) !types.SearchResult {
+        return if (execution_req.full_text_queries.len != 0 or execution_req.sparse_queries.len != 0 or execution_req.dense_queries.len != 0)
+            try search.searchComposed(a, execution_req, .{ .ctx = self, .search_components = Execution.searchComponents, .search_text_query = Execution.searchText, .search_text = Execution.dispatchText, .search_dense = Execution.searchDense, .search_sparse = Execution.searchSparse, .clone_named_set = Execution.cloneSet, .fuse_named_sets = Execution.fuseSets, .attach_graph_results = Execution.attachGraph })
+        else if (execution_req.dense) |dense| try Execution.searchDense(self, a, execution_req, dense) else if (execution_req.sparse) |sparse| try Execution.searchSparse(self, a, execution_req, sparse) else if (execution_req.full_text) |text| try Execution.searchText(self, a, execution_req, text) else try Execution.dispatchText(self, a, execution_req);
+    }
+
     prepared_reader: ?*Prepared = null,
     scheduled_component: bool = false,
     server: *server_api.ApiHttpServer,
@@ -4570,7 +4928,7 @@ fn lakeArtifactDerivationDigest(a: A, recipe: [32]u8, payload: []const u8) ![32]
 /// hands leased column pages directly to highlights and the public encoder.
 fn canDeliverTypedSource(req: types.SearchRequest) bool {
     return !requiresEarlySource(req) and
-        req.evaluation_limit == 0 and req.pruner == null and req.return_mode == .parent and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source and
+        req.evaluation_limit == 0 and req.pruner == null and (req.return_mode == .parent or req.return_mode == .member) and !req.hierarchy_grouped_matches and req.hierarchy_group_level == .source and
         req.hierarchy_children == null and !req.defer_hierarchy_child_hydration and !req.hierarchy_include_source and !req.hierarchy_include_unit and
         req.hierarchy_match_include_all_fields and req.hierarchy_source_include_all_fields and req.hierarchy_unit_include_all_fields;
 }
@@ -5094,6 +5452,13 @@ test "external lake typed sidecar hydration skips Parquet and owns final source 
 test "external lake typed delivery separates final projection from residual predicates and pagination" {
     var req: types.SearchRequest = .{ .full_text = .{ .match = .{ .field = "body", .text = "needle" } }, .fields = &.{"label"}, .highlight = .{ .fields = &.{"body"} } };
     try std.testing.expect(canDeliverTypedSource(req));
+    // Public requests default to ungrouped members. Their stored columns
+    // are just as eligible for deferred delivery as ungrouped parents.
+    req.return_mode = .member;
+    try std.testing.expect(canDeliverTypedSource(req));
+    req.hierarchy_grouped_matches = true;
+    try std.testing.expect(!canDeliverTypedSource(req));
+    req.hierarchy_grouped_matches = false;
     req.filter_query_json = "{}";
     try std.testing.expect(canDeliverTypedSource(req));
     try std.testing.expect(requiresEncodedSource(req));
@@ -6818,7 +7183,13 @@ test "external lake composed prepared readers fence identity expiry visibility a
     prepared.context.deadline_ns = 0;
     try std.testing.expectError(error.DeadlineExceeded, scope.find(table, req));
     prepared.context.deadline_ns = null;
+    var handoff = LakeHandoff{ .request = .{}, .prepared = &prepared };
+    try LakeHandoff.check(&handoff);
+    handoff.request.deadline_ns = 0;
+    try std.testing.expectError(error.DeadlineExceeded, LakeHandoff.check(&handoff));
+    handoff.request.deadline_ns = null;
     prepared.cut_expires_ms = 0;
+    try std.testing.expectError(error.CatalogGenerationChanged, LakeHandoff.check(&handoff));
     try std.testing.expectError(error.CatalogGenerationChanged, scope.find(table, req));
     var other = req;
     other.remote_snapshot = "request-lake:2";
@@ -7001,4 +7372,121 @@ test "external lake provider clients use one isolated server-owned transport" {
     try std.testing.expectEqual(@as(u32, 8), first.requests.?.capacity);
     server.index_installation_closing.store(true, .release);
     try std.testing.expectError(error.Canceled, server.lakeProviderTransport());
+}
+
+test "external lake global frontier reduces the complete pinned domain before page projection" {
+    const Reader = struct {
+        hydrated: *usize,
+
+        pub fn search(_: *@This(), a: A, req: types.SearchRequest) !types.SearchResult {
+            try std.testing.expectEqual(@as(u32, 0), req.offset);
+            try std.testing.expect(req.include_all_fields and req.fields.len == 0);
+            try std.testing.expectEqualStrings("selected", req.filter_prefix);
+            const vector = req.dense_queries.len != 0;
+            if (vector) try std.testing.expectEqual(@as(u32, 1), req.limit) else try std.testing.expect(req.limit > 1);
+            const hits = try a.alloc(types.SearchHit, if (vector) 1 else 2);
+            for (hits, 0..) |*hit, i| hit.* = .{ .id = try a.dupe(u8, if (vector or i == 1) "b" else "a") };
+            return .{ .alloc = a, .hits = hits, .total_hits = @intCast(hits.len) };
+        }
+        fn hydrate(self: @This(), a: A, _: types.SearchRequest, hits: []types.SearchHit) !void {
+            self.hydrated.* += hits.len;
+            for (hits) |*hit| hit.stored_data = try a.dupe(u8, if (std.mem.eql(u8, hit.id, "a")) "{\"n\":2}" else "{\"n\":3}");
+        }
+    };
+    const a = std.testing.allocator;
+    var meta: local.api_query.QueryResponseMeta = .{};
+    defer meta.deinit(a);
+    var req: types.SearchRequest = .{
+        .full_text = .{ .match = .{ .field = "body", .text = "archive" } },
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 1 } }},
+        .filter_prefix = "selected",
+        .limit = 1,
+        .include_all_fields = false,
+        .fields = &.{"title"},
+        .aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+        ,
+    };
+    var hydrated: usize = 0;
+    const reader = Reader{ .hydrated = &hydrated };
+    try aggregatePinned(a, req, &meta, reader);
+    try std.testing.expectEqual(@as(usize, 2), hydrated);
+    try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+    req.execution_deadline_ns = 1;
+    try std.testing.expectError(error.Timeout, aggregatePinned(a, req, &meta, reader));
+    try std.testing.expectEqual(@as(usize, 2), hydrated);
+}
+
+test "external lake global frontier hydrates metrics on the pinned WAL reader" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var overlay: overlay_api.Overlay = .{ .pending = .{ .lsn = 2, .key_fields = &.{"id"} }, .key_filter = "" };
+    try overlay.rows.put(scratch, "wal1:first", try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"body\":\"needle\",\"n\":2}", .{}));
+    try overlay.rows.put(scratch, "wal1:second", try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"body\":\"needle needle\",\"n\":3}", .{}));
+    try overlay.rows.put(scratch, "wal1:third", try std.json.parseFromSliceLeaky(std.json.Value, scratch, "{\"body\":\"other\",\"n\":101}", .{}));
+    var pin = try (try overlay.recent(a, "text", .{}, null, "body", .{ .io = std.testing.io })).share(a);
+    defer pin.deinit();
+    var server: server_api.ApiHttpServer = undefined;
+    server.lake_query_metrics = .{};
+    var owner: Execution = .{
+        .server = &server,
+        .table = .{ .id = 7, .physical_name = "lake", .schema_version = 1, .columns = &.{.{ .name = "body", .path = "body", .type = .string }} },
+        .source = undefined,
+        .store = undefined,
+        .domain = @splat(0),
+        .declarations = &.{},
+        .request = .{},
+        .schema_json = "{}",
+        .arena = scratch,
+        .context = .{ .io = std.testing.io },
+        .hydration_fields = &.{"body"},
+        .result_allocator = a,
+        .forced_pin = &pin,
+        .overlay = &overlay,
+    };
+    defer owner.deinit();
+    const req: types.SearchRequest = .{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "needle" } },
+        .limit = 1,
+        .include_stored = false,
+    };
+    var page = try owner.rankPinned(a, req);
+    defer page.deinit();
+    try std.testing.expectEqual(@as(usize, 1), page.hits.len);
+    try std.testing.expect(page.hits[0].stored_data == null);
+    var metrics = req;
+    metrics.aggregations_json =
+        \\{"total":{"type":"sum","field":"n"}}
+    ;
+    var meta: local.api_query.QueryResponseMeta = .{};
+    defer meta.deinit(a);
+    try aggregatePinned(a, metrics, &meta, AggregationRows{ .owner = &owner });
+    try std.testing.expectEqual(@as(f64, 5), try std.fmt.parseFloat(f64, meta.aggregation_results[0].value_json.?));
+    try std.testing.expect(page.hits[0].stored_data == null);
+}
+
+test "external lake bounded WAL floors use visibility across archive replacement and reject changed owner" {
+    const table: local.common_topology_records.TableRecord = .{ .table_id = 7, .name = "events", .object_storage_generation = 8 };
+    var owner: source_owner.admission.State = .{ .kind = .managed_iceberg, .object_generation = 8, .source_uuid = "events", .source = @splat(2), .owner = @splat(1), .signing_key = undefined, .accepted_lsn = 42 };
+    const queued = try WalObservation.fromQueue(table, "events", "bucket", "wal", 30, 40);
+    const compacted = try WalObservation.fromQueue(table, "events", "bucket", "wal", 40, 42);
+    try std.testing.expectEqual(queued.domain, compacted.domain);
+    try std.testing.expectEqual(42, compacted.target);
+    const replaced = try WalObservation.fromQueue(table, "replacement", "bucket", "wal", 40, 42);
+    try std.testing.expect(!std.meta.eql(queued.domain, replaced.domain));
+    const before = try WalObservation.init(owner, table, 30, 40);
+    try std.testing.expect(!std.meta.eql(queued.domain, before.domain));
+    try std.testing.expectEqual(42, before.target);
+    const req: types.SearchRequest = .{ .read_mode = .at_least, .minimum_revision = 40, .minimum_revision_token = "decoded", .minimum_revision_domain = before.domain };
+    try std.testing.expectError(error.LakeStatementFloorPending, WalObservation.check(try WalObservation.init(owner, table, 30, 39), req));
+    owner.epoch += 1;
+    const after = try WalObservation.init(owner, table, 40, 42);
+    try WalObservation.check(after, req);
+    try std.testing.expectEqual(before.domain, after.domain);
+    try std.testing.expectError(error.CatalogGenerationChanged, WalObservation.init(owner, table, 43, 42));
+    owner.owner = @splat(3);
+    try std.testing.expectError(error.InvalidQueryRequest, WalObservation.check(try WalObservation.init(owner, table, 40, 99), req));
 }

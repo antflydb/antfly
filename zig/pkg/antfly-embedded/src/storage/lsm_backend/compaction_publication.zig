@@ -320,7 +320,13 @@ pub const Job = struct {
                 const end = @min(self.inputs.?.len, i + 64);
                 for (self.inputs.?[i..end]) |handle| if (self.source.find(handle.run)) |run| backend.releaseRunVersionRef(run);
                 runtime.unlockBackend(@TypeOf(backend.*), backend, true);
-                for (self.inputs.?[i..end]) |handle| if (handle.run.path) |path| if (backend.options.cache) |cache| cache.invalidatePath(path);
+                // The inputs are obsolete only after the version swap. Use
+                // immutable run sizes in this existing off-lock batch. Their
+                // final directory pin discharges the file even during close.
+                for (self.inputs.?[i..end]) |handle| {
+                    if (backend.options.resource_manager) |manager| handle.markRetired(manager);
+                    if (handle.run.path) |path| if (backend.options.cache) |cache| cache.invalidatePath(path);
+                }
                 if (backend.manifestCoordinationIo()) |io| io.sleep(.fromNanoseconds(1), .awake) catch {};
                 _ = runtime.lockBackend(@TypeOf(backend.*), backend);
                 i = end;
@@ -399,6 +405,7 @@ const TestFixture = struct {
         const Backend = @import("../lsm_backend.zig").Backend;
         var manager = resources.ResourceManager.init(.{});
         defer std.debug.assert(manager.sliceStats(.lsm_table_builder_working_set).used_bytes == 0);
+        defer std.debug.assert(manager.statement_retained_file_bytes.load(.acquire) == 0);
         var backend = Backend.init(allocator, .{ .wal_enabled = false, .resource_manager = &manager });
         defer backend.close();
         if (variant == 5) backend.options.obsolete_retention_ns = 0;
