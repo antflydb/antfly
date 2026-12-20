@@ -1166,7 +1166,11 @@ two survivors hold archived journals. Those eight retained copies must
 block retirement until the drill rewraps them, replays the archives
 and cold-starts the successor roster again. The verifier checks the
 exported dependency manifest against each directory owner and recovery
-receipt. Only live voters receive cold-read receipts.
+receipt. Only live voters receive cold-read receipts. The verifier also
+checks the authenticated storage role against each replica path. The
+table and its explicit journal need full index enrollment (`graph`).
+Sessions, consensus logs and apply stores use `primary`. A rotation that
+preserves an incorrect role fails verification.
 
 Use `--scenario five-drain` or `--scenario five-outage` for a five-voter
 replacement without a split. Both cases retain ten copies across six

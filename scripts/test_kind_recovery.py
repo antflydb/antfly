@@ -159,7 +159,7 @@ def report(gen):
         format="directory_key",
         store_id="ab" * 16,
         sha256=str(gen) * 64,
-        index_format="graph",
+        index_format="primary",
         required_wal_cipher="aes256-gcm",
         envelope_cipher="aes256-gcm",
         wrapping_key_id=ref,
@@ -186,9 +186,8 @@ def check(*reports):
     )
 
 
-@pytest.mark.parametrize("index_format", ["primary", "graph"])
-def test_rotation_matches_owner_and_store(index_format):
-    [item] = check(*(dict(report(i), index_format=index_format) for i in (1, 2)))
+def test_rotation_matches_owner_and_store():
+    [item] = check(report(1), report(2))
     assert item["key_dependency"]["member"] == "journal"
     assert item["wrapping_key_id"] == "3-wal-2"
     assert item["old_key_rejected"]
@@ -198,7 +197,7 @@ def test_rotation_matches_owner_and_store(index_format):
     "field,value",
     [
         ("store_id", "ef" * 16),
-        ("index_format", "primary"),
+        ("index_format", "graph"),
         ("required_wal_cipher", None),
         ("sha256", "1" * 64),
         ("sha256", None),
@@ -1249,3 +1248,57 @@ def test_kind_loopback_retry_is_limited_to_address_exhaustion(monkeypatch):
         drill.connect(4)
     assert exc.value.stderr == "forbidden"
     assert pauses == [1, 1]
+
+
+@pytest.mark.parametrize("suffix", ["", "/change_journal"])
+def test_matching_primary_only_receipts_cannot_qualify_indexed_replica(suffix):
+    targets = [("primary", f"group-91/table-db{suffix}", "owner")]
+
+    def receipt(generation, enrollment):
+        row = report(generation)
+        row["index_format"] = enrollment
+        row["wrapping_key_id"] = f"3-primary-{generation}"
+        row["key_dependency"].update(
+            member="owner", key_reference=row["wrapping_key_id"]
+        )
+        return json.dumps(row)
+
+    with pytest.raises(ValueError, match="graph enrollment"):
+        rotation_evidence(receipt(1, "primary"), receipt(2, "primary"), 3, targets)
+    [item] = rotation_evidence(receipt(1, "graph"), receipt(2, "graph"), 3, targets)
+    assert item["index_format"] == "graph"
+    assert item["required_wal_cipher"] == "aes256-gcm"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "wal",
+        "metadata/metadata-apply-store",
+        "api-transaction-sessions",
+        "data-apply-store",
+        "data-apply-groups/group-9",
+        "group-9/node-4/raft-log/state-wal",
+        "group-9/node-4/wal",
+        "group-9/node-4-quepaxa-epoch-2/wal",
+        "quepaxa-history-archives/9-2/wal",
+    ],
+)
+def test_standalone_replica_rejects_index_enrollment(path):
+    from recovery.key_dependency import EnvelopeDependency
+
+    for target in (path, "/disk/replicas/" + path):
+        EnvelopeDependency.check_replica_policy(report(1), target)
+        with pytest.raises(ValueError, match="primary enrollment"):
+            EnvelopeDependency.check_replica_policy(
+                dict(report(1), index_format="graph"), target
+            )
+
+
+def test_unrelated_archive_directory_has_no_replica_role():
+    from recovery.key_dependency import EnvelopeDependency
+
+    for enrollment in ("primary", "graph"):
+        EnvelopeDependency.check_replica_policy(
+            dict(report(1), index_format=enrollment), "archive/unrelated/wal"
+        )

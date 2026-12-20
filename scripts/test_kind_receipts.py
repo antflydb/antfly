@@ -34,6 +34,8 @@ def add_receipts(report):
                         voter=node,
                         store=path,
                         store_id=f"{sequence:032x}",
+                        index_format="graph" if "/table-db" in path else "primary",
+                        required_wal_cipher="aes256-gcm",
                         envelope_sha256=f"{sequence:064x}",
                         envelope_cipher="aes256-gcm",
                         wrapping_key_id=key,
@@ -205,3 +207,17 @@ def test_active_inventory_rejects_invalid_shard_identity(args):
 
     with pytest.raises(ValueError):
         Shard(*args)
+
+
+@pytest.mark.parametrize("suffix", ["", "/change_journal"])
+def test_replayed_table_rotation_requires_indexed_mount(suffix):
+    report = add_receipts(dict(audit="kind-data-rotation", group=91))
+    verify_receipts(report)
+    row = next(
+        item
+        for item in report["rotations"]
+        if item["store"] == f"group-91/table-db{suffix}"
+    )
+    row["index_format"] = "primary"
+    with pytest.raises(ValueError, match="graph enrollment"):
+        verify_receipts(report)

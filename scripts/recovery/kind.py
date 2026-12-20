@@ -136,8 +136,8 @@ def rotation_inventory(log, node, targets, generation):
     if not targets or len(reports) != len(targets):
         raise ValueError("missing rotation reports")
     seen = set()
-    for (role, _, owner), row in zip(targets, reports, strict=True):
-        dependency = EnvelopeDependency.directory_receipt(row, owner=owner)
+    for (role, path, owner), row in zip(targets, reports, strict=True):
+        dependency = EnvelopeDependency.directory_receipt(row, owner=owner, path=path)
         if (
             dependency.key_reference != f"{node}-{role}-{generation}"
             or not isinstance(row.get("store_id"), str)
@@ -167,6 +167,8 @@ def rotation_evidence(before_log, after_log, node, targets):
                 voter=node,
                 store=path,
                 store_id=new["store_id"],
+                index_format=new["index_format"],
+                required_wal_cipher=new["required_wal_cipher"],
                 envelope_sha256=new["sha256"],
                 envelope_cipher=new["envelope_cipher"],
                 wrapping_key_id=new["wrapping_key_id"],

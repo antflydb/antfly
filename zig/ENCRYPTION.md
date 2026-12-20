@@ -10538,6 +10538,20 @@ the outage or five for the drain. These counts cover only the local
 fixtures. The Linux package ran in isolated container storage with
 loopback peers, separately from the six-volume kind drill.
 
+The [directory receipt checks](../scripts/recovery/key_dependency.py)
+also compare the authenticated enrollment with the independently built
+replica path. On the server, each group’s `table-db` and its explicit
+`change_journal` use `graph`. Standalone session, apply and consensus
+log stores use `primary`. This distinction matters when sessions and
+tables share a wrapping key. The kind evidence records the role and
+required WAL suite so the same checks run again during reconciliation.
+
+Stripped Debug macOS CLI `8516dcf77f89` passed the role checks in the
+two-shard Raft voter outage and both QuePaxa successor split drills.
+Each split reconciled 30 active and eight retained directories, replayed
+two sealed journals and reduced the local retiring-key dependency count
+from eight to zero. These counts describe the disposable replicas only.
+
 In separate runs, three consecutive replacements moved
 a plaintext roster to encrypted storage using full relational history or
 compacted document history. Both runs authenticated 18 live envelopes,

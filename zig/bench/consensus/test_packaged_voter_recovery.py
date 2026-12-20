@@ -250,3 +250,19 @@ def test_summary_requires_stable_live_voters_and_rewrapped_histories():
     after["scopes"][0]["resources"].pop()
     with pytest.raises(ValueError, match="inventory changed"):
         runner.rotation_summary(before, after)
+
+
+@pytest.mark.parametrize("suffix", ["", "/change_journal"])
+def test_voter_rejects_primary_only_table_receipt(tmp_path, monkeypatch, suffix):
+    import hosted_catalog_recovery as hosted
+
+    path = tmp_path / f"group-91/table-db{suffix}"
+    receipt = dict(
+        format="directory_key", index_format="primary", required_wal_cipher="aes256-gcm"
+    )
+    result = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+    monkeypatch.setattr(hosted.subprocess, "run", lambda *args, **kwargs: result)
+    with pytest.raises(ValueError, match="graph enrollment"):
+        hosted.verify_directories(
+            "antfly", [(path, "owner", "PRIMARY")], {"PRIMARY": tmp_path / "ring"}
+        )

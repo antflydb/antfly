@@ -352,6 +352,9 @@ PROTECTED_STORES = (
         ("omitted", 2, "incomplete_directory_envelopes"),
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
         ("missing_index_owner", 2, "incomplete_directory_envelopes"),
+        ("partial_table", 2, "unverified_directory_envelope"),
+        ("partial_journal", 2, "unverified_directory_envelope"),
+        ("partial_stage", 2, "unverified_directory_envelope"),
         ("missing_archive", 2, "incomplete_directory_envelopes"),
         ("missing_raft_wal", 2, "incomplete_directory_envelopes"),
         *((store, 2, "incomplete_directory_envelopes") for store in PROTECTED_STORES),
@@ -394,8 +397,13 @@ def test_directory_envelope_coverage(
         entries.pop()
     # Index WALs inherit protection from the primary.
     index_owner = primary
-    if scenario == "missing_index_owner":
+    if scenario in ("missing_index_owner", "partial_stage"):
         index_owner = group / "table-db.restore-stage-f-1"
+    if scenario == "partial_stage":
+        index_owner.mkdir()
+        staged = index_owner / "directory.key"
+        staged.write_bytes(first.read_bytes())
+        entries.append(dict(entries[0], ref="stage", path=str(staged)))
     index_wal = index_owner / "indexes" / "full_text_index_v0" / "wal"
     index_wal.mkdir(parents=True)
     (index_wal / "wal.protection").touch()
@@ -451,10 +459,15 @@ def test_directory_envelope_coverage(
             first.write_bytes(b"replacement envelope")
         if requested == first and scenario == "new_envelope":
             (group / "directory.key").write_bytes(b"unlisted during audit")
+        primary_only = {
+            "partial_table": first,
+            "partial_journal": second,
+            "partial_stage": index_owner / "directory.key",
+        }.get(scenario)
         report = {
             "format": "directory_key",
             "sha256": digest,
-            "index_format": "primary",
+            "index_format": "primary" if requested == primary_only else "graph",
             "required_wal_cipher": "aes256-gcm",
             "store_id": "12" * 16,
             "wrapping_key_id": "old" if requested == second else "successor",

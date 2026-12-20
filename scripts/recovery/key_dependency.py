@@ -380,18 +380,50 @@ class EnvelopeDependency:
     recovery: str
 
     @staticmethod
-    def check_directory_policy(row):
-        """Validate a full verify-directory-key receipt before summarizing it."""
+    def check_replica_policy(row, path):
+        """Match enrollment to an independently constructed replica directory."""
         if (
-            row.get("format") != "directory_key"
-            or row.get("index_format") not in ("primary", "graph")
+            row.get("index_format") not in ("primary", "graph")
             or row.get("required_wal_cipher") != "aes256-gcm"
         ):
             raise ValueError("invalid directory protection policy")
+        # TableDirectoryKeys.configure uses the same indexed mount for the
+        # table and its explicit journal. WALs and apply stores are separate.
+        directory = re.sub(
+            r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+(?=/|\Z)", "", str(path)
+        )
+        if (
+            re.search(
+                r"(?:^|/)group-[1-9][0-9]*/table-db(?:/change_journal)?\Z", directory
+            )
+            and row["index_format"] != "graph"
+        ):
+            raise ValueError("indexed replica requires graph enrollment")
+        # A generic archive can have arbitrary directory names. Only match
+        # independently known voter layouts, never an arbitrary nested WAL.
+        if (
+            directory == "wal"
+            or re.search(
+                r"(?:^|/)(?:api-transaction-sessions|data-apply-store|"
+                r"data-apply-groups/group-[1-9][0-9]*|metadata/metadata-apply-store|"
+                r"replicas/wal|quepaxa-history-archives/[1-9][0-9]*-[1-9][0-9]*/wal|"
+                r"group-[1-9][0-9]*/node-[1-9][0-9]*(?:/raft-log/state-wal|"
+                r"(?:-quepaxa-epoch-[1-9][0-9]*)?/wal))\Z",
+                directory,
+            )
+        ) and row["index_format"] != "primary":
+            raise ValueError("standalone replica requires primary enrollment")
 
     @classmethod
-    def directory_receipt(cls, row, *, owner):
-        cls.check_directory_policy(row)
+    def check_directory_policy(cls, row, *, path):
+        """Validate a full verify-directory-key receipt before summarizing it."""
+        if row.get("format") != "directory_key":
+            raise ValueError("invalid directory protection policy")
+        cls.check_replica_policy(row, path)
+
+    @classmethod
+    def directory_receipt(cls, row, *, owner, path):
+        cls.check_directory_policy(row, path=path)
         return cls.read(row, "directory_key", owner=owner, required=True)
 
     @classmethod
