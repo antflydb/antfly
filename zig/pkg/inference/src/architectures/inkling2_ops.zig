@@ -844,6 +844,7 @@ const Step = struct {
         const text = self.model.text;
         const index = visit.weight_layer;
         const layer = &self.model.layers[index];
+        const mark = self.temps.items.len;
         self.bank_pairs = .{ null, null };
         const projected = try self.attention(visit, ordinal);
         const attn = try self.tapConv(ordinal, 2, projected, layer.attn_taps);
@@ -864,6 +865,12 @@ const Step = struct {
         }));
         try self.copyRows(self.seq.stack, completed, sum, 0, 1);
         self.depth = completed;
+        // The visit's results are in the stack and the next histories, so
+        // its temporaries go back now: a backend that reuses released
+        // buffers within a frame then serves the next visit from them
+        // instead of allocating a step's worth of outputs.
+        for (self.temps.items[mark..]) |t| self.cb.free(t);
+        self.temps.shrinkRetainingCapacity(mark);
     }
 };
 

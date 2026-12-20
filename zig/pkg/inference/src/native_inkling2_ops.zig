@@ -166,9 +166,14 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     defer if (plan) |p| p.destroy();
 
     const S = struct {
+        /// Time spent choosing the token after its step, which is a second
+        /// device submission where the backend frames a step.
+        var sample_ns: u64 = 0;
         fn stepOne(backend_cb: *const ops.ComputeBackend, maybe_plan: ?*plan_mod.PlanCompute, a: std.mem.Allocator, m: *const inkling2.Model, s: *inkling2.Sequence, token: u32) !u32 {
             const logits = if (maybe_plan) |p| try inkling2.stepPlanned(backend_cb, p, a, m, s, token) else try inkling2.step(backend_cb, a, m, s, token);
             defer backend_cb.free(logits);
+            const sample_started = @import("antfly_platform").time.monotonicNs();
+            defer sample_ns += @import("antfly_platform").time.monotonicNs() -| sample_started;
             return inkling2.greedy(backend_cb, a, m, logits);
         }
     };
@@ -178,6 +183,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var next: u32 = 0;
     for (prompt.suffix) |id| next = try S.stepOne(cb, plan, allocator, &model, &seq, @intCast(id));
     const prefilled = now();
+    S.sample_ns = 0;
     var out: std.ArrayList(u32) = .empty;
     defer out.deinit(allocator);
     while (out.items.len < max_tokens) {
@@ -186,12 +192,13 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         next = try S.stepOne(cb, plan, allocator, &model, &seq, next);
     }
     const decode_ns = now() - prefilled;
-    std.debug.print("inkling2-ops: backend={s} plan={} prompt_tokens={d} prefill_s={d:.2} decode_tok_per_s={d:.3}\nids:", .{
+    std.debug.print("inkling2-ops: backend={s} plan={} prompt_tokens={d} prefill_s={d:.2} decode_tok_per_s={d:.3} sample_ms_per_token={d:.3}\nids:", .{
         @tagName(backend),
         use_plan,
         prompt.suffix.len,
         @as(f64, @floatFromInt(prefilled - started)) / 1e9,
         @as(f64, @floatFromInt(out.items.len)) / (@as(f64, @floatFromInt(@max(decode_ns, 1))) / 1e9),
+        @as(f64, @floatFromInt(S.sample_ns)) / 1e6 / @as(f64, @floatFromInt(@max(out.items.len, 1))),
     });
     for (out.items) |id| std.debug.print(" {d}", .{id});
     std.debug.print("\ntext: ", .{});
