@@ -290,7 +290,11 @@ recovery after a cold restart, grouped sources, foreign keys, row policies,
 schema publication with a lost reply or coordinator crash, SQL extension
 loading, catalog lifecycle, enrichment worker handoff, rolling restarts and
 tenant isolation. The tenant scenarios use authenticated data gateways on
-both engines. They cover native and gateway SQL, PostgreSQL wire sessions
+both engines. The gateway SDK case requires Go with `GOEXPERIMENT=simd`
+support. It checks the SQL capability probe and uses the Go client to create,
+revoke and reissue a grant, checking stale revisions and scoped SQL reads.
+The route report observes the Python probe, while the Go test verifies the
+SDK requests directly. Other cases cover native and gateway SQL, PostgreSQL wire sessions
 and transactions, document transforms and restores, and transaction admission
 across nine tables by default. The fault cases replay receipts after losing
 the grant shard owner, withdraw access during a simultaneous catalog and

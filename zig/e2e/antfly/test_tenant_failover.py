@@ -62,6 +62,7 @@ from test_backup_restore import (
     _file_location,
     _is_metadata_not_leader_response,
     _quepaxa_backend,
+    _restore_admission_job_id,
     _seed_cluster_docs_when_writable,
 )
 
@@ -2406,26 +2407,32 @@ def test_tenant_policy_transfer(
         )
         base = destination.restore_url(timeout_s=30)
 
+        key = "tenant-recovery-1"
+        payload = {**location, "restore_mode": "fail_if_exists"}
+        unknown_job_id = None
+
         def admit():
-            nonlocal base
+            nonlocal base, unknown_job_id
             response = admin.post(
                 base + "/restore",
-                json={**location, "restore_mode": "fail_if_exists"},
-                headers={"Idempotency-Key": "tenant-recovery-1"},
+                json=payload,
+                headers={"Idempotency-Key": key},
                 timeout=30,
             )
-            # Only an explicit pre-handler refusal permits resubmission.
             if response.status_code == 503 and _is_metadata_not_leader_response(
                 response
             ):
                 base = destination.restore_url(timeout_s=30)
                 return None
-            assert response.status_code == 202, response.text[:250]
-            return response
+            admitted_id = _restore_admission_job_id(response, key, unknown_job_id)
+            if response.status_code == 503:
+                unknown_job_id = admitted_id
+                time.sleep(1)
+                return None
+            return admitted_id
 
-        admitted = wait_until(admit, timeout_s=30)
-        assert admitted is not None, "no metadata worker admitted the restore"
-        job_id = admitted.json()["job_id"]
+        job_id = wait_until(admit, timeout_s=30)
+        assert job_id is not None, "no metadata worker admitted the restore"
         last_progress = {}
         unavailable = 0
 
@@ -3363,18 +3370,18 @@ def test_tenant_cluster_capacity(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_gateway_sdk(tenant_cluster):
     """Exercise the Go issuer, operator grant CAS and Zig verifier together."""
     c = tenant_cluster
     bases = _install_document_cluster(c, 2, documents=True)
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
+    base = bases[0 if c.tenant_data_gateway else c.wait_for_metadata_work_owner()]
     headers = {
         **_headers("t0", "tenant_docs"),
         "X-Antfly-SQL-Probe": "12",
         "X-Antfly-SQL-Fence": "capability-probe-v12",
     }
-    url = bases[leader - 1] + "/sql"
+    url = base + "/sql"
     probe = requests.post(url, headers=headers, timeout=10)
     assert probe.status_code == 204, probe.text[:160]
     assert probe.headers["X-Antfly-SQL-Capability"] == "12"
@@ -3398,7 +3405,7 @@ def test_tenant_gateway_sdk(tenant_cluster):
             "-count=1",
             "-args",
             "tenant-gateway",
-            bases[leader - 1],
+            base,
         ],
         cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
         env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},

@@ -24,6 +24,7 @@ test_system_catalog.py::test_distributed_sql_view_cascade_survives_cold_majority
 test_tenant_failover.py::test_tenant_document_grant_withdrawal[{engine}]
 test_tenant_failover.py::test_tenant_document_write_delivery[False-{engine}]
 test_tenant_failover.py::test_tenant_document_write_delivery[True-{engine}]
+test_tenant_failover.py::test_tenant_gateway_sdk[{engine}]
 test_tenant_failover.py::test_tenant_gateway_sql_writes[{engine}]
 test_tenant_failover.py::test_tenant_native_sql_writes[{engine}]
 test_tenant_failover.py::test_tenant_outage_observation[{engine}]

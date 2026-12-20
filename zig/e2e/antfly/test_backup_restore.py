@@ -1255,6 +1255,22 @@ def _delete_cluster_table_and_observe(
     )
 
 
+def _restore_admission_job_id(
+    response: requests.Response, key: str, previous: str | None
+) -> str:
+    """Only explicit unknown admission permits replay after dispatch."""
+    assert response.status_code in (202, 503), response.text[:250]
+    body = response.json()
+    if response.status_code == 503:
+        assert body.get("admission_outcome") == "unknown", response.text[:250]
+        assert body["idempotency_key"] == key
+    job_id = body["job_id"]
+    assert isinstance(job_id, str) and job_id
+    if previous is not None:
+        assert job_id == previous
+    return job_id
+
+
 def _is_metadata_not_leader_response(response: requests.Response) -> bool:
     return response.headers.get("X-Antfly-Metadata-Not-Leader", "").lower() == "true"
 
@@ -2607,6 +2623,25 @@ class ThreeByThreeBackupCluster:
                 handle.close()
         if not maybe_preserve_tempdir(self.tempdir, failed=test_failed):
             self.tempdir.cleanup()
+
+
+def test_restore_admission_replay_requires_same_key_and_job():
+    def reply(status, **body):
+        response = requests.Response()
+        response.status_code = status
+        response._content = json.dumps(body).encode()
+        return response
+
+    unknown = reply(503, admission_outcome="unknown", idempotency_key="k", job_id="7")
+    pending = _restore_admission_job_id(unknown, "k", None)
+    assert _restore_admission_job_id(unknown, "k", pending) == "7"
+    assert _restore_admission_job_id(reply(202, job_id="7"), "k", pending) == "7"
+    with pytest.raises(AssertionError):
+        _restore_admission_job_id(unknown, "other", pending)
+    with pytest.raises(AssertionError):
+        _restore_admission_job_id(reply(503, job_id="7"), "k", pending)
+    with pytest.raises(AssertionError):
+        _restore_admission_job_id(reply(202, job_id="8"), "k", pending)
 
 
 def test_work_owner_follows_data_backend_and_ignores_stale_leader_report():
@@ -4714,16 +4749,12 @@ def _three_by_three_cluster_backup_restore(
             last_response = response
             if _is_metadata_not_leader_response(response):
                 return None
+            admitted_id = _restore_admission_job_id(
+                response, restore_headers["Idempotency-Key"], unknown_job_id
+            )
             if response.status_code == 503:
-                body = response.json()
-                assert body.get("admission_outcome") == "unknown", response.text
-                if unknown_job_id is not None:
-                    assert body["job_id"] == unknown_job_id, response.text
-                unknown_job_id = body["job_id"]
+                unknown_job_id = admitted_id
                 return None
-            assert response.status_code == 202, response.text
-            if unknown_job_id is not None:
-                assert response.json()["job_id"] == unknown_job_id, response.text
             restore_coordinator_url = coordinator_url
             return response
 
