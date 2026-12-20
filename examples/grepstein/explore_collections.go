@@ -524,7 +524,7 @@ func combinePages(cs []explorerCollection, groups []map[string]json.RawMessage) 
 					n = len(pages)
 					// No digest is common on older publications. Retain the hit
 					// as separate evidence rather than guessing its source.
-					if (reviewVersion.MatchString(key.version) || pdfDigest.MatchString(key.version)) && pdfDigest.MatchString(key.digest) {
+					if (reviewVersion.MatchString(key.version) || pdfDigest.MatchString(key.version)) && pdfDigest.MatchString(key.digest) && strings.HasPrefix(key.version, key.digest) {
 						seen[key] = n
 					}
 					pages = append(pages, combinedPage{ID: h.ID, Version: key.version, Page: page})

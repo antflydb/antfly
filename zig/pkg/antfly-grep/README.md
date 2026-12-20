@@ -895,9 +895,12 @@ content before every source has completed extraction. Gaps emit a coverage warni
 and a `coverage` JSON event with the observed incarnation and target/published
 revisions. Summary `scan_complete` reports whether the retained scan finished;
 `coverage_complete` reports whether selected source coverage was observed complete
-and stable across the scan. Overall `complete` requires both. Incomplete coverage
-exits 2 even with matches (including quiet mode); a no-match over that content is
-not an exhaustive corpus no-match. `--require-complete` rejects known gaps before
+and stable across the scan. Overall `complete` requires both. By default, incomplete
+coverage exits 2 even with matches (including quiet mode). With
+`--allow-incomplete`, a successful scan with stable partial coverage exits 0
+for a match or 1 for no match in the available evidence. Coverage events and
+JSON completeness still report the gap. Changed observations and scan errors
+still exit 2. The mutually exclusive `--require-complete` rejects known gaps before
 searching each selected artifact stream. Revision progress can make coverage
 uncertain without invalidating the retained scan. Status observations are not
 snapshot-bound coverage certificates. Authorization failures, unknown readiness,

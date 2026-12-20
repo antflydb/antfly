@@ -442,6 +442,11 @@ func TestCombinedPDFPageProof(t *testing.T) {
 	digest := strings.Repeat("a", 64)
 	version := digest + ":1"
 	literal := hit("ocr", digest, version)
+	stale := strings.Repeat("b", 64)
+	pages, err := combinePages(selected, []map[string]json.RawMessage{hit("ocr", stale, version), hit("visual_description", stale, version)})
+	if err != nil || len(pages) != 2 {
+		t.Fatal("joined stale streams to a new source version", pages, err)
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
 		var body struct {

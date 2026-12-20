@@ -83,7 +83,7 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 	attempts := 0
 	visual := strings.HasPrefix(unitsArtifact, "document_units_captions_")
 	var headers http.Header
-	if visual || len(failedPages) > 0 {
+	if visual || expectedPDF != "" || len(failedPages) > 0 {
 		headers = http.Header{"Prefer": {"retained-snapshot"}}
 	}
 	pageSize := 100
@@ -109,7 +109,7 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 		raw, err := corpusRequestHeaders(ctx, client, "POST", tableURL+"/query", body, headers, nil)
 		if err != nil {
 			var upstream *corpusHTTPError
-			if pageSize > 1 && (errors.As(err, &upstream) && upstream.StatusCode == 413) {
+			if pageSize > 1 && (errors.Is(err, errCorpusResponseTooLarge) || errors.As(err, &upstream) && upstream.StatusCode == 413) {
 				pageSize /= 2
 				continue
 			}
@@ -225,9 +225,9 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 				} else if state := p.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
 				}
-				if !visual && len(failedPages) > 0 {
-					if p.Attempted == nil || unit.Text == nil {
-						return 0, fmt.Errorf("%s: missing attempt or text evidence on page %d", id, units+1)
+				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
+					if p.Attempted == nil || unit.Text == nil || p.Method == "" || strings.HasPrefix(p.Method, "visual_") {
+						return 0, fmt.Errorf("%s: missing literal PDF evidence on page %d", id, units+1)
 					}
 					if *p.Attempted {
 						attempts++
@@ -283,13 +283,13 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 			break
 		}
 		next := hits[len(hits)-1].Sort
-		if ((visual || len(failedPages) > 0) && snapshot == "") || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
+		if (headers != nil && snapshot == "") || len(next) != 2 || (len(cursor) == 2 && cursor[0] == next[0] && cursor[1] == next[1]) {
 			return 0, fmt.Errorf("%s: native unit traversal has no stable continuation", id)
 		}
 		cursor = next
 	}
-	if len(failedPages) > 0 && attempts != expectedAttempts {
-		return 0, fmt.Errorf("%s: partial OCR attempts differ from manifest", id)
+	if !visual && (expectedPDF != "" || len(failedPages) > 0) && attempts != expectedAttempts {
+		return 0, fmt.Errorf("%s: literal OCR attempts differ from manifest", id)
 	}
 	if visual && expectedAttempts >= 0 && attempts != expectedAttempts {
 		return 0, fmt.Errorf("%s: visual attempts differ from manifest", id)

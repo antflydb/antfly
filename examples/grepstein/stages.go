@@ -86,7 +86,7 @@ func indexReady(raw []byte, available bool) (bool, error) {
 			return false, fmt.Errorf("index failed: %v", o.Readiness.PendingReasons)
 		}
 		r := o.Readiness
-		if available && !r.Complete {
+		if available {
 			return r.Queryable && r.Incarnation != "" && r.Target != nil && r.Published != nil && *r.Published == *r.Target && *r.Target > 0, nil
 		}
 		return o.Readiness.Complete && o.Readiness.Queryable, nil

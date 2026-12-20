@@ -4,6 +4,7 @@ complete -c antfly-grep -n '__fish_seen_subcommand_from workspace; and not __fis
 complete -c antfly-grep -l after-context -r
 complete -c antfly-grep -l agent -r -f -a 'codex claude-code opencode'
 complete -c antfly-grep -l all-artifacts
+complete -c antfly-grep -l allow-incomplete
 complete -c antfly-grep -l artifact -r
 complete -c antfly-grep -l ask -r
 complete -c antfly-grep -l auto-hybrid-regex
