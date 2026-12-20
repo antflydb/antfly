@@ -3071,6 +3071,14 @@ pub const DocStore = struct {
     }
 
     pub fn beginWriteTxn(self: *DocStore) !Txn {
+        return (try self.openWriteTxn(true)).?;
+    }
+
+    pub fn tryBeginWriteTxn(self: *DocStore) !?Txn {
+        return self.openWriteTxn(false);
+    }
+
+    fn openWriteTxn(self: *DocStore, comptime wait_for_gate: bool) !?Txn {
         self.revalidateAdoptedState();
         try self.ensurePortableImportOperational();
         const payload_session = try self.createWritePayloadSession();
@@ -3079,7 +3087,10 @@ pub const DocStore = struct {
             .payload_session = payload_session,
             .alloc = self.alloc,
             .columnar_owner = self,
-            .write = try self.runtime_store.beginWrite(),
+            .write = if (wait_for_gate) try self.runtime_store.beginWrite() else try self.runtime_store.tryBeginWrite() orelse {
+                if (payload_session) |session| session.release();
+                return null;
+            },
         };
     }
 

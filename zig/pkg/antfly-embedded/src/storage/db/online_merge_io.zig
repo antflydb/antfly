@@ -757,6 +757,15 @@ test "relational index system native source admission resumes bounded footprint 
     try std.testing.expect(!try footprint.reconcilePage(alloc, db.core.store));
     const cursor = try db.core.store.get(alloc, footprint.scan_key);
     defer alloc.free(cursor);
+    // A maintenance pass sharing a cooperative executor must return to the
+    // foreground writer without advancing the scan or releasing its gate.
+    {
+        var writer = try db.core.store.beginWriteTxn();
+        defer writer.abort();
+        try std.testing.expect(!try footprint.reconcilePage(alloc, db.core.store));
+        try std.testing.expect(try db.core.store.tryBeginWriteTxn() == null);
+        try std.testing.expectEqualSlices(u8, cursor, try writer.get(footprint.scan_key));
+    }
     db.close();
     db = try DB.open(alloc, path, options);
     const reopened_cursor = try db.core.store.get(alloc, footprint.scan_key);

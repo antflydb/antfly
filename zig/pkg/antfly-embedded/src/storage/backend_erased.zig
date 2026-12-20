@@ -1643,6 +1643,17 @@ pub const Store = struct {
 
     pub fn beginWrite(self: *Store) !WriteTxn {
         if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
+        return self.openWriteWithGate();
+    }
+
+    /// Skip this attempt if another transaction holds the serialization gate.
+    /// The underlying backend open can still perform I/O.
+    pub fn tryBeginWrite(self: *Store) !?WriteTxn {
+        if (self.write_gate) |mutex| if (!mutex.tryLock()) return null;
+        return try self.openWriteWithGate();
+    }
+
+    fn openWriteWithGate(self: *Store) !WriteTxn {
         errdefer if (self.write_gate) |mutex| mutex.unlock();
         var txn = try BoundaryAbi.call("begin_write", self.boundary_dispatch, self.vtable.begin_write, .{ self.allocator, self.ptr });
         txn.write_gate = self.write_gate;
@@ -3254,6 +3265,8 @@ test "runtime store erases concrete single-namespace store handles" {
     try std.testing.expectEqualStrings("a", (try current_scan_cur.first()).?.key);
 
     var write = try store.beginWrite();
+    try std.testing.expect(!gate.tryLock());
+    try std.testing.expect(try store.tryBeginWrite() == null);
     try std.testing.expect(!gate.tryLock());
     try write.put("k", "w");
     try std.testing.expectEqualStrings("w", try write.get("k"));
