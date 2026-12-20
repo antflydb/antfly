@@ -5558,7 +5558,7 @@ pub const ApiHttpClient = struct {
             .body = body,
             .timeout_ms = try control.remainingTimeoutMs(),
             .cancellation = &cancellation,
-            .max_response_bytes = 4096,
+            .max_response_bytes = wire.max_observation_bytes,
         });
         defer response.deinit(self.alloc);
         switch (response.status) {

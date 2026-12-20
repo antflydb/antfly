@@ -3178,6 +3178,14 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.standaloneNativeOwnerBinding(group_id) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
+                .consensus_member_pin => |input| {
+                    const value = handle.store.consensusMemberPin(group_id, input.incarnation, input.member) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
+                .consensus_quorum_enrolled => |input| {
+                    const value = handle.store.consensusQuorumEnrolled(group_id, input.incarnation, input.members) catch |err| break :blk storageOwnerStatusFromError(err);
+                    break :blk metadataProjectionJson(alloc, out_json, value);
+                },
                 .standalone_native_reporter_pq_key_id => |identity| {
                     const value = handle.store.nativeReporterPqKeyId(group_id, identity) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);

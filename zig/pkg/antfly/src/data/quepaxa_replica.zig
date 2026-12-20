@@ -534,9 +534,9 @@ pub fn Replica(comptime voters: usize) type {
         }
 
         /// Sign only after recovery verified and durably applied the sealed cut.
-        pub fn signSuccessorReadiness(self: *const Self, root: root_signing.State) !successor_plan.ReadyReceipt {
+        pub fn signSuccessorReadiness(self: *const Self, root: root_signing.State, pq: *const root_signing.PqIdentity) !successor_plan.ReadyReceipt {
             const checkpoint = self.successor_checkpoint orelse return error.NotSuccessorReplica;
-            return successor_plan.ReadyReceipt.sign(checkpoint.cut, checkpoint.member, root);
+            return successor_plan.ReadyReceipt.sign(checkpoint.cut, checkpoint.member, root, pq);
         }
 
         /// Activate while the predecessor roster is intact. The ordinary
@@ -580,7 +580,7 @@ pub fn Replica(comptime voters: usize) type {
             const digest = try plan.digest();
             try context.ensureActive();
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
-            if (voters == 5 and known_seal == null) {
+            if (known_seal == null) {
                 const sealed = sealed: {
                     try self.peer.mutex.lock(self.peer.io);
                     defer self.peer.mutex.unlock(self.peer.io);
@@ -598,7 +598,9 @@ pub fn Replica(comptime voters: usize) type {
                             break;
                         }
                     }
-                    try self.peer.requireDecoderQuorumAmong(table.five_voter_successor_decoder_version, retained[0..count]);
+                    // The seal is irreversible. Require a retained majority
+                    // that can issue hybrid receipts even if the spare fails.
+                    try self.peer.requireDecoderQuorumAmong(table.consensus_proof_decoder_version, retained[0..count]);
                 }
             }
             const index = try self.peer.reconfigurePlanned(&members, digest, entropy.interface(), 16);

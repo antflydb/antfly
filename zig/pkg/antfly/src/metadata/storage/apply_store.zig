@@ -62453,6 +62453,58 @@ pub const ApplyStore = struct {
         try self.writeSplitTransitionTxn(txn, group, transition_key, existing, finalized);
     }
 
+    pub fn consensusMemberPin(self: *ApplyStore, group: u64, incarnation: [32]u8, member: initial_placement.Genesis.Member) !?[32]u8 {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        const pin = self.resolveStoreRootPqPinTxn(&txn, group, incarnation, consensusClaim(incarnation, member)) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged => return null,
+            else => return err,
+        };
+        return if (pin) |verified| verified.key_id else null;
+    }
+
+    /// Avoid sealing a predecessor before a quorum can produce enrolled receipts.
+    /// Publication independently rechecks the actual signers in its write transaction.
+    pub fn consensusQuorumEnrolled(self: *ApplyStore, group: u64, incarnation: [32]u8, members: []const initial_placement.Genesis.Member) !bool {
+        var txn = try self.store.beginReadTxn();
+        defer txn.abort();
+        var count: usize = 0;
+        for (members) |member| {
+            const pin = self.resolveStoreRootPqPinTxn(&txn, group, incarnation, consensusClaim(incarnation, member)) catch |err| switch (err) {
+                error.StoreRootEnrollmentChanged => continue,
+                else => return err,
+            };
+            if (pin != null) count += 1;
+        }
+        return count > members.len / 2;
+    }
+
+    fn consensusProofEnrolledTxn(
+        self: *ApplyStore,
+        txn: *docstore.DocStore.Txn,
+        group: u64,
+        incarnation: [32]u8,
+        member: initial_placement.Genesis.Member,
+        proof: *const @import("../detached_proof.zig").ConsensusProof,
+    ) !bool {
+        const enrolled = (self.storeRootEnrollmentTxn(txn, group, consensusClaim(incarnation, member)) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged, error.InvalidStoreRootEnrollment => return false,
+            else => return err,
+        }) orelse return false;
+        const public = (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return false;
+        return proof.matchesEnrollment(public);
+    }
+
+    fn verifySuccessorEnrollmentTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, plan: successor_plan.Plan, evidence: successor_plan.Readiness) !bool {
+        for (evidence.receipts) |*receipt| {
+            const member = for (plan.successor) |candidate| {
+                if (candidate.node_id == receipt.node_id) break candidate;
+            } else return false;
+            if (!try self.consensusProofEnrolledTxn(txn, plan.metadata_group, plan.metadata_incarnation, member, &receipt.proof)) return false;
+        }
+        return true;
+    }
+
     fn verifyQuePaxaSplitQuorumTxn(
         self: *ApplyStore,
         txn: *docstore.DocStore.Txn,
@@ -62487,7 +62539,7 @@ pub const ApplyStore = struct {
         };
         if (!quorum.matchesVoterCount(assignment.members.len)) return false;
 
-        for (quorum.receipts) |receipt| {
+        for (quorum.receipts) |*receipt| {
             const member = for (assignment.members) |candidate| {
                 if (candidate.node_id == receipt.node_id) break candidate;
             } else return false;
@@ -62504,6 +62556,7 @@ pub const ApplyStore = struct {
             if (store.node_id != member.node_id or store.replica_root_incarnation != member.root_incarnation or
                 !std.mem.eql(u8, &store.replica_root_public_key, &member.root_public_key)) return false;
             receipt.verify(scope, role, quorum.cut, member) catch return false;
+            if (!try self.consensusProofEnrolledTxn(txn, scope.metadata_group, scope.metadata_incarnation, member, &receipt.proof)) return false;
         }
         return true;
     }
@@ -62923,6 +62976,7 @@ pub const ApplyStore = struct {
         if (plan.value.metadata_group != metadata_group or
             !try metadataIncarnationMatchesTxn(txn, metadata_group, plan.value.metadata_incarnation)) return;
         evidence.verify(plan.value) catch return;
+        if (!try self.verifySuccessorEnrollmentTxn(txn, plan.value, evidence)) return;
         const ready_key = try quepaxaSuccessorReadyKey(&key, metadata_group, ready.group, ready.predecessor_epoch);
         if (try stagingGet(txn, ready_key) != null) return;
         if (ready.predecessor_epoch > 1) {
@@ -63038,6 +63092,7 @@ pub const ApplyStore = struct {
             if (cut.cut.index <= prior.cut.index) return;
         }
         evidence.value.verify(plan) catch return;
+        if (!try self.verifySuccessorEnrollmentTxn(txn, plan, evidence.value)) return;
 
         var nodes: [255]u64 = undefined;
         const roster = nodes[0..plan.successor.len];
@@ -63156,7 +63211,21 @@ pub const ApplyStore = struct {
                 store.drain_requested or store.raft_url.len == 0 or store.api_url.len == 0 or
                 !metadata_table_manager.placementRoleCompatible(table.placement_role, store.role)) return;
             if (try self.loadPlacementVersionFenceTxn(txn, metadata_group, group, node_id) == std.math.maxInt(u64)) return;
+            const registered = (self.storeRootEnrollmentTxn(txn, metadata_group, .{
+                .metadata_incarnation = scope.metadata_incarnation,
+                .node_id = node_id,
+                .store_id = store.store_id,
+                .root_incarnation = store.replica_root_incarnation,
+                .public_key = store.replica_root_public_key,
+            }) catch |err| switch (err) {
+                error.StoreRootEnrollmentChanged, error.InvalidStoreRootEnrollment => return,
+                else => return err,
+            }) orelse return;
+            // Verify the enrolled key row while its transactional buffer is live.
+            const verifier = (try self.storeRootPqKeyTxn(txn, metadata_group, registered)) orelse return;
+            if (!receipt.proof.matchesEnrollment(verifier)) return;
             destination.* = .{
+                .pq_key_id = registered.pq_key_id,
                 .node_id = node_id,
                 .store_id = store.store_id,
                 .root_incarnation = store.replica_root_incarnation,
@@ -67368,6 +67437,7 @@ test "native Raft return cutover atomically replaces placement and survives a sn
         .target_group = group,
         .plan_digest = digest,
     };
+    const evidence = @import("../consensus_proof_fixture.zig");
     var ready: [3]readiness.Receipt = undefined;
     for (target_voters, roots[3..], &ready) |node, physical, *receipt| {
         receipt.* = try readiness.Receipt.sign(scope, .{
@@ -67375,7 +67445,7 @@ test "native Raft return cutover atomically replaces placement and survives a sn
             .store_id = node + 100,
             .root_incarnation = physical.root_incarnation,
             .public_key = physical.public_key,
-        }, physical);
+        }, physical, &try evidence.signer(physical));
     }
     const activation_bytes = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
         .version = topology_protocol.native_return_cutover_version,
@@ -67411,13 +67481,27 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     try T.apply(&store, 1, command);
     try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
     try store.applyStandaloneCommand(metadata_group, .{ .activate_topology_protocol = activation_bytes });
-    ready[0].signature[0] ^= 1;
     try T.apply(&store, 2, command);
     try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
-    ready[0].signature[0] ^= 1;
+    for (target_voters, roots[3..]) |node, physical| {
+        for ([_]bool{ false, true }) |hybrid| {
+            const bytes = try evidence.enrollment(a, incarnation, node, node + 100, physical, hybrid);
+            defer a.free(bytes);
+            try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = bytes });
+        }
+    }
+    ready[0].proof.signature[0] ^= 1;
     try T.apply(&store, 3, command);
-    try T.expectPlacement(&store, &target_voters, .native_raft_return, digest);
+    try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
+    ready[0].proof.signature[0] ^= 1;
+    const first = ready[0];
+    ready[0].proof.mldsa87[0] = '!';
     try T.apply(&store, 4, command);
+    try T.expectPlacement(&store, &source_voters, .quepaxa_genesis, null);
+    ready[0] = first;
+    try T.apply(&store, 5, command);
+    try T.expectPlacement(&store, &target_voters, .native_raft_return, digest);
+    try T.apply(&store, 6, command);
     try T.expectPlacement(&store, &target_voters, .native_raft_return, digest);
     const previous_source = try store.quepaxaReplicaAdmissionJson(a, metadata_group, .{ .group_id = group, .node_id = 1, .store_id = 101 });
     defer a.free(previous_source);
@@ -67429,9 +67513,9 @@ test "native Raft return cutover atomically replaces placement and survives a sn
     defer a.free(target_root);
     var restored = try ApplyStore.init(a, .{ .root_dir = target_root });
     defer restored.deinit();
-    try ApplyStore.installSnapshotFromRaft(&restored, a, metadata_group, 4, snapshot);
+    try ApplyStore.installSnapshotFromRaft(&restored, a, metadata_group, 6, snapshot);
     try T.expectPlacement(&restored, &target_voters, .native_raft_return, digest);
-    try T.apply(&restored, 5, command);
+    try T.apply(&restored, 7, command);
     try T.expectPlacement(&restored, &target_voters, .native_raft_return, digest);
 }
 
@@ -71130,6 +71214,32 @@ fn validateMetadataSnapshotRowsCancelable(alloc: std.mem.Allocator, group_id: u6
     };
 }
 
+fn consensusClaim(incarnation: [32]u8, member: initial_placement.Genesis.Member) store_root_enrollment.Identity {
+    return .{ .metadata_incarnation = incarnation, .node_id = member.node_id, .store_id = member.store_id, .root_incarnation = member.root_incarnation, .public_key = member.root_public_key };
+}
+
+fn snapshotConsensusEnrollment(a: std.mem.Allocator, group: u64, values: *const std.StringHashMapUnmanaged([]const u8), store_id: u64, root_incarnation: u128) !store_root_enrollment.Identity {
+    var buf: [256]u8 = undefined;
+    const bytes = values.get(try store_root_enrollment.key(&buf, group, store_id, root_incarnation)) orelse return error.InvalidMetadataSnapshot;
+    const parsed = try std.json.parseFromSlice(store_root_enrollment.Identity, a, bytes, .{});
+    defer parsed.deinit();
+    const identity = parsed.value;
+    try identity.validate();
+    if (identity.store_id != store_id or identity.root_incarnation != root_incarnation) return error.InvalidMetadataSnapshot;
+    // validateSnapshotRootEnrollment already checked every pin against its
+    // verifier and metadata incarnation in this same immutable row map.
+    if (identity.pq_key_id == null) return error.InvalidMetadataSnapshot;
+    return identity;
+}
+
+// Historical certificates refer to the original physical root even after
+// replacement. Never substitute the current store's verifier on recovery.
+fn requireSnapshotConsensusProof(a: std.mem.Allocator, group: u64, values: *const std.StringHashMapUnmanaged([]const u8), incarnation: [32]u8, member: initial_placement.Genesis.Member, proof: *const @import("../detached_proof.zig").ConsensusProof) !void {
+    const enrolled = try snapshotConsensusEnrollment(a, group, values, member.store_id, member.root_incarnation);
+    const id = proof.keyId() catch return error.InvalidMetadataSnapshot;
+    if (!enrolled.matchesClaim(consensusClaim(incarnation, member)) or !std.meta.eql(enrolled.pq_key_id.?, id)) return error.InvalidMetadataSnapshot;
+}
+
 fn validateQuePaxaPlacementSnapshot(
     a: std.mem.Allocator,
     metadata_group: u64,
@@ -71210,6 +71320,7 @@ fn validateQuePaxaPlacementSnapshot(
                 const member = for (assignment.members) |candidate| {
                     if (candidate.node_id == receipt.node_id) break candidate;
                 } else return error.InvalidMetadataSnapshot;
+                try requireSnapshotConsensusProof(a, metadata_group, row_values, scope.metadata_incarnation, member, &receipt.proof);
                 receipt.verify(scope, role, quorum.cut, member) catch return error.InvalidMetadataSnapshot;
             }
         }
@@ -71241,6 +71352,16 @@ fn validateQuePaxaPlacementSnapshot(
         for (genesis.value.members, command.plan.source_voters) |member, node_id| {
             if (member.node_id != node_id) return error.InvalidMetadataSnapshot;
         }
+        // Historical enrollments remain authoritative after placement moves.
+        const enrolled = try a.alloc(native_return_cutover.readiness.Destination, command.plan.target_voters.len);
+        defer a.free(enrolled);
+        for (command.plan.target_voters, enrolled) |node_id, *destination| {
+            const receipt = command.destination(node_id) orelse return error.InvalidMetadataSnapshot;
+            const identity = try snapshotConsensusEnrollment(a, metadata_group, row_values, receipt.store_id, receipt.root_incarnation);
+            if (identity.node_id != node_id or !std.mem.eql(u8, &identity.metadata_incarnation, &command.scope.metadata_incarnation)) return error.InvalidMetadataSnapshot;
+            destination.* = .{ .node_id = node_id, .store_id = identity.store_id, .root_incarnation = identity.root_incarnation, .public_key = identity.public_key, .pq_key_id = identity.pq_key_id };
+        }
+        native_return_cutover.readiness.verifyAll(command.plan, command.scope, enrolled, command.ready) catch return error.InvalidMetadataSnapshot;
         try cutovers.putNoClobber(a, group, cutover);
     }
 
@@ -71301,6 +71422,12 @@ fn validateQuePaxaPlacementSnapshot(
             };
             defer plan.deinit();
             checkpoint.value.verify(plan.value) catch return error.InvalidMetadataSnapshot;
+            for (checkpoint.value.receipts) |*receipt| {
+                const member = for (plan.value.successor) |candidate| {
+                    if (candidate.node_id == receipt.node_id) break candidate;
+                } else return error.InvalidMetadataSnapshot;
+                try requireSnapshotConsensusProof(a, metadata_group, row_values, plan.value.metadata_incarnation, member, &receipt.proof);
+            }
             if (ready.predecessor_epoch > 1) {
                 const prior_raw = row_values.get(try quepaxaSuccessorActiveKey(&key, metadata_group, ready.group, ready.predecessor_epoch - 1)) orelse
                     return error.InvalidMetadataSnapshot;

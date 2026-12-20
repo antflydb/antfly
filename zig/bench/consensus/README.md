@@ -941,9 +941,14 @@ quorum path with local wire dispatch.
 
 ### QuePaxa voter replacement
 
-Run the hosted replacement scenario from `zig/` with both server binaries.
+Run the hosted replacement scenario from `zig/` with both server binaries
+and the `antfly` CLI. The drill uses the CLI alongside the data binary
+or the path supplied by `--store-root-cli`. Before successor readiness,
+it enrolls each physical store root, binds its ML-DSA-87 verifier and checks
+both enrollment stages on the metadata voters.
 
 ```sh
+zig build antfly -Dstrip=true
 zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
 zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
 TMPDIR="$PWD/.zig-cache/tmp" PYTHONDONTWRITEBYTECODE=1 \
@@ -1132,12 +1137,14 @@ documents after cold restarts of the metadata and data majorities.
 ### Cold handoff between engines
 
 To exercise production metadata cutover and the destination data processes
-from `zig/`, build both server binaries and run the process test.
+from `zig/`, build the enrollment CLI and both server binaries, then run the
+process test.
 
 ```sh
-zig build runtime-artifact -Druntime-artifact-role=metadata
-zig build runtime-artifact -Druntime-artifact-role=data
-zig build quepaxa-native-return-live-test
+zig build runtime-artifact -Druntime-artifact-role=metadata -Dstrip=true -j1
+zig build runtime-artifact -Druntime-artifact-role=data -Dstrip=true -j1
+zig build antfly -Dstrip=true -j1
+zig build quepaxa-native-return-live-test -Dstrip=true -j1
 ```
 
 The test provisions a source placement through the metadata API, exports
@@ -1207,9 +1214,13 @@ and linearizable metadata placement. It installs the native checkpoint and
 exits before starting listeners. While metadata still lists the QuePaxa
 placement, successful staging reopens the durable Raft checkpoint and writes
 one JSON readiness receipt to standard output. Keep the receipt from every
-destination voter. Each receipt binds the approved plan and catalog identity
-to the enrolled store and disk. A retry at the same cut emits the same
-receipt. A destination that has advanced its Raft history cannot issue one.
+destination voter. Before staging, use the store-root enrollment procedure
+to register each physical identity and its ML-DSA-87 verifier. Each receipt
+binds the approved plan and catalog identity to the enrolled store and disk
+with both Ed25519 and ML-DSA-87 signatures. Staging requires the existing
+private keys and stops if either one is missing. A retry at the same cut
+emits the same receipt. A destination that has advanced its Raft history
+cannot issue one.
 Submit the approved plan, catalog scope, and complete receipt set through
 the signed `native_raft_return_cutover` system-catalog operation with an
 administrative grant. A successful response reports `"applied": true`. Metadata

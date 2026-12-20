@@ -26,6 +26,17 @@ is read-only support for AFSE v1. New records use AFSE v2. Storage key
 envelopes reject AFSE v1. Previously released signed artifacts may require
 historical verifier keys and policy. Those keys do not authorize new proofs.
 
+QuePaxa split cutovers, successor readiness and native Raft return
+receipts require both Ed25519 and ML-DSA-87. Upgrade metadata voters to
+decoder 357 and QuePaxa data voters to decoder 118. Enroll the physical
+and post-quantum keys of participating store roots before starting these
+transitions. A key included in a receipt
+cannot establish its own authority. Catalog apply checks the enrolled key,
+and snapshot recovery checks the historical enrollment for the recorded
+root incarnation. A split checks that a majority on each side can load
+its enrolled signing keys before finalizing the source. Regenerate
+classical-only development receipts before attempting a cutover.
+
 The target for new durable proofs is a mandatory ML-DSA-87 signature,
 including the post-quantum component of every hybrid proof. Classical-only
 issuance must be removed before claiming that guarantee across all proof
@@ -4009,6 +4020,7 @@ can migrate with PR #2007.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
+| QuePaxa split, successor readiness and native Raft return | Decoder 357 requires paired signatures from enrolled roots. Verify quorum publication, destination identity and historical enrollment after snapshot recovery. Local stripped Debug tests recovered the encrypted relational index after both three-voter and five-voter splits. The local native return drill rejected altered receipts, recovered rows and replay receipts after cold majority restarts and committed a new write. |
 | Initial foreign-key retirement discovery and acknowledgments | Decoder 339 and an enrolled ML-DSA-87 verifier are required before discovery. The first signed page binds the metadata group, root, reporter, cursor and page limit. The worker checks the returned key fingerprint before unlinking or replaying a journal, then countersigns the acknowledgment with the same key. Metadata checks enrollment again at apply. Classical receipts can only confirm work already acknowledged in both indexes. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs require ML-DSA-87 with metadata decoder 305. Hosted foreign-key child provisioning and release require hybrid root receipts and decoder 320 or later. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |

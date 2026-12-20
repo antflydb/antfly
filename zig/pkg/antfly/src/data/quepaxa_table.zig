@@ -108,7 +108,8 @@ const public_write_decoder_version = protocol.batch_merge_context_audience_tail_
 const restore_write_decoder_version = protocol.batch_restore_missing_audience_protocol_version;
 pub const five_voter_successor_decoder_version: u16 = 117;
 pub const protected_snapshot_decoder_version = protocol.quepaxa_portable_native_snapshot_protocol_version;
-pub const decoder_version = five_voter_successor_decoder_version;
+pub const consensus_proof_decoder_version: u16 = 118;
+pub const decoder_version = consensus_proof_decoder_version;
 
 fn validActivatedWriteProtocol(version: u16) bool {
     return version <= restore_write_decoder_version or version == protected_snapshot_decoder_version;
@@ -356,7 +357,7 @@ pub const TableHost = struct {
         private_child: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata.MetadataClusterIncarnation, InitialChildBootstrap, operation.RequestContext, ?InitialChildMutation) anyerror!u64,
         split_destination: *const fn (*anyopaque, std.mem.Allocator, types.BatchRequest, operation.RequestContext, WorkToken) anyerror!u64,
         split_median_key: *const fn (*anyopaque, std.mem.Allocator, u64) anyerror!?[]u8,
-        attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, operation.RequestContext) anyerror!split_cutover.Observation,
+        attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, *const signing.PqIdentity, operation.RequestContext) anyerror!split_cutover.Observation,
         restore_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, ?RestoreMutation, OwnerDescriptor, operation.RequestContext) anyerror!u64,
         return_source_control: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, return_source.Command, operation.RequestContext) anyerror![]u8 = null,
         active: usize = 0,
@@ -566,10 +567,10 @@ pub const TableHost = struct {
         return entry.split_median_key(entry.work.ptr, a, root_generation);
     }
 
-    pub fn attestSplitCutover(self: *TableHost, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, context: operation.RequestContext) !split_cutover.Observation {
+    pub fn attestSplitCutover(self: *TableHost, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext) !split_cutover.Observation {
         const entry = (try self.acquire(request.group())) orelse return error.TableNotMounted;
         defer self.release(entry);
-        return entry.attest_split_cutover(entry.work.ptr, a, request, record, storage, member, root, context);
+        return entry.attest_split_cutover(entry.work.ptr, a, request, record, storage, member, root, pq, context);
     }
 
     pub fn splitSourceDeltas(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, record: transition_state.SplitTransitionRecord, through: ?u64, context: operation.RequestContext, token: WorkToken) !SplitDeltaPage {
@@ -915,7 +916,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return self.apply.write_source.findMedianKeyForTableGroup(a, group, root_generation, self.binding.table);
         }
 
-        fn attestSplitCutover(ptr: *anyopaque, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, context: operation.RequestContext) !split_cutover.Observation {
+        fn attestSplitCutover(ptr: *anyopaque, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext) !split_cutover.Observation {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const cfg = self.peer.log.config;
@@ -1002,7 +1003,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 break;
             }
             try context.ensureActive();
-            return .{ .cut = capture.cut, .receipt = try split_cutover.Receipt.sign(scope, request.role, capture.cut, member, root) };
+            return .{ .cut = capture.cut, .receipt = try split_cutover.Receipt.sign(scope, request.role, capture.cut, member, root, pq) };
         }
 
         fn observeMountedMerge(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, token: WorkToken, context: operation.RequestContext, inspect_transitions: bool, required_decoder: ?u16, access: OnlineReadAccess) !MergeReadCut {

@@ -4166,9 +4166,9 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
     if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
     if (command == .apply_native_return_cutover) return metadata_topology_protocol.native_return_cutover_version;
     if (command == .publish_quepaxa_split) return @import("quepaxa_split_cutover.zig").requiredDecoder(a, command.publish_quepaxa_split);
-    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_plan_version;
-    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.quepaxa_successor_readiness_version;
-    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_activation_version;
+    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.consensus_proof_version;
+    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.consensus_proof_version;
+    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.consensus_proof_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     const paired = switch (command) {
         .apply_system_catalog, .apply_sql_policy_publication => |bytes| @import("schema_reader_wire.zig").requiresCoupledSchemaPolicy(bytes),
@@ -4547,9 +4547,9 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     if (command == .reserve_agent_placement) return metadata_topology_protocol.agent_placement_version;
     if (command == .apply_native_return_cutover) return metadata_topology_protocol.native_return_cutover_version;
     if (command == .publish_quepaxa_split) return @import("quepaxa_split_cutover.zig").requiredDecoder(a, command.publish_quepaxa_split);
-    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_plan_version;
-    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.quepaxa_successor_readiness_version;
-    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.quepaxa_successor_activation_version;
+    if (command == .reserve_quepaxa_successor) return metadata_topology_protocol.consensus_proof_version;
+    if (command == .record_quepaxa_successor_readiness) return metadata_topology_protocol.consensus_proof_version;
+    if (command == .activate_quepaxa_successor) return metadata_topology_protocol.consensus_proof_version;
     if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     if (command == .apply_resolver_authority or command == .advance_resolver_namespace) return metadata_topology_protocol.resolver_records_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresResourceComments(command.apply_system_catalog)) return metadata_topology_protocol.sql_resource_comments_version;

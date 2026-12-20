@@ -43,7 +43,7 @@ pub const Client = struct {
                 .{ .name = "X-Antfly-Timeout-Ms", .value = "5000" },
             },
             .timeout_ms = 5000,
-            .max_response_bytes = control.max_request_bytes,
+            .max_response_bytes = if (T == successor.ReadyReceipt) successor.ReadyReceipt.max_response_bytes else control.max_request_bytes,
             .body = body,
         }, self.service);
         defer response.deinit(a);
@@ -237,6 +237,7 @@ pub const Reconciler = struct {
             .action = .{ .seal = {} },
         };
 
+        if (!try group.store.consensusQuorumEnrolled(cut.group, cut.incarnation, plan.successor)) return false;
         // Each data request is constrained to the exact reserved plan. An
         // in-flight retry can only help finish that plan after a handoff.
         _ = try group.readWorkCut(work);
@@ -250,7 +251,8 @@ pub const Reconciler = struct {
         _ = try group.readWorkCut(work);
         request.action = .{ .stage = .{ .donor_node = sealed.donor, .cut = sealed.ready.cut } };
         const majority = plan.successor.len / 2 + 1;
-        var receipts: [@import("initial_placement.zig").max_hosted_voters]successor.ReadyReceipt = undefined;
+        const receipts = try a.alloc(successor.ReadyReceipt, majority);
+        defer a.free(receipts);
         var count: usize = 0;
         // Stage new roots first so a healthy spare is admitted before the
         // retained roots can form a majority by themselves.
@@ -261,8 +263,10 @@ pub const Reconciler = struct {
                 } else false;
                 if (was_voter != retained) continue;
                 const endpoint = (try endpointFor(a, group.store, cut.group, member)) orelse continue;
+                const pin = (try group.store.consensusMemberPin(cut.group, cut.incarnation, member)) orelse continue;
                 const receipt = (try client.attempt(successor.ReadyReceipt, a, endpoint, path, request)) orelse continue;
-                try receipt.verify(sealed.ready, member);
+                receipt.verify(sealed.ready, member) catch continue;
+                if (!std.meta.eql(pin, try receipt.proof.keyId())) continue;
                 receipts[count] = receipt;
                 count += 1;
                 if (count == majority) {

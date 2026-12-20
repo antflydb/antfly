@@ -1385,6 +1385,51 @@ def catalog_call(cluster, voter, query, *, retryable=False, expected_status=200)
     return json.loads(body) if status == 200 else body
 
 
+def enroll_store_roots(cluster, cli, metadata_incarnation, roots, readers):
+    """Enroll the physical identity before activating its ML-DSA-87 verifier."""
+    for node, root in roots.items():
+        physical = None
+        for operation in ("proof", "prepare-pq-enrollment"):
+            proof = json.loads(
+                subprocess.check_output(
+                    [
+                        str(cli),
+                        "internal",
+                        "store-root",
+                        operation,
+                        "--replica-root-dir",
+                        str(root),
+                        "--metadata-incarnation",
+                        metadata_incarnation,
+                        "--node-id",
+                        str(node),
+                        "--store-id",
+                        str(node),
+                    ],
+                    timeout=20,
+                )
+            )
+            identity = proof["identity"]
+            identity["root_incarnation"] = int(identity["root_incarnation"])
+            identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
+            proof["signature"] = list(bytes.fromhex(proof["signature"]))
+            if operation == "proof":
+                assert not identity.get("pq_key_id")
+                physical = identity
+            else:
+                pin = bytes.fromhex(identity["pq_key_id"])
+                assert len(pin) == 32 and proof["mldsa87"]
+                identity["pq_key_id"] = list(pin)
+                assert identity == {**physical, "pq_key_id": list(pin)}
+            enrolled = catalog_call(cluster, readers[0], {"store_root_enroll": proof})
+            assert enrolled == identity, (node, operation)
+            for voter in readers:
+                observed = catalog_call(
+                    cluster, voter, {"store_root_enrollment_status": identity}
+                )
+                assert observed == identity, (node, voter, operation)
+
+
 def start_catalog_voter(
     cluster,
     voter,
@@ -1952,40 +1997,16 @@ def assert_public_sql_recovery(
         )
         assert status == 200, (status, body)
         metadata_incarnation = json.loads(body)["status"]["metadata_incarnation"]
-        for node in apis:
-            root = cluster.root / f"data-{node}" / "data" / "replicas"
-            proof = json.loads(
-                subprocess.check_output(
-                    [
-                        str(root_cli),
-                        "internal",
-                        "store-root",
-                        "proof",
-                        "--replica-root-dir",
-                        str(root),
-                        "--metadata-incarnation",
-                        metadata_incarnation,
-                        "--node-id",
-                        str(node),
-                        "--store-id",
-                        str(node),
-                    ],
-                    timeout=20,
-                )
-            )
-            identity = proof["identity"]
-            identity["root_incarnation"] = int(identity["root_incarnation"])
-            identity["public_key"] = list(bytes.fromhex(identity["public_key"]))
-            proof["signature"] = list(bytes.fromhex(proof["signature"]))
-            assert (
-                catalog_call(cluster, readers[0], {"store_root_enroll": proof})
-                == identity
-            )
-            assert all(
-                catalog_call(cluster, voter, {"store_root_enrollment_status": identity})
-                == identity
-                for voter in readers
-            )
+        enroll_store_roots(
+            cluster,
+            root_cli,
+            metadata_incarnation,
+            {
+                node: cluster.root / f"data-{node}" / "data" / "replicas"
+                for node in apis
+            },
+            readers,
+        )
 
     if sql_validation_cli:
         statement = f"ALTER TABLE {name} ALTER COLUMN score SET NOT NULL"
@@ -2731,6 +2752,7 @@ def assert_initial_placement(
     voter_rejoin=False,
     voter_replacement=None,
     verify_encrypted_replacement=None,
+    store_root_cli=None,
     plaintext_predecessors=False,
     plaintext_predecessor_data_binary=None,
     precompact_plaintext_donor=False,
@@ -3676,6 +3698,27 @@ def assert_initial_placement(
         )
         return {journal: json.loads(result.stdout)}
 
+    def enroll_voters(incarnation, voters):
+        cli = (
+            store_root_cli
+            or verify_encrypted_replacement
+            or Path(binary).with_name("antfly")
+        )
+        if not Path(cli).is_file():
+            raise FileNotFoundError(
+                f"Pass --store-root-cli for voter enrollment: {cli}"
+            )
+        enroll_store_roots(
+            cluster,
+            cli,
+            incarnation,
+            {
+                voter: cluster.root / f"data-{voter}" / "data" / "replicas"
+                for voter in voters
+            },
+            tuple(sorted(cluster.processes)),
+        )
+
     def assert_five_voter_replacement(stores, placed):
         live_drain = voter_replacement == "automatic"
         group = placed[0]["record"]["group_id"]
@@ -3756,6 +3799,10 @@ def assert_initial_placement(
         else:
             raise AssertionError("replacement store failed to register")
 
+        if not previous_replacement_data_binary:
+            view, _ = snapshot()
+            enroll_voters(view["status"]["metadata_incarnation"], successor)
+
         shutdown = f"/internal/v1/nodes/{retired}/shutdown"
         if live_drain:
             status, body = request(cluster, node, "PUT", shutdown, {"type": "remove"})
@@ -3807,6 +3854,8 @@ def assert_initial_placement(
                 repair_placements=True,
             )
             await_ready(cluster, (3,))
+            view, _ = snapshot()
+            enroll_voters(view["status"]["metadata_incarnation"], successor)
             approved = catalog_call(cluster, node, plan_request)
             assert catalog_call(cluster, node, plan_query) == candidate
 
@@ -4830,6 +4879,8 @@ def assert_initial_placement(
             assert any(b"QPC2" in segment for _, segment in frames), checkpoint
             return resident
 
+        enroll_voters(incarnation, predecessor)
+
         def register_data_root(voter):
             start_data(voter)
             deadline = time.monotonic() + 35
@@ -4844,6 +4895,7 @@ def assert_initial_placement(
                     and store["replica_root_incarnation"]
                     and store["status_generation"]
                 ):
+                    enroll_voters(incarnation, (voter,))
                     return current
                 time.sleep(0.2)
             raise AssertionError(
@@ -8388,6 +8440,11 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--data-binary", type=Path)
     parser.add_argument(
+        "--store-root-cli",
+        type=Path,
+        help="Antfly CLI for voter enrollment (defaults to --verify-encrypted-replacement or antfly beside --data-binary)",
+    )
+    parser.add_argument(
         "--root",
         type=Path,
         help="Retain process logs and replica files in an empty directory",
@@ -9080,6 +9137,9 @@ if __name__ == "__main__":
                 else None,
                 previous_replacement_data_binary=args.replacement_previous_data_binary.resolve()
                 if args.replacement_previous_data_binary
+                else None,
+                store_root_cli=args.store_root_cli.resolve()
+                if args.store_root_cli
                 else None,
                 verify_encrypted_replacement=args.verify_encrypted_replacement.resolve()
                 if args.verify_encrypted_replacement

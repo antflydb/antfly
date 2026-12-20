@@ -1022,8 +1022,24 @@ test "QuePaxa routed rows survive a linked owner restart" {
             try std.testing.expectEqual(@as(?u64, 1), try successor.log.receipt(983, Log.digest(983, "")));
             var other_root = signer;
             other_root.root_incarnation += 1;
-            try std.testing.expectError(error.WrongReplicaRoot, successor.signSuccessorReadiness(other_root));
-            const receipt = try successor.signSuccessorReadiness(signer);
+            const successor_pq = try @import("metadata/consensus_proof_fixture.zig").signer(signer);
+            try std.testing.expectError(error.WrongReplicaRoot, successor.signSuccessorReadiness(other_root, &successor_pq));
+            var other_pq = successor_pq;
+            other_pq.root_incarnation += 1;
+            try std.testing.expectError(error.WrongReplicaRoot, successor.signSuccessorReadiness(signer, &other_pq));
+            const receipt = try successor.signSuccessorReadiness(signer, &successor_pq);
+            const wire = try std.json.Stringify.valueAlloc(a, receipt, .{});
+            defer a.free(wire);
+            try std.testing.expect(wire.len <= readiness.ReadyReceipt.max_response_bytes);
+            const decoded = try std.json.parseFromSlice(readiness.ReadyReceipt, a, wire, .{});
+            defer decoded.deinit();
+            try decoded.value.verify(ready, local_root);
+            var invalid = receipt;
+            invalid.proof.signature[0] ^= 1;
+            try std.testing.expectError(error.InvalidSuccessorReadiness, invalid.verify(ready, local_root));
+            invalid = receipt;
+            invalid.proof.mldsa87[0] = '!';
+            try std.testing.expectError(error.InvalidSuccessorReadiness, invalid.verify(ready, local_root));
             const evidence: readiness.Readiness = .{
                 .ready = ready,
                 .receipts = &.{receipt},
@@ -2850,6 +2866,8 @@ const QuePaxaWorkHandoff = struct {
         const cutover = @import("metadata/quepaxa_split_cutover.zig");
         const root_signing = @import("antfly_local_sources").storage_db_root_signing_identity;
         const destination_signer = try root_signing.loadOrCreate(a, io, destinations[1].root);
+        var destination_pq = try root_signing.preparePqIdentity(a, io, destinations[1].root);
+        defer std.crypto.secureZero(u8, &destination_pq.seed);
         receiver.server.status_source = catalog_fixture.splitAuthority();
         receiver.server.store_registration = .{ .node_id = members[1].node_id, .store_id = members[1].store_id };
         var importer: CaptureImport = .{ .server = &receiver.server };
@@ -2999,6 +3017,8 @@ const QuePaxaWorkHandoff = struct {
         source_request.role = .source;
         source_request.scope.sequence = sequence;
         const source_signer = try root_signing.loadOrCreate(a, io, voters[1].root);
+        var source_pq = try root_signing.preparePqIdentity(a, io, voters[1].root);
+        defer std.crypto.secureZero(u8, &source_pq.seed);
         var source_member = members[1];
         source_member.root_incarnation = source_signer.root_incarnation;
         source_member.root_public_key = source_signer.public_key;
@@ -3009,6 +3029,7 @@ const QuePaxaWorkHandoff = struct {
             tables[0].storage,
             source_member,
             source_signer,
+            &source_pq,
             .{},
         ));
         try recovered.execute(finalize);
@@ -3049,7 +3070,9 @@ const QuePaxaWorkHandoff = struct {
                 enrolled.root_public_key = signer.public_key;
                 request.role = role;
                 request.expected_cut = if (role == .destination) first.cut else source_cut;
-                const observed = try voter.table_host.attestSplitCutover(a, request, record.*, tables[0].storage, enrolled, signer, .{});
+                var pq = try root_signing.preparePqIdentity(a, io, voter.root);
+                defer std.crypto.secureZero(u8, &pq.seed);
+                const observed = try voter.table_host.attestSplitCutover(a, request, record.*, tables[0].storage, enrolled, signer, &pq, .{});
                 try observed.receipt.verify(request.scope, role, observed.cut, enrolled);
                 if (role == .source) {
                     try std.testing.expectEqual(finalized_index, observed.cut.index);
@@ -4671,6 +4694,8 @@ const QuePaxaWorkHandoff = struct {
             defer a.free(destination);
             try cwd.createDirPath(io, destination);
             const disk = try root_signing.loadOrCreate(a, io, destination);
+            var pq = try root_signing.preparePqIdentity(a, io, destination);
+            std.crypto.secureZero(u8, &pq.seed);
             store.* = .{
                 .node_id = node,
                 .store_id = node + 100,
@@ -4750,11 +4775,14 @@ const QuePaxaWorkHandoff = struct {
             const path = try std.fmt.allocPrint(a, "{s}/returned-{d}", .{ root, node });
             defer a.free(path);
             const disk = try root_signing.load(a, io, path);
+            var pq = (try root_signing.loadPqIdentity(a, io, path, disk.root_incarnation)).?;
+            defer std.crypto.secureZero(u8, &pq.seed);
             destination.* = .{
                 .node_id = node,
                 .store_id = node + 100,
                 .root_incarnation = disk.root_incarnation,
                 .public_key = disk.public_key,
+                .pq_key_id = pq.key_id,
             };
         }
         try std.testing.expectEqual(target_voters.len, parsed.value.len);
@@ -4764,7 +4792,10 @@ const QuePaxaWorkHandoff = struct {
         crossed[1] = crossed[0];
         try std.testing.expectError(error.ConflictingReturnReadiness, readiness.verifyAll(plan, expected, &enrolled, &crossed));
         crossed[1] = parsed.value[1];
-        crossed[1].signature[0] ^= 1;
+        crossed[1].proof.mldsa87[0] = '!';
+        try std.testing.expectError(error.InvalidReturnReadinessSignature, readiness.verifyAll(plan, expected, &enrolled, &crossed));
+        crossed[1] = parsed.value[1];
+        crossed[1].proof.signature[0] ^= 1;
         try std.testing.expectError(error.InvalidReturnReadinessSignature, readiness.verifyAll(plan, expected, &enrolled, &crossed));
     }
 

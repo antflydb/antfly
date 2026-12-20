@@ -47,7 +47,7 @@ const Application = struct {
     pub const Profile = CatalogProfile;
     pub const Voter = catalog.Voter;
     pub const id = catalog.application_id;
-    pub const decoder_version = @import("topology_protocol.zig").parent_boot_loss_version;
+    pub const decoder_version = @import("topology_protocol.zig").consensus_proof_version;
     pub const invalid_profile = error.InvalidConfiguration;
     pub const activate = activateCatalog;
 };
@@ -62,7 +62,7 @@ fn activateCatalog(host: anytype) !void {
 
 test "QuePaxa proof decoder advertisement matches catalog admission" {
     const testing = @import("std").testing;
-    const expected = @import("topology_protocol.zig").parent_boot_loss_version;
+    const expected = @import("topology_protocol.zig").consensus_proof_version;
     try testing.expectEqual(expected, Application.decoder_version);
     for (ProofPolicy.enrollment_versions) |version| {
         const admitted = catalog.catalogDecoderVersion(version);

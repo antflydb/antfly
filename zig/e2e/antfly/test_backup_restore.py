@@ -1920,6 +1920,11 @@ class ThreeByThreeBackupCluster:
                 "data nodes did not register on every metadata node\n"
                 f"{self.debug_logs()}"
             )
+        if self.backend == "quepaxa" and self.automatic_split_bytes is not None:
+            # Both halves need enrolled physical roots before a split can
+            # finalize. Establish the classical identity before adding its pin.
+            self._enroll_store_roots()
+            self._enroll_store_roots(prepare_pq=True)
         if self.backend == "raft":
             self._enroll_store_roots()
             # Admission pins the physical identity first. Protected snapshot

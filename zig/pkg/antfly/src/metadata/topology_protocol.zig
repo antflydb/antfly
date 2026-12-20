@@ -412,7 +412,7 @@ pub const agent_placement_version: u16 = 266;
 /// Hosts require the destination's committed source binding before dispatch.
 pub const bound_agent_placement_version: u16 = 267;
 /// All voters must decode the atomic native return placement command.
-pub const native_return_cutover_version: u16 = 269;
+pub const native_return_cutover_version: u16 = consensus_proof_version;
 /// Reserves one physical successor plan per QuePaxa predecessor epoch.
 pub const quepaxa_successor_plan_version: u16 = 270;
 // QuePaxa's restore admission uses decoder versions 271 through 273.
@@ -572,7 +572,10 @@ pub const native_reporter_pq_version: u16 = 354;
 pub const remote_parent_loss_version: u16 = 355;
 /// A registered unclean parent boot can fence its own unlogged FK work.
 pub const parent_boot_loss_version: u16 = 356;
-pub const current_version: u16 = parent_boot_loss_version;
+/// Split publication, successor readiness and native Raft return require
+/// an enrolled ML-DSA-87 proof alongside the classical root signature.
+pub const consensus_proof_version: u16 = 357;
+pub const current_version: u16 = consensus_proof_version;
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 

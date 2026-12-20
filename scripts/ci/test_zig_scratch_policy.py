@@ -424,8 +424,7 @@ class HybridProofPolicy(unittest.TestCase):
                 *[("metadata/managed_table_file.zig", "verify", "root")] * 3,
                 ("metadata/native_primary_readiness.zig", "verifyEnrolled", "root"),
                 ("metadata/owner_root_attestation.zig", "verify", "root"),
-                ("metadata/quepaxa_split_cutover.zig", "verify", "root"),
-                ("metadata/quepaxa_successor_plan.zig", "verify", "root"),
+                ("metadata/detached_proof.zig", "verify", "root"),
                 (
                     "metadata/replication_initialization_attestation.zig",
                     "countersign",
@@ -461,7 +460,6 @@ class HybridProofPolicy(unittest.TestCase):
                     )
                 ],
                 ("raft/transport/managed_snapshot_peer.zig", "verify", "ed25519"),
-                ("replication/return_readiness.zig", "verify", "root"),
                 (
                     "storage/backup_manifest_attestation.zig",
                     "manifestVerifier",
@@ -560,6 +558,19 @@ class HybridProofPolicy(unittest.TestCase):
                 ("raft/transport/managed_checkpoint_proof.zig", "verifyPq"),
             ],
         )
+
+    def test_consensus_receipts_require_shared_hybrid_proofs(self):
+        root = ROOT / "antfly/src"
+        for module in (
+            "metadata/quepaxa_split_cutover.zig",
+            "metadata/quepaxa_successor_plan.zig",
+            "replication/return_readiness.zig",
+        ):
+            with self.subTest(module=module):
+                source = (root / module).read_text()
+                self.assertRegex(source, r"proof: [^?\n]*ConsensusProof,")
+                self.assertIn("ConsensusProof.sign(", source)
+                self.assertIn("self.proof.verify(", source)
 
     def test_detached_proof_adapters_use_enrolled_evidence(self):
         # SQL persists binary signatures and native restore distinguishes a

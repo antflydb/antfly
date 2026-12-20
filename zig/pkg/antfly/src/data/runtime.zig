@@ -30912,7 +30912,11 @@ pub const DataServer = struct {
     fn quepaxaSplitCutoverReady(ptr: *anyopaque, group: u64, request: SplitCutover.Readiness) bool {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const host = self.quepaxa_shards orelse return false;
-        return host.splitCutoverReady(group, request);
+        if (!host.splitCutoverReady(group, request)) return false;
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (signing.loadPqIdentity(self.alloc, host.io, self.write_source.replica_root_dir, request.root_incarnation) catch return false) orelse return false;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        return std.mem.eql(u8, &pq.key_id, &request.pq_key_id);
     }
 
     pub fn captureQuePaxaSplitCutoverReceipt(ptr: *anyopaque, a: std.mem.Allocator, group: u64, request: SplitCutover.Request, context: antfly.public_api.operation.RequestContext) !SplitCutover.Observation {
@@ -30949,7 +30953,11 @@ pub const DataServer = struct {
             intent.serving_state != .serving or intent.store_id != registration.store_id) return error.TopologyChanged;
         const registered = findSnapshotStore(snapshot.stores, registration.store_id) orelse return error.TopologyChanged;
         if (registered.node_id != registration.node_id) return error.TopologyChanged;
-        const root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, host.io, self.write_source.replica_root_dir);
+        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var root = try signing.load(a, host.io, self.write_source.replica_root_dir);
+        defer std.crypto.secureZero(u8, &root.seed);
+        var pq = (try signing.loadPqIdentity(a, host.io, self.write_source.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
         const member: @import("../metadata/initial_placement.zig").Genesis.Member = .{
             .node_id = registered.node_id,
             .store_id = registration.store_id,
@@ -30960,7 +30968,7 @@ pub const DataServer = struct {
             .source => (try self.quepaxaSplitSource(group)) orelse return error.GroupLeaderUnavailable,
             .destination => try host.splitDestination(group, table.name),
         };
-        return mount.attestSplitCutover(a, request, record, table.storage, member, root, controlled);
+        return mount.attestSplitCutover(a, request, record, table.storage, member, root, &pq, controlled);
     }
 
     pub fn acceptQuePaxaSplitImport(ptr: *anyopaque, a: std.mem.Allocator, group: u64, request: SplitImport.Request, context: antfly.public_api.operation.RequestContext) !void {
@@ -37295,7 +37303,10 @@ pub const DataServer = struct {
             .compacted_history = stage.compacted_history,
         });
         defer staged.deinit();
-        return std.json.Stringify.valueAlloc(a, try staged.signSuccessorReadiness(signer), .{});
+        const root_keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+        var pq = (try root_keys.loadPqIdentity(tmp, host.io, root, signer.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
+        return std.json.Stringify.valueAlloc(a, try staged.signSuccessorReadiness(signer, &pq), .{});
     }
 
     const ReturnSource = @import("../replication/return_source_control.zig");
@@ -37435,6 +37446,9 @@ pub const DataServer = struct {
 
         const destination = pending orelse return null;
         if (!state.atNativeReturnCut(plan.cut)) return error.ConflictingReturnReadiness;
+        const root_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
+        var pq = (try signing.loadPqIdentity(self.alloc, root_io, self.write_source.replica_root_dir, destination.physical.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        defer std.crypto.secureZero(u8, &pq.seed);
         return try readiness.Receipt.sign(.{
             .metadata_group = binding.metadata_group,
             .metadata_incarnation = binding.metadata_incarnation,
@@ -37446,7 +37460,7 @@ pub const DataServer = struct {
             .store_id = registration.store_id,
             .root_incarnation = destination.store.replica_root_incarnation,
             .public_key = destination.store.replica_root_public_key,
-        }, destination.physical);
+        }, destination.physical, &pq);
     }
 
     fn publishQuePaxaReturnedRoutes(self: *DataServer, intents: []const antfly.raft.PlacementIntent, authority: PlacementAuthority) void {

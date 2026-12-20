@@ -1109,11 +1109,7 @@ fn AdapterFor(comptime Group: type) type {
                     // An exact activation receipt is already durable. Only
                     // probing a cut that could still seal checks decoder support.
                     if (query.check_activation_decoder and (!query.active or cut == null)) {
-                        const required = if (query.predecessor_epoch > 1)
-                            topology_protocol.quepaxa_successor_lineage_version
-                        else
-                            topology_protocol.quepaxa_successor_activation_version;
-                        self.requireSuccessorDecoder(required) catch |err| switch (err) {
+                        self.requireSuccessorDecoder() catch |err| switch (err) {
                             error.ApplicationDecoderUnavailable => return error.TableTopologyProtocolUpgradeRequired,
                             else => return err,
                         };

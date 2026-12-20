@@ -643,6 +643,8 @@ pub const CatalogProjectionRequest = union(enum) {
     standalone_revision_state: void,
     standalone_native_reporter_observation: @import("../standalone_native_owner.zig").Registration,
     standalone_native_reporter_progress: u64,
+    consensus_member_pin: struct { incarnation: [32]u8, member: @import("../initial_placement.zig").Genesis.Member },
+    consensus_quorum_enrolled: struct { incarnation: [32]u8, members: []const @import("../initial_placement.zig").Genesis.Member },
     standalone_native_reporter_pq_key_id: @import("../store_root_enrollment.zig").Identity,
     standalone_native_owner_binding: void,
     relational_index_status: @import("../relational_index/publication.zig").StatusRequest,

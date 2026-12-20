@@ -75,6 +75,9 @@ pub const Family = enum {
     native_canceled_drain,
     native_retirement_drain,
     schema_source_outbox,
+    quepaxa_split_cutover,
+    quepaxa_successor_readiness,
+    raft_return_readiness,
 
     pub fn domain(self: Family) []const u8 {
         return switch (self) {
@@ -94,6 +97,9 @@ pub const Family = enum {
             .logical_capture_outbox => "antfly/logical-capture-outbox",
             .logical_capture_owner => "antfly/logical-capture-owner",
             .logical_capture_terminal => "antfly/logical-capture-terminal",
+            .quepaxa_split_cutover => "antfly/quepaxa-split-cutover",
+            .quepaxa_successor_readiness => "antfly/quepaxa-successor-readiness",
+            .raft_return_readiness => "antfly/native-raft-return-readiness",
             .schema_source_outbox => "antfly/schema-validation-source-outbox",
             .schema_bootstrap => "antfly/schema-validation-bootstrap",
             .schema_native => "antfly/schema-validation-native",
@@ -226,3 +232,57 @@ test "detached proof families preserve wire domains and reject substitution" {
         try std.testing.expectError(error.Forbidden, decodeSignature(&malformed));
     }
 }
+
+/// A coordinator may check a quorum before opening a catalog transaction.
+/// The catalog additionally checks each verifier against the enrolled root
+/// at admission and against retained enrollment during snapshot installation.
+pub const ConsensusProof = struct {
+    const Public = [base64.Encoder.calcSize(@sizeOf(signing.PqPublicKey))]u8;
+    signature: [64]u8,
+    public: Public,
+    mldsa87: EncodedSignature,
+
+    pub fn jsonStringify(self: *const ConsensusProof, writer: anytype) @TypeOf(writer.*).Error!void {
+        try writer.write(.{ .signature = self.signature, .public = @as([]const u8, &self.public), .mldsa87 = @as([]const u8, &self.mldsa87) });
+    }
+
+    fn transcript(comptime family: Family, pubkey: [32]u8, pin: [32]u8, digest: [32]u8) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(family.context());
+        hash.update(&pubkey);
+        hash.update(&pin);
+        hash.update(&digest);
+        return hash.finalResult();
+    }
+
+    pub fn sign(comptime family: Family, root: signing.State, pq: *const signing.PqIdentity, digest: [32]u8) !ConsensusProof {
+        if (root.root_incarnation == 0 or root.root_incarnation != pq.root_incarnation) return error.WrongReplicaRoot;
+        const message = transcript(family, root.public_key, pq.key_id, digest);
+        var public: signing.PqPublicKey = undefined;
+        const raw = try family.signWithVerifier(pq, &message, &public);
+        var proof: ConsensusProof = .{ .signature = try root.sign(&message), .public = undefined, .mldsa87 = encodeSignature(&raw) };
+        _ = base64.Encoder.encode(&proof.public, &public);
+        return proof;
+    }
+
+    pub fn keyId(self: *const ConsensusProof) ![32]u8 {
+        var public: signing.PqPublicKey = undefined;
+        base64.Decoder.decode(&public, &self.public) catch return error.Forbidden;
+        if (!self.matchesEnrollment(&public)) return error.Forbidden;
+        return signing.pqKeyId(&public);
+    }
+
+    pub fn matchesEnrollment(self: *const ConsensusProof, enrolled: *const signing.PqPublicKey) bool {
+        var expected: Public = undefined;
+        return std.mem.eql(u8, &self.public, base64.Encoder.encode(&expected, enrolled));
+    }
+
+    pub fn verify(self: *const ConsensusProof, comptime family: Family, classical_public: [32]u8, digest: [32]u8) !void {
+        var public: signing.PqPublicKey = undefined;
+        base64.Decoder.decode(&public, &self.public) catch return error.Forbidden;
+        if (!self.matchesEnrollment(&public)) return error.Forbidden;
+        const message = transcript(family, classical_public, signing.pqKeyId(&public), digest);
+        signing.verify(classical_public, &message, self.signature) catch return error.Forbidden;
+        try family.bind(&public, &self.mldsa87).verify(&message);
+    }
+};

@@ -52,7 +52,8 @@ pub fn restoreTopologyDecoderVersion(version: u16) ?u16 {
 
 /// A durable SQL proof floor does not enable additional restore commands.
 pub fn catalogDecoderVersion(version: u16) ?u16 {
-    if (version == ProofPolicy.sql_binding.version() or version == ProofPolicy.native_initial_child.version() or
+    if (version == topology_protocol.consensus_proof_version or
+        version == ProofPolicy.sql_binding.version() or version == ProofPolicy.native_initial_child.version() or
         version == topology_protocol.lost_initial_child_version or version == topology_protocol.remote_parent_loss_version or version == topology_protocol.parent_boot_loss_version) return version;
     return restoreTopologyDecoderVersion(version);
 }
@@ -767,7 +768,7 @@ pub fn Group(comptime Peer: type) type {
         /// Enroll the voter set before starting irreversible source finalization.
         /// Publication can then proceed on the surviving decoder quorum.
         pub fn ensureSplitCutoverReady(self: *Self, source_epoch: ?u64, voters: usize) !void {
-            const version = if (voters == 5) topology_protocol.quepaxa_five_voter_split_version else if (source_epoch == null) topology_protocol.quepaxa_split_cutover_version else topology_protocol.quepaxa_split_successor_cutover_version;
+            const version = topology_protocol.consensus_proof_version;
             _ = try self.enrollDecoderCapabilityAt(try self.readCut(), splitDecoderKey(source_epoch, voters), version);
         }
 
@@ -808,8 +809,8 @@ pub fn Group(comptime Peer: type) type {
 
         /// The first release includes successor handoff on every metadata
         /// voter. The first replacement can proceed on a decoding quorum.
-        pub fn requireSuccessorDecoder(self: *Self, version: u16) !void {
-            try self.peer.requireDecoderQuorum(version);
+        pub fn requireSuccessorDecoder(self: *Self) !void {
+            try self.peer.requireDecoderQuorum(topology_protocol.consensus_proof_version);
         }
 
         fn proposeAt(self: *Self, prefix: ?u64, request_id: u128, command: storage.TransitionCommand) !CommittedReceipt {
@@ -847,7 +848,7 @@ pub fn Group(comptime Peer: type) type {
                 if (decoded.value.split_reservation != null) {
                     if (prefix == null) return error.WrongCatalogCut;
                     if (decoded.value.placements.len == 5) {
-                        const version = topology_protocol.quepaxa_five_voter_split_version;
+                        const version = topology_protocol.consensus_proof_version;
                         if (!try self.decoderCapabilityReady(split_five_voter_decoder_key, version)) return error.ApplicationDecoderUnavailable;
                         try self.peer.requireDecoderQuorum(version);
                     } else {
@@ -898,29 +899,18 @@ pub fn Group(comptime Peer: type) type {
                 const parsed = try successor.Plan.decode(self.peer.alloc, command.reserve_quepaxa_successor);
                 defer parsed.deinit();
                 if (parsed.value.predecessor.len != parsed.value.successor.len) return error.InvalidSuccessorPlan;
-                try self.requireSuccessorDecoder(if (parsed.value.predecessor.len == 5)
-                    topology_protocol.quepaxa_five_voter_successor_version
-                else if (parsed.value.predecessor_epoch > 1)
-                    topology_protocol.quepaxa_successor_lineage_version
-                else
-                    topology_protocol.quepaxa_successor_plan_version);
+                try self.requireSuccessorDecoder();
             }
             if (command == .record_quepaxa_successor_readiness) {
                 if (prefix == null) return error.WrongCatalogCut;
                 const parsed = try successor.Readiness.decode(self.peer.alloc, command.record_quepaxa_successor_readiness);
                 defer parsed.deinit();
-                try self.requireSuccessorDecoder(if (parsed.value.ready.predecessor_epoch > 1)
-                    topology_protocol.quepaxa_successor_lineage_version
-                else
-                    topology_protocol.quepaxa_successor_readiness_version);
+                try self.requireSuccessorDecoder();
             }
             if (command == .activate_quepaxa_successor) {
                 if (prefix == null) return error.WrongCatalogCut;
-                const ready = try successor.ReadyCut.decode(self.peer.alloc, command.activate_quepaxa_successor);
-                try self.requireSuccessorDecoder(if (ready.predecessor_epoch > 1)
-                    topology_protocol.quepaxa_successor_lineage_version
-                else
-                    topology_protocol.quepaxa_successor_activation_version);
+                _ = try successor.ReadyCut.decode(self.peer.alloc, command.activate_quepaxa_successor);
+                try self.requireSuccessorDecoder();
             }
             const encoded = try storage.encodeTransitionCommand(self.peer.alloc, command);
             defer self.peer.alloc.free(encoded);

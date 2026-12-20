@@ -529,7 +529,7 @@ test "QuePaxa HTTP catalog reserves hidden split voters and revokes them after r
     try std.testing.expect((try recovered.nextActiveSplitTransition(temp, group, 0)) == null);
 }
 
-test "QuePaxa HTTP split certificate binds the source epoch and retains the original wire format" {
+test "QuePaxa HTTP split certificate binds the source epoch and requires both signatures" {
     const metadata = antfly.metadata;
     const protocol = metadata.quepaxa_split_cutover;
     const alloc = std.testing.allocator;
@@ -550,28 +550,32 @@ test "QuePaxa HTTP split certificate binds the source epoch and retains the orig
         .sequence = 5,
     };
     const cut: protocol.Cut = .{ .index = 19, .digest = @splat(2) };
-    const original = try protocol.Receipt.sign(scope, .source, cut, root, .{
-        .root_incarnation = root.root_incarnation,
-        .seed = seed,
-        .public_key = root.root_public_key,
-    });
-    const legacy_json = try std.json.Stringify.valueAlloc(alloc, scope, .{});
-    defer alloc.free(legacy_json);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_json, "source_epoch") == null);
-    try std.testing.expectEqual(metadata.topology_protocol.quepaxa_split_cutover_version, scope.decoderVersion(3));
+    const Root = metadata.consensus_proof_fixture.State;
+    const signer: Root = .{ .root_incarnation = root.root_incarnation, .seed = seed, .public_key = root.root_public_key };
+    const pq = try metadata.consensus_proof_fixture.signer(signer);
+    const original = try protocol.Receipt.sign(scope, .source, cut, root, signer, &pq);
+    const encoded = try std.json.Stringify.valueAlloc(alloc, protocol.Observation{ .cut = cut, .receipt = original }, .{});
+    defer alloc.free(encoded);
+    try std.testing.expect(encoded.len <= protocol.max_observation_bytes);
+    const decoded = try std.json.parseFromSlice(protocol.Observation, alloc, encoded, .{});
+    defer decoded.deinit();
+    try decoded.value.receipt.verify(scope, .source, cut, root);
+    var forged = original;
+    forged.proof.mldsa87[0] = '!';
+    try std.testing.expectError(error.Forbidden, forged.verify(scope, .source, cut, root));
+    forged = original;
+    forged.proof.signature[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, forged.verify(scope, .source, cut, root));
+    try std.testing.expectEqual(metadata.topology_protocol.consensus_proof_version, scope.decoderVersion(3));
     try original.verify(scope, .source, cut, root);
 
     scope.source_epoch = 2;
-    try std.testing.expectEqual(metadata.topology_protocol.quepaxa_split_successor_cutover_version, scope.decoderVersion(3));
-    try std.testing.expectError(error.SignatureVerificationFailed, original.verify(scope, .source, cut, root));
-    const replacement = try protocol.Receipt.sign(scope, .source, cut, root, .{
-        .root_incarnation = root.root_incarnation,
-        .seed = seed,
-        .public_key = root.root_public_key,
-    });
+    try std.testing.expectEqual(metadata.topology_protocol.consensus_proof_version, scope.decoderVersion(3));
+    try std.testing.expectError(error.Forbidden, original.verify(scope, .source, cut, root));
+    const replacement = try protocol.Receipt.sign(scope, .source, cut, root, signer, &pq);
     try replacement.verify(scope, .source, cut, root);
     scope.source_epoch = 3;
-    try std.testing.expectError(error.SignatureVerificationFailed, replacement.verify(scope, .source, cut, root));
+    try std.testing.expectError(error.Forbidden, replacement.verify(scope, .source, cut, root));
     scope.source_epoch = 1;
     try std.testing.expectError(error.InvalidQuePaxaSplitCutover, scope.validate());
 }
@@ -613,6 +617,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
 
     const Data = struct {
         proof: protocol.Command = undefined,
+        signing_ready: bool = false,
         stage: enum { initial, prepared, started, bootstrapped, caught_up, finalized } = .initial,
         hold_destination: bool = true,
 
@@ -656,8 +661,8 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
             self.stage = @fromBackingInt(@intCast(@backingInt(self.stage) + 1));
         }
 
-        pub fn fetchSplitCutoverReadiness(_: *@This(), _: []const u8, _: u64, _: protocol.Readiness) !bool {
-            return error.UnexpectedReadinessProbe;
+        pub fn fetchSplitCutoverReadiness(self: *@This(), _: []const u8, _: u64, probe: protocol.Readiness) !bool {
+            return self.signing_ready and probe.root_incarnation == probe.node_id + 200 and !std.mem.allEqual(u8, &probe.pq_key_id, 0);
         }
 
         pub fn fetchSplitCutoverReceipt(self: *@This(), endpoint: []const u8, request: protocol.Request, _: antfly.public_api.operation.RequestContext) !protocol.Observation {
@@ -685,7 +690,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
     const path = try std.fmt.allocPrint(temp, ".zig-cache/tmp/{s}/split-publish", .{cluster.dir.sub_path});
     const survivor_path = try std.fmt.allocPrint(temp, ".zig-cache/tmp/{s}/split-publish-survivor", .{cluster.dir.sub_path});
     const cold_path = try std.fmt.allocPrint(temp, ".zig-cache/tmp/{s}/split-publish-recovered", .{cluster.dir.sub_path});
-    const version = metadata.topology_protocol.quepaxa_split_cutover_version;
+    const version = metadata.topology_protocol.consensus_proof_version;
     for (&cluster.peers) |*peer| Fixture.advertise(peer, version);
     const scope: protocol.Scope = .{
         .metadata_group = group,
@@ -705,14 +710,14 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
         try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = source, .table_id = table, .start_key = "" } });
 
-        var source_receipts: [2]protocol.Receipt = undefined;
-        var destination_receipts: [2]protocol.Receipt = undefined;
+        const source_receipts = try temp.alloc(protocol.Receipt, 2);
+        const destination_receipts = try temp.alloc(protocol.Receipt, 2);
         const publication: protocol.Command = .{
             .scope = scope,
-            .source = .{ .cut = .{ .index = 40, .digest = @splat(1) }, .receipts = &source_receipts },
-            .destination = .{ .cut = .{ .index = 38, .digest = @splat(2) }, .receipts = &destination_receipts },
+            .source = .{ .cut = .{ .index = 40, .digest = @splat(1) }, .receipts = source_receipts },
+            .destination = .{ .cut = .{ .index = 38, .digest = @splat(2) }, .receipts = destination_receipts },
         };
-        for (fixture.members, 0..) |node, i| {
+        for (fixture.members) |node| {
             const seed: [32]u8 = @splat(@intCast(node));
             const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
             const member: metadata.QuePaxaPlacementGenesis.Member = .{
@@ -733,20 +738,30 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
                 .role = "data",
                 .live = true,
             } });
-            if (i < 2) {
-                for ([_]protocol.Role{ .source, .destination }) |role| {
-                    const cut = if (role == .source) publication.source.cut else publication.destination.cut;
-                    const receipts = if (role == .source) &source_receipts else &destination_receipts;
-                    receipts[i] = try protocol.Receipt.sign(scope, role, cut, member, .{
-                        .root_incarnation = member.root_incarnation,
-                        .public_key = member.root_public_key,
-                        .seed = seed,
-                    });
-                }
-            }
         }
         try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
         const parent = (try store.quepaxaPlacementGenesis(temp, group, source)) orelse return error.MissingSplitSourcePlacement;
+        try Fixture.apply(&mounted, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(temp, mounted.topologyActivation(metadata.topology_protocol.sql_binding_pq_version), .{}) });
+        try std.testing.expect(!try store.consensusQuorumEnrolled(group, incarnation, parent.value.members));
+        for (parent.value.members, 0..) |member, i| {
+            const node = member.node_id;
+            const seed: [32]u8 = @splat(@intCast(node));
+            const Root = metadata.consensus_proof_fixture.State;
+            const signer: Root = .{ .root_incarnation = member.root_incarnation, .public_key = member.root_public_key, .seed = seed };
+            for ([_]bool{ false, true }) |hybrid| {
+                const enrollment = try metadata.consensus_proof_fixture.enrollment(temp, incarnation, node, member.store_id, signer, hybrid);
+                try Fixture.apply(&mounted, .{ .apply_store_root_enrollment = enrollment });
+            }
+            if (i < 2) {
+                const pq = try metadata.consensus_proof_fixture.signer(signer);
+                for ([_]protocol.Role{ .source, .destination }) |role| {
+                    const cut = if (role == .source) publication.source.cut else publication.destination.cut;
+                    const receipts = if (role == .source) source_receipts else destination_receipts;
+                    receipts[i] = try protocol.Receipt.sign(scope, role, cut, member, signer, &pq);
+                }
+            }
+        }
+        try std.testing.expect(try store.consensusQuorumEnrolled(group, incarnation, parent.value.members));
         // A stale but allocatable store can still be in the catalog when an
         // unavailable voter has already been replaced for a particular shard.
         const retired_node = 99;
@@ -790,6 +805,9 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         // No bootstrap action can run before the hidden voters are admitted.
         try worker.step(&mounted, original_work, &data);
         try std.testing.expect(data.stage == .started);
+        // Activating the proof decoder also schedules the FK directory backfill.
+        if ((try store.relationReconciliationWork(group)).foreign_key_backfill != null)
+            try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
         try std.testing.expectEqual(null, try mounted.reconcileInitialPlacements(null, .quepaxa));
         const child = (try store.quepaxaPlacementGenesis(temp, group, destination)) orelse return error.MissingSplitDestinationPlacement;
         try std.testing.expectEqualDeep(parent.value.members, child.value.members);
@@ -805,6 +823,10 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(before, @as(u128, before.index) + 1, command));
         try std.testing.expectEqualDeep(before, try mounted.readCut());
         Fixture.advertise(&cluster.peers[2], version);
+        // A mounted cohort without the enrolled signing keys cannot finalize.
+        try worker.step(&mounted, original_work, &data);
+        try std.testing.expectEqualDeep(before, try mounted.readCut());
+        data.signing_ready = true;
         // First enroll the decoder and activate topology, then publish the
         // finalizing phase before dispatching source finalization.
         try worker.step(&mounted, original_work, &data);
@@ -820,6 +842,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
         var successor = publication;
         successor.scope.source_epoch = 2;
         const successor_bytes = try std.json.Stringify.valueAlloc(temp, successor, .{});
+        Fixture.advertise(&cluster.peers[2], version - 1);
         const successor_cut = try mounted.readCut();
         try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.proposeAfter(
             successor_cut,
@@ -827,6 +850,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
             .{ .publish_quepaxa_split = successor_bytes },
         ));
         try std.testing.expectEqualDeep(successor_cut, try mounted.readCut());
+        Fixture.advertise(&cluster.peers[2], version);
 
         var forged = publication;
         forged.destination = publication.source;
@@ -945,6 +969,11 @@ test "QuePaxa HTTP catalog publishes a native return through the authenticated c
     try Fixture.apply(&mounted, .{ .upsert_table = .{ .table_id = table_id, .name = "docs", .schema_json = "{}", .desired_replica_count = 3 } });
     try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = shard, .table_id = table_id, .start_key = "" } });
     const cutover = metadata.native_return_cutover;
+    const evidence = metadata.consensus_proof_fixture;
+    for (&cluster.peers) |*peer| Fixture.decoder(peer, metadata.topology_protocol.sql_binding_pq_version);
+    const activation = try std.json.Stringify.valueAlloc(a, mounted.topologyActivation(metadata.topology_protocol.sql_binding_pq_version), .{});
+    defer a.free(activation);
+    try Fixture.apply(&mounted, .{ .activate_topology_protocol = activation });
     var roots: [6]cutover.readiness.Destination = undefined;
     for (source_voters ++ target_voters, &roots) |node, *destination| {
         const seed: [32]u8 = @splat(@as(u8, @intCast(node)));
@@ -997,11 +1026,17 @@ test "QuePaxa HTTP catalog publishes a native return through the authenticated c
         var request = partial;
         request.scope = .{ .metadata_group = group, .metadata_incarnation = incarnation, .table_id = table_id, .target_group = shard, .plan_digest = try request.plan.digest() };
         for (&ready, roots[3..]) |*receipt, destination| {
-            receipt.* = try cutover.readiness.Receipt.sign(request.scope, destination, .{
+            const physical: evidence.State = .{
                 .root_incarnation = destination.root_incarnation,
                 .seed = @splat(@as(u8, @intCast(destination.node_id))),
                 .public_key = destination.public_key,
-            });
+            };
+            for ([_]bool{ false, true }) |hybrid| {
+                const encoded = try evidence.enrollment(a, incarnation, destination.node_id, destination.store_id, physical, hybrid);
+                defer a.free(encoded);
+                try Fixture.apply(&mounted, .{ .apply_store_root_enrollment = encoded });
+            }
+            receipt.* = try cutover.readiness.Receipt.sign(request.scope, destination, physical, &try evidence.signer(physical));
         }
         break :blk request;
     };
@@ -1068,6 +1103,11 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .desired_replica_count = 3,
     } });
     try Fixture.apply(&mounted, .{ .upsert_range = .{ .group_id = shard, .table_id = table_id, .start_key = "" } });
+    const floor = metadata.topology_protocol.consensus_proof_version;
+    for (&cluster.peers) |*peer| Fixture.decoder(peer, floor);
+    const proof_fixture = metadata.consensus_proof_fixture;
+    const activation = try std.json.Stringify.valueAlloc(tmp, mounted.topologyActivation(metadata.topology_protocol.sql_binding_pq_version), .{});
+    try Fixture.apply(&mounted, .{ .activate_topology_protocol = activation });
     const Root = @typeInfo(@TypeOf(metadata.quepaxa_successor.ReadyReceipt.sign)).@"fn".param_types[2].?;
     var roots: [5]metadata.QuePaxaPlacementGenesis.Member = undefined;
     var signers: [5]Root = undefined;
@@ -1087,6 +1127,10 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
             .api_url = "http://data.local:10001",
             .raft_url = "http://data.local:10000",
         } });
+        for ([_]bool{ false, true }) |hybrid| {
+            const enrollment = try proof_fixture.enrollment(tmp, incarnation, node, root.store_id, signer.*, hybrid);
+            try Fixture.apply(&mounted, .{ .apply_store_root_enrollment = enrollment });
+        }
     }
     var placement: [3]antfly.raft.reconciler.PlacementIntent = undefined;
     for (roots[0..3], &placement, 1..) |root, *intent, index| {
@@ -1109,7 +1153,6 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .predecessor = roots[0..3],
         .successor = &.{ roots[0], roots[1], roots[3] },
     };
-    const floor = metadata.topology_protocol.quepaxa_successor_plan_version;
     const source = metadata.quepaxa_catalog_http.adminSource(&mounted);
     const system_catalog = source.vtable.system_catalog.?;
     try std.testing.expectError(error.Forbidden, system_catalog(source.ptr, a, .{}, .{ .reserve_quepaxa_successor = plan }));
@@ -1165,27 +1208,35 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
 
     const readiness = metadata.quepaxa_successor;
     const ready = try readiness.ReadyCut.init(plan, .{ .index = 55, .hash = @splat(7) });
-    const first = try readiness.ReadyReceipt.sign(ready, roots[0], signers[0]);
-    const second = try readiness.ReadyReceipt.sign(ready, roots[3], signers[3]);
+    const first = try readiness.ReadyReceipt.sign(ready, roots[0], signers[0], &try proof_fixture.signer(signers[0]));
+    const second = try readiness.ReadyReceipt.sign(ready, roots[3], signers[3], &try proof_fixture.signer(signers[3]));
     const evidence: readiness.Readiness = .{ .ready = ready, .receipts = &.{ first, second } };
     const call: CatalogCall = .{ .record_quepaxa_successor_readiness = evidence };
     try std.testing.expectError(error.Forbidden, system_catalog(source.ptr, tmp, .{}, call));
     try std.testing.expectError(error.SuccessorReadinessNotApplied, mounted.activateSuccessor(ready));
+    for (cluster.peers[1..]) |*peer| Fixture.decoder(peer, floor - 1);
     try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.recordSuccessorReadiness(evidence));
     try std.testing.expect((try mounted.readSuccessorReadyCut(shard, 1)) == null);
-    for (&cluster.peers) |*peer| Fixture.decoder(peer, metadata.topology_protocol.quepaxa_successor_readiness_version);
+    for (&cluster.peers) |*peer| Fixture.decoder(peer, floor);
 
     try std.testing.expectError(error.IncompleteSuccessorReadiness, mounted.recordSuccessorReadiness(.{ .ready = ready, .receipts = &.{first} }));
     try std.testing.expectError(error.InvalidSuccessorReadiness, mounted.recordSuccessorReadiness(.{ .ready = ready, .receipts = &.{ first, first } }));
     var other_cut = ready;
     other_cut.cut.index += 1;
     try std.testing.expectError(error.InvalidSuccessorReadiness, mounted.recordSuccessorReadiness(.{ .ready = other_cut, .receipts = evidence.receipts }));
+    var wrong_key = try proof_fixture.signer(signers[1]);
+    wrong_key.root_incarnation = signers[0].root_incarnation;
+    const substituted = try readiness.ReadyReceipt.sign(ready, roots[0], signers[0], &wrong_key);
+    const untrusted: readiness.Readiness = .{ .ready = ready, .receipts = &.{ substituted, second } };
+    try untrusted.verify(plan);
+    try std.testing.expectError(error.SuccessorReadinessNotApplied, mounted.recordSuccessorReadiness(untrusted));
+    try std.testing.expect((try mounted.readSuccessorReadyCut(shard, 1)) == null);
     const ready_bytes = try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, call);
     try std.testing.expectEqual(ready, try std.json.parseFromSliceLeaky(readiness.ReadyCut, tmp, ready_bytes, .{}));
     const ready_committed = try mounted.readCut();
     try std.testing.expectEqual(ready, try mounted.recordSuccessorReadiness(evidence));
-    const other_first = try readiness.ReadyReceipt.sign(other_cut, roots[0], signers[0]);
-    const other_second = try readiness.ReadyReceipt.sign(other_cut, roots[3], signers[3]);
+    const other_first = try readiness.ReadyReceipt.sign(other_cut, roots[0], signers[0], &try proof_fixture.signer(signers[0]));
+    const other_second = try readiness.ReadyReceipt.sign(other_cut, roots[3], signers[3], &try proof_fixture.signer(signers[3]));
     try std.testing.expectError(error.ConflictingSuccessorReadiness, mounted.recordSuccessorReadiness(.{ .ready = other_cut, .receipts = &.{ other_first, other_second } }));
     try std.testing.expectEqual(ready_committed.index, (try mounted.readCut()).index);
 
@@ -1196,6 +1247,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expect(!std.mem.eql(u8, "null", try store.quepaxaReplicaAdmissionJson(tmp, group, retired_query)));
     try std.testing.expectEqualStrings("null", try store.quepaxaReplicaAdmissionJson(tmp, group, successor_query));
     try std.testing.expectError(error.ConflictingSuccessorReadiness, mounted.activateSuccessor(other_cut));
+    for (cluster.peers[1..]) |*peer| Fixture.decoder(peer, floor - 1);
     try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.activateSuccessor(ready));
     const decoder_check: CatalogCall = .{ .quepaxa_successor_ready_cut = .{
         .group = shard,
@@ -1206,7 +1258,7 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, system_catalog(source.ptr, tmp, .{ .setting_admin = true }, decoder_check));
     const activate: CatalogCall = .{ .activate_quepaxa_successor = ready };
     try std.testing.expectError(error.Forbidden, system_catalog(source.ptr, tmp, .{}, activate));
-    for (&cluster.peers) |*peer| Fixture.decoder(peer, metadata.topology_protocol.quepaxa_successor_activation_version);
+    for (&cluster.peers) |*peer| Fixture.decoder(peer, floor);
     try std.testing.expectEqualStrings("null", try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, decoder_check));
     const active = try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, activate);
     try std.testing.expectEqual(ready, try readiness.ReadyCut.decode(tmp, active));
@@ -1227,8 +1279,9 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     next.predecessor_epoch = 2;
     next.predecessor = plan.successor;
     next.successor = &.{ roots[0], roots[4], roots[3] };
+    for (cluster.peers[1..]) |*peer| Fixture.decoder(peer, floor - 1);
     try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.reserveSuccessor(next));
-    for (&cluster.peers) |*peer| Fixture.decoder(peer, metadata.topology_protocol.quepaxa_successor_lineage_version);
+    for (&cluster.peers) |*peer| Fixture.decoder(peer, floor);
     var stale = next;
     stale.predecessor = plan.predecessor;
     try std.testing.expectError(error.SuccessorPlanNotApplied, mounted.reserveSuccessor(stale));
@@ -1245,14 +1298,13 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
         .api_url = "http://data.local:10001",
         .raft_url = "http://data.local:10000",
     } });
-    const protocol = metadata.topology_protocol;
-    const version = protocol.quepaxa_successor_lineage_version;
+    const version = floor;
     Fixture.decoder(&cluster.peers[0], version);
-    Fixture.decoder(&cluster.peers[1], protocol.quepaxa_successor_activation_version);
-    Fixture.decoder(&cluster.peers[2], protocol.quepaxa_successor_activation_version);
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.requireSuccessorDecoder(version));
+    Fixture.decoder(&cluster.peers[1], version - 1);
+    Fixture.decoder(&cluster.peers[2], version - 1);
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, mounted.requireSuccessorDecoder());
     Fixture.decoder(&cluster.peers[1], version);
-    try mounted.requireSuccessorDecoder(version);
+    try mounted.requireSuccessorDecoder();
     const second_candidate = try system_catalog(source.ptr, tmp, .{ .setting_admin = true }, lookup);
     const second_selected = try metadata.QuePaxaSuccessorPlan.decode(tmp, second_candidate);
     defer second_selected.deinit();
@@ -1278,16 +1330,16 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     try std.testing.expectEqual(try next.digest(), try (next_page.plan orelse return error.MissingSuccessorPlan).digest());
 
     const stale_cut = try readiness.ReadyCut.init(next, ready.cut);
-    const stale_first = try readiness.ReadyReceipt.sign(stale_cut, roots[0], signers[0]);
-    const stale_second = try readiness.ReadyReceipt.sign(stale_cut, roots[4], signers[4]);
+    const stale_first = try readiness.ReadyReceipt.sign(stale_cut, roots[0], signers[0], &try proof_fixture.signer(signers[0]));
+    const stale_second = try readiness.ReadyReceipt.sign(stale_cut, roots[4], signers[4], &try proof_fixture.signer(signers[4]));
     try std.testing.expectError(error.SuccessorReadinessNotApplied, mounted.recordSuccessorReadiness(.{
         .ready = stale_cut,
         .receipts = &.{ stale_first, stale_second },
     }));
 
     const next_cut = try readiness.ReadyCut.init(next, .{ .index = 77, .hash = @splat(8) });
-    const next_first = try readiness.ReadyReceipt.sign(next_cut, roots[0], signers[0]);
-    const next_second = try readiness.ReadyReceipt.sign(next_cut, roots[4], signers[4]);
+    const next_first = try readiness.ReadyReceipt.sign(next_cut, roots[0], signers[0], &try proof_fixture.signer(signers[0]));
+    const next_second = try readiness.ReadyReceipt.sign(next_cut, roots[4], signers[4], &try proof_fixture.signer(signers[4]));
     try std.testing.expectEqual(next_cut, try mounted.recordSuccessorReadiness(.{
         .ready = next_cut,
         .receipts = &.{ next_first, next_second },
@@ -1311,9 +1363,9 @@ test "QuePaxa HTTP catalog preserves successive voter replacements across propos
     var survivor = try Catalog.open(&cluster.peers[1], &surviving_store, .enroll);
     try std.testing.expectEqual(digest, try survivor.reserveSuccessor(plan));
     Fixture.decoder(&cluster.peers[2], version - 1);
-    try std.testing.expectError(error.ApplicationDecoderUnavailable, survivor.requireSuccessorDecoder(protocol.quepaxa_successor_lineage_version));
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, survivor.requireSuccessorDecoder());
     Fixture.decoder(&cluster.peers[2], version);
-    try survivor.requireSuccessorDecoder(protocol.quepaxa_successor_lineage_version);
+    try survivor.requireSuccessorDecoder();
     const survivor_source = metadata.quepaxa_catalog_http.adminSource(&survivor);
     const completed = try survivor_source.vtable.system_catalog.?(survivor_source.ptr, tmp, .{ .setting_admin = true }, decoder_check);
     try std.testing.expectEqual(ready, try readiness.ReadyCut.decode(tmp, completed));

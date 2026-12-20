@@ -229,19 +229,25 @@ pub const Serving = struct {
 
 pub const ReadyReceipt = struct {
     node_id: u64,
-    signature: [64]u8,
+    proof: @import("detached_proof.zig").ConsensusProof,
+
+    // Base64 public key, two signatures and JSON framing. This is separate
+    // from the small command sent to request staging.
+    pub const max_response_bytes = 12 * 1024;
 
     /// The caller holds the replica root and has verified durable application.
-    pub fn sign(ready: ReadyCut, member: Genesis.Member, root: signing.State) !ReadyReceipt {
+    pub fn sign(ready: ReadyCut, member: Genesis.Member, root: signing.State, pq: *const signing.PqIdentity) !ReadyReceipt {
         try ready.validate();
-        if (member.root_incarnation != root.root_incarnation or
+        if (member.root_incarnation != root.root_incarnation or pq.root_incarnation != root.root_incarnation or
             !std.mem.eql(u8, &member.root_public_key, &root.public_key)) return error.WrongReplicaRoot;
-        return .{ .node_id = member.node_id, .signature = try root.sign(&ready.message(member.node_id)) };
+        return .{ .node_id = member.node_id, .proof = try @import("detached_proof.zig").ConsensusProof.sign(.quepaxa_successor_readiness, root, pq, ready.message(member.node_id)) };
     }
 
-    pub fn verify(self: ReadyReceipt, ready: ReadyCut, member: Genesis.Member) !void {
+    /// Checks cryptographic possession. The catalog separately pins the
+    /// supplied ML-DSA verifier to this physical root before publication.
+    pub fn verify(self: *const ReadyReceipt, ready: ReadyCut, member: Genesis.Member) !void {
         if (self.node_id != member.node_id) return error.InvalidSuccessorReadiness;
-        signing.verify(member.root_public_key, &ready.message(self.node_id), self.signature) catch
+        self.proof.verify(.quepaxa_successor_readiness, member.root_public_key, ready.message(self.node_id)) catch
             return error.InvalidSuccessorReadiness;
     }
 };
@@ -264,7 +270,7 @@ pub const Readiness = struct {
         if (self.receipts.len <= plan.successor.len / 2) return error.IncompleteSuccessorReadiness;
         if (self.receipts.len > plan.successor.len) return error.InvalidSuccessorReadiness;
         var seen: [255]bool = @splat(false);
-        for (self.receipts) |receipt| {
+        for (self.receipts) |*receipt| {
             const index = for (plan.successor, 0..) |member, index| {
                 if (receipt.node_id == member.node_id) break index;
             } else return error.InvalidSuccessorReadiness;
