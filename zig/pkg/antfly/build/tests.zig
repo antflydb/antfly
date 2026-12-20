@@ -3280,6 +3280,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_http_runtime_default_filters = [_][]const u8{
         "HTTP managed table principal",
         "backup cohort admission waits for producer drain",
+        "MCP restore forwards destination policy",
+        "api http server serves fielded full-text search through mcp tools",
         "backup preparation preserves interruption errors",
         "backup preparation reports missing decoders",
         "external lake read refresh hints coalesce",

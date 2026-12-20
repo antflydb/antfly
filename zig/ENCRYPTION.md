@@ -12208,7 +12208,13 @@ commits first leaves the restored rows hidden. If publication commits
 first, the same Raft entry records the successful job result. A late
 cancellation or a restarted worker observes that result. The table restore API
 accepts `destination_primary_key_policy_id` for native encrypted document
-archives and returns the durable restore job. Encrypted restore requires table
+archives and returns the durable restore job. The MCP `restore` tool takes the
+same policy ID as `destinationPrimaryKeyPolicyId` (32 lowercase hexadecimal
+digits, excluding the all-zero ID). Pass only the ID. The server resolves the
+key material. Omit `routineMappings` for encrypted document restores. The
+server rejects nonempty mappings for these archives.
+
+Encrypted restore requires table
 administration permission and a configured `restore.read` connection. Supply
 `--native-restore-keyring` to the metadata recovery workers with the wrapping
 keys for the archived catalog and shards. Give independent writer keys distinct

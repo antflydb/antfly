@@ -50183,6 +50183,23 @@ test "api http server serves fielded full-text search through mcp tools" {
     try std.testing.expect(std.mem.indexOf(u8, restore_error, "named backup connection is unavailable") != null);
     try std.testing.expect(std.mem.indexOf(u8, restore_error, "invalid restore request") == null);
 
+    // Only the encrypted restore handler rejects this combination. Losing either
+    // option would instead try to open the unavailable archive connection.
+    var incompatible_restore_resp = try executeHttpxTestRequest(&server, .{
+        .method = .POST,
+        .uri = routes.Routes.mcp_v1,
+        .headers = &mcp_session_headers,
+        .content_type = "application/json",
+        .body =
+        \\{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"restore","arguments":{
+        \\"tableName":"docs","backupId":"backup-1","location":"s3://bucket/path","connection":"archive",
+        \\"destinationPrimaryKeyPolicyId":"0123456789abcdef0123456789abcdef",
+        \\"routineMappings":[{"source_metadata_incarnation":"0123456789abcdef0123456789abcdef","source_routine_id":"1","destination_routine_id":"2"}]}}}
+        ,
+    });
+    defer incompatible_restore_resp.deinit(std.testing.allocator);
+    try mcp.testing.expectToolResultTextContains(alloc, incompatible_restore_resp.body, true, "supports no routine mappings");
+
     var describe_table_resp = try executeHttpxTestRequest(&server, .{
         .method = .POST,
         .uri = routes.Routes.mcp_v1,
