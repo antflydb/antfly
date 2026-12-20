@@ -711,6 +711,7 @@ pub const Owned = struct {
     backup_rejection: ?error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged } = null,
     backup_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
+    operation_tag: []const u8 = "statement",
     committed_participant: bool = false,
     stamp: Stamp.Bytes,
     rows: ?batch.OwnedBatchRequest,
@@ -1280,9 +1281,9 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
         defer phase.deinit();
         // Leave .rows empty. The split projector and changefeed must
         // never observe an intent as a committed row.
-        return .{ .stamp = wire.statement_v1, .rows = null, .participant_body = try a.dupe(u8, body), .committed_participant = phase.value.operation == .decision and phase.value.operation.decision.commit != null };
+        return .{ .stamp = wire.statement_v1, .rows = null, .participant_body = try a.dupe(u8, body), .operation_tag = @tagName(phase.value.operation), .committed_participant = phase.value.operation == .decision and phase.value.operation.decision.commit != null };
     }
-    return .{ .stamp = wire.statement_v1, .rows = try decodeRows(a, payload, wire.statement_rows) };
+    return .{ .stamp = wire.statement_v1, .operation_tag = @tagName(payload), .rows = try decodeRows(a, payload, wire.statement_rows) };
 }
 
 /// Replay only while holding the descriptor lease for this log position.

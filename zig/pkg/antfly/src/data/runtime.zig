@@ -1224,11 +1224,11 @@ const ApplyTiming = struct {
     total: u64 = 0,
     projection: u64 = 0,
     statement: u64 = 0,
-    committed_participant: bool = false,
+    phase: []const u8 = "other",
 };
 
 threadlocal var slowest_apply: ApplyTiming = .{};
-threadlocal var timing_commit: bool = false;
+threadlocal var timing_phase: []const u8 = "other";
 
 pub const RaftTableApplyStateMachine = struct {
     const RetryApplyCheckpoint = struct {
@@ -2242,7 +2242,9 @@ pub const RaftTableApplyStateMachine = struct {
             return;
         }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(target.table, rows.req);
-        if (DataServer.trace_statement_rounds) timing_commit = decoded.committed_participant;
+        if (DataServer.trace_statement_rounds) {
+            timing_phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
+        }
         if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(target.table, .{});
     }
 
@@ -2988,7 +2990,7 @@ pub const RaftTableApplyStateMachine = struct {
             }
             const trace = DataServer.trace_statement_rounds;
             const started = if (trace) platform_time.monotonicNs() else 0;
-            if (trace) timing_commit = false;
+            if (trace) timing_phase = "other";
             var projected: u64 = started;
             var statement_ns: u64 = 0;
             defer if (trace) {
@@ -2999,7 +3001,7 @@ pub const RaftTableApplyStateMachine = struct {
                     .total = elapsed,
                     .projection = projected -| started,
                     .statement = statement_ns,
-                    .committed_participant = timing_commit,
+                    .phase = timing_phase,
                 };
             };
             if (own_projection) try self.projectOrdinaryEntry(group_id, entry);
@@ -13423,8 +13425,8 @@ pub const DataServer = struct {
             if (round) |r| {
                 const ready = r.slowest_ready_group;
                 const entry = slowest_apply;
-                if (entry.total >= 100 * ms) std.log.warn("slow data apply group={d} bytes={d} total_ms={d} projection_ms={d} statement_ms={d} participant_commit={}", .{
-                    entry.group, entry.bytes, entry.total / ms, entry.projection / ms, entry.statement / ms, entry.committed_participant,
+                if (entry.total >= 100 * ms) std.log.warn("slow data apply group={d} bytes={d} total_ms={d} projection_ms={d} statement_ms={d} phase={s}", .{
+                    entry.group, entry.bytes, entry.total / ms, entry.projection / ms, entry.statement / ms, entry.phase,
                 });
                 std.log.warn("slow data raft turn progress={} wait_ms={d} hold_ms={d} round_ms={d} steps={d} drain_ms={d} apply_ms={d} slow_group={d} group_ms={d} persist_ms={d} inline_apply_ms={d} batch_flush_ms={d} scan_ms={d} transport_ms={d} inbound_ms={d}", .{
                     progress_only,                            waited / ms,                            held / ms,                          r.elapsed_ns / ms,                 r.processed_ready_steps,
