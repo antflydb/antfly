@@ -6376,15 +6376,6 @@ const DocumentChildRangeDispatchContext = struct {
 
 pub const BoundTableWriteSource = @import("antfly_local_sources").api_local_table_writes.BoundTableWriteSource;
 
-/// Only call at the catalog check before admitting a BEGIN. A stale owner
-/// cannot accept that route. GroupLeaderUnavailable carries the existing local
-/// and RPC proof that no proposal was sent. Never classify an apply failure,
-/// PREPARE or RESOLVE this way, even if it reports the same topology error.
-fn catalogAdmissionFailure(is_begin: bool, err: anyerror) anyerror {
-    if (is_begin and err == error.TopologyChanged) return error.GroupLeaderUnavailable;
-    return err;
-}
-
 pub const ProvisionedTableWriteSource = struct {
     pub const DroppedTableRecoveryStatus = struct {
         pending_epochs: u64,
@@ -11826,7 +11817,7 @@ pub const ProvisionedTableWriteSource = struct {
             table_name,
             fence,
             admission_deadline_ns,
-        ) catch |err| return catalogAdmissionFailure(phase == .begin, err);
+        ) catch |err| return table_catalog.catalogAdmissionFailure(phase == .begin, err);
         try cancellation.check();
         try fence.admission_cancellation.check();
         return admission;
@@ -24442,7 +24433,7 @@ pub const ProvisionedTableWriteSource = struct {
         if (context.route_fence) |fence| {
             if (context.restore_staging_scope != null or fence.route.group_id != group_id or fence.topology_epoch != topology_epoch) return error.TopologyChanged;
             const deadline = self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io }) orelse self.catalog.budget(null).nowNs() +| std.time.ns_per_s * 5;
-            guarded_admission = self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation) catch |err| return catalogAdmissionFailure(true, err);
+            guarded_admission = self.acquireRoutedWriteAdmission(alloc, table_name, fence, deadline, context.cancellation) catch |err| return table_catalog.catalogAdmissionFailure(true, err);
         }
         // Keep the epoch check and durable begin in the same transition
         // admission window. Otherwise a split can publish after validation
@@ -24462,7 +24453,7 @@ pub const ProvisionedTableWriteSource = struct {
         // The exact route lease already validates this table's epoch. Avoid
         // waiting for an unrelated full administrative projection to catch up.
         if (context.route_fence == null)
-            table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return catalogAdmissionFailure(true, err);
+            table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(true, err);
         try ensurePreDecisionContextActive(context);
         if (context.route_fence) |fence| if (fence.route.execution == .native_local) {
             if (context.external_decision_owner == null) return error.InvalidExternalDecisionOwner;
@@ -28240,7 +28231,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 const decision = transaction.resolve;
                 return local_source.txnResolveGroupLocalWithCancellation(alloc, group_id, table_name, decision.txn_id, decision.status, decision.commit_version, topology_epoch, req.sync_level, context.cancellation);
             };
-            if (topology_epoch != 0) table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return catalogAdmissionFailure(is_begin, err);
+            if (topology_epoch != 0) table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
             return try local_source.batchGroupLocal(alloc, group_id, table_name, req);
         }
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
@@ -28256,12 +28247,12 @@ pub const HostedProvisionedTableWriteSource = struct {
         if ((req.range_guards.len != 0 or dag_prepare) and context.route_fence == null) return error.CatalogRouteFenceRequired;
         if (context.route_fence) |fence| {
             if (fence.route.group_id != group_id or fence.topology_epoch != topology_epoch) return error.TopologyChanged;
-            table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io })) catch |err| return catalogAdmissionFailure(is_begin, err);
+            table_catalog.validateCatalogRouteFenceUntil(alloc, self.catalog, table_name, fence, self.catalog.deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io })) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
         }
         if (topology_epoch != 0 and context.route_fence == null) {
             if (req.transaction != null and req.transaction.? == .resolve) {
                 _ = try table_catalog.localDecisionRoute(alloc, self.catalog, table_name, topology_epoch, group_id, context.cancellation);
-            } else table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return catalogAdmissionFailure(is_begin, err);
+            } else table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch) catch |err| return table_catalog.catalogAdmissionFailure(is_begin, err);
         }
         if (!try batchUsesDurableTransactionContract(alloc, cached.db, req))
             try validateTableBatchAgainstSchemaJson(alloc, cached.db, cached.schema_json, req.writes, req.deletes, req.transforms);
@@ -46742,9 +46733,9 @@ fn implementationTests() type {
             try std.testing.expectError(error.TopologyChanged, writes.txnPrepareGroupLocal(alloc, 7, "docs", @splat(1), 2, .{
                 .writes = &.{.{ .key = "k", .value = "{}" }},
             }));
-            try std.testing.expect(catalogAdmissionFailure(false, error.TopologyChanged) == error.TopologyChanged);
-            try std.testing.expect(catalogAdmissionFailure(true, error.RaftBatchWriteOutcomeUnknown) == error.RaftBatchWriteOutcomeUnknown);
-            try std.testing.expect(catalogAdmissionFailure(true, error.Canceled) == error.Canceled);
+            try std.testing.expect(table_catalog.catalogAdmissionFailure(false, error.TopologyChanged) == error.TopologyChanged);
+            try std.testing.expect(table_catalog.catalogAdmissionFailure(true, error.RaftBatchWriteOutcomeUnknown) == error.RaftBatchWriteOutcomeUnknown);
+            try std.testing.expect(table_catalog.catalogAdmissionFailure(true, error.Canceled) == error.Canceled);
         }
 
         test "bound source admission survives receipt eviction and restart without repeating transforms" {

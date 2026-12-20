@@ -8119,7 +8119,7 @@ pub const DataServer = struct {
                 var budget = source.catalog.budget(null);
                 budget.deadline_ns = budget.nowNs() +| (deadline_ns -| self.dataRaftMonotonicNs());
                 budget.cancellation = route.visibility_cancellation;
-                try antfly.public_api.table_catalog.validateRaftDecision(source.catalog, table_name, fence, budget);
+                try antfly.public_api.table_catalog.validateRaftBegin(source.catalog, table_name, fence, txn.begin.topology_epoch, budget);
             }
             if (route.expired_coordinator) |expected| {
                 if (route.allow_remote_forward or route.required_local_term != sample.before.term or
@@ -23214,7 +23214,7 @@ pub const DataServer = struct {
                     .publish_completion => {},
                     .begin, .prepare, .resolve, .acknowledge, .acknowledge_many, .cleanup => {
                         const remaining = deadline_ns -| self.dataRaftMonotonicNs();
-                        const fence = try self.statementGroupFence(alloc, table_name, group_id, platform_time.monotonicNs() +| remaining);
+                        const fence = self.statementGroupFence(alloc, table_name, group_id, platform_time.monotonicNs() +| remaining) catch |err| return antfly.public_api.table_catalog.catalogAdmissionFailure(req.transaction.? == .begin, err);
                         if (fence.statement_timeline != null) route.write_route_fence = fence;
                         try ensureDataRaftBatchRouteActive(route);
                     },

@@ -2157,6 +2157,24 @@ pub fn validateRaftDecision(source: CatalogSource, table_name: []const u8, fence
     try budget.checkpoint();
 }
 
+/// Only call at the catalog check before admitting a BEGIN. A stale owner
+/// cannot accept that route. GroupLeaderUnavailable carries the existing local
+/// and RPC proof that no proposal was sent. Never classify an apply failure,
+/// PREPARE or RESOLVE this way, even if it reports the same topology error.
+pub fn catalogAdmissionFailure(is_begin: bool, err: anyerror) anyerror {
+    if (is_begin and err == error.TopologyChanged) return error.GroupLeaderUnavailable;
+    return err;
+}
+
+/// The data owner samples the prefix before checking the catalog again.
+/// This is still pre-dispatch. Once proposal starts the same errors cannot
+/// certify that a fresh transaction left no state.
+pub fn validateRaftBegin(source: CatalogSource, table_name: []const u8, fence: metadata_api.CatalogRouteFence, epoch: u64, budget: RoutingBudget) !void {
+    try budget.checkpoint();
+    if (epoch != fence.topology_epoch) return error.GroupLeaderUnavailable;
+    validateRaftDecision(source, table_name, fence, budget) catch |err| return catalogAdmissionFailure(true, err);
+}
+
 pub fn localDecisionRoute(alloc: std.mem.Allocator, source: CatalogSource, table_name: []const u8, epoch: u64, group: u64, cancellation: @import("antfly_cancellation").CancellationToken) !metadata_api.CatalogRouteFence {
     const catalog = decisionCatalog(source);
     var budget = catalog.budget(null);
@@ -4556,6 +4574,9 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), probe.accepted);
             // The stale route can be retried for a fresh BEGIN. Ordinary
             // mutations must retain the original topology error.
+            try std.testing.expectError(error.TopologyChanged, validateRaftDecision(source, "rows", fence, source.budget(null)));
+            try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch, source.budget(null)));
+            try std.testing.expectError(error.GroupLeaderUnavailable, validateRaftBegin(source, "rows", fence, epoch +% 1, source.budget(null)));
             try std.testing.expectError(error.GroupLeaderUnavailable, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .begin));
             try std.testing.expectError(error.TopologyChanged, owner.acquireProposalAdmission(std.testing.allocator, "rows", fence, std.math.maxInt(u64), .none, .ordinary));
             // The kernel owner validates under its writer lease. The changed
