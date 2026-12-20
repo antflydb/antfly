@@ -957,3 +957,41 @@ def test_streamed_afb_reopens_named_indexes_after_large_keys(require_native, tmp
             assert patients.lookup(document_id) == {"note": marker}
             ranked = patients.search({"full_text_search": {"query": marker}})
             assert ranked["responses"][0]["hits"]["hits"][0]["_id"] == document_id
+
+
+@pytest.mark.parametrize("cipher", ["aes256-gcm", "xchacha20-poly1305"])
+def test_encrypted_restore_full_batches_and_small_tail(require_native, tmp_path, monkeypatch, cipher):
+    monkeypatch.setenv("ANTFLY_BACKUP_WRITE_CIPHER", cipher)
+    monkeypatch.setenv("ANTFLY_LITE_WRITE_CIPHER", cipher)
+    source = tmp_path / "source.aflite"
+    archive = tmp_path / "archive.afe"
+    target = tmp_path / "recovered.aflite"
+    transfer = write_ring(tmp_path / "transfer.keys")
+    reader = write_ring(tmp_path / "reader.keys")
+    marker = secrets.token_hex(32)
+    # Multiple full staging batches assembled from small records, a single
+    # external value, and a short tail using ordinary logical redo.
+    rows = {f"a{i:04}": {"value": marker * 32, "ordinal": i} for i in range(1100)}
+    rows["b"] = {"value": marker * 18000}
+    rows["c"] = {"value": "tail"}
+    with af.create(source) as db:
+        db.delete_index("full_text_index_v0")
+        db.batch_json({"inserts": rows})
+        db.backup_to_file(archive, keyring=transfer)
+    source.unlink()
+    with af.create(target, file_keyring=reader) as db:
+        db.import_encrypted_file(archive, keyring=transfer)
+    archive.unlink()
+    transfer.unlink()
+    assert marker.encode() not in target.read_bytes()
+    with af.open(target, file_keyring=reader) as db:
+        assert db.check()["valid"]
+        for key, value in rows.items():
+            assert db.lookup(key) == value
+        updates = {key: {"value": "changed"} for key in ("a0000", "b", "c")}
+        db.batch_json({"inserts": updates})
+    with af.open_readonly(target, file_keyring=reader) as db:
+        assert db.check()["valid"]
+        for key, value in updates.items():
+            assert db.lookup(key) == value
+        assert db.lookup("a1099") == rows["a1099"]

@@ -3192,6 +3192,7 @@ pub const CreateOptions = struct {
 };
 
 const MutationRequest = struct {
+    large_restore: bool = false,
     context: *anyopaque,
     apply: *const fn (*anyopaque, *native.NativeFile) anyerror!void,
     complete: ?Store.MutationPlan.Completion = null,
@@ -6259,6 +6260,7 @@ pub const Store = struct {
     /// for the fsync its mutation shares with whichever other group members
     /// are staged by the time its group's turn to apply comes up.
     pub const MutationPlan = struct {
+        large_restore: bool = false,
         context: *anyopaque,
         apply: *const fn (*anyopaque, *native.NativeFile) anyerror!void,
         /// The queue leader calls this once in enqueue order before waking
@@ -6480,6 +6482,7 @@ pub const Store = struct {
             .durable = !ride_along and plan.durable,
             .index_only = plan.index_only,
             .artifact_lease = plan.artifact_lease,
+            .large_restore = plan.large_restore,
             .scope_delete_prefix = plan.scope_delete_prefix,
             .scope_delete_exact_key = plan.scope_delete_exact_key,
             .scope_delete_only = plan.scope_delete_only,
@@ -7700,6 +7703,15 @@ pub const Store = struct {
             };
             try self.file.beginTransaction();
         }
+        // The private importer already bounds its batches. Building a
+        // second page overlay for a full batch can force an immediate
+        // redo fold. Use the existing physical transaction path for this
+        // single request only, including its flush and any rollback.
+        const physical_restore = head.large_restore and head.next == null and !head.ride_along;
+        if (physical_restore) self.file.physical_restore_batch = true;
+        defer if (physical_restore) {
+            self.file.physical_restore_batch = false;
+        };
         errdefer self.file.abortTransaction();
         var current: ?*MutationRequest = head;
         // Detached writers release their kernel lease after this group. The
@@ -8190,6 +8202,7 @@ pub const Store = struct {
         var txn = try self.beginBatch();
         txn.ride_along = options.durability == .ride_along;
         txn.borrowed_input = options.borrowed_input;
+        txn.unpublished_restore = options.unpublished_restore;
         return txn;
     }
 
@@ -8197,6 +8210,7 @@ pub const Store = struct {
         var txn = try self.beginBatchYielding();
         txn.ride_along = options.durability == .ride_along;
         txn.borrowed_input = options.borrowed_input;
+        txn.unpublished_restore = options.unpublished_restore;
         return txn;
     }
 
@@ -8398,6 +8412,7 @@ const RuntimeStore = struct {
         var txn = try Txn.openWriteYieldingWithPrefix(self.store, self.prefix);
         txn.ride_along = options.durability == .ride_along;
         txn.borrowed_input = options.borrowed_input;
+        txn.unpublished_restore = options.unpublished_restore;
         return txn;
     }
 
@@ -8508,6 +8523,7 @@ pub const Txn = struct {
     pending_count: usize = 0,
     borrowed_versions: std.ArrayListUnmanaged([]const u8) = .empty,
     borrowed_input: ?[]const u8 = null,
+    unpublished_restore: bool = false,
     // WS4 phase 2: index-catalog-root mutations staged by
     // `putIndexCatalogBatch`, applied in the SAME native transaction as
     // this `Txn`'s own primary-keyspace `pending` writes (see
@@ -9024,6 +9040,7 @@ pub const Txn = struct {
         const plan = Store.MutationPlan{
             .context = context,
             .apply = PrimaryCommitContext.apply,
+            .large_restore = self.unpublished_restore and estimated_bytes >= 1024 * 1024,
             .complete = if (context.queued != null) PrimaryCommitContext.complete else null,
             .estimated_bytes = estimated_bytes,
             .scope_delete_redo_bytes = if (self.index_catalog_delete_prefix != null) PrimaryCommitContext.scopeDeleteRedoBytes else null,
@@ -16248,6 +16265,52 @@ test "lite transaction snapshot cache allocation failures release ownership and 
         if (exhausted) break;
     }
     try std.testing.expect(exhausted);
+}
+
+test "lite pending restore physical writes clear on failure and success" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "restore-physical.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = true, .use_redo_log = true });
+    store.maintenance_start_suppressed = true;
+    defer store.close();
+    const value = try a.alloc(u8, 1024 * 1024);
+    defer a.free(value);
+    @memset(value, 'v');
+    const opts = backend_types.BatchOptions{ .unpublished_restore = true, .borrowed_input = value };
+    const baseline = store.file.test_logical_mutations.load(.monotonic);
+    {
+        var txn = try store.beginBatchWithOptions(opts);
+        errdefer txn.abort();
+        try txn.put("failed", value);
+        store.file.test_page_write_fail_after = 1;
+        defer store.file.test_page_write_fail_after = null;
+        try std.testing.expectError(error.TestPageWriteFailure, txn.commit());
+        txn.abort();
+    }
+    try std.testing.expect(!store.file.physical_restore_batch);
+    {
+        var txn = try store.beginBatchWithOptions(opts);
+        errdefer txn.abort();
+        try txn.put("large", value);
+        try txn.commit();
+    }
+    try std.testing.expect(!store.file.physical_restore_batch);
+    try std.testing.expectEqual(baseline, store.file.test_logical_mutations.load(.monotonic));
+    {
+        var txn = try store.beginWrite();
+        errdefer txn.abort();
+        try txn.put("ordinary", "ok");
+        try txn.commit();
+    }
+    try std.testing.expect(store.file.test_logical_mutations.load(.monotonic) > baseline);
+    var read = try store.beginRead();
+    defer read.abort();
+    try std.testing.expectError(error.NotFound, read.get("failed"));
+    try std.testing.expectEqualSlices(u8, value, try read.get("large"));
+    try std.testing.expectEqualStrings("ok", try read.get("ordinary"));
 }
 
 test "lite pending restore borrows only the admitted input through durable completion" {

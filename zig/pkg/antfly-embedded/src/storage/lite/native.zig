@@ -7523,6 +7523,9 @@ pub const NativeFile = struct {
     header: Header,
     header_fingerprint_cache: HeaderFingerprintCache = .{},
     transaction_header: ?Header = null,
+    /// Held by the writer coordinator only for an isolated, unpublished
+    /// primary restore batch. Keep normal page encryption and publication.
+    physical_restore_batch: bool = false,
     /// Debug-only overlap backstop: an atomic count of how many
     /// `beginTransaction` calls on this instance are currently open
     /// (incremented in `debugEnterCommitSpan`, decremented in
@@ -22623,6 +22626,11 @@ pub const NativeFile = struct {
         return self.transaction_header != null and !self.flushing_transaction;
     }
 
+    // Page allocation and flushing must make the same diversion decision.
+    fn divertTransactionWrites(self: *const NativeFile) bool {
+        return !self.physical_restore_batch and self.redo != null and !self.redo.?.checkpointing and !self.redo.?.overLargeTransactionThreshold();
+    }
+
     fn transactionWrites(self: *NativeFile) !*TransactionWrites {
         if (self.transaction_writes) |writes| return writes;
         const writes = try self.allocator.create(TransactionWrites);
@@ -22655,7 +22663,7 @@ pub const NativeFile = struct {
         // `pending` are stable until this same batch's own eventual flush
         // (nothing else appends to either in between), so the threshold
         // check reads the same bytes either place evaluates it.
-        const diverting = self.redo != null and !self.redo.?.checkpointing and !self.redo.?.overLargeTransactionThreshold();
+        const diverting = self.divertTransactionWrites();
         writes.* = .{
             .pages = if (diverting) try self.pageAllocatorForDivertingCommit(checkpoint) else try self.pageAllocatorFromFreeMap(checkpoint),
             .value_arena = std.heap.ArenaAllocator.init(self.allocator),
@@ -23139,7 +23147,7 @@ pub const NativeFile = struct {
         // `transactionWrites`'s own copy of this condition exactly for
         // this same batch (see that call site's comment for why the
         // inputs are stable between the two).
-        const diverting = self.redo != null and !self.redo.?.checkpointing and !self.redo.?.overLargeTransactionThreshold();
+        const diverting = self.divertTransactionWrites();
         var diverted_anything = false;
         // §9.7a: the `commit_sequence` this transaction will publish as,
         // known deterministically now, mirroring `commitTransactionWithDurability`'s

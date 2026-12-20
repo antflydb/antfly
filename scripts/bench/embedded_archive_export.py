@@ -104,6 +104,8 @@ def verify(root, directory, encrypted, rows, size):
         for i in range(rows):
             if db.lookup(str(i)) != document(i, size):
                 raise ValueError(f"recovered row {i} differs")
+        if not db.check()["valid"]:
+            raise ValueError("recovered Lite file failed integrity checks")
 
 
 def check_archive(path, mode, expected):
@@ -134,6 +136,9 @@ def compare(root, rows, size, rounds):
                 export = isolated(measure, root, archive, mode, "export")
                 expected = check_archive(archive, mode, expected)
                 restore = isolated(measure, root, archive, mode, "restore")
+                restore["destination_bytes"] = (
+                    (directory / "restored.aflite").stat().st_size
+                )
                 length = archive.stat().st_size
                 archive.unlink()
                 isolated(verify, root, directory, mode in VERSIONS, rows, size)

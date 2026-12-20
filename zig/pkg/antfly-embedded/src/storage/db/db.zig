@@ -52809,6 +52809,7 @@ pub const DB = struct {
         // Keep every derived write on the normal DocStore capture path.
         const last = entries[entries.len - 1].value;
         try store.putBatchWithReplayWithOptions(null, entries, &.{}, null, .{
+            .unpublished_restore = true,
             .borrowed_input = if (last.len >= 1024 * 1024) last else null,
         });
     }

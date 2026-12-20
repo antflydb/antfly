@@ -46,6 +46,7 @@ def test_native_round_trip(tmp_path):
     assert [s["mode"] for s in report["samples"]] == [*MODES, *reversed(MODES)]
     assert len(report["afb_sha256"]) == 64
     for mode in MODES:
+        assert report["medians"][mode]["restore"]["destination_bytes"] > 0
         for operation in ("export", "restore"):
             metrics = report["medians"][mode][operation]
             assert metrics["peak_rss_bytes"] > 0

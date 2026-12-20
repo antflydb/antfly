@@ -152,6 +152,9 @@ pub const CommitProgress = struct {
 pub threadlocal var commit_progress: ?*CommitProgress = null;
 
 pub const BatchOptions = struct {
+    /// A synchronous primary batch in a private restore generation. Backends
+    /// may use physical writes without changing the commit durability policy.
+    unpublished_restore: bool = false,
     /// Optional exact input slice a backend may borrow instead of copying.
     /// The caller keeps it immutable until abort or durable completion
     /// (including the wait on a staged commit). Derived writes remain owned.
