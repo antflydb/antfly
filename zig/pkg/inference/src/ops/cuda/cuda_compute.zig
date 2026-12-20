@@ -21198,6 +21198,29 @@ pub fn resetRmsQ8RingPhase(self: *CudaCompute) void {
     self.rms_q8_ring_next = 0;
 }
 
+test "resetting the RMS q8_1 ring phase gives two steps the same slot sequence" {
+    var self = metadataOnlyTestCompute();
+
+    // A step whose RMS-norm call count is not a multiple of the ring's size
+    // (here 1, like a model with one q8_1-mirrored norm per layer and an odd
+    // layer count) leaves the ring's cursor at a different slot than where
+    // the step started.
+    self.rms_q8_ring_next = 0;
+    self.rms_q8_ring_next = (self.rms_q8_ring_next + 1) % rms_q8_ring_slots;
+    try std.testing.expectEqual(@as(usize, 1), self.rms_q8_ring_next);
+
+    // Without a reset, the next step would start one slot further around
+    // than the step before it, and so on for every following step: the
+    // ring's phase never repeats.
+    resetRmsQ8RingPhase(&self);
+    try std.testing.expectEqual(@as(usize, 0), self.rms_q8_ring_next);
+
+    // A second step that also resets before capturing reaches the exact
+    // same slot after the same number of calls as the first step did.
+    self.rms_q8_ring_next = (self.rms_q8_ring_next + 1) % rms_q8_ring_slots;
+    try std.testing.expectEqual(@as(usize, 1), self.rms_q8_ring_next);
+}
+
 /// The ring slot a tensor's mirror occupies, while no later producer has
 /// overwritten it.
 fn rmsQ8RingCurrent(self: *const CudaCompute, tensor: *const CudaTensor) bool {
