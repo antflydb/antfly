@@ -130,9 +130,17 @@ const Read = struct {
             return error.SessionLeaseLost;
         }
         const quorum = try self.fetch(a, .{ .selection = selection });
-        errdefer quorum.deinit();
-        if (quorum.value.cut.epoch != self.cut.epoch) return error.SessionLeaseLost;
-        return quorum;
+        if (quorum.value.cut.epoch == self.cut.epoch) return quorum;
+        defer quorum.deinit();
+        if (quorum.value.cut.epoch < self.cut.epoch) return error.SessionLeaseLost;
+
+        // The quorum read can catch up past our cut. Its newer bytes are
+        // unusable, but a continuation can now prove an unchanged point
+        // against the original cut. The server rejects wider scans.
+        const proven = try self.fetch(a, .{ .cut = self.cut, .selection = selection });
+        errdefer proven.deinit();
+        if (proven.value.cut.epoch != self.cut.epoch) return error.SessionLeaseLost;
+        return proven;
     }
 
     fn fetch(self: *const Read, a: A, input: wire.Read) !std.json.Parsed(wire.ReadResult) {
@@ -385,6 +393,11 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         try edit.put("another-session", "first");
         try edit.commit();
     }
+    fixture.lag_once = true;
+    try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
+    fixture.lag_once = true;
+    try std.testing.expectError(error.SessionLeaseLost, current.get("another-session"));
+    try std.testing.expectEqual(@as(usize, 3), fixture.quorum_gets);
     try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
     try std.testing.expectError(error.NotFound, current.get("still-missing"));
     try std.testing.expectError(error.SessionLeaseLost, current.get("another-session"));
@@ -418,11 +431,6 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
     try std.testing.expect(fixture.competitor == null);
     try std.testing.expectEqual(proposals + 2, fixture.proposals);
-    // The quorum advanced while the first projection was behind. Never
-    // splice the newer result into a transaction pinned to an older epoch.
-    fixture.lag_once = true;
-    try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
-    try std.testing.expectEqual(@as(usize, 2), fixture.quorum_gets);
     var before_delete = try second.store.beginRead();
     defer before_delete.abort();
     for (0..17) |i| {
@@ -436,4 +444,9 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         if (i == 15) try std.testing.expectEqualStrings("\x00\x80\xff", try before_delete.get("receipt"));
     }
     try std.testing.expectError(error.SessionLeaseLost, before_delete.get("receipt"));
+    // A lagging projection cannot use the newer quorum bytes when the
+    // proof history for the original cut has already expired.
+    fixture.lag_once = true;
+    try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
+    try std.testing.expectEqual(@as(usize, 4), fixture.quorum_gets);
 }
