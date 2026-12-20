@@ -11445,7 +11445,10 @@ pub const MetadataHttpService = struct {
     // it has left the voter set. Its receipt cannot complete recovery.
     fn statementVoter(member: raft_reconciler.PlacementIntent, group: u64) bool {
         const node = member.record.local_node_id;
-        return member.record.group_id == group and member.serving_state == .serving and
+        // A replicated route may use a QuePaxa checkpoint. Its prefix
+        // cannot authenticate a Raft owner term for timeline activation.
+        return member.record.bootstrap_mode != .quepaxa_genesis and
+            member.record.group_id == group and member.serving_state == .serving and
             std.mem.indexOfScalar(u64, member.peer_node_ids, node) != null and
             std.mem.indexOfScalar(u64, member.learner_node_ids, node) == null;
     }
@@ -23880,6 +23883,10 @@ test "statement recovery skips a departing serving replica before successor deli
     member.peer_node_ids = &.{ 1, 2, 3 };
     try std.testing.expect(MetadataHttpService.statementVoter(member, 100));
     try std.testing.expect(!MetadataHttpService.statementVoter(member, 101));
+    const raft_mode = member.record.bootstrap_mode;
+    member.record.bootstrap_mode = .quepaxa_genesis;
+    try std.testing.expect(!MetadataHttpService.statementVoter(member, 100));
+    member.record.bootstrap_mode = raft_mode;
     member.learner_node_ids = &.{1};
     try std.testing.expect(!MetadataHttpService.statementVoter(member, 100));
 }

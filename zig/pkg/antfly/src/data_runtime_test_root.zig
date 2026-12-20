@@ -355,7 +355,7 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
         var projection = try host.DataApplyStore.init(a, .{ .root_dir = root, .native_source_delegate = true, .context = bound.context.handle });
         defer projection.deinit();
         apply.topology_apply_store = &projection;
-        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = host.dataApplySnapshotBuilder(&projection), .delegate = apply.stateMachine() };
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = host.dataApplySnapshotBuilder(&projection), .delegate = apply.quepaxaStateMachine() };
         var results = runtime.RaftTableApplyStateMachine.QuePaxaResults{ .table = &apply };
         defer results.deinit();
         var sink = try sm.QuePaxaCheckpointedApply.openWithResults(std.testing.io, dir.dir, &log, machine.stateMachine(), if (pass == 0) .create else .recover, results.observer());
@@ -395,6 +395,17 @@ test "QuePaxa orders scoped restore controls through a linked owner" {
 }
 
 test "QuePaxa routed rows survive a linked owner restart" {
+    // This fixture invokes the linked native storage path directly while
+    // another peer is inside checkpoint apply. Use the same stack budget
+    // as the background publisher below, independent of the shell limit.
+    var executor = std.Io.Threaded.init(std.testing.allocator, .{ .stack_size = 32 * 1024 * 1024 });
+    defer executor.deinit();
+    const io = executor.io();
+    var fixture = try io.concurrent(runQuePaxaRoutedRestart, .{});
+    try fixture.await(io);
+}
+
+fn runQuePaxaRoutedRestart() !void {
     const app = @import("data/runtime_root.zig");
     const mounted = @import("data/quepaxa_table.zig");
     const host = @import("raft/managed_host.zig");
@@ -589,10 +600,38 @@ test "QuePaxa routed rows survive a linked owner restart" {
         defer projection.deinit();
         apply.topology_apply_store = &projection;
         projection.native_snapshot_delegate = apply.nativeSnapshotDelegate();
-        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = host.dataApplySnapshotBuilder(&projection), .delegate = apply.stateMachine() };
+        var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = host.dataApplySnapshotBuilder(&projection), .delegate = apply.quepaxaStateMachine() };
         var results = runtime.RaftTableApplyStateMachine.QuePaxaResults{ .table = &apply };
         defer results.deinit();
-        var sink = try sm.QuePaxaCheckpointedApply.openWithResults(std.testing.io, dir.dir, &log, machine.stateMachine(), if (pass == 0) .create else .recover, results.observer());
+        try std.testing.expect(machine.delegate.?.vtable.apply_progress == null);
+        const ApplyGate = struct {
+            const engine = @import("raft_engine");
+            delegate: sm.QuePaxaCheckpointedApply.Observer,
+            armed: std.atomic.Value(bool) = .init(false),
+            entered: std.Io.Event = .unset,
+            release: std.Io.Event = .unset,
+            index: u64 = 0,
+
+            fn observer(self: *@This()) sm.QuePaxaCheckpointedApply.Observer {
+                var wrapped = self.delegate;
+                wrapped.ptr = self;
+                wrapped.apply = observe;
+                return wrapped;
+            }
+
+            fn observe(ptr: *anyopaque, composite: engine.runtime.storage_iface.StateMachine, group: u64, entry: engine.core.Entry) anyerror!sm.QuePaxaCheckpointedApply.Observation {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                if (self.armed.swap(false, .acq_rel)) {
+                    self.index = entry.index;
+                    self.entered.set(std.testing.io);
+                    // Bound the stall even if a shared lock blocks the sibling.
+                    try self.release.waitTimeout(std.testing.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(20) } });
+                }
+                return self.delegate.apply(self.delegate.ptr, composite, group, entry);
+            }
+        };
+        var gate = ApplyGate{ .delegate = results.observer() };
+        var sink = try sm.QuePaxaCheckpointedApply.openWithResults(std.testing.io, dir.dir, &log, machine.stateMachine(), if (pass == 0) .create else .recover, gate.observer());
         defer sink.deinit();
         var mount = mounted.Mount(Peer, sm.QuePaxaCheckpointedApply){ .binding = binding, .peer = &peer, .sink = &sink, .apply = &apply };
         var table_host = mounted.TableHost{ .alloc = a, .io = std.testing.io, .node = cfg.node, .metadata_group = binding.metadata_group, .metadata_incarnation = binding.metadata_incarnation };
@@ -1047,9 +1086,43 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 try std.testing.expectEqual(@as(u16, 409), wrong_scope.status);
                 try std.testing.expectEqual(before, log.committed);
 
-                var first = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = increment });
+                // Park the real increment after decision but before application.
+                // Its peer mutex must not serialize the other shard's write or read.
+                const io = std.testing.io;
+                const request = app.raft.transport.HttpRequest{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = increment, .timeout_ms = 30_000 };
+                gate.armed.store(true, .release);
+                var writing = try io.concurrent(execute, .{ a, &api, request });
+                var joined = false;
+                defer if (!joined) {
+                    gate.release.set(io);
+                    if (writing.await(io)) |response| {
+                        var abandoned = response;
+                        abandoned.deinit(a);
+                    } else |_| {}
+                };
+                try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+                const parked = std.Io.Clock.now(.awake, io);
+                try std.testing.expectEqual(before + 1, gate.index);
+                var routes = (try app.public_api.table_catalog.authoritativeTableRoutingSnapshot(a, catalog, "docs", null)) orelse return error.TableNotFound;
+                defer routes.deinit(a);
+                const sibling_fence = routes.fenceForRoute(routes.resolveRouteForKey("zulu").?);
+                try std.testing.expectEqual(second_cfg.group, sibling_fence.route.group_id);
+                try table_host.batcher().batchGroupRoutedWithCancellation(a, sibling_fence, "docs", .{
+                    .writes = &.{.{ .key = "zulu", .value = "{\"count\":22}" }},
+                    .sync_level = .write,
+                    .source_producer = .ordinary,
+                }, .none);
+                try table_host.readSafetyBarrier().waitReadSafe(second_cfg.group, "during-sibling-apply");
+                try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
+                const elapsed = parked.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds();
+                try std.testing.expect(elapsed < 10_000);
+                try io.sleep(.fromMilliseconds(@intCast(10_000 - elapsed)), .awake);
+                gate.release.set(io);
+                joined = true;
+                var first = try writing.await(io);
                 defer first.deinit(a);
                 try std.testing.expectEqual(@as(u16, 201), first.status);
+                try std.testing.expectEqual(before + 1, try sink.appliedIndex(cfg.group));
             }
             const after = before + if (pass == 0) @as(u64, 1) else 0;
             var replay = try execute(a, &api, .{ .method = .POST, .uri = "/tables/docs/batch", .content_type = "application/json", .headers = headers, .body = increment });
@@ -1072,6 +1145,9 @@ test "QuePaxa routed rows survive a linked owner restart" {
         const right_fence = routing.fenceForRoute(routing.resolveRouteForKey("zulu").?);
         try std.testing.expectEqual(second_cfg.group, right_fence.route.group_id);
         try std.testing.expectError(error.TopologyChanged, table_host.batcher().batchGroupRoutedWithCancellation(a, right_fence, "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
+        var activated = right_fence;
+        activated.statement_timeline = try app.metadata.table_manager.TableRecord.StatementTimeline.derive(binding.metadata_incarnation, binding.table_id, 1);
+        try std.testing.expectError(error.TopologyChanged, table_host.batcher().batchGroupRoutedWithCancellation(a, activated, "docs", .{ .deletes = &.{"zulu"}, .source_producer = .ordinary }, .none));
         fixture.stale_catalog_incarnation.store(true, .release);
         try std.testing.expectError(error.TopologyChanged, mount.batcher().batchGroupRoutedWithCancellation(a, routing.fenceForRoute(routing.resolveRouteForKey("abc").?), "docs", .{ .deletes = &.{"abc"}, .source_producer = .ordinary }, .none));
         fixture.stale_catalog_incarnation.store(false, .release);
@@ -1141,7 +1217,7 @@ test "QuePaxa routed rows survive a linked owner restart" {
             var sibling = try client.fetchGroupBatchWithForwarding(address, second_cfg.group, "docs", body, 3000, hop, null, encoded_right);
             defer sibling.deinit(a);
             try std.testing.expectEqual(@as(u16, 201), sibling.status);
-            try std.testing.expectEqual(@as(u64, 2), try second_replica.appliedIndex());
+            try std.testing.expectEqual(@as(u64, 3), try second_replica.appliedIndex());
             try std.testing.expectEqual(@as(u64, 3), log.committed);
             // Hold a signed peer request inside this mount after its local
             // read completes. The group stays reserved throughout both drains.
@@ -1238,11 +1314,11 @@ test "QuePaxa routed rows survive a linked owner restart" {
         defer sibling_row.deinit(a);
         try std.testing.expectEqual(@as(u16, 200), sibling_row.status);
         try std.testing.expectEqualStrings(if (pass == 0) "{\"count\":23}" else "{\"count\":24}", sibling_row.body);
-        try std.testing.expectEqual(@as(u64, if (pass == 0) 2 else 4), try second_replica.appliedIndex());
+        try std.testing.expectEqual(@as(u64, if (pass == 0) 3 else 5), try second_replica.appliedIndex());
         if (pass == 0) {
             try std.testing.expectError(error.ShardWorkChanged, second_replica.mount.acquireWork(.none));
             const token = try second_replica.mount.claimWork(0, .none);
-            try std.testing.expectEqual(@as(u64, 3), token.generation);
+            try std.testing.expectEqual(@as(u64, 4), token.generation);
             try std.testing.expectEqualDeep(token, try second_replica.mount.claimWork(0, .none));
             // Stop between the raw projection and native application. The
             // cold host must accept the one exact pending projection and
@@ -1252,17 +1328,17 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 .sync_level = .propose,
                 .source_producer = .ordinary,
             }, .none);
-            const decided = (try second_replica.log.next(a, 3)) orelse return error.MissingDecision;
+            const decided = (try second_replica.log.next(a, 4)) orelse return error.MissingDecision;
             defer decided.content.deinit(a);
             const entry = @import("quepaxa/apply.zig").committedEntry(decided);
             const payload = try sm.encodeCommittedEntries(a, &.{entry});
             defer a.free(payload);
             try projection.applyBatch(second_cfg.group, entry.index, payload);
-            try std.testing.expectEqual(@as(u64, 3), try second_replica.appliedIndex());
+            try std.testing.expectEqual(@as(u64, 4), try second_replica.appliedIndex());
         } else {
             try second_replica.startFollowing();
             const suspended = try second_replica.mount.acquireWork(.none);
-            try std.testing.expectEqual(@as(u64, 3), suspended.generation);
+            try std.testing.expectEqual(@as(u64, 4), suspended.generation);
             const replacement = try second_replica.mount.claimWork(suspended.generation, .none);
             try std.testing.expect(replacement.generation > suspended.generation);
             const publish: app.db.types.BatchRequest = .{
@@ -3644,7 +3720,7 @@ const QuePaxaWorkHandoff = struct {
                 .alloc = a,
                 .applied_sink = app.raft.state_machine.noopAppliedIndexSink(),
                 .snapshot_builder = @import("raft/managed_host.zig").dataApplySnapshotBuilderWithHistory(&projection, .retain),
-                .delegate = target.machine.stateMachine(),
+                .delegate = target.machine.quepaxaStateMachine(),
             };
             var checkpoint = try genesis.openApplication(&log, machine.stateMachine(), results.observer());
             defer checkpoint.deinit();

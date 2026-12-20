@@ -32,6 +32,8 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
         failure: std.atomic.Value(u16) = .init(0),
         scheduler: ?*Scheduler = null,
         polls: [voter_count]Poll = undefined,
+        // Protected by Scheduler.mutex, including while unregister drains.
+        running_polls: usize = 0,
 
         const Poll = struct {
             node: std.DoublyLinkedList.Node = .{},
@@ -50,9 +52,14 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
             changed: std.Io.Condition = .init,
             drained: std.Io.Condition = .init,
             queue: std.DoublyLinkedList = .{},
+            per_shard_limit: usize = 1,
 
             pub fn start(self: *Scheduler, worker_count: usize) !void {
                 std.debug.assert(worker_count != 0);
+                // Every voter poll can wait for the same checkpoint mutex.
+                // Reserve capacity for siblings while allowing parallel voter
+                // lookups on larger executors.
+                self.per_shard_limit = @max(1, worker_count / 2);
                 errdefer self.stop();
                 for (0..worker_count) |_| try self.workers.concurrent(self.io, run, .{self});
             }
@@ -97,7 +104,9 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                     var next = self.queue.first;
                     while (next) |node| : (next = node.next) {
                         const poll: *Poll = @alignCast(@fieldParentPtr("node", node));
+                        if (poll.follower.running_polls >= self.per_shard_limit) continue;
                         if (poll.ready_at <= now) {
+                            poll.follower.running_polls += 1;
                             self.queue.remove(node);
                             poll.state = .running;
                             return poll;
@@ -118,13 +127,16 @@ pub fn Follower(comptime Peer: type, comptime Sink: type) type {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
                 const follower = poll.follower;
+                follower.running_polls -= 1;
+                // A queued voter may become eligible even if the completed
+                // poll sealed or failed and will never be requeued.
+                defer self.changed.signal(self.io);
                 if (result) |status| {
                     if (status != .sealed and follower.scheduler != null) {
                         const delay = if (status == .more) 0 else follower.idle_ms;
                         poll.ready_at = std.Io.Clock.now(.awake, self.io).nanoseconds + @as(i96, delay) * std.time.ns_per_ms;
                         poll.state = .queued;
                         self.queue.append(&poll.node);
-                        self.changed.signal(self.io);
                         return;
                     }
                 }
@@ -240,4 +252,43 @@ test "QuePaxa scheduled followers share bounded executor capacity across shards"
         }
         try std.testing.expectEqual(2, calls.load(.acquire));
     };
+}
+
+test "QuePaxa scheduled voters cannot occupy every worker behind a stalled shard" {
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+    };
+    const Peer = struct {
+        pub const Config = struct { endpoints: [3][]const u8 };
+        pub const FollowStatus = enum { idle, more, unavailable, sealed };
+        io: std.Io,
+
+        fn followUntil(self: *@This(), voter: usize, gate: *Gate, _: usize, _: ?*const std.atomic.Value(bool)) !FollowStatus {
+            if (voter == 0) gate.entered.set(self.io);
+            gate.release.waitUncancelable(self.io);
+            return .sealed;
+        }
+    };
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{ .concurrent_limit = .limited(2) });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Scheduled = Follower(Peer, Gate);
+    var scheduler: Scheduled.Scheduler = .{ .io = io };
+    try scheduler.start(2);
+    defer scheduler.stop();
+    var gates: [2]Gate = @splat(.{});
+    var peers: [2]Peer = @splat(.{ .io = io });
+    var followers: [2]Scheduled = undefined;
+    var started: usize = 0;
+    defer {
+        for (&gates) |*gate| gate.release.set(io);
+        for (followers[0..started]) |*follower| follower.stop();
+    }
+    for (&followers, &peers, &gates) |*follower, *peer, *gate| {
+        follower.* = .{ .peer = peer, .sink = gate, .idle_ms = 1, .entry_budget = 1 };
+        try follower.startScheduled(&scheduler);
+        started += 1;
+        try gate.entered.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(2) } });
+    }
 }

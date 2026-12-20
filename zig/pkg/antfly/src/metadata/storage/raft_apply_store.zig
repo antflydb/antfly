@@ -35565,6 +35565,9 @@ pub const RaftApplyStore = struct {
         const key = try placementKeyForGroup(&buf, group, item.group, expected.node);
         const placement = (try self.loadPlacementIntentTxn(txn, key)) orelse return null;
         defer raft_reconciler.freeIntentOwned(self.alloc, placement);
+        // Repeat the driver's eligibility check at durable apply. A
+        // placement can transition protocols after owner discovery.
+        if (placement.record.bootstrap_mode == .quepaxa_genesis) return null;
         if (placement.serving_state != .serving or placement.record.group_id != item.group or
             placement.record.local_node_id != expected.node or placement.store_id != expected.store or
             placement.record.replica_id != expected.replica or placement.record.metadata_version != expected.version or
