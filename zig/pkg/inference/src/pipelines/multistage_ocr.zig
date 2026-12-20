@@ -57,7 +57,11 @@ pub const LayoutRegion = struct {
     }
 };
 
+fn reverseChannels(x: [3]f32) [3]f32 {
+    return .{ x[2], x[1], x[0] };
+}
 pub const PreprocessConfig = struct {
+    bgr: bool = false,
     width: u32,
     height: u32,
     mean: [3]f32 = .{ 0.5, 0.5, 0.5 },
@@ -698,14 +702,18 @@ pub const MultiStageOCRPipeline = struct {
                 img,
                 input_size.width,
                 input_size.height,
-                self.detection_preprocess.mean,
-                self.detection_preprocess.std,
+                if (self.detection_preprocess.bgr) reverseChannels(self.detection_preprocess.mean) else self.detection_preprocess.mean,
+                if (self.detection_preprocess.bgr) reverseChannels(self.detection_preprocess.std) else self.detection_preprocess.std,
                 self.detection_preprocess.rescale_factor,
                 self.detection_preprocess.resample,
             ) catch |err| return preparation.failure(err);
             defer work.free(pixel_values);
             try preparation.trim();
 
+            if (self.detection_preprocess.bgr) {
+                const n = pixel_values.len / 3;
+                for (pixel_values[0..n], pixel_values[2 * n ..]) |*red, *blue| std.mem.swap(f32, red, blue);
+            }
             const input_name = if (self.detector.inputInfo().len > 0) self.detector.inputInfo()[0].name else "pixel_values";
             const shape = [_]i64{
                 1,

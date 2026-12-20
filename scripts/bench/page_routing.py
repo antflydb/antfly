@@ -23,7 +23,7 @@ import math
 import re
 from dataclasses import asdict, dataclass
 
-from .exceptions import InferenceAPIError
+from antfly.exceptions import InferenceAPIError
 
 Box = tuple[int, int, int, int]
 
@@ -50,7 +50,10 @@ LITERAL = {
     "table",
     "aside_text",
 }
-MARK = re.compile(r"^!\[([a-z_]+\+?)\]\((\d{1,4}), *(\d{1,4}), *(\d{1,4}), *(\d{1,4})\)(?=\s|$)", re.M | re.ASCII)
+MARK = re.compile(
+    r"^!\[([a-z_]+\+?)\]\((\d{1,4}), *(\d{1,4}), *(\d{1,4}), *(\d{1,4})\)(?=\s|$)",
+    re.MULTILINE | re.ASCII,
+)
 
 
 @dataclass(frozen=True)
@@ -76,10 +79,18 @@ def parse_grounding(raw, model, frame):
         x, y, u, v = map(int, m.groups()[1:])
         if not (0 <= x < u <= 1000 and 0 <= y < v <= 1000):
             raise ValueError("invalid grounding coordinates")
-        text = raw[m.end() : markers[i + 1].start() if i + 1 < len(markers) else None].strip()
+        text = raw[
+            m.end() : markers[i + 1].start() if i + 1 < len(markers) else None
+        ].strip()
         if not text or "![" in text or label not in LITERAL | VISUAL | {"chart"}:
             raise ValueError("ambiguous grounding")
-        origin = "literal" if label in LITERAL else "chart" if label == "chart" else "description"
+        origin = (
+            "literal"
+            if label in LITERAL
+            else "chart"
+            if label == "chart"
+            else "description"
+        )
         box = (
             left + x * (right - left) // 1000,
             top + y * (bottom - top) // 1000,
@@ -93,11 +104,17 @@ def parse_grounding(raw, model, frame):
 def _url(image):
     out = io.BytesIO()
     image.save(out, format="PNG")
-    return {"url": "data:image/png;base64," + base64.b64encode(out.getvalue()).decode("ascii")}
+    return {
+        "url": "data:image/png;base64,"
+        + base64.b64encode(out.getvalue()).decode("ascii")
+    }
 
 
 def _read(client, model, images, prompt, budget):
-    if not 1 <= len(images) <= 4 or sum(im.width * im.height for im in images) > 8_388_608:
+    if (
+        not 1 <= len(images) <= 4
+        or sum(im.width * im.height for im in images) > 8_388_608
+    ):
         raise ValueError("invalid image batch")
     request = {"model": model, "images": [_url(im) for im in images], "prompt": prompt}
     if budget is not None:
@@ -112,7 +129,9 @@ def _read(client, model, images, prompt, budget):
 def detect(client, model, images):
     """Use a multistage Antfly reader with the recognizer disabled."""
     pages = []
-    for row, image in zip(_read(client, model, images, "detect", None), images, strict=True):
+    for row, image in zip(
+        _read(client, model, images, "detect", None), images, strict=True
+    ):
         if row.get("status", "complete") != "complete" or row["text"].strip():
             raise ValueError("incompatible detector")
         regions = []
@@ -121,9 +140,17 @@ def detect(client, model, images):
                 raise ValueError("invalid detection")
             x, y, u, v = r["bbox"]
             score = r["confidence"]
-            if not (0 <= x < u <= image.width and 0 <= y < v <= image.height and 0 <= score <= 1):
+            if not (
+                0 <= x < u <= image.width
+                and 0 <= y < v <= image.height
+                and 0 <= score <= 1
+            ):
                 raise ValueError("invalid detection bounds")
-            regions.append(Detection((math.floor(x), math.floor(y), math.ceil(u), math.ceil(v)), score))
+            regions.append(
+                Detection(
+                    (math.floor(x), math.floor(y), math.ceil(u), math.ceil(v)), score
+                )
+            )
         pages.append(tuple(regions))
     return pages
 
@@ -140,7 +167,9 @@ class ReaderDetector:
 
 
 def _overlap(a, b):
-    return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    return max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(
+        0, min(a[3], b[3]) - max(a[1], b[1])
+    )
 
 
 def _area(box):
@@ -170,9 +199,18 @@ def _quality(b):
     words = b.text.casefold().split()
     return (
         "\ufffd" not in b.text
-        and not any(words[i] == words[i + 1] == words[i + 2] == words[i + 3] for i in range(len(words) - 3))
-        and (b.origin != "description" or (len(b.text) <= 2048 and b.text.casefold() != "none"))
-        and (not b.text.lower().startswith("<table") or b.text.lower().endswith("</table>"))
+        and not any(
+            words[i] == words[i + 1] == words[i + 2] == words[i + 3]
+            for i in range(len(words) - 3)
+        )
+        and (
+            b.origin != "description"
+            or (len(b.text) <= 2048 and b.text.casefold() != "none")
+        )
+        and (
+            not b.text.lower().startswith("<table")
+            or b.text.lower().endswith("</table>")
+        )
     )
 
 
@@ -195,7 +233,9 @@ class Page:
             "detections": self.detections,
             "issues": list(self.issues),
             "blocks": [asdict(b) for b in self.blocks],
-            "literal": "\n".join(b.text for b in self.blocks if b.origin in ("literal", "native")),
+            "literal": "\n".join(
+                b.text for b in self.blocks if b.origin in ("literal", "native")
+            ),
             "descriptions": [b.text for b in self.blocks if b.origin == "description"],
             "charts": [b.text for b in self.blocks if b.origin == "chart"],
         }
@@ -207,7 +247,11 @@ class Page:
 
         if not re.fullmatch("[a-f0-9]{64}", source_sha256) or page_number < 1:
             raise ValueError("invalid source binding")
-        doc = {**self.document(), "source_sha256": source_sha256, "page_number": page_number}
+        doc = {
+            **self.document(),
+            "source_sha256": source_sha256,
+            "page_number": page_number,
+        }
         key = hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()
         return client.batch(table, inserts={key: doc})
 
@@ -237,16 +281,26 @@ def route_page(
         raise ValueError("invalid page or limits")
     if image.mode == "RGBA" and image.getextrema()[3] != (255, 255):
         raise ValueError("flatten transparency before routing")
-    digest = hashlib.sha256(f"{image.size}:{image.mode}:".encode() + image.tobytes()).hexdigest()
+    digest = hashlib.sha256(
+        f"{image.size}:{image.mode}:".encode() + image.tobytes()
+    ).hexdigest()
     frame = (0, 0, image.width, image.height)
     native = tuple(native)
     for b in native:
         x, y, u, v = b.box
-        if b.origin != "native" or not b.text.strip() or not (0 <= x < u <= image.width and 0 <= y < v <= image.height):
+        if (
+            b.origin != "native"
+            or not b.text.strip()
+            or not (0 <= x < u <= image.width and 0 <= y < v <= image.height)
+        ):
             raise ValueError("expected trusted native evidence in page pixels")
     if not force and native and native_complete:
         return Page(digest, "native", native, (), (), None, 0)
-    if not force and not native and all(pair == (255, 255) for pair in image.getextrema()):
+    if (
+        not force
+        and not native
+        and all(pair == (255, 255) for pair in image.getextrema())
+    ):
         return Page(digest, "blank", (), (), (), None, 0)
     hints = ()
     detector_name = None
@@ -261,7 +315,11 @@ def route_page(
             raise ValueError("too many detections")
         for hint in hints:
             x, y, u, v = hint.box
-            if not (0 <= x < u <= image.width and 0 <= y < v <= image.height and 0 <= hint.confidence <= 1):
+            if not (
+                0 <= x < u <= image.width
+                and 0 <= y < v <= image.height
+                and 0 <= hint.confidence <= 1
+            ):
                 raise ValueError("out of bounds detection")
     calls = []
 
@@ -287,7 +345,15 @@ def route_page(
     if blocks is None and recovery:
         blocks = run(image, recovery, frame)
     if blocks is None:
-        return Page(digest, "full", native, ("incomplete",), tuple(calls), detector_name, len(hints))
+        return Page(
+            digest,
+            "full",
+            native,
+            ("incomplete",),
+            tuple(calls),
+            detector_name,
+            len(hints),
+        )
     issues = []
     # Never overwrite trusted native spans or treat visual prose as transcription.
     if len(native) > 1024:
@@ -314,13 +380,21 @@ def route_page(
             issues.append("region_unresolved")
             break
         x, y, u, v = box
-        crop = (max(0, x - 32), max(0, y - 32), min(image.width, u + 32), min(image.height, v + 32))
+        crop = (
+            max(0, x - 32),
+            max(0, y - 32),
+            min(image.width, u + 32),
+            min(image.height, v + 32),
+        )
         with image.crop(crop) as part:
             recovered = run(part, recovery, crop)
         usable = [
             b
             for b in recovered or []
-            if b.origin == origin and _quality(b) and _overlap(box, b.box) > 0 and not _covered(b.box, native)
+            if b.origin == origin
+            and _quality(b)
+            and _overlap(box, b.box) > 0
+            and not _covered(b.box, native)
         ]
         if not usable:
             issues.append("region_unresolved")
@@ -331,7 +405,8 @@ def route_page(
                         b
                         for b in good
                         if b.origin == origin
-                        and _overlap(b.box, candidate.box) >= 0.5 * min(_area(b.box), _area(candidate.box))
+                        and _overlap(b.box, candidate.box)
+                        >= 0.5 * min(_area(b.box), _area(candidate.box))
                     ),
                     None,
                 )

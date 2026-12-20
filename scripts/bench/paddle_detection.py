@@ -20,7 +20,7 @@ import json
 import statistics
 import time
 
-from antfly.paddle_detection import PaddleDetector
+from paddle_reference import PaddleDetector
 from PIL import Image
 
 

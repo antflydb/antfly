@@ -178,7 +178,9 @@ pub const DocumentSource = struct {
     include_notes: bool = false,
     include_hidden: bool = false,
 };
+pub const Task = enum { read, detect };
 pub const Request = struct {
+    task: Task = .read,
     /// Combining independent work requires a discovered per-item contract.
     require_batch_contract: bool = false,
     /// Base64 or data URI audio (including audio tracks in video containers).
@@ -220,6 +222,7 @@ pub fn itemCompletionRequested(framed: bool, value: ?[]const u8) bool {
 }
 
 pub const EncodedRequest = struct {
+    task: Task = .read,
     /// Combining independent work requires a discovered per-item contract.
     require_batch_contract: bool = false,
     /// Composition may inspect incomplete output; ordinary callers keep strict behavior.
@@ -295,6 +298,56 @@ test "encoded reader validation is execution-mode independent" {
 
 pub const Completion = enum { complete, length, unresolved };
 
+/// Image-space evidence. Structured documents retain their complete report in document_json.
+pub const Region = struct {
+    text: []const u8,
+    bbox: ?[4]f64 = null,
+    coordinate_space: ?[]const u8 = null,
+    confidence: ?f64 = null,
+    label: ?[]const u8 = null,
+    id: ?i64 = null,
+
+    pub fn deinit(self: Region, a: Allocator) void {
+        a.free(self.text);
+        if (self.coordinate_space) |v| a.free(v);
+        if (self.label) |v| a.free(v);
+    }
+    pub fn clone(self: Region, a: Allocator) !Region {
+        var copy = self;
+        copy.text = try a.dupe(u8, self.text);
+        errdefer a.free(copy.text);
+        if (self.coordinate_space) |v| copy.coordinate_space = try a.dupe(u8, v);
+        errdefer if (copy.coordinate_space) |v| a.free(v);
+        if (self.label) |v| copy.label = try a.dupe(u8, v);
+        return copy;
+    }
+};
+
+pub fn freeRegions(a: Allocator, regions: []const Region) void {
+    for (regions) |r| r.deinit(a);
+    a.free(regions);
+}
+
+pub fn cloneRegions(a: Allocator, regions: []const Region) ![]const Region {
+    const copy = try a.alloc(Region, regions.len);
+    var n: usize = 0;
+    errdefer {
+        for (copy[0..n]) |r| r.deinit(a);
+        a.free(copy);
+    }
+    for (regions) |r| {
+        copy[n] = try r.clone(a);
+        n += 1;
+    }
+    return copy;
+}
+
+pub fn regionsBytes(regions: []const Region) usize {
+    var total = regions.len *| @sizeOf(Region);
+    for (regions) |r| total +|= r.text.len +| (if (r.coordinate_space) |v| v.len else 0) +| (if (r.label) |v| v.len else 0);
+    return total;
+}
+
 pub const Result = struct {
     completion: Completion = .complete,
     prompt_tokens: ?usize = null,
@@ -302,7 +355,7 @@ pub const Result = struct {
     document_json: ?[]const u8 = null,
     text: []const u8,
     fields_json: ?[]const u8 = null,
-    regions_json: ?[]const u8 = null,
+    regions: []const Region = &.{},
     item_id: []const u8 = "",
     source_fingerprint: ?[]const u8 = null,
     page_number: ?u32 = null,
@@ -312,7 +365,7 @@ pub fn deinitResult(alloc: Allocator, result: *Result) void {
     alloc.free(@constCast(result.text));
     if (result.document_json) |value| alloc.free(@constCast(value));
     if (result.fields_json) |value| alloc.free(@constCast(value));
-    if (result.regions_json) |value| alloc.free(@constCast(value));
+    freeRegions(alloc, result.regions);
     if (result.item_id.len > 0) alloc.free(@constCast(result.item_id));
     if (result.source_fingerprint) |value| alloc.free(@constCast(value));
     result.* = undefined;
@@ -356,7 +409,7 @@ pub const BatchResult = struct {
             retained_bytes +|= item.text.len +| item.item_id.len +|
                 (if (item.document_json) |value| value.len else 0) +|
                 (if (item.fields_json) |value| value.len else 0) +|
-                (if (item.regions_json) |value| value.len else 0) +|
+                regionsBytes(item.regions) +|
                 (if (item.source_fingerprint) |value| value.len else 0);
         }
         return retained_bytes;
@@ -727,6 +780,7 @@ pub fn measureReaderWire(alloc: Allocator, cfg: Config, request: anytype) !Reade
     const query: inference_api.ReadRequest = .{
         .model = cfg.model orelse "",
         .images = images,
+        .task = if (request.task == .detect) "detect" else null,
         .prompt = request.prompt orelse cfg.prompt,
         .max_tokens = request.max_tokens orelse cfg.max_tokens,
     };
@@ -936,6 +990,7 @@ const AntflyReaderState = struct {
         const body = try encodeReadRequestSized(alloc, inference_api.ReadRequest{
             .model = self.model,
             .images = images,
+            .task = if (req.task == .detect) "detect" else null,
             .prompt = req.prompt orelse self.prompt,
             .max_tokens = req.max_tokens orelse self.max_tokens,
         }, self.json_size_hint);
@@ -1010,6 +1065,7 @@ const AntflyReaderState = struct {
         const metadata = try httpx.json.Json.stringify(alloc, inference_api.ReadRequest{
             .model = self.model,
             .images = images,
+            .task = if (req.task == .detect) "detect" else null,
             .prompt = req.prompt orelse self.prompt,
             .max_tokens = req.max_tokens orelse self.max_tokens,
         });
@@ -1976,7 +2032,10 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, c
         };
         if (row.object.get("regions")) |value| if (value != .null) {
             if (value != .array) return error.InvalidReadResultCount;
-            item.regions_json = try std.json.Stringify.valueAlloc(a, value, .{});
+            var temp = std.heap.ArenaAllocator.init(a);
+            defer temp.deinit();
+            const regions = std.json.parseFromValueLeaky([]const Region, temp.allocator(), value, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidReadResultCount;
+            item.regions = try cloneRegions(a, regions);
         };
     }
     var usage: ?inference_api.GenerateUsage = null;
@@ -2405,4 +2464,23 @@ test "truncated OCR repetition hint checks only a sustained periodic suffix" {
     try std.testing.expect(!repetitiveTail(repeated[0..511]));
     repeated[519] = 'x';
     try std.testing.expect(!repetitiveTail(&repeated));
+}
+
+test "reader task detection transports typed regions and preserves response ownership" {
+    const a = std.testing.allocator;
+    const request = inference_api.ReadRequest{ .model = "det", .task = "detect", .images = &.{.{ .url = "attachment:0" }} };
+    const body = try encodeReadRequestAlloc(a, request);
+    defer a.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"task\":\"detect\"") != null);
+    const raw =
+        \\{"data":[{"text":"","regions":[{"text":"","confidence":0.97,"bbox":[1,2,31,40],"coordinate_space":"image_pixels_top_left","label":"text"}]}]}
+    ;
+    var batch = try documentBatchResult(a, raw);
+    defer batch.deinit(a);
+    const regions = try cloneRegions(a, batch.items[0].regions);
+    defer freeRegions(a, regions);
+    try std.testing.expectEqual([4]f64{ 1, 2, 31, 40 }, regions[0].bbox.?);
+    try std.testing.expectEqual(@as(f64, 0.97), regions[0].confidence.?);
+    try std.testing.expectEqualStrings("image_pixels_top_left", regions[0].coordinate_space.?);
+    try std.testing.expect(regions[0].label.?.ptr != batch.items[0].regions[0].label.?.ptr);
 }

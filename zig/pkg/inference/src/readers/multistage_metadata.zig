@@ -29,6 +29,10 @@ pub const StageMetadata = struct {
     decoder_file: ?[]const u8 = null,
     post_processor: ?[]const u8 = null,
     char_dict_file: ?[]const u8 = null,
+    bgr: bool = false,
+    threshold: f32 = 0.3,
+    box_threshold: f32 = 0.5,
+    unclip_ratio: f64 = 1.5,
     use_space_char: ?bool = null,
     processor_dir: ?[]const u8 = null,
 };
@@ -163,6 +167,21 @@ fn parseStage(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !StageMetad
     stage.processor_dir = try parseAssetPath(allocator, obj, "processor_dir");
     stage.stage_type = try parseMetadataString(allocator, obj, "type");
     stage.post_processor = try parseMetadataString(allocator, obj, "post_processor");
+    inline for (.{ "threshold", "box_threshold", "unclip_ratio" }) |key| {
+        if (obj.get(key)) |value| {
+            const number: f64 = switch (value) {
+                .float => value.float,
+                .integer => @floatFromInt(value.integer),
+                else => return error.InvalidMetadata,
+            };
+            if (!(number >= 0 and number <= (if (comptime std.mem.eql(u8, key, "unclip_ratio")) @as(f64, 10) else 1))) return error.InvalidMetadata;
+            @field(stage, key) = @floatCast(number);
+        }
+    }
+    if (obj.get("bgr")) |value| {
+        if (value != .bool) return error.InvalidMetadata;
+        stage.bgr = value.bool;
+    }
     if (obj.get("use_space_char")) |value| {
         if (value != .bool) return error.InvalidMetadata;
         stage.use_space_char = value.bool;

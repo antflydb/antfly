@@ -116,6 +116,8 @@ fn cloneUnit(alloc: Allocator, unit: extraction.Unit) !extraction.Unit {
     out.ocr_attempted = unit.ocr_attempted;
     out.ocr_render_dpi = unit.ocr_render_dpi;
     out.ocr_render_policy = unit.ocr_render_policy;
+    out.grounded_page_json = try dupeOptional(alloc, unit.grounded_page_json);
+    errdefer if (out.grounded_page_json) |value| alloc.free(value);
     out.ocr_recovery = unit.ocr_recovery;
     out.ocr_effective_render_dpi = unit.ocr_effective_render_dpi;
     out.ocr_rendered_width = unit.ocr_rendered_width;

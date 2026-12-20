@@ -3293,6 +3293,8 @@ pub const ComputeBackend = struct {
         /// Y = A * scalar[0] + B. The scalar scales the branch A before
         /// residual addition; it must not scale the residual B. Historical API
         /// name retained for existing callers and tuned native implementations.
+        hardActivation: ?*const fn (ctx: *anyopaque, input: CT, swish: bool, alpha: f32, beta: f32) anyerror!CT = null,
+        scalarResidual: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT, scale_first: bool) anyerror!?CT = null,
         addMultiplyScalarTensor: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT) anyerror!?CT = null,
 
         /// Y = A * scale_a + B * scale_b. Backends may fuse small PLE/residual
@@ -3831,6 +3833,7 @@ pub const ComputeBackend = struct {
         /// weight:[out_ch, in_ch/groups, kernel_h, kernel_w], bias:[out_ch].
         /// Returns [batch, out_ch, out_h, out_w].
         conv2d: *const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize) anyerror!CT,
+        conv2dPadded: ?*const fn (ctx: *anyopaque, input: CT, weight: CT, bias: CT, batch: usize, in_channels: usize, out_channels: usize, height: usize, width: usize, kernel_h: usize, kernel_w: usize, stride_h: usize, stride_w: usize, padding_h: usize, padding_w: usize, groups: usize, bottom: usize, right: usize) anyerror!CT = null,
         /// Exact NCHW transposed convolution. Backends that do not implement
         /// this operation must leave it null rather than treating it as Conv.
         convTranspose: ?*const fn (ctx: *anyopaque, request: *const ConvTransposeRequest) anyerror!CT = null,

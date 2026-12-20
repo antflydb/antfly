@@ -3699,6 +3699,7 @@ pub const Runtime = struct {
                 request.media.len > 0,
             );
             sources_filled += 1;
+            if (request.reader_task != requests[0].reader_task) return error.BatchIncompatible;
             const effective_prompt = sources[i].prompt orelse cfg_parsed.value.prompt;
             if (!optionalStringsEqual(shared_prompt, effective_prompt)) {
                 if (i == 0) shared_prompt = effective_prompt else return error.BatchIncompatible;
@@ -3774,6 +3775,7 @@ pub const Runtime = struct {
                     .images = flat_encoded.items[image_offset..image_end],
                     .require_batch_contract = true,
                     .allow_incomplete = true,
+                    .task = if (requests[0].reader_task == .detect) .detect else .read,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .source_fingerprint = chunk_source_fingerprint,
@@ -3783,6 +3785,7 @@ pub const Runtime = struct {
                 self.readReaderWindow(alloc, cfg_parsed.value, readers.Request{
                     .images = flat_images.items[image_offset..image_end],
                     .require_batch_contract = true,
+                    .task = if (requests[0].reader_task == .detect) .detect else .read,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .inline_content_trust = if (requests[0].inline_media_trusted) .trusted_internal else .untrusted,
@@ -4261,6 +4264,7 @@ pub const Runtime = struct {
             };
             break :blk try self.readEncodedImagesWithConfig(alloc, cfg_parsed.value, .{
                 .images = encoded,
+                .task = if (request.reader_task == .detect) .detect else .read,
                 .prompt = source.prompt orelse cfg_parsed.value.prompt,
                 .max_tokens = cfg_parsed.value.max_tokens,
                 .source_fingerprint = request.source_fingerprint,
@@ -4268,6 +4272,7 @@ pub const Runtime = struct {
             });
         } else try self.readImagesWithConfig(alloc, cfg_parsed.value, .{
             .images = source.images,
+            .task = if (request.reader_task == .detect) .detect else .read,
             .prompt = source.prompt orelse cfg_parsed.value.prompt,
             .max_tokens = cfg_parsed.value.max_tokens,
             .inline_content_trust = if (request.inline_media_trusted) .trusted_internal else .untrusted,
@@ -4278,6 +4283,8 @@ pub const Runtime = struct {
             for (results) |*result| readers.deinitResult(alloc, result);
             alloc.free(results);
         }
+        if (cfg_parsed.value.provider == .apple and isJsonContentType(request.content_type))
+            return encodeAppleAsset(alloc, results);
         return try encodeImageResults(alloc, request.content_type, results);
     }
 
@@ -4941,6 +4948,7 @@ pub const Runtime = struct {
             initialized += 1;
         }
         const uri_request: readers.Request = .{
+            .task = request.task,
             .images = urls,
             .prompt = request.prompt,
             .max_tokens = request.max_tokens,
@@ -7149,6 +7157,32 @@ fn checkOcrResult(alloc: Allocator, result: *readers.Result) !void {
         result.completion = .unresolved;
 }
 
+// v0.3.12 documents this additional field for Apple JSON assets only.
+// Reader transport and page enrichment always consume the typed array.
+fn encodeAppleAsset(a: Allocator, results: []readers.Result) ![]u8 {
+    for (results) |*result| try checkOcrResult(a, result);
+    try readers.requireComplete(results);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    try json.beginArray();
+    for (results) |item| {
+        try json.beginObject();
+        inline for (@typeInfo(readers.Result).@"struct".field_names) |name| {
+            try json.objectField(name);
+            try json.write(@field(item, name));
+        }
+        try json.objectField("regions_json");
+        try json.write(try std.json.Stringify.valueAlloc(alloc, item.regions, .{ .emit_null_optional_fields = false }));
+        try json.endObject();
+    }
+    try json.endArray();
+    return out.toOwnedSlice();
+}
+
 fn encodeImageResults(alloc: Allocator, content_type: []const u8, results: []readers.Result) ![]u8 {
     for (results) |*result| try checkOcrResult(alloc, result);
     return encodeReaderResults(alloc, content_type, results);
@@ -7245,10 +7279,10 @@ test "plain singleton reader output transfers its text buffer" {
 test "JSON Reader output preserves region metadata without transferring plain buffers" {
     const allocator = std.testing.allocator;
     const text = try allocator.dupe(u8, "first line\nsecond line");
-    const regions_json = try allocator.dupe(u8, "[{\"text\":\"first line\",\"bbox\":[1,2,3,4],\"coordinate_space\":\"image_pixels_top_left\"}]");
+    const regions = try readers.cloneRegions(allocator, &.{.{ .text = "first line", .bbox = .{ 1, 2, 3, 4 }, .coordinate_space = "image_pixels_top_left" }});
     var results = [_]readers.Result{.{
         .text = text,
-        .regions_json = regions_json,
+        .regions = regions,
     }};
     defer readers.deinitResult(allocator, &results[0]);
 
@@ -7263,7 +7297,7 @@ test "JSON Reader output preserves region metadata without transferring plain bu
     try std.testing.expectEqual(@as(usize, 1), decoded.value.array.items.len);
     const item = decoded.value.array.items[0];
     try std.testing.expect(item == .object);
-    try std.testing.expectEqualStrings(regions_json, item.object.get("regions_json").?.string);
+    try std.testing.expectEqualStrings("first line", item.object.get("regions").?.array.items[0].object.get("text").?.string);
 }
 
 fn isJsonContentType(content_type: []const u8) bool {

@@ -28,11 +28,12 @@ const current_domain = "antfly-document-unit-fingerprint-v7";
 
 /// Ordinary units retain v7. V8 adds reader identity, v9 adds page review and
 /// v10 authenticates structured reader provenance.
-pub const PersistedVersion = enum { v5, v6, v7, v8, v9, v10, v11 };
+pub const PersistedVersion = enum { v5, v6, v7, v8, v9, v10, v11, v12 };
 
 pub fn persistedVersion(fingerprint: []const u8) ?PersistedVersion {
-    inline for (.{ PersistedVersion.v5, PersistedVersion.v6, PersistedVersion.v7, PersistedVersion.v8, PersistedVersion.v9, PersistedVersion.v10, PersistedVersion.v11 }) |version| {
+    inline for (.{ PersistedVersion.v5, PersistedVersion.v6, PersistedVersion.v7, PersistedVersion.v8, PersistedVersion.v9, PersistedVersion.v10, PersistedVersion.v11, PersistedVersion.v12 }) |version| {
         const prefix = switch (version) {
+            .v12 => "duf12:",
             .v11 => "duf11:",
             .v9 => "duf9:",
             .v10 => "duf10:",
@@ -50,11 +51,12 @@ pub fn persistedVersion(fingerprint: []const u8) ?PersistedVersion {
 /// digest cannot authenticate newly introduced rendering-policy metadata.
 pub fn matchesPersistedFingerprint(alloc: Allocator, unit: document_extraction.Unit, fingerprint: []const u8) !bool {
     const version = persistedVersion(fingerprint) orelse return false;
-    if (version != .v11 and (version == .v10) != (unit.reader_provenance_json != null)) return false;
-    if (version != .v11 and version != .v10 and (version == .v9) != (unit.page_review != null)) return false;
-    if ((version == .v11) != (unit.ocr_recovery != null)) return false;
+    if (version != .v12 and version != .v11 and (version == .v10) != (unit.reader_provenance_json != null)) return false;
+    if (version != .v12 and version != .v11 and version != .v10 and (version == .v9) != (unit.page_review != null)) return false;
+    if ((version == .v12) != (unit.grounded_page_json != null)) return false;
+    if (version != .v12 and (version == .v11) != (unit.ocr_recovery != null)) return false;
     if (version == .v5 and unit.ocr_render_policy != null) return false;
-    if (version != .v8 and version != .v9 and version != .v11 and version != .v10 and (unit.reader_model != null or unit.reader_revision != null)) return false;
+    if (version != .v8 and version != .v9 and version != .v12 and version != .v11 and version != .v10 and (unit.reader_model != null or unit.reader_revision != null)) return false;
     if ((version == .v5 or version == .v6) and unit.tables_json != null) return false;
     const computed = try fingerprintForVersionAlloc(alloc, unit, version);
     defer alloc.free(computed);
@@ -64,7 +66,7 @@ pub fn matchesPersistedFingerprint(alloc: Allocator, unit: document_extraction.U
 // Adding extraction metadata is a persisted-format change: update the encoder,
 // assign a new stable tag, and bump the fingerprint version deliberately.
 comptime {
-    if (@typeInfo(document_extraction.Unit).@"struct".field_names.len != 43) {
+    if (@typeInfo(document_extraction.Unit).@"struct".field_names.len != 44) {
         @compileError("document_extraction.Unit changed; update and version document_unit_fingerprint");
     }
 }
@@ -109,6 +111,7 @@ const Field = enum(u8) {
     ocr_render_policy = 37,
     tables = 38,
     ocr_recovery = 43,
+    grounded_page = 44,
     page_review = 41,
     reader_model = 39,
     reader_revision = 40,
@@ -122,12 +125,13 @@ const Field = enum(u8) {
 /// retaining one allocation for the returned persisted value.
 pub fn fingerprintAlloc(alloc: Allocator, unit: document_extraction.Unit) ![]u8 {
     // Keep existing fingerprints for pages that carry no repair metadata.
-    return fingerprintForVersionAlloc(alloc, unit, if (unit.ocr_recovery != null) .v11 else if (unit.reader_provenance_json != null) .v10 else if (unit.page_review != null) .v9 else if (unit.reader_model != null or unit.reader_revision != null) .v8 else .v7);
+    return fingerprintForVersionAlloc(alloc, unit, if (unit.grounded_page_json != null) .v12 else if (unit.ocr_recovery != null) .v11 else if (unit.reader_provenance_json != null) .v10 else if (unit.page_review != null) .v9 else if (unit.reader_model != null or unit.reader_revision != null) .v8 else .v7);
 }
 
 fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, version: PersistedVersion) ![]u8 {
     var hasher = Sha256.init(.{});
     hashLengthPrefixed(&hasher, switch (version) {
+        .v12 => "antfly-document-unit-fingerprint-v12",
         .v11 => "antfly-document-unit-fingerprint-v11",
         .v9 => "antfly-document-unit-fingerprint-v9",
         .v10 => "antfly-document-unit-fingerprint-v10",
@@ -181,7 +185,8 @@ fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, 
     if (unit.reader_model) |model| hashTaggedBytes(&hasher, .reader_model, model);
     if (unit.reader_revision) |revision| hashTaggedBytes(&hasher, .reader_revision, revision);
     if (unit.reader_provenance_json) |value| hashTaggedBytes(&hasher, .reader_provenance, value);
-    if (version == .v7 or version == .v8 or version == .v9 or version == .v10 or version == .v11) hashTaggedOptionalBytes(&hasher, .tables, unit.tables_json);
+    if (version == .v7 or version == .v8 or version == .v9 or version == .v10 or version == .v11 or version == .v12) hashTaggedOptionalBytes(&hasher, .tables, unit.tables_json);
+    if (unit.grounded_page_json) |value| hashTaggedBytes(&hasher, .grounded_page, value);
     if (unit.ocr_recovery) |pass| {
         hashTaggedBytes(&hasher, .ocr_recovery, &pass.configured_model_sha256);
         hashTaggedBytes(&hasher, .ocr_recovery, &.{pass.calls});
@@ -203,6 +208,7 @@ fn fingerprintForVersionAlloc(alloc: Allocator, unit: document_extraction.Unit, 
     var digest: [Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     return try prefixedLowerHexAlloc(alloc, switch (version) {
+        .v12 => "duf12:",
         .v11 => "duf11:",
         .v9 => "duf9:",
         .v10 => "duf10:",
@@ -460,7 +466,7 @@ fn integerValue(comptime T: type, value: std.json.Value) !T {
 
 pub fn isCurrent(fingerprint: []const u8) bool {
     return switch (persistedVersion(fingerprint) orelse return false) {
-        .v11 => true,
+        .v11, .v12 => true,
         .v7, .v8, .v9, .v10 => true,
         .v5, .v6 => false,
     };

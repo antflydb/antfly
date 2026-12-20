@@ -46249,6 +46249,8 @@ components:
           description: Optional revision-pinned vision generator for bounded crop transcription after
             the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must
             corroborate the source before publication.
+        detector:
+          $ref: '#/components/schemas/DocumentExtractionReaderConfig'
         content_aware:
           type: boolean
           description: Opt in to conservative PDF text detection before automatic OCR. Skip verified blank
@@ -60109,6 +60111,19 @@ components:
         - documents
         - audio
       properties:
+        task:
+          type: string
+          enum:
+            - read
+            - detect
+          description: Image task. Read transcribes the image. Detect returns text locations in regions
+            without transcription and accepts no prompt, token budget or second detector. Omit to infer
+            detection for detector-only models.
+        detector:
+          type: string
+          minLength: 1
+          description: Independent detector model for an image read. Run it before full-frame recognition
+            and return its evidence in detections.
         metadata_only:
           type: boolean
           description: Return document source fingerprints and page counts without processing pages.
@@ -60447,6 +60462,14 @@ components:
       required:
         - text
       properties:
+        detections:
+          type: array
+          description: Image-space detector evidence separate from recognition regions.
+          items:
+            $ref: '#/components/schemas/InferenceTextRegion'
+        detector:
+          type: string
+          description: Model selected for independent detection.
         audio:
           allOf:
             - $ref: '#/components/schemas/InferenceAudioReadMetadata'

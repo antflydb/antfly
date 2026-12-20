@@ -248,6 +248,7 @@ pub const AveragePoolAttrs = struct {
     padding: [max_spatial][2]u32 = @splat(.{ 0, 0 }),
     num_spatial: u8 = 0,
     auto_pad: AutoPad = .explicit,
+    maximum: bool = false,
     count_include_pad: bool = false,
 
     pub fn spatialOutput(self: *const AveragePoolAttrs, axis: usize, input: usize) ?struct { size: usize, pad_before: usize } {
@@ -945,6 +946,8 @@ pub const OpCode = union(enum) {
     /// Output is weighted_cotangent - probability * row_sum(weighted_cotangent).
     fused_softmax_backward: SoftmaxAttrs,
     fused_segment_attention: SegmentAttentionAttrs,
+
+    fused_hard_activation: struct { swish: bool, alpha: f32 = 1, beta: f32 = 3 },
 
     pub fn isFused(self: OpCode) bool {
         return switch (self) {

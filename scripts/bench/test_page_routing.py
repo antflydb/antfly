@@ -14,8 +14,7 @@
 # limitations under the License.
 
 import pytest
-
-from antfly.page_routing import Block, Detection, detect, parse_grounding, route_page
+from page_routing import Block, Detection, detect, parse_grounding, route_page
 
 
 class Image:
@@ -77,10 +76,17 @@ def test_one_pass_separate_evidence_and_source_scoped_publication():
     page = route_page(Image(), c, "small", recovery="large")
     assert len(c.calls) == 1 and c.calls[0]["prompt"] == "grounding"
     doc = page.document()
-    assert (doc["literal"], doc["descriptions"], doc["charts"]) == ("Hello", ["A car"], ["<table></table>"])
+    assert (doc["literal"], doc["descriptions"], doc["charts"]) == (
+        "Hello",
+        ["A car"],
+        ["<table></table>"],
+    )
     rows = page.publish(c, "candidate", source_sha256="0" * 64, page_number=1)
     assert rows == page.publish(c, "candidate", source_sha256="0" * 64, page_number=1)
-    assert rows.keys() != page.publish(c, "candidate", source_sha256="0" * 64, page_number=2).keys()
+    assert (
+        rows.keys()
+        != page.publish(c, "candidate", source_sha256="0" * 64, page_number=2).keys()
+    )
 
 
 def test_detect_batch_restores_input_order_and_checks_coordinates():
@@ -88,11 +94,19 @@ def test_detect_batch_restores_input_order_and_checks_coordinates():
         "index": 1,
         "text": "",
         "regions": [
-            {"bbox": [2, 3, 10, 20], "coordinate_space": "image_pixels_top_left", "text": "", "confidence": 0.8}
+            {
+                "bbox": [2, 3, 10, 20],
+                "coordinate_space": "image_pixels_top_left",
+                "text": "",
+                "confidence": 0.8,
+            }
         ],
     }
     c = Client([row, {"index": 0, "text": ""}])
-    assert detect(c, "det", [Image(), Image()]) == [(), (Detection((2, 3, 10, 20), 0.8),)]
+    assert detect(c, "det", [Image(), Image()]) == [
+        (),
+        (Detection((2, 3, 10, 20), 0.8),),
+    ]
     assert c.calls[0]["prompt"] == "detect"
     with pytest.raises(ValueError):
         detect(Client([row]), "det", [Image()])
@@ -121,7 +135,10 @@ def test_native_conflict_blocks_publication_and_truncation_retries():
 def test_verified_skip_forced_read_and_uncertain_detector():
     native = Block("text", (0, 0, 80, 20), "Hello", "native", "pdf")
     c = Client(mixed, mixed)
-    assert route_page(Image(), c, "small", native=[native], native_complete=True).route == "native"
+    assert (
+        route_page(Image(), c, "small", native=[native], native_complete=True).route
+        == "native"
+    )
     image = Image()
     image.getextrema = lambda: [(255, 255)] * 3
     assert route_page(image, c, "small").route == "blank"
@@ -130,7 +147,10 @@ def test_verified_skip_forced_read_and_uncertain_detector():
     assert route_page(Image(), c, "small", detector=d, max_regions=0).issues
 
 
-@pytest.mark.parametrize("raw", ["![foo](0,0,1,1) nope", "![image](0,0,1001,1) no", "plain", "![text](1,1,1,1) hi"])
+@pytest.mark.parametrize(
+    "raw",
+    ["![foo](0,0,1,1) nope", "![image](0,0,1001,1) no", "plain", "![text](1,1,1,1) hi"],
+)
 def test_fail_closed(raw):
     with pytest.raises(ValueError):
         parse_grounding(raw, "small", (0, 0, 100, 100))
@@ -151,7 +171,9 @@ def test_truncated_crop_holds_publication_and_keeps_primary():
                 raise InferenceAPIError(400, "OUTPUT_TRUNCATED", "limit")
             return super().read(body)
 
-    result = route_page(Image(), Truncated(mixed), "small", recovery="large", detector=Detector())
+    result = route_page(
+        Image(), Truncated(mixed), "small", recovery="large", detector=Detector()
+    )
     assert result.document()["literal"] == "Hello"
     assert "region_unresolved" in result.issues
     assert result.calls == ("small", "large")
@@ -165,5 +187,7 @@ def test_cancellation_prevents_recovery():
             raise InterruptedError
 
     with pytest.raises(InterruptedError):
-        route_page(Image(), c, "small", recovery="large", detector=Detector(), check=stop)
+        route_page(
+            Image(), c, "small", recovery="large", detector=Detector(), check=stop
+        )
     assert len(c.calls) == 1

@@ -381,3 +381,14 @@ def test_content_aware_ocr_round_trip():
         wire = {"prompt": "transcribe", "content_aware": value}
         assert config.to_dict() == wire
         assert DocumentExtractionOcrConfig.from_dict(wire).to_dict() == wire
+
+
+def test_ocr_detector_is_separate_from_the_grounded_reader():
+    from antfly.client_generated.models import DocumentExtractionOcrConfig
+
+    wire = {
+        "reader": {"provider": "antfly", "model": "example/reader"},
+        "detector": {"provider": "antfly", "model": "example/detector"},
+        "prompt": "grounding",
+    }
+    assert DocumentExtractionOcrConfig.from_dict(wire).to_dict() == wire

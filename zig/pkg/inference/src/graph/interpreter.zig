@@ -318,7 +318,7 @@ const OpProfileEntry = struct {
     total_ns: u64 = 0,
 };
 
-const OpProfiler = struct {
+pub const OpProfiler = struct {
     allocator: std.mem.Allocator,
     entries: std.ArrayListUnmanaged(OpProfileEntry) = .empty,
 
@@ -326,7 +326,7 @@ const OpProfiler = struct {
         self.entries.deinit(self.allocator);
     }
 
-    fn add(self: *OpProfiler, name: []const u8, ns: u64) !void {
+    pub fn add(self: *OpProfiler, name: []const u8, ns: u64) !void {
         for (self.entries.items) |*entry| {
             if (std.mem.eql(u8, entry.name, name)) {
                 entry.count += 1;
@@ -341,7 +341,7 @@ const OpProfiler = struct {
         });
     }
 
-    fn print(self: *OpProfiler) void {
+    pub fn print(self: *OpProfiler) void {
         std.debug.print("[graph-op-profile] top ops by wall time\n", .{});
         var printed: usize = 0;
         var last_ns: ?u64 = null;
@@ -434,7 +434,7 @@ fn graphExecTraceEnabled() bool {
     return value.len > 0 and !std.mem.eql(u8, value, "0") and !std.ascii.eqlIgnoreCase(value, "false");
 }
 
-fn graphOpProfileEnabled() bool {
+pub fn graphOpProfileEnabled() bool {
     return platform.env.getenvBoolDefault("ANTFLY_GRAPH_OP_PROFILE", false);
 }
 
@@ -538,11 +538,11 @@ fn graphExecDiag(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("[graph-exec] " ++ fmt ++ "\n", args);
 }
 
-fn graphNowNs() u64 {
+pub fn graphNowNs() u64 {
     return platform.time.monotonicNs();
 }
 
-fn graphElapsedNs(start_ns: u64, end_ns: u64) u64 {
+pub fn graphElapsedNs(start_ns: u64, end_ns: u64) u64 {
     if (end_ns <= start_ns) return 0;
     return end_ns - start_ns;
 }
@@ -2667,6 +2667,10 @@ pub fn executeNode(
             return executeGeluBackwardFallback(graph.allocator, graph.node(ins[0]).output_shape, cb, V.get(ins[0]), V.get(ins[1]), true);
         },
 
+        .fused_hard_activation => |activation| {
+            const run = cb.vtable.hardActivation orelse return error.UnsupportedPrimitiveOp;
+            return run(cb.ptr, V.get(ins[0]), activation.swish, activation.alpha, activation.beta);
+        },
         .fused_relu => {
             if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
                 if (try cb.unaryConsume(.relu, V.get(ins[0]))) |consumed| return consumed;
@@ -2792,6 +2796,7 @@ pub fn executeNode(
         },
 
         .fused_add_mul_scalar => |attrs| {
+            if (cb.vtable.scalarResidual) |run| if (try run(cb.ptr, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.scale_before_add)) |value| return value;
             if (attrs.scale_before_add) {
                 if (!attrs.separate_rounding) if (try cb.addMultiplyScalarTensor(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]))) |fused| return fused;
                 const scaled = try cb.multiply(V.get(ins[0]), V.get(ins[2]));
@@ -4537,8 +4542,6 @@ pub fn executeNode(
 
             if (attrs.num_spatial == 2 and
                 input_shape.rank() == 4 and weight_shape.rank() == 4 and
-                attrs.padding[0][0] == attrs.padding[0][1] and
-                attrs.padding[1][0] == attrs.padding[1][1] and
                 attrs.dilations[0] > 0 and attrs.dilations[1] > 0 and
                 attrs.output_padding[0] == 0 and attrs.output_padding[1] == 0)
             {
@@ -4592,6 +4595,10 @@ pub fn executeNode(
                     dilated_weight = try cb.fromFloat32Shape(expanded, &[_]i32{ @intCast(out_channels), @intCast(in_per_group), @intCast(effective_kh), @intCast(effective_kw) });
                 }
 
+                if (attrs.padding[0][0] != attrs.padding[0][1] or attrs.padding[1][0] != attrs.padding[1][1]) {
+                    const padded = cb.vtable.conv2dPadded orelse return error.UnsupportedShape;
+                    return padded(cb.ptr, V.get(ins[0]), dilated_weight orelse V.get(ins[1]), bias, batch, in_channels, out_channels, height, width, effective_kh, effective_kw, stride_h, stride_w, padding_h, padding_w, groups, std.math.cast(usize, attrs.padding[0][1]) orelse return error.UnsupportedShape, std.math.cast(usize, attrs.padding[1][1]) orelse return error.UnsupportedShape);
+                }
                 return cb.conv2d(
                     V.get(ins[0]),
                     dilated_weight orelse V.get(ins[1]),
