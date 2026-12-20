@@ -112,7 +112,7 @@ pub inline fn expVec(x_in: F32xN) F32xN {
 
 // Subtracting the row maximum bounds every ordered lane at zero. Keep the
 // same reduction and polynomial as expVec, including its underflow cutoff.
-inline fn expNonpositive(x: F32xN) F32xN {
+pub inline fn expNonpositive(x: F32xN) F32xN {
     const cutoff: F32xN = @splat(-87.34);
     const finite = expReduced(@max(x, cutoff), true);
     const small = @select(f32, x != x, @as(F32xN, @splat(std.math.nan(f32))), @as(F32xN, @splat(0)));

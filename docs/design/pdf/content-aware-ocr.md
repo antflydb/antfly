@@ -110,10 +110,30 @@ PYTHONPATH=py/packages/sdk/src uv run --no-project --with ./py/packages/sdk \
 
 A future optional multimodal classifier could prioritize ambiguous pages using a small CPU vision encoder. It must be able to abstain and cannot authorize evidence deletion. Defer training until measured gaps on labeled pages justify it.
 
+### Contact sheets
+
+A single grounded response can describe multiple photographs. Keep distinct boxes even if two descriptions are identical. Coalesce exact duplicate box and description pairs. Retain at most 64 visual regions and the previous aggregate budget of 16 KiB plus seven newline bytes. Each description still has a 2,048-byte limit. Reject over-budget output atomically so a truncated prefix cannot appear complete. Printed captions and labels stay in the literal projection. An all-text response can abstain from captioning. Neither the recovery budget nor the number of user-selected windows limits how many pictures can appear in one window.
+
 ### Coverage and reuse
+
+A successful description can contain quotations that never appear in the transcript. In a pinned mixed-page test, an independent OCR pass found two visible lines quoted only in a discarded image description. Keep the description out of the literal index. When a detector finds an uncovered region, allow the bounded recovery reader to submit a review candidate even if the primary transcript was empty or the output contained a generated figure. Keep the original description, the source box, and the transcript. Check for a conflicting identifier before routing. Only a review can establish the missing words as evidence. A previously accepted page that loses searchable words must block rollout until it is reconciled.
 
 A caption can succeed while OCR remains partial. In a ten-page mixed-image failure sample, six grounded responses contained image descriptions and a matching footer while omitting visible writing. Compare the literal spans with positive detector evidence. Mark uncovered regions for review even on a completed no-text response. Never count a description as a quotation or treat detector silence as a reason to skip uncertain text.
 
 The unit stores detections and rendered dimensions for durable page recovery. An enrichment runtime can also reuse validated detection responses across work on the same raster. Its cache has 64 direct-mapped entries of at most 64 KiB each. A versioned digest binds exact trusted input bytes, MIME type, dimensions, immutable detector model revision and configuration. Bump the domain version when preprocessing or decoding changes. Mutable model references, untrusted media, oversized responses and contention bypass caching. Entries never outlive the runtime. A miss falls back to normal detection. Reader and caption changes always require a new coverage decision.
 
 For qualification, track calls avoided, reasons for each skip, detector errors, missing boxes, crop count, model revisions and elapsed time by stage. Measure decode, preprocessing, graph execution and postprocessing separately from transport and end-to-end time. Compare recall on small labels, handwriting, tables, photographed text and redactions. Keep a learned classifier optional until it improves the measured cost at the same recall.
+
+### CPU qualification
+
+Build the inference test binary from `zig/` with `zig build inference-test -Doptimize=ReleaseFast -Dmetal=false -Dstrip=true '-Dtest-filter=native detector'`. Use the emitted test executable containing `native detector ONNX conformance`. From the repository root run the following against the pinned exports and a preprocessed, little-endian F32 tensor in 1 × 3 × 512 × 384 order.
+
+```sh
+uv run --no-project --python 3.12 --with ./py/packages/sdk --with onnxruntime==1.32.0 --with numpy \
+  python scripts/bench/paddle_compare.py "$TEST_BINARY" "$INPUT_F32" \
+  --v5-mobile "$MOBILE" --v6-tiny "$TINY" --v6-small "$SMALL"
+```
+
+The offline comparator verifies weight digests, freezes the input bytes, and runs Antfly, ORT, ORT and Antfly in that order. Each block discards three warmups and measures thirteen calls. Report median graph latency for each model and thread budget. Require all finite values, maximum absolute heatmap error below 0.0001, zero score-threshold crossings and lower latency than the reference in **every** cell. A single miss returns a nonzero exit code. Repeat on an idle host with the deployed CPU, allocator and BLAS. Warm graph time excludes image preparation, decoding, request admission and transport. Measure those independently before choosing a hosted route.
+
+Compare detector coverage against reviewed pages at the intended image resolution before changing the default. Small labels and page stamps can disappear on resize. An empty detector response cannot establish that a page contains no text.

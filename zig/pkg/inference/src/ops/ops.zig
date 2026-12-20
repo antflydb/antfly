@@ -3293,7 +3293,7 @@ pub const ComputeBackend = struct {
         /// Y = A * scalar[0] + B. The scalar scales the branch A before
         /// residual addition; it must not scale the residual B. Historical API
         /// name retained for existing callers and tuned native implementations.
-        hardActivation: ?*const fn (ctx: *anyopaque, input: CT, swish: bool, alpha: f32, beta: f32) anyerror!CT = null,
+        hardActivation: ?*const fn (ctx: *anyopaque, input: CT, attrs: @import("ml").graph.node.HardActivationAttrs) anyerror!CT = null,
         scalarResidual: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT, scale_first: bool) anyerror!?CT = null,
         addMultiplyScalarTensor: ?*const fn (ctx: *anyopaque, a: CT, b: CT, scalar: CT) anyerror!?CT = null,
 
@@ -3575,6 +3575,7 @@ pub const ComputeBackend = struct {
 
         /// Exact-erf GELU used by DeBERTa. Without this hook the graph
         /// interpreter must materialize the complete activation on the host.
+        geluExactConsume: ?*const fn (ctx: *anyopaque, input: CT) anyerror!?CT = null,
         geluExact: ?*const fn (ctx: *anyopaque, input: CT) anyerror!CT = null,
 
         /// Tanh-approximate GELU activation used by GGUF `gelu_pytorch_tanh`.

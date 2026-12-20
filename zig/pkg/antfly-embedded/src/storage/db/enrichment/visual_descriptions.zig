@@ -50,6 +50,12 @@ fn header(line: []const u8, offset: usize) !Block {
     return .{ .box = box, .visual = visual, .start = offset + end + 1 };
 }
 
+// A contact sheet may have more than eight pictures. Bound output
+// independently of the number of user-selected input windows or retries.
+// Keep the prior aggregate text budget (8 * 2048 bytes).
+pub const max_visual_regions = 64;
+const max_visual_bytes = 16 * 1024 + 7; // Including the seven original separators.
+
 const Captions = struct {
     literal_only: bool,
     selected: []const document.CaptionRegion,
@@ -98,7 +104,8 @@ const Captions = struct {
         if (!self.literal_only) {
             for (self.regions.items) |r| if (std.meta.eql(r.bbox.?, box) and std.mem.eql(u8, r.text, value)) return;
         }
-        if (!self.literal_only and self.regions.items.len >= 8) return error.InvalidVisualDescription;
+        if (!self.literal_only and (self.regions.items.len >= max_visual_regions or
+            self.text.items.len + @as(usize, @intFromBool(self.text.items.len != 0)) + value.len > max_visual_bytes)) return error.InvalidVisualDescription;
         if (self.text.items.len > 0) try self.text.append(a, '\n');
         try self.text.appendSlice(a, value);
         const owned = try a.dupe(u8, value);

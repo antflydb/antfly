@@ -1638,6 +1638,8 @@ fn runConcreteObservedWithOutputs(
     backend_operation: ?@import("../execution/backend_operation.zig").Borrowed,
     diagnostics_before: ?*const @import("../execution/diagnostics.zig").Start,
 ) !if (resident) ResidentOutputs else []Tensor {
+    if (self.shared_backend_ctx.workspace) |pool| pool.begin();
+    defer if (self.shared_backend_ctx.workspace) |pool| pool.end();
     const input_len = if (host_inputs) |inputs| inputs.len else if (resident_inputs) |inputs| inputs.len else 0;
     if (input_len != self.input_info.len) return error.InputArityMismatch;
 
@@ -8062,10 +8064,14 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
 // Optional NCHW conformance and warm latency fixture. Reference files
 // contain little-endian dense f32 values, with one probability per pixel.
 test "native detector ONNX conformance" {
-    const a = std.heap.smp_allocator;
+    const a = @import("antfly_platform").allocator.processAllocator(std.heap.smp_allocator);
     const env = @import("antfly_platform").env;
     const path = env.getenv("ANTFLY_PROFILE_DB_MODEL") orelse return error.SkipZigTest;
-    var session = try createSession(a, path, .native);
+    // Exercise the Io-aware serving path. The sync fallback has no
+    // parallel executor on platforms without the Linux kernel pool.
+    var workers = std.Io.Threaded.init(a, .{});
+    defer workers.deinit();
+    var session = try createSessionWithOptions(a, path, .native, .{ .io = workers.io() });
     defer session.close();
     const buf = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, env.getenv("ANTFLY_PROFILE_DB_INPUT") orelse return error.MissingInput, a, .limited(4 * 1024 * 1024));
     defer a.free(buf);
@@ -8076,6 +8082,7 @@ test "native detector ONNX conformance" {
     var input = try Tensor.initFloat32(a, "x", &.{ 1, 3, 512, 384 }, @alignCast(std.mem.bytesAsSlice(f32, buf)));
     defer input.deinit();
     const threshold: f32 = if (env.getenv("ANTFLY_PROFILE_DB_THRESHOLD")) |t| try std.fmt.parseFloat(f32, t) else 0.3;
+    if (!std.math.isFinite(threshold) or threshold <= 0 or threshold >= 1) return error.InvalidThreshold;
     for (0..16) |idx| {
         const start = std.Io.Clock.awake.now(std.testing.io);
         const outputs = try session.run(&.{input}, a);
@@ -8089,7 +8096,7 @@ test "native detector ONNX conformance" {
         try std.testing.expectEqual(1, outputs.len);
         try std.testing.expectEqual(512 * 384, outputs[0].asFloat32().len);
         for (outputs[0].asFloat32(), std.mem.bytesAsSlice(f32, expected)) |actual, want| {
-            try std.testing.expect(std.math.isFinite(actual));
+            try std.testing.expect(std.math.isFinite(actual) and std.math.isFinite(want));
             diff = @max(diff, @abs(actual - want));
             flips += @intFromBool((actual > threshold) != (want > threshold));
         }

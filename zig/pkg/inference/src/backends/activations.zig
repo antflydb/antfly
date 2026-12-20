@@ -357,12 +357,12 @@ inline fn erfApproxVec(x: F32xN) F32xN {
     const sign = @select(f32, x < zero, -one, one);
     const ax = @abs(x);
     const t = one / (one + p * ax);
-    // Preserve the scalar polynomial and its operation order. expVec also
+    // Preserve the scalar polynomial and its operation order. expNonpositive also
     // sanitizes NaN/Inf before integer range reduction, including -Inf from
     // squaring a large finite input. The outer GELU expression retains +Inf,
     // negative zero, and the scalar -Inf -> NaN behavior.
     const poly = (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t;
-    return sign * (one - poly * expVec(-(ax * ax)));
+    return sign * (one - poly * linalg_primitives.expNonpositive(-(ax * ax)));
 }
 
 /// Preserve the non-finite and saturation boundaries of the graph gradient.
@@ -406,18 +406,23 @@ pub fn erfApproxF32(x: f32) f32 {
 
 /// ReLU activation: max(0, x)
 pub fn relu(data: []f32) void {
+    reluInto(data, data);
+}
+
+pub fn reluInto(input: []const f32, data: []f32) void {
+    std.debug.assert(input.len == data.len);
     const zero: F32xN = @splat(0.0);
     var i: usize = 0;
 
     // Vectorized path
     while (i + VEC_LEN <= data.len) : (i += VEC_LEN) {
-        const v: F32xN = data[i..][0..VEC_LEN].*;
+        const v: F32xN = input[i..][0..VEC_LEN].*;
         data[i..][0..VEC_LEN].* = @max(v, zero);
     }
 
     // Scalar remainder
     while (i < data.len) : (i += 1) {
-        if (data[i] < 0.0) data[i] = 0.0;
+        data[i] = if (input[i] < 0) 0 else input[i];
     }
 }
 
