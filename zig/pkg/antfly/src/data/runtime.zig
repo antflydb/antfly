@@ -35233,6 +35233,23 @@ pub const DataServer = struct {
     }
 };
 
+// Proposal routing consults the shard host and write catalog before Raft
+// admission. Select the Raft path with no leader or metadata owner available.
+const RaftAdmissionFixture = struct {
+    fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+        return error.UnexpectedMetadataLookup;
+    }
+
+    fn server(self: *@This()) DataServer {
+        return DataServer.initFromLocalMetadataSources(
+            std.testing.allocator,
+            .{ .replica_root_dir = "." },
+            antfly.public_api.table_catalog.emptyCatalogSource(),
+            .{ .ptr = self, .vtable = &.{ .status = status } },
+        );
+    }
+};
+
 // These tests inspect private apply/admission state and belong to the physical
 // implementation partition, not to both linked test inventories.
 const activation_admission_tests = if (@import("builtin").is_test and implementation_tests_only) struct {
@@ -35331,7 +35348,9 @@ const activation_admission_tests = if (@import("builtin").is_test and implementa
         try bound.validate();
         const source_admit: antfly.db.types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = bound } } };
         try std.testing.expect(onlineMergeRaftBatchRequiresArtifactBarrier(source_admit));
-        var server: DataServer = undefined;
+        var fixture = RaftAdmissionFixture{};
+        var server = fixture.server();
+        defer server.deinit();
         try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, server.proposeRaftBatchGroupWithLeaderWait(
             alloc,
             2,
@@ -58843,9 +58862,11 @@ fn consumerTests() type {
             var mixed = request;
             mixed.writes = &.{.{ .key = "row", .value = "{}" }};
             try std.testing.expectEqual(data_raft_batch.index_owner_control_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, mixed));
-            // This rejection must happen before consulting any host, leader,
+            // This rejection must happen before consulting any Raft host, leader,
             // protocol activation cache or remote metadata state.
-            var server: DataServer = undefined;
+            var fixture = RaftAdmissionFixture{};
+            var server = fixture.server();
+            defer server.deinit();
             for ([_]antfly.db.types.BatchRequest{ request, mixed }) |batch_request| {
                 try std.testing.expectError(error.UnsupportedNativeIndexOwner, server.proposeRaftBatchGroupWithLeaderWait(std.testing.allocator, 11, "docs", batch_request, .{ .discovery = .cached }, 0));
             }
@@ -62045,48 +62066,34 @@ fn consumerTests() type {
             const second_reader = try source.acquireControlReadGeneration(.{});
             try std.testing.expect(retained == second_reader);
             second_reader.release();
-            var server: DataServer = undefined;
-            server.data_raft = null;
-            server.backend_runtime = backend_runtime.ptr();
+            var server = DataServer.initFromLocalMetadataSources(
+                alloc,
+                .{ .replica_root_dir = ".", .backend_runtime = backend_runtime.ptr() },
+                antfly.public_api.table_catalog.emptyCatalogSource(),
+                source.statusSource(),
+            );
+            defer server.deinit();
             server.remote_metadata = &source;
+            defer server.remote_metadata = null; // Borrowed from this test.
             const forwarding_clone_count = source.test_faults.snapshot_result_clones;
             // The production preflight only needs peer freshness and a control
             // wake. A host sentinel is never dereferenced by this path.
             var host_sentinel: antfly.raft.ManagedHttpHostService = undefined;
             server.data_raft = &host_sentinel;
-            server.data_raft_metadata_sync_requested = .init(false);
-            // `refreshDataRaftMetadataForBatchWithBudget` builds its own
-            // routing clock from `self.dataRaftIo()`, which is null here
-            // (backend_runtime is never set in this test) and so checks the
-            // deadline against `platform_time.monotonicNs()` -- a different
-            // clock, on a different epoch, than `source.io`'s "awake" clock
-            // that `source.awakeNs()` reads. A deadline computed from one
-            // and checked against the other is not "too tight under load",
-            // it is simply wrong on every run; only widening the budget
-            // happened to mask it when the two epochs started close
-            // together. This call means to test success, not timing, so
-            // give it a deadline that cannot expire under either clock
-            // instead of trying to translate between them.
-            try server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), null);
+            defer server.data_raft = null;
+            const deadline = server.dataRaftMonotonicNs() + std.time.ns_per_s;
+            try server.refreshDataRaftMetadataForBatchWithBudget(deadline, null);
             try std.testing.expect(server.data_raft_metadata_sync_requested.load(.acquire));
             try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
             server.data_raft_metadata_sync_requested.store(false, .release);
             try std.testing.expectError(error.Timeout, server.refreshDataRaftMetadataForBatchWithBudget(0, null));
             var canceled_preflight: antfly.raft.transport.http_common.RequestCancellation = .{};
             canceled_preflight.cancel();
-            // Cancellation is checked before the deadline (RouteBudget.check),
-            // so the clock mismatch above cannot mask this assertion -- but
-            // use the same non-expiring deadline for consistency with the
-            // success case above.
-            try std.testing.expectError(error.Cancelled, server.refreshDataRaftMetadataForBatchWithBudget(std.math.maxInt(u64), &canceled_preflight));
+            try std.testing.expectError(error.Cancelled, server.refreshDataRaftMetadataForBatchWithBudget(deadline, &canceled_preflight));
             try std.testing.expect(!server.data_raft_metadata_sync_requested.load(.acquire));
             server.data_raft = null;
             for ([_]DataRaftMutationDiscovery{ .catalog, .cached }) |discovery| {
-                // Same clock mismatch as above: dataApiUriForNode ->
-                // acquireDataForwardingPeers also builds its routing clock
-                // from self.dataRaftIo() (null, backend_runtime unset), not
-                // source.io.
-                const endpoint = (try server.dataApiUriForNode(alloc, 2, .{ .discovery = discovery }, std.math.maxInt(u64))).?;
+                const endpoint = (try server.dataApiUriForNode(alloc, 2, .{ .discovery = discovery }, deadline)).?;
                 defer alloc.free(endpoint);
                 try std.testing.expectEqualStrings("http://new", endpoint);
                 try std.testing.expectEqual(forwarding_clone_count, source.test_faults.snapshot_result_clones);
