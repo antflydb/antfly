@@ -1129,6 +1129,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                     if method in methods:
                         seen[(relative, owner, method)] += 1
         boundary_path = "antfly-embedded/src/api/table_read_source.zig"
+        tenant_documents = "antfly/src/api/sql/execution/tenant_documents.zig"
         self.assertEqual(
             seen,
             Counter(
@@ -1140,6 +1141,8 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                         public,
                     ): 1,
                     ("antfly/src/api/httpx_handler.zig", "lookupKeyImpl", public): 1,
+                    (tenant_documents, "lookup", public): 1,
+                    (tenant_documents, "pointMutation", public): 1,
                     (
                         "antfly/src/api/kernel_owner_source.zig",
                         "readSource",
@@ -1163,6 +1166,18 @@ class QueryAuthorizationPolicy(unittest.TestCase):
                 "if(opts.credential_filter_json.len!=0and!self.supports_credential_filtered_lookup)returnerror.UnsupportedCredentialFilter;",
                 flow[: flow.index("BoundaryAbi.call(")],
             )
+
+    def test_tenant_document_reads_bind_principal_and_caller(self):
+        source = (
+            ROOT / "antfly/src/api/sql/execution/tenant_documents.zig"
+        ).read_text()
+        for name, access in (("lookup", "self"), ("pointMutation", "x")):
+            flow = function_flow(source, name)
+            read = flow.index(f"{access}.server.lookupVisibleDocument(")
+            end = flow.index(f".read_index,{access}.context,{access}.caller)", read)
+            self.assertIn(f"{access}.key(", flow[:read])
+            self.assertIn(f".row_policy_principal_proof={access}.proof", flow[:end])
+            self.assertIn('.row_policy_database="default"', flow[:end])
 
     def test_http_and_mcp_recheck_derived_artifacts_before_document_release(self):
         api = ROOT / "antfly/src/api"
