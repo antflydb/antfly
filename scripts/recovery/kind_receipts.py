@@ -15,10 +15,10 @@
 
 """Reconcile kind rotation receipts against the drill's QuePaxa topology."""
 
-import hashlib
 import re
 
 from recovery.key_dependency import EnvelopeDependency, evidence_rows, valid_source_pin
+from recovery.quepaxa import Shard, data_directories, data_store_count
 
 CATALOG_GROUP = (1 << 63) | 1
 _CATALOG_APP = int.from_bytes(b"AFMCATL1", "big")
@@ -56,42 +56,13 @@ def checked_groups(groups):
     return tuple(groups)
 
 
-def data_store_count(groups):
-    return 2 + 4 * len(groups)
-
-
 def data_targets(node, incarnation, applications, root):
-    # Root projection and transaction sessions are shared across every shard.
-    targets = [
-        ("data", "data-apply-store", f"antfly/data-raft/apply/v1/{root}/root"),
-        ("primary", "api-transaction-sessions", f"antfly/data-sessions/v1/{root}"),
-    ]
-    for group, application in applications.items():
-        targets.extend(_shard_targets(node, incarnation, application, group, root))
-    return targets
-
-
-def _shard_targets(node, incarnation, application, group, root):
-    table = f"group-{group}/table-db"
-    primary = hashlib.sha256(
-        b"antfly/embedded/directory-table-owner/v1\0"
-        + f"antfly/quepaxa/table-root/v1/{root}".encode()
-        + group.to_bytes(8, "little")
-    ).hexdigest()
-    journal = hashlib.sha256(
-        b"antfly/quepaxa/change-journal/v1\0" + primary.encode()
-    ).hexdigest()
-    apply = f"antfly/data-raft/apply/v1/{root}"
-    return [
-        (
-            "wal",
-            f"group-{group}/node-{node}/wal",
-            f"quepaxa-wal/{incarnation}/{application}/{group}/1/{node}",
-        ),
-        ("data", f"data-apply-groups/group-{group}", f"{apply}/group-{group}"),
-        ("primary", table, primary),
-        ("primary", table + "/change_journal", journal),
-    ]
+    return data_directories(
+        node,
+        incarnation,
+        root,
+        (Shard(group, app) for group, app in applications.items()),
+    )
 
 
 def _index(rows, voters, per_voter, stores, envelopes):
@@ -180,7 +151,7 @@ def verify_receipts(report):
     index = _index(
         report.get("rotations"),
         range(4, 7),
-        data_store_count(groups),
+        data_store_count(len(groups)),
         stores,
         envelopes,
     )

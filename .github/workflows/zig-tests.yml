@@ -2318,7 +2318,7 @@ jobs:
           scripts/test_key_dependency.py
           scripts/test_kind_recovery.py
           scripts/test_kind_receipts.py
-          zig/bench/consensus/test_packaged_split_recovery.py
+          zig/bench/consensus/test_packaged_voter_recovery.py
           scripts/test_kind_volumes.py
           scripts/test_revoke_cluster_access.py
           scripts/test_rolling_recovery.py

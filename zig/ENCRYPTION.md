@@ -10494,16 +10494,32 @@ the successor shard, then restarted a metadata quorum and a data quorum.
 Registration inherited the split's decoder 357 floor. Both ranges recovered
 and accepted reads.
 
-The [packaged split drill](bench/consensus/packaged_split_recovery.py)
+The [packaged split drill](bench/consensus/packaged_voter_recovery.py)
 passed in both modes with stripped Debug arm64 packages on Linux
 (`528413720ade`) and macOS (`ecfe85c883ab`). Each run read 96 documents,
 updated both ranges in a single batch, then cold-started the data quorum
 again. Both voters returned the changed rows locally. Index queries
-found the new labels and excluded the old ones. The two voters retained
-20 distinct authenticated directory identities, including the two
-shared stores per voter. The Linux test used isolated container storage
-and loopback peers. It exercises decoder 357 registration separately
-from the six-volume kind drill.
+found the new labels and excluded the old ones. After the third voter
+caught up, the drill rotated all 30 active directory envelopes one voter
+at a time. A full cold restart confirmed that both projections and
+indexes survived, and each envelope rejected its previous key.
+
+The [QuePaxa directory inventory](../scripts/recovery/quepaxa.py)
+derives the active owners for both kind and the packaged drills. Each
+physical voter has one session store and one root apply store. Each
+active shard adds a WAL, group apply store, primary and change journal.
+Only the WAL changes identity with the membership epoch. Historical
+WAL archives have separate owners and require independent reconciliation
+before key retirement.
+
+With the same arm64 packages, the five-voter document outage on Linux
+and indexed relational drain on macOS each reconciled 30 live stores
+and ten retained copies across six data roots. In each case the audit
+reported ten dependencies after live rotation. It reported zero after
+rewrapping the retained copies and replaying four sealed archives for
+the outage or five for the drain. These counts cover only the local
+fixtures. The Linux package ran in isolated container storage with
+loopback peers, separately from the six-volume kind drill.
 
 In separate runs, three consecutive replacements moved
 a plaintext roster to encrypted storage using full relational history or

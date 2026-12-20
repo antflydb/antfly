@@ -1139,7 +1139,7 @@ packaged binary, run from `zig/` with Python 3.11 or later. Obtain the
 expected SHA-256 from the build or release manifest.
 
 ```sh
-python3 bench/consensus/packaged_split_recovery.py zig-out/bin/antfly \
+python3 bench/consensus/packaged_voter_recovery.py zig-out/bin/antfly \
   --binary-sha256 "$binary_sha256"
 ```
 
@@ -1154,7 +1154,19 @@ After the split, each scenario updates a row on either side of the
 boundary in one batch and cold-starts the data quorum again. It checks
 local projections, new and superseded index entries, and directory
 enrollment for both groups. The two groups share the voter root and
-transaction session stores.
+transaction session stores. The third voter then catches up. The drill
+stops each voter separately, rewraps its ten active envelopes, tests
+retries after a lost response, and checks both surviving voters. After
+all three restart, each must read both updated projections using only
+the new local keys. This checks live stores only.
+
+Use `--scenario five-drain` or `--scenario five-outage` to exercise
+retirement after five-voter replacement. These cases also reconcile
+offline directories and sealed history against the original keys,
+rewrap those retained copies, and replay the archives before checking
+the retirement report again. Run from a checkout with `scripts/recovery`
+and the retirement verifiers available. The container needs no cloud
+credentials or external network.
 
 ### Cold handoff between engines
 

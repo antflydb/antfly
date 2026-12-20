@@ -27,7 +27,8 @@ from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
 from recovery.kind import main, rotation_scripts
-from recovery.kind_receipts import checked_groups, data_store_count, data_targets
+from recovery.kind_receipts import checked_groups, data_targets
+from recovery.quepaxa import data_store_count
 
 DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
@@ -440,7 +441,7 @@ class DataDrill(Drill):
         self.verify_fleet()
         for node in DATA:
             self.rotate(node)
-        if len(self.evidence) != len(DATA) * data_store_count(self.groups):
+        if len(self.evidence) != len(DATA) * data_store_count(len(self.groups)):
             raise RuntimeError("incomplete data rotation")
         self.rotate_catalog(write_during_rotation=False)
         isolated = self.cold_reopen()

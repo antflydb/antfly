@@ -9,7 +9,7 @@ import sys
 
 import pytest
 
-import packaged_split_recovery as runner
+import packaged_voter_recovery as runner
 from hosted_catalog_recovery import require_encrypted_contents, sealed_segment
 
 
@@ -35,7 +35,7 @@ def test_package_change_stops_before_next_scenario(tmp_path, monkeypatch, capsys
     binary.write_bytes(b"fixture")
     modes = []
 
-    def swap(package, mode):
+    def swap(package, mode, scenario):
         modes.append(mode)
         package.write_bytes(b"changed")
 
@@ -68,7 +68,7 @@ def test_failed_drill_cleans_up_private_keys(tmp_path, monkeypatch):
 
     monkeypatch.setattr(runner.subprocess, "run", fail)
     with pytest.raises(subprocess.CalledProcessError):
-        runner.exercise(tmp_path / "antfly", "relational")
+        runner.exercise(tmp_path / "antfly", "relational", "split")
     assert not keys[0].parent.exists()
 
 
@@ -98,3 +98,44 @@ def test_split_projection_requires_the_addressed_local_copy(monkeypatch):
     hosted.require_split_projection(*args)
     with pytest.raises(AssertionError, match="403"):
         hosted.require_split_projection(*args)
+
+
+def test_cold_document_probe_only_retries_unavailable_loopback_address(monkeypatch):
+    import errno
+    from urllib.error import URLError
+    import hosted_catalog_recovery as hosted
+
+    errors = iter([errno.EADDRNOTAVAIL, None, errno.EADDRNOTAVAIL, errno.ECONNREFUSED])
+
+    def read(uri, method, timeout):
+        assert method == "GET" and 0 < timeout <= 8
+        error = next(errors)
+        if error:
+            raise URLError(OSError(error, "loopback"))
+        return 200, b'{"count":4}'
+
+    monkeypatch.setattr(hosted, "json_request", read)
+    monkeypatch.setattr(hosted.time, "sleep", lambda seconds: None)
+    args = ("http://voter", "first", 4, False)
+    assert hosted.assert_mixed_document(*args, cold=True) == {"loopback_unavailable": 1}
+    with pytest.raises(URLError):
+        hosted.assert_mixed_document(*args)
+    with pytest.raises(URLError):
+        hosted.assert_mixed_document(*args, cold=True)
+
+
+def test_rewrap_requires_every_pinned_envelope_before_first_change(
+    monkeypatch, tmp_path
+):
+    import hosted_catalog_recovery as hosted
+
+    stores = [(tmp_path / "first", "a", "PRIMARY"), (tmp_path / "second", "b", "DATA")]
+    expected = {path: {"sha256": owner} for path, owner, _ in stores}
+    observed = dict(expected)
+    observed[stores[-1][0]] = {"sha256": "changed"}
+    monkeypatch.setattr(hosted, "verify_directories", lambda *args: observed)
+    monkeypatch.setattr(
+        hosted.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected rewrap")
+    )
+    with pytest.raises(AssertionError):
+        hosted.rewrap_directories("antfly", stores, {}, {}, expected)

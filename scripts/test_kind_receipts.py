@@ -161,3 +161,47 @@ def test_each_shard_requires_a_matching_application_and_explicit_cipher():
     dep["member"] = dep["member"].replace("/18/", "/17/")
     with pytest.raises(ValueError):
         verify_receipts(report)
+
+
+def test_successor_inventory_keeps_only_the_active_epoch_per_group():
+    from recovery.quepaxa import Shard, data_directories
+
+    root = "01" * 16
+    incarnation = "61" * 32
+    parent = Shard(12, 91, 2)
+    child = Shard(13, 92)
+    stores = data_directories(103, incarnation, root, [parent, child])
+    owners = {store.path: store.owner for store in stores}
+    assert len(stores) == len(owners) == len(set(owners.values())) == 10
+    assert (
+        owners["group-12/node-103-quepaxa-epoch-2/wal"]
+        == f"quepaxa-wal/{incarnation}/91/12/2/103"
+    )
+    assert owners["group-13/node-103/wal"] == f"quepaxa-wal/{incarnation}/92/13/1/103"
+    assert owners["data-apply-store"] == f"antfly/data-raft/apply/v1/{root}/root"
+    assert owners["api-transaction-sessions"] == f"antfly/data-sessions/v1/{root}"
+    with pytest.raises(ValueError, match="duplicate"):
+        data_directories(103, incarnation, root, [parent, Shard(12, 91)])
+    with pytest.raises(ValueError):
+        data_directories(103, incarnation, root, [])
+    with pytest.raises(ValueError):
+        data_directories(103, incarnation, "0" * 32, [child])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        (0, 1, 1),
+        (2**63, 1, 1),
+        (1, 0, 1),
+        (1, 2**64, 1),
+        (1, 2, True),
+        (1, 1, 0),
+        (1, 1, 2**64),
+    ],
+)
+def test_active_inventory_rejects_invalid_shard_identity(args):
+    from recovery.quepaxa import Shard
+
+    with pytest.raises(ValueError):
+        Shard(*args)

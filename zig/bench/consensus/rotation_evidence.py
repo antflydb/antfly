@@ -186,7 +186,10 @@ def audit_rotation(
             capture_output=True,
             timeout=30,
         )
-        assert result.returncode == expected_exit, (result.stdout, result.stderr)
+        # Exit 1 also covers Python startup failures. A blocked retirement
+        # requires a structured fleet report, not just the process status.
+        if result.returncode != expected_exit or not result.stdout.strip():
+            raise AssertionError((result.returncode, result.stdout, result.stderr))
         fleet = json.loads(result.stdout)["fleet"]
         verified = fleet["voter_recovery"]
         assert verified["status"] == "verified" and verified["voter_count"] == len(
