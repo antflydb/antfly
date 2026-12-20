@@ -1123,6 +1123,26 @@ can require the missing data voter to activate a new protocol version. If
 BEGIN returns an unknown outcome, the test checks the durable session
 status, restarts that voter and retries the same transaction ID.
 
+The [SQL population and lock scenario](../../e2e/antfly/test_sql_population.py)
+provisions a shared administrator instance on fresh authenticated servers.
+A data gateway submits table copies and materialized view jobs, and the
+metadata worker checks that principal against its local grants. The scenario
+holds prepared row and table locks and session advisory locks across a cold
+restart of both majorities. Both engines passed the paired run in 410.49
+seconds on macOS arm64 with stripped Debug binary SHA-256
+`bbf41f6e2078cd471a1f414ace7bc9647aae577299dca23083c0e88efea61a56`.
+This is a separate run from the 94-scenario matrix below.
+
+Remote SQL sessions pin a catalog incarnation and session epoch. A lagging
+replica can trigger one quorum read at the same cut. A newer projection can
+answer a point lookup only when every intervening epoch proves the key
+unchanged. The [session record](../../pkg/antfly/src/metadata/transaction_session_record.zig)
+retains up to 16 such proofs per group, each covering up to 64 keys.
+Missing history and fingerprint collisions invalidate the proof. Scans and
+counts require the exact epoch. Session admission can reopen a conflicting
+read before execution and must check the original owner and any supplied
+tenure again. An uncertain SQL mutation is never replayed by this path.
+
 The stripped ReleaseFast servers at `e038941a8e` also passed the shared
 SQL scope-retirement test on both backends. The test checks that schema
 retirement preserves a sibling table, then drops the database with

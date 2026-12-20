@@ -86,6 +86,63 @@ pub fn internalKey(key: []const u8) bool {
     return std.mem.eql(u8, key, epoch_key) or std.mem.startsWith(u8, key, cache_namespace);
 }
 
+// A continuation may land on a replica that has applied unrelated
+// sessions since the quorum read. Keep a bounded record of touched keys
+// for point reads only. Missing epochs (including older writers), hash
+// collisions and large batches all conservatively invalidate the proof.
+const history_slots = 16;
+const history_max_keys = 64;
+const history_prefix = cache_namespace ++ "changes-v1/";
+
+fn historyKey(a: std.mem.Allocator, group: u64, epoch: u64) ![]u8 {
+    return keyAlloc(a, group, history_prefix ++ [_]u8{@intCast(epoch % history_slots)});
+}
+
+fn keyFingerprint(key: []const u8) [8]u8 {
+    var digest: [Digest.digest_length]u8 = undefined;
+    Digest.hash(key, &digest, .{});
+    return digest[0..8].*;
+}
+
+fn writeHistory(txn: anytype, a: std.mem.Allocator, group: u64, epoch: u64, changes: []const Change) !void {
+    if (changes.len > history_max_keys) return;
+    const key = try historyKey(a, group, epoch);
+    defer a.free(key);
+    var bytes: [9 + 8 * history_max_keys]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], epoch, .little);
+    // Point observations are encoded as compare-and-put of identical
+    // bytes. They check the writer's cut without changing the reader's.
+    var count: usize = 0;
+    for (changes) |change| {
+        if (!change.expected_is_digest and !change.value_is_splice) {
+            if (change.expected) |old| {
+                if (change.value) |new| if (std.mem.eql(u8, old, new)) continue;
+            } else if (change.value == null) continue;
+        }
+        bytes[9 + 8 * count ..][0..8].* = keyFingerprint(change.key);
+        count += 1;
+    }
+    bytes[8] = @intCast(count);
+    try txn.put(key, bytes[0 .. 9 + 8 * count]);
+}
+
+pub fn unchangedPoint(txn: anytype, a: std.mem.Allocator, group: u64, logical: []const u8, prior: u64, current: u64) !bool {
+    if (prior >= current or current - prior > history_slots or internalKey(logical)) return false;
+    const needle = keyFingerprint(logical);
+    var epoch = prior;
+    while (epoch < current) {
+        epoch += 1;
+        const key = try historyKey(a, group, epoch);
+        defer a.free(key);
+        const bytes = (try optionalGet(txn, key)) orelse return false;
+        if (bytes.len < 9 or std.mem.readInt(u64, bytes[0..8], .little) != epoch) return false;
+        const count: usize = bytes[8];
+        if (count > history_max_keys or bytes.len != 9 + 8 * count) return false;
+        for (0..count) |i| if (std.mem.eql(u8, bytes[9 + 8 * i ..][0..8], &needle)) return false;
+    }
+    return true;
+}
+
 fn cacheKey(a: std.mem.Allocator, group: u64, logical: []const u8) ![]u8 {
     var prefix: [96]u8 = undefined;
     return std.mem.concat(a, u8, &.{ try prefixForGroup(&prefix, group), entry_prefix, logical[session_prefix.len..] });
@@ -384,6 +441,7 @@ pub fn apply(txn: anytype, a: std.mem.Allocator, group: u64, bytes: []const u8) 
     var marker: [16]u8 = undefined;
     std.mem.writeInt(u64, marker[0..8], next, .little);
     std.mem.writeInt(u64, marker[8..16], gen, .little);
+    try writeHistory(txn, a, group, next, record.changes);
     try txn.put(epoch_physical, marker[0..8]);
     try txn.put(marker_key, &marker);
     if (summary.writes_count or carry_count) try txn.put(count_stamp, marker[0..8]);
@@ -457,6 +515,26 @@ test "replicated session compare and set rejects lost updates and scan phantoms 
     try std.testing.expectEqual(@as(u8, 3), compact[0]);
     try std.testing.expect(try apply(&map, a, 7, compact));
     try std.testing.expect(!try apply(&map, a, 7, compact));
+    try std.testing.expect(try unchangedPoint(&map, a, 7, "other", 0, 2));
+    try std.testing.expect(!try unchangedPoint(&map, a, 7, "receipt", 1, 2));
+    try std.testing.expect(!try unchangedPoint(&map, a, 7, epoch_key, 1, 2));
+    try std.testing.expect(!try unchangedPoint(&map, a, 8, "other", 0, 2));
+    // Missing or malformed history cannot validate a point read. An old
+    // writer may have advanced the epoch without recording its changes.
+    const gap = try historyKey(a, 7, 1);
+    defer a.free(gap);
+    try map.put(gap, "bad");
+    try std.testing.expect(!try unchangedPoint(&map, a, 7, "other", 0, 2));
+    try map.delete(gap);
+    try std.testing.expect(!try unchangedPoint(&map, a, 7, "other", 0, 2));
+    try std.testing.expect(try unchangedPoint(&map, a, 7, "other", 1, 2));
+    const observed = try encode(a, .{ .changes = &.{.{ .key = "receipt", .expected = "committed", .value = "committed" }} });
+    defer a.free(observed);
+    try std.testing.expect(try apply(&map, a, 17, first));
+    try std.testing.expect(try apply(&map, a, 17, compact));
+    try std.testing.expect(try apply(&map, a, 17, observed));
+    try std.testing.expect(try unchangedPoint(&map, a, 17, "receipt", 2, 3));
+    try std.testing.expect(!try unchangedPoint(&map, a, 17, "receipt", 1, 3));
     const old_plan = "{\"id\":1,\"execution_plan\":\"retained plan that is longer than the splice header\"}";
     const new_plan = "{\"id\":1,\"execution_plan\":\"retained plan that is longer than the splice header\",\"terminal\":true}";
     Digest.hash(old_plan, &digest, .{});

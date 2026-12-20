@@ -12,6 +12,7 @@ test_relational_integrity_recovery.py::test_schema_rewrite_recovers_dependency_c
 test_relational_integrity_recovery.py::test_truncate_child_retires_external_parent_references[truncate_parent_activation-{engine}]
 test_replication_recovery.py::test_rolling_restarts_preserve_live_writes_and_catalog_receipts[{engine}]
 test_schema_migration.py::test_distributed_schema_rebuild_across_gateways[{engine}]
+test_sql_population.py::test_population_and_lock_ownership_survive_cold_majorities[{engine}]
 test_system_catalog.py::test_distributed_concurrent_reads_follow_rename_and_deletion[{engine}]
 test_system_catalog.py::test_distributed_enrichment_removal_survives_cold_catalog[{engine}]
 test_system_catalog.py::test_distributed_session_binding_survives_name_reuse[activated-{engine}]

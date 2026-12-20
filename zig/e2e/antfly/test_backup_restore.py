@@ -1385,6 +1385,7 @@ class ThreeByThreeBackupCluster:
         cli_binary: str | None = None,
         auth_enabled: bool | None = None,
         metadata_auth_enabled: bool = True,
+        shared_bootstrap_admin: bool = False,
         enroll_store_roots: bool = False,
         catalog_compact_after_entries: int | None = None,
         repair_placements: bool = False,
@@ -1415,6 +1416,8 @@ class ThreeByThreeBackupCluster:
         if auth_enabled is not None:
             self.auth_enabled = auth_enabled
         self.process_env = dict(os.environ)
+        if shared_bootstrap_admin:
+            self.process_env["ANTFLY_BOOTSTRAP_ADMIN_INSTANCE"] = secrets.token_hex(16)
         if self.auth_enabled:
             self.process_env["ANTFLY_BOOTSTRAP_ADMIN_PASSWORD"] = (
                 AUTH_BOOTSTRAP_PASSWORD

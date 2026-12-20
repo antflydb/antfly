@@ -511,7 +511,10 @@ pub const Request = struct {
         if (metadata.failed) return true;
         var authenticated = identity;
         var coordinator: @import("session.zig").Coordinator = .{ .server = server, .identity = &authenticated, .context = self.attach(self.native.context) };
-        try @import("session.zig").Coordinator.failed(&coordinator, .{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id);
+        @import("session.zig").Coordinator.failed(&coordinator, .{ .principal = loan.controller.principal, .database = metadata.database, .namespace = metadata.namespace }, id) catch |err| {
+            std.log.warn("SQL failure cleanup requires connection retirement err={s}", .{@errorName(err)});
+            return err;
+        };
         return true;
     }
 

@@ -237,6 +237,21 @@ physical root and its signing key to the catalog incarnation. The fixture
 enrolls the initial cohort before the test runs. When adding a new voter,
 enroll its root before requesting a proof from it.
 
+### Authenticated SQL population and lock recovery
+
+The population test runs the same SQL workload on a small cluster and on
+three data and three metadata voters. The larger fixture provisions a fresh
+admin instance ID across all six stores so the metadata worker can verify
+the submitting principal. It checks copied rows and refreshed materialized
+views, restarts cold majorities, and verifies prepared row and table locks
+and session advisory locks before resolving them. Run both engines from
+the Zig directory with a current binary.
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest -n0 \
+  e2e/antfly/test_sql_population.py
+```
+
 ## Rolling restart and upgrade recovery
 
 The rolling test starts three metadata and three data voters. It kills one
@@ -311,7 +326,8 @@ library and add `--include-recovery` to the same command. This also runs
 [additional paired workflows](replication_recovery_matrix.txt) covering PDF region
 recovery after a cold restart, grouped sources, foreign keys, row policies,
 schema publication with a lost reply or coordinator crash, SQL extension
-loading, catalog lifecycle, enrichment worker handoff, rolling restarts and
+loading, SQL population and lock recovery, catalog lifecycle, enrichment
+worker handoff, rolling restarts and
 tenant isolation. The tenant scenarios use authenticated data gateways on
 both engines. The gateway SDK case requires Go with `GOEXPERIMENT=simd`
 support. It checks the SQL capability probe and uses the Go client to create,

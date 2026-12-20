@@ -90,7 +90,16 @@ pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8
     const cut: Cut = .{ .identity = identity, .epoch = try record.readEpoch(txn, scratch, identity.group) };
     var result: ReadResult = .{ .cut = cut };
     if (request.cut) |expected| {
-        if (!std.meta.eql(expected, cut)) return std.json.Stringify.valueAlloc(a, result, .{});
+        if (!std.meta.eql(expected, cut)) {
+            if (!std.meta.eql(expected.identity, identity) or request.selection != .get)
+                return std.json.Stringify.valueAlloc(a, result, .{});
+            const logical = try decodeBytes(scratch, request.selection.get, 512);
+            if (!try record.unchangedPoint(txn, scratch, identity.group, logical, expected.epoch, cut.epoch))
+                return std.json.Stringify.valueAlloc(a, result, .{});
+            // The canonical value (including absence) is still the one at
+            // the caller's original cut. Never advance the reader's epoch.
+            result.cut = expected;
+        }
     }
     switch (request.selection) {
         .epoch => {},

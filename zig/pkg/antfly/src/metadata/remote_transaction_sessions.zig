@@ -119,12 +119,28 @@ const Read = struct {
     }
 
     fn query(self: *const Read, a: A, selection: @FieldType(wire.Read, "selection")) !std.json.Parsed(wire.ReadResult) {
-        const response = try self.runtime.call(a, self.context, .{ .transaction_session_read = .{ .cut = self.cut, .selection = selection } });
+        // Endpoint affinity can change between opening the quorum cut and
+        // reading a key. A lagging projection cannot prove lease loss. Ask
+        // for one quorum read, accepting only the original exact cut.
+        const local_read = try self.fetch(a, .{ .cut = self.cut, .selection = selection });
+        if (local_read.value.cut.epoch == self.cut.epoch) return local_read;
+        defer local_read.deinit();
+        if (local_read.value.cut.epoch > self.cut.epoch) {
+            std.log.debug("transaction session read cut changed epoch={d} current={d} selection={s}", .{ self.cut.epoch, local_read.value.cut.epoch, @tagName(selection) });
+            return error.SessionLeaseLost;
+        }
+        const quorum = try self.fetch(a, .{ .selection = selection });
+        errdefer quorum.deinit();
+        if (quorum.value.cut.epoch != self.cut.epoch) return error.SessionLeaseLost;
+        return quorum;
+    }
+
+    fn fetch(self: *const Read, a: A, input: wire.Read) !std.json.Parsed(wire.ReadResult) {
+        const response = try self.runtime.call(a, self.context, .{ .transaction_session_read = input });
         defer a.free(response);
         const value = try std.json.parseFromSlice(wire.ReadResult, a, response, .{ .allocate = .alloc_always });
         errdefer value.deinit();
         if (!std.meta.eql(value.value.cut.identity, self.cut.identity)) return error.CatalogGenerationChanged;
-        if (value.value.cut.epoch != self.cut.epoch) return error.SessionLeaseLost;
         return value;
     }
 
@@ -251,6 +267,8 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         store: *erased.Store,
         competitor: ?*erased.Store = null,
         proposals: usize = 0,
+        lag_once: bool = false,
+        quorum_gets: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
 
         fn call(ptr: *anyopaque, a: A, request: Context, input: catalog.Call) ![]u8 {
@@ -258,6 +276,15 @@ test "remote transaction sessions share commits and reject stale read cuts" {
             try std.testing.expect(request.setting_admin);
             switch (input) {
                 .transaction_session_read => |query| {
+                    if (query.selection == .get) {
+                        if (query.cut == null) self.quorum_gets += 1;
+                        if (self.lag_once) {
+                            self.lag_once = false;
+                            var lagging = query.cut.?;
+                            lagging.epoch -= 1;
+                            return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = lagging }, .{});
+                        }
+                    }
                     if (self.competitor) |other| {
                         if (query.selection == .get) {
                             const key = try wire.decodeBytes(a, query.selection.get, 512);
@@ -266,7 +293,11 @@ test "remote transaction sessions share commits and reject stale read cuts" {
                                 self.competitor = null;
                                 var edit = try other.beginWrite();
                                 errdefer edit.abort();
-                                try edit.put("unrelated", "gateway two");
+                                // Change the canonical bytes but retain the
+                                // same lease tenure, as a renewal would.
+                                const updated = try std.mem.concat(a, u8, &.{ try edit.get(key), " " });
+                                defer a.free(updated);
+                                try edit.put(key, updated);
                                 try edit.commit();
                             }
                         }
@@ -315,13 +346,28 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectError(error.SessionLeaseLost, old_read.get("receipt"));
     var current = try second.store.beginRead();
     defer current.abort();
+    fixture.lag_once = true;
     try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
+    try std.testing.expectEqual(@as(usize, 1), fixture.quorum_gets);
     var ordered = try current.openCursor();
     defer ordered.close();
     try std.testing.expectEqualStrings("receipt", (try ordered.last()).?.key);
     try std.testing.expect((try ordered.prev()) == null);
 
-    // A second gateway changes an unrelated key after the first has read
+    // A point lookup can consume the original cut after unrelated writes.
+    // Neither a scan nor a changed key may claim that same proof.
+    {
+        var edit = try first.store.beginWrite();
+        errdefer edit.abort();
+        try edit.put("another-session", "first");
+        try edit.commit();
+    }
+    try std.testing.expectEqualStrings("\x00\x80\xff", try current.get("receipt"));
+    try std.testing.expectError(error.NotFound, current.get("still-missing"));
+    try std.testing.expectError(error.SessionLeaseLost, current.get("another-session"));
+    try std.testing.expectError(error.SessionLeaseLost, ordered.first());
+
+    // A second gateway touches the lease after the first has read
     // the session and before it reads the lease. Only the rebuilt edit may
     // reach the compare endpoint. The SQL statement itself runs once.
     var registry = sessions.SessionRegistry.initWithOptions(&first.durable, sessions.SessionLeaseStore.initFromDurable(&first.durable), 30 * std.time.ns_per_s, null, 8, null);
@@ -329,9 +375,39 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     const id = sessions.newSessionTxnId(7);
     _ = try registry.beginForPrincipalWithSettingsAndId(a, .{ .sql = .{ .database = "main", .namespace = "public", .isolation = .read_committed, .mode = .read_write } }, 7, "alice", &.{}, null, id);
     const guard = try registry.mutation(a, id, 7);
+    registry.durable_scope = .cluster_shared;
+    const before_admission = fixture.proposals;
+    fixture.competitor = &second.store;
+    var admission = try registry.admitSql(a, id, "alice", 7, null, null);
+    defer admission.state.deinit(a);
+    try std.testing.expect(fixture.competitor == null);
+    try std.testing.expectEqualDeep(guard, admission.guard);
+    try std.testing.expectEqual(before_admission + 1, fixture.proposals);
+    var stale = guard;
+    stale.tenure = guard.tenure.? +% 1;
+    try std.testing.expectError(error.SessionLeaseLost, registry.admitSql(a, id, "alice", 7, null, stale));
+    try std.testing.expectEqual(before_admission + 1, fixture.proposals);
     const proposals = fixture.proposals;
     fixture.competitor = &second.store;
     _ = (try registry.stageValidated(a, guard, &.{ .tables = &.{} }, null)).?;
     try std.testing.expect(fixture.competitor == null);
     try std.testing.expectEqual(proposals + 2, fixture.proposals);
+    // The quorum advanced while the first projection was behind. Never
+    // splice the newer result into a transaction pinned to an older epoch.
+    fixture.lag_once = true;
+    try std.testing.expectError(error.SessionLeaseLost, current.get("receipt"));
+    try std.testing.expectEqual(@as(usize, 2), fixture.quorum_gets);
+    var before_delete = try second.store.beginRead();
+    defer before_delete.abort();
+    for (0..17) |i| {
+        {
+            var edit = try first.store.beginWrite();
+            errdefer edit.abort();
+            if (i == 0) try edit.delete("another-session") else try edit.put("other", std.mem.asBytes(&i));
+            try edit.commit();
+        }
+        if (i == 0) try std.testing.expectError(error.SessionLeaseLost, before_delete.get("another-session"));
+        if (i == 15) try std.testing.expectEqualStrings("\x00\x80\xff", try before_delete.get("receipt"));
+    }
+    try std.testing.expectError(error.SessionLeaseLost, before_delete.get("receipt"));
 }

@@ -5346,6 +5346,25 @@ pub const SessionRegistry = struct {
         };
     }
 
+    // The remote adapter reports a changed read epoch as SessionLeaseLost.
+    // Distinguish that storage conflict from a missing, expired or replaced
+    // lease observed by the admission checks themselves.
+    const AdmissionRead = struct {
+        txn: *backend_erased.ReadTxn,
+        changed: bool = false,
+
+        fn get(self: *@This(), key: []const u8) ![]const u8 {
+            return self.txn.get(key) catch |err| {
+                if (err == error.SessionLeaseLost) self.changed = true;
+                return err;
+            };
+        }
+
+        fn openReadScope(self: *@This(), alloc: std.mem.Allocator) !backend_erased.ReadScope {
+            return self.txn.openReadScope(alloc);
+        }
+    };
+
     fn admitDurableSql(self: *SessionRegistry, alloc: std.mem.Allocator, durable: *DurableSessionStore, id: db_mod.types.TxnId, principal: ?[]const u8, owner: u64, connection: ?[32]u8, prior: ?Mutation, cached: ?Session) !SqlAdmission {
         switch (durable.backend) {
             .docstore => |store| {
@@ -5354,9 +5373,20 @@ pub const SessionRegistry = struct {
                 return self.admitSqlTxn(alloc, &txn, id, principal, owner, connection, prior, cached);
             },
             .runtime => |store| {
-                var txn = try store.beginRead();
-                defer txn.abort();
-                return self.admitSqlTxn(alloc, &txn, id, principal, owner, connection, prior, cached);
+                // A concurrent update to an unrelated session can advance
+                // the remote epoch between reading the session and its lease.
+                // Rebuild only this read, before any statement executes. The
+                // original admission guard must match on every attempt.
+                var attempt: usize = 0;
+                while (true) : (attempt += 1) {
+                    var txn = try store.beginRead();
+                    defer txn.abort();
+                    var read = AdmissionRead{ .txn = &txn };
+                    return self.admitSqlTxn(alloc, &read, id, principal, owner, connection, prior, cached) catch |err| {
+                        if (read.changed and self.durableMissIsAuthoritative() and DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                        return err;
+                    };
+                }
             },
         }
     }

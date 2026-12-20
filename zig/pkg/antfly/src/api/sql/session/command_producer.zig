@@ -491,9 +491,19 @@ fn loadMode(store: *transactions.DurableSessionStore, a: A, id: [32]u8, comptime
             break :blk if (indexed) try readIndexedTxn(a, &txn, id) else try readTxn(a, &txn, id);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginRead();
-            defer txn.abort();
-            break :blk if (indexed) try readIndexedTxn(a, &txn, id) else try readTxn(a, &txn, id);
+            // A renewal can update the command record during a lock wait.
+            // Reopen the entire read (including its work index) before the
+            // caller checks the ticket. No command has been submitted here.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try backend.beginRead();
+                defer txn.abort();
+                const loaded = if (indexed) readIndexedTxn(a, &txn, id) else readTxn(a, &txn, id);
+                break :blk loaded catch |err| {
+                    if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+            }
         },
     };
 }
