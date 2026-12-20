@@ -1942,13 +1942,20 @@ cold restart, both successor voters return the same receipt for the
 interrupted write, preserve its single effect, and reject a changed payload
 under that key. The losing plan still conflicts after activation.
 
-The fixture performs two further replacements with four public clients
+The fixture performs six further replacements with four public clients
 issuing identified increments and strong reads during each cutover. After
 each cutover, the cold metadata quorum replays every earlier activation and
 still reports the newest roster. Only the two newest data voters restart.
 Both replay the original and cutover write receipts and return the expected
 counters before and after retry. The third metadata voter stays offline
-throughout these three replacements and their cold recoveries.
+throughout these seven replacements and their cold recoveries.
+
+A returning data voter that missed the six live replacements then forms a
+cold quorum with the newest voter. Both must serve every acknowledged
+counter. The returning voter commits a new identified increment before
+losing its repair donor. It restarts with the other current voter, which
+was offline for that increment. Both must recover the same response and
+return the counter at exactly two before and after retry.
 
 In two runs with stripped Debug executables on arm64 macOS, the four
 cutovers with concurrent traffic acknowledged 51 increments in total. The

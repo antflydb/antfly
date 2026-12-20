@@ -8900,7 +8900,11 @@ def assert_initial_placement(
                 donor_voter, leaving = second_replacement, witness
                 activations = [ready, second_ready]
                 acknowledged = {}
-                for epoch, incoming in ((3, 106), (4, 107)):
+                # Advance through multiple generations of previously fresh
+                # donors. Every cold recovery must retain the entire history.
+                replacements = 8
+                for epoch in range(3, replacements + 1):
+                    incoming = 106 + (epoch - 3)
                     stores = register_data_root(incoming)
                     next_roster = [
                         incoming if voter == leaving else voter for voter in roster
@@ -9027,10 +9031,62 @@ def assert_initial_placement(
                             assert_mixed_document(
                                 api, key, count, indexed=False, cold=True
                             )
+                    assert len(activations) == epoch
+                    print(
+                        f"Cold quorum verified {epoch} activations and "
+                        f"{sum(acknowledged.values())} concurrent increments",
+                        flush=True,
+                    )
                     roster = next_roster
                     donor_voter, leaving = incoming, donor_voter
+                # The third voter missed every one of the live cutovers.
+                # Only one current voter is available to repair it, so a
+                # successful strong read requires the returning vote.
+                (returning,) = set(roster) - set(quorum)
+                recovered = cold_open_data_majority(
+                    stores, (returning, donor_voter), read_path
+                )
+                for voter in (returning, donor_voter):
+                    api = recovered[voter]["api_url"]
+                    assert_original_receipt(api)
+                    for key, count in acknowledged.items():
+                        assert_mixed_document(api, key, count, indexed=False, cold=True)
+                # Force the repaired voter to carry a new acknowledged write
+                # into a different cold majority without its repair donor.
+                fresh_headers = {"Idempotency-Key": f"{group}:after-late-repair"}
+                status, payload = json_request(
+                    recovered[returning]["api_url"] + batch_path,
+                    "POST",
+                    retry_batch,
+                    headers=fresh_headers,
+                )
+                assert status == 201, (status, payload)
+                fresh_receipt = json.loads(payload)
+                assert fresh_receipt["status"] == "committed", fresh_receipt
+                assert fresh_receipt["transformed"] == 1, fresh_receipt
+                (other,) = set(quorum) - {donor_voter}
+                final = cold_open_data_majority(
+                    recovered, (returning, other), read_path
+                )
+                for voter in (other, returning):
+                    api = final[voter]["api_url"]
+                    assert_mixed_document(api, retry_key, 2, indexed=False, cold=True)
+                    status, payload = json_request(
+                        api + batch_path, "POST", retry_batch, headers=fresh_headers
+                    )
+                    assert status == 201 and json.loads(payload) == fresh_receipt, (
+                        status,
+                        payload,
+                    )
+                    assert_mixed_document(api, retry_key, 2, indexed=False, cold=True)
                 print(
-                    "Four replacements preserved exact receipts and every acknowledged increment on cold majorities",
+                    f"Returning voter {returning} formed a cold quorum with "
+                    f"{donor_voter} after missing {replacements - 2} live cutovers "
+                    f"and recovered its next write with {other} after donor loss",
+                    flush=True,
+                )
+                print(
+                    f"{replacements} replacements preserved exact receipts and every acknowledged increment on cold majorities",
                     flush=True,
                 )
             return
@@ -11793,7 +11849,7 @@ if __name__ == "__main__":
         dest="voter_replacement",
         action="store_const",
         const="repeated-compacted",
-        help="Replace voters twice and verify retirement of a compacted voter",
+        help="Verify compacted retirement and cold recovery across eight voter replacements",
     )
     qualification.add_argument(
         "--resume-voter-replacement",

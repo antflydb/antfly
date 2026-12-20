@@ -2067,11 +2067,15 @@ restarts its scan on a fresh catalog cut when a concurrent reservation or
 placement change invalidates its candidate.
 [Competing replacement scenarios](../../bench/consensus/README.md#quepaxa-voter-replacement)
 
-The fixture now completes four consecutive replacements of one shard. The last
-two run with public writes and strong reads in flight. After each, a cold
+The fixture now completes eight consecutive replacements of one shard. The last
+six run with public writes and strong reads in flight. After each, a cold
 metadata quorum replays every activation and retains the newest roster. A
 cold data majority replays the old receipt and all acknowledged increments
-from the two cutovers. The cross-shard scenario also runs two consecutive
+from all six live cutovers. A voter that missed those six cutovers recovers
+with one current peer, accepts a new increment and recovers its receipt in
+a second cold majority without the peer that repaired it.
+
+The cross-shard scenario also runs two consecutive
 automatic drains across the same pair of transaction shards with cold recovery
 between drains. Both newly recovered data voters agree on the terminal row pairs
 for the full transaction history. Recovery under sustained placement churn
