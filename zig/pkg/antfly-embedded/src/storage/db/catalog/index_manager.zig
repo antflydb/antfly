@@ -25453,6 +25453,25 @@ pub const IndexManager = struct {
         try fs_paths.syncDirPortable(io, canonical_path);
     }
 
+    /// Replica repair may project explicitly supplied vectors from committed
+    /// rows. Named producers, multi-source indexes and generated embeddings
+    /// require their own publication authority.
+    pub fn isReplicaAuthoredVector(self: *const IndexManager, cfg: types.IndexConfig) !bool {
+        switch (cfg.kind) {
+            inline .dense_vector, .sparse_vector => |kind| {
+                const parse = if (kind == .dense_vector) parseDenseConfig else parseSparseConfig;
+                const vector = try parse(self.alloc, cfg.config_json);
+                defer vector.deinit(self.alloc);
+                if (!vector.external or vector.embedding_names.len != 0) return false;
+                if (vector.embedding_name) |name| {
+                    if (!std.mem.eql(u8, name, cfg.name)) return false;
+                }
+                return !try self.configRequiresEnrichmentReplay(cfg);
+            },
+            else => return false,
+        }
+    }
+
     fn configRequiresEnrichmentReplay(self: *const IndexManager, cfg: types.IndexConfig) !bool {
         switch (cfg.kind) {
             .full_text => {

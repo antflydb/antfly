@@ -8173,6 +8173,8 @@ six native processes on a disposable encrypted volume, with primary,
 Raft WAL and transfer protection enabled. It checks probe rejection,
 cross-tenant denial, conflicting revisions, revocation and regrant.
 The local APFS run passed with macOS CLI SHA-256 prefix `ecfe85c883ab`.
+Both this test and the encrypted document grant withdrawal test passed
+again with stripped Debug CLI `f715d87104a1`.
 [Gateway integration tests](e2e/antfly/test_tenant_failover.py)
 · [Go issuer and grant lifecycle tests](../go/pkg/sdk/tenant_gateway_test.go)
 
@@ -11084,6 +11086,29 @@ checkpoints protect posting lists, document mappings, scores and compaction
 records. Restore an encrypted logical archive into a fresh owner to rebuild
 the index under new keys. [Sparse storage](pkg/antfly-embedded/src/sparse/sparse.zig) · [Cold restore regression](../py/packages/embedded/tests/test_directory_sparse_encryption.py)
 
+A replica can rebuild an external vector index from committed embeddings
+under the same name when it owns the repair. The activation fence still
+applies. Generated, aliased and multi-source embeddings remain outside
+this path. The [encrypted follower test](pkg/antfly-embedded/src/storage/db/db.zig)
+exercises dense and sparse repair with and without ownership.
+
+Stripped macOS Debug CLI `f715d87104a1` passed the [encrypted APFS
+vector and graph tests](e2e/antfly/test_backup_restore.py) on Raft and
+QuePaxa. The vector tests check local rows on three voters and ranked
+results through each API before and after two cold restarts. The second
+write reverses the expected ranking. With the processes stopped, the
+[physical checks](e2e/antfly/encrypted_indexes.py) authenticate dense
+posting controls, segments and committed WAL extents, plus sparse runs
+and WALs. Routed searches alone cannot prove local index readiness.
+
+The fixture waits for local sparse storage on every voter before writing.
+Raft also installs dense storage first. QuePaxa adds the dense index after
+the write. Other orderings remain open. In separate trials, Raft could
+stall during dense publication or lack sparse files on one voter when
+writes preceded local admission. QuePaxa returned the expected results
+when both indexes were added after the write, but reported incomplete
+sparse publication and two pending source outcomes.
+
 The `graph` enrollment also protects separate
 forward and reverse adjacency stores. Each derives its key from the
 mounted table, logical index name and direction. The two stores protect
@@ -13605,6 +13630,14 @@ with the files on cold reopen and again on six replacement volumes.
 All three data voters reopened in isolation. After quorum recovery and
 a further write after volume restore, every voter read all nine rows.
 Hosted IAM, KMS and snapshot retention require separate qualification.
+
+The three-shard repeat used Linux arm64 binary `528413720ade` and the
+role-aware receipt verifier. It rotated 42 data and six catalog envelopes.
+Each isolated data voter read 21 rows. The drill restored all six volumes,
+verified all 48 envelopes and reached 27 writes including three after
+restore. Offline replay accepted the three-shard inventory and rejected
+the same report with an expected shard count of one. This used local
+kind storage and a different binary from the macOS vector recovery tests.
 
 The older 15-store measurements below predate session encryption.
 

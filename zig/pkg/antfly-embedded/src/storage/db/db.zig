@@ -22400,6 +22400,8 @@ pub const DB = struct {
     }
 
     fn isReplicaLocalIndexRepair(self: *DB, alloc: Allocator, config: types.IndexConfig) !bool {
+        if (config.kind == .dense_vector or config.kind == .sparse_vector)
+            return self.core.index_manager.isReplicaAuthoredVector(config);
         if (config.kind != .graph) return index_manager_mod.isReplicaLocalIndex(alloc, config);
         var graph = try index_manager_mod.parseGraphConfig(alloc, config.config_json);
         defer graph.deinit(alloc);
@@ -191258,4 +191260,81 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
     try std.testing.expectEqual(@as(usize, 0), hits[0].highlights.len);
     try std.testing.expectEqual(@as(usize, 1), chunks[0].highlights.len);
     try std.testing.expectEqualStrings("alpha bird", chunks[0].highlights[0].fragments[0].text);
+}
+
+test "replica local authored vector repair on an encrypted follower requires ownership and excludes providers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ring", .data =
+        \\{"active":"a","keys":[{"id":"a","key":"abababababababababababababababababababababababababababababababab"}]}
+    });
+    const path = try tmp.dir.realPathFileAlloc(io, "ring", a);
+    defer a.free(path);
+    var ring = @import("../../common/secret_keyring.zig").Keyring{ .alloc = a, .io = io, .path = path };
+    const Fence = struct {
+        owns: bool = false,
+
+        fn current(ptr: *anyopaque) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.owns;
+        }
+    };
+    for ([_]bool{ false, true }) |sparse| {
+        var dir = try TestDirectory.init("replica-local-vector");
+        defer dir.cleanup();
+        var options = OpenOptions{ .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };
+        options.primary_backend = .{ .lsm = db_config.primary_lsm_options_default };
+        options.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = if (sparse) "sparse" else "dense", .index_format = .graph };
+        var db = try DB.open(a, dir.path(), options);
+        defer db.close();
+        // A follower can receive the committed artifacts before it observes
+        // the catalog activation. Only one of the two rows has a vector.
+        try db.batch(.{ .writes = &.{
+            .{ .key = "covered", .value = if (sparse) "{\"body\":\"alpha\",\"_embeddings\":{\"img\":{\"indices\":[7],\"values\":[1]}}}" else "{\"body\":\"alpha\",\"_embeddings\":{\"img\":[1,0,0]}}" },
+            .{ .key = "other", .value = "{\"body\":\"beta\"}" },
+        } });
+        const cfg = types.IndexConfig{
+            .name = "img",
+            .kind = if (sparse) .sparse_vector else .dense_vector,
+            .config_json = "{\"field\":\"embedding\",\"dims\":3,\"metric\":\"l2_squared\",\"external\":true}",
+        };
+        const repair_id = (try db.admitManagedIndex(cfg)) orelse return error.ExpectedBackfill;
+        var fence = Fence{};
+        var repair = repair_completion_test_options;
+        repair.replica_local_only = true;
+        repair.owner_epoch = 17;
+        repair.activation_check = .{ .ptr = &fence, .is_current_owner = Fence.current };
+        const denied = try db.advanceIndexRepairIntent(a, repair_id, repair);
+        try std.testing.expect(denied.deferred and !denied.repaired);
+        if (!sparse) try std.testing.expectEqual(@as(?u64, null), try DB.loadDenseArtifactTargetCounter(a, db.core.store, cfg.name));
+        fence.owns = true;
+        for (0..20) |_| {
+            const step = try db.advanceIndexRepairIntent(a, repair_id, repair);
+            if (step.repaired) break;
+        } else return error.ReplicaVectorRepairDidNotConverge;
+        try db.runUntilIdle();
+        if (!sparse) try std.testing.expectEqual(@as(?u64, 1), try DB.loadDenseArtifactTargetCounter(a, db.core.store, cfg.name));
+        var result = try db.search(a, .{
+            .index_name = cfg.name,
+            .query = if (sparse) .{ .sparse_knn = .{ .indices = &.{7}, .values = &.{1}, .k = 2 } } else .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 2 } },
+            .limit = 2,
+        });
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+        try std.testing.expectEqualStrings("covered", result.hits[0].id);
+
+        if (!sparse) {
+            const generated = (try db.admitManagedIndex(.{
+                .name = "generated",
+                .kind = .dense_vector,
+                .config_json =
+                \\{"field":"body","dims":3,"embedding_name":"generated","generator":{"kind":"dense_embedding","source_field":"body","embedding_name":"generated"}}
+                ,
+            })) orelse return error.ExpectedBackfill;
+            const blocked = try db.advanceIndexRepairIntent(a, generated, repair);
+            try std.testing.expect(blocked.deferred and !blocked.attempted and !blocked.repaired);
+        }
+    }
 }

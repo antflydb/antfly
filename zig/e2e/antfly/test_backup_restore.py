@@ -26,6 +26,7 @@ import re
 import secrets
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -55,11 +56,13 @@ from conftest import (
     internal_service_headers,
     maybe_preserve_tempdir,
     publication_retry_delay,
+    ready_index_status,
     resolve_binary_path,
     setting_authority_header,
     wait_for_server,
 )
 from e2e_scheduler import e2e_resource
+from encrypted_indexes import verify_dense_postings, verify_index_lsm
 from encrypted_volumes import record_volume_evidence
 from helpers import assert_created_index, wait_until
 from native_debug import debuggable_command, native_stack_dumps
@@ -149,8 +152,11 @@ def _verify_directory_key(binary, root, owner, keyring, expected_id="journal"):
     assert verified.returncode == 0, verified.stderr.decode(errors="replace")
     report = json.loads(verified.stdout)
     assert report["wrapping_key_id"] == expected_id
-    assert report["index_format"] in ("primary", "graph")
-    assert report["required_wal_cipher"] == "aes256-gcm"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.key_dependency import EnvelopeDependency
+
+    EnvelopeDependency.directory_receipt(report, owner=owner, path=root)
     return report
 
 
@@ -4156,38 +4162,244 @@ def _exercise_graph_cold_restart(cluster):
                 root, group, identity, cluster.backend
             )[0]
             for direction in ("forward", "reverse"):
-                store = primary / "indexes" / "links" / direction
-                assert (store / "wal.protection").is_file(), store
-                segments = sorted((store / "wal").glob("*.log"))
-                assert segments, store
-                for path in segments:
-                    scope = f"graph_{direction}"
-                    report = json.loads(
-                        subprocess.check_output(
-                            [
-                                cluster.cli_binary,
-                                "storage",
-                                "verify-directory-wal-segment",
-                                path,
-                                primary / "directory.key",
-                                owner,
-                                ring,
-                                "main",
-                                str(int(path.stem)),
-                                "--lsm-scope",
-                                scope,
-                                "--index-name",
-                                "links",
-                            ],
-                            timeout=10,
-                        )
-                    )
-                    assert report["lsm_scope"] == scope
-                    assert report["index_name"] == "links"
-                    assert report["sha256"] == file_sha256(path).hex()
+                verify_index_lsm(
+                    cluster.cli_binary,
+                    primary,
+                    owner,
+                    ring,
+                    "links",
+                    f"graph_{direction}",
+                    direction,
+                )
         cluster.restart_crashed_nodes(metadata=False, indices=range(3))
         for api in cluster.data_api_urls:
             assert wait_until(lambda: visible(api), timeout_s=45), cluster.debug_logs()
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "raft",
+        pytest.param(
+            "quepaxa",
+            marks=pytest.mark.skipif(
+                os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+            ),
+        ),
+    ],
+)
+@e2e_resource("antfly_process")
+def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend):
+    from encrypted_volumes import encrypted_image
+
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    with encrypted_image(f"{backend}-vectors") as work:
+        monkeypatch.setenv("TMPDIR", str(work))
+        cluster = ThreeByThreeBackupCluster(
+            binary,
+            backend=backend,
+            root_parent=work,
+            protect_primary=True,
+            protect_raft_transfer=backend == "raft",
+            protect_raft_wal=backend == "raft",
+            protect_quepaxa_replica=backend == "quepaxa",
+        )
+        try:
+            with requests.Session() as session:
+                _exercise_encrypted_vectors(cluster, session)
+        finally:
+            cluster.stop()
+
+
+def _exercise_encrypted_vectors(cluster, session):
+    table = f"vectors_{time.time_ns()}"
+    keys = [secrets.token_hex(24) for _ in range(2)]
+    dense = [(1 + secrets.randbelow(1023)) / 1024 for _ in range(16)]
+    opposite = [-value for value in dense]
+    markers = _retained_row_markers(dict(enumerate(keys)))
+    markers.extend(struct.pack("<16f", *row) for row in (dense, opposite))
+    _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 1})
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1), timeout_s=90
+    )
+    assert topology is not None, cluster.debug_logs()
+    (group,) = topology[1]
+
+    def write(order):
+        docs = {
+            order[0]: {
+                "title": "alpha",
+                "_embeddings": {"dense": dense, "terms": {"22": 1.5}},
+            },
+            order[1]: {
+                "title": "beta",
+                "_embeddings": {"dense": opposite, "terms": {"11": 2.0}},
+            },
+        }
+        batch = _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=docs, sync_level="full_index"
+        )
+        assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
+
+    def create_index(name, settings):
+        assert_created_index(
+            _check_response(
+                session.post(
+                    f"{cluster.data_api_urls[0]}/tables/{table}/indexes/{name}",
+                    json={
+                        "name": name,
+                        "type": "embeddings",
+                        "external": True,
+                        **settings,
+                    },
+                    timeout=30,
+                )
+            ),
+            name,
+            "embeddings",
+        )
+
+    last_status = {}
+
+    def ready(api, name):
+        try:
+            response = session.get(f"{api}/tables/{table}/indexes/{name}", timeout=5)
+        except (requests.Timeout, requests.ConnectionError):
+            return None
+        if response.status_code in (404, 409, 503):
+            return None
+        last_status[api, name] = _check_response(response)
+        return ready_index_status(
+            last_status[api, name], until="complete", require_query_fresh=True
+        )
+
+    def wait_complete(name):
+        for api in cluster.data_api_urls:
+            if not wait_until(lambda: ready(api, name), timeout_s=45, interval_s=0.5):
+                pytest.fail(
+                    f"index {name} not published at {api} {last_status.get((api, name))}\n{cluster.debug_logs()}"
+                )
+
+    # Exercise Raft steady-state writes and QuePaxa repair from committed
+    # rows that predate admission of the dense index.
+    create_index("terms", {"sparse": True})
+    wait_complete("terms")
+    if cluster.backend == "raft":
+        create_index("dense", {"dimension": len(dense)})
+        wait_complete("dense")
+    # Cluster readiness is routed. Require each local catalog to install
+    # its empty generation before exercising steady-state writes.
+    for node in cluster.data_node_ids:
+        primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
+        assert wait_until(
+            lambda: (
+                (primary / "indexes/terms/wal.protection").is_file()
+                and (
+                    cluster.backend != "raft"
+                    or any(primary.rglob("posting-segments/CURRENT"))
+                )
+            ),
+            timeout_s=45,
+            interval_s=0.25,
+        ), (node, cluster.debug_logs())
+    write(keys)
+    _assert_group_local_rows(
+        cluster, topology, {keys[0]: {"title": "alpha"}, keys[1]: {"title": "beta"}}
+    )
+    if cluster.backend == "quepaxa":
+        create_index("dense", {"dimension": len(dense)})
+    wait_complete("dense")
+    wait_complete("terms")
+
+    def check(order):
+        _assert_group_local_rows(
+            cluster,
+            topology,
+            {order[0]: {"title": "alpha"}, order[1]: {"title": "beta"}},
+        )
+
+        def matches(api, name, vector, expected, observations):
+            try:
+                response = session.post(
+                    f"{api}/tables/{table}/query",
+                    json={"embeddings": {name: vector}, "indexes": [name], "limit": 2},
+                    timeout=5,
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                # The bounded poll may retry this read across a leader change.
+                observations.append(type(exc).__name__)
+                return False
+            if response.status_code in (404, 409, 503):
+                observations.append(response.status_code)
+                return False
+            hits = _check_response(response)["responses"][0]["hits"]["hits"]
+            if hits and hits[0]["_id"] == expected:
+                return True
+            observations.append("different top hit" if hits else "no hits")
+            return False
+
+        for api in cluster.data_api_urls:
+            for name, vector, expected in (
+                ("dense", dense, order[0]),
+                ("terms", {"indices": [11], "values": [1.0]}, order[1]),
+            ):
+                observations = []
+                if not wait_until(
+                    lambda: matches(api, name, vector, expected, observations),
+                    timeout_s=45,
+                ):
+                    pytest.fail(
+                        f"{api} {name} replacement={order != keys} {observations}\n{cluster.debug_logs()}"
+                    )
+
+    ring = cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
+    stores = None
+    for order in (keys, keys[::-1]):
+        if stores is not None:
+            write(order)
+        check(order)
+        # Routed search can succeed before another voter's local index is ready.
+        for node in cluster.data_node_ids:
+            primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
+            assert wait_until(
+                lambda: (
+                    any(primary.rglob("posting-segments/CURRENT"))
+                    and (
+                        any(primary.rglob("indexes/terms/wal/*.log"))
+                        or any(primary.rglob("indexes/terms/runs/*.tbl"))
+                    )
+                ),
+                timeout_s=45,
+                interval_s=0.25,
+            ), (
+                node,
+                "\n".join(
+                    str(p.relative_to(primary))
+                    for p in primary.rglob("*")
+                    if "terms" in str(p) or "posting" in str(p)
+                ),
+            )
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        observed = _assert_table_protection(cluster, [group], markers)
+        if stores is not None:
+            assert observed == stores
+        stores = observed
+        for node in cluster.data_node_ids:
+            root = cluster.root / f"data-{node}-replicas"
+            identity = (root / "root_identity.checkpoint").read_bytes()
+            primary, owner = _table_directory_stores(
+                root, group, identity, cluster.backend
+            )[0]
+            verify_index_lsm(
+                cluster.cli_binary, primary, owner, ring, "terms", "sparse"
+            )
+            verify_dense_postings(cluster.cli_binary, primary, owner, ring, "dense")
+        cluster.restart_crashed_nodes(metadata=False, indices=range(3))
+        check(order)
 
 
 @_replication_backends(protect_quepaxa_replica=True)
