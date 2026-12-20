@@ -450,6 +450,13 @@ absence and current grant. At most 128 inserts fit in a single event.
 Commit the rows, index changes, stream and checkpoint together. After a
 lost response the SDK reads progress and continues from the first missing
 key. A new grant, policy, archive or intervening write stops the operation.
+A checkpoint probe reads the stream head before the restore record. If
+a page commits between those two reads, the record can name a newer
+head. A read-only probe checks the archive, scope, total and progress
+bounds before reading the head once more. The second head must equal
+the checkpoint sequence. A head already ahead of the record indicates
+a conflict. Page writes always validate against their original head.
+
 The Go SDK validates the same checkpoint bounds for in-memory and
 streamed restores. Each acknowledged event accounts for one to 128 rows.
 The reported last key must match the committed prefix of the archive.

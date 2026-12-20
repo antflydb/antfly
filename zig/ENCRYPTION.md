@@ -11121,7 +11121,12 @@ restore attempt. The probe checks durable progress first and stops after
 three consecutive stalls. Conflicts and permission errors stop immediately.
 Earlier local runs with both 64 and 128 rows per page stopped at 6,144
 confirmed rows with a conflict following an unavailable response.
-The cause of those conflicts remains open.
+Another run stopped on a read-only probe after 4,800 confirmed rows
+and an uncertain commit. A commit between the separate head and
+checkpoint reads can produce an apparent conflict. The server now
+confirms a newer checkpoint with one fresh head on read-only probes,
+requiring exact agreement. The earlier logs did not record both
+sequences, so the cause of those specific conflicts remains unconfirmed.
 A 64-row run restored all 8,193 rows but exhausted the shared deadline
 during readback. Separate verification now checks the final checkpoint and
 row digest without sharing the restore process or its time budget.

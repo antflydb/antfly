@@ -38,6 +38,16 @@ pub const RestoreProgress = struct {
             return error.VersionConflict;
     }
 
+    /// A read-only probe reads the head before the checkpoint. An in-flight
+    /// page may commit between the two reads. Confirm a newer checkpoint
+    /// against one fresh head without relaxing the exact sequence check.
+    pub fn validateProbe(self: RestoreProgress, archive: S, stamp: S, total: u64, observed: u64, context: anytype, comptime readHead: anytype) !void {
+        if (self.head <= observed) return self.validate(archive, stamp, total, observed);
+        // Never refresh a foreign or malformed checkpoint.
+        try self.validate(archive, stamp, total, self.head);
+        if (try readHead(context) != self.head) return error.VersionConflict;
+    }
+
     pub fn advance(self: RestoreProgress, stamp: S, after: ?u64, keys: []const S) !RestoreProgress {
         if (after != self.rows or !std.mem.eql(u8, self.scope, stamp)) return error.VersionConflict;
         if (keys.len == 0 or keys.len > event_keys or self.rows > self.total or keys.len > self.total - self.rows)
@@ -102,6 +112,36 @@ pub const Ack = struct {
         if (!std.mem.eql(u8, self.scope, stamp) or pos != self.from or self.through <= pos or self.through > last or self.through - pos > 32) return error.VersionConflict;
     }
 };
+
+test "restore probe confirms only a checkpoint committed between its reads" {
+    const Reader = struct {
+        calls: usize = 0,
+        current: ?u64 = 2,
+
+        fn head(r: *@This()) !u64 {
+            r.calls += 1;
+            return r.current orelse error.ReadUnavailable;
+        }
+    };
+    var reader: Reader = .{};
+    const page = RestoreProgress{ .archive = "archive", .scope = "scope", .total = 130, .rows = 128, .head = 2, .last = "b" };
+    try page.validateProbe("archive", "scope", 130, 2, &reader, Reader.head);
+    try std.testing.expectError(error.VersionConflict, page.validateProbe("archive", "scope", 130, 3, &reader, Reader.head));
+    try std.testing.expectError(error.VersionConflict, page.validateProbe("other", "scope", 130, 1, &reader, Reader.head));
+    try std.testing.expectError(error.VersionConflict, page.validateProbe("archive", "revoked", 130, 1, &reader, Reader.head));
+    try std.testing.expectEqual(@as(usize, 0), reader.calls);
+    try page.validateProbe("archive", "scope", 130, 1, &reader, Reader.head);
+    try std.testing.expectEqual(@as(usize, 1), reader.calls);
+    for ([_]u64{ 1, 3 }) |seq| {
+        reader.current = seq;
+        try std.testing.expectError(error.VersionConflict, page.validateProbe("archive", "scope", 130, 1, &reader, Reader.head));
+    }
+    reader.current = null;
+    try std.testing.expectError(error.ReadUnavailable, page.validateProbe("archive", "scope", 130, 1, &reader, Reader.head));
+    try std.testing.expectEqual(@as(usize, 4), reader.calls);
+    // A write must still match the original guarded head.
+    try std.testing.expectError(error.VersionConflict, page.validate("archive", "scope", 130, 1));
+}
 
 test "restore requires consecutive sorted insert pages and the original destination scope" {
     const start = RestoreProgress{ .archive = "archive", .scope = "scope", .total = 130 };
