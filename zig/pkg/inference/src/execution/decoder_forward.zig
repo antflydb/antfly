@@ -1108,14 +1108,21 @@ pub const Runtime = struct {
         return .{ .allocator = self.context.allocator, .values = try self.forwardAllLogits(input, 1, sequence_length, &decode), .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size };
     }
 
-    /// Reserve and forward the true target verification window. Failed physical
-    /// execution restores both target and draft reservations in the original order;
-    /// successful acceptance and prefix rollback remain task decisions.
-    pub fn speculativeVerificationLogits(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState, draft_runtime: *const Runtime, draft_state: *NativeDecodeState) !SpeculativeLogits {
-        if (state == draft_state or draft_count > draft_state.total_tokens) return error.InvalidSpeculativeState;
+    pub const Verification = union(enum) {
+        logits: SpeculativeLogits,
+        choices: []u32,
+    };
+
+    pub fn speculativeVerificationLogits(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState) !SpeculativeLogits {
+        return (try self.verifyTarget(history, sequence_length, draft_count, state, false)).logits;
+    }
+
+    /// Only the target owns this reservation. Model proposers independently
+    /// retire their draft suffix on failure. Token-only proposers have none.
+    pub fn verifyTarget(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState, greedy: bool) !Verification {
         const original_count = state.total_tokens;
-        const draft_start = draft_state.total_tokens - draft_count;
-        errdefer draft_runtime.abortSuffix(draft_state, draft_start) catch platform.inference_process_supervisor.restartWorker();
+        if (draft_count == 0 or draft_count > 16 or original_count == 0 or
+            try std.math.add(usize, original_count, draft_count) != sequence_length) return error.InvalidSpeculativeState;
         errdefer self.abortSuffix(state, original_count) catch platform.inference_process_supervisor.restartWorker();
         var physical = BorrowedDecodeStateRuntime.init(state);
         const query_rows: usize = if (physical.kvView() != null) try std.math.add(usize, draft_count, 1) else sequence_length;
@@ -1124,8 +1131,18 @@ pub const Runtime = struct {
         var decode = physical.makeDecodeContext(sequence_length, query_rows);
         try self.context.bindDecoderCleanup(&decode);
         const input = history[sequence_length - query_rows .. sequence_length];
+        if (greedy and self.context.cb.kind() == .cuda and self.graph_cache == null and self.context.compiled_partition_backend == null) {
+            // One causal forward. A declined row reduction must reuse the
+            // resident logits, since replaying would write the suffix twice.
+            const tensor = try @import("invocation_observation.zig").callContextOperation(&self.context, .forward, gpt_arch.forwardLogitsTensor, .{ self.context.cb, self.context.allocator, self.context.gpt_config.*, input, 1, sequence_length, &decode });
+            defer self.context.cb.free(tensor);
+            if (try self.greedyLogitRows(tensor, query_rows - draft_count - 1, draft_count + 1)) |choices| return .{ .choices = choices };
+            const values = try self.context.cb.toFloat32(tensor, self.context.allocator);
+            gpt_arch.applyFinalLogitSoftcapInPlace(self.context.gpt_config.*, values);
+            return .{ .logits = .{ .allocator = self.context.allocator, .values = values, .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size } };
+        }
         const values = try self.forwardAllLogits(input, 1, sequence_length, &decode);
-        return .{ .allocator = self.context.allocator, .values = values, .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size };
+        return .{ .logits = .{ .allocator = self.context.allocator, .values = values, .query_rows = query_rows, .vocabulary_size = self.context.gpt_config.vocab_size } };
     }
 
     pub fn rejectUnsupportedDeepSeekV4GraphMode(self: *const Runtime) !void {

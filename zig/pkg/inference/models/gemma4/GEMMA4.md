@@ -263,6 +263,15 @@ target's final hidden rows, and the compiled contract exposes only
 logits/tokens, so a speculative request must stay on the eager decoder-runtime
 path instead of silently losing MTP eligibility.
 
+## Prompt lookup
+
+On CUDA, E2B and E4B keep ordinary decoding when
+[prompt lookup](../../CUDA.md#prompt-lookup-decoding) is requested.
+Multi-row verification changed greedy output on prose even at K=2 with
+graph replay disabled. Timing JSON reports `target_verification_unavailable`
+for eligible greedy requests on these layouts. The guard leaves MTP
+eligibility unchanged. Metal still requires separate verification testing.
+
 ## Chat REPL
 
 `antfly inference chat` is the ollama-style interactive path: it resolves a
@@ -771,9 +780,8 @@ Ranked; each item needs the gates above and a rollback env.
    - MTP on by default on Metal: auto-draft loading of the registry companion
      assistant exists behind `ANTFLY_GEMMA4_MTP_ENABLE_METAL_AUTO` (default
      off); promotion waits on the acceptance-rate work in the main Open work.
-   - Prompt-lookup decoding, MatFormer E2B-in-E4B self-drafting, and FFN
-     activation-sparsity spikes: not implemented; each needs a quality eval
-     gate.
+   - Qualify multi-row prompt lookup on Metal. MatFormer E2B-in-E4B
+     self-drafting and FFN activation sparsity also need quality evaluation.
 7. Release gates still open from the last qualification: rerun from a pristine
    zero-swap boot, resolve the E2B free-form fixture mismatch (164 vs a
    180-word floor), and retain evidence outside `/private/tmp` with hosted

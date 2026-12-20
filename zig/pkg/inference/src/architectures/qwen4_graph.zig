@@ -564,9 +564,10 @@ pub fn Graph(comptime Gpu: type) type {
         }
         fn recurrentState(d: *Decode, l: usize) !void {
             const r = d.r;
-            if (r > 1 and !d.fp8) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(.conv, 32, if (r >= 4) r - 2 else 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
+            if (r > 1 and !d.fp8 and !d.independent_rows) try d.kernel(.conv_prefill, 32, r, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), r }) else try d.kernel(.conv, 32, if (r >= 4) r - 2 else 1, 256, &.{ d.buf(.qkv), try d.weight(l, "ssm_conv1d.weight"), d.state(l) + 32 * 128 * 128 * 4, d.buf(.conv), d.pos, r });
             try d.kernel(.l2, 32, r, 128, &.{d.buf(.conv)});
-            try d.gpu.call(if (r > 1) .recur_prefill else .recur, if (r > 1) 4 else 16, 32, 1, 256, if (r > 1) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
+            const prefill = r > 1 and !d.independent_rows;
+            try d.gpu.call(if (prefill) .recur_prefill else .recur, if (prefill) 4 else 16, 32, 1, 256, if (prefill) r * 8 else 0, &.{ d.buf(.conv), d.buf(.ba), try d.weight(l, "ssm_a"), try d.weight(l, "ssm_dt.bias"), d.state(l), d.buf(.core), r }, &.{});
             try d.kernel(.gdngate, 32, r, 128, &.{ d.buf(.core), d.buf(.qkv), try d.weight(l, "ssm_norm.weight") });
         }
         fn recurrentBatch(d: *Decode, l: usize, lanes: []const Decode) !void {
@@ -816,6 +817,29 @@ pub fn Graph(comptime Gpu: type) type {
             capturing = false;
             return batch.gpu.endCapture();
         }
+        /// Share the decode projections across consecutive positions while
+        /// retaining one causal attention history and one recurrent state.
+        /// The ordinary prefill kernels assume empty convolution history and
+        /// skip the last FFN on all but the final row.
+        pub fn captureVerification(d: *const Decode, rows: u32) !Handle {
+            if (rows < 2 or rows > execution_streams or d.fp8 or d.shared_kv or d.history_hooks != null or d.teacher)
+                return error.InvalidSpeculativeState;
+            var block = d.*;
+            block.independent_rows = true;
+            try block.gpu.beginCapture();
+            var capturing = true;
+            errdefer if (capturing) block.gpu.abortCapture();
+            try block.embedStage(rows);
+            for (0..40) |l| if (!try block.layerStage(@intCast(l), rows)) return error.InvalidStage;
+            try block.mix(null, "output_hc", block.buf(.res), rows);
+            try block.proj(try block.mat(null, "output.weight"), block.headInput(), block.buf(.logits), 2048, rows);
+            // All proposed inputs have been consumed. Advance the shared
+            // cursor once per choice and leave the final prediction pending.
+            for (0..rows) |i| try block.selectLogits(block.gpu, block.buf(.logits) + i * vocab_size * 4, 1);
+            capturing = false;
+            return block.gpu.endCapture();
+        }
+
         pub fn capture(d: *Decode, rows: u32) !Handle {
             try d.gpu.beginCapture();
             var capturing = true;
@@ -868,7 +892,7 @@ pub fn Graph(comptime Gpu: type) type {
             try d.projectAttentionInputs(l);
             if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
             try d.projectAttentionOutput(l);
-            const last_only = l == 39 and rows > 1;
+            const last_only = l == 39 and rows > 1 and !d.independent_rows;
             const skip: DevicePtr = if (last_only) rows - 1 else 0;
             const res = d.buf(.res) + skip * 8192 * 4;
             d.r = if (last_only) 1 else rows;

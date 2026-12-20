@@ -139,8 +139,8 @@ pub fn main(init: std.process.Init) !void {
     const paced = args.len == 8 and std.mem.eql(u8, args[1], "bench") and std.mem.eql(u8, args[7], "--paced-pair");
     const per_lane = args.len == 9 and std.mem.eql(u8, args[8], "--per-lane");
     const batch_dtype = (args.len == 8 or per_lane) and std.mem.eql(u8, args[1], "batch") and (std.mem.eql(u8, args[7], "f16") or std.mem.eql(u8, args[7], "fp8"));
-    if ((args.len != 7 and !paced and !batch_dtype) or !(std.mem.eql(u8, args[1], "bench") or std.mem.eql(u8, args[1], "study") or std.mem.eql(u8, args[1], "cache") or std.mem.eql(u8, args[1], "batch"))) {
-        std.debug.print("usage: qualify-resident-decode bench|study qwen4|inkling2-mini MODEL_DIR PROMPT_FILE OUTPUT_TOKENS SAMPLES|TRACE_DIR [--paced-pair]\n", .{});
+    if ((args.len != 7 and !paced and !batch_dtype) or !(std.mem.eql(u8, args[1], "lookup") or std.mem.eql(u8, args[1], "bench") or std.mem.eql(u8, args[1], "study") or std.mem.eql(u8, args[1], "cache") or std.mem.eql(u8, args[1], "batch"))) {
+        std.debug.print("usage: qualify-resident-decode lookup|bench|study qwen4|inkling2-mini MODEL_DIR PROMPT_FILE OUTPUT_TOKENS SAMPLES|TRACE_DIR [--paced-pair]\n", .{});
         std.debug.print("       qualify-resident-decode cache qwen4 MODEL_DIR PROMPT_FILE OUTPUT_TOKENS f16|fp8\n", .{});
         std.debug.print("       qualify-resident-decode batch qwen4 MODEL_DIR PROMPT_FILE OUTPUT_TOKENS LANES [f16|fp8 [--per-lane]]\n", .{});
         return error.InvalidArguments;
@@ -160,7 +160,8 @@ fn run(comptime Model: type, init: std.process.Init, args: []const [:0]const u8)
     if (Model == I) {
         resolved.config_path = try std.fs.path.join(temp, &.{ args[3], "config.json" });
         resolved.inkling2_shard_path = try std.fs.path.join(temp, &.{ args[3], "model-00001-of-00001.safetensors" });
-        resolved.inkling2_draft_path = try std.fs.path.join(temp, &.{ args[3], "mtp.safetensors" });
+        if (!std.mem.eql(u8, args[1], "lookup"))
+            resolved.inkling2_draft_path = try std.fs.path.join(temp, &.{ args[3], "mtp.safetensors" });
     }
     const session = try Model.Runtime.load(a, &resolved);
     defer session.close();
@@ -168,6 +169,67 @@ fn run(comptime Model: type, init: std.process.Init, args: []const [:0]const u8)
     const prompt = try std.Io.Dir.cwd().readFileAlloc(init.io, args[4], temp, .limited(1 << 20));
     const messages = [_]G.Message{.{ .role = "user", .content = prompt }};
     var config: G.GenerationConfig = .{ .max_tokens = try std.fmt.parseInt(i32, args[5], 10), .temperature = 0 };
+    if (std.mem.eql(u8, args[1], "lookup")) {
+        try mode("0");
+        config.enable_thinking = false;
+        const repeats = try std.fmt.parseInt(usize, args[6], 10);
+        if (repeats == 0 or config.max_tokens < 3) return error.InvalidArguments;
+        const Stream = struct {
+            times: Times,
+            bytes: std.ArrayList(u8) = .empty,
+            allocator: std.mem.Allocator,
+            fn tick(raw: *anyopaque, piece: []const u8) bool {
+                const stream: *@This() = @ptrCast(@alignCast(raw));
+                stream.bytes.appendSlice(stream.allocator, piece) catch return false;
+                return Times.tick(&stream.times, piece);
+            }
+        };
+        var reference: ?G.GenerationResult = null;
+        defer if (reference) |*result| result.deinit();
+        var streamed: []const u8 = &.{};
+        defer a.free(streamed);
+        var mismatch = false;
+        for (0..repeats) |sample| {
+            for ([_]u32{ 0, 2, 4, 8, 4 }, 0..) |k, arm| {
+                config.prompt_lookup = k > 0;
+                config.speculative_k = if (k == 0) 4 else k;
+                config.speculation_policy = if (arm == 4) .auto else .force;
+                var pipe = try Model.Pipeline.init(a, resident, session, tok, .{}, &messages, config, null);
+                defer pipe.deinit();
+                var stream: Stream = .{ .times = .{ .io = init.io }, .allocator = a };
+                defer stream.bytes.deinit(a);
+                const start = std.Io.Clock.awake.now(init.io).nanoseconds;
+                var out = try pipe.generateStreaming(&messages, config, &stream, Stream.tick);
+                var owned = true;
+                defer if (owned) out.deinit();
+                const elapsed = std.Io.Clock.awake.now(init.io).nanoseconds - start;
+                const ids = out.token_ids orelse return error.MissingTokenHistory;
+                if (reference == null) {
+                    streamed = try stream.bytes.toOwnedSlice(a);
+                    reference = out;
+                    owned = false;
+                }
+                const expected = reference.?;
+                const diff = std.mem.indexOfDiff(i32, expected.token_ids.?, ids);
+                const parity = diff == null and expected.tokens_used == out.tokens_used and
+                    std.mem.eql(u8, out.finish_reason, expected.finish_reason) and std.mem.eql(u8, out.text, expected.text) and
+                    (!owned or std.mem.eql(u8, streamed, stream.bytes.items));
+                mismatch = mismatch or !parity;
+                const stats = out.speculative orelse G.SpeculativeDecodeStats{};
+                if (k > 0 and (!std.mem.eql(u8, stats.draft_source, "prompt_lookup") or stats.mtp_enabled or stats.device_verification_passes != stats.rounds))
+                    return error.InvalidSpeculativeState;
+                if (config.prompt_lookup and config.speculation_policy == .force and stats.device_verification_passes == 0)
+                    return error.MissingForcedVerification;
+                std.debug.print("LOOKUP sample={d} k={d} policy={s} tokens={d} ms={d} decode_ms={d} passes={d} drafted={d} matched={d} accepted={d} reason={s} parity={} first_diff={?d}\n", .{
+                    sample,                           k,                    config.speculation_policy.name(), ids.len,               @divTrunc(elapsed, std.time.ns_per_ms), out.timing_ms.?.decode,
+                    stats.device_verification_passes, stats.drafted_tokens, stats.matched_draft_tokens,       stats.accepted_tokens, stats.fallback_reason orelse "none",    parity,
+                    diff,
+                });
+            }
+        }
+        if (mismatch) return error.BatchDecodeMismatch;
+        return;
+    }
     if (std.mem.eql(u8, args[1], "batch")) {
         if (Model != Q) return error.InvalidArguments;
         config.cache_dtype = if (args.len >= 8) args[7] else "fp8";

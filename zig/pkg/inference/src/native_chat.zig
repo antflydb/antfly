@@ -93,6 +93,9 @@ const Options = struct {
     model: []const u8,
     reasoning_effort: ?ChatEffort = null,
     cache_dtype: ?[]const u8 = null,
+    prompt_lookup: bool = false,
+    speculative_k: u32 = 4,
+    speculation_policy: generation.SpeculationPolicy = .auto,
     backend: native_backend_choice.Choice = .auto,
     max_tokens: i32 = default_max_tokens,
     max_context: usize = 0,
@@ -125,6 +128,9 @@ const ChatParams = struct {
     effort_model: EffortModel = .unknown,
     reasoning_effort: ?ChatEffort = null,
     cache_dtype: ?[]const u8 = null,
+    prompt_lookup: bool = false,
+    speculative_k: u32 = 4,
+    speculation_policy: generation.SpeculationPolicy = .auto,
     max_tokens: i32,
     temperature: f32,
     top_p: f32,
@@ -135,6 +141,9 @@ const ChatParams = struct {
         return .{
             .reasoning_effort = opts.reasoning_effort,
             .cache_dtype = opts.cache_dtype,
+            .prompt_lookup = opts.prompt_lookup,
+            .speculative_k = opts.speculative_k,
+            .speculation_policy = opts.speculation_policy,
             .max_tokens = opts.max_tokens,
             .temperature = opts.temperature orelse default_temperature,
             .top_p = opts.top_p,
@@ -543,6 +552,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return error.InvalidArguments;
     }
     if (opts.server_url) |server_url| {
+        if (opts.prompt_lookup) return error.UnsupportedServerGenerateOption;
         return runServerChat(allocator, io, opts, server_url);
     }
     return runLocalChat(allocator, io, opts);
@@ -661,6 +671,9 @@ const LocalChatSession = struct {
         };
         const config = generation.GenerationConfig{
             .max_tokens = params.max_tokens,
+            .prompt_lookup = params.prompt_lookup,
+            .speculative_k = params.speculative_k,
+            .speculation_policy = params.speculation_policy,
             .temperature = params.temperature,
             .top_p = params.top_p,
             .top_k = params.top_k,
@@ -733,6 +746,9 @@ fn runResidentChat(comptime Pipeline: type, allocator: std.mem.Allocator, io: st
             if (output > self.max_context) return error.InferenceInputTokensExceeded;
             const config: generation.GenerationConfig = .{
                 .max_tokens = params.max_tokens,
+                .prompt_lookup = params.prompt_lookup,
+                .speculative_k = params.speculative_k,
+                .speculation_policy = params.speculation_policy,
                 .temperature = params.temperature,
                 .repetition_penalty = params.repetition_penalty,
                 .top_k = params.top_k,
@@ -878,6 +894,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     // The chat process owns its native calls (the Gemma 4 A4B runtime).
     session_manager.native_call_policy = .in_process;
     session_manager.process_termination_available = false;
+    session_manager.load_inkling2_draft = !opts.prompt_lookup;
     native_backend_choice.configureSessionPreference(&session_manager, opts.backend);
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();
@@ -939,10 +956,20 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const budget_class: runtime.tier.memory.BackendClass = if (backend_kind != .native) .gpu else .cpu;
     const budget_limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, runtime.tier.memory.defaultLimitsForBackend(budget_class), .{});
     var run_budget = runtime.tier.memory.RunBudget.init(budget_limits);
-    run_budget.reserveEstimate(try runtime.tier.memory.estimateGptGeneration(
-        backend_kind,
-        kv_dtype,
-        gpt_config,
+    // Chat can change temperature and output length between turns.
+    const component: runtime.tier.memory.GptGenerationBudgetComponent = .{
+        .backend = backend_kind,
+        .kv_dtype = kv_dtype,
+        .config = gpt_config,
+        .verification = generation.promptLookupWorkspace(backend_kind, gpt_config, .{
+            .prompt_lookup = opts.prompt_lookup,
+            .speculation_policy = opts.speculation_policy,
+            .speculative_k = opts.speculative_k,
+            .temperature = 0,
+            .max_tokens = 1 + runtime.tier.memory.generation_max_speculative_k,
+        }, false),
+    };
+    run_budget.reserveEstimate(try component.estimate(
         effective_max_context,
         @intCast(@max(opts.max_tokens, 1)),
         256,
@@ -1436,6 +1463,17 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingMaxTokens;
             opts.max_tokens = try std.fmt.parseInt(i32, args[i], 10);
             if (opts.max_tokens < 1) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--prompt-lookup")) {
+            opts.prompt_lookup = true;
+        } else if (std.mem.eql(u8, arg, "--speculative-k")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidSpeculativeK;
+            opts.speculative_k = try std.fmt.parseInt(u32, args[i], 10);
+            if (opts.speculative_k == 0 or opts.speculative_k > 16) return error.InvalidSpeculativeK;
+        } else if (std.mem.eql(u8, arg, "--speculation-policy")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.speculation_policy = generation.parseSpeculationPolicy(args[i]) orelse return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--cache-dtype")) {
             i += 1;
             if (i >= args.len or !(std.mem.eql(u8, args[i], "fp8") or std.mem.eql(u8, args[i], "f16"))) return error.InvalidArguments;
@@ -1522,6 +1560,9 @@ fn printUsage() void {
         \\  --max-tokens <n>          per-turn response limit (default: 512)
         \\  --max-context <n>         context window budget in tokens
         \\                            (default: min(model context, 8192))
+        \\  --prompt-lookup           propose from committed tokens for local greedy text
+        \\  --speculative-k <n>       maximum proposal length (default 4)
+        \\  --speculation-policy <p>  auto|force|off (default auto)
         \\  --cache-dtype <f16|fp8>    Qwen4 CUDA KV storage (default f16)
         \\  --reasoning-effort <level>  Qwen4: off, low, high, xhigh
         \\                            Inkling 2: none, minimal, low, medium, high, xhigh, max or 0..0.99
@@ -1891,4 +1932,11 @@ test "/image and /audio commands carry their path" {
         .command => |cmd| try std.testing.expect(cmd == .unknown),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "prompt lookup survives resident chat parameter construction" {
+    const opts = try parseArgs(&.{ "model", "--prompt-lookup", "--speculative-k", "3", "--speculation-policy", "force" });
+    const params = ChatParams.fromOptions(opts, 0);
+    try std.testing.expect(params.prompt_lookup and params.speculative_k == 3 and params.speculation_policy == .force);
+    try std.testing.expectError(error.InvalidSpeculativeK, parseArgs(&.{ "model", "--speculative-k", "0" }));
 }

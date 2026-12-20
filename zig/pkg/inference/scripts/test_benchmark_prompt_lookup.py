@@ -1,0 +1,49 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import unittest
+
+from benchmark_prompt_lookup import validate
+
+
+class QualificationTest(unittest.TestCase):
+    def setUp(self):
+        self.row = dict(case="extract", mode="k2", trial=0, parity=True,
+                        passes=1, device_passes=1, lookup_attempts=1, lookup_hits=1, fallback=None)
+
+    def test_each_forced_width_and_trial_must_verify(self):
+        skipped = dict(self.row, mode="k8", trial=1, passes=0, device_passes=0)
+        with self.assertRaisesRegex(SystemExit, "extract k8 trial 1"):
+            validate([self.row, skipped])
+
+    def test_auto_can_miss(self):
+        missed = dict(self.row, mode="auto", passes=0, device_passes=0,
+                      lookup_hits=0, lookup_attempts=16, fallback="no_recent_matches")
+        validate([missed])
+        with self.assertRaises(SystemExit):
+            validate([dict(missed, mode="k4")])
+
+    def test_fallback_requires_exact_reason_no_attempts_and_parity(self):
+        reason = "target_verification_unavailable"
+        skipped = dict(self.row, passes=0, device_passes=0, lookup_attempts=0,
+                       lookup_hits=0, fallback=reason)
+        validate([skipped], reason)
+        for change in (dict(fallback=None), dict(lookup_attempts=1), dict(parity=False)):
+            with self.assertRaises(SystemExit):
+                validate([skipped, dict(skipped, **change)], reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

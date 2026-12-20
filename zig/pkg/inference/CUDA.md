@@ -20,6 +20,183 @@ starting with L4 and T4. A100 and H100 should be supported by the same portable
 kernel artifacts, then optimized when profiling justifies architecture-specific
 paths.
 
+## Prompt lookup decoding
+
+For copy-heavy text requests, enable prompt lookup in local `generate` or
+`chat` with `--prompt-lookup` or set `GenerationConfig.prompt_lookup = true`.
+The default is off. It needs no draft weights or second KV cache.
+For shared-pipeline comparisons, disable CUDA decode graph replay.
+Apply the same setting to the greedy baseline. Replay can change near-tie
+greedy choices. When the ordinary request selects replay, the decoder
+keeps that route and reports `cuda_graph_replay` instead of proposing.
+
+```sh
+export ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY=off
+export ANTFLY_INFERENCE_JSON_TOKEN_IDS=1
+antfly inference generate "$MODEL_DIR" --prompt-file request.txt \
+  --backend cuda --mode eager --temperature 0 --max-tokens 128 \
+  --prompt-lookup --speculative-k 8 --speculation-policy auto \
+  --stream --print-token-ids --json-timing lookup.json
+```
+
+The index is private to the request. It holds up to 8,192 continuation
+positions in about 48 KiB and reads token IDs from committed history. It
+matches the longest suffix up to eight tokens, preferring the newest match
+on ties. The proposed continuation ends at the first of the available text,
+the output limit, the backend limit, or `--speculative-k` (1 through 16,
+default 4). The shared CUDA pipeline caps each proposal at eight tokens,
+for at most nine query rows including the pending input. Local generation
+and chat budget for the index, the maximum verification width and all
+logit rows, including a possible host copy on CUDA. Reducing the prefill
+chunk size leaves the verification allowance intact.
+
+A single causal forward evaluates the pending token and proposed inputs.
+The shared CUDA pipeline uses batched row argmax with model suppression. If that
+reduction declines, the decoder reads logits from the same forward.
+It keeps the matched KV prefix and publishes the target's first correction
+or, after a full match, its bonus if space remains. Normal per-token
+streaming and stopping rules apply. A miss takes one ordinary step.
+
+- `auto` skips the first decode step for warmup and measures the next
+  two ordinary steps before proposing. It
+  requires a two-token suffix match. After four verification passes it
+  stops proposing if cumulative lookup and verification time per emitted
+  token reaches the ordinary average. Sixteen consecutive misses also
+  turn off lookup for the rest of the request.
+- `force` accepts one-token suffixes and bypasses the cost check. It still
+  checks route support and verifies every proposal.
+- `off` disables lookup even when the flag is present.
+
+The shared native pipeline supports exclusive eager CUDA and CPU text
+requests with greedy selection and full retained paged KV. Sampling,
+penalties, grammar, media, shared execution, prefix caching, checkpoints,
+trimming, and recurrent or compressed target state use ordinary decoding.
+Gemma 4 E2B and E4B on CUDA report `target_verification_unavailable`. Metal
+including Gemma 4 A4B remains outside this route. Lookup is mutually
+exclusive with `--draft-model`. Server requests and block diffusion are
+outside this route.
+
+### Qwen4 and Inkling 2 Mini
+
+Both resident CUDA decoders accept the same flag for greedy text. Use
+`--temperature 0 --disable-thinking` with `generate` when comparing visible
+text. Both keep the next prediction pending and reserve space for a bonus.
+Attention matching disables lookup. For example, on the 121 GiB unified
+memory GB10 used below, the 14 GiB default CLI backend budget is too
+small for either checkpoint. The following limits worked on that machine.
+
+```sh
+antfly inference generate "$MODEL_DIR" --prompt-file request.txt \
+  --backend cuda --mode eager --temperature 0 --disable-thinking \
+  --backend-budget-mb 73728 --host-budget-mb 49152 --combined-budget-mb 98304 \
+  --prompt-lookup --speculation-policy auto --max-tokens 64 --stream \
+  --json-timing lookup.json
+```
+
+- Qwen4 uses the default F16 cache. The resident graph checks up to three
+  proposals plus the pending input. It saves the recurrent and convolution
+  state on the device. On rejection it restores that state and the cursor
+  and replays only the accepted inputs. Later writes replace the discarded
+  KV suffix. FP8 cache requests continue with ordinary decoding.
+- Inkling 2 Mini uses the packed greedy head and checks up to seven
+  proposals, limited by the request's append capacity. The target stages
+  convolution history and commits only the accepted KV and history prefix.
+  Verification uses the same packed projections, per-row attention splits
+  and expert router as greedy decode. Batched prefill math can change token
+  choices. Lookup requires SM121, unpenalized text and a total context of
+  at most 8,192 tokens. When lookup is requested, local `generate` and
+  `chat` omit the optional DSpark `mtp.safetensors` from model admission
+  and loading. Omit `--cache-dtype` on this model.
+
+In `speculative` timing JSON, check `draft_source`, `lookup_attempts`,
+`lookup_hits`, `drafted`, `matched`, `accepted`, `verification_passes`,
+`device_verification_passes`, `lookup_ns`, `verification_ns`, and
+`fallback_reason`. Matched counts copied tokens. Accepted also counts
+corrections and bonuses. A zero pass count gives no verification evidence.
+
+### Reproduce the comparison
+
+Run from `zig/pkg/inference` with a ReleaseFast build of the standalone CLI.
+The Linux runner reads peak process RSS through `wait4` and polls NVIDIA
+SMI for per-process GPU memory every 100 ms. It disables graph replay in
+every CUDA process through the shared pipeline setting. The resident decoders
+manage their own graphs. Use `--cache-dtype default` with Inkling.
+Use the same artifact and a quiet GPU for all arms. On large models, the
+benchmark accepts `--backend-budget-mb`, `--host-budget-mb` and
+`--combined-budget-mb` and passes them through to `generate`. Size the
+limits for the resident weights and workspace on the test device.
+
+```sh
+python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR" --trials 3 --tokens 64 --modes k2 k4 k8 auto
+```
+
+The `kN` modes force lookup up to N tokens. Every forced run must verify
+at least one proposal unless `--expect-fallback` is set. An automatic run
+can finish with only misses. The `auto` mode uses the
+default K of four. Set `--auto-k 8` to measure the example configuration.
+Each process runs one streaming request. `summary.json`
+separates generation latency from total time including model load. It
+reports the first visible delta from generation start, decode throughput,
+verification counts, and differences in RSS and sampled GPU memory from
+greedy. RSS includes process and model overhead. Device samples can miss
+short-lived allocations. Inspect individual JSON files for token IDs,
+finish reasons, timings, and policy decisions. The index is populated
+lazily after the first token. Its construction contributes to generation
+time and `lookup_ns` after the first visible delta.
+
+### Resident decoder comparison on GB10
+
+To compare greedy, forced K of 2, 4 and 8, and automatic K of 4 with a
+single resident load, run the following with either `qwen4` or
+`inkling2-mini`. The command checks token IDs, streamed bytes, final text
+and finish reason. Each forced width must run at least one device
+verification pass in every repetition.
+
+```sh
+zig build qualify-resident-decode-build -Dcuda=true -Doptimize=ReleaseFast
+zig-out/bin/qualify-resident-decode lookup qwen4 "$MODEL_DIR" request.txt 64 3
+```
+
+The table shows median decode time in milliseconds for 64 output tokens
+on the benchmark script's `extract` prompt. Each row uses one warmup and
+three measured runs of all modes in the same process. Times exclude prefill
+and model loading. The runs used Nix Zig 0.17.0 ReleaseFast on a shared GB10.
+Requested K is capped by the model as described above.
+
+| Model | Greedy | K2 | K4 | K8 | Auto K4 |
+|---|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B Q4_K_M | 979 | 437 | 366 | 365 | 392 |
+| Inkling 2 Mini NVFP4/MXFP8 | 1,560 | 1,384 | 1,389 | 1,215 | 1,400 |
+
+Both decoders matched greedy token IDs, finish reason, final text and
+streamed bytes on extraction, editing, repeated tool calls, original prose
+and extraction with a longer prefix. The RadixArk Qwen4-35B-A3B NVFP4
+checkpoint passed the same five comparisons with F16 KV. A 256-token
+Inkling story also matched. That story took 6,202 ms to decode with greedy, 6,290 ms with
+automatic lookup and 18,920 ms with forced K8. The automatic policy
+stopped looking after repeated misses. Use the per-request counters to
+check whether lookup helps on a particular workload.
+
+### Gemma 4 CUDA parity regression
+
+On GB10 with eager CUDA, F16 paged KV and graph replay disabled, Gemma 4
+E2B IT QAT Q4_0 matched greedy for 64 tokens on the prose case. At a
+256-token limit, forced K=2, K=4 and K=8 changed token 105. E4B IT QAT
+Q4_0 also diverged on prose at all three widths. Both layouts now keep
+ordinary decoding even with `force`. Model-based speculation has its own
+eligibility checks.
+
+Run this regression with either model. Each lookup request must match
+greedy token IDs and finish reason, report the expected fallback and
+record zero lookup attempts and verification passes.
+
+```sh
+python3 scripts/benchmark_prompt_lookup.py zig-out/bin/antfly-inference-dev \
+  "$MODEL_DIR" "$RESULTS_DIR" --cases prose --tokens 256 --trials 1 \
+  --modes k2 k4 k8 auto --expect-fallback target_verification_unavailable
+```
+
 ## Research Basis
 
 The current design is based on:

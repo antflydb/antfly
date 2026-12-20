@@ -868,7 +868,7 @@ pub const RequestPlan = struct {
     }
 };
 
-fn verificationHistoryBytes(text: checkpoint.TextConfig) usize {
+pub fn verificationHistoryBytes(text: checkpoint.TextConfig) usize {
     const widths = @as(usize, text.hidden_size) + @as(usize, text.num_key_value_heads) * text.head_dim;
     return 4 * widths * checkpoint.visit_count * dspark.block_rows;
 }
@@ -1002,10 +1002,18 @@ pub const Request = struct {
         for (draft.stage) |plane| {
             if (plane.len < @as(usize, self.append_capacity) * text.hidden_size * 2) return error.InvalidInkling2DraftContext;
         }
-        self.batched_verification = verification == .batched and speculativeBlockContextSupported(text, self.max_tokens);
-        if (self.batched_verification)
-            self.verification_history = try DeviceBuffer.allocWithPurpose(self.model.ctx, verificationHistoryBytes(text), .command_workspace);
+        if (verification == .batched and speculativeBlockContextSupported(text, self.max_tokens))
+            try self.prepareBlockVerification();
         self.draft = draft;
+    }
+
+    /// Only the target's convolution history is staged for prompt lookup.
+    /// No assistant features or assistant KV are involved.
+    pub fn prepareBlockVerification(self: *Request) !void {
+        if (self.position() != 0 or self.verification_history.ptr != 0 or
+            !speculativeBlockContextSupported(self.model.text, self.max_tokens)) return error.InvalidInkling2DraftContext;
+        self.verification_history = try DeviceBuffer.allocWithPurpose(self.model.ctx, verificationHistoryBytes(self.model.text), .command_workspace);
+        self.batched_verification = true;
     }
 
     pub fn position(self: *const Request) usize {
@@ -1105,6 +1113,14 @@ pub const Request = struct {
     fn projectControllerDown(self: *Request, layer: *const Layer, stream: Stream, pair: DeviceBuffer, hidden: DeviceBuffer) !void {
         const m = self.model;
         const weights = layer.controllers[@backingInt(stream)];
+        if (self.record_history and self.draft == null) {
+            const rank = m.text.loop_config.gate_rank;
+            const width = 2 * @as(usize, m.text.hidden_size);
+            for (0..self.workspace.rows) |lane| {
+                try m.blas.matmulBf16WeightBf16Out(m.ctx, row(hidden, lane, rank * 2), row(pair, lane, width * 2), weights[@backingInt(ControllerWeight.down)], self.get(.blas), 1, width, rank);
+            }
+            return;
+        }
         try m.blas.matmulBf16WeightBf16Out(m.ctx, hidden, pair, weights[@backingInt(ControllerWeight.down)], self.get(.blas), self.workspace.rows, 2 * @as(usize, m.text.hidden_size), m.text.loop_config.gate_rank);
     }
 
@@ -1119,7 +1135,18 @@ pub const Request = struct {
         const weights = layer.controllers[@backingInt(stream)];
         const gate_weight = weights[@backingInt(ControllerWeight.gain_forget)];
         if (try m.trainingControllerGate(self.shape(), hidden, gate_weight, gate)) return;
-        if (self.use_dense and self.workspace.rows == 1) {
+        if (self.record_history and self.draft == null) {
+            // Keep the single-token rank-64 reduction in both gate planes.
+            const plane_bytes = @as(usize, width) * 4;
+            for (0..2) |plane| {
+                const weights_plane = row(gate_weight, plane, @as(usize, rank) * bytes);
+                for (0..self.workspace.rows) |lane| {
+                    const dst = row(gate, plane * self.workspace.rows + lane, plane_bytes);
+                    if (!try m.matvec.tryRun(ctx, dst, row(hidden, lane, @as(usize, rank) * 2), weights_plane, rank, width, .f32))
+                        return error.InvalidShape;
+                }
+            }
+        } else if (self.use_dense and self.workspace.rows == 1) {
             if (!try m.matvec.tryRun(ctx, gate, hidden, gate_weight, rank, @as(u32, width) * 2, .f32))
                 try m.blas.matmulBf16WeightF32Out(ctx, gate, hidden, gate_weight, blas_space, 1, rank, @as(usize, width) * 2);
         } else {
@@ -1278,6 +1305,7 @@ pub const Request = struct {
             } else null else null,
             .matvec = if (self.use_dense) &m.matvec else null,
             .use_packed = self.use_packed_weights,
+            .decode_projections = self.record_history and self.draft == null,
             .use_native_prefill = self.use_native_prefill and self.workspace.rows >= native_prefill_min_rows,
             .input = .{ .q = input[0], .k = input[1], .v = input[2] },
             .output = raw_heads orelse self.get(.raw),
@@ -1371,6 +1399,7 @@ pub const Request = struct {
             .blas = self.get(.blas),
             .routed = self.get(.routed),
             .use_pipelined_projection = self.use_native_prefill,
+            .rowwise_router = self.record_history and self.draft == null,
             .activation_precision = if (self.use_native_prefill) .block_scaled else m.expert_activation_precision,
         });
         try self.finishVisit(visit, ordinal, completed, self.get(.raw));
@@ -1589,6 +1618,11 @@ pub const Request = struct {
     /// input. It has not been appended to the cache.
     pub fn verifyDraft(self: *Request, anchor: u32, proposed: []const u32) !Verification {
         if (self.draft == null) return error.InvalidInkling2DraftContext;
+        return self.verifyTarget(anchor, proposed);
+    }
+
+    pub fn verifyTarget(self: *Request, anchor: u32, proposed: []const u32) !Verification {
+        if (self.draft == null and (!self.batched_verification or !self.canBatchGreedy())) return error.InvalidInkling2DraftContext;
         if (proposed.len == 0 or proposed.len >= dspark.block_rows or
             proposed.len >= self.append_capacity) return error.InvalidInkling2DraftContext;
         var tokens: [dspark.block_rows]u32 = undefined;
@@ -1822,7 +1856,7 @@ pub const Request = struct {
                 try logits.copyToHost(ctx, self.logits.bytes());
             },
             .verify => |verification| {
-                const best = try self.draft.?.selectTarget(&m.blas, normalized, rows);
+                const best = if (self.draft) |draft| try draft.selectTarget(&m.blas, normalized, rows) else try self.selectGreedyRows(normalized, rows);
                 committed = 1;
                 while (committed < rows and best[committed - 1] == input.tokens[committed]) : (committed += 1) {}
                 verification.* = .{ .ids = best, .count = committed };
@@ -1847,6 +1881,23 @@ pub const Request = struct {
     fn normalizeOutput(self: *Request, depth: usize) !void {
         const m = self.model;
         try m.mix.mixAndNorm(m.ctx, self.shape(), self.get(.stack), self.block(depth), .{}, @intCast(depth + 1), m.weight(.output_query), m.weight(.final_norm), m.text.rms_norm_eps, self.get(.normalized));
+    }
+
+    fn selectGreedyRows(self: *Request, normalized: DeviceBuffer, rows: u32) ![dspark.block_rows]u32 {
+        const m = self.model;
+        var best: [dspark.block_rows]u32 = undefined;
+        const bytes = @as(usize, m.text.hidden_size) * 2;
+        // Use the same exact capped shortlist head as stepGreedy. The stream
+        // orders reuse of its scratch and only token IDs cross to the host.
+        for (0..rows) |i| {
+            try m.matvec.runGreedy(m.ctx, row(normalized, i, bytes), m.packed_head, m.head_shortlist, self.shortlist_workspace, self.logits.bytes()[4 * i ..][0..4], m.text.final_logit_softcapping);
+        }
+        try m.ctx.synchronize();
+        for (best[0..rows], 0..) |*id, i| {
+            id.* = std.mem.readInt(u32, self.logits.constBytes()[4 * i ..][0..4], .little);
+            if (id.* >= m.text.unpadded_vocab_size) return error.NonFiniteInkling2Logit;
+        }
+        return best;
     }
 
     fn submitGreedy(self: *Request) !void {

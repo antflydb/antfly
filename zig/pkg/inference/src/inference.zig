@@ -358,6 +358,7 @@ test {
     _ = @import("chat_media.zig");
     _ = @import("architectures/qwen4_graph.zig");
     _ = @import("architectures/qwen4_session.zig");
+    _ = @import("pipelines/resident_prompt_lookup.zig");
     _ = native_compile;
     _ = native_export;
     _ = native_quantize;

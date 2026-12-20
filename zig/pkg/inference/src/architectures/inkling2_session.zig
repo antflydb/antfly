@@ -21,6 +21,8 @@ const decoder = @import("inkling2_decoder_cuda.zig");
 const dspark = @import("inkling2_dspark_cuda.zig");
 const vision = @import("inkling2_vision_cuda.zig");
 const images = @import("../pipelines/image.zig");
+const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
+const clock = @import("antfly_platform").time;
 const generation = @import("../pipelines/generation.zig");
 const backends = @import("../backends/backends.zig");
 const Manifest = @import("../models/manifest.zig").ModelManifest;
@@ -341,6 +343,7 @@ pub const Pipeline = struct {
         errdefer prompt.deinit(allocator);
         if (input_limit) |limit| if (prompt.count() > limit) return error.InferenceInputTokensExceeded;
         const context = try chat.contextCapacity(prompt.count(), config.max_tokens, model.model.text.model_max_length);
+        if (config.prompt_lookup and config.speculation_requested) return error.ConflictingDraftSources;
         const speculation_requested = config.speculation_requested and config.speculation_policy != .off;
         const block_verification = decoder.speculativeBlockContextSupported(model.model.text, context);
         const auto_context_disabled = speculation_requested and config.speculation_policy == .auto and
@@ -522,6 +525,7 @@ pub const Pipeline = struct {
 
     fn decode(self: *Pipeline, config: generation.GenerationConfig, callback_ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
         try self.check();
+        const started = clock.monotonicNs();
         const model = self.model;
         const session = self.session.withAdmissionControl(self.control);
         var image_pixels: usize = 0;
@@ -538,13 +542,38 @@ pub const Pipeline = struct {
             matching.requested(.relative_bf16_d128, self.prompt.count() - 1, capacity, model.model.text.rel_extent)
         else
             null;
-        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host, image_workspace + if (plan) |p| p.extraBytes() else 0);
+        var lookup = try Lookup.init(config, @min(dspark.proposal_rows, self.chunk_rows - 1), if (!usesGreedy(config))
+            "non_greedy"
+        else if (self.prompt.media.len != 0)
+            "multimodal"
+        else if (plan != null)
+            "attention_matching"
+        else if (!decoder.speculativeBlockContextSupported(model.model.text, self.context_tokens))
+            "inkling_speculative_context_limit"
+        else if (!model.fast_matvec or self.chunk_rows < 2 or preferred.shortlist_bytes == 0)
+            "target_verification_unavailable"
+        else
+            null);
+        defer lookup.deinit(self.allocator);
+        const verification_bytes = if (lookup.enabled()) decoder.verificationHistoryBytes(model.model.text) else 0;
+        var admitted = try admitPrefill(session, preferred, self.speculate, self.draft_verification == .batched, media_host + lookup.hostBytes(self.context_tokens + 1), image_workspace + verification_bytes + if (plan) |p| p.extraBytes() else 0);
         defer admitted.permit.deinit();
 
         var request: decoder.Request = undefined;
         const draft: ?*dspark.Draft = if (self.speculate) &model.draft.? else null;
         try self.initializeRequest(&request, admitted.plan, draft);
         defer self.deinitializeRequest(&request, draft);
+        if (lookup.enabled()) {
+            if (request.canBatchGreedy()) {
+                var turn: StepScheduler.Waiter = .{};
+                try model.enterStep(&turn, self.control);
+                defer StepScheduler.leave(&turn);
+                try request.prepareBlockVerification();
+            } else {
+                lookup.stats.?.fallback_reason = "target_verification_unavailable";
+                lookup.stats.?.speculation_policy_decision = .disabled_unavailable;
+            }
+        }
         if (plan) |p| {
             var turn: StepScheduler.Waiter = .{};
             try model.enterStep(&turn, self.control);
@@ -554,6 +583,7 @@ pub const Pipeline = struct {
             request.replay_enabled = false;
         }
         const after = self.prompt.suffix;
+        try lookup.start(self.allocator, after, @intCast(config.max_tokens));
         try self.publishPrefill(&request, after[0 .. after.len - 1]);
         if (plan) |p| {
             {
@@ -599,10 +629,12 @@ pub const Pipeline = struct {
         var stats: generation.SpeculativeDecodeStats = .{ .speculation_policy = config.speculation_policy, .speculation_policy_decision = if (config.speculation_policy == .force) .forced else .active, .mtp_enabled = draft != null };
         var last = try self.next(&request, config, &history, @intCast(after[after.len - 1]));
         request.use_native_prefill = false;
+        const decoded_at = clock.monotonicNs();
         decode_loop: while (true) {
             try self.check();
             if (!config.ignore_eos and (last == model.eos or (channels == null and last == turn_end))) break;
             try output.append(last);
+            lookup.commit(last);
             const remaining = limit - output.tokens.items.len;
             if (remaining == 0) break;
             if (draft) |active| {
@@ -623,10 +655,26 @@ pub const Pipeline = struct {
                     continue;
                 }
             }
+            if (lookup.pending()) |pending| {
+                last = pending;
+                continue;
+            }
+            if (lookup.propose(remaining)) |proposed| {
+                var turn: StepScheduler.Waiter = .{};
+                try model.enterStep(&turn, self.control);
+                defer StepScheduler.leave(&turn);
+                const verified = try observation.callOperation(session.invocation_diagnostics, .decode_step, decoder.Request.verifyTarget, .{ &request, last, proposed });
+                try lookup.verified(proposed, verified.ids[0..verified.count]);
+                last = lookup.pending().?;
+                continue;
+            }
+            const before = lookup.ordinaryStart(output.tokens.items.len);
             last = try self.next(&request, config, &history, last);
+            lookup.ordinaryEnd(before);
         }
         var result = try output.finalize(self.options, self.prompt.count(), limit);
-        result.speculative = if (draft != null) stats else if (self.speculation_context_disabled) .{
+        result.timing_ms = .{ .prefill = (decoded_at -| started) / std.time.ns_per_ms, .decode = (clock.monotonicNs() -| decoded_at) / std.time.ns_per_ms };
+        result.speculative = if (lookup.stats) |value| value else if (draft != null) stats else if (self.speculation_context_disabled) .{
             .speculation_policy = config.speculation_policy,
             .speculation_policy_decision = .disabled_unavailable,
             .mtp_disabled_reason = "inkling_speculative_context_limit",

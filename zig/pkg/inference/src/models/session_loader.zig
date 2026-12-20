@@ -248,6 +248,7 @@ fn loadPreferredWithArtifactsImpl(
     );
     defer proof.deinit();
     if (proof.owned != null) proof.artifacts().verification_cache = host.verification_cache;
+    proof.load_inkling2_draft = source_session_manager.load_inkling2_draft;
     const construction_root = try proof.artifacts().constructionPath(model_dir);
     defer proof.artifacts().allocator.free(construction_root);
     // Bind explicit selections once, before any backend policy or admission.
@@ -550,6 +551,7 @@ fn loadComponentImpl(
     var construction_proof = try ComponentConstruction.init(allocator, io, selected, control, borrowed);
     defer construction_proof.deinit();
     if (construction_proof.owned != null) construction_proof.artifacts().verification_cache = host.verification_cache;
+    construction_proof.load_inkling2_draft = source_session_manager.load_inkling2_draft;
     var bound = try BoundModelSource.init(&construction_proof, model_path, ModelSource.kindForPath(model_path), null, null);
     defer bound.deinit();
     var device_order_scratch: backends.BackendOrderBuffer = undefined;
@@ -691,6 +693,7 @@ fn loadComponentImpl(
 /// One cold construction owns its publication fence. Bundle callers can lend
 /// their verifier to share checksum proofs across graphs and backend retries.
 pub const ComponentConstruction = struct {
+    load_inkling2_draft: bool = true,
     io: std.Io,
     lease: @import("../registry/publication_lease.zig").Lease,
     owned: ?PublishedArtifacts,
@@ -868,6 +871,9 @@ pub const BoundDirectoryManifest = struct {
             }
             if ((result.manifest.inkling2_adapter_config_path == null) != (result.manifest.inkling2_adapter_weights_path == null))
                 return error.IncompleteInkling2Adapter;
+            // Select once, before both weight admission and construction.
+            result.manifest.inkling2_draft_path = null;
+            if (!proof.load_inkling2_draft) return result;
             const draft = try std.fs.path.join(self.allocator, &.{ root, inkling.draft_name });
             defer self.allocator.free(draft);
             if (try proof.artifacts().optionalConstructionPath(draft)) |path| {
@@ -1187,4 +1193,32 @@ test "prepared optional CUDA mirrors retry mandatory admission before constructi
     try std.testing.expectError(error.Cancelled, reserveLoadPlan(probe.host(), "never-opened.gguf", .{ .backend = .cuda }, .{}, &plan, &automatic, null));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expectEqual(original.peak.backend_weight_bytes, plan.peak.backend_weight_bytes);
+}
+
+test "prompt lookup skips only the optional Inkling draft in the CUDA model source" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"inkling2_loop"}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data =
+        \\{"weight_map":{"dummy":"model-00001-of-00001.safetensors"}}
+    });
+    const inkling = @import("../architectures/inkling2_checkpoint.zig");
+    try tmp.dir.writeFile(io, .{ .sub_path = inkling.shard_name, .data = "target" });
+    try tmp.dir.writeFile(io, .{ .sub_path = inkling.draft_name, .data = "draft" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    for ([_]bool{ true, false }) |enabled| {
+        var proof = try ComponentConstruction.init(a, io, .{ .path = root, .publication = null }, null, null);
+        defer proof.deinit();
+        proof.load_inkling2_draft = enabled;
+        var bound = try BoundModelSource.init(&proof, root, .directory, null, null);
+        defer bound.deinit();
+        const source = (try bound.forBackend(&proof, .cuda)).?;
+        try std.testing.expect(source.manifest.?.inkling2_shard_path != null);
+        try std.testing.expectEqual(enabled, source.manifest.?.inkling2_draft_path != null);
+    }
 }
