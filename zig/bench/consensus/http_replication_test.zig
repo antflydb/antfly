@@ -781,6 +781,70 @@ test "QuePaxa HTTP transports quorum writes and recovers a shard through Antfly 
     }
 }
 
+test "QuePaxa HTTP batches waiting catalog reads without reusing an in-flight or completed proof" {
+    const Http = transport.http_common;
+    const Gate = struct {
+        inner: Http.RequestExecutor,
+        offline: bool = false,
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: Http.HttpRequest) !Http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.offline) return error.ConnectionRefused;
+            var response = try self.inner.execute(alloc, request);
+            errdefer response.deinit(alloc);
+            self.entered.set(std.testing.io);
+            try self.release.wait(std.testing.io);
+            return response;
+        }
+
+        fn run(peer: *Group, sink: *antfly.quepaxa.Apply) anyerror!u64 {
+            var rng = std.Random.DefaultPrng.init(81);
+            return peer.readBarrier(sink, rng.random(), 0, 0);
+        }
+    };
+    const io = std.testing.io;
+    var cluster: Cluster = undefined;
+    try cluster.init(group_id);
+    defer cluster.deinit();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/queued-read", .{cluster.dir.sub_path});
+    defer a.free(root);
+    var store = try antfly.data.ApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var machine = sm.DataStateMachine{ .alloc = a, .applied_sink = sm.noopAppliedIndexSink(), .snapshot_builder = store.snapshotBuilder() };
+    var sink = antfly.quepaxa.Apply{ .machine = machine.stateMachine(), .cursor_ctx = &store, .read_cursor = applied };
+    const peer = &cluster.peers[2];
+    peer.config.batch_read_probes = true;
+    var gate = Gate{ .inner = peer.transport };
+    peer.transport = .{ .ptr = &gate, .vtable = &.{ .execute = Gate.execute } };
+    defer peer.transport = gate.inner;
+    var first = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = first.cancel(io) catch {};
+    defer gate.release.set(io);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    var second = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = second.cancel(io) catch {};
+    var third = try io.concurrent(Gate.run, .{ peer, &sink });
+    defer _ = third.cancel(io) catch {};
+    const start = std.Io.Clock.now(.awake, io);
+    while (peer.read_probes.registered.load(.seq_cst) < 3) {
+        if (start.durationTo(std.Io.Clock.now(.awake, io)).toMilliseconds() > 5000) return error.ReadNotQueued;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    gate.release.set(io);
+    try std.testing.expectEqual(0, try first.await(io));
+    try std.testing.expectEqual(0, try second.await(io));
+    try std.testing.expectEqual(0, try third.await(io));
+    try std.testing.expectEqual(2, peer.read_probes.rounds);
+    gate.offline = true;
+    try std.testing.expectError(error.QuorumUnavailable, Gate.run(peer, &sink));
+    try std.testing.expectEqual(3, peer.read_probes.rounds);
+    gate.offline = false;
+    try std.testing.expectEqual(0, try Gate.run(peer, &sink));
+    try std.testing.expectEqual(4, peer.read_probes.rounds);
+}
+
 test "QuePaxa HTTP read quorum recovers an unannounced write before serving a cold shard" {
     var cluster: Cluster = undefined;
     try cluster.init(group_id);

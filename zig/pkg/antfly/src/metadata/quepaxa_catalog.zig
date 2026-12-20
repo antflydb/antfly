@@ -1340,6 +1340,7 @@ pub fn Voter(comptime Peer: type) type {
             if (!std.meta.eql(log.config, genesis.config)) return error.InvalidReplicaEnrollment;
             if (genesis.pending and log.store.last_lsn != 1) return error.ReplicaAlreadyParticipated;
             self.peer = .{ .io = genesis.io, .alloc = a, .log = log, .transport = executor, .config = config };
+            self.peer.config.batch_read_probes = true;
             self.catalog = try Group(Peer).open(&self.peer, store, if (genesis.pending) .enroll else .recover);
             try store.ensureDerivedCatalogIndexes(log.config.group);
         }

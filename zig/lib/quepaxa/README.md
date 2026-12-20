@@ -585,6 +585,14 @@ Groups provisioned with `QuePaxaCheckpointedApply.openWithResults` sync a checks
 
 Within an epoch, `QuePaxaPeer.readBarrier` obtains fresh responses from a majority. Each recorder reports the highest slot for which it has a durable vote or decision, including slots above a gap. WAL replay reconstructs this number before the recorder answers. A probe carries a random 256-bit challenge, and the response authenticates the exact request. The largest reported index covers every pre-read decision because each decision's voting majority intersects the read majority. A local commit index alone can lag an acknowledged write when its proposer crashes before announcement.
 
+The hosted metadata catalog batches readers that are waiting when a voter
+starts its next quorum probe. The voter closes the batch before generating
+the nonce. Readers arriving during the exchange need a later probe, even
+if the current one succeeds. Each caller retains its own repair budget and
+snapshot capture. A failed quorum supplies no read authority. Cancellation
+of the caller performing the probe leaves the other readers free to retry.
+Frozen prefix validation always issues a separate probe.
+
 The reader fills its prefix up to that index. It can learn an existing decision from a peer or re-propose a recorder's retained candidate at the original slot and wait for consensus. It applies entries in order and checks the state machine's durable cursor. Callers must open a fresh, consistent snapshot of the same local state machine after the barrier succeeds. Every subsequent linearizable read needs its own barrier. An isolated reader returns an error even with a current local cursor. An unfinished write can be completed during repair. The entry and round budgets limit work per call and a retry keeps durable progress. With Antfly's concurrent HTTP executor, a replica missing a candidate or its payload queries the other voters concurrently. The first usable authenticated reply supplies the bytes. The normal consensus round still determines the outcome when that reply contains only a vote.
 
 The routed table mount supplies Antfly’s existing `ReadSafetyBarrier` to both the provisioned read source and the linked storage owner. A strong document lookup or range scan repairs the local applied prefix and checks the table ID, metadata group and incarnation against authoritative routing before opening the local read. Both `read_index` and `leader_lease` require a fresh quorum on this mount. An explicit stale read can use the local projection during quorum loss. Deadlines and cancellation interrupt peer waits. An in-flight local WAL mutation or application checkpoint finishes before the canceled operation releases its resources. For a frozen SQL read the mount binds the applied index and prefix hash to the
@@ -593,6 +601,15 @@ before and after a fresh quorum probe. It cannot advance the state machine
 while storage publication is frozen. A retained snapshot permits repair
 before checking the historical prefix hash.
 [Peer recovery test](../../bench/consensus/http_replication_test.zig) · [Table adapter](../../pkg/antfly/src/data/quepaxa_table.zig)
+
+A failed ReadIndex barrier on a hosted lookup, scan, search or artifact
+read propagates to the caller. Tenant lookups that opt into voter retries
+can try the next active placement under the original route and deadline.
+A failed attempt cannot establish that a grant is absent. On Raft, a newly
+elected leader first commits an entry in its own term before it can
+answer a local or forwarded ReadIndex request. This covers writes that
+the previous leader acknowledged before it could advertise the new commit
+position to its successor.
 
 A quorum read can finish before a local index catches up. For graph-only
 queries the [hosted reader](../../pkg/antfly/src/api/table_reads.zig) can

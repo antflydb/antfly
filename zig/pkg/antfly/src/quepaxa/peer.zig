@@ -181,6 +181,8 @@ pub fn Peer(comptime Log: type) type {
             max_frame_bytes: usize,
             request_timeout_ms: u32,
             max_prefix_entries_per_vote: usize = 32,
+            /// Share one fresh quorum observation among queued catalog reads.
+            batch_read_probes: bool = false,
             /// Maximum application command version this binary can decode.
             decoder_version: u16 = 0,
         };
@@ -198,6 +200,13 @@ pub fn Peer(comptime Log: type) type {
         mutex: std.Io.Mutex = .init,
         maintenance_draining: bool = false,
         transport_mutex: std.Io.Mutex = .init,
+        read_probes: struct {
+            registered: std.atomic.Value(u64) = .init(0),
+            mutex: std.Io.Mutex = .init,
+            through: u64 = 0,
+            upper: ?u64 = null,
+            rounds: u64 = 0,
+        } = .{},
         handoff_archive_mutex: std.Io.Mutex = .init,
 
         pub fn executor(self: *Self) http.RequestExecutor {
@@ -1608,7 +1617,35 @@ pub fn Peer(comptime Log: type) type {
         }
 
         fn readQuorum(self: *Self) !u64 {
-            return self.readQuorumWithLocal(null);
+            if (!self.config.batch_read_probes) return self.readQuorumWithLocal(null);
+            const batch = &self.read_probes;
+            var prior = batch.registered.load(.monotonic);
+            while (true) {
+                // Never wrap a ticket back into a previously proven batch.
+                if (prior == std.math.maxInt(u64)) return self.readQuorumWithLocal(null);
+                prior = batch.registered.cmpxchgWeak(prior, prior + 1, .seq_cst, .monotonic) orelse break;
+            }
+            const ticket = prior + 1;
+            try batch.mutex.lock(self.io);
+            defer batch.mutex.unlock(self.io);
+            try self.io.checkCancel();
+            if (ticket <= batch.through) return batch.upper orelse error.QuorumUnavailable;
+
+            // Close membership BEFORE generating the probe nonce. A read
+            // starting during this exchange must wait for a later exchange,
+            // even if its caller has not yet observed a concurrent write.
+            // Only the bound is shared. Each caller still repairs, applies,
+            // and captures its own snapshot under the replica mutex.
+            const through = batch.registered.load(.seq_cst);
+            batch.rounds +|= 1;
+            const upper: ?u64 = self.readQuorumWithLocal(null) catch |err| switch (err) {
+                error.QuorumUnavailable => null,
+                // Cancellation and resource failures belong to the caller.
+                else => return err,
+            };
+            batch.upper = upper;
+            batch.through = through;
+            return upper orelse error.QuorumUnavailable;
         }
 
         fn readQuorumWithLocal(self: *Self, local_bound: ?u64) !u64 {
