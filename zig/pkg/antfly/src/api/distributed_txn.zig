@@ -3806,7 +3806,7 @@ fn executeMultiTableCommitOnce(
                     // not-proposed for the individual participant RPC. An
                     // uncertain abort above retains AbortDecisionNotDurable.
                     if (err == error.RowPolicyDenied) return error.TransactionPrepareAbortedRowPolicyDenied;
-                    return if (err == error.StorageReadTemporarilyUnavailable or err == error.ConstraintActivationInProgress or err == error.IntegrityTopologyBusy)
+                    return if (err == error.ReadUnavailable or err == error.StorageReadTemporarilyUnavailable or err == error.ConstraintActivationInProgress or err == error.IntegrityTopologyBusy)
                         error.TransactionPrepareAbortedUnavailable
                     else
                         err;
@@ -10296,7 +10296,7 @@ fn consumerTests() type {
                     try std.testing.expectError(error.AbortDecisionNotDurable, executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null));
                 }
             }
-            for ([_]anyerror{ error.StorageReadTemporarilyUnavailable, error.ConstraintActivationInProgress, error.IntegrityTopologyBusy }) |prepare_failure| {
+            for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.ConstraintActivationInProgress, error.IntegrityTopologyBusy }) |prepare_failure| {
                 recorder.prepare_failure = prepare_failure;
                 recorder.abort_failure = false;
                 recorder.observed_status = .aborted;

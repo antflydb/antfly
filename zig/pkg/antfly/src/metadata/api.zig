@@ -403,6 +403,59 @@ pub const AdminSnapshot = struct {
     split_observations: []transition_state.SplitObservationRecord = &.{},
     merge_observations: []transition_state.MergeObservationRecord = &.{},
     merged_group_statuses: []metadata_reconciler.MergedGroupStatus = &.{},
+
+    pub const Readiness = enum { quorum, all };
+
+    pub fn tableReady(snapshot: *const AdminSnapshot, table: *const table_manager.TableRecord, required: Readiness) bool {
+        if (table.storage.engine == .object or table.sql_persistence != null) return true;
+        var has_range = false;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != table.table_id) continue;
+            has_range = true;
+            if (!snapshot.rangeReady(range.group_id, required)) return false;
+        }
+        return has_range;
+    }
+
+    // Structural reconciliation can publish the catalog entry before all
+    // groups can serve. QuePaxa publishes voter evidence without a Raft leader.
+    pub fn rangeReady(snapshot: *const AdminSnapshot, group_id: u64, required: Readiness) bool {
+        const merged = for (snapshot.merged_group_statuses) |status| {
+            if (status.group_id == group_id) break status;
+        } else return false;
+        if (merged.joint_consensus or merged.transition_pending or merged.restore_pending or
+            (merged.replay_required and !merged.replay_caught_up)) return false;
+        if (required == .all and (merged.updated_at_millis == 0 or
+            (merged.voter_count_known and merged.healthy_voter_reports < merged.voter_count))) return false;
+        var quepaxa: ?bool = null;
+        var placed: usize = 0;
+        var healthy: usize = 0;
+        var leader_ready = false;
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id != group_id) continue;
+            const leaderless = intent.record.bootstrap_mode == .quepaxa_genesis;
+            if (quepaxa != null and quepaxa.? != leaderless) return false;
+            quepaxa = leaderless;
+            placed += 1;
+            const owner = for (snapshot.stores) |store| {
+                if (store.store_id == intent.store_id) break store;
+            } else continue;
+            if (!owner.live or !std.mem.eql(u8, owner.health_class, "healthy")) continue;
+            for (owner.group_statuses) |status| {
+                if (status.group_id != group_id or !status.local_voter or
+                    status.relocation_generation != intent.relocation_generation) continue;
+                healthy += 1;
+                if (merged.leader_known and merged.leader_store_id != 0 and owner.store_id == merged.leader_store_id) leader_ready = true;
+                break;
+            }
+        }
+        if (merged.voter_count_known and merged.voter_count != placed) return false;
+        if (placed == 0 or (!quepaxa.? and !leader_ready)) return false;
+        return switch (required) {
+            .quorum => healthy > placed / 2,
+            .all => healthy == placed,
+        };
+    }
 };
 
 /// Atomic projected catalog view used only for table-to-group routing. It

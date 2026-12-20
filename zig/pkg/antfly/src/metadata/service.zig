@@ -11892,16 +11892,22 @@ pub const MetadataHttpService = struct {
                     try group.await(io);
                 }
                 try self.checkpoint();
+                // A placement miss must not start a repair while another
+                // member of this same batch reports cancellation or OOM.
+                var failure: ?anyerror = null;
                 for (slots[0..count], replies[first..][0..count]) |slot, *ack| {
-                    ack.* = slot.result catch |err| {
-                        switch (err) {
-                            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
-                            else => {},
-                        }
-                        if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
-                        return err;
+                    ack.* = slot.result catch |err| switch (err) {
+                        error.Canceled, error.Cancelled, error.OutOfMemory => return err,
+                        else => {
+                            if (failure == null) failure = err;
+                            continue;
+                        },
                     };
                     if (ack.term == 0 or ack.index == 0) return error.InvalidTimelinePosition;
+                }
+                if (failure) |err| {
+                    if (try self.rebindLeader(plan, digest)) return error.StatementPlacementChanged;
+                    return err;
                 }
                 first += count;
             }
@@ -22291,7 +22297,7 @@ fn tableLifecycleMatches(
         .present => {
             const record = table orelse return false;
             // External object tables commit their definition without native placement.
-            return record.storage.engine == .object or tableRangesReady(snapshot, record.table_id);
+            return snapshot.tableReady(&record, .all);
         },
         .absent => table == null,
     };
@@ -22373,36 +22379,6 @@ fn findProjectedTableById(
 ) ?metadata_table_manager.TableRecord {
     for (tables) |table| {
         if (table.table_id == table_id) return table;
-    }
-    return null;
-}
-
-fn tableRangesReady(snapshot: *const metadata_api.AdminSnapshot, table_id: u64) bool {
-    var range_count: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table_id) continue;
-        range_count += 1;
-        if (!groupReadyForTableLifecycle(snapshot, range.group_id)) return false;
-    }
-    return range_count > 0;
-}
-
-fn groupReadyForTableLifecycle(snapshot: *const metadata_api.AdminSnapshot, group_id: u64) bool {
-    const status = findMergedGroupStatus(snapshot.merged_group_statuses, group_id) orelse return false;
-    if (status.updated_at_millis == 0) return false;
-    if (status.joint_consensus) return false;
-    if (status.transition_pending) return false;
-    if (status.replay_required and !status.replay_caught_up) return false;
-    if (status.restore_pending) return false;
-    return groupHasExpectedHealthyPlacement(snapshot, group_id, status);
-}
-
-fn findMergedGroupStatus(
-    statuses: []const metadata_reconciler.MergedGroupStatus,
-    group_id: u64,
-) ?metadata_reconciler.MergedGroupStatus {
-    for (statuses) |status| {
-        if (status.group_id == group_id) return status;
     }
     return null;
 }
@@ -22589,48 +22565,6 @@ test "metadata service transition readiness fences each member relocation genera
         transition_state.StablePlacementReadiness.status_unavailable,
         stale.get(77) orelse .status_unavailable,
     );
-}
-
-fn groupHasExpectedHealthyPlacement(
-    snapshot: *const metadata_api.AdminSnapshot,
-    group_id: u64,
-    status: metadata_reconciler.MergedGroupStatus,
-) bool {
-    const expected = countPlacementIntentsForGroup(snapshot.placement_intents, group_id);
-    if (status.voter_count_known) {
-        if (expected > 0 and status.voter_count != expected) return false;
-        return status.healthy_voter_reports >= status.voter_count;
-    }
-    if (expected == 0) return true;
-    return countHealthyStoresReportingGroup(snapshot.stores, group_id) >= expected;
-}
-
-fn countPlacementIntentsForGroup(
-    intents: []const raft_reconciler.PlacementIntent,
-    group_id: u64,
-) u16 {
-    var count: u16 = 0;
-    for (intents) |intent| {
-        if (intent.record.group_id == group_id) count +|= 1;
-    }
-    return count;
-}
-
-fn countHealthyStoresReportingGroup(
-    stores: []const metadata_table_manager.StoreRecord,
-    group_id: u64,
-) usize {
-    var count: usize = 0;
-    for (stores) |store| {
-        if (!store.live) continue;
-        if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-        for (store.group_statuses) |group_status| {
-            if (group_status.group_id != group_id) continue;
-            count += 1;
-            break;
-        }
-    }
-    return count;
 }
 
 fn runServiceRounds(svc: *MetadataService, count: usize) !void {

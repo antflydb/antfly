@@ -12260,8 +12260,8 @@ pub const AntflyApiHandler = struct {
         }
         const local_create_handled = local_outcome == .applied;
         if (local_create_handled) {
-            std.log.info("public create table wait projected presence table={s}", .{decoded_table_name});
-            self.api_server.waitForProjectedTablePresence(decoded_table_name) catch |err| switch (err) {
+            std.log.info("public create table wait projected readiness table={s}", .{decoded_table_name});
+            self.api_server.waitForLocalTableCreate(decoded_table_name) catch |err| switch (err) {
                 error.TableVisibilityTimeout => {
                     std.log.warn("public create table committed before metadata visibility converged table={s}", .{decoded_table_name});
                     return committedMutationOutcomeResponse(ctx, .visibility_pending);

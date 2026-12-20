@@ -13813,14 +13813,21 @@ pub const ApiHttpServer = struct {
         return .absent;
     }
 
-    pub fn waitForProjectedTablePresence(self: *ApiHttpServer, table_name: []const u8) !void {
-        const timeout_ns = 10 * std.time.ns_per_s;
-        const poll_interval_ns = 50 * std.time.ns_per_ms;
-        const start_ns = platform_time.monotonicNs();
+    // Presence alone can precede the first election on a newly placed
+    // range. Share one deadline across projection and quorum observation.
+    pub fn waitForLocalTableCreate(self: *ApiHttpServer, table_name: []const u8) !void {
+        const deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
         while (true) {
-            if (try self.tableExists(table_name)) return;
-            if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            sleepNs(poll_interval_ns);
+            var maybe_snapshot = try self.source.adminSnapshot();
+            if (maybe_snapshot) |*snapshot| {
+                defer self.source.freeAdminSnapshot(snapshot);
+                if (tables_api.findTableByName(snapshot, table_name)) |table| {
+                    if (self.cfg.deployment_mode.isStandalone() or snapshot.tableReady(table, .quorum)) return;
+                }
+            }
+            const remaining = deadline -| platform_time.monotonicNs();
+            if (remaining == 0) return error.TableVisibilityTimeout;
+            sleepNs(@min(remaining, 50 * std.time.ns_per_ms));
         }
     }
 
@@ -13833,23 +13840,6 @@ pub const ApiHttpServer = struct {
             if (maybe_snapshot) |*snapshot| {
                 defer self.source.freeAdminSnapshot(snapshot);
                 if (tableWriteQuorumReady(snapshot, table_name) or metadataOnlyTableReady(snapshot, table_name)) return;
-            } else {
-                return;
-            }
-            if (platform_time.monotonicNs() -| start_ns >= timeout_ns) return error.TableVisibilityTimeout;
-            sleepNs(poll_interval_ns);
-        }
-    }
-
-    pub fn waitForProjectedTableWriteQuorum(self: *ApiHttpServer, table_name: []const u8) !void {
-        const timeout_ns = 30 * std.time.ns_per_s;
-        const poll_interval_ns = 50 * std.time.ns_per_ms;
-        const start_ns = platform_time.monotonicNs();
-        while (true) {
-            var maybe_snapshot = try self.source.adminSnapshot();
-            if (maybe_snapshot) |*snapshot| {
-                defer self.source.freeAdminSnapshot(snapshot);
-                if (tableWriteQuorumReady(snapshot, table_name)) return;
             } else {
                 return;
             }
@@ -13877,55 +13867,12 @@ pub const ApiHttpServer = struct {
 
     fn tableWriteQuorumReady(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
         const table = tables_api.findTableByName(snapshot, table_name) orelse return false;
-        var table_range_count: usize = 0;
-        var placed_range_count: usize = 0;
-        for (snapshot.ranges) |range| {
-            if (range.table_id != table.table_id) continue;
-            table_range_count += 1;
-            const placement_count = countPlacementIntentsForGroup(snapshot.placement_intents, range.group_id);
-            if (placement_count == 0) continue;
-            placed_range_count += 1;
-            const quorum = @divTrunc(placement_count, 2) + 1;
-            if (countHealthyVoterReportsForGroup(snapshot.stores, range.group_id) < quorum) return false;
-            if (!mergedGroupHasLeader(snapshot.merged_group_statuses, range.group_id)) return false;
-        }
-        return table_range_count > 0 and placed_range_count > 0;
+        return snapshot.tableReady(table, .quorum);
     }
 
     fn metadataOnlyTableReady(snapshot: *const metadata_api.AdminSnapshot, table_name: []const u8) bool {
         _ = tables_api.findTableByName(snapshot, table_name) orelse return false;
         return snapshot.stores.len == 0 and snapshot.placement_intents.len == 0;
-    }
-
-    fn mergedGroupHasLeader(statuses: []const metadata_reconciler.MergedGroupStatus, group_id: u64) bool {
-        for (statuses) |status| {
-            if (status.group_id == group_id and status.leader_known and status.leader_store_id != 0) return true;
-        }
-        return false;
-    }
-
-    fn countPlacementIntentsForGroup(intents: []const raft_reconciler.PlacementIntent, group_id: u64) usize {
-        var count: usize = 0;
-        for (intents) |intent| {
-            if (intent.record.group_id == group_id) count += 1;
-        }
-        return count;
-    }
-
-    fn countHealthyVoterReportsForGroup(stores: []const metadata_table_manager.StoreRecord, group_id: u64) usize {
-        var count: usize = 0;
-        for (stores) |store| {
-            if (!store.live) continue;
-            if (!std.mem.eql(u8, store.health_class, "healthy")) continue;
-            var counted_store = false;
-            for (store.group_statuses) |status| {
-                if (status.group_id != group_id or !status.local_voter) continue;
-                counted_store = true;
-                break;
-            }
-            if (counted_store) count += 1;
-        }
-        return count;
     }
 
     pub fn waitForMetadataProjection(
@@ -27898,20 +27845,10 @@ pub const ApiHttpServer = struct {
         }
         const local_handled = local_outcome == .applied;
         if (local_handled) {
-            self.waitForProjectedTablePresence(table_name) catch |err| switch (err) {
-                else => {
-                    std.log.warn("MCP table create committed before projected presence was observable table={s} err={s}", .{ table_name, @errorName(err) });
-                    return try contextualCommittedCreateOutcomeResponse(self.alloc, .visibility_pending);
-                },
+            self.waitForLocalTableCreate(table_name) catch |err| {
+                std.log.warn("MCP table create committed before readiness was observable table={s} err={s}", .{ table_name, @errorName(err) });
+                return try contextualCommittedCreateOutcomeResponse(self.alloc, .visibility_pending);
             };
-            if (!self.cfg.deployment_mode.isStandalone()) {
-                self.waitForProjectedTableWriteQuorum(table_name) catch |err| switch (err) {
-                    else => {
-                        std.log.warn("MCP table create committed before write quorum was observable table={s} err={s}", .{ table_name, @errorName(err) });
-                        return try contextualCommittedCreateOutcomeResponse(self.alloc, .visibility_pending);
-                    },
-                };
-            }
         } else {
             const metadata_wait_handled = self.source.waitTableLifecycle(table_name, .present) catch |err| lifecycle: {
                 break :lifecycle switch (err) {
@@ -54902,6 +54839,71 @@ test "api http server serves provisioned index runtime backfill status across sh
     if (parsed_detail.value.shard_status.@"7002") |right_shard| {
         try std.testing.expectEqual(@as(?u64, 0), right_shard.doc_count);
     }
+}
+
+test "api http server table create waits for every placed leader and current voter report" {
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs", .indexes_json = tables_api.default_indexes_json, .placement_role = "data" }};
+    var ranges = [_]metadata_table_manager.RangeRecord{
+        .{ .group_id = 10, .table_id = 1, .start_key = "", .end_key = "m" },
+        .{ .group_id = 11, .table_id = 1, .start_key = "m", .end_key = null },
+    };
+    var reports = [_]metadata_table_manager.GroupStatusReport{
+        .{ .group_id = 10, .local_voter = true },
+        .{ .group_id = 11, .local_voter = true },
+    };
+    var peer_reports = [_]metadata_table_manager.GroupStatusReport{.{ .group_id = 11, .local_voter = true }};
+    var stores = [_]metadata_table_manager.StoreRecord{
+        .{ .store_id = 20, .node_id = 30, .group_statuses = &reports },
+        .{ .store_id = 21, .node_id = 31, .group_statuses = &peer_reports },
+        .{ .store_id = 22, .node_id = 32, .live = false, .group_statuses = &peer_reports },
+    };
+    var placements = [_]raft_reconciler.PlacementIntent{
+        .{ .store_id = 20, .record = .{ .group_id = 10, .replica_id = 1, .local_node_id = 30 } },
+        .{ .store_id = 20, .record = .{ .group_id = 11, .replica_id = 2, .local_node_id = 30 }, .relocation_generation = 1 },
+        .{ .store_id = 21, .record = .{ .group_id = 11, .replica_id = 3, .local_node_id = 31 } },
+        .{ .store_id = 22, .record = .{ .group_id = 11, .replica_id = 4, .local_node_id = 32 } },
+    };
+    var statuses = [_]metadata_reconciler.MergedGroupStatus{
+        .{ .group_id = 10, .leader_known = true, .leader_store_id = 20 },
+        .{ .group_id = 11, .leader_known = true, .leader_store_id = 20 },
+    };
+    var snapshot = metadata_api.AdminSnapshot{
+        .status = .{ .metadata_group_id = 1, .metrics = .{} },
+        .tables = &tables,
+        .ranges = &ranges,
+        .stores = &stores,
+        .placement_intents = placements[0..1],
+        .merged_group_statuses = &statuses,
+        .split_transitions = &.{},
+        .merge_transitions = &.{},
+    };
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    snapshot.placement_intents = placements[0..2];
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    reports[1].relocation_generation = 1;
+    statuses[1].leader_store_id = 21;
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    statuses[1].leader_store_id = 20;
+    statuses[1].leader_known = false;
+    try std.testing.expect(!ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    statuses[1].leader_known = true;
+    try std.testing.expect(ApiHttpServer.tableWriteQuorumReady(&snapshot, "docs"));
+    snapshot.placement_intents = &placements;
+    statuses[1].voter_count_known = true;
+    statuses[1].voter_count = 2;
+    try std.testing.expect(!snapshot.rangeReady(11, .quorum));
+    statuses[1].voter_count = 3;
+    try std.testing.expect(snapshot.rangeReady(11, .quorum));
+    try std.testing.expect(!snapshot.rangeReady(11, .all));
+    stores[2].live = true;
+    statuses[1].updated_at_millis = 1;
+    statuses[1].healthy_voter_reports = 3;
+    try std.testing.expect(snapshot.rangeReady(11, .all));
+    statuses[1].leader_known = false;
+    placements[1].record.bootstrap_mode = .quepaxa_genesis;
+    try std.testing.expect(!snapshot.rangeReady(11, .quorum));
+    for (placements[2..]) |*intent| intent.record.bootstrap_mode = .quepaxa_genesis;
+    try std.testing.expect(snapshot.rangeReady(11, .all));
 }
 
 test "api http server serves table create and drop" {
