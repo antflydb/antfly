@@ -13513,7 +13513,7 @@ pub const AntflyApiHandler = struct {
                 _ = ctx.status(response.status);
                 return ctx.text(response.message);
             }
-            return switch (err) {
+            return switch (@import("read_operational_errors.zig").normalizeDistributedReadTransportError(err)) {
                 error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => {
                     _ = ctx.status(403);
                     return ctx.text("row policy authentication required");
@@ -13665,11 +13665,11 @@ pub const AntflyApiHandler = struct {
 
     pub fn lookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: metadata_server_openapi.server.LookupKeyParams) !httpx.Response {
         return self.lookupKeyImpl(ctx, table_name, key, params) catch |err| {
-            switch (err) {
+            switch (@import("read_operational_errors.zig").normalizeDistributedReadTransportError(err)) {
                 error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => return textResponse(ctx, 403, "row policy authentication required"),
                 error.RowPolicyCatalogChanged, error.RowPolicyReadersActive, error.RowPolicyTopologyUnsupported, error.RowPolicyUnsupported => return textResponse(ctx, 409, "row policy publication changed"),
                 error.RowPolicyAuthorityUnavailable => return textResponse(ctx, 503, "row policy authority unavailable"),
-                error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout => {
+                error.StorageReadTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout => {
                     var response = try public_table_http.storageReadTemporarilyUnavailableOwnedResponse(ctx.allocator);
                     return respondOwnedApiResponse(ctx, &response);
                 },
@@ -23610,7 +23610,7 @@ test "httpx antfly reads preserve availability and terminal failures" {
 
     const alloc = std.testing.allocator;
     var status_source = LookupStatusSource{};
-    for ([_]anyerror{ error.TableNotFound, error.GenerationTransitionActive, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ConcurrencyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.ReadIndexTimeout, error.DeadlineExceeded, error.CorruptInput }) |failure| {
+    for ([_]anyerror{ error.TableNotFound, error.GenerationTransitionActive, error.StorageBusy, error.StorageReadTemporarilyUnavailable, error.ConcurrencyUnavailable, error.AddressUnavailable, error.ConnectionResetByPeer, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired, error.CatalogRoutingSnapshotTimeout, error.ReadIndexTimeout, error.DeadlineExceeded, error.CorruptInput }) |failure| {
         var reads = MissingTableReads{ .failure = failure };
         const missing = failure == error.TableNotFound;
         const deadline = failure == error.DeadlineExceeded;
