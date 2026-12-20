@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 29 combined cases passed at ebc34467e3, including 213 tagged reads, pinned joins, Lake replacement and failover. The 600-rotation run returned 1,366 correct histograms. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
-| No avoidable search failures | At ebc34467e3 all nine activation cases and 1,366 sustained reads passed. Previous timeouts remain open. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
+| No avoidable search failures | At ebc34467e3 nine starts and the first 1,366 reads passed. An independent repeat had seven HTTP 504s in 1,662 requests. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
 | Bounded readers with writer progress | At ebc34467e3 up to 12 commits during one exact scan. All 624 decisions retired and four metadata WAL drops observed. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
@@ -51,6 +51,52 @@ abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
+
+- **Local experiment, separate from the PR defaults.** Use the existing
+  asynchronous Raft storage path on WAL-backed data owners. The binary
+  used `2f786653fd` plus the data descriptor and budget change, before
+  checkpoint preflight. It passed all 29 integration cases and a 600-batch
+  run with 1,621 correct responses in 424.666 s (3.82 reads/s). There
+  were 1,540 materialized reads, one automatic fallback and 80 deliberate
+  scans. Combined read p99 was 5.586 s and write p99 was 1.257 s.
+  Up to 12 commits overlapped a scan. All 624 decisions retired.
+  Peak co-sampled RSS reached 3,085,232 KiB of the 3,145,728 KiB gate.
+  Peak disk was 482,240 KiB. The metadata WAL dropped four times.
+  One successful sample cannot resolve the intermittent failure.
+
+  Before promoting this change, cover a large retained log exceeding the
+  single checkpoint budget, confirm bounded memory on repeated runs and
+  verify same-group reads under stalled persistence. The shared owner
+  mutex was still held for 8.579 s in the apply phase during seeding.
+  Recheck with the preflight change and exercise concurrent large writes.
+
+- **Release blocker on the independent repeat of `ebc34467e3`.** On
+  fresh processes with the same arguments, all 600 writes completed
+  in 520.537 s. Of 1,662 requests, 1,655 returned correct buckets.
+  Three reads timed out at rotation 507 with repeated fence misses.
+  At 582 all four failed. ReadIndex diagnostics showed zero submissions
+  before expiry, with the owner mutex busy. The corresponding Raft
+  turn held the shared mutex for 7.115 s, including 7.113 s persisting
+  one group. There was no basis for blaming quorum latency. These
+  are local observations, independent of the production 503 reports.
+  Read throughput was 3.19/s with read and batch p99 of 6.528 and
+  4.607 s. Ten commits overlapped one scan, all 624 decisions retired,
+  co-sampled RSS and disk peaked at 2,070,272 and 453,620 KiB, and
+  metadata WAL dropped four times. The availability gate failed.
+- **WAL pressure (`4a25d943d9`).** Encode the checkpoint header, compute
+  the exact retained suffix size and check the asynchronous task budget
+  before copying payloads. A 4 KiB scratch allocator rejected a 64 KiB
+  payload at one byte below budget. The exact budget preserved identical
+  bytes. The 51 snapshot checks and both slow-persistence tests passed.
+  One held append saturating the queue allowed another established leader
+  to complete ReadIndex without applying the undurable write. This test
+  proves independence between groups only. Keep broad data WAL activation
+  pending oversized checkpoint and same-group qualification.
+- **Recovery fixture (`14644ad66e`).** A stale single-install test driver
+  prevented compiling cold recovery. The batch fixture interrupts after
+  one receipt, checks the successor recollects both and rejects stale
+  proposals. The admission, apply, frontier, timeline, retained snapshot,
+  capture retry and publication owner run passed all 148 build steps.
 
 - **Candidate `ebc34467e3`.** On main, 69 cohort and query checks
   passed with no leaks, including leadership loss after recapture.
