@@ -3337,7 +3337,7 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     // Logical retirement is not physical TEMP completion. The bounded public
     // close assists only the retained child, never the original SQL body.
     try std.testing.expectError(error.SqlConnectionBusy, controller.retireAndWait(a));
-    try std.testing.expectEqual(pending_calls + 16, cleanup.calls);
+    try std.testing.expectEqual(pending_calls + 1, cleanup.calls);
     try std.testing.expectEqual(metadata_calls, native.calls);
     for ([_]anyerror{ error.TableTransitionActive, error.ConstraintActivationPending, error.ConstraintRetirementInProgress }) |busy| {
         cleanup.transition = busy;
@@ -3378,7 +3378,7 @@ test "SQL relation lifetime source outbox owns TEMP through discard generation f
     try std.testing.expectEqual(@as(usize, 0), cleanup.route_timeouts);
     try std.testing.expect(!cleanup.scope_changed);
     try std.testing.expect(cleanup.transition == null);
-    try std.testing.expect(hooks.pauses >= pauses_before + 6);
+    try std.testing.expect(hooks.pauses >= pauses_before + 33 + 3 + 2);
     const completed_calls = cleanup.calls;
     try controller.retireAndWait(a);
     try std.testing.expectEqual(completed_calls, cleanup.calls);

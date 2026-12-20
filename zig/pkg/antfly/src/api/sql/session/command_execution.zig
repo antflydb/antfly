@@ -210,11 +210,20 @@ pub const Controller = struct {
         var connection = try @import("connections.zig").load(self.store, a, self.connection, self.principal, self.node, self.now());
         defer connection.deinit();
         if (connection.value.state != .idle) return error.SqlConnectionBusy;
+        var attempted_temporary_revision: ?u64 = null;
         for (0..16) |_| {
             try self.check();
             var owned = try self.load(a);
             defer owned.deinit();
             if (owned.value.phase == .retired and owned.value.temporaryRetirementComplete()) return .complete;
+            // A retained temporary job may require a different metadata
+            // owner to advance it. Repeating the same linearizable probe
+            // within this slice only competes with that worker. A changed
+            // revision can still advance immediately within the quantum.
+            if (owned.value.phase == .retired) {
+                if (attempted_temporary_revision == owned.value.revision) return .pending;
+                attempted_temporary_revision = owned.value.revision;
+            }
             if (!owned.value.recovery) {
                 source.requestRecovery(self.store, self.principal, owned.value) catch |err| switch (err) {
                     error.SqlConnectionChanged => continue,
@@ -254,9 +263,12 @@ pub const Controller = struct {
                 else => return err,
             };
             if (result == .complete) return;
-            delay = 2;
             try self.check();
+            // Keep the normal foreground poll responsive while bounding
+            // sustained pressure on the catalog during a slow retirement.
+            delay = @min(delay, 20);
             try self.runtime.pause(self.runtime.ptr, delay);
+            delay = @min(delay * 2, 20);
         }
     }
     pub fn retire(self: Controller, a: A) !void {
