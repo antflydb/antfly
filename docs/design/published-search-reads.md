@@ -52,6 +52,21 @@ and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
 
+- **Read safety.** The broad filter `data raft` also selected metadata
+  tests and failed the ownership audit. Selecting the three specific
+  filters below reproduced a crash in the frozen-proof test. Its
+  partially initialized server lacked the optional QuePaxa router field.
+  Explicitly selecting Raft fixed the fixture. All seven checks passed
+  without skips or leaks. The default suite now includes the busy
+  frozen proof and persisted-but-uninstalled snapshot cases.
+
+  ```sh
+  zig build antfly-data-runtime-test -Dstrip=true -j1 \
+    -Dtest-filter='data raft read safety' \
+    -Dtest-filter='data descriptor factory separates bootstrap voters' \
+    -Dtest-filter='data raft immutable image prefix'
+  ```
+
 - **Local experiment, separate from the PR defaults.** Use the existing
   asynchronous Raft storage path on WAL-backed data owners. The binary
   used `2f786653fd` plus the data descriptor and budget change, before

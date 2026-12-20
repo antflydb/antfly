@@ -216,6 +216,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data server registered data raft uses wal state backend by default",
         "data raft read safety deadline and cancellation cover owner lock admission",
         "data raft read safety barrier completes only after matching ReadState apply",
+        "data raft read safety barrier frozen proof never waits for apply owner",
+        "data raft read safety barrier excludes persisted but uninstalled snapshots",
         "data raft immutable image prefix progresses under churn without weakening frozen reads",
         "data raft native snapshot requires an install completion receipt",
         "data runtime native FK retirement preserves source ownership and exact cold path",
