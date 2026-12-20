@@ -614,16 +614,6 @@ func (db *DB) BackupJSON(options []byte) ([]byte, error) {
 }
 
 func (db *DB) exportBackup(options []byte, scoped bool) ([]byte, error) {
-	var archive []byte
-	err := db.withBackup(options, scoped, func(data []byte) error {
-		archive = append([]byte(nil), data...)
-		return nil
-	})
-	return archive, err
-}
-
-// consume must not retain the native view after it returns.
-func (db *DB) withBackup(options []byte, scoped bool, consume func([]byte) error) error {
 	var out C.antfly_buffer
 	err := db.withInput(options, func(handle unsafe.Pointer, input C.antfly_slice) C.antfly_error_code {
 		if scoped {
@@ -632,11 +622,24 @@ func (db *DB) withBackup(options []byte, scoped bool, consume func([]byte) error
 		return C.antfly_db_backup((*C.antfly_db)(handle), &out)
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Even encrypted storage produces plaintext .afb bytes.
 	defer C.antfly_buffer_free_zero(&out)
-	return consume(unsafe.Slice((*byte)(unsafe.Pointer(out.ptr)), int(out.len)))
+	return append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(out.ptr)), int(out.len))...), nil
+}
+
+// BackupToFileJSON streams a plaintext .afb file with the optional table scope
+// accepted by BackupJSON. A nil or empty input selects all tables.
+func (db *DB) BackupToFileJSON(path string, optionsJSON []byte) error {
+	if !strings.HasSuffix(path, ".afb") || strings.IndexByte(path, 0) >= 0 {
+		return InvalidArgument
+	}
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+	return db.withInput(optionsJSON, func(handle unsafe.Pointer, options C.antfly_slice) C.antfly_error_code {
+		return C.antfly_db_backup_file((*C.antfly_db)(handle), cPath, options)
+	})
 }
 
 // BackupEncryptedFile streams a database backup to a new .afe file. optionsJSON

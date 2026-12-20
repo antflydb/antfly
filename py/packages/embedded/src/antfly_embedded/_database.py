@@ -559,21 +559,28 @@ class Database:
 
         With a keyring, stream to a new .afe file under an independent archive key.
         """
+        destination = _archive_path(path)
+        options = _ffi.borrow_slice(encode_json_input({"tables": tables} if tables is not None else {}))
         if keyring is None:
-            if not str(path).endswith(".afb"):
+            if not destination.endswith(b".afb"):
                 raise errors.InvalidArgumentError()
-            with self._backup_view(tables) as view:
-                _write_file_atomically(os.fspath(path), view)
-            return
-        if not str(path).endswith(".afe"):
-            raise errors.InvalidArgumentError()
-        export = getattr(self._lib, "antfly_db_backup_encrypted_file", None)
-        if export is None:
-            raise errors.UnsupportedError(message="This native library lacks encrypted database archives")
-        options, _keep = _ffi.make_slice(encode_json_input({"tables": tables} if tables is not None else {}))
+            export = getattr(self._lib, "antfly_db_backup_file", None)
+            if export is None:
+                # Older libraries can only return an owned archive buffer.
+                with self._backup_view(tables) as view:
+                    _write_file_atomically(os.fspath(path), view)
+                return
+            args = (destination, options)
+        else:
+            if not destination.endswith(b".afe"):
+                raise errors.InvalidArgumentError()
+            export = getattr(self._lib, "antfly_db_backup_encrypted_file", None)
+            if export is None:
+                raise errors.UnsupportedError(message="This native library lacks encrypted database archives")
+            args = (destination, _archive_path(keyring), options)
         handle = self._acquire()
         try:
-            errors.raise_for_code(export(ctypes.c_void_p(handle), _archive_path(path), _archive_path(keyring), options))
+            errors.raise_for_code(export(ctypes.c_void_p(handle), *args))
         finally:
             self._release()
 

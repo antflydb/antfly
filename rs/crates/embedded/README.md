@@ -278,7 +278,10 @@ Closing a connection does not close another connection to the same file.
   database, of the storage kind `RestoreOptions::storage` selects (a
   backup of either kind restores into either kind); `Database::backup`/
   `backup_to_file` produce one, and `Database::import_backup` imports one
-  directly into an empty, already-open handle.
+  directly into an empty, already-open handle. `backup_to_file` streams all
+  tables. `backup_to_file_json` accepts the table scope used by `backup_json`.
+  Both file methods atomically replace the destination and require a library
+  exporting `antfly_db_backup_file`.
 - `Inference::open`/`open_default` (with [`InferenceOptions`]) open an
   embedded inference runtime with no database; `embed`, `rerank`, `chunk`,
   `generate`, `generate_batch`, `rewrite`, `decide`, `extract`, `read`,

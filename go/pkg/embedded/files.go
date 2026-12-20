@@ -19,21 +19,12 @@ package embedded
 
 import (
 	"encoding/json"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"strings"
 )
 
-// BackupToFile writes a portable Antfly backup archive (.afb) of this
-// database.
+// BackupToFile streams a plaintext portable archive and replaces path atomically.
 func (db *DB) BackupToFile(path string) error {
-	if !strings.HasSuffix(path, ".afb") {
-		return InvalidArgument
-	}
-	return db.withBackup(nil, false, func(data []byte) error {
-		return writeFileAtomically(path, data, 0o600)
-	})
+	return db.BackupToFileJSON(path, nil)
 }
 
 // CopyStableSnapshotFile opens srcPath read-only, copies a stable physical
@@ -76,41 +67,4 @@ func RestoreFile(path, backupPath string, opts RestoreOptions) error {
 		return InvalidArgument
 	}
 	return restoreBackupFile(path, backupPath, opts)
-}
-
-func writeFileAtomically(path string, data []byte, perm fs.FileMode) error {
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-	file, err := os.CreateTemp(dir, "."+base+".*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := file.Name()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := file.Write(data); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Chmod(perm); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanupTmp = false
-	return nil
 }

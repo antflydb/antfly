@@ -382,6 +382,10 @@ antfly_error_code antfly_db_backup(antfly_db *db, antfly_buffer *out);
  * Explicit scope includes default and exactly the named tables. Full backup
  * fails closed if any table is unavailable; it never silently omits data. */
 antfly_error_code antfly_db_backup_json(antfly_db *db, antfly_slice options_json, antfly_buffer *out);
+/** Stream plaintext to a private file and atomically replace path (.afb).
+ * options_json accepts the same scope as antfly_db_backup_json or an empty
+ * slice for all tables. Managed tables require encrypted export. */
+antfly_error_code antfly_db_backup_file(antfly_db *db, const char *path, antfly_slice options_json);
 /** Stream a database archive to a new .afe file with an independent keyring.
  * options_json may be empty or contain the same tables array as backup_json. */
 antfly_error_code antfly_db_backup_encrypted_file(antfly_db *db, const char *path,

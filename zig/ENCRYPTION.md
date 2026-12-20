@@ -938,10 +938,21 @@ the archive cipher. [Embedded database backup API](CAPI.md)
 | 512 | AFB | 33,735,474 | 3.48 s | 342.6 MiB |
 | 512 | AFE | 33,739,202 | 1.72 s | 108.0 MiB |
 
-For plaintext `.afb` exports the [embedded bindings](CAPI.md#backup-and-restore)
-write directly from the native archive buffer and wipe it on release.
-The C exporter still materializes the archive. The Go and Python import and
-restore bindings borrow the input for the synchronous call. In a local
+The [embedded bindings](CAPI.md#backup-and-restore) stream plaintext `.afb`
+files through the same table writer as encrypted archives. Only the
+encrypted sink can include managed tables. In-memory backup methods still
+materialize an archive and wipe the native output after copying it.
+
+On macOS arm64, four fresh Python processes opened the same encrypted Lite
+file with 64 one-MiB text values and the default text index disabled.
+All emitted identical 67,132,588-byte archives (SHA-256 prefix
+`290f31ed47cc`). With stripped Debug library `ef80d28fb795`, peak process
+RSS was 115.8 and 116.0 MiB for streaming, and 181.2 and 182.9 MiB for the
+buffered fallback. These diagnostic runs include opening the source and
+do not establish a general memory bound or production throughput.
+
+The Go and Python import and restore bindings borrow the input for the
+synchronous call. In a local
 CPython 3.12 check, creating a borrowed slice of an existing 64 MiB
 `bytes` value used about 2 KiB of traced allocations. The previous ctypes
 copy allocated another 64 MiB. This measures input preparation only.

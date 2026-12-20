@@ -175,7 +175,10 @@ describeWithLibrary("encrypted Lite storage", () => {
         await source.createTable("private", {});
         await source.batch([{ key: "default-key", value: { n: 1 } }], 1);
         const file = join(dir, "selected.afb");
+        await source.backupToFile(file);
         await source.backupToFile(file, selected);
+        await expect(source.backupToFile(file, { tables: ["missing"] })).rejects.toThrow();
+        await expect(source.backupToFile(`${file}\0suffix.afb`)).rejects.toThrow();
         const blocked = join(dir, "blocked.afb");
         mkdirSync(blocked);
         await expect(source.backupToFile(blocked, selected)).rejects.toThrow();

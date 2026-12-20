@@ -23,6 +23,7 @@ const tables = @import("tables.zig");
 const portable = @import("../storage/portable_backup.zig");
 const store_mod = @import("../storage/docstore.zig");
 const lite_restore = @import("../storage/lite/portable_restore.zig");
+const Publication = @import("../common/backup_files.zig").Publication;
 const archive_codec = @import("../storage/encrypted_backup.zig");
 const magic = archive_codec.embedded_magic;
 const managed_magic = archive_codec.managed_embedded_magic;
@@ -228,6 +229,30 @@ fn writeManagedSnapshots(handle: *h.Handle, io: std.Io, out: *std.Io.Writer, rec
     }
 }
 
+fn exportLimited(handle: *h.Handle, sink: *std.Io.Writer, selected: ?[]const []const u8, encrypted_output: ?[]const u8) !void {
+    var limited = @import("../storage/lite/restore_staging.zig").LimitedWriter.init(sink, lite_restore.max_afb_file_bytes);
+    exportTablesToWriter(handle, &limited.interface, selected, encrypted_output) catch |err| {
+        if (limited.exceeded) return error.BackupExpansionLimitExceeded;
+        return err;
+    };
+}
+
+/// The SDK's explicit plaintext file operation replaces an existing .afb.
+/// Never pass a staging path as encrypted_output for this writer.
+pub fn exportPlainFile(handle: *h.Handle, path: []const u8, selected: ?[]const []const u8) !void {
+    const io = handle.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
+    var parent = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
+    defer parent.close(io);
+    var staged = try Publication.stageReplacement(io, parent, std.fs.path.basename(path));
+    defer staged.deinit(io);
+    var buffer: [8192]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    var writer = staged.file.writer(io, &buffer);
+    try exportLimited(handle, &writer.interface, selected, null);
+    try writer.end();
+    try Publication.commitReplacement(io, &staged);
+}
+
 pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []const u8, selected: ?[]const []const u8) !void {
     const a = handle.alloc;
     const io = handle.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
@@ -238,11 +263,7 @@ pub fn exportEncryptedFile(handle: *h.Handle, path: []const u8, keyring_path: []
     var ring: @import("../common/secret_keyring.zig").Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
     var archive = try @import("../storage/encrypted_backup.zig").Sealer.init(a, io, ring.provider(), "", &writer.interface);
     defer archive.deinit(a);
-    var limited = @import("../storage/lite/restore_staging.zig").LimitedWriter.init(&archive.interface, lite_restore.max_afb_file_bytes);
-    exportTablesToWriter(handle, &limited.interface, selected, staged.path) catch |err| {
-        if (limited.exceeded) return error.BackupExpansionLimitExceeded;
-        return err;
-    };
+    try exportLimited(handle, &archive.interface, selected, staged.path);
     try archive.finish();
     try writer.end();
     try staged.publish(io);
@@ -718,7 +739,7 @@ fn stageManaged(archive: *StreamArchive, alloc: std.mem.Allocator, io: std.Io, p
         if (size == 0 or size > archive.remaining) return error.InvalidBackupRequest;
         const child = try protected.pathAlloc(alloc, path, slot.*);
         defer alloc.free(child);
-        var file = try std.Io.Dir.cwd().createFile(io, child, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        var file = try Publication.createPrivate(io, .cwd(), child, .{ .exclusive = true });
         defer file.close(io);
         var offset: u64 = 0;
         while (offset < size) {

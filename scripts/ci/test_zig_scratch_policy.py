@@ -2083,7 +2083,20 @@ class ScratchPolicy(unittest.TestCase):
         }
         self.assertCountEqual(
             operations(common.read_text(), WRITERS | creation),
-            [("createPrivate", "createFile"), ("stage", "createFileAtomic")],
+            [("createPrivate", "createFile"), ("stageAtomic", "createFileAtomic")],
+        )
+        archive = ROOT / "antfly-embedded/src/capi/database_backup.zig"
+        self.assertCountEqual(
+            operations(
+                archive.read_text(),
+                creation | {"stageReplacement", "commitReplacement", "createPrivate"},
+            ),
+            [
+                ("exportPlainFile", "stageReplacement"),
+                ("exportPlainFile", "commitReplacement"),
+                # Managed restore creates a new encrypted child in its private generation.
+                ("stageManaged", "createPrivate"),
+            ],
         )
         # Mutable control records use a locked rename. Immutable publications
         # must use the same no-replace commit even for streamed payloads.

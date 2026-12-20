@@ -284,6 +284,12 @@ fn encrypted_lite_requires_credentials_for_each_connection() {
             .unwrap();
         let portable = dir.join("portable.afb");
         db.backup_to_file(&portable).unwrap();
+        db.backup_to_file_json(&portable, r#"{"tables":["default"]}"#)
+            .unwrap();
+        assert!(
+            db.backup_to_file_json(&portable, r#"{"tables":["missing"]}"#)
+                .is_err()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

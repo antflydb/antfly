@@ -2914,6 +2914,15 @@ func TestPortableArchiveBuffers(t *testing.T) {
 	if err := db.BackupToFile(file); err != nil {
 		t.Fatal(err)
 	}
+	if err := db.BackupToFileJSON(file, []byte(`{"tables":["default"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.BackupToFileJSON(file, []byte(`{"tables":["missing"]}`)); err == nil {
+		t.Fatal("accepted missing table")
+	}
+	if err := db.BackupToFile(file + "\x00suffix.afb"); err == nil {
+		t.Fatal("accepted embedded NUL in backup path")
+	}
 	if err := RestoreFile(filepath.Join(dir, "file.aflite"), file, RestoreOptions{}); err != nil {
 		t.Fatal(err)
 	}

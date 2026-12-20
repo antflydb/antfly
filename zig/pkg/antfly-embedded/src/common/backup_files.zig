@@ -34,11 +34,25 @@ pub const Publication = struct {
     }
 
     pub fn stage(io: std.Io, parent: Dir, basename: []const u8) !std.Io.File.Atomic {
+        return stageAtomic(io, parent, basename, false);
+    }
+
+    pub fn stageReplacement(io: std.Io, parent: Dir, basename: []const u8) !std.Io.File.Atomic {
+        return stageAtomic(io, parent, basename, true);
+    }
+
+    fn stageAtomic(io: std.Io, parent: Dir, basename: []const u8, replace: bool) !std.Io.File.Atomic {
         return parent.createFileAtomic(io, basename, .{
             .permissions = private_permissions,
             .make_path = false,
-            .replace = false,
+            .replace = replace,
         });
+    }
+
+    pub fn commitReplacement(io: std.Io, staged: *std.Io.File.Atomic) !void {
+        try staged.file.sync(io);
+        try staged.replace(io);
+        fs_paths.syncDirectoryHandlePortable(io, staged.dir) catch return error.DurabilityOutcomeUnknown;
     }
 
     pub fn writeAndSync(io: std.Io, file: std.Io.File, data: []const u8, cancellation: CancellationToken) !void {

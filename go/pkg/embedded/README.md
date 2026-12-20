@@ -244,8 +244,11 @@ input slice unchanged until `ImportBackup` or `Restore` returns. For a
 streaming encrypted copy, use `BackupEncryptedFile` with an independent
 archive keyring and `ImportEncryptedFile` on an empty keyed destination.
 
-Use `Backup` or `BackupToFile` to write a portable `.afb` archive of the entire
-database. Use `Restore` or `RestoreFile` to create a new database from one
+`Backup` returns the whole archive in memory. `BackupToFile` streams it
+to a private file and atomically replaces the destination. Use
+``BackupToFileJSON(path, []byte(`{"tables":["orders"]}`))`` to select the default
+table and `orders`. These file methods require a library exporting
+`antfly_db_backup_file`. Use `Restore` or `RestoreFile` to create a new database from one
 without publishing a partial target on failure; `RestoreOptions.Storage`
 selects a `.aflite` file (the default) or a directory, and a backup of either
 kind restores into either kind. `ImportBackup` imports into an empty open

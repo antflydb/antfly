@@ -417,7 +417,7 @@ impl Database {
         self.with_backup(Some(options.as_ref()), |data| Ok(data.to_vec()))
     }
 
-    pub(crate) fn with_backup<T>(
+    fn with_backup<T>(
         &self,
         options: Option<&[u8]>,
         consume: impl FnOnce(&[u8]) -> Result<T>,

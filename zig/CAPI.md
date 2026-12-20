@@ -157,14 +157,25 @@ use the CLI's authenticated AFE export with an independent archive keyring.
 An in-memory `.afb` contains plaintext even when the database is encrypted.
 Release successful `antfly_db_backup` and `antfly_db_backup_json` outputs with
 `antfly_buffer_free_zero`. The Python, Go, Rust and Node bindings wipe the
-native allocation after copying the caller's result or completing the file
-write. The caller owns any returned plaintext copy. Keep input bytes unchanged
+native allocation after copying the result. The caller owns the returned
+plaintext copy. Keep input bytes unchanged
 until an import or restore returns, including until a Node promise settles.
 
-The file helpers write from the native archive buffer directly. That buffer
-still holds the full `.afb`. For large exports or an independently encrypted
-copy use `antfly_db_backup_encrypted_file` and `antfly_db_import_encrypted_file`
-with a separate archive keyring.
+`antfly_db_backup_file(db, path, options_json)` streams plaintext into a
+private temporary file in the existing destination directory. The path
+must end in `.afb`. Empty options select all tables. A selection such as
+`{"tables":["orders"]}` includes the default table and the named tables.
+Any selected managed table requires encrypted export. The writer enforces
+the 16 GiB file restore limit. It syncs the complete file, atomically
+replaces the destination and syncs the parent directory. Failures before
+replacement leave the old file intact. If directory sync fails after
+replacement, inspect the result before retrying (`ANTFLY_OUTCOME_UNKNOWN`).
+
+Python and Node use the buffered file helper with older libraries lacking
+this symbol. Go and Rust link against the updated native library. For a
+copy protected independently of the volume, use
+`antfly_db_backup_encrypted_file` and `antfly_db_import_encrypted_file`
+with a separate archive keyring. Encrypted export requires a new path.
 
 Portable `.afb` backups are storage-neutral:
 

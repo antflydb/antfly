@@ -283,7 +283,8 @@ artifacts, and scratch files. [Directory encryption](../../../zig/CAPI.md#encryp
 `db.backup({ tables: ["orders"] })` and
 `db.backupToFile(path, { tables: ["orders"] })` include the default table and
 the requested named tables. Both produce **plaintext** even from a keyed
-database. Use `db.backupEncryptedFile(path, archiveKeyring, { tables: ["orders"] })`
+database. The file method streams and atomically replaces the destination.
+Older libraries without the file export symbol buffer the full archive. Use `db.backupEncryptedFile(path, archiveKeyring, { tables: ["orders"] })`
 for streaming encrypted export. Keep import and restore buffers unchanged
 until the promise settles.
 

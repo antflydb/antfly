@@ -91,13 +91,23 @@ def test_plain_backup_native_buffers(require_native, tmp_path, monkeypatch, tabl
         source.batch_json({"inserts": {"key": row}})
         archive = source.backup(tables=tables)
         file = tmp_path / "backup.afb"
+        file.write_bytes(b"prior generation")
+        file.chmod(0o644)
         source.backup_to_file(file, tables=tables)
+        assert file.stat().st_mode & 0o077 == 0
+        assert file.read_bytes() == archive
+        before = set(tmp_path.iterdir())
+        with pytest.raises(af.errors.AntflyError):
+            source.backup_to_file(file, tables=["missing"])
+        assert set(tmp_path.iterdir()) == before
+        assert file.read_bytes() == archive
         blocked = tmp_path / "blocked.afb"
         blocked.mkdir()
-        with pytest.raises(OSError):
+        before = set(tmp_path.iterdir())
+        with pytest.raises(af.errors.InvalidArgumentError, match="invalid .afb destination"):
             source.backup_to_file(blocked, tables=tables)
-        assert not list(tmp_path.glob(".blocked.afb.*.tmp"))
-    assert released == [len(archive), file.stat().st_size, file.stat().st_size]
+        assert set(tmp_path.iterdir()) == before
+    assert released == [len(archive)]
     af.restore_file(tmp_path / "file.aflite", file)
     with af.open_readonly(tmp_path / "file.aflite") as restored:
         assert restored.lookup("key") == row
@@ -112,3 +122,12 @@ def test_plain_backup_native_buffers(require_native, tmp_path, monkeypatch, tabl
     assert hashlib.sha256(archive).digest() == original
     with af.open_readonly(target) as restored:
         assert restored.lookup("key") == row
+
+
+def test_legacy_plain_file_fallback(require_native, tmp_path, monkeypatch):
+    monkeypatch.setattr(_ffi.get_lib(), "antfly_db_backup_file", None, raising=False)
+    with af.create(tmp_path / "legacy.aflite") as source:
+        source.batch_json({"inserts": {"key": {"title": "legacy"}}})
+        path = tmp_path / "fallback.afb"
+        source.backup_to_file(path)
+        assert path.read_bytes() == source.backup()

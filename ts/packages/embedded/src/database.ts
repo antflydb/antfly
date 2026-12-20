@@ -481,8 +481,14 @@ export class Database implements AsyncDisposable {
   }
 
   async backupToFile(path: string, options: { tables?: string[] } = {}): Promise<void> {
-    if (!path.endsWith(".afb")) throw new InvalidArgumentError("path must end with .afb");
-    await this.#withBackup(options, (bytes) => writeFileAtomically(path, bytes));
+    if (path.includes("\0") || !path.endsWith(".afb"))
+      throw new InvalidArgumentError("Invalid .afb path");
+    const fn = this.#native.dbBackupFile;
+    if (!fn) return this.#withBackup(options, (bytes) => writeFileAtomically(path, bytes));
+    const { tables } = options;
+    if (tables !== undefined && !Array.isArray(tables))
+      throw new InvalidArgumentError("Expected a table list");
+    await this.#invokeCode(fn, path, jsonSlice({ tables }));
   }
 
   // --- Documents ---

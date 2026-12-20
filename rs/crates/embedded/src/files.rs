@@ -146,62 +146,24 @@ pub fn restore_file(
     restore_file_to_file(path, backup_path, opts)
 }
 
-/// Writes `data` to `path` atomically: a temp file in the same directory is
-/// written, `fsync`'d, and renamed into place. I/O failures are reported as
-/// [`Error::Internal`] (they are not `antfly_error_code` values).
-fn write_file_atomically(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or(Error::InvalidArgument)?;
-    let tmp_path = dir.join(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    ));
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    // Only remove a temporary file after this call created it.
-    let mut file = options.open(&tmp_path).map_err(|_| Error::Internal)?;
-    let write_result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        file.write_all(data)?;
-        file.sync_all()
-    })();
-    drop(file);
-
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(Error::Internal);
-    }
-
-    std::fs::rename(&tmp_path, path).map_err(|_| {
-        let _ = std::fs::remove_file(&tmp_path);
-        Error::Internal
-    })
-}
-
 impl Database {
-    /// Writes a portable Antfly backup archive for this database to `path`,
-    /// which must end in `.afb`.
+    /// Stream a plaintext archive and atomically replace the destination .afb file.
     pub fn backup_to_file(&self, path: impl AsRef<Path>) -> Result<()> {
-        let path = path.as_ref();
-        if !path_has_suffix(path, ".afb") {
+        self.backup_to_file_json(path, [])
+    }
+
+    /// Select named tables as in `backup_json`. Empty options select all tables.
+    pub fn backup_to_file_json(
+        &self,
+        path: impl AsRef<Path>,
+        options: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        if !path_has_suffix(path.as_ref(), ".afb") {
             return Err(Error::InvalidArgument);
         }
-        self.with_backup(None, |data| write_file_atomically(path, data))
+        let path = path_to_cstring(path.as_ref())?;
+        self.with_input(options.as_ref(), |handle, input| unsafe {
+            sys::antfly_db_backup_file(handle, path.as_ptr(), input)
+        })
     }
 }

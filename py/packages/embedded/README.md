@@ -77,7 +77,9 @@ has no suffix requirement.
 
 `backup()` returns **plaintext** bytes even from a keyed database. The SDK
 borrows immutable archive bytes during `restore()` and `import_backup()`.
-For large backups, stream an encrypted `.afe` file with a separate keyring
+`backup_to_file("copy.afb")` streams plaintext and atomically replaces the
+destination. Older libraries buffer the full archive. For encrypted backups,
+stream an `.afe` file with a separate keyring
 and import into a new keyed destination.
 
 ```python

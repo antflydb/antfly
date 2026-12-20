@@ -232,6 +232,14 @@ def test_managed_named_archive_requires_all_credentials_before_publication(
             db.backup()
         with pytest.raises(af.errors.AntflyError):
             db.backup(tables=["reports"])
+        plaintext = tmp_path / "ordinary.afb"
+        plaintext.write_bytes(b"previous")
+        for selection in (None, ["reports"], ["ordinary", "vitals"]):
+            with pytest.raises(af.errors.AntflyError):
+                db.backup_to_file(plaintext, tables=selection)
+            assert plaintext.read_bytes() == b"previous"
+        db.backup_to_file(plaintext, tables=["ordinary"])
+        assert plaintext.read_bytes() == db.backup(tables=["ordinary"])
         db.backup_to_file(archive, keyring=archive_key)
         with pytest.raises(af.errors.AntflyError):
             db.import_encrypted_file(archive, keyring=archive_key)
