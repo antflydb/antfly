@@ -179,6 +179,23 @@ its owner and the replacement keyring before data startup. The reports
 matched the pre-detach results, and the archive and staging repository
 were still absent from the destination.
 
+If a backup coordinator loses confirmation of a metadata write, the
+[cohort driver](pkg/antfly/src/api/backup_cohort_driver.zig) reads the
+committed job through the linearizable catalog. It advances only when
+the complete canonical job matches the intended transition, including the
+attempt, revision, plan, owner seals and manifest digest. If the catalog
+still contains exactly the previous job, the driver can read up to six
+more times within the request deadline. For initial admission it waits
+only while the job is absent. A conflict, read failure or exhausted budget
+leaves the write unconfirmed. The driver never resubmits that write. Successful writes keep the compact progress record
+and do not incur this extra read.
+
+The multi-roster fixture checks that every assigned voter can serve its
+empty range before loading data. It separates the 30-second setup write budget
+from a 90-second observation window after an uncertain response. Every
+expected document must match in one complete read pass. The fixture
+never repeats the uncertain transaction.
+
 On Linux ARM64, each of the four LUKS2/ext4 cases passed at least once
 with stripped Debug CLI `9723156efac6`. **Combined qualification remains
 open.** Repeated runs included an unknown metadata mutation outcome during
@@ -11860,10 +11877,20 @@ corruption, wrong credentials and refusal to adopt plaintext.
 
 For schema validation, an enrolled data node can retain an encrypted snapshot
 and sign its source evidence. The node resolves the table policy locally and
-the transfer key through `storage.local.snapshot_keyring_dir`. Its signed ASPO3
-outbox encrypts the evidence, the exact metadata command and the body-bound
-grant under the node's primary keyring. A retry after an uncertain submission
+the transfer key through `storage.local.snapshot_keyring_dir`. The ASPO4 outbox
+requires Ed25519 and ML-DSA-87 signatures over the same framed payload.
+Before parsing or decrypting a record, the reader checks the supplied
+ML-DSA verifier against the physical root’s existing key checkpoint.
+A missing checkpoint stops recovery. The outbox never creates a new
+signing key. The managed grant variant encrypts the evidence, the exact
+metadata command and the body-bound grant under the node's primary keyring. A retry after an uncertain submission
 reads the exact receipt. The pin survives Raft compaction and group removal.
+
+The stripped Debug schema-validation recovery suite passed all 14 cases
+on macOS ARM64. The ASPO4 checks cover a truncated signature trailer,
+modified payloads and signatures, a missing key and a different key under
+the same root. The outbox signature protects local recovery state. It
+does not change the admission policy for the enclosed network receipts.
 
 In the macOS ARM64 worker test, the configured metadata client submitted the
 signed source grant through an in-process transport to a file-backed metadata

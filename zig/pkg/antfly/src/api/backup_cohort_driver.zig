@@ -107,7 +107,7 @@ pub fn Session(comptime Source: type) type {
             }, .location = location, .connection = connection, .tables = proofs.items, .state = .{ .phase = if (owners.items.len == 0) .exporting else .freezing, .metadata_digest = digest, .owners = owners.items } };
             try job.validate();
             const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
-            try source.compareAndSetBackupCohort(alloc, .{ .job_id = id, .expected_revision = 0, .value = encoded }, request);
+            try persist(alloc, source, request, null, job, encoded, null);
             return (try load(alloc, source, read, write, request, id)) orelse return error.BackupCohortChanged;
         }
 
@@ -124,6 +124,46 @@ pub fn Session(comptime Source: type) type {
             return .{ .alloc = alloc, .source = source, .read = read, .write = write, .request = request, .parsed = parsed, .seal_capacity = seal_capacity, .plan_digest = try parsed.value.planDigest(alloc) };
         }
 
+        /// Never resubmit an ambiguous mutation. The linearizable getter merges
+        /// the plan, progress and owner seals in one read transaction. Only an
+        /// exact match permits the caller to advance its local checkpoint.
+        fn persist(alloc: std.mem.Allocator, source: Source, request: operation.RequestContext, prior: ?*const cohort.Job, expected: cohort.Job, payload: []const u8, receipt: ?cohort.SealReceipt) !void {
+            source.compareAndSetBackupCohort(alloc, .{
+                .job_id = expected.id,
+                .expected_revision = expected.revision - 1,
+                .value = payload,
+                .seal = receipt,
+            }, request) catch |err| {
+                if (err != error.MetadataMutationOutcomeUnknown) return err;
+                try request.ensureActive();
+                const canonical = try std.json.Stringify.valueAlloc(alloc, expected, .{});
+                defer alloc.free(canonical);
+                var previous: ?[]u8 = null;
+                defer if (previous) |bytes| alloc.free(bytes);
+                // Admission may still be in flight when the reply is lost.
+                // Only wait on the exact predecessor (absence for revision 1).
+                // Never follow a different plan or jump over a revision.
+                for ([_]u32{ 0, 10, 25, 50, 100, 200, 250 }) |delay_ms| {
+                    if (delay_ms != 0) {
+                        const remaining = try request.remainingTimeoutMs();
+                        if ((remaining orelse std.math.maxInt(u32)) <= delay_ms) return err;
+                        @import("antfly_platform").time.sleepNs(@as(u64, delay_ms) * std.time.ns_per_ms);
+                    }
+                    try request.ensureActive();
+                    const actual = (source.getBackupCohort(alloc, expected.id, request) catch return err) orelse {
+                        if (prior != null) return err;
+                        continue;
+                    };
+                    defer alloc.free(actual);
+                    if (std.mem.eql(u8, actual, canonical)) return request.ensureActive();
+                    const predecessor = prior orelse return err;
+                    if (previous == null) previous = try std.json.Stringify.valueAlloc(alloc, predecessor.*, .{});
+                    if (!std.mem.eql(u8, actual, previous.?)) return err;
+                }
+                return err;
+            };
+        }
+
         fn checkpoint(self: *Self, phase: cohort.Phase, cursor: usize, receipt: ?cohort.SealReceipt, digest: ?[32]u8) !void {
             var zig017_return_error: ?anyerror = null;
             errdefer if (zig017_return_error) |err| self.logFailure("checkpoint", err);
@@ -138,22 +178,19 @@ pub fn Session(comptime Source: type) type {
                 return zig017_err;
             });
             defer self.alloc.free(json);
-            (self.source.compareAndSetBackupCohort(self.alloc, .{ .job_id = self.parsed.value.id, .expected_revision = self.parsed.value.revision, .value = json, .seal = receipt }, self.request) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
-            (replacement.applyTo(&self.parsed.value) catch |zig017_err| {
-                zig017_return_error = zig017_err;
-                return zig017_err;
-            });
+            var expected = self.parsed.value;
+            try replacement.applyTo(&expected);
             if (receipt) |value| {
-                if (self.parsed.value.seals.len == self.seal_capacity.len) return zig017_failure: {
-                    zig017_return_error = error.InvalidBackupCohort;
-                    break :zig017_failure error.InvalidBackupCohort;
-                };
-                self.seal_capacity[self.parsed.value.seals.len] = value;
-                self.parsed.value.seals = self.seal_capacity[0 .. self.parsed.value.seals.len + 1];
+                // Append outside the visible slice until persistence is proven.
+                if (expected.seals.len >= self.seal_capacity.len) return error.InvalidBackupCohort;
+                self.seal_capacity[expected.seals.len] = value;
+                expected.seals = self.seal_capacity[0 .. expected.seals.len + 1];
             }
+            persist(self.alloc, self.source, self.request, &self.parsed.value, expected, json, receipt) catch |err| {
+                zig017_return_error = err;
+                return err;
+            };
+            self.parsed.value = expected;
         }
 
         fn next(self: *Self, phase: cohort.Phase, receipt: ?cohort.SealReceipt) !void {
@@ -330,6 +367,9 @@ test "backup cohort admission waits for producer drain without advancing or repl
             if (self.failure) |err| return err;
             return {};
         }
+        fn getBackupCohort(_: *@This(), _: A, _: u64, _: operation.RequestContext) !?[]u8 {
+            return error.UnexpectedRead;
+        }
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
             try std.testing.expectEqual(@as(u64, 1), req.expected_revision);
             self.checkpoints += 1;
@@ -361,4 +401,77 @@ test "backup cohort admission waits for producer drain without advancing or repl
     session.request.cancellation = .fromAtomic(&canceled);
     try std.testing.expectError(error.Canceled, session.prepareSlice());
     try std.testing.expectEqual(@as(usize, 3), fake.actions);
+}
+
+test "backup cohort ambiguous publication requires exact durable state without resubmission" {
+    const A = std.mem.Allocator;
+    const Fake = struct {
+        writes_count: usize = 0,
+        reads_count: usize = 0,
+        observed: ?cohort.Job = null,
+        delayed: ?cohort.Job = null,
+        failure: anyerror = error.MetadataMutationOutcomeUnknown,
+
+        fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
+            self.writes_count += 1;
+            try std.testing.expectEqual(@as(u64, 7), req.expected_revision);
+            return self.failure;
+        }
+
+        fn getBackupCohort(self: *@This(), alloc: A, id: u64, _: operation.RequestContext) !?[]u8 {
+            self.reads_count += 1;
+            try std.testing.expectEqual(@as(u64, 1), id);
+            const observed = self.observed orelse return null;
+            if (self.delayed) |next_job| self.observed = next_job;
+            return try std.json.Stringify.valueAlloc(alloc, observed, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    const job: cohort.Job = .{
+        .id = 1,
+        .revision = 7,
+        .attempt_id = "original",
+        .backup_id = "backup",
+        .location = "file:///fixture",
+        .connection = "default",
+        .tables = &.{.{ .table_id = 1, .name = "docs", .definition = @splat(1), .schema_only = true }},
+        .state = .{ .phase = .exporting, .metadata_digest = @splat(2), .owners = &.{} },
+    };
+    const json = try std.json.Stringify.valueAlloc(a, job, .{});
+    defer a.free(json);
+    var fake: Fake = .{};
+    var session: Session(*Fake) = .{
+        .alloc = a,
+        .source = &fake,
+        .read = undefined,
+        .write = undefined,
+        .request = .{},
+        .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}),
+        .seal_capacity = &.{},
+        .plan_digest = try job.planDigest(a),
+    };
+    defer session.deinit();
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, session.exported());
+    fake.observed = job;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, session.exported());
+    fake.observed.?.revision = 8;
+    fake.observed.?.state.phase = .publishing;
+    fake.observed.?.attempt_id = "different";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, session.exported());
+    fake.observed.?.attempt_id = job.attempt_id;
+    fake.observed.?.state.metadata_digest = @splat(3);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, session.exported());
+    fake.observed.?.state.metadata_digest = job.state.metadata_digest;
+    fake.failure = error.MetadataMutationNotApplied;
+    try std.testing.expectError(error.MetadataMutationNotApplied, session.exported());
+    try std.testing.expectEqual(@as(u64, 7), session.parsed.value.revision);
+    try std.testing.expectEqual(.exporting, session.parsed.value.state.phase);
+    fake.failure = error.MetadataMutationOutcomeUnknown;
+    fake.delayed = fake.observed;
+    fake.observed = job;
+    try session.exported();
+    try std.testing.expectEqual(@as(u64, 8), session.parsed.value.revision);
+    try std.testing.expectEqual(.publishing, session.parsed.value.state.phase);
+    try std.testing.expectEqual(@as(usize, 6), fake.writes_count);
+    try std.testing.expectEqual(@as(usize, 12), fake.reads_count);
 }

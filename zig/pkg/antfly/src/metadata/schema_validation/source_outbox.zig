@@ -31,10 +31,16 @@ const retention = @import("../../replication/snapshot_retention.zig");
 const http = @import("../../raft/transport/http_common.zig");
 const A = std.mem.Allocator;
 const Digest = [32]u8;
-const magic = "ASPO\x01\x00\x00\x00";
-const managed_magic = "ASPO\x02\x00\x00\x00";
-const grant_magic = "ASPO\x03\x00\x00\x00";
-const max_bytes = 128 * 1024;
+const proof_family = @import("../detached_proof.zig").Family.schema_source_outbox;
+// ASPO4 binds the payload kind, length and contents to both root keys.
+// The public key travels with the record, but its pin comes from the root.
+const magic = "ASPO\x04\x00\x00\x00";
+const managed_magic = "ASPO\x04\x01\x00\x00";
+const grant_magic = "ASPO\x04\x02\x00\x00";
+const trailer_bytes = 64 + @sizeOf(signing.PqPublicKey) + @sizeOf(signing.PqSignature);
+const overhead = 12 + trailer_bytes;
+const max_payload_bytes = 128 * 1024;
+const max_bytes = max_payload_bytes + overhead;
 const directory_name = ".schema-validation-source-outbox";
 const pending_directory = "pending";
 const errors: checkpoints.Errors = .{ .invalid = error.InvalidGenerationPublication, .scope_changed = error.SchemaValidationRuntimeRecoveryRequired };
@@ -183,7 +189,7 @@ pub const Record = struct {
             return error.SchemaValidationRuntimeRecoveryRequired;
         if (self.image) |image| try image.require(self.intent);
         if (self.admission) |admission| {
-            if (admission.grant.len == 0 or admission.grant.len > 256 or admission.command.len == 0 or admission.command.len > max_bytes) return error.InvalidGenerationPublication;
+            if (admission.grant.len == 0 or admission.grant.len > 256 or admission.command.len == 0 or admission.command.len > max_payload_bytes) return error.InvalidGenerationPublication;
             try admission.request.validate();
             var command = try @import("ledger.zig").parseCommand(alloc, admission.command);
             defer command.deinit();
@@ -253,7 +259,7 @@ pub const Retirement = struct {
 
 fn message(bytes: []const u8) Digest {
     var hash = std.crypto.hash.Blake3.init(.{});
-    hash.update("antfly/schema-validation-source-outbox/v1");
+    hash.update(proof_family.domain());
     hash.update(bytes);
     var result: Digest = undefined;
     hash.final(&result);
@@ -321,6 +327,7 @@ pub const Store = struct {
     registry: local.common_config.primary_key_policy.Registry = .{},
     poisoned: bool = false,
     pending_synced: bool = false,
+    pq_key_id: ?Digest = null,
 
     pub fn deinit(self: *@This()) void {
         if (self.parsed) |*parsed| parsed.deinit();
@@ -345,18 +352,34 @@ pub const Store = struct {
         return if (encrypt) .{ .bytes = try local.common_secret_record.seal(a, self.guard.io, ring.provider(), identity, input) } else local.common_secret_record.open(a, ring.provider(), identity, input);
     }
 
+    fn signer(self: *Store) !signing.PqIdentity {
+        var pq = (try signing.loadPqIdentity(self.guard.alloc, self.guard.io, self.guard.root_dir, self.guard.root.root_incarnation)) orelse return error.SchemaValidationRuntimeRecoveryRequired;
+        errdefer std.crypto.secureZero(u8, &pq.seed);
+        if (self.pq_key_id) |pin| {
+            if (!std.mem.eql(u8, &pin, &pq.key_id)) return error.SchemaValidationRuntimeRecoveryRequired;
+        }
+        self.pq_key_id = pq.key_id;
+        return pq;
+    }
+
     fn decode(self: *@This(), bytes: []const u8) !std.json.Parsed(Record) {
-        if (bytes.len < 76 or bytes.len > max_bytes or (!std.mem.eql(u8, bytes[0..8], magic) and !std.mem.eql(u8, bytes[0..8], managed_magic) and !std.mem.eql(u8, bytes[0..8], grant_magic)) or
-            @as(u64, std.mem.readInt(u32, bytes[8..12], .little)) + 76 != bytes.len) return error.InvalidGenerationPublication;
-        signing.verify(self.guard.root.public_key, &message(bytes[0 .. bytes.len - 64]), bytes[bytes.len - 64 ..][0..64].*) catch return error.InvalidGenerationPublication;
+        if (bytes.len < overhead or bytes.len > max_bytes or (!std.mem.eql(u8, bytes[0..8], magic) and !std.mem.eql(u8, bytes[0..8], managed_magic) and !std.mem.eql(u8, bytes[0..8], grant_magic)) or
+            std.mem.readInt(u32, bytes[8..12], .little) != bytes.len - overhead) return error.InvalidGenerationPublication;
+        const end = bytes.len - trailer_bytes;
+        const digest = message(bytes[0..end]);
+        signing.verify(self.guard.root.public_key, &digest, bytes[end..][0..64].*) catch return error.InvalidGenerationPublication;
+        const public = bytes[end + 64 ..][0..@sizeOf(signing.PqPublicKey)];
+        const pin = self.pq_key_id orelse return error.SchemaValidationRuntimeRecoveryRequired;
+        const signature = bytes[bytes.len - @sizeOf(signing.PqSignature) ..][0..@sizeOf(signing.PqSignature)];
+        proof_family.verifyPinned(pin, public, &digest, signature) catch return error.InvalidGenerationPublication;
         const grant = std.mem.eql(u8, bytes[0..8], grant_magic);
-        const payload = bytes[12 .. bytes.len - 64];
+        const payload = bytes[12..end];
         var clear = if (grant) blk: {
             if (payload.len <= 16) return error.InvalidGenerationPublication;
             break :blk try self.crypt(payload[0..16].*, payload[16..], false);
         } else null;
         defer if (clear) |*value| value.deinit(self.guard.alloc);
-        var parsed = std.json.parseFromSlice(Record, self.guard.alloc, if (clear) |value| value.bytes else payload, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = max_bytes }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+        var parsed = std.json.parseFromSlice(Record, self.guard.alloc, if (clear) |value| value.bytes else payload, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = max_payload_bytes }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
         errdefer parsed.deinit();
         if (grant != parsed.value.intent.isManagedGrant() or
             (parsed.value.intent.image.managed != null) != (grant or std.mem.eql(u8, bytes[0..8], managed_magic)) or
@@ -420,13 +443,13 @@ pub const Store = struct {
             std.crypto.secureZero(u8, json);
             self.guard.alloc.free(json);
         }
-        if (json.len > max_bytes - 76) return error.InvalidGenerationPublication;
+        if (json.len > max_payload_bytes) return error.InvalidGenerationPublication;
         const grant = value.intent.isManagedGrant();
         var sealed = if (grant) try self.crypt(value.intent.image.managed.?.policy_id, json, true) else null;
         defer if (sealed) |*payload| payload.deinit(self.guard.alloc);
         const length = if (sealed) |payload| 16 + payload.bytes.len else json.len;
-        if (length > max_bytes - 76) return error.InvalidGenerationPublication;
-        const bytes = try self.guard.alloc.alloc(u8, length + 76);
+        if (length > max_payload_bytes) return error.InvalidGenerationPublication;
+        const bytes = try self.guard.alloc.alloc(u8, length + overhead);
         defer self.guard.alloc.free(bytes);
         @memcpy(bytes[0..8], if (grant) grant_magic else if (value.intent.image.managed != null) managed_magic else magic);
         std.mem.writeInt(u32, bytes[8..12], @intCast(length), .little);
@@ -434,7 +457,13 @@ pub const Store = struct {
             bytes[12..28].* = value.intent.image.managed.?.policy_id;
             @memcpy(bytes[28..][0..payload.bytes.len], payload.bytes);
         } else @memcpy(bytes[12..][0..json.len], json);
-        @memcpy(bytes[bytes.len - 64 ..], &try self.guard.root.sign(&message(bytes[0 .. bytes.len - 64])));
+        const end = 12 + length;
+        const digest = message(bytes[0..end]);
+        var pq = try self.signer();
+        defer std.crypto.secureZero(u8, &pq.seed);
+        bytes[end..][0..64].* = try self.guard.root.sign(&digest);
+        const public = bytes[end + 64 ..][0..@sizeOf(signing.PqPublicKey)];
+        bytes[bytes.len - @sizeOf(signing.PqSignature) ..][0..@sizeOf(signing.PqSignature)].* = try proof_family.signWithVerifier(&pq, &digest, public);
         // Own the successor before persistence: post-rename OOM cannot be
         // mistaken for an unadmitted operation. Any uncertain IO poisons this
         // instance; only reopening the actual signed record can recover it.
@@ -1027,6 +1056,8 @@ fn openWithRegistry(alloc: A, io: std.Io, root_dir: []const u8, root_incarnation
     errdefer result.deinit();
     if (try checkpoints.read(&result.guard, max_bytes, errors)) |bytes| {
         defer alloc.free(bytes);
+        var pq = try result.signer();
+        std.crypto.secureZero(u8, &pq.seed);
         result.parsed = try result.decode(bytes);
         // A surviving rename is not proof of directory durability. Resync
         // the selected checkpoint and its parent before enabling side effects.
@@ -1049,6 +1080,8 @@ const TestFixture = struct {
     }
     fn initForOwner(alloc: A, root_dir: []const u8, control: ?read.ReplayControl) !@This() {
         const root = try signing.loadOrCreate(alloc, std.testing.io, root_dir);
+        var pq = try signing.preparePqIdentity(alloc, std.testing.io, root_dir);
+        std.crypto.secureZero(u8, &pq.seed);
         const binding: contract.Binding = if (control) |current| current.owner.binding else .{
             .id = @splat(1),
             .plan_digest = @splat(2),
@@ -1267,6 +1300,40 @@ test "schema validation source outbox verifies terminal admission before retirin
     try std.testing.expectEqual(Phase.captured, store.record().?.phase);
     try store.beginTerminalRetirement(.{ .lookup = lookup, .head = head, .observed = .admission });
     try std.testing.expectEqual(Phase.retiring, store.record().?.phase);
+}
+
+test "schema validation source outbox requires both signatures and the pinned root on recovery" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const fixture = try TestFixture.init(a, path);
+    const ns = fixture.intent.namespace();
+    const root = fixture.root.root_incarnation;
+    {
+        var store = try open(a, io, path, root, ns, .{});
+        defer store.deinit();
+        try store.reserve(fixture.intent);
+        const disk = (try checkpoints.read(&store.guard, max_bytes, errors)).?;
+        defer a.free(disk);
+        const end = disk.len - trailer_bytes;
+        for ([_]usize{ 4, 5, 8, 12, end, end + 64, disk.len - 1 }) |index| {
+            disk[index] ^= 1;
+            try std.testing.expectError(error.InvalidGenerationPublication, store.decode(disk));
+            disk[index] ^= 1;
+        }
+        try std.testing.expectError(error.InvalidGenerationPublication, store.decode(disk[0 .. end + 64]));
+        store.pq_key_id = @splat(0);
+        try std.testing.expectError(error.InvalidGenerationPublication, store.decode(disk));
+    }
+    try tmp.dir.deleteFile(io, "root_signing_identity.v2.checkpoint");
+    try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, open(a, io, path, root, ns, .{}));
+    try std.testing.expect((try signing.loadPqIdentity(a, io, path, root)) == null);
+    var other = try signing.preparePqIdentity(a, io, path);
+    defer std.crypto.secureZero(u8, &other.seed);
+    try std.testing.expectError(error.InvalidGenerationPublication, open(a, io, path, root, ns, .{}));
 }
 
 test "schema validation source outbox cold recovery owns original snapshot membership and rejects relabeling" {

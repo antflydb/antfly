@@ -1178,6 +1178,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const schema_recovery_audit = b.addSystemCommand(&.{"python3"});
     schema_recovery_audit.addFileArg2(b.path("tools/audit_test_selection.py"), .{ .make_absolute = true });
     for ([_][]const u8{
+        "schema validation source outbox requires both signatures and the pinned root on recovery",
         "schema validation source outbox cold recovery preserves exact grant and never replays uncertainty",
         "schema validation source outbox retirement stays durable until release succeeds and bounds churn",
         "schema validation source outbox real client persists grants rearms proven nonsends and only reads uncertainty",
@@ -3281,6 +3282,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const api_http_runtime_default_filters = [_][]const u8{
         "HTTP managed table principal",
         "backup cohort admission waits for producer drain",
+        "backup cohort ambiguous publication",
         "MCP restore forwards destination policy",
         "api http server serves fielded full-text search through mcp tools",
         "backup preparation preserves interruption errors",

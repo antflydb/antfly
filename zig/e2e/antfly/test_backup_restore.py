@@ -1097,6 +1097,7 @@ def _batch_cluster_docs_when_writable(
     inserts: dict | None = None,
     deletes: tuple[str, ...] = (),
     timeout_s=30.0,
+    observation_timeout_s: float | None = None,
     sync_level="write",
     api_url: str | None = None,
     offline_data: tuple[int, ...] = (),
@@ -1193,11 +1194,22 @@ def _batch_cluster_docs_when_writable(
         )
         assert batch is not None, f"table {table_name} did not become writable"
         if batch.get("code") == "transaction_outcome_unknown":
+            # A slow admission may leave too little time for a full read-only
+            # pass. A separate observation budget never permits another POST.
+            observe_until = (
+                deadline
+                if observation_timeout_s is None
+                else time.monotonic() + observation_timeout_s
+            )
+            passes = matched = 0
 
             def committed() -> bool:
+                nonlocal passes, matched
+                passes += 1
+                matched = 0
                 cluster.assert_processes_alive(**health_check)
                 for key, expected in docs.items():
-                    remaining = deadline - time.monotonic()
+                    remaining = observe_until - time.monotonic()
                     if remaining <= 0:
                         return False
                     actual = _lookup_doc_from_url(
@@ -1209,8 +1221,9 @@ def _batch_cluster_docs_when_writable(
                     )
                     if actual != expected:
                         return False
+                    matched += 1
                 for key in deletes:
-                    remaining = deadline - time.monotonic()
+                    remaining = observe_until - time.monotonic()
                     if remaining <= 0:
                         return False
                     try:
@@ -1223,13 +1236,18 @@ def _batch_cluster_docs_when_writable(
                     # An unavailable read is not evidence of deletion.
                     if response.status_code != 404:
                         return False
+                    matched += 1
                 return True
 
-            assert wait_until(
+            confirmed = wait_until(
                 committed,
-                timeout_s=max(0.0, deadline - time.monotonic()),
+                timeout_s=max(0.0, observe_until - time.monotonic()),
                 interval_s=0.1,
-            ), "uncertain transaction did not expose every expected document mutation"
+            )
+            assert confirmed, (
+                "uncertain transaction did not expose every expected document mutation; "
+                f"read passes={passes}, last pass matched={matched}/{len(docs) + len(deletes)}"
+            )
             print("batch effects confirmed by document reads; batch was not replayed")
             return None
         return batch
@@ -3277,6 +3295,53 @@ def test_setup_batch_observes_ambiguous_write_without_replaying(
     assert posts == [
         ("http://leader/tables/rows/batch", {"sync_level": "write", "inserts": docs})
     ]
+
+
+def test_setup_batch_uncertain_outcome_requires_one_complete_pass(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = [0.0]
+    monkeypatch.setitem(globals(), "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    docs = {"a": {"value": 1}, "b": {"value": 2}}
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append("post")
+        assert kwargs["timeout"] == 30
+        clock[0] = 30.0
+        return SimpleNamespace(status_code=409, text="write outcome unknown")
+
+    def lookup(_session, _base, _table, key, *, timeout_s):
+        calls.append(key)
+        assert timeout_s == 10
+        if key == "a" and calls.count(key) == 2:
+            return {"value": 3}
+        return docs[key]
+
+    def get(url, **kwargs):
+        calls.append("delete check")
+        return SimpleNamespace(
+            status_code=503 if calls.count("delete check") == 1 else 404
+        )
+
+    monkeypatch.setitem(globals(), "_lookup_doc_from_url", lookup)
+    cluster = SimpleNamespace(
+        assert_processes_alive=lambda: None,
+        data_api_urls=["http://fixture"],
+        debug_logs=lambda: "fixture logs",
+    )
+    assert (
+        _batch_cluster_docs_when_writable(
+            cluster,
+            SimpleNamespace(post=post, get=get),
+            "rows",
+            inserts=docs,
+            deletes=("c",),
+            observation_timeout_s=90,
+        )
+        is None
+    )
+    assert calls == ["post", "a", "b", "delete check", "a", "a", "b", "delete check"]
 
 
 @pytest.mark.parametrize("count", [0, 1, 8, 9, 35, 36])
@@ -7330,7 +7395,15 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         ranges = _range_inventories(cluster, topology, documents)
         expected = [inventory for _, inventory in ranges]
         assert [item["row_count"] for item in expected] == [11, middle_rows, 11]
-        _seed_cluster_docs_when_writable(cluster, session, table, documents)
+        # Placement alone can precede a voter opening its encrypted primary.
+        # Confirm each assigned voter serves the empty range before starting
+        # the cross-shard transaction, including the unpopulated middle range.
+        _verify_voter_ranges(cluster, topology, {}, source)
+        # Keep a single atomic write across all populated rosters. Allow a
+        # full routing convergence window to check every row on uncertainty.
+        _batch_cluster_docs_when_writable(
+            cluster, session, table, inserts=documents, observation_timeout_s=90
+        )
         _verify_voter_ranges(cluster, topology, documents, source)
         backup = _create_native_archive(
             cluster,

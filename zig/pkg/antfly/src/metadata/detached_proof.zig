@@ -74,6 +74,7 @@ pub const Family = enum {
     native_restore_completion,
     native_canceled_drain,
     native_retirement_drain,
+    schema_source_outbox,
 
     pub fn domain(self: Family) []const u8 {
         return switch (self) {
@@ -93,6 +94,7 @@ pub const Family = enum {
             .logical_capture_outbox => "antfly/logical-capture-outbox",
             .logical_capture_owner => "antfly/logical-capture-owner",
             .logical_capture_terminal => "antfly/logical-capture-terminal",
+            .schema_source_outbox => "antfly/schema-validation-source-outbox",
             .schema_bootstrap => "antfly/schema-validation-bootstrap",
             .schema_native => "antfly/schema-validation-native",
             .schema_preparation => "antfly/schema-validation-preparation",
@@ -124,6 +126,17 @@ pub const Family = enum {
             .native_proof, .native_mount, .native_retirement_support, .native_retirement_applied, .native_restore_completion, .native_canceled_drain, .native_retirement_drain => self.domain(),
             inline else => |family| comptime family.domain() ++ "/mldsa87/v1",
         };
+    }
+
+    /// Binary records can carry a verifier for offline recovery. Its trust
+    /// anchor must be supplied independently of the record being checked.
+    pub fn signWithVerifier(self: Family, root: *const signing.PqIdentity, message: []const u8, public: *signing.PqPublicKey) !signing.PqSignature {
+        return root.signWithPublic(message, self.context(), public);
+    }
+
+    pub fn verifyPinned(self: Family, pin: [32]u8, public: *const signing.PqPublicKey, message: []const u8, raw: *const signing.PqSignature) !void {
+        if (!std.mem.eql(u8, &pin, &signing.pqKeyId(public))) return error.Forbidden;
+        try self.verifyRaw(public, message, raw);
     }
 
     pub fn signRaw(self: Family, root: *const signing.PqIdentity, message: []const u8) !signing.PqSignature {
