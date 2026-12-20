@@ -2024,14 +2024,17 @@ def managed_enrollment_cluster(request, tmp_path, monkeypatch):
 
 
 def _install_native_archive_signatures(
-    cluster, repository, backup_id, library, *, repository_id=None, generation=1
+    cluster,
+    repository,
+    backup_id,
+    library,
+    *,
+    repository_id=None,
+    generation=1,
+    additional_ids=(),
 ):
     openssl = os.environ.get("ANTFLY_PQ_OPENSSL", "openssl")
     manifest_tool = os.environ.get("ANTFLY_PQ_MANIFEST_BIN", cluster.binary)
-    ref = json.loads((repository / "refs" / backup_id).read_bytes())
-    manifest_digest = ref["manifest_sha256"]
-    manifest = repository / "manifests" / manifest_digest
-    assert hashlib.sha256(manifest.read_bytes()).hexdigest() == manifest_digest
 
     def crypto(*args):
         return subprocess.run(
@@ -2049,7 +2052,6 @@ def _install_native_archive_signatures(
     trust_root = cluster.root / f"manifest-trust-{generation}"
     trust_root.mkdir(mode=0o700)
     policy_path = trust_root / "policy.json"
-    statement = trust_root / "statement"
     policy = {
         "version": 1,
         "repository_id": repository_id or secrets.token_hex(32),
@@ -2062,43 +2064,53 @@ def _install_native_archive_signatures(
         der = crypto("pkey", "-in", private, "-pubout", "-outform", "DER")
         policy[f"{name}_public_key"] = der[-size:].hex()
     policy_path.write_text(json.dumps(policy))
-    common = (
-        "--manifest",
-        manifest,
-        "--policy",
-        policy_path,
-        "--manifest-sha256",
-        manifest_digest,
-    )
-    backup("manifest-statement", *common, "--out", statement)
-    for name, _, _ in schemes:
-        private = trust_root / f"{name}.pem"
-        crypto(
-            "pkeyutl",
-            "-sign",
-            "-rawin",
-            "-inkey",
-            private,
-            "-in",
-            statement,
-            "-out",
-            trust_root / f"{name}.sig",
-            "-pkeyopt",
-            "context-string:antfly-backup-manifest-v1",
+    for ordinal, backup_id in enumerate((backup_id, *additional_ids)):
+        output = trust_root / str(ordinal)
+        output.mkdir(mode=0o700)
+        statement = output / "statement"
+        ref = json.loads((repository / "refs" / backup_id).read_bytes())
+        manifest_digest = ref["manifest_sha256"]
+        manifest = repository / "manifests" / manifest_digest
+        assert hashlib.sha256(manifest.read_bytes()).hexdigest() == manifest_digest
+
+        common = (
+            "--manifest",
+            manifest,
+            "--policy",
+            policy_path,
+            "--manifest-sha256",
+            manifest_digest,
         )
-        private.unlink()
-    backup(
-        "verify-manifest",
-        *common,
-        "--openssl-library",
-        library,
-        "--mldsa-signature",
-        trust_root / "mldsa.sig",
-        "--slhdsa-signature",
-        trust_root / "slhdsa.sig",
-        "--install-repository",
-        repository,
-    )
+        backup("manifest-statement", *common, "--out", statement)
+        for name, _, _ in schemes:
+            private = trust_root / f"{name}.pem"
+            crypto(
+                "pkeyutl",
+                "-sign",
+                "-rawin",
+                "-inkey",
+                private,
+                "-in",
+                statement,
+                "-out",
+                output / f"{name}.sig",
+                "-pkeyopt",
+                "context-string:antfly-backup-manifest-v1",
+            )
+        backup(
+            "verify-manifest",
+            *common,
+            "--openssl-library",
+            library,
+            "--mldsa-signature",
+            output / "mldsa.sig",
+            "--slhdsa-signature",
+            output / "slhdsa.sig",
+            "--install-repository",
+            repository,
+        )
+    for name, _, _ in schemes:
+        (trust_root / f"{name}.pem").unlink()
     return policy_path
 
 
@@ -2309,10 +2321,7 @@ def _run_sdk_probe(probe, base_url, name, **operation):
     return result.stdout
 
 
-def _check_sdk_restore_replay(cluster, name, request, completed, record_property):
-    """The source ref is gone. Only replay of the same durable admission can succeed."""
-    base_url, env = _sdk_endpoint(cluster)
-    key = "encrypted-document-restore"
+def _cli_restore(cluster, env, name, request, key):
     result = subprocess.run(
         [
             cluster.binary,
@@ -2340,6 +2349,13 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
         check=True,
     )
 
+    return result.stdout
+
+
+def _check_sdk_restore_replay(cluster, name, request, completed, record_property):
+    """The source ref is gone. Only replay of the same durable admission can succeed."""
+    base_url, env = _sdk_endpoint(cluster)
+    key = "encrypted-document-restore"
     packages = os.environ.get("ANTFLY_RESTORE_SDK_PACKAGES")
 
     def check_job(client, output):
@@ -2361,7 +2377,7 @@ def _check_sdk_restore_replay(cluster, name, request, completed, record_property
         if packages:
             record_property("packaged_restore_client", client)
 
-    check_job("zig-cli", result.stdout)
+    check_job("zig-cli", _cli_restore(cluster, env, name, request, key))
     if not packages and os.environ.get("ANTFLY_RESTORE_SDK_REPLAY") != "1":
         return
     for probe in _sdk_probes(packages):
@@ -3088,6 +3104,7 @@ def test_native_encrypted_document_lifecycle(
                 library,
                 repository_id=pinned_policy["repository_id"],
                 generation=pinned_policy["generation"] + 1,
+                additional_ids=[bid for bid in writers if bid.startswith("sdk-")],
             )
 
         accepted_job = wait_until(admit_public_restore, timeout_s=65)
@@ -3522,6 +3539,126 @@ def test_native_encrypted_document_lifecycle(
         assert wait_until(read, timeout_s=30) == {"secret": successor_value}, (
             cluster.debug_logs()
         )
+
+        if packages:
+            # A fresh admission must recover this client's archive even after
+            # the source name has been reused for a different table and row.
+            generation = (
+                json.loads(rotated_policy.read_text())["generation"]
+                if signed_manifest
+                else None
+            )
+            jobs = {completed_job["job_id"]}
+            destinations = {}
+            for backup_id, writer in writers.items():
+                if writer is None:
+                    continue
+                client = writer if writer == "zig-cli" else writer[0]
+                destination = "recovered_" + client.replace("-", "_")
+                key = "fresh-restore-" + client
+                policy_id = secrets.token_hex(16)
+                _write_keyring(cluster.primary_keyrings / f"{policy_id}.json")
+                request = {
+                    **public_request,
+                    "backup_id": backup_id,
+                    "destination_primary_key_policy_id": policy_id,
+                }
+                digest = json.loads((repository / "refs" / backup_id).read_bytes())[
+                    "manifest_sha256"
+                ]
+                base_url, env = _sdk_endpoint(cluster)
+                if writer == "zig-cli":
+                    output = _cli_restore(cluster, env, destination, request, key)
+                else:
+                    output = _run_sdk_probe(
+                        writer, base_url, destination, request=request, key=key
+                    )
+                admitted = json.loads(output)
+                job_id = admitted["job_id"]
+                assert job_id not in jobs
+                jobs.add(job_id)
+
+                def observe_fresh_restore(job_id=job_id):
+                    job = request_restore_job(job_id)
+                    if job is None:
+                        return None
+                    assert job["phase"] not in ("failed", "cancelled"), job
+                    return job if job["phase"] == "succeeded" else None
+
+                finished = wait_until(observe_fresh_restore, timeout_s=100)
+                assert finished is not None, cluster.debug_logs()
+                for job in (admitted, finished):
+                    assert job["job_id"] == job_id
+                    assert job["backup_id"] == backup_id
+                    assert job["idempotency_key"] == key
+                    assert job["native_manifest_sha256"] == digest
+                    if signed_manifest:
+                        assert job["manifest_policy_generation"] == generation
+                    assert job["destination_primary_key_policy_id"] == policy_id
+                assert finished["result"] == {
+                    "restore": "committed",
+                    "durability": "durable",
+                }
+                restored = session.get(
+                    table.removesuffix(name) + destination + "/documents/account",
+                    timeout=10,
+                )
+                restored.raise_for_status()
+                assert restored.json() == {"secret": private_value}
+                assert int(restored.headers["X-Antfly-Version"]) == source_version
+                assert wait_until(
+                    lambda: not list((repository / "leases").glob("restore-*")),
+                    timeout_s=15,
+                )
+                destinations[client] = destination
+
+            def scan_stopped_replicas():
+                for group in groups:
+                    for path in replica_dirs(group):
+                        assert (path / "native-primary").is_dir()
+                        assert_no_cleartext(path, markers)
+
+            groups = set()
+            for destination in destinations.values():
+                route = cluster.catalog_read(
+                    {
+                        "native_primary_point_route": {
+                            "table": destination,
+                            "key_hex": "account".encode().hex(),
+                        }
+                    }
+                )
+                group = int(route["group_id"])
+                assert group not in groups and group not in (
+                    int(old_group),
+                    int(new_group),
+                )
+                groups.add(group)
+
+            cluster.cold_restart_data_voters(before_start=scan_stopped_replicas)
+            for client, destination in destinations.items():
+
+                def read_after_restart(destination=destination):
+                    try:
+                        row = session.get(
+                            table.removesuffix(name)
+                            + destination
+                            + "/documents/account",
+                            timeout=10,
+                        )
+                    except (requests.ConnectionError, requests.Timeout):
+                        return None
+                    if row.status_code == 503:
+                        return None
+                    row.raise_for_status()
+                    assert row.json() == {"secret": private_value}
+                    assert int(row.headers["X-Antfly-Version"]) == source_version
+                    return True
+
+                assert wait_until(read_after_restart, timeout_s=60), (
+                    cluster.debug_logs()
+                )
+                record_property("packaged_admission_client", client)
 
 
 def _strict_tls_enrollment_cluster(tmp_path, resources):

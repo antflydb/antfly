@@ -2872,12 +2872,23 @@ catalog and shard with its respective keyring. The signed cold-worker
 test restores the Go module's archive. Every client must observe the
 original job, backup ID, idempotency key, manifest digest, verifier policy
 generation and destination policy while the mutable backup ref is absent.
+After the source table is dropped and its name reused for a different
+row, each client submits a fresh restore of its own archive. Each job
+must use a distinct destination and key policy, the rotated verifier
+generation and the digest of its own manifest. The drill checks the
+original row and version, waits for lease release, stops all three data
+voters and scans each destination replica for plaintext markers. It then
+restarts the voters and reads each restored row and version again.
+
 The report includes the package and executable digests. A skipped test
-or a missing, duplicate or unexpected client for either operation fails the run.
+or a missing, duplicate or unexpected client for any operation fails the run.
 Temporary installs live under `zig/zig-out` and are removed after the run.
-The local macOS run on 2026-12-20 passed all six backup and replay
-checks in the signed cold-worker scenario (105.54 seconds including
-cluster setup and teardown, excluding packaging). This drill does not
+The local macOS run on 2026-12-20 passed backup, replay and fresh
+admission for all six clients. All 18 destination replica directories
+passed the marker scan and all six destinations returned the original
+row and version after restart. Metadata logs included transient read
+timeouts during recovery. The scenario took 214.54 seconds including
+cluster setup and teardown, excluding packaging. This drill does not
 publish packages or verify registry downloads.
 
 The stripped macOS arm64 Debug CLI `1e69d79bbc33` passed both coordinator

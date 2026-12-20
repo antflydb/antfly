@@ -29,7 +29,7 @@ def report(tmp_path, clients, action="restore"):
         name="test_native_encrypted_document_lifecycle[signed-cold-worker]",
     )
     properties = ET.SubElement(case, "properties")
-    for role in ("backup", "restore"):
+    for role in ("backup", "restore", "admission"):
         for client in clients if role == action else packages.CLIENTS:
             ET.SubElement(
                 properties, "property", name=f"packaged_{role}_client", value=client
@@ -39,7 +39,7 @@ def report(tmp_path, clients, action="restore"):
     return root, case, path
 
 
-@pytest.mark.parametrize("action", ["backup", "restore"])
+@pytest.mark.parametrize("action", ["backup", "restore", "admission"])
 def test_package_drill_requires_every_entry_point(tmp_path, action):
     clients = [
         "go-module",

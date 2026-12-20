@@ -154,7 +154,7 @@ def build_rust(root: Path, output: Path):
 def verify_replays(report):
     cases, timings = local.verify_results(report, MATRIX)
     (case,) = ET.parse(report).iter("testcase")
-    for action in ("restore", "backup"):
+    for action in ("restore", "backup", "admission"):
         observed = [
             p.get("value")
             for p in case.findall("./properties/property")
@@ -224,7 +224,11 @@ def qualify(binary, library):
                 timings,
             ),
             "clients": sorted(CLIENTS),
-            "operations": ["portable-encrypted-backup", "signed-restore-replay"],
+            "operations": [
+                "portable-encrypted-backup",
+                "signed-restore-replay",
+                "signed-restore-admission",
+            ],
         }
 
 
