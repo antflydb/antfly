@@ -1026,6 +1026,14 @@ per destination range in that same order. Rosters may overlap. Each
 voter contributes once to the verified voter count even if it hosts
 more than one range.
 
+For example, a three-range plan can pin
+`"voter_rosters": [["4","5","6"],["7","8","9"],["4","7","9"]]`.
+If the middle range is empty, include its roster and the digest from
+`group_inventory([])`. Each of voters 7, 8 and 9 must still scan that
+range and verify its envelope. Obtain the assignments from the approved
+destination placement inventory before collecting scan results. Deriving
+them from the receipt would make an omitted replica invisible.
+
 In the local drill plan, use the same four probe fields plus `report`
 and `report_sha256` for the controller observation file. The file has
 `version` 1, `recovery_identity`, `scope_id`, `inventory_sha256`, `ref`,

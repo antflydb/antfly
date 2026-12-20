@@ -130,8 +130,23 @@ routes snapshot seal, release and cancellation to the selected capture
 voter, which also exports the snapshot. The test checked each restored
 shard on its assigned voters, verified protected stores while stopped,
 then checked the same placements and complete rows after cold restart.
-The separate fleet receipt verifier has unit coverage for differing
-rosters. This cluster drill did not issue a multi-roster retirement receipt.
+The separate [native archive drill](e2e/antfly/test_backup_restore.py)
+used the same binary to export an AES-256-GCM archive and restore it into
+a fresh six-voter QuePaxa cluster. It covered three populated ranges
+with 33 rows and a second archive with 22 rows and an empty middle range.
+The drill pinned the source row inventories and recorded destination
+placements from the metadata quorum before scanning. All nine assigned
+replicas had to match their range before and after restart without the
+historical primary key, staging repository or local archive copy.
+
+The local issuer produced a version 2 receipt for each archive. The
+archive-only fleet plan rejected a rotation of the three roster lists
+that preserved the same six voter IDs. With the correct assignments,
+the dependency manifest recorded all three destination groups and six
+distinct voters. The retained export still blocked retirement of the
+historical primary key. This drill exercises local storage. A hosted
+drill must independently establish the approved placements, cloud
+object identities and recovery permissions.
 
 The [local dual-signer drill](e2e/antfly/test_hosted_backup_signers.py)
 passed on stripped macOS arm64 CLI `24e714692540` for the data and

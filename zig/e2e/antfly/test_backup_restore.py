@@ -7008,7 +7008,7 @@ def test_quepaxa_encrypted_replica_survives_cold_restart(
                         primary_ring,
                         table,
                         documents,
-                        expected,
+                        [expected],
                     ),
                 )
     finally:
@@ -7087,11 +7087,8 @@ def _restore_rosters(cluster, groups, replica_count):
     return rosters
 
 
-def _verify_restored_ranges(cluster, topology, documents, rosters):
-    """Verify every range on its assigned voters, including empty ranges."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
-        from recovery.native_primary import group_inventory, rows_digest
+def _range_inventories(cluster, topology, documents):
+    from recovery.native_primary import group_inventory
 
     table_id, groups = topology
     snapshot = cluster.last_metadata_snapshots[0]
@@ -7113,12 +7110,293 @@ def _verify_restored_ranges(cluster, topology, documents, rosters):
             if part["start_key"] <= key
             and (part["end_key"] is None or key < part["end_key"])
         )
-        _scan_restored_rows(
-            cluster, topology, documents, inventory, group=group, voters=rosters[group]
+        expected.append((group, inventory))
+    assert sum(g["row_count"] for _, g in expected) == len(documents)
+    return expected
+
+
+def _verify_voter_ranges(cluster, topology, documents, rosters):
+    """Verify every range on its assigned voters, including empty ranges."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+        from recovery.native_primary import rows_digest
+
+        ranges = _range_inventories(cluster, topology, documents)
+        for group, inventory in ranges:
+            _scan_restored_rows(
+                cluster,
+                topology,
+                documents,
+                inventory,
+                group=group,
+                voters=rosters[group],
+            )
+        return rows_digest([inventory for _, inventory in ranges])
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [_quepaxa_backend(data_voters=6, protect_quepaxa_replica=True)],
+    indirect=True,
+)
+@pytest.mark.parametrize("middle_rows", [11, 0], ids=["populated", "empty-middle"])
+def test_quepaxa_native_archive_multi_roster_retirement(
+    three_by_three_backup_cluster, tmp_path, monkeypatch, middle_rows
+):
+    monkeypatch.syspath_prepend(str(REPO_ROOT.parent / "scripts"))
+    from recovery.native_primary import rows_digest
+
+    cluster = three_by_three_backup_cluster
+    binary = cluster.cli_binary
+    table = "multi_roster_archive"
+    cluster._enroll_store_roots()
+    documents = {
+        f"{prefix}:{i:04d}": {
+            "title": secrets.token_hex(24),
+            "content": secrets.token_hex(48),
+        }
+        for prefix in ("0", "8", "z")
+        for i in range(middle_rows if prefix == "8" else 11)
+    }
+    repository = cluster.root / "multi-backup"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        _create_cluster_table_when_admitted(cluster, session, table, {"num_shards": 3})
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table, replica_count=3),
+            timeout_s=90,
         )
-        expected.append(inventory)
-    assert sum(g["row_count"] for g in expected) == len(documents)
-    return rows_digest(expected)
+        assert topology is not None, cluster.debug_logs()
+        source = _restore_rosters(cluster, topology[1], 3)
+        ranges = _range_inventories(cluster, topology, documents)
+        expected = [inventory for _, inventory in ranges]
+        assert [item["row_count"] for item in expected] == [11, middle_rows, 11]
+        _seed_cluster_docs_when_writable(cluster, session, table, documents)
+        _verify_voter_ranges(cluster, topology, documents, source)
+        backup = _check_response(
+            session.post(
+                f"{cluster.backup_url(timeout_s=30)}/backup",
+                json={
+                    "backup_id": "multi",
+                    "connection": BACKUP_CONNECTION,
+                    "location": _file_location(repository),
+                    "format": "native",
+                    "table_names": [table],
+                },
+                timeout=60,
+            )
+        )
+        assert backup["status"] == "completed", backup
+    ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
+    retiring = json.loads(ring.read_text())["active"]
+    archived, transport = _export_multi_roster_archive(
+        cluster, tmp_path, repository, source
+    )
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text(json.dumps({"version": 1, "copies": [archived]}))
+    digest = file_sha256(inventory).hex()
+    scripts = REPO_ROOT.parent / "scripts"
+    audit = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            scripts / "verify_retained_backup_keys.py",
+            inventory,
+            "--antfly",
+            binary,
+            "--staging-dir",
+            tmp_path,
+            "--require-key-descriptors",
+            "--archive-keyring",
+            transport,
+            "--directory-keyring",
+            ring,
+            "--retiring-key",
+            retiring,
+        ],
+        capture_output=True,
+        timeout=45,
+    )
+    assert audit.returncode == 1, (audit.stdout, audit.stderr)
+    (tmp_path / "audit.json").write_bytes(audit.stdout)
+    probe = {
+        "destination_key": "quepaxa-drill",
+        "row_count": len(documents),
+        "rows_sha256": rows_digest(expected),
+    }
+
+    def pin(rosters):
+        assert len(set().union(*rosters)) == 6
+        probe["voter_rosters"] = rosters
+
+    receipt = dict(
+        scope_id="archives",
+        inventory_sha256=digest,
+        **_recover_retained_native(
+            binary,
+            monkeypatch,
+            tmp_path,
+            transport,
+            ring,
+            table,
+            documents,
+            expected,
+            archived,
+            data_voters=6,
+            pin_rosters=pin,
+        ),
+    )
+    identity = "quepaxa-drill"
+    issued = _issue_native_receipt(
+        binary, inventory, "archives", identity, archived, probe, receipt
+    )
+    _check_archive_only_retirement(tmp_path, retiring, probe, issued)
+
+
+def _export_multi_roster_archive(cluster, tmp_path, repository, source):
+    """Identify the capture voter from each archived primary envelope."""
+    binary = cluster.cli_binary
+    (entry,) = json.loads((repository / "multi-cluster-metadata.json").read_text())[
+        "tables"
+    ]
+    backup_id = entry["table_backup_id"]
+    manifest = json.loads((repository / f"{backup_id}-metadata.json").read_text())
+    owners = []
+    for shard in manifest["shards"]:
+        group = shard["group_id"]
+        envelope = file_sha256(
+            repository / shard["snapshot_path"] / "primary-lsm" / "directory.key"
+        )
+        candidates = []
+        for node in source[group]:
+            root = cluster.root / f"data-{node}-replicas"
+            (primary, owner), _ = _table_directory_stores(
+                root, group, (root / "root_identity.checkpoint").read_bytes()
+            )
+            if file_sha256(primary / "directory.key") == envelope:
+                candidates.append(owner)
+        (owner,) = candidates
+        owners.append({"group_id": group, "owner": owner})
+    assert {item["group_id"] for item in owners} == source.keys()
+
+    transport = tmp_path / "transport.json"
+    transport.touch(mode=0o600)
+    transport.write_text(
+        json.dumps(
+            {
+                "active": "multi-export",
+                "keys": [{"id": "multi-export", "key": secrets.token_hex(32)}],
+            }
+        )
+    )
+    exported = tmp_path / "multi.afe"
+    subprocess.run(
+        [
+            binary,
+            "backup",
+            "--export-existing",
+            "--backup-id",
+            backup_id,
+            "--location",
+            _file_location(repository),
+            "--out",
+            exported,
+            "--keyring",
+            transport,
+            "--cipher",
+            "aes256-gcm",
+        ],
+        check=True,
+        timeout=30,
+        capture_output=True,
+    )
+    archived = {
+        "ref": "multi-native",
+        "format": "native_primary_afe",
+        "path": str(exported),
+        "sha256": file_sha256(exported).hex(),
+        "native_primary_owners": owners,
+    }
+    return archived, transport
+
+
+def _check_archive_only_retirement(tmp_path, retiring, probe, issued):
+    scripts = REPO_ROOT.parent / "scripts"
+    inventory = tmp_path / "inventory.json"
+    audit = tmp_path / "audit.json"
+    report = json.loads(audit.read_bytes())
+    (archived,) = json.loads(inventory.read_bytes())["copies"]
+    (receipt,) = issued["copies"]
+    identity = issued["recovery_identity"]
+    receipts = tmp_path / "receipts.json"
+    receipts.write_text(json.dumps(issued))
+    plan = {
+        "version": 3,
+        "not_before": report["started_at"],
+        "valid_until": (datetime.now(UTC) + timedelta(minutes=5)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        ),
+        "fleet_retiring_keys": [retiring],
+        "scopes": [
+            {
+                "id": "archives",
+                "key_dependency_version": 1,
+                "audit": "retained-backup-keys",
+                "scope": {"repository_roots": [], "directory_envelope_roots": []},
+                "inventory": inventory.name,
+                "inventory_sha256": file_sha256(inventory).hex(),
+                "report": "audit.json",
+                "report_sha256": file_sha256(audit).hex(),
+                "retiring_keys": [retiring],
+                "retiring_archive_ciphers": [],
+            }
+        ],
+        "backup_recovery": {
+            "path": receipts.name,
+            "sha256": file_sha256(receipts).hex(),
+            "recovery_identity": identity,
+            "report_version": 2,
+            "native_primary_probes": {"archives": {archived["ref"]: probe}},
+        },
+    }
+    path = tmp_path / "plan.json"
+
+    def verify(exit_code):
+        path.write_text(json.dumps(plan))
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                scripts / "verify_key_retirement_evidence.py",
+                "--dependency-manifest",
+                path,
+            ],
+            capture_output=True,
+            timeout=30,
+        )
+        assert result.returncode == exit_code, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    # Keep the same union of voter IDs while assigning voters to the wrong
+    # ranges. A fleet-wide headcount cannot detect this mismatch.
+    rosters = probe["voter_rosters"]
+    probe["voter_rosters"] = rosters[1:] + rosters[:1]
+    rejected = verify(2)
+    assert "dependency_manifest" not in rejected
+    assert rejected["fleet"]["backup_recovery"]["status"] == "unverified"
+    probe["voter_rosters"] = rosters
+    output = verify(1)
+    assert output["fleet"]["backup_recovery"]["status"] == "verified"
+    (decision,) = output["fleet"]["keys"]
+    assert decision["status"] == "retirement_dependency"
+    (resource,) = output["dependency_manifest"]["scopes"][0]["resources"]
+    evidence = resource["backup_recovery"]["native_primary_restore"]
+    assert evidence["verified_voter_count"] == 6
+    assert evidence["row_count"] == probe["row_count"]
+    assert evidence["destination_groups"] == [
+        group["group_id"]
+        for group in receipt["native_primary_restore"]["destination_groups"]
+    ]
 
 
 def _recover_retained_native(
@@ -7129,8 +7407,11 @@ def _recover_retained_native(
     historical,
     table,
     documents,
-    expected,
+    expected_ranges,
     archived,
+    *,
+    data_voters=3,
+    pin_rosters=None,
 ):
     """Restore the audited AFE into a fresh cluster, then remove the source keys."""
     from test_encrypted_volume_recovery import recovery_cli
@@ -7151,7 +7432,13 @@ def _recover_retained_native(
     with monkeypatch.context() as env:
         env.setenv(setting, str(ring))
         env.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
-        target = ThreeByThreeBackupCluster(binary, backend="quepaxa", root_parent=work)
+        target = ThreeByThreeBackupCluster(
+            binary,
+            backend="quepaxa",
+            root_parent=work,
+            data_voters=data_voters,
+            protect_quepaxa_replica=True,
+        )
     try:
         archive = target.root / "drill.afe"
         shutil.copyfile(archived["path"], archive)
@@ -7211,14 +7498,41 @@ def _recover_retained_native(
         job = json.loads(restored.stdout)
         assert job["phase"] == "succeeded", restored.stdout
         assert wait_until(lambda: target.refresh_table_identity(table), timeout_s=30)
-        topology = wait_until(
-            lambda: target.fully_replicated_topology(table, shard_count=1),
-            timeout_s=90,
-        )
+
+        def placements():
+            return target.fully_replicated_topology(
+                table, shard_count=len(expected_ranges), replica_count=3
+            )
+
+        topology = wait_until(placements, timeout_s=90)
         assert topology is not None, target.debug_logs()
-        (group,) = topology[1]
-        _assert_group_local_rows(target, topology, documents)
-        original = _scan_restored_rows(target, topology, documents, expected)
+        rosters = _restore_rosters(target, topology[1], 3)
+        ranges = _range_inventories(target, topology, documents)
+        assert [item for _, item in ranges] == expected_ranges
+        if pin_rosters is not None:
+            pin_rosters(
+                [[str(node) for node in sorted(rosters[group])] for group, _ in ranges]
+            )
+
+        def scan():
+            populated = {group for group, item in ranges if item["row_count"]}
+            _assert_group_local_rows(
+                target, (topology[0], populated), documents, rosters=rosters
+            )
+            # Point reads cannot cover empty shards. Stream every range too.
+            return {
+                group: _scan_restored_rows(
+                    target,
+                    topology,
+                    documents,
+                    expected,
+                    group=group,
+                    voters=rosters[group],
+                )
+                for group, expected in ranges
+            }
+
+        original = scan()
         before = [str(process.pid) for process in target.data_procs]
         opened = {}
 
@@ -7234,21 +7548,27 @@ def _recover_retained_native(
             for node in target.data_node_ids:
                 root = target.root / f"data-{node}-replicas"
                 identity = (root / "root_identity.checkpoint").read_bytes()
-                (primary, owner), _ = _table_directory_stores(root, group, identity)
-                opened[node] = _verify_directory_key(
-                    binary, primary, owner, ring, active["id"]
-                )
-                assert (
-                    opened[node]["sha256"]
-                    == file_sha256(primary / "directory.key").hex()
-                )
+                for group, voters in rosters.items():
+                    if node not in voters:
+                        continue
+                    (primary, owner), _ = _table_directory_stores(root, group, identity)
+                    opened[group, node] = _verify_directory_key(
+                        binary, primary, owner, ring, active["id"]
+                    )
+                    assert (
+                        opened[group, node]["sha256"]
+                        == file_sha256(primary / "directory.key").hex()
+                    )
                 _assert_markers_absent(root, markers)
 
         target.restart_cold_majority(
-            metadata=False, voters=(0, 1, 2), inspect_stopped=remove_sources
+            metadata=False, voters=range(data_voters), inspect_stopped=remove_sources
         )
-        _assert_group_local_rows(target, topology, documents)
-        reopened = _scan_restored_rows(target, topology, documents, expected)
+        assert wait_until(lambda: placements() == topology, timeout_s=90), (
+            target.debug_logs()
+        )
+        assert _restore_rosters(target, topology[1], 3) == rosters
+        reopened = scan()
         destination_groups = [
             {
                 "group_id": group,
@@ -7258,18 +7578,20 @@ def _recover_retained_native(
                         "voter": str(node),
                         "before_process": prior,
                         "after_process": str(process.pid),
-                        "envelope_sha256": opened[node]["sha256"],
-                        "wrapping_key_id": opened[node]["wrapping_key_id"],
-                        "before_count": original[node]["row_count"],
-                        "before_sha256": original[node]["rows_sha256"],
-                        "after_count": reopened[node]["row_count"],
-                        "after_sha256": reopened[node]["rows_sha256"],
+                        "envelope_sha256": opened[group, node]["sha256"],
+                        "wrapping_key_id": opened[group, node]["wrapping_key_id"],
+                        "before_count": original[group][node]["row_count"],
+                        "before_sha256": original[group][node]["rows_sha256"],
+                        "after_count": reopened[group][node]["row_count"],
+                        "after_sha256": reopened[group][node]["rows_sha256"],
                     }
                     for node, prior, process in zip(
                         target.data_node_ids, before, target.data_procs, strict=True
                     )
+                    if node in rosters[group]
                 ],
             }
+            for group, expected in ranges
         ]
         return {
             "native_primary_restore": {
@@ -7279,7 +7601,7 @@ def _recover_retained_native(
                 ),
                 "destination_groups": destination_groups,
                 "destination_key": active["id"],
-                "row_count": expected["row_count"],
+                "row_count": len(documents),
                 "rows_sha256": rows_digest(destination_groups),
             },
             "source": {"ref": archived["ref"]},
@@ -7479,13 +7801,27 @@ def _check_voter_retirement(
     # Replay the isolated controller's observations through the local
     # receipt issuer before reconciling against the original fleet audit.
     proof = receipt["native_primary_restore"]
+    summary = _issue_native_receipt(
+        cluster.cli_binary, inventory, scope["id"], identity, archived, probe, receipt
+    )
+    publish(summary["copies"])
+    verified = check(1)["backup_recovery"]
+    assert verified["status"] == "verified" and verified["copy_count"] == 1
+
+
+def _issue_native_receipt(
+    binary, inventory, scope_id, identity, archived, probe, receipt
+):
+    directory = inventory.parent
+    digest = file_sha256(inventory).hex()
+    proof = receipt["native_primary_restore"]
     observation = directory / "native-primary-observation.json"
     observation.write_text(
         json.dumps(
             {
                 "version": 1,
                 "recovery_identity": identity,
-                "scope_id": scope["id"],
+                "scope_id": scope_id,
                 "inventory_sha256": digest,
                 "ref": archived["ref"],
                 "sha256": archived["sha256"],
@@ -7501,7 +7837,7 @@ def _check_voter_retirement(
                 "version": 1,
                 "recovery_identity": identity,
                 "scopes": {
-                    scope["id"]: {
+                    scope_id: {
                         "inventory": inventory.name,
                         "inventory_sha256": digest,
                         "probes": {
@@ -7523,7 +7859,7 @@ def _check_voter_retirement(
             REPO_ROOT.parent / "scripts" / "verify_local_backup_recovery.py",
             local_plan,
             "--antfly",
-            cluster.cli_binary,
+            binary,
             "--scratch-dir",
             directory,
         ],
@@ -7533,9 +7869,7 @@ def _check_voter_retirement(
     )
     summary = json.loads(issued.stdout)
     assert summary == {"version": 2, "recovery_identity": identity, "copies": [receipt]}
-    publish(summary["copies"])
-    verified = check(1)["backup_recovery"]
-    assert verified["status"] == "verified" and verified["copy_count"] == 1
+    return summary
 
 
 @both_replication_backends
@@ -8196,7 +8530,7 @@ def _three_by_three_cluster_backup_restore(
 
     if verify_protection:
         rosters = _restore_rosters(cluster, restored_group_ids, replicas)
-        before_restart = _verify_restored_ranges(
+        before_restart = _verify_voter_ranges(
             cluster, restored_topology, source_docs, rosters
         )
         for process in cluster.data_procs:
@@ -8224,7 +8558,7 @@ def _three_by_three_cluster_backup_restore(
             cluster, restored_topology, source_docs, rosters=rosters
         )
         assert (
-            _verify_restored_ranges(cluster, restored_topology, source_docs, rosters)
+            _verify_voter_ranges(cluster, restored_topology, source_docs, rosters)
             == before_restart
         )
 
