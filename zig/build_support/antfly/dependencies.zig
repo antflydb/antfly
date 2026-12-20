@@ -151,7 +151,9 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     const optimize = b.standardOptimizeOption(.{});
     const vopr_dep = b.dependency("vopr", .{ .target = target, .optimize = optimize });
     const vopr_mod = vopr_dep.module("vopr");
-    const strip = b.option(bool, "strip", "Omit debug information from release artifacts") orelse false;
+    const strip_policy = @import("antfly_platform").strip_policy;
+    const strip_override = strip_policy.option(b);
+    const strip = strip_policy.resolve(optimize, strip_override);
     const with_tla = b.option(bool, "with_tla", "Enable TLA+ trace instrumentation (ndjson event logging)") orelse false;
     const link_libc = b.option(bool, "link-libc", "Link Antfly runtime modules against libc") orelse true;
     const sanitize_thread = b.option(bool, "sanitize-thread", "Enable ThreadSanitizer for the Antfly runtime") orelse false;
@@ -1081,6 +1083,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .wasm_strip = strip_override orelse false,
         .paths = inference_config.paths,
         .backend = inference_config.backend,
         .graph = inference_graph,
