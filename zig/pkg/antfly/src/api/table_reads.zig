@@ -149,6 +149,57 @@ const JoinStatement = struct {
     }
 };
 
+/// Catalog routing can fail before a shard RPC is selected. Normalize
+/// at the exported read callbacks while the original error is still in
+/// this runtime's error domain. Never replay a request here.
+fn DistributedReadBoundary(comptime Source: type) type {
+    return struct {
+        fn lookup(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+            key: []const u8,
+            opts: db_mod.types.LookupOptions,
+            consistency: raft_mod.ReadConsistency,
+        ) !?LookupResponse {
+            return Source.lookup(ptr, alloc, table_name, key, opts, consistency) catch |err| return normalizeDistributedReadTransportError(err);
+        }
+
+        fn scan(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+            from_key: []const u8,
+            to_key: []const u8,
+            opts: db_mod.types.ScanOptions,
+            consistency: raft_mod.ReadConsistency,
+        ) !?ScanResponse {
+            return Source.scan(ptr, alloc, table_name, from_key, to_key, opts, consistency) catch |err| return normalizeDistributedReadTransportError(err);
+        }
+
+        fn query(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+            req: db_mod.types.SearchRequest,
+            consistency: raft_mod.ReadConsistency,
+        ) !?query_api.QueryResponse {
+            return Source.query(ptr, alloc, table_name, req, consistency) catch |err| return normalizeDistributedQueryOperationalError(err);
+        }
+
+        fn queryWithDelivery(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+            req: db_mod.types.SearchRequest,
+            consistency: raft_mod.ReadConsistency,
+            requested_delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+        ) !?query_api.QueryResponse {
+            return Source.queryWithDelivery(ptr, alloc, table_name, req, consistency, requested_delivery) catch |err| return normalizeDistributedQueryOperationalError(err);
+        }
+    };
+}
+
 /// Each adapter borrows its runtime/resident owners but owns its routing lease.
 fn JoinReadBinding(comptime Source: type) type {
     return struct {
@@ -5448,11 +5499,11 @@ pub const ProvisionedTableReadSource = struct {
             .open_frozen_relational_read_group_local_routed = openFrozenRelationalReadGroupRouted,
             .open_relational_read_group_local_routed = openRelationalReadGroupRouted,
             .try_statement_read_fence_group_local_routed = tryStatementReadFenceGroupRouted,
-            .lookup = lookup,
-            .scan = scan,
+            .lookup = DistributedReadBoundary(ProvisionedTableReadSource).lookup,
+            .scan = DistributedReadBoundary(ProvisionedTableReadSource).scan,
             .scan_stream = scanStream,
-            .query = query,
-            .query_with_delivery = queryWithDelivery,
+            .query = DistributedReadBoundary(ProvisionedTableReadSource).query,
+            .query_with_delivery = DistributedReadBoundary(ProvisionedTableReadSource).queryWithDelivery,
             .preflight_query = preflightQuery,
             .preflight_query_group_local = preflightQueryGroupLocal,
             .preflight_query_group_local_routed = preflightQueryGroupLocalRouted,
@@ -8777,11 +8828,11 @@ pub const HostedProvisionedTableReadSource = struct {
             .open_relational_read = openRelationalRead,
             .open_cypher_statement = openCypherStatement,
             .open_relational_statement = openRelationalStatement,
-            .lookup = lookup,
-            .scan = scan,
+            .lookup = DistributedReadBoundary(HostedProvisionedTableReadSource).lookup,
+            .scan = DistributedReadBoundary(HostedProvisionedTableReadSource).scan,
             .scan_stream = scanStream,
-            .query = query,
-            .query_with_delivery = queryWithDelivery,
+            .query = DistributedReadBoundary(HostedProvisionedTableReadSource).query,
+            .query_with_delivery = DistributedReadBoundary(HostedProvisionedTableReadSource).queryWithDelivery,
             .preflight_query = preflightQuery,
             .preflight_query_group_local = preflightQueryGroupLocal,
             .preflight_query_group_local_routed = preflightQueryGroupLocalRouted,
@@ -23600,6 +23651,18 @@ fn consumerTests() type {
         }
 
         test "distributed query transport failures become one retryable availability condition" {
+            const Unavailable = struct {
+                fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.LookupOptions, _: raft_mod.ReadConsistency) !?LookupResponse {
+                    return error.AddressUnavailable;
+                }
+
+                fn query(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+                    return error.AddressUnavailable;
+                }
+            };
+            const boundary = DistributedReadBoundary(Unavailable);
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, boundary.lookup(undefined, std.testing.allocator, "docs", "row", .{}, .read_index));
+            try std.testing.expectError(error.DistributedQueryUnavailable, boundary.query(undefined, std.testing.allocator, "docs", .{}, .read_index));
             try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(error.ConcurrencyUnavailable));
             try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(error.ResourceTemporarilyUnavailable));
             try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(error.AddressUnavailable));

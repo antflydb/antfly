@@ -821,12 +821,26 @@ pub const RaftApplyStore = struct {
         return batch.*;
     }
 
-    /// Request-path protocol observation must never wait behind a generation
-    /// import. The caller cannot safely treat a busy or failed lookup as an
-    /// absent marker, because the marker is an irreversible log-format floor.
-    /// Require the durable normal-entry identity. Passing coverage_start=0
-    /// forbids the compatibility fallback for pruned or untracked positions.
-    pub fn installedStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+    const InstalledRoute = struct {
+        bytes: []u8,
+        parsed: std.json.Parsed(statement_control.Record),
+    };
+
+    /// Return the same validated, independently owned route as the linked client.
+    pub fn installedStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !std.json.Parsed(statement_control.Record) {
+        const route = try self.readInstalledStatementRoute(alloc, group_id);
+        alloc.free(route.bytes);
+        return route.parsed;
+    }
+
+    /// Only the compiled storage boundary transports the encoded record.
+    pub fn installedStatementRouteBytes(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
+        const route = try self.readInstalledStatementRoute(alloc, group_id);
+        route.parsed.deinit();
+        return route.bytes;
+    }
+
+    fn readInstalledStatementRoute(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) !InstalledRoute {
         if (!self.native_source_delegate or group_id == 0) return error.StorageKernelOwnerUnavailable;
         const io = self.runtimeIo();
         const shard = self.batchShard(group_id);
@@ -841,9 +855,9 @@ pub const RaftApplyStore = struct {
         const bytes = try shard_state_store.statementRouteBytes(&mounted.store, alloc, group_id);
         errdefer alloc.free(bytes);
         const record = try statement_control.decode(alloc, group_id, bytes);
-        defer record.deinit();
+        errdefer record.deinit();
         if (record.value.installed.index > std.mem.readInt(u64, mark[0..8], .little)) return error.InvalidTimelinePosition;
-        return bytes;
+        return .{ .bytes = bytes, .parsed = record };
     }
 
     pub fn checkStatementHandoff(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, term: u64, index: u64, bytes: []const u8) !void {
@@ -4565,6 +4579,16 @@ pub fn checkStatementSuffix(store: *docstore.DocStore, snapshot: []const u8, nat
     defer alloc.free(persisted);
     var recovered = try @import("../statement_route.zig").decode(alloc, 91, persisted);
     defer recovered.deinit();
+    // The standalone runtime owns the decoded route after the encoded
+    // buffer is released. The linked owner returns the same wire bytes.
+    const direct = try reopened.installedStatementRoute(alloc, 91);
+    defer direct.deinit();
+    {
+        const wire_route = try reopened.installedStatementRouteBytes(alloc, 91);
+        defer alloc.free(wire_route);
+        try std.testing.expectEqualSlices(u8, persisted, wire_route);
+    }
+    try std.testing.expectEqualDeep(recovered.value, direct.value);
     const resolved = try recovered.value.forEntry(91, .{ .term = 2, .index = 31 });
     try std.testing.expectEqualStrings(target.table, resolved.table);
     try std.testing.expectEqualDeep(target.descriptor, resolved.descriptor);

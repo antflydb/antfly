@@ -338,6 +338,11 @@ class CompletionGate:
                 self.begins.append((path, body["txn_id"], tuple(body["participants"])))
             if not path.endswith("/txn-acknowledge-many"):
                 return False
+            # Recovery can still deliver ACKs from earlier writes after
+            # this gate is armed. Target only a transaction whose BEGIN we
+            # witnessed. Keep every BEGIN, including any replay, for verify().
+            if not any(txn == body["txn_id"] for _, txn, _ in self.begins):
+                return False
             roster = tuple(body["participants"])
             self.calls.append((path, body["txn_id"], roster))
             return len(self.calls) == 2 and len(roster) > 1
@@ -367,6 +372,43 @@ class CompletionGate:
             assert tail[-1][0] == first[0]
             assert all(call[1] == first[1] for call in self.calls)
             assert all(call[2] == failed[2] for call in tail)
+
+
+def test_split_ack_fault_tracks_the_observed_write():
+    class Fault:
+        def observe_response(self, index, body, response):
+            pass
+
+    fault = Fault()
+    gate = CompletionGate(fault)
+    roster = ["docs:11", "docs:22"]
+
+    def send(group, method, txn, members):
+        return fault.block(
+            0,
+            {
+                "_fault_path": f"/internal/v1/groups/{group}/tables/docs/txn-{method}",
+                "txn_id": txn,
+                "participants": members,
+            },
+        )
+
+    ack = "acknowledge-many"
+    assert not send(11, ack, "prior", roster)
+    assert not send(11, "begin", "current", roster)
+    assert not send(22, "begin", "current", roster)
+    assert not send(11, ack, "current", roster[:1])
+    assert not send(22, ack, "prior", roster)
+    assert send(22, ack, "current", roster)
+    assert not send(22, ack, "current", roster)
+    assert not send(11, ack, "current", roster)
+    gate.verify()
+    # Neither a repeated BEGIN nor a new transaction can go unnoticed.
+    for txn in ("current", "replacement"):
+        assert not send(11, "begin", txn, roster)
+        with pytest.raises(AssertionError):
+            gate.verify()
+        gate.begins.pop()
 
 
 class DecisionGate:

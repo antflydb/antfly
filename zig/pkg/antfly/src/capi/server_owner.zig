@@ -4363,7 +4363,7 @@ pub fn dataApplyStoreProjection(
                 .kind = .statement_baseline,
                 .group_id = request.group_id,
             })) return .invalid_argument;
-            break :blk handle.store.installedStatementRoute(alloc, request.group_id) catch |err| switch (err) {
+            break :blk handle.store.installedStatementRouteBytes(alloc, request.group_id) catch |err| switch (err) {
                 error.MissingTimelineBaseline => return .ok,
                 else => return storageOwnerStatusFromError(err),
             };

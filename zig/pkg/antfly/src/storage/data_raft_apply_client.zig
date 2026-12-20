@@ -238,7 +238,7 @@ pub const RaftApplyStore = struct {
         return @import("../data/statement_route.zig").decode(alloc, group_id, response.slice());
     }
 
-    pub fn checkStatementHandoff(self: *RaftApplyStore, group: u64, term: u64, index: u64, bytes: []const u8) !void {
+    pub fn checkStatementHandoff(self: *RaftApplyStore, _: std.mem.Allocator, group: u64, term: u64, index: u64, bytes: []const u8) !void {
         var response = try self.projection(.{ .kind = .check_statement_successor, .group_id = group, .after_sequence = index, .through_sequence = term, .after_key = .fromSlice(bytes) });
         defer abi.antfly_storage_owner_buffer_destroy(&response);
         if (response.ptr != null) return error.InvalidDataApplyBatch;
