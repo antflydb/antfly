@@ -1134,6 +1134,28 @@ placement. The fixture then grows the successor shard past the split threshold,
 checks that both ranges use the successor voters, and reads all seeded
 documents after cold restarts of the metadata and data majorities.
 
+To exercise the encrypted document and relational variants with one
+packaged binary, run from `zig/` with Python 3.11 or later. Obtain the
+expected SHA-256 from the build or release manifest.
+
+```sh
+python3 bench/consensus/packaged_split_recovery.py zig-out/bin/antfly \
+  --binary-sha256 "$binary_sha256"
+```
+
+The runner starts disposable loopback voters with separate temporary
+keys for metadata, WAL, data, primary and snapshot protection. The
+metadata and data launchers both execute the pinned binary. The runner
+checks its digest before starting and after each scenario. Progress
+goes to stderr and a successful run emits one JSON report on stdout.
+Use `--mode document` or `--mode relational` to isolate a failure.
+
+After the split, each scenario updates a row on either side of the
+boundary in one batch and cold-starts the data quorum again. It checks
+local projections, new and superseded index entries, and directory
+enrollment for both groups. The two groups share the voter root and
+transaction session stores.
+
 ### Cold handoff between engines
 
 To exercise production metadata cutover and the destination data processes

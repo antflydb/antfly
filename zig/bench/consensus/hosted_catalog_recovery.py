@@ -2571,6 +2571,61 @@ def assert_public_sql_recovery(
 VOTER_ENVELOPE_COUNT = 6
 
 
+def require_split_projection(cluster, endpoint, voter, group, key, expected):
+    """A routed read can conceal a missing local projection on one voter."""
+    uri = (
+        f"{endpoint}/internal/v1/groups/{group}/tables/placed/documents/{key}"
+        "?read_consistency=stale"
+    )
+    deadline = time.monotonic() + 20
+    while True:
+        status, raw = json_request(
+            uri,
+            "GET",
+            headers={"X-Antfly-Trusted-Principal": service_token(cluster.credentials)},
+        )
+        if status == 200:
+            actual = json.loads(raw)
+            if all(actual.get(field) == value for field, value in expected.items()):
+                return
+        assert status in (200, 404, 409, 503) and time.monotonic() < deadline, (
+            voter,
+            group,
+            key,
+            status,
+        )
+        time.sleep(0.2)
+
+
+def require_encrypted_contents(envelopes, *labels):
+    """Bound scan memory even when a split carries large segments or WALs."""
+    markers = tuple(label.encode() for label in labels)
+    assert markers and all(markers)
+    markers += tuple(base64.b64encode(value) for value in markers)
+    overlap = max(map(len, markers)) - 1
+    for path in envelopes:
+        if path.name == "change_journal":
+            continue  # Already covered by the primary scan.
+        directory = path.parent if path.name == "wal" else path
+        for file in directory.rglob("*"):
+            if not file.is_file():
+                continue
+            with file.open("rb") as source:
+                tail = b""
+                while chunk := source.read(1 << 20):
+                    window = tail + chunk
+                    assert all(value not in window for value in markers), file
+                    tail = window[-overlap:]
+
+
+def sealed_segment(path):
+    with path.open("rb") as source:
+        if source.seek(0, os.SEEK_END) < 84:
+            return False
+        source.seek(-84, os.SEEK_END)
+        return source.read(5) == b"AFSR\x01"
+
+
 def voter_directory_owners(root, voter, group, epoch, application, incarnation):
     root = root / f"data-{voter}" / "data" / "replicas"
     identity = (root / "root_identity.checkpoint").read_bytes()
@@ -3656,21 +3711,8 @@ def assert_initial_placement(
         segments = list((index_root / "segments").glob("*.seg"))
         assert segments, index_root
         assert all(
-            (path.read_bytes()[-84:-79] == b"AFSR\x01") == protected_voter(voter)
-            for path in segments
+            sealed_segment(path) == protected_voter(voter) for path in segments
         ), index_root
-
-    def require_encrypted_contents(envelopes, *labels):
-        markers = tuple(label.encode() for label in labels)
-        markers += tuple(base64.b64encode(value) for value in markers)
-        for path in envelopes:
-            if path.name == "change_journal":
-                continue  # Already covered by the primary scan.
-            directory = path.parent if path.name == "wal" else path
-            for file in directory.rglob("*"):
-                if file.is_file():
-                    contents = file.read_bytes()
-                    assert all(value not in contents for value in markers), file
 
     def verify_archive(
         voter,
@@ -5832,7 +5874,7 @@ def assert_initial_placement(
                 }
                 for index in range(96)
             }
-            if relational_replacement:
+            if verify_encrypted_replacement:
                 for row in rows.values():
                     row["label"] = secrets.token_hex(24)
             status, body = json_request(
@@ -5899,11 +5941,22 @@ def assert_initial_placement(
                 )
             current_stores = {store["node_id"]: store for store in current["stores"]}
             cold_open_catalog()
-            assert {
-                row["group_id"]
-                for row in catalog_snapshot()["ranges"]
-                if row["table_id"] == table["table_id"]
-            } == groups
+
+            def split_ranges(snapshot):
+                return sorted(
+                    (
+                        row
+                        for row in snapshot["ranges"]
+                        if row["table_id"] == table["table_id"]
+                    ),
+                    key=lambda row: row["start_key"],
+                )
+
+            ranges = split_ranges(catalog_snapshot())
+            assert [(r["group_id"], r["start_key"], r["end_key"]) for r in ranges] == [
+                (r["group_id"], r["start_key"], r["end_key"])
+                for r in split_ranges(current)
+            ]
             recovered = cold_open_data_majority(current_stores, quorum, read_path)
             for index, (key, expected) in enumerate(rows.items()):
                 uri = recovered[quorum[index % len(quorum)]][
@@ -5919,14 +5972,109 @@ def assert_initial_placement(
                 assert status == 200 and all(
                     actual.get(name) == value for name, value in expected.items()
                 ), (key, status, body)
-            if relational_replacement:
+            if verify_encrypted_replacement:
+                # Exercise both sides of the cut through one transaction. The
+                # replacement cohort must publish new index entries and retire
+                # both old postings after the decoder floor has advanced.
                 lower, upper = min(rows), max(rows)
                 assert lower < split["split_key"] <= upper
-                for voter in quorum:
-                    require_relational_index_rows(
-                        recovered[voter]["api_url"],
-                        {key: rows[key] for key in (lower, upper)},
+                probes = {key: rows[key] for key in (lower, upper)}
+                left, right = ranges
+                assert left["end_key"] == right["start_key"] == split["split_key"]
+
+                def check_split_rows(expected, stale=None):
+                    for voter in quorum:
+                        endpoint = recovered[voter]["api_url"]
+                        for shard, key in zip(ranges, probes, strict=True):
+                            require_split_projection(
+                                cluster,
+                                endpoint,
+                                voter,
+                                shard["group_id"],
+                                key,
+                                expected[key],
+                            )
+                            require_recovered_index(
+                                shard["group_id"],
+                                voter,
+                                endpoint,
+                                {key: expected[key]},
+                                absent_labels=[stale[key]["label"]] if stale else (),
+                            )
+
+                check_split_rows(probes)
+                updated = {
+                    key: dict(
+                        row, label=secrets.token_hex(24), count=row["count"] + 100
                     )
+                    for key, row in probes.items()
+                }
+                status, body = json_request(
+                    recovered[replacement]["api_url"] + batch_path,
+                    "POST",
+                    {"inserts": updated, "sync_level": "write"},
+                    timeout=35,
+                )
+                assert status == 201 and json.loads(body)["status"] == "committed", (
+                    status,
+                    body,
+                )
+                check_split_rows(updated, probes)
+                recovered = cold_open_data_majority(recovered, quorum, read_path)
+                check_split_rows(updated, probes)
+
+                (child,) = groups - {group}
+                child_apps = set()
+                envelopes = {}
+                for voter in quorum:
+                    replicas = cluster.root / f"data-{voter}" / "data" / "replicas"
+                    cursor = (
+                        replicas
+                        / f"group-{child}"
+                        / f"node-{voter}"
+                        / "quepaxa-applied.v1"
+                    )
+                    child_app = checkpoint_application(cursor, child)
+                    child_apps.add(child_app)
+                    parent_keys = verify_voter(voter, 2)
+                    assert all(
+                        reopened_envelopes[path] == key
+                        for path, key in parent_keys.items()
+                    )
+                    child_keys = verify_protected_voter(
+                        verify_encrypted_replacement,
+                        cluster.root,
+                        voter,
+                        child,
+                        1,
+                        child_app,
+                        incarnation,
+                        voter_keyrings(voter),
+                    )
+                    shared = parent_keys.keys() & child_keys.keys()
+                    assert shared == {
+                        replicas / "api-transaction-sessions",
+                        replicas / "data-apply-store",
+                    }
+                    assert all(parent_keys[path] == child_keys[path] for path in shared)
+                    envelopes.update(parent_keys | child_keys)
+                assert len(child_apps) == 1, child_apps
+                assert len(envelopes) == len(quorum) * (2 * VOTER_ENVELOPE_COUNT - 2)
+                assert len({e["store_id"] for e in envelopes.values()}) == len(
+                    envelopes
+                )
+                require_encrypted_contents(
+                    envelopes,
+                    *(
+                        row["label"]
+                        for batch_rows in (probes, updated)
+                        for row in batch_rows.values()
+                    ),
+                )
+                print(
+                    f"Authenticated {len(envelopes)} split envelopes and checked both indexes after a cold cross-range update",
+                    flush=True,
+                )
             print(
                 "An epoch-2 shard split and both ranges recovered on cold quorums",
                 flush=True,
