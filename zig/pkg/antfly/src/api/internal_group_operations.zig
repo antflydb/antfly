@@ -1589,7 +1589,7 @@ pub const Operations = struct {
                 .state = .action_required,
                 .error_code = .invalid_target,
             },
-            error.IndexActivationTargetConflict => return .{
+            error.IndexActivationTargetConflict, error.ConflictingIndexActivationTarget => return .{
                 .state = .action_required,
                 .error_code = .conflicting_target,
             },
@@ -1597,17 +1597,29 @@ pub const Operations = struct {
                 .state = .action_required,
                 .error_code = .unsupported,
             },
-            error.GroupLeaderUnavailable => return error.GroupLeaderUnavailable,
+            // The route and resident projection can change between dispatch
+            // and admission. Keep the exact activation target retryable.
+            error.GroupLeaderUnavailable, error.NotLeader, error.LeaderUnavailable => return error.GroupLeaderUnavailable,
             error.StaleIndexActivationTarget => return .{ .state = .stale },
             error.OutOfMemory,
             error.ResourceBudgetExceeded,
             error.ConcurrencyUnavailable,
             error.BackgroundOwnerClosing,
             error.RuntimeStatusPublicationFenced,
+            error.StorageOwnerAdmissionPending,
+            error.StorageReadTemporarilyUnavailable,
+            error.StorageKernelOwnerTransitionRequired,
+            error.StorageKernelOwnerUnavailable,
+            error.StorageBusy,
+            error.GenerationTransitionActive,
+            error.CatalogRoutingUnavailable,
+            error.CatalogProjectionRefreshRequired,
+            error.MetadataSnapshotHeadMismatch,
+            error.CatalogRoutingSnapshotTimeout,
             => return error.Unavailable,
-            else => return .{
-                .state = .action_required,
-                .error_code = .internal,
+            else => {
+                std.log.warn("index activation admission failed group_id={d} err={s}", .{ group_id, @errorName(err) });
+                return .{ .state = .action_required, .error_code = .internal };
             },
         };
     }
@@ -2528,14 +2540,16 @@ fn consumerTests() type {
                 fn ready(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u64, _: u32, _: u32) anyerror!bool {
                     return error.UnexpectedTestCall;
                 }
-                fn activate(_: *anyopaque, _: std.mem.Allocator, _: metadata_mod.IndexActivationTarget) anyerror!metadata_mod.IndexActivationProgress {
-                    return error.ConcurrencyUnavailable;
+                fn activate(ptr: *anyopaque, _: std.mem.Allocator, _: metadata_mod.IndexActivationTarget) anyerror!metadata_mod.IndexActivationProgress {
+                    const failure: *const anyerror = @ptrCast(@alignCast(ptr));
+                    return failure.*;
                 }
             };
+            var failure: anyerror = error.ConcurrencyUnavailable;
             const operations: Operations = .{
                 .reads = null,
                 .writes = null,
-                .shard_db_adapter = .{ .ptr = undefined, .vtable = &.{
+                .shard_db_adapter = .{ .ptr = &failure, .vtable = &.{
                     .fetch_median_key = Source.median,
                     .schema_index_ready = Source.ready,
                     .activate_index = Source.activate,
@@ -2553,7 +2567,16 @@ fn consumerTests() type {
                 .indexes_json = "{}",
                 .indexes_digest = @splat(0),
             };
-            try std.testing.expectError(error.Unavailable, operations.acceptIndexTarget(std.testing.allocator, .{}, 7, target));
+            inline for (.{ error.ConcurrencyUnavailable, error.StorageOwnerAdmissionPending, error.StorageKernelOwnerTransitionRequired, error.GenerationTransitionActive, error.MetadataSnapshotHeadMismatch, error.CatalogRoutingSnapshotTimeout }) |err| {
+                failure = err;
+                try std.testing.expectError(error.Unavailable, operations.acceptIndexTarget(std.testing.allocator, .{}, 7, target));
+            }
+            failure = error.NotLeader;
+            try std.testing.expectError(error.GroupLeaderUnavailable, operations.acceptIndexTarget(std.testing.allocator, .{}, 7, target));
+            failure = error.ConflictingIndexActivationTarget;
+            const conflict = try operations.acceptIndexTarget(std.testing.allocator, .{}, 7, target);
+            try std.testing.expectEqual(.action_required, conflict.state);
+            try std.testing.expectEqual(metadata_mod.IndexActivationProgress.FailureCode.conflicting_target, conflict.error_code.?);
         }
 
         test "typed internal group reads preserve retryable resident storage failures" {

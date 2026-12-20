@@ -8470,10 +8470,7 @@ pub const HostedProvisionedTableReadSource = struct {
         var routed_source = hosted.*;
         routed_source.catalog = routing_session.catalog();
         routed_source.retry_failed_endpoint = req.native_query_cut == null;
-        // Hierarchy children depend on the enrichment projection. A quorum
-        // reader may have the source row while only the worker can finish it.
-        routed_source.prefer_projection_owner = req.hierarchy_children != null and
-            req.native_query_cut == null and !searchRequestHasUnserializableResolvedDocFilter(req);
+        routed_source.prefer_projection_owner = needsProjectionOwner(req);
         const self = &routed_source;
         var route_snapshot = try requestRoutedSpanSnapshot(alloc, self.catalog, table_name, "", "", .{ .search = req }, queryRoutingDeadline(self.catalog, req));
         defer route_snapshot.deinit(alloc);
@@ -9601,6 +9598,15 @@ fn collectProvisionedSearchRequestTextStatsParallel(
     const merged = try mergeDistributedTextStats(alloc, shard_stats);
     recordParallelFanout(.text_stats, @intCast(platform_time.monotonicNs() - start_ns));
     return merged;
+}
+
+// Creating a native cut waits for derived visibility even on an ID-only
+// query. A voter can have the rows while only the assigned worker can
+// finish the projection. Existing cuts keep their original carrier.
+fn needsProjectionOwner(req: db_mod.types.SearchRequest) bool {
+    if (searchRequestHasUnserializableResolvedDocFilter(req)) return false;
+    if (req.native_query_cut) |cut| return cut.create;
+    return req.hierarchy_children != null;
 }
 
 // The endpoint is only a hint. The selected replica still validates the
@@ -20002,6 +20008,19 @@ fn consumerTests() type {
         }
 
         test "graph projection routes preserve stale reads and existing remote routes" {
+            const id: [64]u8 = @splat('a');
+            var req: db_mod.types.SearchRequest = .{ .native_query_cut = .{
+                .id = &id,
+                .table_id = 7,
+                .expires_ms = 1000,
+                .cover = &.{},
+                .recipe = .{ .schema_json = "", .read_schema_json = "", .indexes_json = "{}" },
+                .create = true,
+            } };
+            try std.testing.expect(needsProjectionOwner(req));
+            req.native_query_cut.?.create = false;
+            try std.testing.expect(!needsProjectionOwner(req));
+            try std.testing.expect(!needsProjectionOwner(.{}));
             const Fixture = struct {
                 fn route(_: *anyopaque, alloc: std.mem.Allocator, group: u64, _: table_router.RouteBudget) !?table_router.GroupRoute {
                     try std.testing.expectEqual(@as(u64, 7), group);
