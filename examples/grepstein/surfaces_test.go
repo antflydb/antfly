@@ -605,35 +605,52 @@ func TestPrivateReviewCrop(t *testing.T) {
 }
 
 func TestDiscoveryMarksTruncatedInventoryAndRejectsPartialResponses(t *testing.T) {
-	for _, partial := range []bool{false, true} {
+	for _, count := range []int{100, 101, -1} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
 			if strings.Contains(string(b), "match_all") {
 				fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":[{"_id":"doc:1"}]}}]}`)
 				return
 			}
-			if partial {
+			if count < 0 {
 				fmt.Fprint(w, `{"responses":[{"status":200,"errors":["partial"],"hits":{"hits":[]}}]}`)
 				return
 			}
-			pages := make([]int, 101)
-			for i := range pages {
-				pages[i] = i + 1
+			var req struct {
+				Limit int
+				After []string `json:"search_after"`
 			}
-			servePDFUnits(w, "source", pages)
+			if json.Unmarshal(b, &req) != nil || req.Limit < 1 || req.Limit > 100 {
+				http.Error(w, "invalid hierarchy limit", 400)
+				return
+			}
+			if req.Limit == 1 {
+				if len(req.After) != 2 || req.After[0] != "pos100" || req.After[1] != "page:100" {
+					t.Error("invalid continuation", req.After)
+				}
+				servePDFUnits(w, "source", []int{101}[:count-100])
+				return
+			}
+			hits := make([]any, 100)
+			for i := range hits {
+				hits[i] = map[string]any{"_sort": []string{fmt.Sprint("pos", i+1), fmt.Sprint("page:", i+1)}}
+			}
+			fmt.Fprint(w, `{"responses":[{"status":200,"hits":{"hits":`)
+			json.NewEncoder(w).Encode(hits)
+			fmt.Fprint(w, `}}]}`)
 		}))
 		o := adminOps{client: srv.Client(), collection: explorerCollection{tableURL: srv.URL}}
 		p, _ := selectPipeline("v1")
 		result, err := o.discover(t.Context(), p, "")
 		srv.Close()
-		if partial {
+		if count < 0 {
 			if err == nil {
 				t.Fatal("accepted partial response")
 			}
 			continue
 		}
 		b, _ := json.Marshal(result)
-		if err != nil || !strings.Contains(string(b), `"partial_inventory":1`) || !strings.Contains(string(b), `"unknown":100`) {
+		if err != nil || strings.Contains(string(b), `"partial_inventory":1`) != (count > 100) || !strings.Contains(string(b), `"unknown":100`) {
 			t.Fatal(err, string(b))
 		}
 	}

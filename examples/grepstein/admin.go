@@ -629,7 +629,8 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 		cursor = id
 		src := object(doc["_source"])
 		first, _ := object(src["metadata"])["page_start"].(float64)
-		units, e := query(map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 101})
+		children := map[string]any{"hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": p.units, "parent": map[string]string{"level": "source", "id": id}}}, "fields": []string{"provenance.page_number", "provenance.tasks", "provenance.extraction_status", "provenance.quality", "provenance.extraction_warning", "provenance.reader_model", "provenance.ocr_recovery", "provenance.ocr_output_quality"}, "order_by": []any{map[string]string{"field": "_hierarchy.position"}}, "limit": 100}
+		units, e := query(children)
 		if publicationFailed(e) {
 			counts["publication_failed"]++
 			items = append(items, map[string]any{"id": id, "status": "publication_failed"})
@@ -639,9 +640,26 @@ func (o adminOps) discover(ctx context.Context, p corpusPipeline, after string) 
 			return nil, e
 		}
 		if len(units) > 100 {
-			counts["partial_inventory"]++
-			items = append(items, map[string]any{"id": id, "status": "partial_inventory"})
-			units = units[:100]
+			return nil, errOperation
+		}
+		// A full window may also be the final one. Probe just the next ID
+		// using the server's position cursor within the 100-unit limit.
+		if len(units) == 100 {
+			last, ok := units[99]["_sort"].([]any)
+			if !ok || len(last) != 2 {
+				return nil, errors.New("missing inventory cursor")
+			}
+			children["search_after"] = last
+			children["limit"] = 1
+			children["fields"] = []string{}
+			more, err := query(children)
+			if err != nil {
+				return nil, err
+			}
+			if len(more) != 0 {
+				counts["partial_inventory"]++
+				items = append(items, map[string]any{"id": id, "status": "partial_inventory"})
+			}
 		}
 		if len(units) == 0 {
 			counts["missing"]++

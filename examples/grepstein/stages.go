@@ -82,7 +82,7 @@ func indexReady(raw []byte, available bool) (bool, error) {
 		if o.State == "failed" {
 			return false, fmt.Errorf("index failed: %v", o.PendingReasons)
 		}
-		if available && !o.Milestones.Complete.Reached {
+		if available {
 			return o.Milestones.Queryable.Reached && o.Incarnation != "" && o.Target != nil && o.Published != nil && *o.Published == *o.Target && *o.Target > 0, nil
 		}
 		return o.Milestones.Complete.Reached && o.Milestones.Queryable.Reached, nil

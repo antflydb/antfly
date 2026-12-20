@@ -250,9 +250,9 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 				} else if state := p.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
 				}
-				if !visual && len(failedPages) > 0 {
-					if p.Attempted == nil || unit.Text == nil {
-						return 0, fmt.Errorf("%s: missing attempt or text evidence on page %d", id, units+1)
+				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
+					if p.Attempted == nil || unit.Text == nil || p.Method == "" || strings.HasPrefix(p.Method, "visual_") {
+						return 0, fmt.Errorf("%s: missing literal PDF evidence on page %d", id, units+1)
 					}
 					if *p.Attempted {
 						attempts++
@@ -313,8 +313,8 @@ func checkPublishedUnits(ctx context.Context, client *http.Client, tableURL, id,
 		}
 		cursor = next
 	}
-	if len(failedPages) > 0 && attempts != expectedAttempts {
-		return 0, fmt.Errorf("%s: partial OCR attempts differ from manifest", id)
+	if !visual && (expectedPDF != "" || len(failedPages) > 0) && attempts != expectedAttempts {
+		return 0, fmt.Errorf("%s: literal OCR attempts differ from manifest", id)
 	}
 	if visual && expectedAttempts >= 0 && attempts != expectedAttempts {
 		return 0, fmt.Errorf("%s: visual attempts differ from manifest", id)

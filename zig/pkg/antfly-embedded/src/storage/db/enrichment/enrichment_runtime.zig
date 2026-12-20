@@ -26381,7 +26381,11 @@ fn retainAlternateEvidence(a: Allocator, unit: *document_extraction_mod.Unit, sc
         if (pdf_evidence.hasFigure(line)) return .generated_description;
         if (line.len < 4) return .empty_band_result;
         if (line.len > 8192) return .output_limit;
-    } else if (document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
+    } else {
+        if (line.len > 8192) return .output_limit;
+        if (document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
+        if (std.mem.eql(u8, std.mem.trim(u8, unit.text, &std.ascii.whitespace), line)) return .footer_echo;
+    }
     const base = try document_extraction_mod.pdfOutputQualityAlloc(a, document_extraction_mod.assessTextQuality(unit.text, config), unit.text);
     defer a.free(base);
     const detail = pdf_evidence.Projection{ .literal = unit.text, .figure = scope == .page, .review_crop = scope == .crop, .conflict = false, .repaired = false, .unchanged_prefix = unit.text.len };
@@ -61704,6 +61708,10 @@ test "PDF evidence preserves native stamps and separates generated prose" {
     defer a.free(md.literal);
     try std.testing.expectEqualStrings(" AB00000012", md.literal);
     try std.testing.expect(!pdf_evidence.hasFigure("![image](photo.png)"));
+    try std.testing.expect(!pdf_evidence.hasFigure("literal <figurehead> and </figures>"));
+    const nested = (try pdf_evidence.project(a, "", "![Image: [label] \\] invented](foo(bar).png) printed")).?;
+    defer a.free(nested.literal);
+    try std.testing.expectEqualStrings(" printed", nested.literal);
     const fig = (try pdf_evidence.project(a, "", "one<FIGURE>story</figure>two<figure>unfinished")).?;
     defer a.free(fig.literal);
     try std.testing.expectEqualStrings("one\ntwo", fig.literal);
@@ -61753,6 +61761,8 @@ test "PDF evidence uncorroborated alternate text cannot clear a failed page" {
     const a = std.testing.allocator;
     var unit = try cloneDocumentExtractionUnit(a, .{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .text = @constCast("AB00000012"), .method = @constCast("pdf_text"), .extraction_status = @constCast("failed_ocr"), .extraction_warning = @constCast("ReadOutputTruncated"), .ocr_attempted = true });
     defer unit.deinit(a);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .page, "AB00000012", .{}) == .footer_echo);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .page, &@as([8193]u8, @splat(120)), .{}) == .output_limit);
     try std.testing.expect(try retainAlternateEvidence(a, &unit, .page, "DIPLOMA", .{}) == .reference_mismatch);
     try std.testing.expect(try retainAlternateEvidence(a, &unit, .crop, "<figure>plates</figure>", .{}) == .generated_description);
     try std.testing.expect(try retainAlternateEvidence(a, &unit, .crop, "AB00000012", .{}) == .footer_echo);

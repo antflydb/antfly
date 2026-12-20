@@ -83,6 +83,32 @@ pub const Projection = struct {
     }
 };
 
+fn figureTag(text: []const u8) bool {
+    const name = if (std.mem.startsWith(u8, text, "</")) @as([]const u8, "</figure") else "<figure";
+    if (!std.ascii.startsWithIgnoreCase(text, name)) return false;
+    return text.len == name.len or std.ascii.isWhitespace(text[name.len]) or text[name.len] == '>' or text[name.len] == '/';
+}
+
+// Escaped delimiters and nested links are part of the description. Never
+// return the rest of a generated caption as literal text.
+fn closingDelimiter(text: []const u8, open: u8, close: u8) ?usize {
+    var depth: usize = 1;
+    var escaped = false;
+    for (text, 0..) |c, i| {
+        if (escaped) {
+            escaped = false;
+        } else if (c == '\\') {
+            escaped = true;
+        } else if (c == open) {
+            depth += 1;
+        } else if (c == close) {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+    }
+    return null;
+}
+
 fn nextMarker(text: []const u8) ?usize {
     for (text, 0..) |c, i| switch (c) {
         '!' => {
@@ -90,7 +116,7 @@ fn nextMarker(text: []const u8) ?usize {
             const tail = text[i + 7 ..];
             if (std.mem.startsWith(u8, tail, ":") or std.ascii.startsWithIgnoreCase(tail, " description:") or std.ascii.startsWithIgnoreCase(tail, " of ") or (tail.len > 1 and tail[0] == ' ' and std.ascii.isDigit(tail[1]))) return i;
         },
-        '<' => if (std.ascii.startsWithIgnoreCase(text[i..], "<figure") or std.ascii.startsWithIgnoreCase(text[i..], "</figure")) return i,
+        '<' => if (figureTag(text[i..])) return i,
         else => {},
     };
     return null;
@@ -116,21 +142,17 @@ pub fn project(a: Allocator, native: []const u8, raw: []const u8) !?Projection {
             try result.appendSlice(a, rest[0..start]);
             rest = rest[start..];
             if (rest[0] == '!') {
-                const end = std.mem.indexOfScalar(u8, rest, ']') orelse {
+                const end = closingDelimiter(rest[2..], '[', ']') orelse {
                     rest = "";
                     break;
                 };
-                if (std.mem.indexOfScalar(u8, rest[2..end], '[') != null) {
-                    rest = "";
-                    break;
-                }
-                rest = rest[end + 1 ..];
+                rest = rest[end + 3 ..];
                 if (std.mem.startsWith(u8, rest, "(")) {
-                    const target = std.mem.indexOfScalar(u8, rest, ')') orelse {
+                    const target = closingDelimiter(rest[1..], '(', ')') orelse {
                         rest = "";
                         break;
                     };
-                    rest = rest[target + 1 ..];
+                    rest = rest[target + 2 ..];
                 }
             } else {
                 if (rest[1] == '/') {

@@ -237,7 +237,7 @@ func servePDFUnits(w http.ResponseWriter, source string, pages []int) {
 	digest := strings.TrimSuffix(filepath.Base(name), ".pdf")
 	hits := []any{}
 	for _, n := range pages {
-		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"source_url": source, "source_sha256": digest, "page_number": n}}})
+		hits = append(hits, map[string]any{"_id": fmt.Sprint("page:", n), "_source": map[string]any{"text": "", "provenance": map[string]any{"method": "pdf_text", "ocr_attempted": true, "ocr_used": false, "extraction_status": "completed_no_text", "source_url": source, "source_sha256": digest, "page_number": n}}})
 	}
 	json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "hits": map[string]any{"hits": hits}}}})
 }
@@ -359,7 +359,7 @@ func TestPartialPublicationRequiresExactNativeEvidence(t *testing.T) {
 	if err := validatePDFCoverage(raw(), record, true, &pages); err != nil || len(pages) != 1 {
 		t.Fatal(pages, err)
 	}
-	for _, problem := range []string{"", "mismatch", "empty", "wrong_count", "missing_stamp", "missing_use", "generated", "pending", "unexpected", "stale"} {
+	for _, problem := range []string{"", "mismatch", "empty", "wrong_count", "missing_stamp", "missing_use", "generated", "pending", "unexpected", "stale", "completed_visual", "completed_count"} {
 		t.Run(problem, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				used := "false"
@@ -368,7 +368,9 @@ func TestPartialPublicationRequiresExactNativeEvidence(t *testing.T) {
 				}
 				status, method, text, sha := "failed_ocr", "pdf_text", "EFTA00000528", digest
 				switch problem {
-				case "mismatch":
+				case "completed_visual":
+					status, method = "completed", "visual_description"
+				case "completed_count", "mismatch":
 					status = "completed"
 				case "empty":
 					text = ""
@@ -385,11 +387,11 @@ func TestPartialPublicationRequiresExactNativeEvidence(t *testing.T) {
 			}))
 			defer server.Close()
 			failed := pages
-			if problem == "unexpected" {
+			if problem == "unexpected" || strings.HasPrefix(problem, "completed_") {
 				failed = nil
 			}
 			expected := 1
-			if problem == "wrong_count" {
+			if problem == "wrong_count" || problem == "completed_count" {
 				expected = 0
 			}
 			_, err := checkPublishedUnits(t.Context(), server.Client(), server.URL, id, source, 1, corpusProfile{Evidence: pdfPageEvidence}, record.unitsArtifact, nil, expected, true, failed)
@@ -413,6 +415,7 @@ func TestServingCoverageRequiresBothPublishedIndexes(t *testing.T) {
 	good := `{"milestones":{"queryable":{"reached":true}},"incarnation":"a","target_revision":2,"published_revision":2}`
 	for _, tc := range []struct{ key, change, want string }{
 		{"", "", "partial"},
+		{`"queryable":{"reached":true}},"incarnation":"a","target_revision":2`, `"queryable":{"reached":true},"complete":{"reached":true}},"incarnation":"a","target_revision":3`, "unknown"},
 		{`"published_revision":2`, `"published_revision":1`, "unknown"},
 		{`"incarnation":"a"`, `"incarnation":""`, "unknown"},
 	} {

@@ -153,10 +153,11 @@ const StreamReadiness = struct {
     incarnation: []const u8,
     target_revision: u64,
     published_revision: u64,
+    source_complete: bool,
     complete: bool,
 
-    fn sameRevision(self: @This(), other: @This()) bool {
-        return self.target_revision == other.target_revision and self.published_revision == other.published_revision;
+    fn sameObservation(self: @This(), other: @This()) bool {
+        return self.source_complete == other.source_complete and self.target_revision == other.target_revision and self.published_revision == other.published_revision;
     }
 };
 
@@ -202,11 +203,9 @@ fn scanStream(search: anytype, http: *httpx.Client, config: Config, table: Table
     }
     // These observations are not a coverage certificate for remote_snapshot.
     // A moving revision cannot certify complete coverage of that scan's cut.
-    if (before.complete != after.complete or !before.sameRevision(after)) search.stable_coverage = false;
-    if (!before.complete and (after.complete or !before.sameRevision(after))) {
-        try search.reportCoverage(table.alias orelse table.name, stream.artifact.?, false, "observation_changed", after);
-    } else if (before.complete and (!after.complete or !before.sameRevision(after))) {
-        try search.reportCoverage(table.alias orelse table.name, stream.artifact.?, false, if (!after.complete) "source_incomplete" else "observation_changed", after);
+    if (!before.sameObservation(after)) {
+        search.stable_coverage = false;
+        try search.reportCoverage(table.alias orelse table.name, stream.artifact.?, false, if (before.complete and !after.complete) "source_incomplete" else "observation_changed", after);
     } else if (before.complete) {
         // Even an exhaustive no-match must identify the revision at which
         // coverage was observed; a bare boolean has no continuous-update cut.
@@ -584,6 +583,7 @@ fn streamReadiness(search: anytype, http: *httpx.Client, config: Config, table: 
         .incarnation = try search.a.dupe(u8, incarnation),
         .target_revision = @intCast(target),
         .published_revision = @intCast(published),
+        .source_complete = source_complete,
         .complete = source_complete and target == published,
     };
 }
