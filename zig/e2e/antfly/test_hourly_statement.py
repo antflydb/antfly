@@ -465,6 +465,43 @@ def percentile_99_ms(samples):
     raise AssertionError("no completed requests")
 
 
+def admission_wait_counts(lines):
+    """Keep only bounded categories from the local fixture after timing."""
+    counts = Counter()
+    for line in lines:
+        if "data read-index wait failed error=ReadIndexTimeout " in line:
+            counts["read_index_timeout"] += 1
+            position = re.search(r" commit=(\d+) applied=(\d+)", line)
+            if position and int(position[1]) > int(position[2]):
+                counts["apply_behind"] += 1
+            if " raft_lock_busy=true " in line:
+                counts["raft_busy"] += 1
+        if "data raft batch outcome unknown after proposal " in line:
+            counts["uncertain_apply"] += 1
+        if "runtime callback returned untransportable error " in line:
+            counts["callback_error"] += 1
+    return counts
+
+
+def test_hourly_admission_timeout_accounting():
+    prefix = "data read-index wait failed error=ReadIndexTimeout "
+    assert admission_wait_counts(
+        [
+            prefix + "raft_lock_busy=true commit=null applied=null",
+            prefix + "raft_lock_busy=false commit=85 applied=84",
+            prefix + "raft_lock_busy=false commit=91 applied=91",
+            "data raft batch outcome unknown after proposal group_id=42",
+            "runtime callback returned untransportable error method=test",
+        ]
+    ) == {
+        "read_index_timeout": 3,
+        "apply_behind": 1,
+        "raft_busy": 1,
+        "uncertain_apply": 1,
+        "callback_error": 1,
+    }
+
+
 def statement_phase_bins(lines):
     # Pair events by statement and ordinal. A scan uses its own start
     # clock per shard. Ignore truncated captures and abandoned attempts.
@@ -1241,6 +1278,8 @@ def test_hourly_statement_versions(stateful_api, monkeypatch, mode, n, shards, r
         path = getattr(getattr(api, "_server", None), "data_log_path", None)
         if path and path.is_file():
             with path.open(errors="replace") as stream:
+                print(f"hourly internal_waits={dict(admission_wait_counts(stream))}")
+                stream.seek(0)
                 for phase, samples in statement_phase_bins(stream).items():
                     if samples:
                         print(

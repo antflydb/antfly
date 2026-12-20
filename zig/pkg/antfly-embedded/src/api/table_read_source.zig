@@ -125,6 +125,9 @@ pub const JoinReadView = struct {
     /// The statement binding owns this fork until join delivery or rollback.
     join_targets: []RelationalSnapshotTarget = &.{},
     joined_snapshot: ?RelationalStatementSnapshot = null,
+    /// Only pre-evaluation owner admission can invalidate the entire binding.
+    /// A failed cursor, scoring pass or delivery must never set this.
+    admission_topology_changed: bool = false,
     /// Server-owned routing lease; only server adapters interpret this handle.
     routing_session: ?*RoutingSessionHandle = null,
     source: TableReadSource,

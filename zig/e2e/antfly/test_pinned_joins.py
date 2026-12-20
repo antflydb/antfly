@@ -19,7 +19,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 
 import pytest
 import requests
@@ -73,7 +73,18 @@ def test_revoke_during_remote_join(owner_link_fault, request):
     run_join(request.getfixturevalue("replicated_cluster"), False, owner_link_fault)
 
 
-def run_join(cluster, same_table, fault=None):
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the hourly timeline qualification binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["join_delivery"], indirect=True)
+def test_displaced_join_admission(owner_link_fault, request):
+    owner_link_fault.heal()
+    cluster = request.getfixturevalue("replicated_cluster")
+    run_join(cluster, True, admission_fault=owner_link_fault)
+
+
+def run_join(cluster, same_table, fault=None, admission_fault=None):
     assert cluster.host == "127.0.0.1"
     left = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", left)
@@ -201,7 +212,34 @@ def run_join(cluster, same_table, fault=None):
             assert result["status"] == "committed" and result["inserted"] == len(rows)
             assert not result.get("failed") and not result.get("failure"), result
 
-        initial_version, floor = read(1)
+        if admission_fault is None:
+            initial_version, floor = read(1)
+        else:
+            # Admission allocates no lease. Keep the owner's acknowledgement
+            # and reject the first admission before any query work is delivered.
+            original = admission_fault.observe_response
+            admissions = []
+            lock = Lock()
+
+            def displace_once(index, body, response):
+                original(index, body, response)
+                if (
+                    body.get("_fault_path", "").endswith("/retained-read")
+                    and body.get("operation") == "admit"
+                    and response.status_code == 200
+                ):
+                    with lock:
+                        if not admissions:
+                            response.status_code = 503
+                            response._content = b"TopologyChanged"
+                        admissions.append(response.status_code)
+
+            admission_fault.observe_response = displace_once
+            try:
+                initial_version, floor = read(1)
+            finally:
+                admission_fault.observe_response = original
+            assert admissions[:2] == [503, 200], admissions
         assert initial_version == 0
         with ThreadPoolExecutor(max_workers=1) as pool:
             for version in range(1, ROUNDS + 1):

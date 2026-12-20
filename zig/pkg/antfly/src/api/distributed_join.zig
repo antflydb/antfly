@@ -1774,6 +1774,34 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
     join: SupportedJoinRequest,
     foreign_sources: foreign_mod.PostgresSourceMap,
 ) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled })![]u8 {
+    // Retry only a rejected, unexecuted native admission. Each attempt
+    // destroys its planning scope, routing lease and both sets of readers.
+    // A nested request or a peer fence remains bound to its parent.
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        try unbound_ctx.ensureExecutionDeadline();
+        return executeJoinedAttempt(unbound_ctx, job_store, backing, unbound_source, table_name, body, row_filter_json, join, foreign_sources) catch |err| switch (err) {
+            error.JoinAdmissionDisplaced => {
+                if (attempt >= 3 or unbound_ctx.routing_session != null or unbound_source.route_fence != null)
+                    return error.DistributedQueryUnavailable;
+                continue;
+            },
+            else => |other| return other,
+        };
+    }
+}
+
+fn executeJoinedAttempt(
+    unbound_ctx: JoinContext,
+    job_store: *JoinJobStore,
+    backing: std.mem.Allocator,
+    unbound_source: table_reads.TableReadSource,
+    table_name: []const u8,
+    body: []const u8,
+    row_filter_json: ?[]const u8,
+    join: SupportedJoinRequest,
+    foreign_sources: foreign_mod.PostgresSourceMap,
+) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled, JoinAdmissionDisplaced })![]u8 {
     var scope: JoinContext.PlanningScope = .{};
     defer scope.deinit();
     var binding = JoinReadBinding.init(unbound_ctx, backing, unbound_source) catch |err| {
@@ -1842,6 +1870,10 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         else => {
             if (normalizeJoinPolicyError(err)) |policy| return policy;
             const normalized = normalizeDistributedJoinOperationalError(err);
+            if (native) |view| {
+                if (normalized == error.DistributedQueryUnavailable and view.admission_topology_changed and view.joined_snapshot == null)
+                    return error.JoinAdmissionDisplaced;
+            }
             if (native != null) std.log.warn("join statement primary failed err={s}", .{@errorName(err)});
             if (normalized == error.DistributedQueryUnavailable)
                 return error.DistributedQueryUnavailable;
@@ -10255,6 +10287,69 @@ test "distributed join finalizer refuses to replace an admitted split topology" 
     const ctx = JoinContext{ .ptr = &fixture, .vtable = undefined };
     try std.testing.expectError(error.TopologyChanged, JoinReadBinding.init(ctx, alloc, source));
     try std.testing.expectEqual(@as(usize, 1), fixture.released);
+}
+
+test "distributed join retries only rejected admission after releasing the entire binding" {
+    const Fixture = struct {
+        generation: *table_catalog.RoutingGeneration,
+        session: table_catalog.RoutingSession = undefined,
+        view: table_reads.JoinReadView = undefined,
+        acquired: usize = 0,
+        released: usize = 0,
+        calls: usize = 0,
+        displacements: usize,
+        deadline: u64,
+
+        fn source(self: *@This()) table_reads.TableReadSource {
+            return .{ .ptr = self, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .acquire_join_view = acquire } };
+        }
+        fn acquire(ptr: *anyopaque, a: std.mem.Allocator, budget: RouteBudget) !*table_reads.JoinReadView {
+            try budget.check();
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.acquired, self.released);
+            self.acquired += 1;
+            self.generation.retain();
+            self.session = self.generation.session(a, undefined, true);
+            self.view = .{ .source = self.source(), .destroy = destroy, .routing_session = @ptrCast(&self.session) };
+            return &self.view;
+        }
+        fn destroy(view: *table_reads.JoinReadView) void {
+            const self: *@This() = @fieldParentPtr("view", view);
+            std.debug.assert(view.join_targets.len == 0);
+            self.session.deinit();
+            self.released += 1;
+        }
+        fn plain(ptr: *anyopaque, _: std.mem.Allocator, input: table_reads.TableReadSource, _: []const u8, _: []const u8, _: ?[]const u8, deadline: ?u64, _: ?CancellationToken) !query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(self.deadline, deadline.?);
+            try std.testing.expect(input.joined_statement and self.view.join_targets.len == 1);
+            try std.testing.expect(!self.view.admission_topology_changed);
+            self.calls += 1;
+            if (self.calls <= self.displacements) self.view.admission_topology_changed = true;
+            // An identical public error after admission must never retry.
+            return error.DistributedQueryUnavailable;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const generation = try table_catalog.RoutingGeneration.create(alloc, .{ .metadata_group_id = 91, .metadata_incarnation = null, .catalog_revision = 1, .tables = &.{}, .ranges = &.{} }, .{});
+    defer generation.release();
+    const join = SupportedJoinRequest{ .right_table = @constCast("customers"), .left_field = @constCast("id"), .right_field = @constCast("_id"), .join_type = .left };
+    for ([_]usize{ 0, 1, 8 }, [_]usize{ 1, 2, 4 }) |displacements, expected| {
+        var fixture = Fixture{ .generation = generation, .displacements = displacements, .deadline = platform_time.monotonicNs() + 30 * std.time.ns_per_s };
+        var jobs = JoinJobStore.init(alloc, .{});
+        defer jobs.deinit();
+        const ctx = JoinContext{ .ptr = &fixture, .execution_deadline_ns = fixture.deadline, .vtable = &.{
+            .acquire_planning = undefined,
+            .execute_plain_query = Fixture.plain,
+            .execute_query_dispatch = undefined,
+            .build_owned_search_request = undefined,
+            .ensure_foreign_registry = undefined,
+        } };
+        try std.testing.expectError(error.DistributedQueryUnavailable, executeSupportedJoinedPublicTableQueryRequest(ctx, &jobs, alloc, fixture.source(), "orders", "{}", null, join, .{}));
+        try std.testing.expectEqual(expected, fixture.calls);
+        try std.testing.expectEqual(expected, fixture.acquired);
+        try std.testing.expectEqual(expected, fixture.released);
+    }
 }
 
 test "distributed join binding preserves deadline and cancellation scopes" {

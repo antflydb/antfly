@@ -315,10 +315,12 @@ const algebraic_ir = local_query_contract.algebraic_ir;
 // A timed-out request never reaches the completion timer. In a local
 // qualification build, pair monotonic phase boundaries without recording
 // query values, tenant identifiers or document keys.
-const qualify_statement = @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0;
+// Diagnostic builds can exercise automatic migration without overriding
+// table activation. The runtime environment still opts in to phase logs.
+const trace_statement_phases = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
 
 fn statementPhase(clock: anytype, start: u64, phase: []const u8, ordinal: usize) void {
-    if (comptime qualify_statement) {
+    if (comptime trace_statement_phases) {
         if (std.c.getenv("ANTFLY_STATEMENT_PHASES\x00") != null) {
             const now = clock.monotonicNs();
             std.debug.print("statement_phase id={d} phase={s} shard={d} elapsed_ms={d}\n", .{ start, phase, ordinal, (now -| start) / std.time.ns_per_ms });
@@ -332,15 +334,15 @@ const ScanTrace = struct {
     phase: []const u8 = "scan_start",
 
     fn start(clock: anytype) ScanTrace {
-        return if (comptime qualify_statement) .{ .started = clock.monotonicNs() } else .{};
+        return if (comptime trace_statement_phases) .{ .started = clock.monotonicNs() } else .{};
     }
 
     fn enter(self: *ScanTrace, phase: []const u8) void {
-        if (comptime qualify_statement) self.phase = phase;
+        if (comptime trace_statement_phases) self.phase = phase;
     }
 
     fn failed(self: ScanTrace, clock: anytype) void {
-        if (comptime qualify_statement) {
+        if (comptime trace_statement_phases) {
             statementPhase(clock, self.started, self.phase, 0);
         }
     }
@@ -4003,6 +4005,9 @@ pub const ProvisionedTableReadSource = struct {
             // before waiting. A final admission may still use its own exact
             // scan, without mixing partials or reopening after execution.
             candidate.deinit();
+            if (!local) {
+                if (self.join_statement) |binding| binding.reset();
+            }
             prepared.releaseActivity();
             budget.sleepNs(@min(delay, prefer_until - now)) catch |err| {
                 try checkQueryDeadline(req);
@@ -6326,10 +6331,17 @@ pub const ProvisionedTableReadSource = struct {
         var attempt: usize = 0;
         while (attempt < attempt_limit) : (attempt += 1) {
             checkQueryDeadline(req) catch |err| return err;
-            return self.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| switch (err) {
-                error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
-                error.ResidentDbRetryRequired => if (attempt + 1 < attempt_limit) continue else return error.StorageReadTemporarilyUnavailable,
-                else => return err,
+            return self.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| {
+                // The right reader proves admission completed. Never replay
+                // evaluation or delivery against a new routing generation.
+                if (self.join_statement) |binding| {
+                    if (binding.view.joined_snapshot != null) return err;
+                }
+                switch (err) {
+                    error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
+                    error.ResidentDbRetryRequired => if (attempt + 1 < attempt_limit) continue else return error.StorageReadTemporarilyUnavailable,
+                    else => return err,
+                }
             };
         }
         unreachable;
@@ -6462,7 +6474,15 @@ pub const ProvisionedTableReadSource = struct {
         const prepared = if (comptime hosted) &borrowed else span;
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
-        var pins = try coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency);
+        var pins = coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| {
+            // The join owns the catalog outside the primary query. A retry
+            // inside this session would reuse the rejected right-hand cut.
+            if (joining and err == error.TopologyChanged) {
+                coordinator.join_statement.?.view.admission_topology_changed = true;
+                return error.DistributedQueryUnavailable;
+            }
+            return err;
+        };
         statementPhase(origin, start_ns, "pinned", 0);
         defer pins.deinit();
         defer statementPhase(origin, start_ns, "release", 0);
@@ -9478,9 +9498,16 @@ pub const HostedProvisionedTableReadSource = struct {
         var attempt: usize = 0;
         while (attempt < attempt_limit) : (attempt += 1) {
             checkQueryDeadline(req) catch |err| return err;
-            return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| switch (err) {
-                error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
-                else => return err,
+            return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| {
+                // The right reader proves admission completed. Never replay
+                // evaluation or delivery against a new routing generation.
+                if (hosted.join_statement) |binding| {
+                    if (binding.view.joined_snapshot != null) return err;
+                }
+                switch (err) {
+                    error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
+                    else => return err,
+                }
             };
         }
         unreachable;
@@ -12274,7 +12301,7 @@ fn scanPinnedHistograms(alloc: std.mem.Allocator, req: db_mod.types.SearchReques
                     else => return err,
                 }
             }
-            const scan_start = if (comptime qualify_statement) platform_time.monotonicNs() else 0;
+            const scan_start = if (comptime trace_statement_phases) platform_time.monotonicNs() else 0;
             statementPhase(platform_time, scan_start, "scan", i);
             defer statementPhase(platform_time, scan_start, "scanned", i);
             var page = try pin.searchShard(scratch, &.{});
@@ -12374,7 +12401,7 @@ fn executeRankedStatement(alloc: std.mem.Allocator, group_ids: []const u64, req:
     if (group_ids.len == 0) return error.CatalogGenerationChanged;
     try checkQueryDeadline(req);
     const readers = try ranked.orderedReaders(group_ids);
-    const trace_start = if (comptime qualify_statement) platform_time.monotonicNs() else 0;
+    const trace_start = if (comptime trace_statement_phases) platform_time.monotonicNs() else 0;
     statementPhase(platform_time, trace_start, "reduce", 0);
     defer statementPhase(platform_time, trace_start, "reduced", 0);
     const temporal = try temporalReduction(alloc, req);
