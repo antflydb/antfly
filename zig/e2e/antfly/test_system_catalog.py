@@ -3923,11 +3923,16 @@ def _assert_session_binding(api, reopen, *, cluster=None, first_use=False):
     if cluster is not None:
 
         def visible(name, marker):
-            response = api.s.get(
-                api.url + f"/tables/{name}/documents/marker",
-                params={"consistency": "read_index"},
-                timeout=5,
-            )
+            # A cold voter may not have a read proof within this attempt.
+            # Retry only the GET within the existing shared 40-second budget.
+            try:
+                response = api.s.get(
+                    api.url + f"/tables/{name}/documents/marker",
+                    params={"consistency": "read_index"},
+                    timeout=5,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return False
             if response.status_code in (404, 503):
                 return False
             response.raise_for_status()
