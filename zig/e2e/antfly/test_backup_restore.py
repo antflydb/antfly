@@ -4190,7 +4190,8 @@ def _exercise_graph_cold_restart(cluster):
     ],
 )
 @e2e_resource("antfly_process")
-def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend):
+@pytest.mark.parametrize("admission", ["resident", "backfill", "immediate"])
+def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend, admission):
     from encrypted_volumes import encrypted_image
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
@@ -4207,12 +4208,13 @@ def test_encrypted_vector_indexes_cold_restart(monkeypatch, backend):
         )
         try:
             with requests.Session() as session:
-                _exercise_encrypted_vectors(cluster, session)
+                _exercise_encrypted_vectors(cluster, session, admission)
         finally:
             cluster.stop()
 
 
-def _exercise_encrypted_vectors(cluster, session):
+def _exercise_encrypted_vectors(cluster, session, admission):
+    preexisting = admission == "backfill"
     table = f"vectors_{time.time_ns()}"
     keys = [secrets.token_hex(24) for _ in range(2)]
     dense = [(1 + secrets.randbelow(1023)) / 1024 for _ in range(16)]
@@ -4226,6 +4228,11 @@ def _exercise_encrypted_vectors(cluster, session):
     assert topology is not None, cluster.debug_logs()
     (group,) = topology[1]
 
+    # Cross both the 64-artifact and 256-key scan boundaries. Remove one
+    # backfilled row after the first cold reopen, leaving the top hits intact.
+    extras = [secrets.token_hex(24) for _ in range(65)] if preexisting else []
+    expected = len(keys) + len(extras)
+
     def write(order):
         docs = {
             order[0]: {
@@ -4237,10 +4244,21 @@ def _exercise_encrypted_vectors(cluster, session):
                 "_embeddings": {"dense": opposite, "terms": {"11": 2.0}},
             },
         }
+        if order == keys:
+            for i, key in enumerate(extras):
+                docs[key] = {
+                    "title": f"background {i}",
+                    "_embeddings": {
+                        "dense": [*opposite[:-1], (i + 1) / 1024],
+                        "terms": {str(100 + i): 1.0},
+                    },
+                }
         batch = _batch_cluster_docs_when_writable(
             cluster, session, table, inserts=docs, sync_level="full_index"
         )
-        assert batch is not None and batch["inserted"] == 2, cluster.debug_logs()
+        assert batch is not None and batch["inserted"] == len(docs), (
+            cluster.debug_logs()
+        )
 
     def create_index(name, settings):
         assert_created_index(
@@ -4270,9 +4288,20 @@ def _exercise_encrypted_vectors(cluster, session):
         if response.status_code in (404, 409, 503):
             return None
         last_status[api, name] = _check_response(response)
-        return ready_index_status(
+        status = ready_index_status(
             last_status[api, name], until="complete", require_query_fresh=True
         )
+        if status and admission != "resident":
+            coverage = status["source_coverage"]
+            if (
+                not coverage["complete"]
+                or coverage["total"] != expected
+                or coverage["covered"] != expected
+                or coverage["pending"] != 0
+                or status["coverage"]["produced"] != expected
+            ):
+                return None
+        return status
 
     def wait_complete(name):
         for api in cluster.data_api_urls:
@@ -4281,38 +4310,48 @@ def _exercise_encrypted_vectors(cluster, session):
                     f"index {name} not published at {api} {last_status.get((api, name))}\n{cluster.debug_logs()}"
                 )
 
-    # Exercise Raft steady-state writes and QuePaxa repair from committed
-    # rows that predate admission of the dense index.
-    create_index("terms", {"sparse": True})
-    wait_complete("terms")
-    if cluster.backend == "raft":
+    if admission == "immediate":
+        # Write after catalog acceptance, without waiting for local activation.
         create_index("dense", {"dimension": len(dense)})
-        wait_complete("dense")
-    # Cluster readiness is routed. Require each local catalog to install
-    # its empty generation before exercising steady-state writes.
-    for node in cluster.data_node_ids:
-        primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
-        assert wait_until(
-            lambda: (
-                (primary / "indexes/terms/wal.protection").is_file()
-                and (
-                    cluster.backend != "raft"
-                    or any(primary.rglob("posting-segments/CURRENT"))
-                )
-            ),
-            timeout_s=45,
-            interval_s=0.25,
-        ), (node, cluster.debug_logs())
+        create_index("terms", {"sparse": True})
+    elif admission == "resident":
+        create_index("terms", {"sparse": True})
+        wait_complete("terms")
+        if cluster.backend == "raft":
+            create_index("dense", {"dimension": len(dense)})
+            wait_complete("dense")
+        # Cluster readiness is routed. Require each local catalog to install
+        # its empty generation before exercising steady-state writes.
+        for node in cluster.data_node_ids:
+            primary = cluster.root / f"data-{node}-replicas/group-{group}/table-db"
+            assert wait_until(
+                lambda: (
+                    (primary / "indexes/terms/wal.protection").is_file()
+                    and (
+                        cluster.backend != "raft"
+                        or any(primary.rglob("posting-segments/CURRENT"))
+                    )
+                ),
+                timeout_s=45,
+                interval_s=0.25,
+            ), (node, cluster.debug_logs())
     write(keys)
     _assert_group_local_rows(
         cluster, topology, {keys[0]: {"title": "alpha"}, keys[1]: {"title": "beta"}}
     )
-    if cluster.backend == "quepaxa":
+    if preexisting or (admission == "resident" and cluster.backend == "quepaxa"):
         create_index("dense", {"dimension": len(dense)})
+    if preexisting:
+        create_index("terms", {"sparse": True})
     wait_complete("dense")
     wait_complete("terms")
 
     def check(order):
+        if admission != "resident":
+            # Replaying a repair or an overwrite must not double-count
+            # the same source or lose its marker at a cold reopen.
+            wait_complete("dense")
+            wait_complete("terms")
         _assert_group_local_rows(
             cluster,
             topology,
@@ -4357,6 +4396,15 @@ def _exercise_encrypted_vectors(cluster, session):
     stores = None
     for order in (keys, keys[::-1]):
         if stores is not None:
+            if extras:
+                _batch_cluster_docs_when_writable(
+                    cluster,
+                    session,
+                    table,
+                    deletes=(extras[0],),
+                    sync_level="full_index",
+                )
+                expected -= 1
             write(order)
         check(order)
         # Routed search can succeed before another voter's local index is ready.

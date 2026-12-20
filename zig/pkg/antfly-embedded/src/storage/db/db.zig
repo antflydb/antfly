@@ -24523,6 +24523,8 @@ pub const DB = struct {
             effective_options.yield_check != null;
         var repair_issue_counter: AtomicU64 = .init(0);
         defer yield_progress.unresolved_artifacts = repair_issue_counter.load(.monotonic);
+        if (durable_repair_id != null and !resume_building and !resume_candidate and !source_projection.relational)
+            try self.reconcileAuthoredVectorCoverage(alloc, cfg, effective_options);
         var shadow_ctx = AsyncContext{
             .alloc = alloc,
             .io = self.backend_runtime.io(),
@@ -42466,6 +42468,93 @@ pub const DB = struct {
             self.core.identity_namespace,
         )) orelse return error.InvalidDocIdentity;
         return empty.visibility_summary;
+    }
+
+    /// Existing external artifacts can predate this coverage generation.
+    /// Reconcile positive outcomes in small live cuts. A shadow snapshot is
+    /// insufficient here: a delete may already have removed its marker.
+    fn reconcileAuthoredVectorCoverage(self: *DB, alloc: Allocator, cfg: types.IndexConfig, options: types.ArtifactRepairRunOptions) !void {
+        if (!try self.core.index_manager.isReplicaAuthoredVector(cfg)) return;
+        const generation = internal_keys.derivedCoverageGenerationForConfig(cfg.coverage_generation, cfg.config_json);
+        const dims = if (cfg.kind == .dense_vector) try index_manager_mod.denseConfigDimensions(alloc, cfg) else null;
+        const Page = struct {
+            arena: Allocator,
+            name: []const u8,
+            keys: std.ArrayList([]const u8) = .empty,
+            scanned: usize = 0,
+            next: ?[]const u8 = null,
+
+            fn visit(ptr: ?*anyopaque, key: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
+                const page: *@This() = @ptrCast(@alignCast(ptr.?));
+                if (internal_keys.isEmbeddingArtifactKey(key) and internal_keys.matchesEmbeddingArtifactName(key, page.name))
+                    try page.keys.append(page.arena, try page.arena.dupe(u8, key));
+                page.scanned += 1;
+                if (page.scanned < 256 and page.keys.items.len < 64) return .@"continue";
+                page.next = try page.arena.dupe(u8, key);
+                return .stop;
+            }
+        };
+        var lower = try self.core.documentRangeLowerAlloc("");
+        defer self.core.alloc.free(lower);
+        var exclusive = false;
+        while (true) {
+            try checkArtifactRepairCancelled(options);
+            try checkArtifactRepairActivationOwner(options);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var page = Page{ .arena = a, .name = cfg.name };
+            // Discover keys outside apply. Re-read both the primary and the
+            // artifact under apply before recording a generation outcome.
+            try self.core.store.scanWithContext(lower, "", .{ .keys_only = true, .lower_exclusive = exclusive }, &page, Page.visit);
+            if (page.keys.items.len != 0) {
+                try self.lockApplyForPortableRuntime();
+                defer self.core.unlockApply();
+                const manager = self.core.index_manager;
+                if (manager.coverageGenerationForIndex(cfg.name) != generation) return error.RepairSourceChanged;
+                var outcomes: std.ArrayList(DerivedCoverageDocOutcome) = .empty;
+                {
+                    var probe = try self.core.store.beginProbeTxnWithBlockCacheAdmission(.transient);
+                    defer probe.abort();
+                    // Ordered coverage is exclusively owned by publication.
+                    if (try @import("artifact_publication.zig").authority(&probe) != null) return;
+                    for (page.keys.items) |key| {
+                        const identity = (try internal_keys.parseEmbeddingArtifactKeyAlloc(a, key)) orelse continue;
+                        if (!std.mem.eql(u8, identity.artifact_name, cfg.name) or internal_keys.isInternalUserKey(identity.doc_key) or
+                            !manager.byte_range.contains(identity.doc_key)) continue;
+                        _ = probe.get(try internal_keys.documentKeyAlloc(a, identity.doc_key)) catch |err| switch (err) {
+                            error.NotFound => continue,
+                            else => return err,
+                        };
+                        const raw = probe.get(key) catch |err| switch (err) {
+                            error.NotFound => continue,
+                            else => return err,
+                        };
+                        if (dims) |expected| {
+                            const actual = enrichment_artifact_codec.decodeDenseEmbeddingDims(raw) catch |err| {
+                                if (isRecoverableEmbeddingArtifactError(err)) continue;
+                                return err;
+                            };
+                            if (expected != actual) continue;
+                        } else {
+                            var vector = enrichment_artifact_codec.decodeSparseEmbeddingAlloc(alloc, raw) catch |err| {
+                                if (isRecoverableEmbeddingArtifactError(err)) continue;
+                                return err;
+                            };
+                            defer vector.deinit(alloc);
+                            if (vector.indices.len == 0) continue;
+                        }
+                        try outcomes.append(a, .{ .doc_key = identity.doc_key, .outcome = .produced });
+                    }
+                }
+                try setDerivedCoverageOutcomes(alloc, self.core.store, manager, cfg.name, outcomes.items);
+            }
+            const next = page.next orelse break;
+            const owned = try self.core.alloc.dupe(u8, next);
+            self.core.alloc.free(lower);
+            lower = owned;
+            exclusive = true;
+        }
     }
 
     fn externalCoverageHasStoredArtifacts(self: *DB, cfg: types.IndexConfig) !bool {
@@ -191316,6 +191405,13 @@ test "replica local authored vector repair on an encrypted follower requires own
         } else return error.ReplicaVectorRepairDidNotConverge;
         try db.runUntilIdle();
         if (!sparse) try std.testing.expectEqual(@as(?u64, 1), try DB.loadDenseArtifactTargetCounter(a, db.core.store, cfg.name));
+        {
+            const stats = try db.stats(a);
+            defer types.freeDBStats(a, stats);
+            try std.testing.expectEqual(@as(u64, 2), stats.source_doc_count);
+            try std.testing.expectEqual(@as(u64, 1), stats.indexes[0].coverage_produced_count);
+            try std.testing.expectEqual(@as(u64, 0), stats.indexes[0].coverage_skipped_count);
+        }
         var result = try db.search(a, .{
             .index_name = cfg.name,
             .query = if (sparse) .{ .sparse_knn = .{ .indices = &.{7}, .values = &.{1}, .k = 2 } } else .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 2 } },

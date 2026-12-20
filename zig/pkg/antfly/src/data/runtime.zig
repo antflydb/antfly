@@ -9053,7 +9053,28 @@ pub const GroupLeadershipSource = struct {
     }
 };
 
+// Followers may project committed data into local indexes. They never
+// acquire the leader's authority to perform producer work. Fence a slice
+// to the same stable term, leader, and voter set through activation.
+const RaftFollowerRepair = struct {
+    source: GroupMembershipSource,
+    snapshot: GroupMembership,
+
+    fn eligible(m: GroupMembership) bool {
+        return m.voter_set_known and m.local_voter and !m.joint_consensus and
+            m.leadership_known and !m.local_leader and m.follower_leader_id != 0 and m.raft_term != 0;
+    }
+
+    fn current(self: @This(), group_id: u64) bool {
+        const m = self.source.membership(group_id);
+        return eligible(m) and m.raft_term == self.snapshot.raft_term and
+            m.follower_leader_id == self.snapshot.follower_leader_id and
+            std.meta.eql(m.voter_set_fingerprint, self.snapshot.voter_set_fingerprint);
+    }
+};
+
 const IndexRepairOwnershipFence = struct {
+    follower: ?RaftFollowerRepair = null,
     leadership_source: ?GroupLeadershipSource,
     replica_host: ?*@import("quepaxa_shards.zig").Host = null,
     write_source: *antfly.public_api.table_writes.ProvisionedTableWriteSource,
@@ -9076,10 +9097,9 @@ const IndexRepairOwnershipFence = struct {
         if (self.write_source.visibleRootGenerationForRepair(self.group_id) != self.root_generation) return false;
         if (self.currentOwnerEpoch() != self.owner_epoch) return false;
         if (self.replica_host != null) return self.owner_epoch != 0;
+        if (self.follower) |follower| return follower.current(self.group_id);
         const source = self.leadership_source orelse return true;
-        // Activation is intentionally stricter than discovery. Snapshot
-        // placement can admit inspection while leadership is converging, but
-        // a replacement pointer may only be published by the live leader.
+        // Unrestricted repairs still require live leadership.
         return source.isLocalLeader(self.group_id);
     }
 };
@@ -9131,6 +9151,7 @@ const IndexRepairYieldFence = struct {
 };
 
 pub const GroupMembership = struct {
+    follower_leader_id: u64 = 0,
     local_leader: bool = false,
     leadership_known: bool = false,
     local_voter: bool = false,
@@ -9173,6 +9194,7 @@ pub const GroupMembershipSource = struct {
                             .local_leader = raft_status.soft.role == .leader and
                                 raft_status.soft.leader_id == raft_status.id,
                             .leadership_known = true,
+                            .follower_leader_id = if (raft_status.soft.role == .follower) raft_status.soft.leader_id orelse 0 else 0,
                             .local_voter = local_voter,
                             .voter_count = @intCast(raft_status.conf_state.voters.len),
                             .voter_set_known = true,
@@ -9206,6 +9228,7 @@ pub const GroupMembershipSource = struct {
                             .local_leader = raft_status.soft.role == .leader and
                                 raft_status.soft.leader_id == raft_status.id,
                             .leadership_known = true,
+                            .follower_leader_id = if (raft_status.soft.role == .follower) raft_status.soft.leader_id orelse 0 else 0,
                             .local_voter = local_voter,
                             .voter_count = @intCast(raft_status.conf_state.voters.len),
                             .voter_set_known = true,
@@ -10198,6 +10221,9 @@ pub const DataServer = struct {
         if (leadership.isLocalLeader(group_id)) return .attempt;
         const membership = if (membership_source) |source| source.membership(group_id) else return .retry_unknown;
         if (!membership.voter_set_known) return .retry_unknown;
+        // Only the linked owner scopes configuration as well as repair
+        // to replica-local operations. Legacy opens can start producers.
+        if (linked_storage and RaftFollowerRepair.eligible(membership)) return .attempt;
         return if (membership.local_voter) .retry_unknown else .skip_nonlocal;
     }
 
@@ -40597,8 +40623,7 @@ pub const DataServer = struct {
                         .unavailable => break :inspect false,
                         .raft => {},
                     };
-                    const source = self.group_leadership_source orelse break :inspect true;
-                    break :inspect source.isLocalLeader(group_id);
+                    break :inspect queuedRepairLiveOwnershipDisposition(self.group_leadership_source, self.group_membership_source, group_id) == .attempt;
                 };
                 if (!may_inspect) {
                     if (!fallback_prefix_blocked) fallback_consumed_prefix = distance + 1;
@@ -40673,7 +40698,27 @@ pub const DataServer = struct {
                 .absent, .pending => {},
             };
 
+            // Re-evaluate after queue selection. A candidate discovered as
+            // leader may now only have permission for replica-local work.
+            var follower: ?RaftFollowerRepair = null;
+            if (replica_host == null) {
+                if (self.group_leadership_source) |source| {
+                    if (!source.isLocalLeader(group_id)) {
+                        const memberships = self.group_membership_source orelse {
+                            found_pending = true;
+                            continue;
+                        };
+                        const snapshot = memberships.membership(group_id);
+                        if (!linked_storage or !RaftFollowerRepair.eligible(snapshot)) {
+                            found_pending = true;
+                            continue;
+                        }
+                        follower = .{ .source = memberships, .snapshot = snapshot };
+                    }
+                }
+            }
             var ownership_fence = IndexRepairOwnershipFence{
+                .follower = follower,
                 .leadership_source = self.group_leadership_source,
                 .replica_host = replica_host,
                 .write_source = self.liveRuntimeWriteSource(),
@@ -40690,7 +40735,9 @@ pub const DataServer = struct {
                 .deadline_ns = self.backgroundMonotonicNs() +| provisioned_index_repair_build_slice_ns,
             };
             ownership_fence.owner_epoch = ownership_fence.currentOwnerEpoch();
-            if (replica_host != null and ownership_fence.owner_epoch == 0) {
+            if ((replica_host != null and ownership_fence.owner_epoch == 0) or
+                (follower != null and follower.?.snapshot.raft_term != ownership_fence.owner_epoch))
+            {
                 found_pending = true;
                 continue;
             }
@@ -40718,7 +40765,7 @@ pub const DataServer = struct {
                     .estimated_candidate_bytes = candidate.estimated_bytes,
                     .capacity_domain_id = registration.store_id,
                     .owner_epoch = ownership_fence.owner_epoch,
-                    .replica_local_only = replica_host != null,
+                    .replica_local_only = replica_host != null or follower != null,
                     .max_activation_gap_sequences = self.provisioned_index_repair_max_activation_gap_sequences,
                     .max_convergence_rounds = self.provisioned_index_repair_max_convergence_rounds,
                     .max_activation_pause_ms = self.provisioned_index_repair_max_activation_pause_ms,
@@ -58288,6 +58335,32 @@ fn consumerTests() type {
                 DataServer.StartupCatchUpGroupDisposition.retry_unknown,
                 DataServer.queuedRepairLiveOwnershipDisposition(ownership.leadership(), ownership.memberships(), 7),
             );
+            ownership.membership.leadership_known = true;
+            ownership.membership.raft_term = 3;
+            ownership.membership.follower_leader_id = 9;
+            try std.testing.expectEqual(
+                if (linked_storage) DataServer.StartupCatchUpGroupDisposition.attempt else DataServer.StartupCatchUpGroupDisposition.retry_unknown,
+                DataServer.queuedRepairLiveOwnershipDisposition(ownership.leadership(), ownership.memberships(), 7),
+            );
+            const follower = RaftFollowerRepair{ .source = ownership.memberships(), .snapshot = ownership.membership };
+            try std.testing.expect(follower.current(7));
+            ownership.membership.raft_membership_index += 1;
+            try std.testing.expect(follower.current(7));
+            ownership.membership.raft_term += 1;
+            try std.testing.expect(!follower.current(7));
+            ownership.membership = follower.snapshot;
+            ownership.membership.voter_set_fingerprint[0] ^= 1;
+            try std.testing.expect(!follower.current(7));
+            ownership.membership = follower.snapshot;
+            ownership.membership.follower_leader_id = 0;
+            try std.testing.expect(!follower.current(7));
+            ownership.membership = follower.snapshot;
+            ownership.membership.joint_consensus = true;
+            try std.testing.expect(!follower.current(7));
+            ownership.membership = follower.snapshot;
+            ownership.membership.local_leader = true;
+            try std.testing.expect(!follower.current(7));
+            ownership.membership = follower.snapshot;
             ownership.membership.local_voter = false;
             try std.testing.expectEqual(
                 DataServer.StartupCatchUpGroupDisposition.skip_nonlocal,

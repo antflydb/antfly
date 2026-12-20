@@ -11101,13 +11101,29 @@ write reverses the expected ranking. With the processes stopped, the
 posting controls, segments and committed WAL extents, plus sparse runs
 and WALs. Routed searches alone cannot prove local index readiness.
 
-The fixture waits for local sparse storage on every voter before writing.
-Raft also installs dense storage first. QuePaxa adds the dense index after
-the write. Other orderings remain open. In separate trials, Raft could
-stall during dense publication or lack sparse files on one voter when
-writes preceded local admission. QuePaxa returned the expected results
-when both indexes were added after the write, but reported incomplete
-sparse publication and two pending source outcomes.
+On Raft, a follower may advance replica-local repairs while its term,
+leader, voter set and visible storage root remain stable. Joint consensus
+or unknown leadership blocks follower activation. The same ownership
+fence is checked again before publication. [Raft repair scheduler](pkg/antfly/src/data/runtime.zig)
+
+For a new external vector generation, repair discovers previously committed
+artifacts in pages of up to 256 keys or 64 matching artifacts. Under the
+apply lock it checks the live generation, row and artifact before recording
+a produced outcome. Repeating a page is idempotent. The pass starts over
+if interrupted before the shadow build. It adds a key scan to initial
+repair. Ordered coverage stays with the ordered publisher. Neither a
+missing vector nor a count of physical postings proves a source outcome.
+
+Stripped macOS Debug CLI `8965585072be` passed the previously failing
+backfill ordering on encrypted APFS with Raft and QuePaxa. Both indexes
+were created after 67 rows had reached the three voters. Each API reported
+67 produced outcomes for each index, then 66 after one deletion and two
+overwrites. The tests checked the exact counts across two cold restarts
+and authenticated the stopped replicas' index files. The existing cases
+with sparse storage installed before writes also passed. A third case
+submitted the write immediately after both catalog requests succeeded
+without waiting for local index files. Both backends passed. This case
+allows an admission race but does not force a particular interleaving.
 
 The `graph` enrollment also protects separate
 forward and reverse adjacency stores. Each derives its key from the
