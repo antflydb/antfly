@@ -6407,8 +6407,6 @@ pub const ApiHttpServer = struct {
         };
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
         try self.maybeCleanupExpiredSessions();
-        if (self.sql_command_upkeep_closing.load(.acquire)) return;
-        try self.maybeRenewOwnedSessionLeases();
     }
     const PublicationCaptureWorker = @import("logical_replication_capture_worker.zig");
 
@@ -6719,6 +6717,9 @@ pub const ApiHttpServer = struct {
 
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        // Renewal must not queue behind catalog recovery and cleanup scans.
+        // A deferred recovery step must not consume a live session's tenure.
+        if (self.cfg.subscription_work == null) try self.maybeRenewOwnedSessionLeases();
         if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
             error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
             else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
@@ -8486,13 +8487,11 @@ pub const ApiHttpServer = struct {
 
     const SessionMaintenanceWork = struct {
         server: *ApiHttpServer,
-        locks_only: bool = false,
+        pending_locks: bool = false,
 
         fn run(ptr: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.server.sql_command_upkeep_closing.load(.acquire)) return;
-            if (self.locks_only) return self.server.runSqlLockMaintenanceOnce();
-            try self.server.runSessionMaintenanceOnce();
+            try self.server.runScheduledSessionMaintenance(self.pending_locks);
         }
 
         pub fn deinit(ptr: *anyopaque) void {
@@ -8501,6 +8500,18 @@ pub const ApiHttpServer = struct {
             self.server.alloc.destroy(self);
         }
     };
+
+    fn runScheduledSessionMaintenance(self: *ApiHttpServer, pending_locks: bool) !void {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
+        // Charge the full pass only when the worker actually runs. A busy
+        // worker or rejected submission must leave renewal due.
+        const now_ns = self.apiMonotonicNs() +| 1;
+        const previous = self.last_full_session_maintenance_schedule_ns.load(.acquire);
+        if (pending_locks and previous != 0 and now_ns -| previous < std.time.ns_per_s)
+            return self.runSqlLockMaintenanceOnce();
+        self.last_full_session_maintenance_schedule_ns.store(now_ns, .release);
+        try self.runSessionMaintenanceOnce();
+    }
 
     pub fn scheduleSessionMaintenance(self: *ApiHttpServer) !void {
         if (self.sql_command_upkeep_closing.load(.acquire)) return;
@@ -8519,17 +8530,17 @@ pub const ApiHttpServer = struct {
         // Upkeep admission failures must not suppress independent transaction
         // recovery. Scoped requests still require successful upkeep admission.
         self.maybeStartSqlCommandUpkeep();
-        const previous_full = self.last_full_session_maintenance_schedule_ns.load(.acquire);
-        const locks_only = pending_locks and previous_full != 0 and now_ns -| previous_full < std.time.ns_per_s;
-        if (!locks_only) self.last_full_session_maintenance_schedule_ns.store(now_ns, .release);
-        const runtime = self.cfg.backend_runtime orelse return if (locks_only) self.runSqlLockMaintenanceOnce() else self.runSessionMaintenanceOnce();
-        if (runtime.threaded_jobs == null or self.session_maintenance_owner_id == 0) return if (locks_only) self.runSqlLockMaintenanceOnce() else self.runSessionMaintenanceOnce();
         if (self.session_maintenance_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+        if (self.cfg.backend_runtime == null or self.cfg.backend_runtime.?.threaded_jobs == null or self.session_maintenance_owner_id == 0) {
+            defer self.session_maintenance_in_flight.store(false, .release);
+            return self.runScheduledSessionMaintenance(pending_locks);
+        }
+        const runtime = self.cfg.backend_runtime.?;
         const work = self.alloc.create(SessionMaintenanceWork) catch |err| {
             self.session_maintenance_in_flight.store(false, .release);
             return err;
         };
-        work.* = .{ .server = self, .locks_only = locks_only };
+        work.* = .{ .server = self, .pending_locks = pending_locks };
         runtime.durable_jobs.submit(.{
             .owner_id = self.session_maintenance_owner_id,
             .class = .cleanup,
@@ -50970,7 +50981,7 @@ test "api http server retries stable terminal commits without replaying writes" 
         fail_first_acknowledgement: bool = true,
 
         fn source(self: *@This()) table_writes.TableWriteSource {
-            return .{ .ptr = self, .vtable = &.{
+            return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{
                 .batch = batch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -50990,6 +51001,7 @@ test "api http server retries stable terminal commits without replaying writes" 
             sync_level: db_mod.types.SyncLevel,
         ) anyerror!?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(.ordinary, try @import("antfly_local_sources").api_distributed_txn_contract.transactionProducer(tables));
             self.commit_calls += 1;
             try std.testing.expectEqual(@as(usize, 1), tables.len);
             try std.testing.expectEqual(
@@ -51081,19 +51093,19 @@ test "api http server retries stable terminal commits without replaying writes" 
     defer abort.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 409), abort.status);
 
-    // Fail only the durable read under commit execution. Earlier routing and
-    // authorization reads must succeed so both handlers reach that inspection.
+    // Terminal commit retries inspect a single read snapshot before taking
+    // the execution lock. Abort inspects the receipt under that lock. Measure
+    // each successful inspection so routing and authorization still succeed
+    // when the final durable read fails.
     const Fault = struct {
-        registry: *transactions_api.SessionRegistry,
-        id: db_mod.types.TxnId,
         native: *backend_erased.Store,
+        reads: usize = 0,
+        fail_at: ?usize = null,
         failures: usize = 0,
         fn read(_: std.mem.Allocator, ptr: *anyopaque) !backend_erased.ReadTxn {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.registry.tryAcquireCommitExecution(self.id)) |lease| {
-                lease.release();
-                return self.native.beginRead();
-            }
+            self.reads += 1;
+            if (self.reads != self.fail_at) return self.native.beginRead();
             self.failures += 1;
             return error.StorageReadTemporarilyUnavailable;
         }
@@ -51105,7 +51117,7 @@ test "api http server retries stable terminal commits without replaying writes" 
     var backing = transactions_api.DurableSessionStore.initRuntime(alloc, &native);
     const id = try distributed_txn.parseTxnIdHex(parsed_begin.value.transaction_id);
     try backing.saveForTest(server.txn_sessions.sessions.get(id).?, null);
-    var fault = Fault{ .registry = &server.txn_sessions, .id = id, .native = &native };
+    var fault = Fault{ .native = &native };
     var callbacks = native.vtable.*;
     callbacks.begin_read = Fault.read;
     var failing: backend_erased.Store = .{ .allocator = alloc, .ptr = &fault, .vtable = &callbacks };
@@ -51118,11 +51130,20 @@ test "api http server retries stable terminal commits without replaying writes" 
         server.txn_sessions.durable_scope = scope;
         server.txn_sessions.durable = previous;
     }
-    for ([_][]const u8{ commit_uri, abort_uri }) |uri| {
-        var response = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = "" });
+    for ([_][]const u8{ commit_uri, abort_uri }, [_][]const u8{ body, "" }, [_]u16{ 200, 409 }) |uri, request_body, expected| {
+        fault.reads = 0;
+        fault.fail_at = null;
+        var baseline = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = request_body });
+        defer baseline.deinit(alloc);
+        try std.testing.expectEqual(expected, baseline.status);
+        try std.testing.expect(fault.reads > 0);
+        fault.fail_at = fault.reads;
+        fault.reads = 0;
+        var response = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = uri, .content_type = "application/json", .body = request_body });
         defer response.deinit(alloc);
         try std.testing.expectEqual(@as(u16, 503), response.status);
     }
+    try std.testing.expectEqual(@as(usize, 2), writes.commit_calls);
     try std.testing.expectEqual(@as(usize, 2), fault.failures);
 }
 
@@ -51157,7 +51178,7 @@ test "api session maintenance recovers crash window after durable 2pc commit" {
         acknowledge_calls: usize = 0,
 
         fn source(self: *@This()) table_writes.TableWriteSource {
-            return .{ .ptr = self, .vtable = &.{
+            return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{
                 .batch = batch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -51171,10 +51192,11 @@ test "api session maintenance recovers crash window after durable 2pc commit" {
             _: std.mem.Allocator,
             _: db_mod.types.TxnId,
             _: u64,
-            _: []const distributed_txn.TableCommitRequest,
+            tables: []const distributed_txn.TableCommitRequest,
             _: db_mod.types.SyncLevel,
         ) anyerror!?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(.ordinary, try @import("antfly_local_sources").api_distributed_txn_contract.transactionProducer(tables));
             self.commit_calls += 1;
             if (self.commit_calls == 1) self.durable.?.fail_writes_for_test = true;
             return .{ .committed = .{
@@ -51271,7 +51293,7 @@ test "api session maintenance skips live commit execution and acknowledgement" {
         acknowledge_calls: usize = 0,
 
         fn source(self: *@This()) table_writes.TableWriteSource {
-            return .{ .ptr = self, .vtable = &.{
+            return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{
                 .batch = batch,
                 .commit_transaction_with_id = commitTransactionWithId,
                 .acknowledge_transaction_commit = acknowledgeTransactionCommit,
@@ -51285,10 +51307,11 @@ test "api session maintenance skips live commit execution and acknowledgement" {
             _: std.mem.Allocator,
             _: db_mod.types.TxnId,
             _: u64,
-            _: []const distributed_txn.TableCommitRequest,
+            tables: []const distributed_txn.TableCommitRequest,
             _: db_mod.types.SyncLevel,
         ) anyerror!?distributed_txn.CommitOutcome {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(.ordinary, try @import("antfly_local_sources").api_distributed_txn_contract.transactionProducer(tables));
             self.commit_calls += 1;
             // Force maintenance into the interval after the recovery index is
             // durable but before the foreground coordinator has completed.
@@ -51587,8 +51610,14 @@ test "api session maintenance schedules on the shared executor clock" {
     try std.testing.expectEqual(@as(u64, 100 * std.time.ns_per_ms + 1), server.last_session_maintenance_schedule_ns.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
     try clock.advance(std.time.ns_per_s);
+    server.sql_lock_work_pending.store(true, .release);
+    server.session_maintenance_in_flight.store(true, .release);
     try server.scheduleSessionMaintenance();
-    try std.testing.expectEqual(@as(u64, 1100 * std.time.ns_per_ms + 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
+    server.session_maintenance_in_flight.store(false, .release);
+    try clock.advance(100 * std.time.ns_per_ms);
+    try server.scheduleSessionMaintenance();
+    try std.testing.expectEqual(@as(u64, 1200 * std.time.ns_per_ms + 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
 }
 
 test "api http server keeps session maintenance off public request paths" {

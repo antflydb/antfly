@@ -1222,8 +1222,10 @@ pub const TableWriteSource = struct {
         first_attempt: bool,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
-        if (first_attempt) if (self.vtable.commit_transaction_with_fresh_id) |call|
-            return BoundaryAbi.call("commit_transaction_with_fresh_id", self.boundary_dispatch, call, .{ self.ptr, alloc, txn_id, begin_timestamp, tables, sync_level, cancellation });
+        if (first_attempt) if (self.vtable.commit_transaction_with_fresh_id) |call| {
+            const producer = try self.transactionProducer(tables);
+            return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_fresh_id", self.boundary_dispatch, call, .{ self.ptr, alloc, txn_id, begin_timestamp, tables, sync_level, cancellation }));
+        };
         return self.commitTransactionWithIdAndCancellation(alloc, txn_id, begin_timestamp, tables, sync_level, cancellation);
     }
 
