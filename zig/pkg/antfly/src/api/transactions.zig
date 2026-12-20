@@ -5391,8 +5391,30 @@ pub const SessionRegistry = struct {
             };
         }
 
-        fn openReadScope(self: *@This(), alloc: std.mem.Allocator) !backend_erased.ReadScope {
-            return self.txn.openReadScope(alloc);
+        const Scope = struct {
+            read: *AdmissionRead,
+            inner: backend_erased.ReadScope,
+
+            fn probePrefix(self: *@This(), key: []const u8, length: usize) ![]const u8 {
+                return self.inner.probePrefix(key, length) catch |err| {
+                    if (err == error.SessionLeaseLost) self.read.changed = true;
+                    return err;
+                };
+            }
+
+            fn close(self: *@This()) void {
+                self.inner.close();
+            }
+        };
+
+        // A cached session takes the prefix path before get(). Its remote
+        // cursor can lose the cut even when the lease itself never changed.
+        fn openReadScope(self: *@This(), alloc: std.mem.Allocator) !Scope {
+            const inner = self.txn.openReadScope(alloc) catch |err| {
+                if (err == error.SessionLeaseLost) self.changed = true;
+                return err;
+            };
+            return .{ .read = self, .inner = inner };
         }
     };
 

@@ -297,6 +297,7 @@ test "remote transaction sessions share commits and reject stale read cuts" {
         competitor: ?*erased.Store = null,
         proposals: usize = 0,
         lag_once: bool = false,
+        interrupt_scans: usize = 0,
         quorum_gets: usize = 0,
         const identity: wire.Identity = .{ .group = 7, .incarnation = @splat('a') };
 
@@ -305,6 +306,12 @@ test "remote transaction sessions share commits and reject stale read cuts" {
             try std.testing.expect(request.setting_admin);
             switch (input) {
                 .transaction_session_read => |query| {
+                    if (query.selection == .scan and self.interrupt_scans != 0) {
+                        self.interrupt_scans -= 1;
+                        var advanced = query.cut.?;
+                        advanced.epoch += 1;
+                        return std.json.Stringify.valueAlloc(a, wire.ReadResult{ .cut = advanced }, .{});
+                    }
                     if (query.selection == .get) {
                         if (query.cut == null) self.quorum_gets += 1;
                         if (self.lag_once) {
@@ -416,6 +423,16 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     const guard = try registry.mutation(a, id, 7);
     registry.durable_scope = .cluster_shared;
     const before_admission = fixture.proposals;
+    fixture.interrupt_scans = 1;
+    var cached = try registry.admitSql(a, id, "alice", 7, null, guard);
+    defer cached.state.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), fixture.interrupt_scans);
+    try std.testing.expectEqualDeep(guard, cached.guard);
+    try std.testing.expectEqual(before_admission, fixture.proposals);
+    fixture.interrupt_scans = 5;
+    try std.testing.expectError(error.SessionLeaseLost, registry.admitSql(a, id, "alice", 7, null, guard));
+    try std.testing.expectEqual(@as(usize, 1), fixture.interrupt_scans);
+    fixture.interrupt_scans = 0;
     fixture.competitor = &second.store;
     var admission = try registry.admitSql(a, id, "alice", 7, null, null);
     defer admission.state.deinit(a);
