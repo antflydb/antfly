@@ -2501,7 +2501,7 @@ pub const Opened = struct {
                 const index = old.readerIndexForGenerationShard(reader.generation, reader.shard_id) orelse return false;
                 if (old.blocks[index].shared != reuse.after.blocks[i].shared) return false;
                 if (old.shared_catalog) |catalog| if (catalog.membership) |membership| {
-                    @memcpy(dest, membership.words[membership.offsets[index]..membership.offsets[index + 1]]);
+                    membership.copySegment(index, dest);
                     return true;
                 };
                 // This retained block predates the filter. Leave it searchable

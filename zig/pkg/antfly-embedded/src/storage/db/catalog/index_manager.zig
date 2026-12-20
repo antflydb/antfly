@@ -4562,6 +4562,20 @@ pub const IndexManager = struct {
         if (self.source_payload_store) |source| {
             generation.source_snapshot = try source.snapshot(self.alloc);
             generation.opened.external_payloads = &generation.source_snapshot.?;
+            // The ANN key -> digest map is another immutable segment chain.
+            // Filter misses there as well as in the digest -> payload store.
+            // WAL-only successors already retain the admitted catalog. Do
+            // this last, before publication, since sharing transfers ownership
+            // of the arrays in opened. The writer's reference pins any old
+            // blocks while the new catalog checks physical identity.
+            const refs = &generation.opened;
+            if (refs.readers.len != 0 and refs.shared_catalog == null) {
+                const prior = self.acquireVectorBlockGeneration();
+                defer if (prior) |old| old.release();
+                refs.prepareSourceCatalogWithBase(if (prior) |old| &old.opened else null, true) catch |err| switch (err) {
+                    error.OutOfMemory => {}, // Optional. Exact lookup remains available.
+                };
+            }
         }
         return generation;
     }
@@ -57651,6 +57665,15 @@ test "ANN base publication serves exact source references before source consolid
     const published = manager.acquireVectorBlockGeneration().?;
     defer published.release();
     try std.testing.expectEqual(@as(?u64, 1), IndexManager.denseVectorArtifactCoverageCount(&published.opened, entry));
+    const catalog = published.opened.shared_catalog orelse return error.MissingReferenceCatalog;
+    const membership = catalog.membership orelse return error.MissingReferenceMembership;
+    const hash = vector_block_mod.keyHash(key);
+    const shard: usize = @intCast(hash & (published.opened.store.manifest.?.shard_count - 1));
+    const slot = published.opened.reader_order[published.opened.shard_offsets[shard]];
+    try std.testing.expect(membership.mayContain(slot, hash));
+    var successor = try published.opened.clone(alloc);
+    defer successor.deinit();
+    try std.testing.expect(successor.shared_catalog == catalog);
     const first = try published.opened.get(key, 1, 1);
     var scratch: [3]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &vector, try first.vector.decodeExactInto(&scratch));
