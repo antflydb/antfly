@@ -16130,12 +16130,16 @@ test "metadata raft apply store statement frontier rejects stale proposals and s
             if (!self.elected and self.calls != 0) return error.NotLeader;
         }
 
-        pub fn install(self: *@This(), plan: migration.Intent, hash: [32]u8, destination: migration.Range) !migration.Ack {
+        pub fn installAll(self: *@This(), plan: migration.Intent, hash: [32]u8, replies: []migration.Ack) !void {
             try std.testing.expectEqualDeep(self.expected, hash);
-            try std.testing.expectEqualDeep(plan.ranges[self.calls], destination);
-            const response = self.receipts[self.calls];
-            self.calls += 1;
-            return response;
+            try std.testing.expectEqual(self.receipts.len, plan.ranges.len);
+            // Simulate one range per delivery so loss of leadership after
+            // the first receipt interrupts the batch before the second.
+            for (replies, self.receipts) |*out, receipt| {
+                try self.checkpoint();
+                out.* = receipt;
+                self.calls += 1;
+            }
         }
     };
     var interrupted = RecoveredDriver{ .elected = false, .receipts = acks, .expected = try activation_plan.digest(a) };
