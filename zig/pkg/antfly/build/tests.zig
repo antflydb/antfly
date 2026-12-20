@@ -9879,6 +9879,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.benchmark_payload_aliases.",
             "storage.dense_perf_experiments.",
             "storage.posting_refresh_progress.",
+            "storage.posting_checkpoint_pause.",
+            "storage.posting_rewrite_window.",
             "storage.primary_ranges_bench.",
             "storage.projection_ranges.",
             "storage.refinement_blocks_bench.",

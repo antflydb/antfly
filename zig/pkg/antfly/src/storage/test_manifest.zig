@@ -552,6 +552,8 @@ comptime {
     _ = @import("antfly_local_sources").storage_benchmark_payload_aliases;
     _ = @import("antfly_local_sources").storage_dense_perf_experiments;
     _ = @import("antfly_local_sources").storage_posting_refresh_progress;
+    _ = @import("antfly_local_sources").storage_posting_checkpoint_pause;
+    _ = @import("antfly_local_sources").storage_posting_rewrite_window;
     _ = @import("antfly_local_sources").storage_primary_ranges_bench;
     _ = @import("antfly_local_sources").storage_projection_ranges;
     _ = @import("antfly_local_sources").storage_refinement_blocks_bench;
