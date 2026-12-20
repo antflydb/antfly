@@ -39,6 +39,10 @@ func TestPublisherRetriesOnlyExplicitPrecommitBatchRejections(t *testing.T) {
 		{"generic unavailable", batch, "", 503, 1, false},
 		{"unknown decision", batch, `{"code":"transaction_outcome_unknown","retryable":true}`, 503, 1, false},
 		{"retry disabled", batch, `{"code":"transaction_precommit_read_unavailable","retryable":false}`, 503, 1, false},
+		{"admitted", batch, `{"code":"transaction_precommit_read_unavailable","retryable":true,"transaction_id":"opaque"}`, 503, 1, false},
+		{"pending", batch, `{"code":"transaction_precommit_read_unavailable","retryable":true,"status":"committed_pending"}`, 503, 1, false},
+		{"duplicate", batch, `{"code":"transaction_outcome_unknown","code":"transaction_precommit_read_unavailable","retryable":true}`, 503, 1, false},
+		{"trailer", batch, rejected + "{}", 503, 1, false},
 		{"wrong status", batch, rejected, 500, 1, false},
 		{"wrong operation", "/tables/catalog/merge", rejected, 503, 1, false},
 		{"truncated", batch, rejected[:len(rejected)-1], 503, 1, false},
@@ -77,5 +81,31 @@ func TestPublisherRetriesOnlyExplicitPrecommitBatchRejections(t *testing.T) {
 			}
 			require.Equal(t, tc.wantCalls, calls)
 		})
+	}
+}
+
+func TestPublisherPendingIsNeitherVisibilityNorRecordFailure(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		pending bool
+	}{
+		{`{"status":"committed_pending","inserted":1}`, true},
+		{`{"status":"committed_pending","failed":[{"id":"one"}]}`, false},
+		{`{"status":"committed_pending","errors":{"one":"invalid"}}`, false},
+	} {
+		calls := 0
+		p := &Publisher{Endpoint: "http://127.0.0.1:8080", Client: &http.Client{Transport: collaborationTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			r.Body.Close()
+			return &http.Response{StatusCode: 202, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+		})}}
+		err := p.Batch(t.Context(), "docs", map[string]any{"one": 1}, nil)
+		require.Error(t, err)
+		if tc.pending {
+			require.ErrorIs(t, err, ErrBatchCommittedPending)
+		} else {
+			require.NotErrorIs(t, err, ErrBatchCommittedPending)
+		}
+		require.Equal(t, 1, calls)
 	}
 }

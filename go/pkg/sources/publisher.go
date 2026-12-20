@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -146,17 +147,11 @@ func sendPublication(client *http.Client, request *http.Request, path string) (*
 		data, readErr := io.ReadAll(io.LimitReader(response.Body, limit+1))
 		response.Body.Close()
 		failure := &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
-		var rejection struct {
-			Code         string `json:"code"`
-			Retryable    bool   `json:"retryable"`
-			RetryAfterMS int    `json:"retry_after_ms"`
-		}
-		if readErr != nil || len(data) > limit || json.Unmarshal(data, &rejection) != nil ||
-			rejection.Code != "transaction_precommit_read_unavailable" || !rejection.Retryable ||
-			rejection.RetryAfterMS < 0 || rejection.RetryAfterMS > 5000 {
+		retryAfter, rejected := precommitReadRejection(data)
+		if readErr != nil || len(data) > limit || !rejected {
 			return nil, failure
 		}
-		delay := max(100*time.Millisecond<<attempt, time.Until(failure.RetryAt), time.Duration(rejection.RetryAfterMS)*time.Millisecond)
+		delay := max(100*time.Millisecond<<attempt, time.Until(failure.RetryAt), retryAfter)
 		if deadline, ok := ctx.Deadline(); delay > 5*time.Second || ok && delay >= time.Until(deadline) {
 			return nil, failure
 		}
@@ -174,6 +169,61 @@ func sendPublication(client *http.Client, request *http.Request, path string) (*
 		}
 		request = next
 	}
+}
+
+// Accept only the flat, unambiguous response emitted by the batch route.
+// In particular, a status or transaction ID may indicate an admitted write.
+func precommitReadRejection(data []byte) (time.Duration, bool) {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.UseNumber()
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return 0, false
+	}
+	fields := make(map[string]bool, 4)
+	var delay time.Duration
+	for d.More() {
+		token, err := d.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || fields[key] {
+			return 0, false
+		}
+		fields[key] = true
+		value, err := d.Token()
+		if err != nil {
+			return 0, false
+		}
+		switch key {
+		case "code":
+			if value != "transaction_precommit_read_unavailable" {
+				return 0, false
+			}
+		case "retryable":
+			if value != true {
+				return 0, false
+			}
+		case "message":
+			if _, ok := value.(string); !ok {
+				return 0, false
+			}
+		case "retry_after_ms":
+			n, ok := value.(json.Number)
+			if !ok {
+				return 0, false
+			}
+			ms, err := n.Int64()
+			if err != nil || ms < 0 || ms > 5000 {
+				return 0, false
+			}
+			delay = time.Duration(ms) * time.Millisecond
+		default:
+			return 0, false
+		}
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim('}') {
+		return 0, false
+	}
+	_, err := d.Token()
+	return delay, err == io.EOF && fields["code"] && fields["retryable"]
 }
 
 type PublishHTTPError struct {
@@ -243,6 +293,11 @@ func SourceTableConfigForSources(table string, sources []Source) (map[string]any
 	}
 	return config, nil
 }
+
+// ErrBatchCommittedPending means the write committed but the requested
+// visibility barrier has not completed. Verify visibility without resubmitting.
+var ErrBatchCommittedPending = errors.New("Antfly batch committed with visibility pending")
+
 func (p *Publisher) Batch(ctx context.Context, table string, inserts map[string]any, deletes []string) error {
 	// Catalog publication and retirement use live queries on Lite. An index
 	// barrier makes their subsequent presence/absence checks authoritative.
@@ -257,6 +312,9 @@ func (p *Publisher) Batch(ctx context.Context, table string, inserts map[string]
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return fmt.Errorf("invalid batch acknowledgement: %w", err)
+	}
+	if len(result.Errors) == 0 && len(result.Failed) == 0 && result.Status == "committed_pending" {
+		return ErrBatchCommittedPending
 	}
 	if len(result.Errors) > 0 || len(result.Failed) > 0 || result.Status != "" && result.Status != "committed" {
 		return fmt.Errorf("Antfly batch contains record failures")
