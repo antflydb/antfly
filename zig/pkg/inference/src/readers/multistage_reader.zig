@@ -373,7 +373,15 @@ pub const LoadedMultiStageReader = struct {
     }
 
     pub fn read(self: *LoadedMultiStageReader, image_data: []const u8, options: reader_types.ReadOptions) !reader_types.Result {
-        return takeResult(try self.pipeline.runWithControl(image_data, options.execution_control));
+        // Borrow the detector only for this call. The resident reader can
+        // concurrently run normal recognition without any model mutation.
+        var view = self.pipeline;
+        if (std.mem.eql(u8, options.prompt orelse "", "detect")) {
+            view.recognizer = null;
+            view.layout = null;
+            view.order = null;
+        }
+        return takeResult(try view.runWithControl(image_data, options.execution_control));
     }
 
     fn takeResult(value: multistage_ocr.MultiStageOCRResult) !reader_types.Result {

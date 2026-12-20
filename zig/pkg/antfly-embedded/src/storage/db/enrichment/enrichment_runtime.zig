@@ -25178,6 +25178,14 @@ fn recoverTruncatedPdfPage(
             else => return err,
         };
         defer output.deinit(response_alloc);
+        // Corroborate literal crop text only. The stitched result is already
+        // projected and must never be parsed again as grounding markup.
+        if (std.mem.eql(u8, document_extraction_mod.effectiveOcrPrompt(config), "grounding")) {
+            var frame = unit.*;
+            frame.ocr_rendered_width = width;
+            frame.ocr_rendered_height = height;
+            try @import("visual_descriptions.zig").literal(response_alloc, &output, frame);
+        }
         const line = std.mem.trim(u8, output.text, &std.ascii.whitespace);
         if (output.warning != null) return .reader_warning;
         if (document_extraction_mod.isOcrPromptEcho(line, document_extraction_mod.effectiveOcrPrompt(config))) return .prompt_echo;
@@ -28704,6 +28712,17 @@ fn applyParsedRuntimeGeneratedUnitText(
     ocr_prompt: []const u8,
     selection: enum { compare_quality, corroborated },
 ) !void {
+    // Grounded image/chart bodies are model interpretations. Project before
+    // native quality selection so they can never compete with literal text.
+    const visual = kind == .ocr and std.mem.eql(u8, unit.method, "visual_pending");
+    if (selection == .compare_quality and kind == .ocr and !visual and output_mode == .structured_reader and std.mem.eql(u8, ocr_prompt, "grounding") and unit.page_number != null and std.mem.eql(u8, unit.unit_type, "page")) {
+        var frame = unit.*;
+        if (ocr_routing.cropBox(unit.ocr_trigger_reasons)) |box| {
+            frame.ocr_rendered_width = box[2] - box[0];
+            frame.ocr_rendered_height = box[3] - box[1];
+        }
+        try @import("visual_descriptions.zig").literal(alloc, parsed, frame);
+    }
     if (kind == .ocr and selection == .compare_quality) if (ocr_routing.cropBox(unit.ocr_trigger_reasons)) |crop| {
         for (parsed.regions) |*region| {
             if (region.coordinate_space == .image_pixels_top_left) region.bbox = ocr_routing.translate(crop, region.bbox);
@@ -28711,7 +28730,6 @@ fn applyParsedRuntimeGeneratedUnitText(
         // The aggregate reader box has no declared coordinate space.
         parsed.bbox = null;
     };
-    const visual = kind == .ocr and std.mem.eql(u8, unit.method, "visual_pending");
     const page_caption = visual and std.mem.eql(u8, ocr_prompt, @import("visual_descriptions.zig").page_prompt);
     if (visual) try @import("visual_descriptions.zig").filter(alloc, parsed, unit.*, page_caption, quality_config.caption_regions);
     const projection = if (!visual and kind == .ocr and output_mode == .structured_reader and selection == .compare_quality and unit.page_number != null and std.mem.eql(u8, unit.unit_type, "page"))
@@ -59160,7 +59178,7 @@ test "PDF evidence uncorroborated alternate text cannot clear a failed page" {
     try std.testing.expect(std.mem.indexOf(u8, unit.ocr_output_quality.?, "Invented details") != null);
 }
 
-test "visual descriptions only publish visual bodies and map their exact spans" {
+test "content aware OCR visual descriptions only publish visual bodies and map their exact spans" {
     const a = std.testing.allocator;
     const fixture = document_extraction_mod.Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("visual_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100 };
     for ([_][]const u8{
@@ -59191,7 +59209,7 @@ test "visual descriptions only publish visual bodies and map their exact spans" 
     }
 }
 
-test "visual descriptions discard prefixed and boxed abstentions" {
+test "content aware OCR visual descriptions discard prefixed and boxed abstentions" {
     const a = std.testing.allocator;
     const visual = @import("visual_descriptions.zig");
     const fixture = document_extraction_mod.Unit{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("visual_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100 };
@@ -59204,7 +59222,7 @@ test "visual descriptions discard prefixed and boxed abstentions" {
     }
 }
 
-test "visual descriptions require image and prompt support for the selected task" {
+test "content aware OCR visual descriptions require image and prompt support for the selected task" {
     const config: document_extraction_mod.Config = .{ .ocr_mode = .visual_descriptions };
     var caps: inference_work.InferenceCapabilities = .{ .task = .read, .input_modalities = .{ .image = true }, .input_granularity = .page, .output = .read_result };
     try checkVisualCapabilities(config, caps);
@@ -59221,7 +59239,7 @@ test "visual descriptions require image and prompt support for the selected task
     try checkVisualCapabilities(.{}, caps);
 }
 
-test "visual description region selection rebuilds UTF-8 offsets after excluding a picture" {
+test "content aware OCR visual description region selection rebuilds UTF-8 offsets after excluding a picture" {
     const a = std.testing.allocator;
     var unit = try cloneDocumentExtractionUnit(a, .{ .unit_id = @constCast("page:000001"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("visual_pending"), .page_number = 1, .page_bbox = .{ 0, 0, 100, 100 }, .ocr_effective_render_dpi = 72, .ocr_rendered_width = 100, .ocr_rendered_height = 100 });
     defer unit.deinit(a);
@@ -59231,6 +59249,23 @@ test "visual description region selection rebuilds UTF-8 offsets after excluding
     try std.testing.expectEqual(@as(usize, 1), unit.text_regions.len);
     try std.testing.expectEqual(@as(u32, 0), unit.text_regions[0].span[0]);
     try std.testing.expectEqual(unit.text.len, unit.text_regions[0].span[1]);
+}
+
+test "content aware OCR splits a grounded page into independent literal and visual evidence" {
+    const a = std.testing.allocator;
+    const visual = @import("visual_descriptions.zig");
+    const fixture = document_extraction_mod.Unit{ .unit_id = @constCast("p1"), .unit_type = @constCast("page"), .text = @constCast(""), .method = @constCast("pdf_text"), .page_number = 1, .ocr_rendered_width = 500, .ocr_rendered_height = 1000 };
+    const response = "![title](0,0,500,100) Inventory\n![image](0,100,900,900) A small wooden table\n![footer+](100,900,900,980) A0001";
+    var text = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, response) };
+    defer text.deinit(a);
+    var captions = RuntimeParsedGeneratedUnitText{ .text = try a.dupe(u8, response) };
+    defer captions.deinit(a);
+    try visual.literal(a, &text, fixture);
+    try visual.filter(a, &captions, fixture, false, &.{});
+    try std.testing.expectEqualStrings("Inventory\nA0001", text.text);
+    try std.testing.expectEqualStrings("A small wooden table", captions.text);
+    try std.testing.expectEqual([4]f64{ 50, 900, 450, 980 }, text.regions[1].bbox.?);
+    try std.testing.expectError(error.InvalidVisualDescription, visual.literal(a, &text, fixture));
 }
 
 test "content aware OCR routes blank and isolated PDF rasters without losing page identity" {

@@ -667,7 +667,7 @@ pub const MultiStageOCRPipeline = struct {
             try attachLayoutLabels(result_allocator, recognized.items, layout_regions);
         }
 
-        const full_text = if (recognized.items.len > 0)
+        const full_text = if (self.recognizer != null and recognized.items.len > 0)
             try assembleFullText(result_allocator, recognized.items)
         else
             try result_allocator.dupe(u8, "");

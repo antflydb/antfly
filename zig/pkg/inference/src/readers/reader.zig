@@ -1392,6 +1392,14 @@ test "reader execution workspace leaves metadata ownership and session teardown 
             .post_processor = .{ .db = .{ .threshold = 0.3, .box_threshold = 0.5, .unclip_ratio = 1.5, .min_box_area = 1, .max_candidates = 10 } },
         },
     } };
+    // An unavailable optional stage must never run for a detection pass.
+    reader.multistage.pipeline.layout = reader.multistage.pipeline.detector;
+    var detection = try reader.readBatchInWorkspace(a, &.{ @import("antfly_documents").fixtures.get("one-pixel.png"), @import("antfly_documents").fixtures.get("one-pixel.png") }, .{ .prompt = "detect" }, null);
+    defer detection.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expect(reader.multistage.pipeline.layout != null);
+    reader.multistage.pipeline.layout = null;
+    fake.calls = 0;
     var batch = try reader.readBatchInWorkspace(a, &.{@import("antfly_documents").fixtures.get("one-pixel.png")}, .{}, null);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expectEqual(@as(usize, 0), fake.closes);
