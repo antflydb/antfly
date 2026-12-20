@@ -1407,6 +1407,18 @@ skipped because the fixture requires QuePaxa shard ownership. All three
 five-voter DAG placements passed, as did four additional paired repetitions
 of the active graph cutover. The full matrix above predates this read fix.
 
+The [90-scenario stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-19-90-debug-macos-arm64.json)
+at `6f1fe42d3f` passed all 180 cases on December 19, 2026 on macOS arm64
+in 1 hour 20 minutes 27 seconds. The executable SHA-256 was
+`c4688009d63c1cc70515e7b128966fda901b0ac71cc3a501b0a858c53ff72be0`.
+Run `python replication_matrix.py --include-recovery --binary <antfly> --report <report.json>`
+from `zig/e2e/antfly` with the Wasmtime library configured as above.
+The report covers all 249 public operations with 241 paired successes
+and eight expected paired rejections. It predates the restore dispatcher
+fix and tenant gateway merge. A separate run on `66d392e69e` passed the
+eight new cases for the gateway SDK, tools, data-only outage and snapshot
+log. The expanded 94-scenario inventory still needs a single-build run.
+
 The [tenant recovery suite](../../e2e/antfly/README.md#tenant-recovery-across-replication-backends)
 used a stripped Debug build of `66d392e69e` on macOS arm64. The Go SDK
 stream and log checks passed all six cases, including a fresh restore of
