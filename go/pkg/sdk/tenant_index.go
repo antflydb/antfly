@@ -169,7 +169,6 @@ func (job *TenantIndexJob) resolve(ctx context.Context) ([]TenantEvidence, error
 			return nil, err
 		}
 	}
-	partition, _ := NewTenantPartition(s.TenantID)
 	var active []TenantEvidence
 	members := map[string]bool{}
 	for _, ev := range latest {
@@ -177,7 +176,7 @@ func (job *TenantIndexJob) resolve(ctx context.Context) ([]TenantEvidence, error
 			continue
 		}
 		e := ev.Evidence
-		if _, _, err := partition.EvidenceDocument(s.AudienceID, e); err != nil || len(e.Embedding) != s.Dimensions {
+		if _, _, err := e.encodedFields(); err != nil || len(e.Embedding) != s.Dimensions {
 			return nil, errors.New("invalid evidence record")
 		}
 		id, err := canonical(e.EntityID)

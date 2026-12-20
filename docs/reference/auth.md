@@ -1822,7 +1822,9 @@ Shared index statistics and timing isolation remain unqualified.
 For document locality, use `sdk.NewTenantPartition(tenantID)`, then
 `Key(localID)` on every mutation and `Scan(request)` to restrict a
 `ScanKeys` request to the same range. Tenant and local IDs use separate
-base64url components. Existing pagination bounds must stay within the
+base64url components. The full key, including the prefix and separators,
+must fit in 1,024 bytes. The SDK and offline backfill reject longer keys.
+Existing pagination bounds must stay within the
 range. Set `tenant_keys: true` only after every existing key follows that
 layout. The server narrows SQL document scans to the authenticated prefix
 and rejects foreign point keys and continuations. Rows with older keys may

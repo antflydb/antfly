@@ -61,6 +61,7 @@ func TestBackfill(t *testing.T) {
 		{owners, strings.Replace(rows, `"tenant_id":"b"`, `"audience_id":"red"`, 1)},
 		{owners, strings.Split(rows, "\n")[0]},
 		{owners, rows + "\n" + rows},
+		{strings.Replace(owners, `"local_id":"k"`, `"local_id":"`+strings.Repeat("k", 765)+`"`, 1), rows},
 		{strings.Replace(owners, `"b"`, `"a"`, 1), rows[:strings.LastIndex(rows, "{")+1] + "}}"},
 		{strings.Replace(owners, `"two"`, `"one"`, 1), rows},
 	} {

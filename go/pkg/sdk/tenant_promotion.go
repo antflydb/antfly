@@ -16,11 +16,11 @@
 package sdk
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"slices"
 	"strconv"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
@@ -106,16 +106,12 @@ func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJo
 	if err != nil {
 		return nil, err
 	}
-	confirmed := func(current TenantGrant) bool {
-		return current.GrantEpoch == grant.GrantEpoch && current.AccessDigest == "" && current.AccessExpires == 0 && current.Enabled && current.AudienceID == target.AudienceID && current.Revision == target.Revision &&
-			slices.Equal(current.Withdrawn, grant.Withdrawn) && current.Publication != nil && *current.Publication == *pub
-	}
 	if prev != nil && prev.Generation == pub.Generation {
 		if *prev != *pub {
 			return nil, errors.New("generation already published with different contents")
 		}
 		current, v, err := c.publicationGrant(ctx, key)
-		if err != nil || v != version || !confirmed(current) {
+		if err != nil || v != version || !grant.same(current) {
 			return nil, errors.New("grant changed during replay")
 		}
 		return pub, nil
@@ -127,22 +123,29 @@ func (c *AntflyClient) PublishTenantIndex(ctx context.Context, job TenantIndexJo
 	return pub, nil
 }
 
+// Compare the complete wire representation, including permissions unrelated
+// to the publication. Omitted and empty optional lists are equivalent.
+func (g TenantGrant) same(other TenantGrant) bool {
+	left, err := json.Marshal(g)
+	if err != nil {
+		return false
+	}
+	right, err := json.Marshal(other)
+	return err == nil && bytes.Equal(left, right)
+}
+
 func (c *AntflyClient) replaceTenantGrant(ctx context.Context, key string, version uint64, grant TenantGrant) (uint64, error) {
 	data, err := json.Marshal(grant)
 	if err != nil || len(data) > 2048 {
 		return 0, errors.New("updated grant exceeds server limit")
 	}
-	// Keep uint64 table IDs and revisions out of float64 interface conversions.
-	doc := map[string]any{"publication": grant.Publication, "enabled": grant.Enabled, "revision": grant.Revision, "audience_id": grant.AudienceID}
-	if grant.GrantEpoch != 0 {
-		doc["grant_epoch"] = grant.GrantEpoch
-	}
-	if grant.AccessDigest != "" {
-		doc["access_digest"] = grant.AccessDigest
-		doc["access_expires"] = grant.AccessExpires
-	}
-	if len(grant.Withdrawn) > 0 {
-		doc["withdrawn"] = grant.Withdrawn
+	// Use the complete grant as the transaction document. Preserve uint64
+	// revisions and table IDs through the SDK's map-based insert path.
+	var doc map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&doc); err != nil {
+		return 0, err
 	}
 	tx := c.NewTransaction()
 	tx.readSet = []oapi.TransactionReadItem{{Table: "tenant_grants", Key: key, Version: strconv.FormatUint(version, 10)}}
@@ -154,9 +157,7 @@ func (c *AntflyClient) replaceTenantGrant(ctx context.Context, key string, versi
 		return 0, errors.New("grant rotation not confirmed")
 	}
 	current, v, err := c.publicationGrant(ctx, key)
-	if err != nil || v == version || current.GrantEpoch != grant.GrantEpoch || current.Enabled != grant.Enabled || current.AudienceID != grant.AudienceID ||
-		current.Revision != grant.Revision || current.Publication == nil || *current.Publication != *grant.Publication ||
-		!slices.Equal(current.Withdrawn, grant.Withdrawn) || current.AccessDigest != grant.AccessDigest || current.AccessExpires != grant.AccessExpires {
+	if err != nil || v == version || !grant.same(current) {
 		return 0, errors.New("publication readback failed")
 	}
 	return v, nil

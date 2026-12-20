@@ -47,7 +47,7 @@ type tenantArchive struct {
 var errTenantBackup = errors.New("invalid tenant backup")
 
 func validArchiveKey(part TenantPartition, key string) bool {
-	if len(key) > 1024 || len(key) <= len(part.prefix) || !strings.HasPrefix(key, part.prefix) {
+	if len(key) > maxTenantDocumentKeyBytes || len(key) <= len(part.prefix) || !strings.HasPrefix(key, part.prefix) {
 		return false
 	}
 	for _, ch := range key[len(part.prefix):] {

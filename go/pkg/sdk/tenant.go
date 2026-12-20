@@ -28,6 +28,8 @@ import (
 	"unicode/utf8"
 )
 
+const maxTenantDocumentKeyBytes = 1024
+
 // TenantPartition provides a tenant-leading key layout for document tables.
 // It is independent of authorization. The caller still needs a table policy.
 // Use the same partition for reads, deletes, updates and inserts.
@@ -46,6 +48,10 @@ func NewTenantPartition(tenantID string) (TenantPartition, error) {
 func (p TenantPartition) Key(localID string) (string, error) {
 	if p.prefix == "" || localID == "" {
 		return "", errors.New("tenant partition and document ID are required")
+	}
+	// Check the remaining encoded space before allocating the suffix.
+	if len(localID) > base64.RawURLEncoding.DecodedLen(maxTenantDocumentKeyBytes-len(p.prefix)) {
+		return "", errors.New("encoded tenant document key exceeds 1024 bytes")
 	}
 	return p.prefix + base64.RawURLEncoding.EncodeToString([]byte(localID)), nil
 }

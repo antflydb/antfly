@@ -774,18 +774,27 @@ func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 			return nil, fmt.Errorf("reading SQL diagnostic: %w", err)
 		}
 		var diagnostic SQLDiagnostic
-		var result SQLResponse
-		decoded := !truncated && json.Unmarshal(body, &result) == nil
-		// Preserve recovery receipts and diagnostics for ambiguous DDL. Only
-		// explicit committed outcomes can turn a 202 into a SQL result.
-		if pending && decoded && (result.MutationOutcome == oapi.SQLMutationOutcomeCommittedPending || result.MutationOutcome == oapi.SQLMutationOutcomeCommittedRepairRequired) && (!validSQLCatalogReceipt(result.CatalogReceipt) || result.CatalogReceipt.State == "committed") {
-			return body, nil
+		// Inspect only the outcome here. A pending response can contain a
+		// large result set, which parseSQLResponse decodes once on success.
+		var outcome struct {
+			Mutation oapi.SQLMutationOutcome     `json:"mutation_outcome"`
+			Receipt  *SQLCatalogOperationReceipt `json:"catalog_receipt"`
+		}
+		decoded := !truncated && json.Unmarshal(body, &outcome) == nil
+		hasReceipt := decoded && outcome.Receipt != nil && validSQLCatalogReceipt(*outcome.Receipt)
+		if pending && decoded && (outcome.Mutation == oapi.SQLMutationOutcomeCommittedPending || outcome.Mutation == oapi.SQLMutationOutcomeCommittedRepairRequired) {
+			if outcome.Receipt == nil || hasReceipt && outcome.Receipt.State == "committed" {
+				return body, nil
+			}
+			if !hasReceipt {
+				return nil, errors.New("invalid catalog receipt for pending SQL mutation")
+			}
 		}
 		if int64(len(body)) > maxErrorResponseBytes {
 			return nil, fmt.Errorf("executing SQL: HTTP %d with oversized diagnostic", resp.StatusCode)
 		}
-		if decoded && validSQLCatalogReceipt(result.CatalogReceipt) {
-			receipt := result.CatalogReceipt
+		if hasReceipt {
+			receipt := *outcome.Receipt
 			diagnostic = receipt.Diagnostic
 			if len(diagnostic.Code) != 5 || diagnostic.Message == "" {
 				diagnostic = SQLDiagnostic{Code: "40003", Message: "SQL catalog outcome is unknown; observe the recovery token without replaying DDL", Retryable: false}

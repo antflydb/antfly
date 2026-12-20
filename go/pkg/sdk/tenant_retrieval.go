@@ -103,13 +103,30 @@ type TenantEvidence struct {
 // EvidenceDocument returns a stable tenant-leading key and a document for
 // trusted ingestion. Both identities must come from the source owner.
 func (p TenantPartition) EvidenceDocument(audience string, e TenantEvidence) (string, map[string]any, error) {
+	if p.prefix == "" || !tenantKeyValid(audience) {
+		return "", nil, errors.New("invalid tenant evidence")
+	}
+	neighbors, embedding, err := e.encodedFields()
+	if err != nil {
+		return "", nil, err
+	}
+	key, err := p.Key(audience + "\x00" + e.ID)
+	if err != nil {
+		return "", nil, err
+	}
+	return key, map[string]any{"tenant_id": p.tenantID, "audience_id": audience, "evidence_id": e.ID, "entity_id": e.EntityID, "label": e.Label, "embedding": string(embedding), "neighbors": string(neighbors)}, nil
+}
+
+// Both document ingestion and index staging validate the wire fields.
+// Only document ingestion needs a tenant-leading physical key.
+func (e TenantEvidence) encodedFields() ([]byte, []byte, error) {
 	var invalid = errors.New("invalid tenant evidence")
-	if p.prefix == "" || !tenantKeyValid(audience) || !tenantKeyValid(e.ID) || !tenantKeyValid(e.EntityID) || !utf8.ValidString(e.Label) || len(e.Label) > 4096 || !tenantVectorValid(e.Embedding) || len(e.Neighbors) > 128 {
-		return "", nil, invalid
+	if !tenantKeyValid(e.ID) || !tenantKeyValid(e.EntityID) || !utf8.ValidString(e.Label) || len(e.Label) > 4096 || !tenantVectorValid(e.Embedding) || len(e.Neighbors) > 128 {
+		return nil, nil, invalid
 	}
 	for _, target := range e.Neighbors {
 		if !tenantKeyValid(target) {
-			return "", nil, invalid
+			return nil, nil, invalid
 		}
 	}
 	if e.Neighbors == nil {
@@ -117,17 +134,13 @@ func (p TenantPartition) EvidenceDocument(audience string, e TenantEvidence) (st
 	}
 	neighbors, err := json.Marshal(e.Neighbors)
 	if err != nil || len(neighbors) > 32768 {
-		return "", nil, invalid
+		return nil, nil, invalid
 	}
 	embedding, err := json.Marshal(e.Embedding)
 	if err != nil || len(embedding) > 32768 {
-		return "", nil, invalid
+		return nil, nil, invalid
 	}
-	key, err := p.Key(audience + "\x00" + e.ID)
-	if err != nil {
-		return "", nil, err
-	}
-	return key, map[string]any{"tenant_id": p.tenantID, "audience_id": audience, "evidence_id": e.ID, "entity_id": e.EntityID, "label": e.Label, "embedding": string(embedding), "neighbors": string(neighbors)}, nil
+	return neighbors, embedding, nil
 }
 
 // TenantSearch has no caller-settable tenant or audience. With an anchor,
@@ -210,7 +223,7 @@ func validateTenantIndexPage(table string, keys []string) error {
 	}
 	seen := make(map[string]bool, len(keys))
 	for _, key := range keys {
-		if len(key) == 0 || len(key) > 1024 || seen[key] || !utf8.ValidString(key) {
+		if len(key) == 0 || len(key) > maxTenantDocumentKeyBytes || seen[key] || !utf8.ValidString(key) {
 			return errors.New("invalid tenant index key")
 		}
 		seen[key] = true

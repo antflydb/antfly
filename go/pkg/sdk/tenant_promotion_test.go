@@ -182,12 +182,17 @@ func TestTenantOwnerDeadlines(t *testing.T) {
 }
 
 func TestTenantPromotion(t *testing.T) {
-	for _, scenario := range []string{"rotate", "conflict", "knowledge", "acl conflict", "disabled", "wrong revision", "wrong audience", "stale initial", "wrong table", "rollback", "skip", "same generation", "pending", "changed readback"} {
+	for _, scenario := range []string{"rotate", "conflict", "knowledge", "acl conflict", "disabled", "wrong revision", "wrong audience", "stale initial", "wrong table", "rollback", "skip", "same generation", "pending", "changed readback", "changed transforms"} {
 		t.Run(scenario, func(t *testing.T) {
 			job := fixtureJob()
 			job.Scope.TableID = 1<<63 + 3
 			target := TenantIndexPromotion{TenantID: "alpha", AudienceID: "red", Collection: "handbook", TableID: job.Scope.TableID, Principal: "basic:j", Revision: 1<<62 + 7, FirstGeneration: 6, InitialVersion: 72}
-			grant := TenantGrant{GrantEpoch: 1<<61 + 1, Enabled: true, Revision: target.Revision, AudienceID: "red", Withdrawn: []string{"a"}}
+			grant := TenantGrant{
+				GrantEpoch: 1<<61 + 1, Enabled: true, Revision: target.Revision, AudienceID: "red", Withdrawn: []string{"a"},
+				Replicate: true, ExportRows: true, RawChanges: true, WasmJobs: true, RestoreRows: true,
+				NativeJobs: true, Transforms: []string{"normalize"}, TenantTools: true, TenantToolWrites: true,
+				GatewaySQLWrites: true, SQLTransactions: true,
+			}
 			key, _ := TenantGrantKey(target.TenantID, target.Principal)
 			prev := TenantPublication{TableID: target.TableID, Collection: "handbook", Generation: 6, Digest: strings.Repeat("a", 64)}
 			grant.Publication = &prev
@@ -286,7 +291,15 @@ func TestTenantPromotion(t *testing.T) {
 				if grant.GrantEpoch != 1<<61+1 || grant.Publication == nil || grant.Publication.TableID != target.TableID || grant.Revision != target.Revision || len(grant.Withdrawn) != 1 || grant.Withdrawn[0] != "a" {
 					t.Error("lost grant precision or withdrawal")
 				}
+				if !grant.Replicate || !grant.ExportRows || !grant.RawChanges || !grant.WasmJobs || !grant.RestoreRows ||
+					!grant.NativeJobs || len(grant.Transforms) != 1 || grant.Transforms[0] != "normalize" ||
+					!grant.TenantTools || !grant.TenantToolWrites || !grant.GatewaySQLWrites || !grant.SQLTransactions {
+					t.Error("grant rotation dropped unrelated permissions")
+				}
 				version++
+				if scenario == "changed transforms" {
+					grant.Transforms = nil
+				}
 				if scenario == "changed readback" {
 					grant.Withdrawn = nil
 				}
@@ -369,7 +382,7 @@ func TestTenantPromotion(t *testing.T) {
 			if scenario == "conflict" && (commits != 1 || grant.Enabled) {
 				t.Fatal("revocation bypassed")
 			}
-			if scenario != "rotate" && scenario != "conflict" && scenario != "pending" && scenario != "changed readback" && commits != 0 {
+			if scenario != "rotate" && scenario != "conflict" && scenario != "pending" && scenario != "changed readback" && scenario != "changed transforms" && commits != 0 {
 				t.Fatal("unauthorized change")
 			}
 		})

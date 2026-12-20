@@ -40,6 +40,32 @@ func fixtureJob() TenantIndexJob {
 	return job
 }
 
+func TestTenantIndexUsesIndependentIdentityLimits(t *testing.T) {
+	job := fixtureJob()
+	job.Events = job.Events[:1]
+	job.Scope.TenantID = strings.Repeat("t", 256)
+	job.Scope.AudienceID = strings.Repeat("a", 256)
+	event := &job.Events[0]
+	event.TenantID, event.AudienceID = job.Scope.TenantID, job.Scope.AudienceID
+	event.Evidence.ID = strings.Repeat("e", 256)
+
+	// Physical document keys combine the IDs. Index pages use digest keys.
+	partition, err := NewTenantPartition(event.TenantID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := partition.EvidenceDocument(event.AudienceID, event.Evidence); err == nil {
+		t.Fatal("oversized physical document key accepted")
+	}
+	if _, err := job.stage(t.Context(), func(context.Context, string, string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	event.Evidence.ID += "x"
+	if _, err := job.resolve(t.Context()); err == nil {
+		t.Fatal("oversized evidence ID accepted")
+	}
+}
+
 func TestTenantIndexReplay(t *testing.T) {
 	job := fixtureJob()
 	ctx := context.Background()

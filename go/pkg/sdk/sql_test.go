@@ -46,6 +46,29 @@ func TestSQLAcceptedNeedsCommittedOutcome(t *testing.T) {
 	}
 }
 
+func TestSQLAcceptedChecksCatalogReceipt(t *testing.T) {
+	const receipt = `{"kind":"sequence","operation":"create","database":"postgres","namespace":"public","name":"counter","state":"unknown","recovery_token":"observe"}`
+	for _, tc := range []struct {
+		receipt             string
+		committed, retained bool
+	}{
+		{receipt, false, true},
+		{strings.Replace(receipt, "unknown", "committed", 1), true, false},
+		{`{"state":"unknown"}`, false, false},
+		{`{"state":"committed"}`, false, false},
+	} {
+		body := `{"columns":[],"rows":[],"mutation_outcome":"committed_pending","catalog_receipt":` + tc.receipt + `}`
+		result, err := parseSQLResponse(&http.Response{StatusCode: http.StatusAccepted, Body: io.NopCloser(strings.NewReader(body))})
+		if (err == nil) != tc.committed || (result != nil) != tc.committed {
+			t.Fatalf("unexpected outcome for %s: %v", tc.receipt, err)
+		}
+		var diagnostic *SQLExecutionError
+		if tc.retained && (!errors.As(err, &diagnostic) || diagnostic.CatalogReceipt == nil || diagnostic.CatalogReceipt.RecoveryToken != "observe") {
+			t.Fatalf("lost recovery receipt: %v", err)
+		}
+	}
+}
+
 func TestSQLCatalogRecoveryRetainsUnknownReceiptAndNeverReplays(t *testing.T) {
 	const token = "opaque-retained-operation"
 	const receipt = `{"kind":"sequence","operation":"create","database":"postgres","namespace":"public","name":"counter","state":"unknown","recovery_token":"` + token + `","diagnostic":{"code":"40003","message":"observe only","retryable":false}}`

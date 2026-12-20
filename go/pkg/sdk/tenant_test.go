@@ -52,6 +52,22 @@ func TestTenantPartition(t *testing.T) {
 	}
 }
 
+func TestTenantPartitionKeyLimit(t *testing.T) {
+	// A 256-byte tenant leaves 679 bytes for the unpadded base64url suffix.
+	p, err := NewTenantPartition(strings.Repeat("t", 256))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := strings.Repeat("x", 509)
+	key, err := p.Key(local)
+	if err != nil || len(key) != 1024 || !validArchiveKey(p, key) {
+		t.Fatalf("maximum key has length %d, error %v", len(key), err)
+	}
+	if _, err := p.Key(local + "x"); err == nil {
+		t.Fatal("accepted an oversized physical key")
+	}
+}
+
 func TestTenantPolicyRequest(t *testing.T) {
 	const policy = `{"name":"tenant_boundary","mode":"restrictive","operations":["select","insert","delete","update"],
         "using":{"term":{"tenant_id":{"$auth":"metadata.tenant_id"}}},
