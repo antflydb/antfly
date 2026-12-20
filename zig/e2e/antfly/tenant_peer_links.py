@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Interrupt only the private test cluster's Raft sockets."""
+"""Interrupt only the private test cluster's consensus sockets."""
 
 import asyncio
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -21,7 +21,7 @@ from contextlib import AsyncExitStack, contextmanager
 from functools import partial
 
 
-class _RaftLinks:
+class _PeerLinks:
     def __init__(self):
         self.urls = {}
         self.connections = {}
@@ -98,8 +98,8 @@ class _RaftLinks:
 
 
 @contextmanager
-def raft_links(ports, *, directed=True):
-    links = _RaftLinks()
+def peer_links(ports, *, directed=True):
+    links = _PeerLinks()
     ready = Future()
     with ThreadPoolExecutor(max_workers=1) as executor:
         server = executor.submit(asyncio.run, links.serve(ports, ready, directed))

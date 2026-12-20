@@ -53,7 +53,7 @@ from tenant_capacity import (
     signed_headers,
 )
 from tenant_capacity import encode as _encode
-from tenant_raft_links import raft_links
+from tenant_peer_links import peer_links
 from test_backup_restore import (
     BACKUP_CONNECTION,
     PgwireBackupCluster,
@@ -72,17 +72,18 @@ class TenantCluster(ThreeByThreeBackupCluster):
 
 
 class PartitionCluster(TenantCluster):
-    def __init__(self, binary, stack, *, metadata):
+    def __init__(self, binary, stack, *, metadata, backend, data_gateway):
         self.stack = stack
         self.metadata_fault = metadata
-        super().__init__(binary)
+        self.tenant_data_gateway = data_gateway
+        super().__init__(binary, backend=backend)
 
     def _start(self):
         ports = (
             self.metadata_raft_ports if self.metadata_fault else self.data_raft_ports
         )
         self.links = self.stack.enter_context(
-            raft_links(ports, directed=self.metadata_fault)
+            peer_links(ports, directed=self.metadata_fault)
         )
         super()._start()
 
@@ -142,10 +143,16 @@ def _tenant_cluster(request, monkeypatch):
         cluster = PgwireBackupCluster(binary, {}, backend=mode["backend"])
         cluster.writable = mode["pgwire"] == "pgwire-rw"
         cluster.tenant_data_gateway = mode.get("data_gateway", True)
-    elif mode in ("metadata-partition", "data-partition"):
+    elif isinstance(mode, dict) and "partition" in mode:
         stack = ExitStack()
         request.addfinalizer(stack.close)
-        cluster = PartitionCluster(binary, stack, metadata=mode == "metadata-partition")
+        cluster = PartitionCluster(
+            binary,
+            stack,
+            metadata=mode["partition"] == "metadata",
+            backend=mode["backend"],
+            data_gateway=mode.get("data_gateway", True),
+        )
     else:
         cluster = TenantCluster(binary, **(mode if isinstance(mode, dict) else {}))
         cluster.tenant_data_gateway = isinstance(mode, dict)
@@ -1666,15 +1673,27 @@ def test_tenant_rolling_upgrade(tenant_cluster):
 
 
 @pytest.mark.parametrize(
-    "tenant_cluster", ["metadata-partition", "data-partition"], indirect=True
+    "tenant_cluster",
+    [
+        case
+        for role in ("metadata", "data")
+        for case in (
+            pytest.param(
+                {"backend": "raft", "partition": role, "data_gateway": False},
+                id=f"{role}-partition",
+            ),
+            pytest.param({"backend": "raft", "partition": role}, id=f"{role}-raft"),
+            _quepaxa_backend(partition=role, test_id=f"{role}-quepaxa"),
+        )
+    ],
+    indirect=True,
 )
-def test_tenant_raft_partition(tenant_cluster):
+def test_tenant_peer_partition(tenant_cluster):
     """Keep all six processes and public listeners live throughout."""
     c = tenant_cluster
     links = c.links
     endpoints = _install_document_cluster(c, 2, documents=True)
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
+    owner = c.wait_for_metadata_work_owner() + 1
 
     def probe(node, tenant, expected, *, isolated=False):
         headers = _headers(tenant, "tenant_docs")
@@ -1710,37 +1729,46 @@ def test_tenant_raft_partition(tenant_cluster):
             )
 
     def majority():
-        current = c.metadata_leader_id_once(request_timeout_s=1)
-        return current if current != leader else None
+        if c.backend == "quepaxa":
+            worker = c.quepaxa_metadata_work_owner_once()
+            current = None if worker is None else worker + 1
+        else:
+            current = c.metadata_leader_id_once(request_timeout_s=1)
+        return current if current != owner else None
 
     for node in (1, 2, 3):
         assert wait_until(lambda n=node: probe(n, "t0", 200), timeout_s=30)
-    assert probe(leader, "t1", 200)
+    assert probe(owner, "t1", 200)
     try:
         if c.metadata_fault:
-            # Separate the leader from both voters in both directions.
-            links.partition(leader)
+            # Separate the owner from both voters in both directions.
+            links.partition(owner)
             successor = wait_until(majority, timeout_s=45)
-            assert successor and successor != leader
+            assert successor and successor != owner
             assert probe(successor, "t1", 200)
             revoke()
             for node in (1, 2, 3):
-                assert probe(node, "t0", 403, isolated=node == leader)
+                # Only the isolated metadata listener may be unavailable.
+                # A data gateway at the same ordinal is a different process.
+                if c.tenant_data_gateway:
+                    assert wait_until(lambda n=node: probe(n, "t0", 403), timeout_s=30)
+                else:
+                    assert probe(node, "t0", 403, isolated=node == owner)
             assert probe(successor, "t1", 200)
             # Only links incident on the isolated voter drop traffic.
             assert links.rejected
         else:
-            # Stop all incoming data Raft messages. Even the permitted
+            # Stop all incoming data consensus messages. Even the permitted
             # tenant needs a quorum to revalidate its private grant.
             revoke()
-            assert probe(leader, "t0", 403)
+            assert probe(owner, "t0", 403)
             links.partition(1, 2, 3)
+            assert probe(owner, "t1", None, isolated=True)
             assert wait_until(lambda: len(links.rejected) >= 2, timeout_s=20)
-            assert probe(leader, "t1", None, isolated=True)
         c.assert_processes_alive()
     finally:
         links.partition()
-    assert c.metadata_stable_leader_id(timeout_s=30)
+    c.wait_for_metadata_work_owner()
     for node in (1, 2, 3):
         assert wait_until(lambda n=node: probe(n, "t1", 200), timeout_s=45)
         assert probe(node, "t0", 403)

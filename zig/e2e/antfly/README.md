@@ -296,6 +296,15 @@ require current grants before serving tenant rows. Both use the original
 replication backend. The rolling case verifies a cursor issued before the
 first process restart against a write made after the final restart.
 
+Run the live peer partition scenario from the same directory with
+`ANTFLY_E2E_QUEPAXA=1 uv run --locked python -m pytest -n0 test_tenant_failover.py::test_tenant_peer_partition`.
+The fixture keeps all six public listeners up. It isolates the catalog work
+owner, waits for a successor, then revokes one tenant while another continues
+reading. Only the isolated metadata listener may report unavailability in
+place of denial. A separate case cuts the data quorum and requires a read
+to return no rows while the gateway cannot validate its grant. Both cases
+check access again after the links heal.
+
 ## Matched public route observations
 
 To check all public database routes on a single candidate, build the combined
