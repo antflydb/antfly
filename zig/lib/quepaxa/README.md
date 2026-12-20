@@ -1167,8 +1167,10 @@ replica can trigger one quorum read at the same cut. A newer projection can
 answer a point lookup only when every intervening epoch proves the key
 unchanged. The [session record](../../pkg/antfly/src/metadata/transaction_session_record.zig)
 retains up to 16 such proofs per group, each covering up to 64 keys.
-Missing history and fingerprint collisions invalidate the proof. Scans and
-counts require the exact epoch. Session admission can reopen a conflicting
+Missing history and fingerprint collisions invalidate the proof. An exact
+presence probe bounds a keys-only seek to the single key, so it can use the
+same proof without transferring a sealed session payload. General scans
+and counts require the exact epoch. Session admission can reopen a conflicting
 read before execution and must check the original owner and any supplied
 tenure again. An uncertain SQL mutation is never replayed by this path.
 

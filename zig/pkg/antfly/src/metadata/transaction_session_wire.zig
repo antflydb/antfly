@@ -91,9 +91,23 @@ pub fn read(a: A, txn: *erased.ReadTxn, identity: Identity, request: Read) ![]u8
     var result: ReadResult = .{ .cut = cut };
     if (request.cut) |expected| {
         if (!std.meta.eql(expected, cut)) {
-            if (!std.meta.eql(expected.identity, identity) or request.selection != .get)
-                return std.json.Stringify.valueAlloc(a, result, .{});
-            const logical = try decodeBytes(scratch, request.selection.get, 512);
+            if (!std.meta.eql(expected.identity, identity)) return std.json.Stringify.valueAlloc(a, result, .{});
+            const logical = switch (request.selection) {
+                .get => |encoded| try decodeBytes(scratch, encoded, 512),
+                .scan => |range| point: {
+                    // Only an inclusive forward seek bounded immediately
+                    // after this key is a point observation. A wider scan
+                    // could hide an intervening insertion or deletion.
+                    if (!range.keys_only or range.reverse or range.exclusive or range.start == null or range.upper == null)
+                        return std.json.Stringify.valueAlloc(a, result, .{});
+                    const start = try decodeBytes(scratch, range.start.?, 512);
+                    const upper = try decodeBytes(scratch, range.upper.?, 512);
+                    if (upper.len != start.len + 1 or upper[start.len] != 0 or !std.mem.startsWith(u8, upper, start))
+                        return std.json.Stringify.valueAlloc(a, result, .{});
+                    break :point start;
+                },
+                else => return std.json.Stringify.valueAlloc(a, result, .{}),
+            };
             if (!try record.unchangedPoint(txn, scratch, identity.group, logical, expected.epoch, cut.epoch))
                 return std.json.Stringify.valueAlloc(a, result, .{});
             // The canonical value (including absence) is still the one at

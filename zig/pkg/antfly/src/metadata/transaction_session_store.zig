@@ -32,6 +32,7 @@ pub const Host = struct {
 
     pub const Remote = struct {
         open: *const fn (*anyopaque, A, RoutingContext) anyerror!Snapshot,
+        contains: ?*const fn (*anyopaque, []const u8) anyerror!bool = null,
         compare: *const fn (*anyopaque, []const u8, wire.Identity, *bool, RoutingContext) anyerror!bool,
     };
 
@@ -144,6 +145,9 @@ const Read = struct {
     fn contains(ptr: *anyopaque, key: []const u8) !bool {
         if (record.internalKey(key)) return false;
         const self = cast(ptr);
+        if (self.store.host.remote) |remote| {
+            if (remote.contains) |check| return check(self.physical.ptr, key);
+        }
         const a = self.arena.child_allocator;
         const physical = try record.keyAlloc(a, self.group, key);
         defer a.free(physical);

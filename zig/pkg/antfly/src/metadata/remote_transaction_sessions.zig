@@ -40,7 +40,7 @@ pub const Runtime = struct {
     pub fn init(self: *Runtime, a: A, source: Source) void {
         self.source = source;
         self.adapter_store = .{
-            .host = .{ .ptr = self, .remote = .{ .open = open, .compare = compare } },
+            .host = .{ .ptr = self, .remote = .{ .open = open, .compare = compare, .contains = Read.contains } },
             .max_compare_bytes = max_compare_bytes,
         };
         self.store = self.adapter_store.runtime(a);
@@ -161,6 +161,27 @@ const Read = struct {
         const entry = value.value.entry orelse return error.NotFound;
         if (!std.mem.eql(u8, entry.key, encoded)) return error.InvalidTransactionSessionRecord;
         return wire.decodeBytes(self.arena.allocator(), entry.value, record.max_bytes + record.max_receipt_growth);
+    }
+
+    fn contains(ptr: *anyopaque, key: []const u8) !bool {
+        const self = cast(ptr);
+        const a = self.arena.child_allocator;
+        if (key.len > 512) return error.InvalidTransactionSessionRecord;
+        const start = try wire.encodeBytes(a, key);
+        defer a.free(start);
+        // [key, key ++ 0) is exactly one byte-string key. A maximal key
+        // cannot carry the extra byte on the wire, so keep strict scan cuts.
+        var buffer: [512]u8 = undefined;
+        @memcpy(buffer[0..key.len], key);
+        const upper = if (key.len < buffer.len) blk: {
+            buffer[key.len] = 0;
+            break :blk try wire.encodeBytes(a, buffer[0 .. key.len + 1]);
+        } else null;
+        defer if (upper) |bytes| a.free(bytes);
+        const response = try self.query(a, .{ .scan = .{ .start = start, .upper = upper, .keys_only = true } });
+        defer response.deinit();
+        const entry = response.value.entry orelse return false;
+        return std.mem.eql(u8, entry.key, start);
     }
 
     fn count(ptr: *anyopaque, prefix: []const u8) !u64 {
@@ -354,8 +375,10 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectEqualStrings("receipt", (try ordered.last()).?.key);
     try std.testing.expect((try ordered.prev()) == null);
 
-    // A point lookup can consume the original cut after unrelated writes.
-    // Neither a scan nor a changed key may claim that same proof.
+    // Point lookups and exact presence probes can consume the original
+    // cut after unrelated writes. General scans and changed keys cannot.
+    var presence = try second.store.beginProbe();
+    defer presence.abort();
     {
         var edit = try first.store.beginWrite();
         errdefer edit.abort();
@@ -366,6 +389,9 @@ test "remote transaction sessions share commits and reject stale read cuts" {
     try std.testing.expectError(error.NotFound, current.get("still-missing"));
     try std.testing.expectError(error.SessionLeaseLost, current.get("another-session"));
     try std.testing.expectError(error.SessionLeaseLost, ordered.first());
+    try std.testing.expect(try presence.contains("receipt"));
+    try std.testing.expect(!try presence.contains("another"));
+    try std.testing.expectError(error.SessionLeaseLost, presence.contains("another-session"));
 
     // A second gateway touches the lease after the first has read
     // the session and before it reads the lease. Only the rebuilt edit may
