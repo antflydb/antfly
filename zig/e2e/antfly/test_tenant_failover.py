@@ -16,6 +16,7 @@
 """Exercise tenant isolation on private loopback clusters with durable roots."""
 
 import base64
+import ctypes
 import json
 import os
 import secrets
@@ -2801,16 +2802,40 @@ def test_tenant_snapshot_and_log(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _tenant_wat2wasm(wat):
+    # Use the same C API as the server so the matrix needs only one Wasmtime.
+    class ByteVec(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_size_t), ("data", ctypes.c_void_p)]
+
+    lib = ctypes.CDLL(os.environ["ANTFLY_WASMTIME_LIB"])
+    lib.wasmtime_wat2wasm.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ByteVec),
+    ]
+    lib.wasmtime_wat2wasm.restype = ctypes.c_void_p
+    lib.wasmtime_error_delete.argtypes = [ctypes.c_void_p]
+    lib.wasmtime_error_delete.restype = None
+    lib.wasm_byte_vec_delete.argtypes = [ctypes.POINTER(ByteVec)]
+    lib.wasm_byte_vec_delete.restype = None
+    source = wat.encode()
+    output = ByteVec()
+    error = lib.wasmtime_wat2wasm(source, len(source), ctypes.byref(output))
+    if error:
+        lib.wasmtime_error_delete(error)
+        raise ValueError("Could not compile tenant job fixture")
+    try:
+        return ctypes.string_at(output.data, output.size)
+    finally:
+        lib.wasm_byte_vec_delete(ctypes.byref(output))
+
+
 @pytest.mark.skipif(
     not os.environ.get("ANTFLY_WASMTIME_LIB"),
-    reason="requires Wasmtime C library and Python wat2wasm",
+    reason="requires the full Wasmtime C library",
 )
 @tenant_replication_backends
 def test_tenant_wasm_jobs(tenant_cluster):
-    import base64
-
-    import wasmtime
-
     c = tenant_cluster
     base = _install_document_cluster(c, 2, documents=True, delivery=True)[0]
     grant, sql, command = _tenant_worker(c, base, ["tenant_docs"])
@@ -2835,7 +2860,7 @@ def test_tenant_wasm_jobs(tenant_cluster):
             "id": name,
             "task": "wasm",
             "keys": [key],
-            "module": base64.b64encode(wasmtime.wat2wasm(wat)).decode(),
+            "module": base64.b64encode(_tenant_wat2wasm(wat)).decode(),
         }
 
     def run(data, expected):

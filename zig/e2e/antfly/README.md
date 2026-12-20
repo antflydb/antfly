@@ -376,7 +376,11 @@ support. It checks the SQL capability probe and uses the Go client to create,
 revoke and reissue a grant, checking stale revisions and scoped SQL reads.
 The route report observes the Python probe, while the Go test verifies the
 SDK requests directly. The tenant tools case uses Node.js to exercise the
-worker adapter. The snapshot and log case checks cursor scope across catalog
+worker adapter. The tenant Wasm job case compiles its fixtures with
+`wasmtime_wat2wasm` from the configured full Wasmtime C library. It checks
+that a permitted patch succeeds and that a rejected patch, a disallowed
+import, a looping module and an invalid result leave the row unchanged.
+The snapshot and log case checks cursor scope across catalog
 failover. During a grants shard outage every surviving gateway must serve
 all 24 default tenants. Other cases cover native and gateway SQL, PostgreSQL wire sessions
 and transactions, document transforms and restores, and transaction admission
