@@ -13,7 +13,7 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. The authenticated metadata join currently fails before revocation. |
+| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. Real account revocation passed between requests. Repeat during delivery. |
 | No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Resolve the separate uncertain seed write, sustained replacement and release-branch timeout. |
 | Bounded readers with writer progress | Eleven commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
@@ -260,6 +260,12 @@ Separate adverse cases on that binary are tracked independently.
 - An authenticated metadata leader returned 500 on the primary side of
   a ranked join. Require a joined result, deny the same request after
   withdrawing the right grant and allow a subsequent left-only query.
+  After allowing the metadata-only coordinator to acquire remote fences,
+  the distinct-table test passed on three replicated owners. The same
+  account read both joined rows, received the exact masked 400 response
+  after revocation, retained left-only access and saw the original hits
+  after regrant. This covers separate requests. The delivery-time check
+  still needs a live revocation while the join is in flight.
 - One independent setup attempt returned transaction_outcome_unknown on
   the seller seed. The expected rows were absent after 60 seconds.
   Preserve the original failure. Never resubmit an ambiguous mutation.

@@ -3980,6 +3980,10 @@ pub const ProvisionedTableReadSource = struct {
                 (try table_router.resolveCapturedGroupRoute(a, self.catalog, router.withBudget(.fromRequest(opts)), f, .prefer_leader)) orelse return error.GroupLeaderUnavailable
             else
                 .local;
+            if (route == .local) {
+                if (self.distributed_router) |router| if (router.localNodeId() == 0)
+                    return error.CatalogGenerationChanged;
+            }
             state.* = .{ .alloc = a, .source = self, .table = table, .route = route, .catalog_fence = f, .request = &req, .encoded = "", .graph_indexes = prepared.ranked_graph_indexes, .consistency = consistency, .admission_deadline_ns = admission_deadline };
             ready += 1;
             if (route == .remote) {
@@ -6294,9 +6298,17 @@ pub const ProvisionedTableReadSource = struct {
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !?query_api.QueryResponse {
         var req = requested;
-        const local = origin.local_read_source orelse return null;
-        if ((!local.remote_statement_fences_safe and !local.standalone_statement_owner) or (span.group_ids.len < 2 and !local.remote_statement_fences_safe and !req.hasDistributedFloor() and !statementRelations(req)) or
-            req.hierarchy_group_level == .unit or
+        // A metadata-only coordinator never owns a local range. Its local
+        // barrier need not implement capture. Each data owner supplies its
+        // own frozen fence through the existing ranked-pin protocol.
+        const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
+        const remote_only = if (comptime hosted) origin.router.localNodeId() == 0 else false;
+        if (!remote_only) {
+            const local = origin.local_read_source orelse return null;
+            if (!local.remote_statement_fences_safe and (!local.standalone_statement_owner or
+                (span.group_ids.len < 2 and !req.hasDistributedFloor() and !statementRelations(req)))) return null;
+        }
+        if (req.hierarchy_group_level == .unit or
             (req.hierarchy_grouped_matches and (req.order_by.len != 0 or req.field_projection_json.len != 0 or req.dense_queries.len != 0)) or
             (req.relation_aggregations_json.len != 0 and !statementRelations(req)) or
             (req.field_projection_json.len != 0 and !query_contract.fieldProjectionStorageEligible(req)) or
@@ -6327,11 +6339,10 @@ pub const ProvisionedTableReadSource = struct {
         const shard = (try scopedRankedShardRequest(alloc, statementProjectionInput(input), reachable or joining)) orelse return null;
         var adapter: ProvisionedTableReadSource = undefined;
         var borrowed: PreparedSpanRead = undefined;
-        const hosted = @TypeOf(origin) == *HostedProvisionedTableReadSource;
         if (comptime hosted) {
             if (isDocumentLookupBatch(req)) return null;
             adapter = ProvisionedTableReadSource.init(origin.replica_root_dir, origin.catalog, origin.read_safety_barrier);
-            adapter.local_read_source = local;
+            adapter.local_read_source = origin.local_read_source;
             adapter.join_statement = origin.join_statement;
             adapter.io_impl = origin.io_impl;
             _ = adapter.withDistributedRouting(origin.router, origin.executor, origin.internal_service_secret, origin.internal_service_issuer);

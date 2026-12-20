@@ -282,3 +282,67 @@ def test_hourly_pinned_ranked_join(replicated_cluster, same_table):
             },
         )
         assert set(rows) == {"00:order"}, rows
+
+        if not same_table:
+            check_right_revocation(cluster, left, right, query)
+
+
+def check_right_revocation(cluster, left, right, query):
+    """Recheck a remote right-table grant even on an existing connection."""
+    from urllib.parse import urlsplit
+
+    from conftest import AUTH_BOOTSTRAP_PASSWORD
+
+    leader = urlsplit(cluster.metadata_leader_public_url())
+    base = f"{leader.scheme}://{leader.hostname}:{leader.port}"
+    account = base + "/auth/v1/users/join_reader"
+    endpoint = f"{base}{leader.path}/tables/{left}/query"
+    with requests.Session() as admin, requests.Session() as reader:
+        admin.trust_env = reader.trust_env = False
+        admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        reader.auth = ("join_reader", os.urandom(16).hex())
+        created = admin.post(
+            account,
+            json={
+                "password": reader.auth[1],
+                "initial_policies": [
+                    {"resource": table, "resource_type": "table", "type": "read"}
+                    for table in (left, right)
+                ],
+            },
+            timeout=10,
+        )
+        assert created.ok, created.status_code
+
+        def read(payload):
+            response = reader.post(endpoint, json=payload, timeout=30)
+            assert response.status_code == 200, response.text[:256]
+            body = response.json()
+            result = body.get("responses", [body])[0]
+            assert result["status"] == 200, result
+            assert {h["_id"] for h in result["hits"]["hits"]} == PAIRS.keys()
+            return result
+
+        before = read(query)
+        assert all(f"{right}.label" in h["_source"] for h in before["hits"]["hits"])
+        revoked = admin.delete(
+            account + "/permissions",
+            params={"resource": right, "resourceType": "table"},
+            timeout=10,
+        )
+        assert revoked.ok, revoked.status_code
+        denied = reader.post(endpoint, json=query, timeout=30)
+        # Join admission intentionally masks an unreadable right table as
+        # InvalidQueryRequest. Require the exact public rejection and prove
+        # the same request works again when only that grant is restored.
+        assert denied.status_code == 400, denied.text[:256]
+        assert denied.text.strip() == "invalid query request"
+        read({k: v for k, v in query.items() if k != "join"})
+        restored = admin.post(
+            account + "/permissions",
+            json={"resource": right, "resource_type": "table", "type": "read"},
+            timeout=10,
+        )
+        assert restored.ok, restored.status_code
+        after = read(query)
+        assert after["hits"]["hits"] == before["hits"]["hits"]
