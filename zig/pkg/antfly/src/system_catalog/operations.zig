@@ -426,6 +426,9 @@ pub fn mutateSqlRoutine(svc: anytype, alloc: std.mem.Allocator, context: operati
 pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation.RequestContext, request: @import("lock_authority.zig").Request) ![]u8 {
     const types = @import("lock_authority.zig");
     if (!context.setting_admin) return error.Forbidden;
+    // Reclamation is scheduled from a catalog observation. Public lock
+    // calls cannot synthesize the private authority that guarded that scan.
+    if (request.operation == .notification_gc and context.metadata_work == null) return error.NotLeader;
     try context.ensureActive();
     try request.validate();
     if (request.standalone) return error.InvalidCatalogMutation;
@@ -443,7 +446,10 @@ pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_sql_lock_scope = bytes });
+    const receipt = if (request.operation == .notification_gc)
+        try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_sql_lock_scope = bytes })
+    else
+        try svc.proposeTransitionCommandWithReceipt(.{ .apply_sql_lock_scope = bytes });
     svc.unlockCatalogMutation();
     locked = false;
     svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;

@@ -53,6 +53,9 @@ pub const Source = struct {
 
     pub const VTable = struct {
         is_local_leader: *const fn (ptr: *anyopaque, group_id: u64) bool,
+        /// Capture a local catalog worker before reading its input. The
+        /// metadata proposal path checks this authority under its runtime lock.
+        capture_metadata: ?*const fn (*anyopaque, u64, RequestContext) anyerror!@import("antfly_local_sources").api_operation.GroupWorkToken = null,
         native_local: ?*const fn (*anyopaque, std.mem.Allocator, NativeSelection, RequestContext) anyerror!bool = null,
         commit_control_update: ?*const fn (*anyopaque, std.mem.Allocator, OwnedTransaction, []const transaction.TableCommitRequest, SyncLevel, RequestContext) anyerror!?transaction.CommitOutcome = null,
         /// Capture before reading a page or transaction control row. The

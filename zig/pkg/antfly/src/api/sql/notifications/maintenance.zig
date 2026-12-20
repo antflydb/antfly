@@ -51,7 +51,15 @@ pub fn advance(server: *Server, cursor: *Cursor) !bool {
             return self.server.source.systemCatalog(a, context, call);
         }
     };
-    const context: operation.RequestContext = .{ .setting_admin = true, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 250 * std.time.ns_per_ms };
+    var context: operation.RequestContext = .{ .setting_admin = true, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 250 * std.time.ns_per_ms };
+    if (server.cfg.deployment_mode != .standalone) {
+        const leadership = server.cfg.prepared_transaction_leadership orelse return false;
+        const capture = leadership.vtable.capture_metadata orelse return false;
+        context.metadata_work = capture(leadership.ptr, server.cfg.prepared_transaction_group_id, context) catch |err| switch (err) {
+            error.NotLeader => return false,
+            else => return err,
+        };
+    }
     return advanceCatalog(server.alloc, server.embedding_provider_runtime.io, Source{ .server = server }, context, server.cfg.prepared_transaction_group_id, server.cfg.deployment_mode == .standalone, cursor) catch |err| switch (err) {
         error.NotLeader => false,
         else => return err,

@@ -1042,8 +1042,12 @@ bounded maintenance pass. The catalog checks the worker token before proposal,
 and the SQL lock reducer checks the journal cut before applying cleanup. The
 linked test transfers ownership after the first worker reads a reclaimable
 block, rejects its delayed publication, and verifies reclamation on both stores
-after the successor commits it.
-[Metadata replication tests](../../bench/consensus/metadata_replication_test.zig)
+after the successor commits it. Raft captures the catalog incarnation, local
+node and term before the scan and rechecks them under the proposal lock.
+Both adapters reject cleanup without a worker token. The Raft test also
+transfers leadership away and back before resuming the old publication.
+[Metadata replication tests](../../bench/consensus/metadata_replication_test.zig) ·
+[Raft leadership transfer](../../pkg/antfly/src/metadata/agent_authority_test.zig)
 
 The managed catalog voter uses the shared replica directory claim and serving marker. It verifies the catalog checkpoint against its WAL before it registers the peer. Recovery requires the enrolled projection and can finish applying a receipt that committed before shutdown.
 

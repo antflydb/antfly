@@ -11063,6 +11063,10 @@ pub const MetadataHttpService = struct {
         if (expected_term) |term| {
             if (raft_status.hard.current_term != term) return error.NotLeader;
         }
+        if (request.metadata_work) |token| {
+            const current = try self.catalogTokenLocked(raft_status.id, raft_status.hard.current_term);
+            if (!std.meta.eql(current, token)) return error.NotLeader;
+        }
         if (work_token) |token| {
             const current = try self.jobTokenLocked(raft_status.id, raft_status.hard.current_term);
             if (!std.meta.eql(current, token)) return error.NotLeader;
@@ -11330,11 +11334,23 @@ pub const MetadataHttpService = struct {
         };
     }
 
-    fn jobTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !@import("job_state.zig").WorkToken {
+    fn catalogTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !api_operation.GroupWorkToken {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const incarnation = try store.getMetadataIncarnation(self.metadata_group_id) orelse return error.NotLeader;
-        try self.requireRaftAgentNamespace();
         return .{ .engine = .raft, .group = self.metadata_group_id, .node = node, .generation = term, .incarnation = incarnation };
+    }
+
+    pub fn acquireCatalogWork(self: *MetadataHttpService, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+        try self.lockRuntimeForRequest(request);
+        defer self.unlockRuntime();
+        const term = self.localMetadataLeadershipTermLocked() orelse return error.NotLeader;
+        return self.catalogTokenLocked(self.raft.host.http_host.host.cfg.local_node_id, term);
+    }
+
+    fn jobTokenLocked(self: *MetadataHttpService, node: u64, term: u64) !@import("job_state.zig").WorkToken {
+        const token = try self.catalogTokenLocked(node, term);
+        try self.requireRaftAgentNamespace();
+        return token;
     }
 
     pub fn acquireJobWork(self: *MetadataHttpService) !@import("job_state.zig").WorkToken {

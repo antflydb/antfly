@@ -446,7 +446,13 @@ pub const MetadataServer = struct {
                         const owner: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
                         return group == owner.metadata_group_id and owner.localMetadataLeadershipTerm() != null;
                     }
-                }.owns },
+                }.owns, .capture_metadata = struct {
+                    fn capture(raw: *anyopaque, group: u64, request: api_operation.RequestContext) !api_operation.GroupWorkToken {
+                        const owner: *service.MetadataHttpService = @ptrCast(@alignCast(raw));
+                        if (group != owner.metadata_group_id) return error.NotLeader;
+                        return owner.acquireCatalogWork(request);
+                    }
+                }.capture },
             };
             api_server_cfg.restore_validation = .{ .status = public_api_http_server.StatusSource.fromMetadataHttpService(svc), .factory = @import("../api/restore_catalog.zig").ValidationPort.SourceFactory.hosted(public_read_source, public_write_source) };
             api_server_cfg.shard_ops = if (owned_hosted_shard_ops) |ops| ops.adapter() else null;

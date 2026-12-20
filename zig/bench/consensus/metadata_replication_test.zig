@@ -580,9 +580,9 @@ test "QuePaxa HTTP catalog fences SQL notification reclamation after an owner ha
     };
     const owner = try second.claimWork(original.generation);
     const before = try second.readCut();
-    try std.testing.expectError(error.NotLeader, source.session.proposeTransitionCommandWithReceipt(.{
-        .apply_sql_lock_scope = try std.json.Stringify.valueAlloc(tmp, command, .{}),
-    }));
+    const admin = adapter.adminSource(&second);
+    try std.testing.expectError(error.NotLeader, admin.vtable.system_catalog.?(admin.ptr, tmp, request, .{ .sql_lock_mutate = command }));
+    try std.testing.expectError(error.NotLeader, source.systemCatalog(tmp, request, .{ .sql_lock_mutate = command }));
     try std.testing.expectEqualDeep(before, try second.readCut());
 
     var cursor: Driver.notificationCursor = .{};

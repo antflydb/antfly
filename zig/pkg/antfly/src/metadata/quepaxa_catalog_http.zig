@@ -773,7 +773,11 @@ fn AdapterFor(comptime Group: type) type {
                 return switch (call) {
                     .schema_validation_work => |query| operations.schemaValidationWork(&self.session, a, request, query),
                     .schema_validation_submit => |command| retryUnapplied(&self.session, request, Adapter.submitSchemaValidation, .{ a, request, command }),
-                    .sql_lock_read, .sql_lock_mutate => operations.callSqlLockAuthority(&self.session, a, request, call),
+                    .sql_lock_read, .sql_lock_mutate => blk: {
+                        var owned = request;
+                        owned.metadata_work = self.session.catalog_worker orelse return error.NotLeader;
+                        break :blk operations.callSqlLockAuthority(&self.session, a, owned, call);
+                    },
                     .sql_relation_boot_read => operations.callSqlRelationLifecycle(&self.session, a, request, call),
                     .scope_retirement_prepare, .scope_retirement_work, .scope_retirement_manifest, .scope_retirement_observation => operations.callScopeRetirement(&self.session, a, request, call),
                     .scope_retirement_submit => |submission| retryUnapplied(&self.session, request, Adapter.submitScopeRetirement, .{ a, request, submission }),

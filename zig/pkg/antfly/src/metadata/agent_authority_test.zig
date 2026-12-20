@@ -524,6 +524,32 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     const value = "{\"owner\":\"alice\",\"state\":\"queued\"}";
     const key = "documents/agents:research:late";
     try std.testing.expectError(error.NotLeader, binding.job_state.compareExchange(key, null, value, first_term));
+    // Plan a notification cleanup through the mounted catalog, then pause
+    // until the same node has lost and regained its leadership.
+    const locks = @import("../system_catalog/lock_authority.zig");
+    _ = try first.ensureTableTopologyProtocolReadyWithContext(.{}, @import("topology_protocol.zig").sql_notifications_version);
+    const selector = public_server.cfg.prepared_transaction_leadership.?;
+    const capture = selector.vtable.capture_metadata.?;
+    const scheduled = try capture(selector.ptr, group, .{});
+    const actor: locks.prepared.Actor = .{ .session_user = .bootstrap, .credential = "" };
+    const bytes = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, .{ .sql_lock_read = .{
+        .incarnation = @splat(0),
+        .standalone = false,
+        .actor = actor,
+        .database = 0,
+        .notification_work = .{},
+    } });
+    const cut = try std.json.parseFromSliceLeaky(locks.Snapshot, a, bytes, .{});
+    try std.testing.expect(cut.notification_capable);
+    const cleanup: @import("../system_catalog/server_call.zig").Call = .{ .sql_lock_mutate = .{
+        .admission = .{ .head = cut.head, .nonce = @splat(7) },
+        .incarnation = cut.incarnation,
+        .standalone = false,
+        .actor = actor,
+        .database = 1,
+        .backend = .{ .incarnation = cut.incarnation, .id = @splat(1), .fence = 1 },
+        .operation = .{ .notification_gc = .{ .scope = .{ .group = group, .database = 1, .incarnation = cut.incarnation } } },
+    } };
     try Election.transfer(first, 2);
     const other_term = try Election.wait(other, first_term);
     const next_server = servers[1].server.owned_public_http_server orelse return error.MissingPublicApiServer;
@@ -536,6 +562,14 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     try worker.prepareReplicatedLeadership(returned);
     const current = try authority.acquire();
     try std.testing.expect(current.node == token.node and current.generation > token.generation);
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true }, cleanup));
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, cleanup));
+    var foreign = try capture(selector.ptr, group, .{});
+    foreign.incarnation[0] ^= 1;
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = foreign }, cleanup));
+    const reply = try public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = try capture(selector.ptr, group, .{}) }, cleanup);
+    const applied = try std.json.parseFromSliceLeaky(locks.outcomes.Outcome, a, reply, .{});
+    _ = try applied.result();
     const outcome: research.Outcome = .{ .state = .succeeded, .phase = "done", .request = claimed.request, .result = "\"stale\"" };
     try std.testing.expectError(error.NotLeader, worker.finish(a, claimed, outcome));
     try std.testing.expectError(error.NotLeader, authority.publish(token, key, null, value));
