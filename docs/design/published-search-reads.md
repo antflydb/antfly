@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | 28 combined cases passed on main. Exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate, including revocation across real owners. |
+| No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate, including revocation across real owners. |
 | No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Repeat under sustained replacement and resolve the release-branch timeout. |
-| Bounded readers with writer progress | Ten commits during a single exact scan. All 144 decisions retired. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
+| Bounded readers with writer progress | Eleven commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -190,6 +190,47 @@ across four acknowledged full-index writes, eight times on the same
 server. The injected reranker failure released the binding each time.
 An immediate successful query then acquired that slot, and a further
 write did not change the visible rows when resuming its cursor.
+
+**Sustained main runs and a low-space failure.** Use the combined
+migration settings with `ANTFLY_HOURLY_BATCHES=600` and the single
+`distributed-120000-16-20` case. Each successful run used one server,
+16 shards, 24 seed transactions and four concurrent readers. Both had
+exact histograms, zero measured failures, 11 commits during a forced
+scan and 624 decisions retired with none pending.
+
+| Code | Reads (forced) | Elapsed | Materialized / overall read p99 | Batch p99 | Sampled data RSS / disk peak (KiB) |
+|---|---:|---:|---:|---:|---:|
+| `269f27d360` | 1,123 (76) | 448.038 s | 2.693 / 6.479 s | 1.227 s | 2,456,768 / 621,992 |
+| `d95d95e4c2` | 1,227 (79) | 499.162 s | 3.286 / 6.954 s | 1.466 s | 1,706,464 / 583,272 |
+
+Before checkpointing, the metadata apply log grew from 102,492 to
+138,376 KiB during a late sample window. Repeated writes to one head
+can stay below the key-count threshold. A 96-overwrite test failed
+on the old policy. Enabling the existing dirty-byte trigger preserved
+the pinned original and the latest value after reopen. The 12 frontier
+and 14 worker tests passed. The second successful run sampled 81 times
+at eight-second intervals. The metadata log peaked at 32,788 KiB,
+dropped four times and ended at 18,460 KiB. This is an adaptive soft
+trigger. Larger dirty working sets can require more space. Compilers
+were active on this host, so repeat latency comparisons in isolation.
+
+A separate attempt at `d95d95e4c2` **failed** during seed reconciliation.
+Full-text workers exhausted their retries on `CapacityUnavailable`.
+The storage boundary reported `StorageKernelFailure`, committed writes
+returned pending, and a primary scan returned 504 after 5.01 s. A
+read-index timeout reported a busy Raft lock. Disk availability measured
+after failure was below the 16 GiB safety floor. The metadata WAL was
+only 8,212 KiB. Do not attribute the lock delay to checkpointing or
+assume the passing rerun with more space resolves it.
+
+The prolonged denial regression reproduced `AsyncWorkerFailed` before
+`ecf69fe0d5`. Afterwards both visibility waits returned capacity denial,
+replay resumed after capacity returned without a new notification, and
+the persistent ambiguous-write test still stopped at its retry limit.
+Run `zig build statement-admission-test -Dstrip=true -j1` (28 passed).
+The compiled boundary now round trips capacity denial as status 1164.
+Both `antfly-api-pk-restore-error-identity-test` cases passed. Still
+require a cluster pressure-and-recovery run on the integrated binary.
 
 **Revised main candidate, December 19, 2026.** The binary with code
 through `269f27d360` passed all 28 local cases in 856.15 s. Repeat the
