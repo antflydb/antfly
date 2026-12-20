@@ -87,7 +87,12 @@ FOCUSED = {
     REPLICA_FOCUS: {
         "test_tenant_failover": {
             "test_encrypted_tenant_document_grant_withdrawal": (None,),
-            "test_encrypted_tenant_policy_transfer": ("document-3", "relational-1"),
+            "test_encrypted_tenant_policy_transfer": (
+                "portable-document-3",
+                "portable-relational-1",
+                "native-document-3",
+                "native-relational-1",
+            ),
         },
         "test_backup_restore": {
             "test_raft_encrypted_checkpoint_catches_up_offline_voter": ("3", "5"),

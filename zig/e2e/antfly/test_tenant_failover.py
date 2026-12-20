@@ -2280,11 +2280,33 @@ def test_tenant_policy_transfer(
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_mode,shards", [("document", 3), ("relational", 1)])
-def test_encrypted_tenant_policy_transfer(request, monkeypatch, storage_mode, shards):
-    """Recover a volume-protected portable repository with fresh Raft keys."""
+@pytest.mark.parametrize("backup_format", ["portable", "native"])
+def test_encrypted_tenant_policy_transfer(
+    request, monkeypatch, storage_mode, shards, backup_format
+):
+    """Recover onto fresh Raft keys, withholding the native checkpoint key."""
     from encrypted_volumes import encrypted_disk
 
+    from test_encrypted_volume_recovery import keyring
+
     with encrypted_disk("tenant-recovery") as (work, offline):
+        historical = []
+        replacement = work / "replacement.json"
+
+        def allow_historical_key(enabled):
+            current = json.loads(replacement.read_bytes())
+            if enabled:
+                current["keys"].extend(historical)
+            else:
+                current["keys"] = [
+                    key for key in current["keys"] if key["id"] == current["active"]
+                ]
+                assert len(current["keys"]) == 1
+            pending = replacement.with_suffix(".pending")
+            pending.touch(mode=0o600)
+            pending.write_text(json.dumps(current))
+            pending.replace(replacement)
+
         roots = []
 
         @contextmanager
@@ -2299,20 +2321,73 @@ def test_encrypted_tenant_policy_transfer(request, monkeypatch, storage_mode, sh
                 env.setenv("TMPDIR", str(work))
                 for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"):
                     env.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
+                if roots and backup_format == "native":
+                    env.setenv(
+                        "ANTFLY_RAFT_PRIMARY_KEYRING",
+                        str(keyring(replacement, "replacement")),
+                    )
                 with _tenant_cluster(request, env, encrypted_root=work) as c:
+                    if not roots and backup_format == "native":
+                        ring = Path(c.process_env["ANTFLY_RAFT_PRIMARY_KEYRING"])
+                        historical.extend(json.loads(ring.read_bytes())["keys"])
                     assert (
                         work.is_mount() and c.root.stat().st_dev == work.stat().st_dev
                     )
                     roots.append(c.root)
                     yield c
 
-        _check_tenant_policy_transfer(cluster, work, storage_mode, shards, "portable")
+        _check_tenant_policy_transfer(
+            cluster,
+            work,
+            storage_mode,
+            shards,
+            backup_format,
+            allow_historical_key=allow_historical_key
+            if backup_format == "native"
+            else None,
+        )
         assert len(roots) == 2
     record_volume_evidence(request)
 
 
+def _verify_tenant_checkpoints(source, repository, shards, revoked):
+    from recovery_files import assert_no_cleartext
+    from test_backup_restore import _table_directory_stores, _verify_directory_key
+
+    # Match each checkpoint to exactly one live owner before the source goes away.
+    owners = {}
+    for node in source.data_node_ids:
+        replica = source.root / f"data-{node}-replicas"
+        identity = (replica / "root_identity.checkpoint").read_bytes()
+        for path in replica.glob("group-*/table-db/directory.key"):
+            group = int(path.parent.parent.name.removeprefix("group-"))
+            (primary, owner), _ = _table_directory_stores(
+                replica, group, identity, "raft"
+            )
+            assert primary == path.parent and path.read_bytes() not in owners
+            owners[path.read_bytes()] = (group, owner)
+
+    groups = set()
+    ring = source.process_env["ANTFLY_RAFT_PRIMARY_KEYRING"]
+    for envelope in repository.rglob("primary-lsm/directory.key"):
+        group, owner = owners[envelope.read_bytes()]
+        assert group not in groups
+        groups.add(group)
+        _verify_directory_key(source.cli_binary, envelope.parent, owner, ring, "test")
+        assert_no_cleartext(
+            envelope.parent, [revoked.encode(), _native_key("t139", "a").encode()]
+        )
+    assert len(groups) == shards + 1
+
+
 def _check_tenant_policy_transfer(
-    recovery_cluster, tmp_path, storage_mode, shards, backup_format
+    recovery_cluster,
+    tmp_path,
+    storage_mode,
+    shards,
+    backup_format,
+    *,
+    allow_historical_key=None,
 ):
     """Restore all tables privately and reconcile later withdrawals before serving."""
     repository = tmp_path / "repository"
@@ -2395,6 +2470,8 @@ def _check_tenant_policy_transfer(
             assert len(protected) == shards and len(manifests) == shards + 1
             policies = {bytes(m["primary"]["row_policy_digest"]) for m in protected}
             assert len(policies) == 1 and len(next(iter(policies))) == 32
+            if allow_historical_key:
+                _verify_tenant_checkpoints(source, repository, shards, revoked)
         else:
             assert not manifests
         _seed_cluster_docs_when_writable(source, admin, "tenant_grants", withdrawals)
@@ -2416,12 +2493,30 @@ def _check_tenant_policy_transfer(
         assert admitted.status_code == 202, admitted.text[:250]
         job_id = admitted.json()["job_id"]
 
+        waiting = None
+
         def terminal():
+            nonlocal waiting
             response = admin.get(base + "/restore/jobs/" + job_id, timeout=10)
             if response.status_code == 503:
                 return None
             assert response.status_code == 200, response.text[:200]
             job = response.json()
+            if (
+                allow_historical_key
+                and waiting is None
+                and job.get("error") == "NativeBackupRestoreKeyringUnavailable"
+            ):
+                assert job["phase"] == "running"
+                for endpoint in destination.data_api_urls:
+                    for table in ("tenant_docs", "tenant_grants"):
+                        response = admin.get(f"{endpoint}/tables/{table}", timeout=10)
+                        assert response.status_code == 404, (
+                            table,
+                            response.status_code,
+                        )
+                waiting = job["attempt_id"]
+                allow_historical_key(True)
             if job["phase"] in ("succeeded", "failed", "cancelled"):
                 return job
 
@@ -2434,6 +2529,10 @@ def _check_tenant_policy_transfer(
                 if "err=" in line or "restore failed" in line
             ][-8:],
         )
+        if allow_historical_key:
+            assert waiting is not None and job["attempt_id"] == waiting
+            assert "error" not in job
+            allow_historical_key(False)
         assert job["result"]["committed_table_count"] == 2
         for name in ("tenant_docs", "tenant_grants"):
             response = admin.get(

@@ -11012,7 +11012,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 17-case recovery check from the repository root with the E2E
+Run the 19-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -11034,22 +11034,33 @@ Four portable handoffs cover document and relational tables in both
 directions between Raft and QuePaxa with protection enabled on both
 clusters. The tenant test withdraws a grant across failover and checks
 document queries, change polling and jobs after restart while a second
-tenant retains vector access. Two more cases restore tenant policies on
-document and relational tables. The source cluster and its keyrings are
-removed before the portable repository is remounted on the encrypted
-volume. The fresh Raft cluster must quarantine restored rows across voter
+tenant retains vector access. Four cases restore tenant policies on
+document and relational tables from portable and native backups. The
+test removes the source cluster and its keyring files before remounting
+the encrypted repository volume. The fresh Raft cluster must quarantine restored rows across voter
 restarts and reject archived grants after policy installation. Reissuing
 current grants must leave a tenant withdrawn after backup unable to read.
-These cases rely on volume encryption for the repository. They do not
-test a separately encrypted portable stream.
+The portable cases use volume encryption for the repository and do not
+test a separately encrypted stream.
+
+The native cases match each retained primary envelope to a source voter
+and verify its owner and wrapping key. A fresh cluster starts with only
+the replacement primary key. The restore must report
+`NativeBackupRestoreKeyringUnavailable` and keep both tables unpublished
+on all data endpoints. Supplying the historical key must let the same
+attempt finish. The test then removes it from the destination keyring
+before restarting each voter. The retained checkpoint still requires
+the historical key for future recovery.
 
 Every case must report a mounted encrypted
 volume and complete cleanup. This scope uses local connections and provides
 no evidence about deployed TLS or cloud recovery identities.
 
-Both tenant restores, the grant withdrawal case and the Go gateway SDK
-check passed on encrypted APFS with stripped macOS Debug CLI
+All four tenant restores, the grant withdrawal case and the Go gateway
+SDK check passed on encrypted APFS with stripped macOS Debug CLI
 `2c01887d55de`. Each restore transferred 140 tenants to a fresh cluster.
+The two native runs verified six retained primary envelopes in total,
+including one grant shard in each backup.
 The original 15 cases passed on encrypted APFS in 707.19 seconds with
 stripped macOS Debug CLI `d9f5a8216c1c`. The separate QuePaxa
 activation tests verified that both backup endpoints returned
