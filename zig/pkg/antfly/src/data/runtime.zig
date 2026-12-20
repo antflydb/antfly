@@ -8041,7 +8041,7 @@ pub const DataServer = struct {
         // proves delivery, but only the next coordinator ACK proves all
         // followers retired. Never use the trace as a visibility input.
         fn traceConfirmed(self: @This(), table: []const u8, req: antfly.db.types.BatchRequest) void {
-            if (comptime @hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0) {
+            if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
                 // The storage name is a random physical binding. It cannot
                 // be compared to the logical qualification table name.
                 if (std.c.getenv("ANTFLY_HOURLY_RETIREMENT\x00") == null) return;

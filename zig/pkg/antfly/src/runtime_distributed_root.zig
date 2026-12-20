@@ -18,6 +18,7 @@
 const options = @import("build_options");
 pub const statement_decoder = @hasDecl(options, "statement_decoder") and options.statement_decoder;
 pub const statement_migrate = @hasDecl(options, "statement_migrate") and options.statement_migrate;
+pub const statement_terminal_trace = @hasDecl(options, "statement_terminal_trace") and options.statement_terminal_trace;
 pub const statement_qualification_table = if (@hasDecl(options, "statement_qualification_table")) options.statement_qualification_table else "";
 pub const antfly_sources = @import("source_owner_control.zig");
 

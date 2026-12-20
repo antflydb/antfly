@@ -236,6 +236,10 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     production_build_options.addOption(bool, "statement_decoder", timeline_mode != .off or qualification_table.len != 0);
     production_build_options.addOption(bool, "statement_migrate", timeline_mode == .migrate);
     production_build_options.addOption([]const u8, "statement_qualification_table", qualification_table);
+    // Observe the automatic migration path without changing table selection
+    // or enabling qualification fault injection in that binary.
+    const trace_terminal = b.option(bool, "statement-terminal-trace", "Compile opt-in coordinator retirement traces for isolated qualification") orelse false;
+    production_build_options.addOption(bool, "statement_terminal_trace", trace_terminal or qualification_table.len != 0);
     const shared_lake_execution = b.option(bool, "shared-lake-execution", "Execute whole lake index attempts in the serverless owner") orelse false;
     const lake_source_options = b.addOptions();
     lake_source_options.addOption(bool, "shared_lake_execution", false);
