@@ -18,10 +18,12 @@ package sdk
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -36,6 +38,34 @@ func TestTenantFrameSize(t *testing.T) {
 		if _, err := tenantFrameSize(lengths[0], lengths[1]); err != errTenantBackup {
 			t.Fatalf("accepted invalid frame lengths %v", lengths)
 		}
+	}
+}
+
+type tenantFrameWrites [][]byte
+
+func (w *tenantFrameWrites) Write(p []byte) (int, error) {
+	*w = append(*w, bytes.Clone(p))
+	return len(p), nil
+}
+
+func TestTenantFrameLengthPrefix(t *testing.T) {
+	aead, err := tenantBackupCipher(bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writes tenantFrameWrites
+	w := tenantSegmentWriter{w: &writes, aead: aead}
+	raw := json.RawMessage(`"` + strings.Repeat("x", 256) + `"`)
+	if err := w.frame(raw, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 1 {
+		t.Fatalf("got %d writes for one frame", len(writes))
+	}
+	frame := writes[0]
+	want := len(raw) + aead.Overhead()
+	if len(frame) != 4+want || binary.BigEndian.Uint32(frame) != uint32(want) {
+		t.Fatalf("expected a four-byte length prefix followed by %d encrypted bytes, got %x", want, frame)
 	}
 }
 

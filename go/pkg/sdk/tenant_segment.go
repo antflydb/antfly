@@ -101,8 +101,7 @@ func (s *tenantSegmentWriter) entry(e *TenantLogEntry) error {
 	return s.frame(e, e.Sequence)
 }
 
-// Check both lengths before adding them. The frame bound also leaves
-// room for the four-byte length prefix on 32-bit targets.
+// The frame length covers the encrypted payload, excluding its length prefix.
 func tenantFrameSize(payload, overhead int) (int, error) {
 	if overhead < 0 || overhead > maxLogFrame || payload < 0 || payload > maxLogFrame-overhead {
 		return 0, errTenantBackup
@@ -116,10 +115,11 @@ func (s *tenantSegmentWriter) frame(value any, ordinal uint64) error {
 		return err
 	}
 	size, err := tenantFrameSize(len(raw), s.aead.Overhead())
-	if err != nil || size > maxLogFrame {
-		return errTenantBackup
+	if err != nil {
+		return err
 	}
-	prefix := binary.BigEndian.AppendUint32(make([]byte, 0, size+4), uint32(size))
+	// Let Seal append to the prefix without computing a combined capacity.
+	prefix := binary.BigEndian.AppendUint32(nil, uint32(size))
 	return s.write(s.aead.Seal(prefix, nil, raw, binary.BigEndian.AppendUint64(s.header, ordinal)))
 }
 
