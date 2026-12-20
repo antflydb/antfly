@@ -4867,6 +4867,7 @@ test "QuePaxa HTTP research worker publication uses the persisted group owner ge
         try std.testing.expect(try cap.remove(key, &antfly.metadata.job_state.digest(inactive), last.generation));
         cluster.stop(2);
         try std.testing.expectError(error.QuorumUnavailable, b.claim(last.generation));
+        try std.testing.expectError(error.ReadUnavailable, b.workAuthority().acquire());
     }
 }
 

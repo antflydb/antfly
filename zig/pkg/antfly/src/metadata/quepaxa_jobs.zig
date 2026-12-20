@@ -90,6 +90,16 @@ const owner_key = "quepaxa/job-owner-v1";
 
 pub const Owner = @import("quepaxa_owner.zig").Owner;
 
+// Public worker discovery and row reads have the same availability
+// contract. Keep protocol-specific failures on the operator/claim path.
+fn publicJobError(err: anyerror) anyerror {
+    return switch (err) {
+        error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => error.ReadUnavailable,
+        error.ConfigurationSealed => error.TopologyChanged,
+        else => err,
+    };
+}
+
 // The metadata checkpoint and each row mutation share the existing state
 // machine transaction. An ownership transfer uses the same log as job CAS.
 pub fn Group(comptime Peer: type) type {
@@ -347,7 +357,7 @@ pub fn Group(comptime Peer: type) type {
             const self: *Self = @ptrCast(@alignCast(raw));
             try self.mutex.lock(self.peer.io);
             defer self.mutex.unlock(self.peer.io);
-            return self.tokenFor(try self.requireLocal(try self.readPrefix()));
+            return self.tokenFor(try self.requireLocal(self.readPrefix() catch |err| return publicJobError(err)));
         }
 
         pub fn workAuthority(self: *Self) jobs.GroupWorkAuthority {
@@ -357,7 +367,7 @@ pub fn Group(comptime Peer: type) type {
         fn publish(raw: *anyopaque, token: jobs.WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
             const self: *Self = @ptrCast(@alignCast(raw));
             if (!jobs.isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
-            return self.compareExchange(key, expected, value, token.generation, token);
+            return self.compareExchange(key, expected, value, token.generation, token) catch |err| return publicJobError(err);
         }
 
         pub fn persistence(self: *Self) jobs.Persistence {
@@ -402,11 +412,7 @@ pub fn Group(comptime Peer: type) type {
             };
             var capture = Capture{ .group = self, .alloc = a, .key = key, .incarnation_id = id };
             const source: std.Random.IoSource = .{ .io = self.peer.io };
-            _ = self.peer.readSnapshot(self, source.interface(), self.max_entries, self.max_rounds, &capture) catch |err| switch (err) {
-                error.QuorumUnavailable, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ProposalBudgetExhausted, error.ReadApplyBudgetExhausted => return error.ReadUnavailable,
-                error.ConfigurationSealed => return error.TopologyChanged,
-                else => return err,
-            };
+            _ = self.peer.readSnapshot(self, source.interface(), self.max_entries, self.max_rounds, &capture) catch |err| return publicJobError(err);
             return capture.row;
         }
 
@@ -548,7 +554,7 @@ pub fn Voter(comptime Peer: type) type {
 
         fn assignedWorker(raw: *anyopaque) !?u64 {
             const group: *Group(Peer) = @ptrCast(@alignCast(raw));
-            const owner = (try group.owner()) orelse return null;
+            const owner = (group.owner() catch |err| return publicJobError(err)) orelse return null;
             return owner.node;
         }
 
