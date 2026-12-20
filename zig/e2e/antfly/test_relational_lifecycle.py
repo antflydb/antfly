@@ -18,6 +18,7 @@
 import json
 
 import pytest
+import requests
 import test_auth as auth
 from helpers import read_committed_document, wait_until
 from test_auth import AUTH_BOOTSTRAP_PASSWORD, _basic_auth
@@ -302,7 +303,14 @@ def _assert_check_repair(api, prefix="/tables", *, cluster=None):
         "id": -1
     }
     schema["checks"] = [{"name": "positive", "column": "id", "op": "gt", "value": 0}]
-    api.put(f"{prefix}/checks/schema", schema)
+    try:
+        api.put(f"{prefix}/checks/schema", schema)
+    except requests.HTTPError as exc:
+        # A lost schema response may follow a committed transition. Preserve
+        # the first failure and the voters' observations without resubmitting.
+        if cluster is not None:
+            exc.add_note(cluster.debug_logs()[-24000:])
+        raise
 
     def constraint_invalid(client):
         status = _constraint_status(client, "checks", prefix)

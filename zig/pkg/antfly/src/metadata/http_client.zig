@@ -2126,13 +2126,30 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         schema_json: []const u8,
     ) !void {
+        return self.updateSchemaWithBudget(base_uri, table_name, schema_json, null);
+    }
+
+    pub fn updateSchemaWithBudget(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, schema_json: []const u8, budget: ?RequestBudget) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
             routes.Routes.internal_table_schema_suffix,
         });
         defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .PUT, path, schema_json, error.InvalidSchemaUpdateRequest, error.TableNotFound, error.TableTransitionActive);
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        var response = try self.executeTableMutationOnce(.{
+            .method = .PUT,
+            .uri = uri,
+            .body = schema_json,
+            .content_type = "application/json",
+            .timeout_ms = default_request_timeout_ms,
+        }, budget);
+        defer response.deinit(self.alloc);
+        mapResponseStatus(response, error.InvalidSchemaUpdateRequest, error.TableNotFound, error.TableTransitionActive) catch |err| switch (err) {
+            error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
     }
 
     pub fn mutateSchema(
@@ -2142,6 +2159,18 @@ pub const MetadataHttpClient = struct {
         mode: tables_api.SchemaMutationMode,
         body: []const u8,
         expected_version: ?u32,
+    ) !tables_api.SchemaMutationResult {
+        return self.mutateSchemaWithBudget(base_uri, table_name, mode, body, expected_version, null);
+    }
+
+    pub fn mutateSchemaWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        mode: tables_api.SchemaMutationMode,
+        body: []const u8,
+        expected_version: ?u32,
+        budget: ?RequestBudget,
     ) !tables_api.SchemaMutationResult {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
@@ -2168,17 +2197,14 @@ pub const MetadataHttpClient = struct {
             header_count = 2;
         }
 
-        var resp = self.executeWithRetryPolicy(.{
+        var resp = try self.executeTableMutationOnce(.{
             .method = .POST,
             .uri = uri,
             .headers = headers_buf[0..header_count],
             .body = body,
             .content_type = if (mode == .merge_patch) "application/merge-patch+json" else "application/json",
             .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        }, budget);
         defer resp.deinit(self.alloc);
         if (resp.status == 409 and
             responseHasHeaderValueAnyStatus(resp, routes.Routes.raft_mutation_outcome_header, routes.Routes.raft_mutation_outcome_not_proposed) and
@@ -2189,7 +2215,8 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         const WireResult = struct { version: u32, schema_json: []const u8 };
-        var parsed = try parseJson(WireResult, self.alloc, resp.body);
+        // The mutation may already be durable if its result cannot be decoded.
+        var parsed = parseJson(WireResult, self.alloc, resp.body) catch return error.MetadataMutationOutcomeUnknown;
         defer parsed.deinit();
         return .{
             .version = parsed.value.version,
@@ -2433,27 +2460,35 @@ pub const MetadataHttpClient = struct {
         try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound, budget);
     }
 
-    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror, budget: ?RequestBudget) !void {
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
+    /// The routing layer owns failover. Only a proven unsent request or
+    /// explicit non-admission / non-application permits another delivery.
+    fn executeTableMutationOnce(self: *MetadataHttpClient, req: http_common.HttpRequest, budget: ?RequestBudget) !http_common.HttpResponse {
         var delivery: http_common.RequestDeliveryTracker = .{};
-        const request = try applyRequestBudget(.{
-            .method = method,
-            .uri = uri,
-            .body = body orelse "",
-            .content_type = if (body != null) "application/json" else null,
-            .timeout_ms = default_request_timeout_ms,
-            .delivery_tracker = &delivery,
-        }, budget);
+        var request = try applyRequestBudget(req, budget);
+        request.delivery_tracker = &delivery;
         var response = internal_service_auth.executeRequest(self.alloc, self.executor, request, self.internal_service) catch |err| {
             const state = delivery.load();
             if (state == .not_sent or (state == .unknown and err == error.ConnectionRefused))
                 return error.RaftMutationRequestNotSent;
             return error.MetadataMutationOutcomeUnknown;
         };
-        defer response.deinit(self.alloc);
+        errdefer response.deinit(self.alloc);
         if (isMetadataMutationNotAdmittedResponse(response)) return error.NotLeader;
         if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
+        return response;
+    }
+
+    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror, budget: ?RequestBudget) !void {
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        var response = try self.executeTableMutationOnce(.{
+            .method = method,
+            .uri = uri,
+            .body = body orelse "",
+            .content_type = if (body != null) "application/json" else null,
+            .timeout_ms = default_request_timeout_ms,
+        }, budget);
+        defer response.deinit(self.alloc);
         mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
             error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
             else => return err,
@@ -3613,6 +3648,7 @@ fn consumerTests() type {
         test "metadata http client does not replay schema mutations after ambiguous transport failures" {
             const AmbiguousExecutor = struct {
                 attempts: usize = 0,
+                malformed: bool = false,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{
@@ -3621,15 +3657,21 @@ fn consumerTests() type {
                     };
                 }
 
-                fn execute(ptr: *anyopaque, _: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    try std.testing.expectEqual(http_common.Method.POST, req.method);
-                    try std.testing.expect(std.mem.endsWith(
-                        u8,
-                        req.uri,
-                        "/internal/v1/tables/docs/schema:mutate",
-                    ));
+                    try std.testing.expect(req.delivery_tracker != null);
+                    const suffix: []const u8 = switch (req.method) {
+                        .POST => "/internal/v1/tables/docs/schema:mutate",
+                        .PUT => "/internal/v1/tables/docs/schema",
+                        else => return error.UnexpectedMethod,
+                    };
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, suffix));
                     self.attempts += 1;
+                    if (self.malformed) return .{
+                        .status = 200,
+                        .content_type = try alloc.dupe(u8, "application/json"),
+                        .body = try alloc.dupe(u8, "{"),
+                    };
                     return error.ConnectionResetByPeer;
                 }
             };
@@ -3647,6 +3689,12 @@ fn consumerTests() type {
                 ),
             );
             try std.testing.expectEqual(@as(usize, 1), executor.attempts);
+            const uri = "http://127.0.0.1:9000";
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.updateSchema(uri, "docs", "{}"));
+            try std.testing.expectEqual(@as(usize, 2), executor.attempts);
+            executor.malformed = true;
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.mutateSchema(uri, "docs", .replace, "{}", null));
+            try std.testing.expectEqual(@as(usize, 3), executor.attempts);
         }
 
         test "metadata http client retries reallocation only before connection admission" {

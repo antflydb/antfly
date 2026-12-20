@@ -266,6 +266,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "transaction pre-decision Raft wait consumes admission delay and preserves response time",
         "data raft batch forwarding bounds routing campaigns deadlines and deterministic fallback",
         "internal batch forwarding headers are all-or-none and strictly parsed",
+        "metadata http client does not replay schema mutations after ambiguous transport failures",
         "metadata http client shares deadline and cancellation across retries",
         "system catalog write validation cache follows revisions and bounds admission",
         "system catalog peer publication avoids schema copies workload",

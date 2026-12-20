@@ -44015,11 +44015,14 @@ const RemoteMetadataSource = struct {
 
     fn remoteUpdateSchema(ptr: *anyopaque, _: std.mem.Allocator, table_name: []const u8, schema_json: []const u8) !void {
         const self: *RemoteMetadataSource = @ptrCast(@alignCast(ptr));
-        try self.withMetadataApiClient(void, struct {
-            fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: anytype) !void {
-                try client.updateSchema(base_uri, ctx.table_name, ctx.schema_json);
+        try self.withMetadataMutationApiClientControlled(void, struct {
+            fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: anytype) !void {
+                try client.updateSchemaWithBudget(base_uri, ctx.table_name, ctx.schema_json, .{
+                    .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
+                    .io = source.io,
+                });
             }
-        }.call, .{ .table_name = table_name, .schema_json = schema_json });
+        }.call, .{ .table_name = table_name, .schema_json = schema_json }, null, .direct);
         self.invalidateCache();
     }
 
@@ -44039,11 +44042,14 @@ const RemoteMetadataSource = struct {
             body: []const u8,
             expected_version: ?u32,
         };
-        const result = try self.withMetadataApiClient(
+        const result = try self.withMetadataMutationApiClientControlled(
             antfly.public_api.tables.SchemaMutationResult,
             struct {
-                fn call(_: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, ctx: Context) !antfly.public_api.tables.SchemaMutationResult {
-                    var remote = try client.mutateSchema(base_uri, ctx.table_name, ctx.mode, ctx.body, ctx.expected_version);
+                fn call(source: *RemoteMetadataSource, client: *antfly.metadata_http_client.MetadataHttpClient, base_uri: []const u8, forwarding: antfly.public_api.raft_mutation_forwarding.Context, ctx: Context) !antfly.public_api.tables.SchemaMutationResult {
+                    var remote = try client.mutateSchemaWithBudget(base_uri, ctx.table_name, ctx.mode, ctx.body, ctx.expected_version, .{
+                        .deadline_ns = source.awakeNs() +| @as(u64, forwarding.remaining_ms) * std.time.ns_per_ms,
+                        .io = source.io,
+                    });
                     defer remote.deinit(client.alloc);
                     return .{
                         .version = remote.version,
@@ -44058,6 +44064,8 @@ const RemoteMetadataSource = struct {
                 .body = body,
                 .expected_version = expected_version,
             },
+            null,
+            .direct,
         );
         self.invalidateCache();
         return result;
