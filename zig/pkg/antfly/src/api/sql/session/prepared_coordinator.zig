@@ -700,10 +700,11 @@ pub const Registry = struct {
         };
         var transport: ParticipantTransport = undefined;
         try transport.init(self.server);
-        transport.local_worker.recovery_deadline_ns = context.deadline_ns;
-        if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = context.deadline_ns;
+        const normalized = try context.platformDeadline();
+        transport.local_worker.recovery_deadline_ns = normalized.deadline_ns;
+        if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = normalized.deadline_ns;
         const worker = transport.worker();
-        (if (context.deadline_ns) |deadline|
+        (if (normalized.deadline_ns) |deadline|
             worker.resolveGroupUntil(a, part.route.route.group_id, part.table_name, request, deadline)
         else
             worker.resolveGroupWithCancellation(a, part.route.route.group_id, part.table_name, request, context.cancellation)) catch |err| {
@@ -1144,7 +1145,8 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
                 var transport: ParticipantTransport = undefined;
                 try transport.init(server);
                 const pass_deadline = @import("antfly_platform").time.monotonicNs() +| distributed.external_recovery_pass_timeout_ns;
-                const deadline = if (context.deadline_ns) |value| @min(value, pass_deadline) else pass_deadline;
+                const normalized = try context.platformDeadline();
+                const deadline = @min(normalized.deadline_ns orelse pass_deadline, pass_deadline);
                 transport.local_worker.recovery_deadline_ns = deadline;
                 if (transport.hosted) transport.hosted_worker.recovery_deadline_ns = deadline;
                 _ = distributed.recoverExternalTransaction(a, transport.worker(), source.authority(), seal.identity.operation_id, @import("antfly_platform").time.realtimeNs(), .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = deadline }) catch |err| {
