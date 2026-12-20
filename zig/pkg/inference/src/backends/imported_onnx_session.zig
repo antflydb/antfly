@@ -302,13 +302,14 @@ const BackendContext = union(enum) {
     fn importDenseStaticF32(
         self: *BackendContext,
         allocator: std.mem.Allocator,
+        name: []const u8,
         dtype: DType,
         shape: []const i64,
         values: []f32,
     ) !ops_mod.CT {
         return switch (self.*) {
             .native => |*ctx| if (comptime build_options.enable_native)
-                ctx.compute.importDenseTensor("", dtype, shape, values)
+                ctx.compute.importDenseTensor(name, dtype, shape, values)
             else
                 unreachable,
             .metal_hosted => |*ctx| {
@@ -379,11 +380,12 @@ pub const SharedBackendContext = struct {
     fn importDenseStaticF32(
         self: *SharedBackendContext,
         allocator: std.mem.Allocator,
+        name: []const u8,
         dtype: DType,
         shape: []const i64,
         values: []f32,
     ) !ops_mod.CT {
-        return self.ctx.importDenseStaticF32(allocator, dtype, shape, values);
+        return self.ctx.importDenseStaticF32(allocator, name, dtype, shape, values);
     }
 };
 
@@ -1081,7 +1083,7 @@ pub fn createSessionWithOptions(
             try concrete_inputs.put(allocator, input.name, Shape.init(std.meta.stringToEnum(ml.graph.DType, @tagName(input.dtype)) orelse return error.UnsupportedTensorType, input.shape));
         }
     }
-    var converted = try model.convertToGraphWithInputShapes(allocator, dim_overrides, if (options.input_shapes != null) &concrete_inputs else null);
+    var converted = try model.convertWithFusion(allocator, dim_overrides, if (options.input_shapes != null) &concrete_inputs else null, requested_backend == .native);
     errdefer converted.deinit(allocator);
 
     var folded = try ConstFoldPass.fold(allocator, &converted.graph);
@@ -1249,7 +1251,8 @@ pub fn createSessionWithOptions(
         allocator,
         &model,
         self.shared_backend_ctx,
-        static_params.names,
+        // Named dense weights and all their views must be ineligible for in-place donation.
+        self.static_names,
         static_params.node_ids,
         options.static_source,
     ) catch |err| {
@@ -1881,6 +1884,7 @@ fn buildStaticRuntimeInputs(
         const values = try model.loadInitializerData(allocator, name);
         const imported = backend_ctx.importDenseStaticF32(
             allocator,
+            name,
             init_dtype,
             init_shape,
             values,
@@ -3787,4 +3791,46 @@ test "retained ONNX shape snapshot propagates reader failures" {
     unused_model.external_reader = model.external_reader;
     const unused = try snapshotShapeTemplate(a, &unused_model);
     defer a.free(unused);
+}
+
+// Optional NCHW conformance and warm latency fixture. Reference files
+// contain little-endian dense f32 values, with one probability per pixel.
+test "native detector ONNX conformance" {
+    const a = std.heap.smp_allocator;
+    const env = @import("antfly_platform").env;
+    const path = env.getenv("ANTFLY_PROFILE_DB_MODEL") orelse return error.SkipZigTest;
+    var session = try createSession(a, path, .native);
+    defer session.close();
+    const buf = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, env.getenv("ANTFLY_PROFILE_DB_INPUT") orelse return error.MissingInput, a, .limited(4 * 1024 * 1024));
+    defer a.free(buf);
+    const expected = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, env.getenv("ANTFLY_PROFILE_DB_REF") orelse return error.MissingReference, a, .limited(4 * 1024 * 1024));
+    defer a.free(expected);
+    try std.testing.expectEqual(3 * 512 * 384 * 4, buf.len);
+    try std.testing.expectEqual(512 * 384 * 4, expected.len);
+    var input = try Tensor.initFloat32(a, "x", &.{ 1, 3, 512, 384 }, @alignCast(std.mem.bytesAsSlice(f32, buf)));
+    defer input.deinit();
+    const threshold: f32 = if (env.getenv("ANTFLY_PROFILE_DB_THRESHOLD")) |t| try std.fmt.parseFloat(f32, t) else 0.3;
+    for (0..16) |idx| {
+        const start = std.Io.Clock.awake.now(std.testing.io);
+        const outputs = try session.run(&.{input}, a);
+        defer {
+            for (outputs) |*out| out.deinit();
+            a.free(outputs);
+        }
+        const ns = start.durationTo(std.Io.Clock.awake.now(std.testing.io)).toNanoseconds();
+        var diff: f32 = 0;
+        var flips: usize = 0;
+        try std.testing.expectEqual(1, outputs.len);
+        try std.testing.expectEqual(512 * 384, outputs[0].asFloat32().len);
+        for (outputs[0].asFloat32(), std.mem.bytesAsSlice(f32, expected)) |actual, want| {
+            try std.testing.expect(std.math.isFinite(actual));
+            diff = @max(diff, @abs(actual - want));
+            flips += @intFromBool((actual > threshold) != (want > threshold));
+        }
+        if (!std.mem.eql(u8, buf, std.mem.sliceAsBytes(input.asFloat32()))) return error.ModifiedInput;
+        if (!(diff < 0.0001)) std.debug.print("max diff {d}, flips {d}\n", .{ diff, flips });
+        try std.testing.expect(diff < 0.0001);
+        try std.testing.expectEqual(0, flips);
+        std.debug.print("DB run {d} ns {d} diff {d} flips {d}\n", .{ idx, ns, diff, flips });
+    }
 }

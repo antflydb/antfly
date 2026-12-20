@@ -39,7 +39,10 @@ NDJSON_RESPONSE = "response_200 = cast(str, response.content)"
 
 # Keep original positional OCR arguments stable when the schema grows.
 KEYWORD_ONLY_FIELDS = {
-    "document_extraction_ocr_config": ("caption_format", "caption_revision", "content_aware"),
+    "inference_read_result": ("detector", "detections"),
+    "inference_read_object": ("detector", "detections"),
+    "inference_read_request": ("task", "detector"),
+    "document_extraction_ocr_config": ("caption_format", "caption_revision", "content_aware", "detector"),
 }
 
 

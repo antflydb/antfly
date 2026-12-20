@@ -2881,9 +2881,7 @@ test "document regional encoding bounds every provider and nested view before di
             self.calls += 1;
             const items = try a.alloc(readers.Result, 1);
             items[0] = .{ .text = "Total", .completion = .complete };
-            if (std.mem.eql(u8, model, "fast")) items[0].regions_json =
-                \\[{"id":0,"text":"Total","bbox":[0,0,256,256],"confidence":0.1}]
-            ;
+            if (std.mem.eql(u8, model, "fast")) items[0].regions = &.{.{ .id = 0, .text = "Total", .bbox = .{ 0, 0, 256, 256 }, .confidence = 0.1 }};
             return .{ .items = items, .execution = .{ .requested_items = 1, .serial_items = 1 } };
         }
         fn invokeCloudflare(_: *@This(), _: A, _: c.Binding, _: V, _: Control, _: *c.Run) anyerror!V {

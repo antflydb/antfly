@@ -13515,6 +13515,7 @@ pub const DocumentExtractionOcrConfig = struct {
     quality: ?DocumentExtractionTextQualityConfig = null,
     /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
+    detector: ?DocumentExtractionReaderConfig = null,
     /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     content_aware: ?bool = null,
 
@@ -13529,6 +13530,7 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "render", "render", true },
         .{ "quality", "quality", true },
         .{ "recovery_model", "recovery_model", true },
+        .{ "detector", "detector", true },
         .{ "content_aware", "content_aware", true },
     };
 
@@ -13576,6 +13578,10 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.recovery_model) |value| {
             try jw.objectField("recovery_model");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
             try jw.write(value);
         }
         if (self.content_aware) |value| {
@@ -34703,6 +34709,10 @@ pub const InferenceProviderType = enum {
 };
 
 pub const InferenceReadObject = struct {
+    /// Image-space detector evidence separate from recognition regions.
+    detections: ?[]const InferenceTextRegion = null,
+    /// Model selected for independent detection.
+    detector: ?[]const u8 = null,
     audio: OpenApiOptionalNullable(InferenceAudioReadMetadata) = .absent,
     /// Original document source ID.
     source_id: ?[]const u8 = null,
@@ -34738,6 +34748,8 @@ pub const InferenceReadObject = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "detections", "detections", true },
+        .{ "detector", "detector", true },
         .{ "audio", "audio", false },
         .{ "source_id", "source_id", true },
         .{ "number", "number", true },
@@ -34769,6 +34781,14 @@ pub const InferenceReadObject = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.detections) |value| {
+            try jw.objectField("detections");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         switch (self.audio) {
             .absent => {},
             .null_value => {
@@ -34866,6 +34886,10 @@ pub const InferenceReadObject = struct {
 
 /// Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
 pub const InferenceReadRequest = struct {
+    /// Image task. Read transcribes the image. Detect returns text locations in regions without transcription and accepts no prompt, token budget or second detector. Omit to infer detection for detector-only models.
+    task: ?[]const u8 = null,
+    /// Independent detector model for an image read. Run it before full-frame recognition and return its evidence in detections.
+    detector: ?[]const u8 = null,
     /// Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
     model: []const u8,
     audio_options: ?InferenceAudioReadOptions = null,
@@ -34886,6 +34910,8 @@ pub const InferenceReadRequest = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "task", "task", true },
+        .{ "detector", "detector", true },
         .{ "model", "model", false },
         .{ "audio_options", "audio_options", true },
         .{ "audio", "audio", true },
@@ -34907,6 +34933,14 @@ pub const InferenceReadRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.task) |value| {
+            try jw.objectField("task");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         try jw.objectField("model");
         try jw.write(self.model);
         if (self.audio_options) |value| {
@@ -35016,6 +35050,10 @@ pub const InferenceReadResponse = struct {
 };
 
 pub const InferenceReadResult = struct {
+    /// Image-space detector evidence separate from recognition regions.
+    detections: ?[]const InferenceTextRegion = null,
+    /// Model selected for independent detection.
+    detector: ?[]const u8 = null,
     audio: OpenApiOptionalNullable(InferenceAudioReadMetadata) = .absent,
     /// Original document source ID.
     source_id: ?[]const u8 = null,
@@ -35048,6 +35086,8 @@ pub const InferenceReadResult = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "detections", "detections", true },
+        .{ "detector", "detector", true },
         .{ "audio", "audio", false },
         .{ "source_id", "source_id", true },
         .{ "number", "number", true },
@@ -35077,6 +35117,14 @@ pub const InferenceReadResult = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.detections) |value| {
+            try jw.objectField("detections");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
+            try jw.write(value);
+        }
         switch (self.audio) {
             .absent => {},
             .null_value => {

@@ -23,13 +23,13 @@ Native extraction still runs first. A page whose only trigger is `too_short` can
 | region | A compact interior envelope around **all** nonwhite pixels, including faint marks. Keep padding and decline extreme aspect ratios. | One standard reader request with `ink_region:left:top:right:bottom` in the trigger reasons |
 | uncertain | Any remaining case, including ambiguous photographs, transparent pixels, excessive size and unsupported codecs | Original page sent to the configured reader |
 
-A crop contains all disconnected marks together to preserve order and table structure. The detector never estimates a negative from downsampled pixels. It does not infer the absence of text on a photograph. The existing PaddleOCR detector belongs to its multistage recognition pipeline. There is no requirement to install a second reader.
+A crop contains all disconnected marks together to preserve order and table structure. The detector never estimates a negative from downsampled pixels. It does not infer the absence of text on a photograph. An optional learned detector can provide complementary evidence. There is no requirement to install a second reader.
 
 Page dimensions remain those of the original render. Validate reader region boxes in crop coordinates and translate them before the normal page rotation and grounding checks. Discard untyped aggregate crop boxes. Keep native review overlays, recovery and captions independent. Both skips count as OCR not applicable and do not claim an inference attempt.
 
 Detection runs within admitted render windows before compacting reader batches. A borrowed raster is cropped in place. For PNG, decode one page at a time under the window allocator, cap analysis at 4 Mi pixels and cap replacement bytes at the original wire size. WebP falls back to the full reader. Content-aware producers avoid speculative single-page reads and cross-producer window sharing. A deployment can therefore see **lower** throughput on dense workloads. The default path keeps these optimizations.
 
-The existing unit fingerprint includes extraction status and trigger reasons. No new unit layout is required. Ordered catalogs containing the option, even explicit false, require effect protocol 26. Upgrade replicas before writing the new recipe.
+The existing unit fingerprint includes extraction status and trigger reasons. Only units with grounded evidence use the extended fingerprint. Ordered catalogs containing the option, even explicit false, require effect protocol 26. Upgrade replicas before writing the new recipe.
 
 ## Qualification
 
@@ -69,30 +69,38 @@ The pixel detector declined to crop or skip any of 11 sampled Grepstein first pa
 
 ## Detection and unified page routing
 
-The Python SDK exposes a candidate pipeline for rendered pages. It runs independently of the database enrichment scheduler. A server-side PDF reader using `prompt: "grounding"` projects literal blocks before evaluating quality or corroborating recovery. A visual producer still publishes separately. To generate both outputs from **one** model call, use the SDK coordinator below and a dedicated candidate table. No existing artifact or reviewer journal is replaced.
+The enrichment runtime owns routing and publication. Inference owns model loading, preprocessing, execution and decoding. A reader alone remains sufficient. To add independent detection, install a detector on the inference host and configure its reader separately. Use a local detector and a remote primary by configuring the primary's API URL independently.
 
-```python
-from antfly.paddle_detection import PaddleDetector
-from antfly.page_routing import route_page
-
-# Reuse this session across pages. Supply local, verified DB detector weights.
-detector = PaddleDetector("mobile.onnx", side=512, threads=4)
-page = route_page(
-    rendered_page, inference_client, primary_model,
-    detector=detector, recovery=recovery_model, max_regions=4,
-)
-if not page.issues:
-    receipt = page.publish(db_client, "page_candidates",
-                           source_sha256=pdf_digest, page_number=page_number)
+```sh
+antfly inference pull hf:PaddlePaddle/PP-OCRv5_mobile_det_onnx --models-dir models/readers
 ```
 
-Use immutable model references and an opaque Pillow RGB or RGBA page up to 4 Mi pixels. The optional detector requires RapidOCR 3.10.1 and ONNX Runtime. The [mobile detector export](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx) is verified against the SHA-256 in the adapter before session creation. No automatic download or recognizer initialization occurs. For remote detection use `ReaderDetector(client, model)` or `detect(client, model, images)` from the same routing module. This uses the existing authenticated `/ai/v1/read` transport with the exact prompt `detect` on a multistage reader. It disables recognition, layout and ordering stages on a borrowed view. Deploy the updated reader or configure a detector-only model before use. Requests accept up to four images and 8 Mi pixels in total, executed serially in the multistage backend. Remote regions use pixel boxes and confidence. The CPU adapter additionally exposes polygons.
+The v6 tiny and small alternatives are `hf:PaddlePaddle/PP-OCRv6_tiny_det_onnx` and `hf:PaddlePaddle/PP-OCRv6_small_det_onnx`. Use the installed detector ID in the recipe. Their probability threshold is 0.2. Use `ANTFLY_PROFILE_DB_THRESHOLD=0.2` for the reference test.
 
-Provide `native` as trusted, source-bound Block instances in page pixels. Only assert `native_complete` for a completely covered text-only page. Do not pass stale reviews or infer completeness from detector silence. A forced read bypasses all skips. Otherwise retain verified native text, skip opaque white pages or request grounding. A full-page grounding response produces literal, description and chart fields plus attributed blocks in one document. Index these fields independently. Generated evidence must not serve as a quotation. Keep rendered page number, PDF digest and candidate key in citations. Store candidates separately from accepted evidence. Check the returned batch receipt before proceeding. Publishing identical output reuses the key. Changed evidence creates a new candidate.
+The v5 mobile managed pull pins revision `e6f4fa85f00e168c862bc462aebca69eef9b3d3d` and verifies the ONNX file. The installed metadata selects detection-only preprocessing and decoding. The native backend runs the graph without Python or ONNX Runtime.
 
-The coordinator never discards pixels based solely on detection. Check detector coverage against native and grounded text, then use padded crops for uncovered or damaged blocks. A truncated or malformed primary can trigger one full retry. A truncated crop, conflicting overlap, incomplete coverage or missing literal evidence requires review. The region cap is per page in addition to any full retry. The caller owns admission across pages and may provide a cancellation check between calls. Native session execution uses the existing inference admission and cancellation controls. The optional ONNX Runtime adapter is synchronous and checks cancellation between calls only. No automatic transport retries or promotion occur.
+```json
+{
+  "ocr": {
+    "mode": "auto",
+    "detector": {"provider": "antfly", "model": "PaddlePaddle/PP-OCRv5_mobile_det_onnx"},
+    "reader": {"provider": "antfly", "model": "lightonai/LightOnOCR-3-0.8B"},
+    "prompt": "grounding"
+  }
+}
+```
+
+Use installed model IDs. To use a different recovery reader, pin both the primary and `ocr.recovery_model` to immutable revisions and set a positive `max_ocr_recovery_regions` execution budget. Enabling a detector implies content-aware routing. Forced reads and explicit `content_aware: false` reject a detector.
+
+The database requests the typed image task `detect` through the [shared reader contract](../inference/shared-document-throughput.md#text-detection-and-composition). Its per-call view disables recognition, ordering and layout without modifying the shared model. A detector returns empty text, image-pixel boxes in top-left coordinates and confidence scores. An invalid, empty or unavailable detection cannot authorize a skip. The database keeps the original coordinate frame for detector comparisons. Opaque blank and fully covered native pages can still bypass inference. Without grounding, high-confidence boxes corroborated by trusted native spans can avoid another read. With grounding, a visual page still needs a reader even if its only detected text is a stamp.
+
+A content-aware reader using `grounding` can produce literal text and generated evidence from one response. The literal projection goes through ordinary quality checks. The versioned `grounded_page_json` field on the unit retains generated blocks, geometry, model attribution, missing regions and recovery candidates. This evidence participates in the unit fingerprint. Consumers can index descriptions separately and must keep generated descriptions out of quotations. Missing coverage can trigger padded recovery crops. Candidate text requires review before replacing primary evidence. Keep existing independent caption producers for applications that require a separate description model.
 
 ### CPU qualification
+
+Run the optional inference test with `ANTFLY_PROFILE_DB_MODEL` pointing to the detector graph, `ANTFLY_PROFILE_DB_INPUT` to a contiguous 1×3×512×384 float32 tensor and `ANTFLY_PROFILE_DB_REF` to the corresponding 512×384 float32 reference. Run from zig with `zig build inference-test -Doptimize=ReleaseFast -Dstrip=true -Dmetal=false -Dtest-filter="native detector"`. Check repeated outputs, maximum absolute error and threshold crossings. Use `ANTFLY_GRAPH_OP_PROFILE=1` separately for attribution. Compare warmed graph execution at identical input resolution, thread budgets and load. Report preprocessing and end-to-end time separately.
+
+The Python coordinator and ONNX Runtime comparison live only under `scripts/bench`. They are reference tools. For example, run the decoded-image benchmark with a compatible RapidOCR export.
 
 ```sh
 PYTHONPATH=py/packages/sdk/src uv run --no-project --with ./py/packages/sdk \
@@ -100,8 +108,12 @@ PYTHONPATH=py/packages/sdk/src uv run --no-project --with ./py/packages/sdk \
   mobile.onnx pages/*.png --side 512 --threads 4
 ```
 
-On eleven saved first pages on an M4 Max, four-thread CPU detection at a 512-pixel limit took a median 14–20 ms from decoded pixels across trials. A repeated run including PNG decode took 41 ms. At 960 pixels the same repeated run took 77 ms decoded and 94 ms including PNG. A pre-existing local native CLI binary with the same ONNX weights took about 385 and 939 ms respectively including PNG. Its build optimization settings were not verified. These measurements do not isolate an operator regression. The 512-pixel detector returned 141 boxes versus 171 at 960. Counts are not recall. Do not lower the resolution globally based on latency.
+A future optional multimodal classifier could prioritize ambiguous pages using a small CPU vision encoder. It must be able to abstain and cannot authorize evidence deletion. Defer training until measured gaps on labeled pages justify it.
 
-The two-page CUDA trial exposed padded detector boxes around tight footer predictions. The coverage check accounts for this geometry. One remaining crop truncated at 2048 tokens. The page retained the primary description and literal footer and was held for review. Qualify mixed pages against independently verified text, labels and citations before enabling this on live traffic.
+### Coverage and reuse
 
-A future optional multimodal classifier could prioritize ambiguous pages using a small CPU vision encoder. It must be able to abstain, and must not authorize evidence deletion. Training is deferred pending measured gaps on labeled pages.
+A caption can succeed while OCR remains partial. In a ten-page mixed-image failure sample, six grounded responses contained image descriptions and a matching footer while omitting visible writing. Compare the literal spans with positive detector evidence. Mark uncovered regions for review even on a completed no-text response. Never count a description as a quotation or treat detector silence as a reason to skip uncertain text.
+
+The unit stores detections with the rendered dimensions for recovery. Reuse within the same accepted page can read that evidence without a second detection pass. A separate cross-generation cache would require a digest of the input raster including geometry, the resolved immutable detector revision and a versioned preprocessing and decoding configuration. A model name, page number or matching dimensions alone cannot establish identity. Keep that cache scoped to the tenant and bounded by bytes. Cache only validated, complete evidence. Changes to reader or caption policy must still recompute coverage.
+
+For qualification, track calls avoided, reasons for each skip, detector errors, missing boxes, crop count, model revisions and elapsed time by stage. Measure decode, preprocessing, graph execution and postprocessing separately from transport and end-to-end time. Compare recall on small labels, handwriting, tables, photographed text and redactions. Keep a learned classifier optional until it improves the measured cost at the same recall.

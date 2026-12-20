@@ -18386,6 +18386,7 @@ export interface components {
             quality?: components["schemas"]["DocumentExtractionTextQualityConfig"];
             /** @description Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe. */
             recovery_model?: string;
+            detector?: components["schemas"]["DocumentExtractionReaderConfig"];
             /** @description Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default. */
             content_aware?: boolean;
         };
@@ -25261,6 +25262,13 @@ export interface components {
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
             /**
+             * @description Image task. Read transcribes the image. Detect returns text locations in regions without transcription and accepts no prompt, token budget or second detector. Omit to infer detection for detector-only models.
+             * @enum {string}
+             */
+            task?: "read" | "detect";
+            /** @description Independent detector model for an image read. Run it before full-frame recognition and return its evidence in detections. */
+            detector?: string;
+            /**
              * @description Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
              * @example lightonai/LightOnOCR-3-0.8B
              */
@@ -25359,6 +25367,10 @@ export interface components {
             coordinate_space?: "unknown" | "image_pixels_top_left";
         };
         InferenceReadResult: {
+            /** @description Image-space detector evidence separate from recognition regions. */
+            detections?: components["schemas"]["InferenceTextRegion"][];
+            /** @description Model selected for independent detection. */
+            detector?: string;
             audio?: components["schemas"]["InferenceAudioReadMetadata"] | null;
             /** @description Original document source ID. */
             source_id?: string;

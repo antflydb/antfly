@@ -3288,6 +3288,7 @@ pub const DocumentExtractionOcrConfig = struct {
     quality: ?DocumentExtractionTextQualityConfig = null,
     /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
     recovery_model: ?[]const u8 = null,
+    detector: ?DocumentExtractionReaderConfig = null,
     /// Opt in to conservative PDF text detection before automatic OCR. Skip verified blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     content_aware: ?bool = null,
 
@@ -3302,6 +3303,7 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "render", "render", true },
         .{ "quality", "quality", true },
         .{ "recovery_model", "recovery_model", true },
+        .{ "detector", "detector", true },
         .{ "content_aware", "content_aware", true },
     };
 
@@ -3352,6 +3354,10 @@ pub const DocumentExtractionOcrConfig = struct {
         }
         if (self.recovery_model) |value| {
             try jw.objectField("recovery_model");
+            try jw.write(value);
+        }
+        if (self.detector) |value| {
+            try jw.objectField("detector");
             try jw.write(value);
         }
         if (self.content_aware) |value| {

@@ -98,6 +98,7 @@ pub fn resolveOutputTokens(requested: ?usize, model_default: ?usize, ceiling: ?u
 }
 
 pub const ReadOptions = struct {
+    task: @import("antfly_readers").Task = .read,
     prompt: ?[]const u8 = null,
     max_tokens: ?usize = null,
     cache_dtype: ?[]const u8 = null,

@@ -3030,6 +3030,14 @@ components:
       description: Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
       x-antfly-exactly-one-of: [images, documents, audio]
       properties:
+        task:
+          type: string
+          enum: [read, detect]
+          description: Image task. Read transcribes the image. Detect returns text locations in regions without transcription and accepts no prompt, token budget or second detector. Omit to infer detection for detector-only models.
+        detector:
+          type: string
+          minLength: 1
+          description: Independent detector model for an image read. Run it before full-frame recognition and return its evidence in detections.
         model:
           type: string
           description: Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
@@ -3161,6 +3169,14 @@ components:
       required:
         - text
       properties:
+        detections:
+          type: array
+          description: Image-space detector evidence separate from recognition regions.
+          items:
+            $ref: '#/components/schemas/TextRegion'
+        detector:
+          type: string
+          description: Model selected for independent detection.
         audio:
           allOf:
             - $ref: '#/components/schemas/AudioReadMetadata'

@@ -376,7 +376,7 @@ pub const LoadedMultiStageReader = struct {
         // Borrow the detector only for this call. The resident reader can
         // concurrently run normal recognition without any model mutation.
         var view = self.pipeline;
-        if (std.mem.eql(u8, options.prompt orelse "", "detect")) {
+        if (options.task == .detect) {
             view.recognizer = null;
             view.layout = null;
             view.order = null;
@@ -512,9 +512,9 @@ fn loadPostProcessor(stage: metadata_mod.StageMetadata) !multistage_ocr.Detectio
     const kind = stage.post_processor orelse return error.InvalidMetadata;
     if (std.mem.eql(u8, kind, "db")) {
         return .{ .db = .{
-            .threshold = 0.3,
-            .box_threshold = 0.5,
-            .unclip_ratio = 1.5,
+            .threshold = stage.threshold,
+            .box_threshold = stage.box_threshold,
+            .unclip_ratio = stage.unclip_ratio,
             .min_box_area = 10,
         } };
     }
@@ -536,6 +536,7 @@ fn loadStagePreprocessConfig(
     stage_kind: StageKind,
 ) !multistage_ocr.PreprocessConfig {
     var config = defaultPreprocessConfig(stage_kind);
+    config.bgr = stage.bgr;
     var loaded_stage_preprocessor = false;
 
     if (stage.processor_dir) |processor_dir| {

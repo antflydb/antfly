@@ -48,6 +48,8 @@ class DocumentExtractionOcrConfig:
             recovery_model (str | Unset): Immutable Antfly reader model for bounded PDF OCR recovery after truncation.
                 Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the
                 primary endpoint and effective request settings. Part of the extraction recipe.
+            detector (DocumentExtractionReaderConfig | Unset): Reader provider for OCR. Every provider except `apple`
+                requires `model`; Apple uses Vision text recognition and accepts no model, credentials, or prompt.
             content_aware (bool | Unset): Opt in to conservative PDF text detection before automatic OCR. Skip verified
                 blank or fully covered pages and crop isolated text. Uncertain pages use the full reader. Disabled by default.
     """
@@ -61,6 +63,7 @@ class DocumentExtractionOcrConfig:
     render: DocumentExtractionRenderConfig | Unset = UNSET
     quality: DocumentExtractionTextQualityConfig | Unset = UNSET
     recovery_model: str | Unset = UNSET
+    detector: DocumentExtractionReaderConfig | Unset = _attrs_field(default=UNSET, kw_only=True)
     content_aware: bool | Unset = _attrs_field(default=UNSET, kw_only=True)
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -95,6 +98,10 @@ class DocumentExtractionOcrConfig:
 
         recovery_model = self.recovery_model
 
+        detector: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.detector, Unset):
+            detector = self.detector.to_dict()
+
         content_aware = self.content_aware
 
         field_dict: dict[str, Any] = {}
@@ -118,6 +125,8 @@ class DocumentExtractionOcrConfig:
             field_dict["quality"] = quality
         if recovery_model is not UNSET:
             field_dict["recovery_model"] = recovery_model
+        if detector is not UNSET:
+            field_dict["detector"] = detector
         if content_aware is not UNSET:
             field_dict["content_aware"] = content_aware
 
@@ -179,6 +188,13 @@ class DocumentExtractionOcrConfig:
 
         recovery_model = d.pop("recovery_model", UNSET)
 
+        _detector = d.pop("detector", UNSET)
+        detector: DocumentExtractionReaderConfig | Unset
+        if isinstance(_detector, Unset):
+            detector = UNSET
+        else:
+            detector = DocumentExtractionReaderConfig.from_dict(_detector)
+
         content_aware = d.pop("content_aware", UNSET)
 
         document_extraction_ocr_config = cls(
@@ -191,6 +207,7 @@ class DocumentExtractionOcrConfig:
             render=render,
             quality=quality,
             recovery_model=recovery_model,
+            detector=detector,
             content_aware=content_aware,
         )
 

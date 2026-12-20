@@ -482,11 +482,22 @@ pub const Model = struct {
         dim_overrides: ?*const DimOverrides,
         input_shapes: ?*const std.StringHashMapUnmanaged(Shape),
     ) ConvertError!ConvertResult {
+        return self.convertWithFusion(allocator, dim_overrides, input_shapes, false);
+    }
+
+    pub fn convertWithFusion(
+        self: *Model,
+        allocator: std.mem.Allocator,
+        dim_overrides: ?*const DimOverrides,
+        input_shapes: ?*const std.StringHashMapUnmanaged(Shape),
+        fuse_hard_activations: bool,
+    ) ConvertError!ConvertResult {
         const onnx_graph = self.graph() orelse return error.OutputNotFound;
 
         var inference_graph = Graph.init(allocator);
         errdefer inference_graph.deinit();
         var builder = Builder.init(&inference_graph);
+        builder.fuse_hard_activations = fuse_hard_activations;
 
         var converted: std.StringHashMapUnmanaged(NodeId) = .empty;
         defer converted.deinit(allocator);

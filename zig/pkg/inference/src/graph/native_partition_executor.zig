@@ -144,6 +144,10 @@ pub const NativePartitionExecutor = struct {
             .runtime_shapes = if (exec_ctx.runtime_shape_tracker) |tracker| tracker.runtimeShapes() else null,
         };
         defer exec_state.freeMoeState();
+        const profiling = interpreter.graphOpProfileEnabled();
+        var profiler = interpreter.OpProfiler{ .allocator = allocator };
+        defer profiler.deinit();
+        defer if (profiling) profiler.print();
 
         for (node_ids) |node_id| {
             try exec_ctx.check();
@@ -172,6 +176,8 @@ pub const NativePartitionExecutor = struct {
             }
 
             if (graph.node(node_id).op == .fused_from_float32) continue;
+            const start_ns = if (profiling) interpreter.graphNowNs() else 0;
+            defer if (profiling) profiler.add(@tagName(graph.node(node_id).op), interpreter.graphElapsedNs(start_ns, interpreter.graphNowNs())) catch {};
 
             if (try executeNativePlannedNode(allocator, graph, cb, values, node_id, exec_ctx.partition_plan, &exec_state)) |planned| {
                 values[i] = planned;
@@ -353,6 +359,7 @@ fn executeNativePlannedNode(
         },
         .fused_gelu => try cb.gelu(valueAt(values, inputs[0])),
         .fused_gelu_exact => try executeExactGeluHost(allocator, cb, valueAt(values, inputs[0]), n.output_shape),
+        .fused_hard_activation, .fused_add_mul_scalar => try interpreter.executeNode(graph, cb, values, node_id, exec_state),
         .fused_relu => try cb.relu(valueAt(values, inputs[0])),
         .fused_quick_gelu => try cb.quickGelu(valueAt(values, inputs[0])),
         .fused_softmax => |attrs| try cb.primSoftmax(valueAt(values, inputs[0]), attrs.dim),
