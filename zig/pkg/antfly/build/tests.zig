@@ -8164,6 +8164,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = db_test_mod,
         .filters = &.{
             "storage.db snapshot admission",
+            "statement replay resumes after prolonged storage capacity pressure",
+            "issue1015 issue1431 full-text capacity pressure",
+            "issue-lwa-maint-cap derived worker gives up after a persistent OutcomeUnknown",
             "lsm physical usage pins active files across concurrent publication",
             "published text query pins documents during concurrent replacement",
             "published text query pins multiple vector lists",

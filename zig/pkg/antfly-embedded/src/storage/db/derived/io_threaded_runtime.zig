@@ -70,7 +70,8 @@ const Worker = struct {
     last_replay_tail_records: u64 = 0,
     recoverable_retry_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
     checkpoint_wait_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
-    capacity_blocked: std.atomic.Value(bool) = .init(false),
+    capacity_wait_backoff: catch_up_policy.RecoverableRetryBackoff = .{},
+    capacity_state: std.atomic.Value(enum(u8) { ready, waiting, stalled }) = .init(.ready),
     retry_not_before_ns: u64 = 0,
     dependency_wait_epoch: ?u64 = null,
     dispatch_notification_epoch: u64 = 0,
@@ -671,7 +672,7 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         for (self.workers.items) |worker| {
-            if (std.mem.eql(u8, worker.name, name)) return worker.applied_sequence < worker.target_sequence and worker.capacity_blocked.load(.acquire);
+            if (std.mem.eql(u8, worker.name, name)) return worker.applied_sequence < worker.target_sequence and worker.capacity_state.load(.acquire) != .ready;
         }
         return false;
     }
@@ -977,6 +978,8 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             var all_applied = true;
             for (self.workers.items) |worker| {
                 if (worker.last_error_name != null) return RuntimeError.AsyncWorkerFailed;
+                if (worker.applied_sequence < sequence and worker.capacity_state.load(.acquire) == .stalled)
+                    return error.CapacityUnavailable;
                 if (worker.catch_up_open) {
                     worker.catch_up_close_requested = true;
                 }
@@ -1081,6 +1084,8 @@ pub const DerivedRuntime = if (builtin.os.tag == .freestanding) struct {
             for (self.workers.items) |worker| {
                 if (!indexNameInList(worker.name, index_names)) continue;
                 if (worker.last_error_name != null) return RuntimeError.AsyncWorkerFailed;
+                if (worker.applied_sequence < sequence and worker.capacity_state.load(.acquire) == .stalled)
+                    return error.CapacityUnavailable;
                 if (worker.catch_up_open) {
                     worker.catch_up_close_requested = true;
                 }
@@ -1865,7 +1870,22 @@ fn workerIsStopping(runtime: *DerivedRuntime, worker: *const Worker, io: Io) boo
 /// clock says the deadline passed, burning real wall-clock seconds a
 /// virtual clock was supposed to let the caller skip.
 fn scheduleRecoverableCatchUpRetry(worker: *Worker, err: anyerror) bool {
-    setCapacityBlocked(worker, err == error.CapacityUnavailable);
+    // No storage was admitted. Surface sustained denial to synchronous
+    // waiters without poisoning the replay group. The scheduler owns the
+    // next bounded probe. Never reset or spend the I/O failure budget here.
+    if (err == error.CapacityUnavailable) {
+        const delay = catch_up_policy.recordRecoverableRetry(
+            &worker.runtime.recoverable_retry_counters,
+            worker.runtime.backlog.resource_manager,
+            &worker.capacity_wait_backoff,
+            err,
+        );
+        setCapacityBlocked(worker, true);
+        worker.retry_not_before_ns = platform_time.awakeNs(worker.runtime.ioContext()) +| delay;
+        worker.next_delay_ms = delayMilliseconds(delay);
+        return true;
+    }
+    setCapacityBlocked(worker, false);
     // A live builder or the publication fence it needs can take
     // minutes on a capped device. Yield and recheck on each dispatch.
     // Neither spend nor replenish the failure budget for these waits.
@@ -2160,6 +2180,7 @@ const TestThreadedRuntimeCapture = struct {
     callback_observed_applied_sequence: @import("antfly_platform").atomic.Value(u64) = .init(0),
     fail_next_forced_persist: std.atomic.Value(bool) = .init(false),
     fail_next_dense_apply_not_found: std.atomic.Value(bool) = .init(false),
+    hold_capacity: std.atomic.Value(bool) = .init(false),
     fail_next_apply_resource_budget: std.atomic.Value(bool) = .init(false),
     apply_admission_error: anyerror = error.ResourceBudgetExceeded,
     fail_next_apply_would_block: std.atomic.Value(bool) = .init(false),
@@ -2203,7 +2224,7 @@ fn testThreadedRuntimeApply(ctx: *anyopaque, batch: derived_types.DerivedBatch, 
         _ = capture.would_block_failures.fetchAdd(1, .monotonic);
         return error.WouldBlock;
     }
-    if (capture.fail_next_apply_resource_budget.swap(false, .monotonic)) {
+    if (capture.hold_capacity.load(.acquire) or capture.fail_next_apply_resource_budget.swap(false, .monotonic)) {
         _ = capture.resource_budget_failures.fetchAdd(1, .monotonic);
         return capture.apply_admission_error;
     }
@@ -3051,16 +3072,20 @@ test "io threaded dense publish NotFound retries with a fresh session" {
 }
 
 test "io threaded full-text resource pressure retries without poisoning runtime" {
-    try testFullTextAdmissionRetry(error.ResourceBudgetExceeded);
+    try testFullTextAdmissionRetry(error.ResourceBudgetExceeded, false);
 }
 
 test "issue1015 issue1431 full-text capacity pressure retries and persists progress" {
     for ([_]anyerror{ error.CapacityUnavailable, error.CapacityObservationStale }) |err| {
-        try testFullTextAdmissionRetry(err);
+        try testFullTextAdmissionRetry(err, false);
     }
 }
 
-fn testFullTextAdmissionRetry(admission_error: anyerror) !void {
+test "statement replay resumes after prolonged storage capacity pressure without restart" {
+    try testFullTextAdmissionRetry(error.CapacityUnavailable, true);
+}
+
+fn testFullTextAdmissionRetry(admission_error: anyerror, prolonged: bool) !void {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3079,7 +3104,8 @@ fn testFullTextAdmissionRetry(admission_error: anyerror) !void {
     });
 
     var capture = TestThreadedRuntimeCapture{ .apply_admission_error = admission_error };
-    capture.fail_next_apply_resource_budget.store(true, .monotonic);
+    capture.fail_next_apply_resource_budget.store(!prolonged, .monotonic);
+    capture.hold_capacity.store(prolonged, .release);
     var runtime = try DerivedRuntime.init(
         alloc,
         replay_source_mod.Source.fromJournal(&journal),
@@ -3098,10 +3124,26 @@ fn testFullTextAdmissionRetry(admission_error: anyerror) !void {
 
     try runtime.addWorker("text_idx", .{ .name = "text_idx", .kind = .full_text }, 0);
     runtime.notifySequence(1);
+    if (prolonged) {
+        const wait = runtime_types.VisibilityWait{ .deadline_ns = platform_time.monotonicNs() + 15 * std.time.ns_per_s };
+        try std.testing.expectError(error.CapacityUnavailable, runtime.waitForAllWithVisibilityWait(1, wait));
+        try std.testing.expectError(error.CapacityUnavailable, runtime.waitForIndexesWithVisibilityWait(1, &.{"text_idx"}, wait));
+        try runtime.failIfUnhealthy();
+        try std.testing.expect(runtime.capacityBlocked("text_idx"));
+        try std.testing.expectEqual(0, capture.persisted_sequence.load(.acquire));
+        capture.hold_capacity.store(false, .release);
+        // Do not notify or reopen. Background replay still owns the debt.
+        const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+        while (runtime.appliedSequence("text_idx").? == 0) {
+            try std.testing.expect(platform_time.monotonicNs() < deadline);
+            try std.testing.io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
     try runtime.waitForAll(1);
+    try std.testing.expect(!runtime.capacityBlocked("text_idx"));
     try runtime.failIfUnhealthy();
 
-    try std.testing.expectEqual(@as(u64, 1), capture.resource_budget_failures.load(.monotonic));
+    if (!prolonged) try std.testing.expectEqual(@as(u64, 1), capture.resource_budget_failures.load(.monotonic));
     try std.testing.expect(capture.apply_calls.load(.monotonic) >= 2);
     try std.testing.expect(capture.begin_calls.load(.monotonic) >= 2);
     try std.testing.expect(capture.finish_calls.load(.monotonic) >= 2);
@@ -4345,8 +4387,12 @@ test "io threaded dense apply budget respects complete records and catches up" {
 
 // Keep the ordinary read path lock-free when no worker is blocked.
 fn setCapacityBlocked(worker: *Worker, blocked: bool) void {
-    if (worker.capacity_blocked.load(.monotonic) == blocked) return;
-    worker.capacity_blocked.store(blocked, .release);
+    if (!blocked) worker.capacity_wait_backoff.reset();
+    const previous = worker.capacity_state.load(.monotonic);
+    const state: @TypeOf(previous) = if (!blocked) .ready else if (worker.capacity_wait_backoff.exhausted()) .stalled else .waiting;
+    if (previous == state) return;
+    worker.capacity_state.store(state, .release);
+    if ((previous != .ready) == blocked) return;
     if (blocked) {
         _ = worker.runtime.capacity_blocks.fetchAdd(1, .release);
     } else {
