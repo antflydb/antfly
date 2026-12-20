@@ -990,7 +990,9 @@ including grants created by new provisioning. The Go SDK exposes
 `TenantGrant.GrantEpoch` and retains it when rotating publications.
 
 Ask the current permission issuer to sign the exact UTF-8 bytes of a
-JSON manifest like the one below with its Ed25519 key. Pin its public
+JSON manifest like the one below using pure ML-DSA-87 with ASCII context
+`antfly-grant-recovery-v1`. Live confirmations sign the 64-byte challenge
+with context `antfly-grant-current-v1`. Pin the issuer’s public
 key independently. Supply the recovered table ID and the
 `X-Antfly-Version` of each existing grant to the issuer. The issuer
 chooses the full current grant from its own records, including any
@@ -1032,7 +1034,7 @@ from the current authority using the same envelope. Each entry must
 contain `tenant`, `principal` and the full current `grant` without
 `grant_epoch`. Omit revoked identities and include any contribution
 withdrawals in continuing grants. Supply the target URL, ID and epoch
-independently. Keep the Ed25519 private key on the issuer.
+independently. Keep the ML-DSA-87 private key on the issuer.
 
 ```sh
 uv run zig/scripts/tenant_grant_recovery.py proposal.json \
@@ -1073,7 +1075,7 @@ identities through the normal issuer path.
 
 For recoveries that must observe changes during reissue, run
 `zig/scripts/tenant_grant_authority.py` on a separate issuer. Keep its
-SQLite database, its directory and its Ed25519 private key private to
+SQLite database, its directory and its ML-DSA-87 private key private to
 the permission administrator. Use one database and key per grant domain.
 Maintain this database independently of cluster backups. Rolling it
 back could revive old decisions and permit reuse of an epoch.
@@ -1132,7 +1134,7 @@ list requires a higher epoch. The earlier expiry of the proposal and approvals w
 
 The confirmation service listens on `127.0.0.1`. Use a private HTTPS
 reverse proxy on the issuer to forward `POST /current` to it. Preserve
-the 64-byte request and response bodies and their content lengths.
+the 64-byte request, 4,627-byte response and their content lengths.
 Transfer the signed list and detached signature to the recovery
 host. There, set `ANTFLY_RECOVERY_PASSWORD` and use the pinned public key.
 
@@ -2287,14 +2289,15 @@ target deployment's results for provisioning decisions.
 
 Use `--qualify-deployment controller.pem` for a run that requires an
 independent controller's signed inventory and fault records. Obtain the
-controller's Ed25519 public key over a trusted channel. The private key
+controller's ML-DSA-87 public key over a trusted channel. The private key
 stays with the controller. Sign the exact bytes of each JSON file and
-place the raw 64-byte detached signature beside it, for example
+use the exact ASCII `kind` value as the ML-DSA-87 context. Place the
+raw 4,627-byte detached signature beside it, for example
 `inventory.json.sig` and `events.json.sig`. Keep the signed files with
 the report. For an independently verifiable report, also include
 `revision` in the signed inventory envelope. Use the deployed commit or
 immutable build digest. Supply `--report-signing-key` as shown below with
-a separate Ed25519 private key on the measurement host. Omit this option
+a separate ML-DSA-87 private key on the measurement host. Omit this option
 for unsigned local output. From `zig/`, run
 `uv run --project e2e/antfly pytest -q e2e/antfly/test_tenant_capacity.py`
 to exercise the verifier with synthetic records without contacting a cluster.

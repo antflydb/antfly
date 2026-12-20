@@ -55,7 +55,7 @@ lake = [
 [package.metadata]
 requires-dist = [
     { name = "antfly-embedded", marker = "extra == 'iceberg'", editable = "../../../py/packages/embedded" },
-    { name = "cryptography", specifier = ">=43" },
+    { name = "cryptography", specifier = ">=51" },
     { name = "fastavro", marker = "extra == 'iceberg'", specifier = ">=1.12,<2" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pyarrow", marker = "extra == 'lake'", specifier = ">=18" },

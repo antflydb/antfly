@@ -2029,7 +2029,7 @@ def _reissue_current_grants(c, admin, tenants, epoch, issuer=None):
             signed = db.with_name("list.json")
             signature = db.with_name("list.json.sig")
             signed.write_bytes(raw)
-            signature.write_bytes(key.sign(raw))
+            signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
             manifest = json.loads(raw)
         else:
             manifest = recovery.issue(proposal, manifest, base, table_id, epoch)
@@ -2984,7 +2984,7 @@ def test_tenant_rotating_outages_under_load(tenant_cluster, tmp_path):
     import hashlib
 
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from tenant_capacity import outage_plan
     from tenant_controller import publish_events, publish_placement
     from tenant_evidence import ControllerRecords, kind, write_record
@@ -3002,7 +3002,7 @@ def test_tenant_rotating_outages_under_load(tenant_cluster, tmp_path):
     report = directory / "result.json"
 
     def signing_key(name):
-        key = Ed25519PrivateKey.generate()
+        key = MLDSA87PrivateKey.generate()
         public = directory / (name + ".pem")
         public.write_bytes(
             key.public_key().public_bytes(

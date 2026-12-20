@@ -57,20 +57,26 @@ def manifest():
 def test_recovery_signature():
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     public = key.public_key().public_bytes(
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
     )
     data = json.dumps(manifest()).encode()
-    signature = key.sign(data)
+    signature = key.sign(data, context=recovery.MANIFEST_CONTEXT)
     assert recovery.verify_manifest(data, signature, public) == json.loads(data)
     with pytest.raises(InvalidSignature):
         recovery.verify_manifest(data + b" ", signature, public)
+    assert len(signature) == recovery.SIGNATURE_BYTES == 4627
+    for context in (None, recovery.PROOF_CONTEXT):
+        with pytest.raises(InvalidSignature):
+            recovery.verify_manifest(data, key.sign(data, context=context), public)
     duplicate = b'{"a":{"b":1,"b":2}}'
     with pytest.raises(ValueError, match="duplicate"):
-        recovery.verify_manifest(duplicate, key.sign(duplicate), public)
+        recovery.verify_manifest(
+            duplicate, key.sign(duplicate, context=recovery.MANIFEST_CONTEXT), public
+        )
 
 
 @pytest.mark.parametrize(
@@ -105,12 +111,12 @@ def test_recovery_validates_all_records_before_writing():
 
 def test_signed_command_resumes_only_uncommitted_batches(tmp_path, monkeypatch, capsys):
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
     data = manifest()
     template = data["grants"][0]
     data["grants"] = [{**template, "tenant": f"t{i}"} for i in range(201)]
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     source = json.loads(json.dumps(data))
     for grant in source["grants"]:
         del grant["version"]
@@ -286,9 +292,9 @@ def test_issuer_can_withdraw_every_candidate():
 @contextmanager
 def live_issuer(directory, db):
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     public = directory / "issuer-public.pem"
     public.write_bytes(
         key.public_key().public_bytes(
@@ -370,7 +376,7 @@ def test_authority_refuses_replay_and_downgrade(tmp_path, monkeypatch):
         path = tmp_path / "signed.json"
         signature = tmp_path / "signed.json.sig"
         path.write_bytes(raw)
-        signature.write_bytes(key.sign(raw))
+        signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
         with pytest.raises(ValueError, match="authority-url"):
             recovery.apply_signed(None, path, signature, public, target)
         with pytest.raises(ValueError, match="format"):
@@ -422,7 +428,7 @@ def test_live_withdrawal_stops_reissue_even_after_final_commit(tmp_path, size):
         path = tmp_path / "signed.json"
         signature = tmp_path / "signed.json.sig"
         path.write_bytes(raw)
-        signature.write_bytes(key.sign(raw))
+        signature.write_bytes(key.sign(raw, context=recovery.MANIFEST_CONTEXT))
         session = SimpleNamespace(get=read, post=commit)
         with pytest.raises(RuntimeError, match="issuer"):
             recovery.apply_signed(session, path, signature, public, target, url)
@@ -431,10 +437,10 @@ def test_live_withdrawal_stops_reissue_even_after_final_commit(tmp_path, size):
 
 def test_authority_cli_selective_withdrawal_at_scale(tmp_path, monkeypatch, capsys):
     from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 
     monkeypatch.chdir(tmp_path)
-    key = Ed25519PrivateKey.generate()
+    key = MLDSA87PrivateKey.generate()
     recovery.write_private(
         tmp_path / "signer.pem",
         key.private_bytes(
@@ -526,3 +532,34 @@ def test_authority_cli_selective_withdrawal_at_scale(tmp_path, monkeypatch, caps
     assert len(grants) == 9999 and "t2999" not in grants
     assert grants["t8741"]["withdrawn"] == ["a", "b"]
     assert grants["t8742"]["withdrawn"] == ["a"]
+
+
+def test_tenant_proof_loaders_require_mldsa87(tmp_path):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+    import tenant_evidence
+
+    private = tmp_path / "private.pem"
+    public = tmp_path / "public.pem"
+    for key in (Ed25519PrivateKey.generate(), MLDSA65PrivateKey.generate()):
+        private.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        public.write_bytes(
+            key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+        )
+        for loader in (recovery.signing_key, tenant_evidence.load_signer):
+            with pytest.raises(TypeError, match="ML-DSA-87"):
+                loader(private)
+        with pytest.raises(TypeError, match="ML-DSA-87"):
+            recovery.issuer_key(public.read_bytes())
+        with pytest.raises(TypeError, match="ML-DSA-87"):
+            tenant_evidence.read_key(public)

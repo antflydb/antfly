@@ -15,7 +15,7 @@
 
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["requests>=2.31", "cryptography>=42"]
+# dependencies = ["requests>=2.31", "cryptography>=51"]
 # ///
 """Reissue current grants on a private recovery target using an issuer-signed list."""
 
@@ -34,7 +34,9 @@ import requests
 TABLE = "tenant_grants"
 FORMAT = "antfly-grant-recovery-v1"
 LIVE_FORMAT = "antfly-grant-recovery-live-v1"
-PROOF_DOMAIN = b"antfly-grant-current-v1\x00"
+MANIFEST_CONTEXT = b"antfly-grant-recovery-v1"
+PROOF_CONTEXT = b"antfly-grant-current-v1"
+SIGNATURE_BYTES = 4627
 
 
 def unique_object(pairs):
@@ -66,17 +68,17 @@ def check_expiry(expiry):
 
 
 def issuer_key(public_key):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PublicKey
     from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
     key = load_pem_public_key(public_key)
-    if not isinstance(key, Ed25519PublicKey):
-        raise TypeError("expected an Ed25519 issuer key")
+    if not isinstance(key, MLDSA87PublicKey):
+        raise TypeError("expected an ML-DSA-87 issuer key")
     return key
 
 
 def verify_manifest(raw, signature, public_key):
-    issuer_key(public_key).verify(signature, raw)
+    issuer_key(public_key).verify(signature, raw, context=MANIFEST_CONTEXT)
     return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object)
 
 
@@ -231,12 +233,12 @@ def write_private(path, data):
 
 
 def signing_key(key_path):
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
     from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
     key = load_pem_private_key(key_path.read_bytes(), password=None)
-    if not isinstance(key, Ed25519PrivateKey):
-        raise TypeError("expected an Ed25519 signing key")
+    if not isinstance(key, MLDSA87PrivateKey):
+        raise TypeError("expected an ML-DSA-87 signing key")
     return key
 
 
@@ -246,7 +248,7 @@ def sign_decisions(proposal, decisions, key_path, output, target):
 
     manifest = issue(read(proposal), read(decisions), *target)
     raw = json.dumps(manifest, allow_nan=False, indent=2).encode()
-    signature = signing_key(key_path).sign(raw)
+    signature = signing_key(key_path).sign(raw, context=MANIFEST_CONTEXT)
     write_private(output, raw)
     write_private(Path(str(output) + ".sig"), signature)
 
@@ -328,9 +330,13 @@ def check_authority(url, key, digest):
         with session.post(
             url, data=challenge, timeout=5, allow_redirects=False, stream=True
         ) as reply:
-            if reply.status_code != 200 or reply.headers.get("Content-Length") != "64":
+            if reply.status_code != 200 or reply.headers.get("Content-Length") != str(
+                SIGNATURE_BYTES
+            ):
                 raise RuntimeError("issuer has not confirmed the current authorization")
-            key.verify(reply.raw.read(64), PROOF_DOMAIN + challenge)
+            key.verify(
+                reply.raw.read(SIGNATURE_BYTES), challenge, context=PROOF_CONTEXT
+            )
     if time.monotonic() - started > 5:
         raise RuntimeError("issuer response took too long")
 

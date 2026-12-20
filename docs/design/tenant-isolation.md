@@ -541,9 +541,9 @@ decisions clears the digest while preserving that epoch.
 The signed `antfly-grant-recovery-live-v1` envelope requires an online
 check. For each check the destination generates 32 random bytes and
 sends the 32-byte SHA-256 digest of the exact signed manifest followed
-by that nonce. The issuer signs the domain `antfly-grant-current-v1`,
-a NUL byte and the request only while the digest is current and
-unexpired. The destination checks the pinned key and a five-second
+by that nonce. The issuer signs the request with ML-DSA-87 and ASCII
+context `antfly-grant-current-v1` only while the digest is current and
+unexpired. The signed manifest uses context `antfly-grant-recovery-v1`. The destination checks the pinned key and a five-second
 deadline. It checks at startup, before each transaction and after final
 readback, including a retry with no writes. The recovery host never
 sends administrator credentials to the issuer.
