@@ -1677,13 +1677,28 @@ What changed to get here:
   `util/sha256.zig` checks the running CPU for the SHA instructions, and
   the identity digest of the weights is remembered beside the file under
   the file's identity and change times. An EmbeddingGemma 2 cold start
-  went from 9.8 s to 3.0 s with the same model identity. A cold E2B
-  start (about 9 to 10 s) did not change; its time is elsewhere.
+  went from 9.8 s to 3.0 s with the same model identity. The A4B
+  prepared-pack check uses the same hash.
+- **Cold file reads.** A load drops its weight file from the OS file
+  cache when it finishes, so that a unified-memory host does not hold the
+  weights twice, and the next start reads the file back from storage.
+  That read went through page faults on the mapping: one readahead window
+  per fault during the upload, and one 4 KiB page per fault where host
+  preparation reads the tensor region, which is advised random. A CUDA
+  load now reads the file once in order before it prepares host weights
+  (`c_file.readAheadFile`). On the GB10, cold starts with 64 generated
+  tokens went from 26 to 31 s to 2.0 s for Qwen3 0.6B, from 9.1 to
+  10.4 s to 4.4 s for E2B and from 13.9 to 14.5 s to 6.9 s for E4B,
+  with identical output. A4B reads its sources through its own staged
+  pipeline and is unchanged at 4.2 to 4.5 s.
 - **Chat timing for resident sessions.** `chat --print-timing` divided a
   resident session's tokens by the whole turn, prefill included, so
   Inkling 2 and Qwen4 sessions reported a fraction of their decode rate.
   It now uses the span after the first token. Inkling 2 on Metal decodes
   at 23 tok/s through the session and 20 to 23 through `inkling2-ops`.
+  The ops forward issued each attention projection separately; it now
+  issues one stacked projection per distinct input, as the session does,
+  with identical token ids and 21.0 tok/s where it had 20.4.
 - **Split GGUF checkpoints.** `antfly inference pull` selects a split
   checkpoint as its complete shard set, merges it, re-parses the merged
   file and only then removes the shards and writes the receipt.
