@@ -22,3 +22,7 @@ does not establish a literal match.
 Before activation test an empty collection, uneven rankings, changing aliases,
 a missing original, a range read and a complete scan across every configured
 profile. See [service contracts](../../../examples/grepstein/SURFACES.md).
+
+## PDF evidence and coverage
+
+See [PDF page evidence and partial search](../pdf-page-evidence.md) for independent OCR and caption results, bounded recovery, and the publication and search gates.

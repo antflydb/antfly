@@ -119,7 +119,8 @@ pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_pr
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
 pub const batch_visual_description_protocol_version: u16 = 84;
-pub const batch_protocol_version: u16 = batch_visual_description_protocol_version;
+pub const batch_caption_selection_protocol_version: u16 = batch_visual_description_protocol_version + 1;
+pub const batch_protocol_version: u16 = batch_caption_selection_protocol_version;
 pub const maximum_decodable_batch_protocol_version: u16 = batch_protocol_version;
 pub const batch_split_origin_enrollment_protocol_version: u16 = 54;
 pub const batch_split_history_seed_protocol_version: u16 = 53;

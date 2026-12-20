@@ -355,6 +355,10 @@ func explorerQuery(q, mode string) (map[string]any, error) {
 	return explorerCollection{Profile: "pdf"}.query(q, mode)
 }
 func (c explorerCollection) query(q, mode string) (map[string]any, error) {
+	return c.queryWithEvidence(q, mode, false)
+}
+
+func (c explorerCollection) queryWithEvidence(q, mode string, combined bool) (map[string]any, error) {
 	profile := c.Profile
 	if profile == "captions" && mode != "" && mode != "text" {
 		return nil, fmt.Errorf("captions support text search only")
@@ -387,7 +391,11 @@ func (c explorerCollection) query(q, mode string) (map[string]any, error) {
 	default:
 		return nil, fmt.Errorf("Unknown search mode")
 	}
-	payload["hierarchy"] = map[string]any{"group_by": map[string]any{"level": "source", "matches": map[string]any{"limit": 3, "fields": []string{"text"}}}, "ancestors": map[string]any{"unit": map[string]any{"fields": explorerProvenanceFields(profile)}}}
+	fields := explorerProvenanceFields(profile)
+	if combined {
+		fields = append(fields, "provenance.source_sha256")
+	}
+	payload["hierarchy"] = map[string]any{"group_by": map[string]any{"level": "source", "matches": map[string]any{"limit": 3, "fields": []string{"text"}}}, "ancestors": map[string]any{"unit": map[string]any{"fields": fields}}}
 	return payload, nil
 }
 
