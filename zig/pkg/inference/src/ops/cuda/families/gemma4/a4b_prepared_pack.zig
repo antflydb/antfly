@@ -28,6 +28,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c_file = @import("../../../../util/c_file.zig");
+const Sha256 = @import("../../../../util/sha256.zig").Sha256;
 
 pub const schema = "antfly_gemma4_a4b_cuda_prepared_pack/v2";
 pub const default_directory_name = "a4b-cuda-pack-v2";
@@ -162,8 +163,8 @@ fn shardName(buffer: *[32]u8, index: usize) ![]const u8 {
 }
 
 fn digestHex(bytes: []const u8) [64]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(bytes, &digest, .{});
     return std.fmt.bytesToHex(digest, .lower);
 }
 
@@ -262,7 +263,7 @@ pub fn write(
         var file = try std.Io.Dir.cwd().createFile(io, path, .{ .exclusive = true, .truncate = false });
         var open = true;
         defer if (open) file.close(io);
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var hasher = Sha256.init(.{});
         for (sources, assignments) |source, assigned| {
             if (assigned != shard_index) continue;
             try file.writeStreamingAll(io, source.bytes);
@@ -271,7 +272,7 @@ pub fn write(
         try file.sync(io);
         file.close(io);
         open = false;
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        var digest: [Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
         shard_digests[shard_index] = std.fmt.bytesToHex(digest, .lower);
         shard_manifest[shard_index] = .{
