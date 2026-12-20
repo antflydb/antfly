@@ -3503,7 +3503,18 @@ test "db graph metric runtime background default parks after last metric removal
     const parked_ticks = runtime.stats().ticks_started;
     yieldToBackground(&db);
     try std.testing.expectEqual(parked_ticks, runtime.stats().ticks_started);
-    try db.addIndex(config);
+    // Reusing the name waits for the deleted index's artifact cleanup, which
+    // background work finishes on its own schedule (slower under load).
+    for (0..1_000) |_| {
+        db.addIndex(config) catch |err| switch (err) {
+            error.IndexArtifactCleanupPending => {
+                yieldToBackground(&db);
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    } else return error.GraphMetricIndexCleanupDidNotFinish;
     for (0..1_000) |_| {
         if (runtime.stats().has_lease) break;
         yieldToBackground(&db);
