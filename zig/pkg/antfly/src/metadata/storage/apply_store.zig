@@ -28861,6 +28861,7 @@ pub const ApplyStore = struct {
                 const current = try native_readiness.Plan.fromCatalog(a, scope.authority, &snapshot, data_group);
                 if (std.crypto.timing_safe.eql(native_readiness.Digest, committed, current.digest)) {
                     scope.admitted_plan = committed;
+                    scope.writer_pins = try current.writerPins(a, &txn);
                     if (mode == .resume_writer) {
                         const header = try nativePrimaryHeader(a, &txn, group, scope.table.table_id);
                         if (header.restore_source != null)
@@ -29279,7 +29280,8 @@ pub const ApplyStore = struct {
             return error.CatalogGenerationChanged;
         cut.admitted_plan = admission;
         cut.restore_plan_digest = native_birth.RestoreArchiveShard.planDigest(scope.cancellation.reservation, admission);
-        _ = try cut.admittedPlan(a, scope.cancellation.authority, data_group);
+        const plan = try cut.admittedPlan(a, scope.cancellation.authority, data_group);
+        cut.writer_pins = try plan.writerPins(a, &txn);
         const encoded = try std.json.Stringify.valueAlloc(alloc, cut, .{});
         errdefer alloc.free(encoded);
         if (encoded.len > native_birth.max_cut_bytes) return error.CatalogCommandTooLarge;
@@ -74721,6 +74723,16 @@ test "native primary readiness commits exact enrolled voters through Raft and su
     const preparation_only = try source.nativePrimaryPreparationCutJson(a, group, first_private_group);
     try std.testing.expect(std.mem.indexOf(u8, preparation_only, "admitted_plan") == null);
     const admitted = (try std.json.parseFromSliceLeaky(?native_birth.PreparationCut, a, admitted_bytes, .{})) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, preparation_only, "writer_pins") == null);
+    try std.testing.expectEqual(private_plan.members.len, admitted.writer_pins.len);
+    for (private_plan.members, admitted.writer_pins) |member, pin| {
+        for (nodes, &pq_roots) |node, *pq| {
+            if (node == member.node_id) {
+                try std.testing.expectEqual(pq.key_id, pin);
+                break;
+            }
+        } else return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(private_plan.digest, admitted.admitted_plan orelse return error.TestUnexpectedResult);
 
     const private_partial = try source.nativePrimaryTableReadiness(a, group, private_table.table_id);

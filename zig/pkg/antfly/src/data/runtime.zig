@@ -5886,6 +5886,7 @@ test "native primary startup sweep mounts only a locally prepared admitted range
     var plan = try readiness.Plan.fromCatalog(a, authority, &snapshot, group);
     defer plan.deinit(a);
     cut.admitted_plan = plan.digest;
+    cut.writer_pins = &.{pq.key_id};
     try std.testing.expectEqual(@as(usize, 1), fixture.resume_reads);
     fixture.resume_supported = true;
     fixture.writer_cancelled = true;

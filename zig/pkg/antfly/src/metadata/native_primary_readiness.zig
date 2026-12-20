@@ -225,13 +225,22 @@ pub const Plan = struct {
         var hash = Sha384.init(.{});
         hash.update("antfly/native-primary-readiness/mount-enrollment/v1\x00");
         hash.update(&self.digest);
-        for (self.members) |member| {
-            var scratch: [8192]u8 = undefined;
-            var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-            const verifier = try confirmedVerifier(fixed.allocator(), reader, self.authority.metadata_group_id, member.claim(self.authority, null));
-            hash.update(&verifier.id);
-        }
+        for (self.members) |member| hash.update(&try self.confirmedPin(reader, member));
         return hash.finalResult();
+    }
+
+    /// Return only fingerprints, in the same canonical order as mountEnrollment.
+    pub fn writerPins(self: *const Plan, a: std.mem.Allocator, reader: anytype) ![][32]u8 {
+        const pins = try a.alloc([32]u8, self.members.len);
+        errdefer a.free(pins);
+        for (self.members, pins) |member, *pin| pin.* = try self.confirmedPin(reader, member);
+        return pins;
+    }
+
+    fn confirmedPin(self: *const Plan, reader: anytype, member: Member) ![32]u8 {
+        var scratch: [8192]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        return (try confirmedVerifier(fixed.allocator(), reader, self.authority.metadata_group_id, member.claim(self.authority, null))).id;
     }
 
     fn validateMount(self: *const Plan, binding: MountBinding) !void {

@@ -375,8 +375,10 @@ pub const Link = struct {
         const group = cut.range.group_id;
         var plan = try cut.admittedPlan(a, authority, group);
         defer plan.deinit(a);
+        if (cut.writer_pins.len != plan.members.len) return error.StoreRootEnrollmentChanged;
+        for (cut.writer_pins) |pin| if (std.mem.allEqual(u8, &pin, 0)) return error.StoreRootEnrollmentChanged;
         const peers = try a.alloc(Peer, plan.members.len);
-        for (plan.members, peers) |member, *peer| peer.* = .{ .identity = .{
+        for (plan.members, cut.writer_pins, peers) |member, pin, *peer| peer.* = .{ .activation_key_id = pin, .identity = .{
             .metadata_incarnation = authority.metadata_incarnation,
             .node_id = member.node_id,
             .store_id = member.store_id,
@@ -406,6 +408,7 @@ pub const Link = struct {
         var hash = std.crypto.hash.Blake3.init(.{});
         hash.update("antfly/raft/native-primary/cohort/v1\x00");
         hash.update(&plan.digest);
+        for (cut.writer_pins) |pin| hash.update(&pin);
         var commitment: [32]u8 = undefined;
         hash.final(&commitment);
         return initBound(a, io, root, group, node, commitment, peers, endpoints, executor, receiver, max_bytes);
@@ -1293,6 +1296,10 @@ test "native Raft link authenticates the committed range plan and exact store ro
     defer std.crypto.secureZero(u8, &left.seed);
     var right = try signing.loadOrCreate(a, io, right_path);
     defer std.crypto.secureZero(u8, &right.seed);
+    var left_pq = try signing.preparePqIdentity(a, io, left_path);
+    defer std.crypto.secureZero(u8, &left_pq.seed);
+    var right_pq = try signing.preparePqIdentity(a, io, right_path);
+    defer std.crypto.secureZero(u8, &right_pq.seed);
 
     const group = 31;
     const authority: @import("../../metadata/managed_primary_placement.zig").Authority = .{ .metadata_group_id = 1, .metadata_incarnation = @splat('a') };
@@ -1326,6 +1333,10 @@ test "native Raft link authenticates the committed range plan and exact store ro
     var plan = try readiness.Plan.fromCatalog(a, authority, &catalog, group);
     defer plan.deinit(a);
     cut.admitted_plan = plan.digest;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, Link.initNative(a, io, left_path, authority, &cut, 3, 9, undefined, receiver, 8192));
+    cut.writer_pins = &.{ right_pq.key_id, left_pq.key_id };
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, Link.initNative(a, io, left_path, authority, &cut, 3, 9, undefined, receiver, 8192));
+    cut.writer_pins = &.{ left_pq.key_id, right_pq.key_id };
     try std.testing.expectError(error.Forbidden, Link.initNative(a, io, right_path, authority, &cut, 3, 9, undefined, receiver, 8192));
     try std.testing.expectError(error.Forbidden, Link.initNative(a, io, left_path, authority, &cut, 3, 11, undefined, receiver, 8192));
     var sender = try Link.initNative(a, io, left_path, authority, &cut, 3, 9, undefined, receiver, 8192);
@@ -1337,15 +1348,22 @@ test "native Raft link authenticates the committed range plan and exact store ro
     try std.testing.expectEqualStrings("https://left.test", recipient.peers[0].endpoint.?);
 
     const header = sender.prefix(5, @splat(1));
-    const request = header ++ try sender.signer.sign(&sender.transcript("antfly/raft/cohort/open/v1", &header, ""));
+    const signature = try sender.signer.sign(&sender.transcript("antfly/raft/cohort/open/v1", &header, ""));
+    var request: [open_classical_size + handshake_extension_size]u8 = undefined;
+    request[0..open_classical_size].* = header ++ signature;
+    _ = try sender.signPeerProof(&sender.peers[1], .cohort_open, &header, "", signature, request[open_classical_size..]);
     var router = Router.init(a, io, 5);
     defer router.deinit();
     const registration = try router.register(&recipient);
     defer std.debug.assert(router.unregister(registration));
+    var stripped = try router.handle(a, .{ .method = .POST, .uri = open_path, .body = request[0..open_classical_size] });
+    defer stripped.deinit(a);
+    try std.testing.expectEqual(@as(u16, 403), stripped.status);
     var opened = try router.handle(a, .{ .method = .POST, .uri = open_path, .body = &request });
     defer opened.deinit(a);
     try std.testing.expectEqual(@as(u16, 200), opened.status);
-    try std.testing.expectEqual(@as(usize, 96), opened.body.len);
+    try std.testing.expectEqual(max_accept_size, opened.body.len);
+    _ = try sender.verifyPeerProof(&sender.peers[1], .cohort_accept, &header, opened.body[0..32], opened.body[32..96].*, opened.body[96..]);
     try signing.verify(right.public_key, &sender.transcript("antfly/raft/cohort/accept/v1", &header, opened.body[0..32]), opened.body[32..96].*);
 
     cut.range.end_key = "m";

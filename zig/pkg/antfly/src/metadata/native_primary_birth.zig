@@ -1302,10 +1302,13 @@ pub const PreparationCut = struct {
     admitted_plan: ?readiness.Digest = null,
     restore_plan_digest: ?[32]u8 = null,
 
+    /// Only admitted writers and cold cleanup mounts receive this roster.
+    writer_pins: []const [32]u8 = &.{},
+
     pub fn jsonStringify(self: PreparationCut, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(PreparationCut).@"struct".field_names) |field| {
-            if (comptime !std.mem.eql(u8, field, "admitted_plan") and !std.mem.eql(u8, field, "restore_plan_digest")) {
+            if (comptime !std.mem.eql(u8, field, "admitted_plan") and !std.mem.eql(u8, field, "restore_plan_digest") and !std.mem.eql(u8, field, "writer_pins")) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }
@@ -1313,6 +1316,10 @@ pub const PreparationCut = struct {
         if (self.admitted_plan) |plan| {
             try writer.objectField("admitted_plan");
             try writer.write(plan);
+        }
+        if (self.writer_pins.len != 0) {
+            try writer.objectField("writer_pins");
+            try writer.write(self.writer_pins);
         }
         if (self.restore_plan_digest) |plan| {
             try writer.objectField("restore_plan_digest");
