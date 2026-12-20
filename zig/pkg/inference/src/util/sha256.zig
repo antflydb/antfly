@@ -69,8 +69,15 @@ const can_probe = builtin.cpu.arch == .aarch64 and builtin.os.tag == .linux and 
 /// them; the probe only matters for a baseline build.
 fn hardwareAvailable() bool {
     if (compiled_in or !can_probe) return false;
+    return cpuHasSha2();
+}
+
+/// With libc linked, the C runtime owns the auxiliary vector and the
+/// standard library's own copy stays empty, so ask libc.
+fn cpuHasSha2() bool {
     const hwcap_sha2 = 1 << 6;
-    return std.os.linux.getauxval(std.elf.AT.HWCAP) & hwcap_sha2 != 0;
+    const hwcap: usize = if (builtin.link_libc) std.c.getauxval(std.elf.AT.HWCAP) else std.os.linux.getauxval(std.elf.AT.HWCAP);
+    return hwcap & hwcap_sha2 != 0;
 }
 
 const round_constants = [64]u32{
@@ -172,7 +179,7 @@ const Hardware = struct {
 
 test "hardware SHA-256 block function matches the standard hasher" {
     if (comptime !can_probe) return error.SkipZigTest;
-    if (std.os.linux.getauxval(std.elf.AT.HWCAP) & (1 << 6) == 0) return error.SkipZigTest;
+    if (!cpuHasSha2()) return error.SkipZigTest;
     var data: [1000]u8 = undefined;
     for (&data, 0..) |*byte, i| byte.* = @truncate(i *% 131 +% (i >> 3));
     // Lengths around the block and padding boundaries, fed in uneven pieces.
@@ -191,6 +198,13 @@ test "hardware SHA-256 block function matches the standard hasher" {
         hasher.final(&actual);
         try std.testing.expectEqualSlices(u8, &expected, &actual);
     }
+}
+
+test "a baseline Linux AArch64 build finds the CPU's SHA-256 instructions" {
+    if (comptime !can_probe or compiled_in) return error.SkipZigTest;
+    // Every AArch64 host these tests run on has them; a false here means the
+    // probe read an empty auxiliary vector.
+    try std.testing.expect(hardwareAvailable());
 }
 
 test "Sha256 matches the standard hasher on any CPU" {
