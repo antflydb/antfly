@@ -1689,6 +1689,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed preflight releases",
         "time series temporal owner fanout bounds waves",
         "external lake native reader pool amortizes",
+        "distributed query reacquires authoritative routing",
         "distributed query transport failures become one retryable availability condition",
         "remote lookup transport failures preserve read availability without retrying",
     };

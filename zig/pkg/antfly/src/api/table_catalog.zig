@@ -3396,16 +3396,35 @@ pub fn validateCatalogRouteFenceUntil(
         .not_found => return error.TopologyChanged,
         .timed_out => return error.CatalogRoutingSnapshotTimeout,
     };
-    if (plan.metadata_group_id != fence.metadata_group_id or
+    if (routeMatchesFence(plan, fence)) return;
+
+    // A post-split fence can arrive before the owner's positive route
+    // cache advances. Only confirm an older observation from the same
+    // authority. Never substitute a new route into an existing statement.
+    if (plan.catalog_revision >= fence.catalog_revision or
+        plan.metadata_group_id != fence.metadata_group_id or
         !std.meta.eql(plan.metadata_incarnation, fence.metadata_incarnation) or
-        plan.table_id != fence.table_id or
-        !std.meta.eql(plan.statement_timeline, fence.statement_timeline) or
-        plan.topology_epoch != fence.topology_epoch or
-        plan.groups.len != 1 or
-        !std.meta.eql(plan.groups[0], fence.route))
-    {
+        plan.table_id != fence.table_id) return error.TopologyChanged;
+    const base = decisionCatalog(catalog);
+    if (base.vtable.validate_route != null or base.vtable.resolve_route != null or
+        base.vtable.acquire_routing_generation == null) return error.TopologyChanged;
+    const budget = base.budget(deadline_ns);
+    var current = try RoutingSession.initWithBudget(alloc, base, budget);
+    defer current.deinit();
+    var confirmed = (try current.routePlan(alloc, table_name, .{ .group = fence.route.group_id }, budget)) orelse return error.TopologyChanged;
+    defer confirmed.deinit(alloc);
+    if (confirmed.catalog_revision < fence.catalog_revision or !routeMatchesFence(confirmed, fence))
         return error.TopologyChanged;
-    }
+}
+
+fn routeMatchesFence(plan: CatalogRoutePlan, fence: metadata_api.CatalogRouteFence) bool {
+    return plan.metadata_group_id == fence.metadata_group_id and
+        std.meta.eql(plan.metadata_incarnation, fence.metadata_incarnation) and
+        plan.table_id == fence.table_id and
+        std.meta.eql(plan.statement_timeline, fence.statement_timeline) and
+        plan.topology_epoch == fence.topology_epoch and
+        plan.groups.len == 1 and
+        std.meta.eql(plan.groups[0], fence.route);
 }
 
 /// Resolve a span and compute the routing epoch from one catalog snapshot.

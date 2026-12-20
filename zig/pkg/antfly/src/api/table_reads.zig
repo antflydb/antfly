@@ -6326,7 +6326,7 @@ pub const ProvisionedTableReadSource = struct {
         var attempt: usize = 0;
         while (attempt < attempt_limit) : (attempt += 1) {
             checkQueryDeadline(req) catch |err| return err;
-            return self.queryAttempt(alloc, table_name, timed_req, consistency, delivery) catch |err| switch (err) {
+            return self.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| switch (err) {
                 error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
                 error.ResidentDbRetryRequired => if (attempt + 1 < attempt_limit) continue else return error.StorageReadTemporarilyUnavailable,
                 else => return err,
@@ -6559,15 +6559,13 @@ pub const ProvisionedTableReadSource = struct {
         requested: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+        attempt: usize,
     ) !?query_api.QueryResponse {
         const req = requested;
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
-        var routing_session = if (requiresAuthoritativeRoutingSession(req))
-            try table_catalog.RoutingSession.init(alloc, self.catalog, queryRoutingDeadline(self.catalog, req))
-        else
-            try table_catalog.RoutingSession.initForRoute(alloc, self.catalog, table_name, .all_ranges, queryRoutingDeadline(self.catalog, req));
+        var routing_session = try queryRoutingSession(alloc, self.catalog, table_name, req, attempt);
         if (timing) |*timer| timer.route_end = platform_time.monotonicNs();
         defer routing_session.deinit();
         var routed_source = self.*;
@@ -9455,7 +9453,7 @@ pub const HostedProvisionedTableReadSource = struct {
         var attempt: usize = 0;
         while (attempt < attempt_limit) : (attempt += 1) {
             checkQueryDeadline(req) catch |err| return err;
-            return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery) catch |err| switch (err) {
+            return hosted.queryAttempt(alloc, table_name, timed_req, consistency, delivery, attempt) catch |err| switch (err) {
                 error.TopologyChanged => if (attempt + 1 < attempt_limit) continue else return err,
                 else => return err,
             };
@@ -9470,15 +9468,13 @@ pub const HostedProvisionedTableReadSource = struct {
         requested: db_mod.types.SearchRequest,
         consistency: raft_mod.ReadConsistency,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+        attempt: usize,
     ) !?query_api.QueryResponse {
         var req = requested;
         var timing = RoutedQueryTimer.begin(req.profile);
         defer if (timing) |timer| timer.finish();
         try checkQueryDeadline(req);
-        var routing_session = if (requiresAuthoritativeRoutingSession(req))
-            try table_catalog.RoutingSession.init(alloc, hosted.catalog, queryRoutingDeadline(hosted.catalog, req))
-        else
-            try table_catalog.RoutingSession.initForRoute(alloc, hosted.catalog, table_name, .all_ranges, queryRoutingDeadline(hosted.catalog, req));
+        var routing_session = try queryRoutingSession(alloc, hosted.catalog, table_name, req, attempt);
         if (timing) |*timer| timer.route_end = platform_time.monotonicNs();
         defer routing_session.deinit();
         var routed_source = hosted.*;
@@ -13177,6 +13173,22 @@ fn selectorHasQualifiedIdentity(selector: graph_query_mod.NodeSelector) bool {
 /// Looking for the exact JSON key is deliberately conservative: a false
 /// positive costs one authoritative capture, while a false negative could mix
 /// table generations across a distributed join.
+// A positive cached route can still describe the parent after a split.
+// Once admission rejects it, reacquire from the authority after unwinding
+// the entire attempt. Never refresh individual owners inside a statement.
+fn queryRoutingSession(
+    alloc: std.mem.Allocator,
+    catalog: table_catalog.CatalogSource,
+    table_name: []const u8,
+    req: db_mod.types.SearchRequest,
+    attempt: usize,
+) !table_catalog.RoutingSession {
+    const deadline = queryRoutingDeadline(catalog, req);
+    if (attempt != 0 or requiresAuthoritativeRoutingSession(req))
+        return table_catalog.RoutingSession.init(alloc, catalog, deadline);
+    return table_catalog.RoutingSession.initForRoute(alloc, catalog, table_name, .all_ranges, deadline);
+}
+
 fn requiresAuthoritativeRoutingSession(req: db_mod.types.SearchRequest) bool {
     if (req.graph_queries.len != 0 or req.graph_retrievers.len != 0 or distributed_reachable.requestHasLeaf(req)) return true;
     return std.mem.indexOf(u8, req.aggregations_json, "\"algebraic_join\"") != null;
@@ -23648,6 +23660,76 @@ fn consumerTests() type {
             var pruner_req = dense_only;
             pruner_req.pruner = .{ .min_score_ratio = 0.5 };
             try std.testing.expect(profiledDenseQuery(pruner_req) == null);
+        }
+
+        test "distributed query reacquires authoritative routing for a newer split fence only" {
+            const Fixture = struct {
+                cached: *table_catalog.RoutingGeneration,
+                current: *table_catalog.RoutingGeneration,
+                confirmations: usize = 0,
+
+                fn acquire(raw: *anyopaque, _: table_catalog.RoutingBudget, authoritative: bool) !*table_catalog.RoutingGeneration {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (authoritative) self.confirmations += 1;
+                    const generation = if (authoritative) self.current else self.cached;
+                    generation.retain();
+                    return generation;
+                }
+                fn snapshot(_: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+                    return error.UnexpectedSnapshot;
+                }
+                fn free(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
+            };
+            const a = std.testing.allocator;
+            const incarnation: [32]u8 = @splat('a');
+            var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+            var before = [_]metadata_table_manager.RangeRecord{.{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" }};
+            var after = [_]metadata_table_manager.RangeRecord{
+                .{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "", .end_key = "m" },
+                .{ .group_id = 7002, .range_id = 12, .table_id = 7, .start_key = "m" },
+            };
+            const old = try table_catalog.RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = &before }, .{});
+            defer old.release();
+            const fresh = try table_catalog.RoutingGeneration.create(a, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 18, .tables = &tables, .ranges = &after }, .{});
+            defer fresh.release();
+            var fixture: Fixture = .{ .cached = old, .current = fresh };
+            const catalog: table_catalog.CatalogSource = .{ .ptr = &fixture, .vtable = &.{
+                .admin_snapshot = undefined,
+                .free_admin_snapshot = undefined,
+                .acquire_routing_generation = Fixture.acquire,
+                .routing_snapshot = Fixture.snapshot,
+                .linearizable_routing_snapshot = Fixture.snapshot,
+                .free_routing_snapshot = Fixture.free,
+            } };
+            const successor = try fresh.indexed.fenceForGroup(7, 7001, .{});
+            const parent = try old.indexed.fenceForGroup(7, 7001, .{});
+            try table_catalog.validateCatalogRouteFenceUntil(a, catalog, "docs", successor, null);
+            try std.testing.expectEqual(@as(usize, 1), fixture.confirmations);
+            fixture.current = old;
+            try std.testing.expectError(error.TopologyChanged, table_catalog.validateCatalogRouteFenceUntil(a, catalog, "docs", successor, null));
+            fixture.cached = fresh;
+            try std.testing.expectError(error.TopologyChanged, table_catalog.validateCatalogRouteFenceUntil(a, catalog, "docs", parent, null));
+            try std.testing.expectEqual(@as(usize, 2), fixture.confirmations);
+        }
+
+        test "distributed query reacquires authoritative routing after stale positive admission" {
+            const Catalog = struct {
+                fn acquire(_: *anyopaque, _: table_catalog.RoutingBudget, authoritative: bool) !*table_catalog.RoutingGeneration {
+                    if (authoritative) return error.AuthoritativeRequested;
+                    return error.TopologyChanged;
+                }
+            };
+            var ctx: u8 = 0;
+            const catalog: table_catalog.CatalogSource = .{ .ptr = &ctx, .vtable = &.{
+                .admin_snapshot = undefined,
+                .free_admin_snapshot = undefined,
+                .acquire_routing_generation = Catalog.acquire,
+            } };
+            const alloc = std.testing.allocator;
+            try std.testing.expectError(error.TopologyChanged, queryRoutingSession(alloc, catalog, "docs", .{}, 0));
+            for (1..queryTopologyAttemptLimit(.{})) |attempt| {
+                try std.testing.expectError(error.AuthoritativeRequested, queryRoutingSession(alloc, catalog, "docs", .{}, attempt));
+            }
         }
 
         test "distributed query transport failures become one retryable availability condition" {
@@ -35060,7 +35142,7 @@ fn implementationTests() type {
                     projection.fields = selected.req.fields;
                     projection.field_projection_json = selected.req.field_projection_json;
                     projection.field_projection_plan = selected.req.field_projection_plan;
-                    var page = (try source.queryAttempt(alloc, "docs", projection, .stale, null)) orelse return error.MissingRankedPage;
+                    var page = (try source.queryAttempt(alloc, "docs", projection, .stale, null, 0)) orelse return error.MissingRankedPage;
                     defer page.deinit(alloc);
                     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, page.json, .{});
                     defer parsed.deinit();
