@@ -1926,7 +1926,6 @@ pub const ApiHttpServerConfig = struct {
     publication_capture_driver: ?@import("logical_replication_capture_worker.zig").Driver = null,
     replication_receipt_driver: ?@import("replication_source_apply_attestation.zig").Driver = null,
     replication_snapshot_signer: ?@import("replication_subscription_admission.zig").SnapshotSigningDriver = null,
-    require_replication_bootstrap_mldsa87: bool = false,
     hot_standby_admin_executor: ?hot_standby_http_operation.Executor = null,
     /// Dedicated HA administration credential. This is intentionally separate
     /// from native user authentication and other internal admin surfaces.
@@ -6849,11 +6848,8 @@ pub const ApiHttpServer = struct {
 
     const ReplicationReceipts = @import("replication_source_apply_attestation.zig");
 
-    pub fn routedReplicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, requested: ReplicationReceipts.Request, input: api_operation.RequestContext) !?ReplicationReceipts.Observation {
+    pub fn routedReplicationReceipt(self: *ApiHttpServer, a: std.mem.Allocator, table: []const u8, fence: metadata_api.CatalogRouteFence, request: ReplicationReceipts.Request, input: api_operation.RequestContext) !?ReplicationReceipts.Observation {
         if (!input.setting_admin) return error.Forbidden;
-        // Select the algorithm before routing so a local owner and an HTTP
-        // leader must satisfy the same request, including after failover.
-        const request = requested.withHybrid(self.cfg.require_replication_bootstrap_mldsa87 or requested.hybrid());
         try request.validate();
         const permit = request.permit();
         const namespace = fence.route.identity_namespace;
@@ -6908,8 +6904,7 @@ pub const ApiHttpServer = struct {
 
     fn signRemoteSubscriptionSnapshot(raw: *anyopaque, a: std.mem.Allocator, facts: SnapshotAttestation.Expected, input: api_operation.RequestContext) !SnapshotAttestation.Proof {
         const self: *ApiHttpServer = @ptrCast(@alignCast(raw));
-        var expected = facts;
-        expected.request_mldsa87 = self.cfg.require_replication_bootstrap_mldsa87;
+        const expected = facts;
         if (!input.setting_admin or !self.permitPublicationCoordinator()) return error.Forbidden;
         try expected.validate();
         if (expected.metadata_group_id != self.cfg.prepared_transaction_group_id) return error.CatalogGenerationChanged;
@@ -6939,6 +6934,7 @@ pub const ApiHttpServer = struct {
             if (proof.identity.store_id != store.store_id or proof.identity.node_id != store.node_id or
                 proof.identity.root_incarnation != store.replica_root_incarnation or proof.reporter_incarnation != store.reporter_incarnation or
                 !std.mem.eql(u8, &proof.identity.public_key, &store.replica_root_public_key)) continue;
+            if (proof.mldsa87 == null) return error.ReplicationCutoverAuthorityLost;
             try proof.verify(expected);
             try context.ensureActive();
             return proof;

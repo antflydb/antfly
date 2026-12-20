@@ -3498,9 +3498,8 @@ test "subscription native transaction admission rejoins exact participant permit
         try hybrid_ack.verifyPq(a, &public);
         try std.testing.expectEqual(try receipt.digest(a), try hybrid.digest(a));
         const observed: attestation.Observation = .{ .stage = hybrid };
-        try observed.requireRequest(request.withHybrid(true));
-        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, observed.requireRequest(request));
-        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, (attestation.Observation{ .stage = receipt }).requireRequest(request.withHybrid(true)));
+        try observed.requireRequest(request);
+        try std.testing.expectError(error.ReplicationCutoverAuthorityLost, (attestation.Observation{ .stage = receipt }).requireRequest(request));
         const encoded_receipt = try std.json.Stringify.valueAlloc(a, observed, .{});
         const decoded_receipt = try std.json.parseFromSliceLeaky(attestation.Observation, a, encoded_receipt, .{});
         try decoded_receipt.stage.verifyPq(a, &public);

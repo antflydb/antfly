@@ -711,6 +711,25 @@ class HybridProofPolicy(unittest.TestCase):
         for action in ("worker.process(", "worker.recover(", "worker.collectTrash("):
             self.assertLess(auth, runtime.index(action))
 
+    def test_fresh_replication_proofs_require_enrolled_countersignatures(self):
+        root = ROOT / "antfly/src"
+        runtime = (root / "data/runtime.zig").read_text()
+        for name in ("signReplicationSnapshot", "signedReplicationObservation"):
+            flow = function_flow(runtime, name)
+            self.assertLess(flow.index("loadPqIdentity("), flow.index(".countersign("))
+            self.assertIn("deferstd.crypto.secureZero(u8,&pq.seed)", flow)
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        verifier = function_flow(store, "groupProofVerifierTxn")
+        self.assertLess(
+            verifier.index("if(!hybrid)returndenied"),
+            verifier.index("groupFloorRequiredTxn("),
+        )
+        for name in ("requireSubscriptionSignerTxn", "requireReceiptRoot"):
+            flow = function_flow(store, name)
+            self.assertLess(
+                flow.index("subscriptionProofVerifierTxn("), flow.index(".verifyPq(")
+            )
+
     def test_enrollment_and_catalog_admission_share_proof_versions(self):
         root = ROOT / "antfly/src"
         registry = "metadata/hybrid_proof.zig"

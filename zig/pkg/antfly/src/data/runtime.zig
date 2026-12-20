@@ -34718,7 +34718,7 @@ pub const DataServer = struct {
             .root_incarnation = root.root_incarnation,
             .public_key = root.public_key,
         }, reporter, root);
-        if (expected.request_mldsa87) {
+        {
             var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, root.root_incarnation)) orelse
                 return error.StoreRootEnrollmentChanged;
             defer std.crypto.secureZero(u8, &pq.seed);
@@ -34731,12 +34731,11 @@ pub const DataServer = struct {
     fn signedReplicationObservation(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, request: ReplicationReceipts.Request, context: antfly.public_api.operation.RequestContext) !?ReplicationReceipts.Observation {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try request.validate();
-        var observed: ReplicationReceipts.Observation = switch (request.classical()) {
+        var observed: ReplicationReceipts.Observation = switch (request) {
             .stage => |stage| .{ .stage = (try self.observeSignedReplicationStage(a, table, stage.permit, stage.stage, context)) orelse return null },
             .acknowledged => |completion| .{ .acknowledged = (try self.observeSignedReplicationAck(a, table, completion, context)) orelse return null },
-            else => unreachable,
         };
-        if (request.hybrid()) {
+        {
             try context.ensureActive();
             const runtime = try self.ensureBackendRuntime();
             const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;

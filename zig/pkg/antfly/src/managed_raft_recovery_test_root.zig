@@ -15,6 +15,8 @@
 
 test {
     _ = @import("metadata/storage/apply_store.zig");
+    _ = @import("system_catalog/prepared_transactions.zig");
+    _ = @import("metadata/replication_initialization_attestation.zig");
     _ = @import("data/fk_retirement_worker.zig");
     _ = @import("metadata/fk_initial_retirement_ack.zig");
     _ = @import("metadata/fk_initial_retirement_auth.zig");

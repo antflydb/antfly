@@ -28,37 +28,20 @@ pub const max_request_bytes = 32 * 1024;
 pub const Request = union(enum) {
     stage: Stage,
     acknowledged: apply.AckCompletion,
-    hybrid_stage: Stage,
-    hybrid_acknowledged: apply.AckCompletion,
 
     const Stage = struct { permit: apply.Permit, stage: apply.ApplyReceipt.Stage };
 
-    pub fn hybrid(self: Request) bool {
-        return self == .hybrid_stage or self == .hybrid_acknowledged;
-    }
-
-    pub fn classical(self: Request) Request {
-        return self.withHybrid(false);
-    }
-
-    pub fn withHybrid(self: Request, enabled: bool) Request {
-        return switch (self) {
-            .stage, .hybrid_stage => |payload| if (enabled) .{ .hybrid_stage = payload } else .{ .stage = payload },
-            .acknowledged, .hybrid_acknowledged => |payload| if (enabled) .{ .hybrid_acknowledged = payload } else .{ .acknowledged = payload },
-        };
-    }
-
     pub fn permit(self: Request) apply.Permit {
         return switch (self) {
-            .stage, .hybrid_stage => |stage| stage.permit,
-            .acknowledged, .hybrid_acknowledged => |completion| completion.permit,
+            .stage => |stage| stage.permit,
+            .acknowledged => |completion| completion.permit,
         };
     }
 
     pub fn validate(self: Request) !void {
         switch (self) {
-            .stage, .hybrid_stage => |stage| try stage.permit.validate(),
-            .acknowledged, .hybrid_acknowledged => |completion| try completion.validate(),
+            .stage => |stage| try stage.permit.validate(),
+            .acknowledged => |completion| try completion.validate(),
         }
     }
 };
@@ -68,15 +51,15 @@ pub const Observation = union(enum) {
 
     pub fn requireRequest(self: Observation, request: Request) !void {
         const matches = switch (request) {
-            .stage, .hybrid_stage => |query| self == .stage and self.stage.value.stage == query.stage and std.meta.eql(self.stage.value.permit, query.permit),
-            .acknowledged, .hybrid_acknowledged => |query| self == .acknowledged and std.meta.eql(self.acknowledged.value.completion, query),
+            .stage => |query| self == .stage and self.stage.value.stage == query.stage and std.meta.eql(self.stage.value.permit, query.permit),
+            .acknowledged => |query| self == .acknowledged and std.meta.eql(self.acknowledged.value.completion, query),
         };
         if (!matches) return error.ReplicationCutoverAuthorityLost;
         const encoded = switch (self) {
             inline else => |receipt| receipt.source_receipt_mldsa87,
         };
-        if ((encoded != null) != request.hybrid()) return error.ReplicationCutoverAuthorityLost;
-        if (encoded) |bytes| _ = try detached.decodeSignature(try signatureBytes(bytes));
+        const bytes = encoded orelse return error.ReplicationCutoverAuthorityLost;
+        _ = try detached.decodeSignature(try signatureBytes(bytes));
     }
 };
 pub const Driver = struct {

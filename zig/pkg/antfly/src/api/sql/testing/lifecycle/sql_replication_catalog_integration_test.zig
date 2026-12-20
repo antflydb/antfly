@@ -233,11 +233,10 @@ const PublicationCampaign = struct {
                 var pair = try keys.MLDSA87.KeyPair.generateDeterministic(secret.seed);
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
                 const public = pair.public_key.toBytes();
-                var requested = expected;
-                requested.request_mldsa87 = true;
+                try proof.verifyPq(&public);
                 var data_client = ctx.internalDataClient();
-                const hybrid = try data_client.fetchInternalControlReceipt(wire_attestation.Proof, ctx.base, wire_attestation.route, wire_attestation.max_request_bytes, requested, 5_000, null);
-                try hybrid.verify(requested);
+                const hybrid = try data_client.fetchInternalControlReceipt(wire_attestation.Proof, ctx.base, wire_attestation.route, wire_attestation.max_request_bytes, expected, 5_000, null);
+                try hybrid.verify(expected);
                 try hybrid.verifyPq(&public);
                 try std.testing.expectEqualDeep(proof.identity, hybrid.identity);
                 return;
@@ -400,7 +399,6 @@ const ConnectedCampaign = struct {
     pub const metadata_auth_disabled = true;
     pub const cold_catalog = true;
     pub const shared_artifacts = true;
-    pub const require_replication_bootstrap_mldsa87 = true;
     psql: []const u8,
     publisher_port: u16,
     originals: [6][]const u8,

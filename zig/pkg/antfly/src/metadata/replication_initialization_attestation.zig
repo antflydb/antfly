@@ -45,16 +45,6 @@ pub const Expected = struct {
     txn_id: [16]u8,
     request_digest: [32]u8,
     retained_digest: [32]u8,
-    /// Signing RPC capability request. It is independent of the signed facts.
-    request_mldsa87: bool = false,
-
-    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
-        return std.mem.eql(u8, field, "request_mldsa87") and !self.request_mldsa87;
-    }
-
-    pub fn jsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
-        try enrollment.writeFields(self, writer);
-    }
 
     pub fn validate(self: @This()) !void {
         if (self.metadata_group_id == 0 or self.expected_generation == 0 or !incarnation.isValid(self.metadata_incarnation) or
@@ -212,8 +202,7 @@ pub const Proof = struct {
     /// enrolled identity AND current StoreRecord reporter in the same cut.
     pub fn verify(self: @This(), expected: Expected) !void {
         try expected.validate();
-        if ((expected.request_mldsa87 and self.mldsa87 == null) or
-            self.metadata_group_id != expected.metadata_group_id or
+        if (self.metadata_group_id != expected.metadata_group_id or
             self.expected_generation != expected.expected_generation or
             !std.mem.eql(u8, &self.identity.metadata_incarnation, &expected.metadata_incarnation) or
             !std.mem.eql(u8, &self.source_digest, &expected.source_digest) or

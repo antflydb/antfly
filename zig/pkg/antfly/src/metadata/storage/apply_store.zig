@@ -5927,7 +5927,7 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
     {
         var txn = try source.store.beginReadTxn();
         defer txn.abort();
-        try source.requireSubscriptionSignerTxn(&txn, group, legacy);
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, source.requireSubscriptionSignerTxn(&txn, group, legacy));
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.requireSubscriptionSignerTxn(&txn, group, hybrid));
     }
     const activation: topology_protocol.Activation = .{ .version = topology_protocol.replication_bootstrap_mldsa87_version, .incarnation = cluster, .member_count = 1, .membership_fingerprint = @splat(7) };
@@ -5988,9 +5988,9 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
     for ([_]bool{ false, true }) |commit| {
         var txn = try source.store.beginWriteTxn();
         errdefer txn.abort();
-        _ = try source.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false);
+        try std.testing.expectError(error.ExternalTransactionDecisionChanged, source.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false));
         const verifier = try source.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, true);
-        try std.testing.expectEqualSlices(u8, &public, verifier.?);
+        try std.testing.expectEqualSlices(u8, &public, verifier);
         const planned = try ApplyStore.withSubscriptionFloor(a, &txn, group, .replication_receipts, empty);
         try std.testing.expectEqual(1, planned.writes.len);
         try planned.apply(&txn);
@@ -6007,7 +6007,7 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         defer txn.abort();
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false));
         const verifier = try target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, true);
-        try std.testing.expectEqualSlices(u8, &public, verifier.?);
+        try std.testing.expectEqualSlices(u8, &public, verifier);
         // Neither enrollment nor the subscription floor is enough to
         // require a countersignature from a publisher collecting its debt.
         try std.testing.expect(try target.publicationCollectionVerifierTxn(&txn, group, identity) == null);
@@ -31483,11 +31483,10 @@ pub const ApplyStore = struct {
     }
 
     /// Complete all policy reads before borrowing the verifier from the txn.
-    fn groupProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor, enrolled: store_root_enrollment.Identity, hybrid: bool, comptime denied: anyerror) !?*const StoreRootSigning.PqPublicKey {
-        const required = try self.groupFloorRequiredTxn(txn, group, floor);
-        if (!hybrid and required) return denied;
-        if (hybrid and !required) _ = try self.requireTopologyActivationTxn(txn, group, floor.version());
-        return self.storeRootPqKeyTxn(txn, group, enrolled);
+    fn groupProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor, enrolled: store_root_enrollment.Identity, hybrid: bool, comptime denied: anyerror) !*const StoreRootSigning.PqPublicKey {
+        if (!hybrid) return denied;
+        if (!try self.groupFloorRequiredTxn(txn, group, floor)) _ = try self.requireTopologyActivationTxn(txn, group, floor.version());
+        return (try self.storeRootPqKeyTxn(txn, group, enrolled)) orelse return denied;
     }
 
     fn initialChildMldsa87RequiredTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64) !bool {
@@ -31607,7 +31606,7 @@ pub const ApplyStore = struct {
             error.StoreRootEnrollmentChanged => return error.InitialChildRootReceiptChanged,
             else => return err,
         };
-        proof.verifyPq(verifier orelse return error.InitialChildRootReceiptChanged, receipt.digest()) catch
+        proof.verifyPq(verifier, receipt.digest()) catch
             return error.InitialChildRootReceiptChanged;
         const current = (try self.loadStoreHeaderTxn(txn, group_id, proof.identity.store_id)) orelse return error.InitialChildRootReceiptChanged;
         defer metadata_table_manager.freeStore(self.alloc, current);
@@ -57952,13 +57951,10 @@ pub const ApplyStore = struct {
             };
             const hybrid = receipt.source_receipt_mldsa87 != null;
             const verifier = try self.store.subscriptionProofVerifierTxn(self.txn, self.group, @TypeOf(receipt.proof).group_floor.?, receipt.proof.identity, hybrid);
-            if (hybrid) {
-                const public = verifier orelse return error.ExternalTransactionDecisionChanged;
-                receipt.verifyPq(a, public) catch |err| switch (@as(anyerror, err)) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.ExternalTransactionDecisionChanged,
-                };
-            }
+            receipt.verifyPq(a, verifier) catch |err| switch (@as(anyerror, err)) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.ExternalTransactionDecisionChanged,
+            };
         }
     };
 
@@ -58040,7 +58036,7 @@ pub const ApplyStore = struct {
         return .{ .source_point = snapshot.ready.source_point, .total_rows = snapshot.ready.total_rows, .capture_digest = snapshot.ready.capture.content_digest, .page_chain = snapshot.page_chain, .custody = .{ .purpose = held, .ready = snapshot.ready } };
     }
 
-    fn subscriptionProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor, identity: store_root_enrollment.Identity, hybrid: bool) !?*const StoreRootSigning.PqPublicKey {
+    fn subscriptionProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, comptime floor: GroupFloor, identity: store_root_enrollment.Identity, hybrid: bool) !*const StoreRootSigning.PqPublicKey {
         const enrolled = (self.storeRootEnrollmentTxn(txn, group, identity) catch |err| switch (err) {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.ExternalTransactionDecisionChanged,
             else => return err,
@@ -58050,10 +58046,7 @@ pub const ApplyStore = struct {
 
     fn requireSubscriptionSignerTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, proof: @import("../replication_initialization_attestation.zig").Proof) !void {
         const verifier = try self.subscriptionProofVerifierTxn(txn, group, .replication_bootstrap, proof.identity, proof.mldsa87 != null);
-        if (proof.mldsa87 != null) {
-            proof.verifyPq(verifier orelse return error.ExternalTransactionDecisionChanged) catch
-                return error.ExternalTransactionDecisionChanged;
-        }
+        proof.verifyPq(verifier) catch return error.ExternalTransactionDecisionChanged;
         const store = (try self.loadStoreHeaderTxn(txn, group, proof.identity.store_id)) orelse return error.ExternalTransactionDecisionChanged;
         defer metadata_table_manager.freeStore(self.alloc, store);
         if (!store.live or store.node_id != proof.identity.node_id or store.reporter_incarnation != proof.reporter_incarnation or
