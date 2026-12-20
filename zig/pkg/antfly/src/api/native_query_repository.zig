@@ -311,9 +311,13 @@ pub const Repository = struct {
     /// Only the minting owner can enter this scope, before dispatch. A
     /// suspended first page must never become the target of a shared alias.
     pub fn beginFirstPage(self: *Repository, request: cut.Request, cancellation: Cancellation) !cut.Request {
+        try cancellation.check();
         const io = (self.store.opened.fs_client orelse return request).io;
         if (!request.create) return error.InvalidQueryRequest;
         try request.validate(cut.nowMs());
+        const control = cut.Control.forRequest(request, cancellation);
+        const token = control.token();
+        try token.check();
         var marked: usize = 0;
         // Only unwind the prefix we created. Cancellation of the query
         // must not cancel cleanup or remove a colliding request's marker.
@@ -323,16 +327,18 @@ pub const Repository = struct {
             defer arena.deinit();
             const a = arena.allocator();
             const selected = try request.forGroup(range.group_id);
-            var guard = try linkedLock(a, io, try self.linkedNamespace(a, range.namespace), cancellation);
+            var guard = try linkedLock(a, io, try self.linkedNamespace(a, range.namespace), token);
             defer guard.deinit();
             try self.requireLive(a, io, selected, range.namespace);
             const root = try self.linkedRoot(a, selected, range.namespace);
             if (try markerExists(io, root) or try markerExists(io, try std.fmt.allocPrint(a, "{s}.alias", .{root}))) return error.CatalogGenerationChanged;
             try fs.createDirPathPortable(io, std.fs.path.dirname(root).?);
             const marker = try std.fmt.allocPrint(a, "{s}.pending", .{root});
+            try token.check();
             const file = try std.Io.Dir.cwd().createFile(io, marker, .{ .exclusive = true });
             file.close(io);
             marked += 1;
+            try token.check();
         }
         var admitted = request;
         admitted.requires_pending = true;
@@ -445,14 +451,16 @@ pub const Repository = struct {
     }
 
     fn acquireLinkedLock(a: A, io: std.Io, parent: []const u8, cancellation: Cancellation, wait: bool) !cut.Guard {
+        try cancellation.check();
         try fs.createDirPathPortable(io, parent);
         const path = try std.fs.path.join(a, &.{ parent, ".lock" });
         defer a.free(path);
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
         errdefer file.close(io);
-        while (!try file.tryLock(io, .exclusive)) {
-            if (!wait) return error.NativeBindingLockBusy;
+        while (true) {
             try cancellation.check();
+            if (try file.tryLock(io, .exclusive)) break;
+            if (!wait) return error.NativeBindingLockBusy;
             try io.sleep(.fromMilliseconds(1), .awake);
         }
         return .{ .io = io, .file = file };
@@ -739,9 +747,8 @@ pub const Repository = struct {
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
-        const now = @import("antfly_platform").time.monotonicNs();
-        const expiry = now +| (request.expires_ms -| cut.nowMs()) * std.time.ns_per_ms;
-        const control: cut.Control = .{ .parent = cancellation, .deadline_ns = if (request.timeout_ms) |value| @min(expiry, now +| value *| std.time.ns_per_ms) else expiry };
+        const control = cut.Control.forRequest(request, cancellation);
+        try control.token().check();
         var guard = try self.lockGeneration(a, io, request, namespace, try self.linkedNamespace(a, namespace), control.token());
         var guarded = true;
         defer if (guarded) guard.deinit();
@@ -760,7 +767,7 @@ pub const Repository = struct {
         if (generation == null) {
             guard.deinit();
             guarded = false;
-            const fallback = try openRead(raw, executor, root, request, namespace, cancellation);
+            const fallback = try openReadControlled(raw, executor, root, request, namespace, control);
             if (fallback != null or !request.create) return fallback;
             // Missing publication is a normal create probe. A present but
             // invalid immutable generation or alias cannot be recaptured from
@@ -1661,14 +1668,18 @@ pub const Repository = struct {
         return expected_domain;
     }
     fn openRead(raw: *anyopaque, executor: port.Executor, root: []const u8, request: cut.Request, namespace: Namespace, cancellation: Cancellation) !?port.StorageLease {
-        return openReadImpl(raw, executor, root, request, namespace, cancellation) catch |err| return repositoryFailure("open_read", err, cancellation);
+        return openReadControlled(raw, executor, root, request, namespace, cut.Control.forRequest(request, cancellation));
     }
-    fn openReadImpl(raw: *anyopaque, executor: port.Executor, root: []const u8, request: cut.Request, namespace: Namespace, cancellation: Cancellation) !?port.StorageLease {
+    fn openReadControlled(raw: *anyopaque, executor: port.Executor, root: []const u8, request: cut.Request, namespace: Namespace, control: cut.Control) !?port.StorageLease {
+        return openReadImpl(raw, executor, root, request, namespace, control) catch |err| return repositoryFailure("open_read", err, control.token());
+    }
+    fn openReadImpl(raw: *anyopaque, executor: port.Executor, root: []const u8, request: cut.Request, namespace: Namespace, control: cut.Control) !?port.StorageLease {
         const self: *Repository = @ptrCast(@alignCast(raw));
         var arena = std.heap.ArenaAllocator.init(self.a);
         defer arena.deinit();
         const a = arena.allocator();
-        const bytes = self.readManifest(a, request, namespace, cancellation) catch |err| {
+        const bytes = self.readManifest(a, request, namespace, control.token()) catch |err| {
+            try control.token().check();
             if (request.create and err == error.CatalogGenerationChanged) return null;
             std.log.warn("retained native manifest lookup failed err={s} table={d} shard={d} range={d} expires={d}", .{ @errorName(err), namespace.table_id, namespace.shard_id, namespace.range_id, request.expires_ms });
             return err;
@@ -1678,8 +1689,7 @@ pub const Repository = struct {
             return err;
         };
         const expected_domain = try self.validateManifestAuthority(a, manifest, request, namespace);
-        const expiry = @import("antfly_platform").time.monotonicNs() +| (request.expires_ms -| cut.nowMs()) * std.time.ns_per_ms;
-        const control: cut.Control = .{ .parent = cancellation, .deadline_ns = if (request.timeout_ms) |value| @min(expiry, @import("antfly_platform").time.monotonicNs() +| value *| std.time.ns_per_ms) else expiry };
+        try control.token().check();
         const reader = try port.remote_storage.Reader.createWithExecutor(self.a, executor, root, manifest.files, .{ .ptr = self, .read = readChunk }, control);
         errdefer reader.release();
         reader.checkpoint_reference = try std.json.Stringify.valueAlloc(reader.arena.allocator(), port.CheckpointReference{ .authority = expected_domain, .namespace = namespace, .sequence = manifest.sequence, .files = reader.files }, .{});
@@ -2598,6 +2608,25 @@ test "external lake native repository bounded publication resumes uploads after 
     try std.testing.expectEqualSlices(u8, bytes[2 * chunk_bytes ..], tail);
 }
 
+test "external lake native repository enforces the admission deadline before manifest lookup" {
+    var directory = try local.common_test_directory.TestDirectory.init("native-cut-deadline");
+    defer directory.cleanup();
+    var repository = try Repository.init(std.testing.allocator, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    const id: [64]u8 = @splat('d');
+    const namespace: Namespace = .{ .table_id = 7, .shard_id = 1 };
+    var request: cut.Request = .{ .id = &id, .table_id = 7, .expires_ms = cut.nowMs() + 300_000, .timeout_ms = 0, .create = true };
+    const io = std.testing.io;
+    try std.testing.expectError(error.DeadlineExceeded, repository.chunkedCapability().openRead(io, directory.path(), request, namespace, .none));
+    try std.testing.expectError(error.DeadlineExceeded, repository.capability().openRead(io, directory.path(), request, namespace, .none));
+
+    // Linked discovery already consumed the budget. A missing manifest
+    // must not turn the expired fallback into a successful create probe.
+    request.timeout_ms = 60_000;
+    const expired: cut.Control = .{ .parent = .none, .deadline_ns = 0 };
+    try std.testing.expectError(error.DeadlineExceeded, Repository.openReadControlled(&repository, port.Executor.init(&io), directory.path(), request, namespace, expired));
+}
+
 test "external lake native repository honors check-only cancellation tokens" {
     const Stop = struct {
         fn check(_: *const anyopaque) !void {
@@ -3484,6 +3513,44 @@ test "external lake native durable budget spans namespaces and survives owner re
     _ = try repository.releaseReclaimedBudget(io, first.namespace, first.expires_ms + 30_001, 8, null, .none);
     try std.testing.expectEqual(@as(usize, 0), (try other.snapshot(scratch, .none)).len);
     try other.reserve(a, next, .none);
+}
+
+test "external lake native first page unwinds pending grants on uncontended cancellation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try local.common_test_directory.TestDirectory.init("native-cancel-first-page");
+    defer directory.cleanup();
+    var repository = try Repository.init(a, null, null, .standalone, directory.path());
+    defer repository.deinit();
+    const namespace: Namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    const request: cut.Request = .{
+        .id = &@as([64]u8, @splat('a')),
+        .table_id = 7,
+        .expires_ms = cut.nowMs() + 300000,
+        .create = true,
+        .cover = &.{.{ .group_id = 1, .namespace = namespace, .start_key = "" }},
+        .recipe = .{ .schema_json = "{}", .read_schema_json = "{}", .indexes_json = "{}" },
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const root = try repository.linkedRoot(scratch, try request.forGroup(1), namespace);
+    const Stop = struct {
+        marker: []const u8,
+        fn check(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (try Repository.markerExists(std.testing.io, self.marker)) return error.Canceled;
+        }
+    };
+    const stop = Stop{ .marker = try std.fmt.allocPrint(scratch, "{s}.pending", .{root}) };
+    var expired = request;
+    expired.timeout_ms = 0;
+    try std.testing.expectError(error.DeadlineExceeded, repository.beginFirstPage(expired, .none));
+    try std.testing.expectError(error.Canceled, repository.beginFirstPage(request, .{ .ptr = &stop, .check_fn = Stop.check }));
+    try std.testing.expect(!try Repository.markerExists(io, stop.marker));
+    const admitted = try repository.beginFirstPage(request, .none);
+    defer repository.finishFirstPage(admitted, true);
+    try std.testing.expect(try Repository.markerExists(io, stop.marker));
 }
 
 test "external lake native failed first page releases later reservations behind a busy namespace" {

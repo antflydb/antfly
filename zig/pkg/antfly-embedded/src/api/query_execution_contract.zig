@@ -7922,6 +7922,73 @@ pub fn primaryReduction(req: db_mod.types.SearchRequest) bool {
         req.distributed_text_stats.len == 0 and req.offset == 0;
 }
 
+/// A ranked owner can answer bound graph membership directly from the
+/// primary transaction. Its physical key order supplies the ID tiebreaker.
+pub fn statementPrimaryComponent(req: db_mod.types.SearchRequest) ?usize {
+    if (req.full_text_queries.len <= 1) return 0;
+    const primary = req.primary_text_index_name orelse return null;
+    if (primary.len == 0) return null;
+    for (req.full_text_queries, 0..) |list, i|
+        if (std.mem.eql(u8, list.index_name, primary)) return i;
+    return null;
+}
+
+pub fn hasBackgroundAnchor(req: db_mod.types.SearchRequest) bool {
+    return statementPrimaryComponent(req) != null;
+}
+
+pub fn hasUniqueHybridPrimary(req: db_mod.types.SearchRequest) bool {
+    const primary = statementPrimaryComponent(req) orelse return false;
+    const lists = req.full_text_queries;
+    if (lists.len < 2) return false;
+    for (lists[primary + 1 ..]) |list| {
+        if (std.mem.eql(u8, list.index_name, lists[primary].index_name)) return false;
+    }
+    if (req.index_name) |name| {
+        if (name.len != 0 and !std.mem.eql(u8, name, lists[0].index_name) and
+            !std.mem.eql(u8, name, lists[primary].index_name)) return false;
+    }
+    return true;
+}
+
+pub fn primaryMembershipPage(req: db_mod.types.SearchRequest) bool {
+    if (req.order_by.len != 0 and (req.order_by.len != 1 or req.order_by[0].desc or
+        !std.mem.eql(u8, req.order_by[0].field, "_id"))) return false;
+    return req.limit != 0 and !req.count_only and req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0 and
+        (req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) and
+        req.search_after.len == 0 and req.search_before.len == 0 and req.index_name == null and req.primary_text_index_name == null and
+        req.return_mode == .parent and !req.hierarchy_grouped_matches and req.hierarchy_group_level != .unit and req.hierarchy_children == null and
+        req.highlight == null and supportsPrimaryRowFilters(req) and req.query == .match_all and
+        (req.full_text == null or req.full_text.? == .match_all) and req.full_text_queries.len == 0 and
+        req.dense == null and req.dense_queries.len == 0 and req.sparse == null and req.sparse_queries.len == 0 and
+        req.graph_queries.len == 0 and req.graph_retrievers.len == 0 and req.distributed_text_stats.len == 0 and
+        req.doc_filter_bindings.len == 0 and req.list_filters.len == 0;
+}
+
+test "local query contract recognizes an ID ordered graph-only statement across the retained wire" {
+    const a = std.testing.allocator;
+    var parsed = try query_contract.parsePublicQueryRequest(a, null, "docs",
+        \\{"fields":[],"limit":10,"order_by":[{"field":"_id"}],"query":{"bool":{"filter":[{"reachable":{"index":"cites","start":{"keys":["a"]}}}]}}}
+    );
+    defer parsed.deinit(a);
+    try std.testing.expect(primaryMembershipPage(parsed.req));
+    var reservation = parsed.req;
+    reservation.filter_query_json = "{\"match_none\":{}}";
+    reservation.parsed_filter = null;
+    const wire = try encodeQueryRequest(a, reservation);
+    defer a.free(wire);
+    var remote = try query_contract.parseQueryRequest(a, null, "docs", wire);
+    defer remote.deinit(a);
+    try std.testing.expect(primaryMembershipPage(remote.req));
+    try std.testing.expect(!remote.req.include_stored);
+    try std.testing.expectEqualStrings("_id", remote.req.order_by[0].field);
+    reservation.order_by = &.{.{ .field = "_id", .desc = true }};
+    try std.testing.expect(!primaryMembershipPage(reservation));
+    reservation.order_by = &.{};
+    reservation.full_text = .{ .match = .{ .field = "body", .text = "hello" } };
+    try std.testing.expect(!primaryMembershipPage(reservation));
+}
+
 pub fn supportsPrimaryRowFilters(req: db_mod.types.SearchRequest) bool {
     if (req.filter_text) |text| if (!query_contract.statementRowPredicate(text)) return false;
     if (req.exclusion_text) |text| if (!query_contract.statementRowPredicate(text)) return false;

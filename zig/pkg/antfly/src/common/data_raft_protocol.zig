@@ -109,9 +109,10 @@ pub const statement_install_format: u16 = 5;
 // Profile 9 restores the raw source range in the retirement barrier.
 // Profile 8 supports atomic narrowing but cannot replay a source abort.
 // Profile 12 carries authenticated original bounds for unseeded voters.
-pub const statement_v1_profile: u16 = 12;
+// Profile 13 decodes ordered backup controls on activated groups.
+pub const statement_v1_profile: u16 = 13;
 pub const statement_v1_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
-    (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
+    (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
 pub const advertised_statement_v1: u16 = if (statement_v1_ready) statement_v1_profile else 0;
 
 /// Every replica must decode recovery-bearing document units before

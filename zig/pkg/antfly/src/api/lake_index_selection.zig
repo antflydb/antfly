@@ -71,15 +71,17 @@ fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_s
     const binding = (table.external_base_source orelse return error.InvalidExternalTableBinding).binding;
     if (!std.mem.eql(u8, &published.signature.credentials, &try source.credentialIdentity(binding))) return error.ExternalLakeIndexCredentialsChanged;
     store.implementation.cloud_io = context.io;
-    try store.bindPublication(published, if (context.cancellation) |token| .{ .ptr = token.ptr, .is_cancelled_fn = token.is_cancelled_fn } else .none);
+    const normalized = readCancellation(&context);
+    try store.bindPublication(published, normalized);
     if (store.cloud_binding) |*bound| bound.reader.trace = context.trace;
     var artifacts = store.artifactStore();
     artifacts.allocator = a;
-    const normalized: @import("antfly_cancellation").CancellationToken = if (context.cancellation) |token| .{ .ptr = token.ptr, .is_cancelled_fn = token.is_cancelled_fn } else .none;
     const cached: ?@import("lake_index_aggregate_artifact.zig").CachedRead = if (cache) |shared| .{ .cache = shared, .scope = store.cache_identity, .context = context } else null;
     if (cached) |read| {
         if (pending) |pipeline| {
-            try pipeline.start(store, published, read, normalized);
+            // Pending workers can outlive this frame. They enforce the
+            // deadline through their own copy of read.context.
+            try pipeline.start(store, published, read, if (context.cancellation) |token| .{ .ptr = token.ptr, .is_cancelled_fn = token.is_cancelled_fn } else .none);
         } else try @import("lake_publication_opening.zig").warm(store, published, read, normalized);
     }
     var inventory_lease: ?@import("lake_index_decoded_metadata.zig").Owned(InventoryMetadata) = null;
@@ -221,6 +223,7 @@ fn selectVerified(a: A, table: sql.Table, source: *local.serverless_query_lake_s
         try @import("lake_row_identity_reader.zig").validate(scratch.allocator(), identity, publication_, domain, source);
         if (identity.hasRelocation()) try @import("lake_row_identity_reader.zig").install(table.id, source, store, publication_, identity, cached orelse return error.ExternalLakeIndexUnavailable, reader orelse return error.ExternalLakeIndexUnavailable);
     }
+    try context.ensureActive();
     return .{ .state = state, .delete_objects = pinned_delete_objects, .inventory_lease = inventory_lease, .directory_lease = directory_lease };
 }
 

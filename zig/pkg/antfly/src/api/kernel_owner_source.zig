@@ -3895,7 +3895,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
     ) !void {
         var applied = try self.applyReturningStatementAtRaftEntry(alloc, group_id, target, position, bytes, terminal_failure);
-        applied.deinit(alloc);
+        defer applied.deinit(alloc);
+        if (applied.backup_rejection) |err| return err;
     }
 
     pub fn installStatementAtRaftEntry(
@@ -3933,7 +3934,15 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer if (rows) |body| alloc.free(body);
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, target.descriptor, rows != null or decoded.participant_body != null, position);
         defer lease.deinit();
-        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
+        lease.owner().statementAtRaftEntry(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.backup_body orelse decoded.participant_body orelse rows orelse "", position.term, position.index) catch |err| {
+            if (decoded.backup_body != null) switch (err) {
+                error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
+                    decoded.backup_rejection = rejection;
+                    lease.entry.apply_handoff_until_ns.store(0, .release);
+                    return decoded;
+                },
+                else => {},
+            };
             if (err == error.IntentConflict) lease.entry.apply_handoff_until_ns.store(0, .release);
             if (decoded.rows) |r| {
                 if (err == error.HistoryFull or terminal_failure(err, r.req)) lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -12173,7 +12182,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             const retained = try alloc.create(RoutedRankedRead);
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
-            return native.wrapLocal(retained, &.{ .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
+            return native.wrapLocal(retained, &.{ .bind_scope = RoutedRankedRead.bind, .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
         }
 
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
@@ -12335,6 +12344,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try self.check();
             try self.native.validate();
+        }
+        fn bind(raw: *anyopaque, req: db_types.SearchRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try validate(raw);
+            try self.native.bindScope(req);
+            try validate(raw);
         }
         fn field(raw: *anyopaque, i: usize) !?[]const u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));

@@ -54,7 +54,7 @@ pub const statement_split_decoder_header = "X-Antfly-Statement-Split-Decoder-V5"
 // The dedicated live-voter test root exercises the decoder before
 // advertising it from any shipping binary.
 pub const timeline_decoder_ready = (@import("builtin").is_test and @hasDecl(@import("root"), "qualify_statement_timeline")) or
-    (@hasDecl(@import("root"), "statement_qualification_table") and @import("root").statement_qualification_table.len != 0);
+    (@hasDecl(@import("root"), "statement_decoder") and @import("root").statement_decoder);
 // Older timeline-capable voters cannot decode split decisions.
 pub const statement_split_decoder_ready = timeline_decoder_ready;
 

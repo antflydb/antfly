@@ -36122,6 +36122,57 @@ pub const RaftApplyStore = struct {
         return std.mem.eql(u8, &active.encode(), &receipt);
     }
 
+    pub const ActivationCandidate = apply_contract.ActivationCandidate;
+    pub const ActivationScan = apply_contract.ActivationScan;
+
+    pub fn nextActivationCandidate(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, prefix: ?[]const u8, scan: *ActivationScan, budget: StatementBudget) !?ActivationCandidate {
+        try budget.checkpoint();
+        var txn = try self.beginQueryCatalogReadTxn(group);
+        defer txn.abort();
+        const view = system_catalog_storage.View{ .alloc = a, .txn = &txn, .group_id = group, .meta = try system_catalog_storage.readMeta(a, &txn, group) };
+        try scan.validate();
+        // The isolated qualification selector is restricted to default.public.
+        // A production worker advances at most one entry at each level per turn.
+        if (prefix == null) {
+            if (scan.advance_database) {
+                const databases = try view.childrenPage(.database, 0, 1, "", scan.database.after());
+                if (databases.len == 0) {
+                    scan.* = .{};
+                    return null;
+                }
+                try scan.database.set(databases[0]);
+                scan.advance_database = false;
+                scan.advance_namespace = true;
+                scan.namespace = .{};
+            }
+            if (scan.advance_namespace) {
+                const spaces = try view.childrenPage(.namespace, scan.database.id, 1, "", scan.namespace.after());
+                if (spaces.len == 0) {
+                    scan.advance_database = true;
+                    return null;
+                }
+                try scan.namespace.set(spaces[0]);
+                if (spaces[0].sql_temporary_owner != null or std.mem.startsWith(u8, spaces[0].name, "pg_temp_")) return null;
+                scan.advance_namespace = false;
+                scan.table = .{};
+            }
+        } else {
+            try scan.database.set(system_catalog.default_database);
+            try scan.namespace.set(system_catalog.default_namespace);
+            scan.advance_namespace = false;
+            scan.advance_database = false;
+        }
+        const bindings = try view.childrenPage(.table, scan.namespace.id, 1, prefix orelse "", scan.table.after());
+        try budget.checkpoint();
+        if (bindings.len == 0) {
+            scan.table = .{};
+            scan.advance_namespace = true;
+            return null;
+        }
+        try scan.table.set(bindings[0]);
+        return try scan.candidate();
+    }
+
     /// The cursor is an exclusive resume key in storage order, not a
     /// numeric high watermark. Discovery grants no authority to install.
     /// Do not retain a transaction or decode a range plan across RPCs.
@@ -77762,6 +77813,70 @@ test "system catalog publishes names and table topology atomically and fences st
     const repaired = (try restored.resolveSystemCatalogTable(alloc, 21, .{ .database = "reports", .table = "events" })).?;
     defer metadata_table_manager.freeTable(alloc, repaired);
     try std.testing.expectEqualStrings("table:42", repaired.name);
+}
+
+test "metadata raft apply store statement frontier activation scan resumes across namespaces and databases and wraps" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/activation-scan", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    const group: u64 = 21;
+    const resources = [_]system_catalog.Resource{
+        .{ .kind = .namespace, .id = 3, .parent_id = 1, .name = "pg_temp_1" },
+        .{ .kind = .namespace, .id = 4, .parent_id = 1, .name = "reports" },
+        .{ .kind = .database, .id = 5, .name = "warehouse" },
+        .{ .kind = .namespace, .id = 6, .parent_id = 5, .name = "public" },
+        .{ .kind = .table, .id = 7, .parent_id = 3, .name = "hourly_events", .storage_name = "table:7" },
+        .{ .kind = .table, .id = 8, .parent_id = 4, .name = "hourly_events", .storage_name = "table:8" },
+        .{ .kind = .table, .id = 9, .parent_id = 6, .name = "hourly_events", .storage_name = "table:9" },
+        .{ .kind = .table, .id = 10, .parent_id = 2, .name = "hourly_events", .storage_name = "table:10" },
+        .{ .kind = .table, .id = 11, .parent_id = 2, .name = "orders", .storage_name = "table:11" },
+    };
+    {
+        var txn = try store.store.beginWriteTxn();
+        errdefer txn.abort();
+        try system_catalog_storage.importState(a, &txn, group, .{ .revision = 4, .next_id = 12, .resources = &resources });
+        for (resources) |resource| {
+            if (resource.kind != .table) continue;
+            const encoded = try encodeTableRecord(a, .{ .table_id = resource.id, .name = resource.storage_name });
+            defer a.free(encoded);
+            var buf: [160]u8 = undefined;
+            try txn.put(try tableKeyForGroup(&buf, group, resource.id), encoded);
+        }
+        try txn.commit();
+    }
+
+    const expected = [_]RaftApplyStore.ActivationCandidate{
+        .{ .id = 10, .target = .{ .table = "hourly_events" } },
+        .{ .id = 11, .target = .{ .table = "orders" } },
+        .{ .id = 8, .target = .{ .namespace = "reports", .table = "hourly_events" } },
+        .{ .id = 9, .target = .{ .database = "warehouse", .table = "hourly_events" } },
+    };
+    var scan: RaftApplyStore.ActivationScan = .{};
+    var seen: usize = 0;
+    // Empty pages at namespace and database boundaries must still make progress.
+    for (0..24) |_| {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const candidate = try store.nextActivationCandidate(scratch.allocator(), group, null, &scan, .{}) orelse continue;
+        try std.testing.expectEqualDeep(expected[seen % expected.len], candidate);
+        seen += 1;
+        if (seen == expected.len + 1) break;
+    }
+    try std.testing.expectEqual(expected.len + 1, seen);
+
+    // The isolated prefix selector must never leave default.public.
+    scan = .{};
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    for (0..2) |_| {
+        const candidate = (try store.nextActivationCandidate(scratch.allocator(), group, "hourly_", &scan, .{})).?;
+        try std.testing.expectEqualDeep(expected[0], candidate);
+        try std.testing.expect(try store.nextActivationCandidate(scratch.allocator(), group, "hourly_", &scan, .{}) == null);
+    }
 }
 
 test "system catalog legacy and missing point reads have catalog-independent allocation" {

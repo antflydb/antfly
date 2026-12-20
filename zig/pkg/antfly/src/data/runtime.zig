@@ -2208,6 +2208,10 @@ pub const RaftTableApplyStateMachine = struct {
             return;
         };
         defer decoded.deinit(self.alloc);
+        if (decoded.backup_rejection) |err| {
+            self.recordApplyFailure(group_id, entry.index, entry.term, ExpectedApplyFailure.fromError(err) orelse return err);
+            return;
+        }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(target.table, rows.req);
         if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(target.table, .{});
     }
@@ -6384,7 +6388,7 @@ pub const DataServer = struct {
     statement_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
     statement_activation_busy: std.atomic.Value(bool) = .init(false),
     statement_activation_retry_ns: std.atomic.Value(u64) = .init(0),
-    statement_activation_after: u64 = 0,
+    statement_activation_after: antfly.metadata_service.MetadataHttpService.ActivationCursor = .{},
     statement_parent_after: u64 = 0,
     statement_split_after: u64 = 0,
     statement_sweeping: std.atomic.Value(bool) = .init(false),
@@ -8004,11 +8008,25 @@ pub const DataServer = struct {
                 break :blk .{ .here = host.isLocalLeader(group), .node = host.cfg.local_node_id, .leader = if (host.raftStatus(group)) |st| st.soft.leader_id else @as(?u64, null) };
             };
             if (observation.here) return readStatementParticipant(server, self.alloc, group, self.table, id, peer, self.deadline);
-            const remote = try server.localRaftTxnStatusTargetUri(self.alloc, group, observation.node, observation.leader, null, self.deadline) orelse return error.LeaderUnavailable;
-            defer self.alloc.free(remote.base_uri);
-            var client = antfly.public_api.ApiHttpClient.init(self.alloc, raft.host.http_host.request_executor);
-            _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
-            return antfly.public_api.distributed_txn.fetchStatementParticipant(&client, remote.base_uri, group, self.table, id, peer, self.deadline);
+            // Follow the hint once, then traverse eligible voters in node order.
+            // Each lookup refreshes placement. Only repeat the read-only proof,
+            // always against the original fence and within its deadline.
+            var first: ?u64 = null;
+            var previous: ?u64 = null;
+            while (platform_time.monotonicNs() < self.deadline) {
+                const remote = try server.localRaftTxnStatusTargetUri(self.alloc, group, observation.node, observation.leader, previous, self.deadline) orelse return error.LeaderUnavailable;
+                defer self.alloc.free(remote.base_uri);
+                if (first == remote.node_id or previous == remote.node_id) return error.LeaderUnavailable;
+                if (first == null) first = remote.node_id;
+                previous = remote.node_id;
+                var client = antfly.public_api.ApiHttpClient.init(self.alloc, raft.host.http_host.request_executor);
+                _ = client.withInternalServiceAuth(server.api_server_cfg.internal_service_secret, server.api_server_cfg.internal_service_issuer);
+                return antfly.public_api.distributed_txn.fetchStatementParticipant(&client, remote.base_uri, group, self.table, id, peer, self.deadline) catch |err| {
+                    if (err == error.GroupLeaderUnavailable or err == error.NotLeader or isRetryableControlPlaneTransportError(err)) continue;
+                    return err;
+                };
+            }
+            return error.Timeout;
         }
     };
 
@@ -20785,7 +20803,7 @@ pub const DataServer = struct {
         const target_node_id = remoteRaftBatchPlacementNode(
             group_id,
             local_node_id,
-            preferred,
+            if (previous_target_node_id == null) preferred else null,
             snapshot.placement_intents,
             true,
             previous_target_node_id,
@@ -23200,6 +23218,33 @@ pub const DataServer = struct {
                     },
                 }
             }
+            // The backup fence authorizes only the exact topology control.
+            // Recover a timeline route for this leader attempt only. If we
+            // lose leadership, forward the original private authority and
+            // let the receiving leader perform its own catalog admission.
+            var backup_profile: ?DataRaftBatchProtocolPreflight = null;
+            const proposal_fence: ?antfly.metadata_api.CatalogRouteFence = backup: {
+                const control = req.relational_topology orelse break :backup route.write_route_fence;
+                if (control.fence.role != .backup_snapshot or !statementProtocolReady() or !preflighted_local_leader or
+                    req.restore_staging_scope != null or route.initial_child_bootstrap != null)
+                    break :backup route.write_route_fence;
+                const remaining = deadline_ns -| self.dataRaftMonotonicNs();
+                const until = platform_time.monotonicNs() +| remaining;
+                const fence = route.write_route_fence orelse try self.statementGroupFence(alloc, table_name, group_id, until);
+                try ensureDataRaftBatchRouteActive(route);
+                if (fence.statement_timeline == null) break :backup route.write_route_fence;
+                try IntegrityTopology.validateBackupControlBatch(req);
+                if (control.fence.owner_group_id != group_id or !control.fence.namespace.eql(.{
+                    .table_id = fence.table_id,
+                    .shard_id = fence.route.identity_namespace.shard_id,
+                    .range_id = fence.route.identity_namespace.range_id,
+                })) return error.InvalidIntegrityTopologyFence;
+                // The group may have activated before backup stamps existed.
+                // Its numeric batch floor cannot certify this decoder.
+                backup_profile = try self.preflightStatementInstall(alloc, group_id, until);
+                try ensureDataRaftBatchRouteActive(route);
+                break :backup fence;
+            };
             if (req.transaction) |control| {
                 if (control == .resolve and control.resolve.statement_abort_group != 0 and
                     (route.write_route_fence == null or route.write_route_fence.?.statement_timeline == null or
@@ -23480,7 +23525,7 @@ pub const DataServer = struct {
                         const restore_io = self.dataRaftIo();
                         restore_owner_descriptor = try owner_source.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, antfly.public_api.ProvisionedKernelOwnerSource.restoreDescriptorUseForBatch(req), .{ .deadline_ns = deadline_ns, .deadline_io = if (restore_io) |*io| @import("antfly_runtime_abi").io_abi.Borrow.init(io) else null, .cancellation = route.visibility_cancellation });
                     } else try admission_source.validateRestoreStagingScope(alloc, table_name, group_id, scope);
-                } else if (route.write_route_fence) |fence| {
+                } else if (proposal_fence) |fence| {
                     // Preserve the remaining duration in the catalog's own
                     // clock domain; both sides may borrow simulated I/O.
                     const admission_now_ns = self.dataRaftMonotonicNs();
@@ -23562,7 +23607,7 @@ pub const DataServer = struct {
             // envelope if a mount, proof or ordinary write gate is missing.
             const stamped: ?StatementWrite = preflight: {
                 if (!preflighted_local_leader) break :preflight null;
-                const fence = route.write_route_fence orelse break :preflight null;
+                const fence = proposal_fence orelse break :preflight null;
                 if (fence.statement_timeline == null) break :preflight null;
                 if (!statementProtocolReady())
                     return error.UnsupportedRaftBatchProtocolVersion;
@@ -23639,6 +23684,13 @@ pub const DataServer = struct {
                             }
                             const provider = raft.host.owned_wal_replica_provider orelse return error.IdentifiedBatchUnsupported;
                             if (!provider.supportsNativeReturnIdentifiedRows(group_id)) return error.IdentifiedBatchUnsupported;
+                        }
+                        // A change to any applying voter or learner invalidates
+                        // the attempt before a protocol barrier or control append.
+                        if (stamped != null and req.relational_topology != null) {
+                            const proof = backup_profile orelse return error.UnsupportedRaftBatchProtocolVersion;
+                            if (!proof.admitsStatementInstall(dataRaftConfStateFingerprint(status.conf_state)))
+                                return error.UnsupportedRaftBatchProtocolVersion;
                         }
                         // Recheck the shared state while proposal ordering is
                         // locked. A concurrent request may have appended the
@@ -23745,7 +23797,7 @@ pub const DataServer = struct {
                             const apply = self.data_raft_apply orelse return error.NotLeader;
                             if (apply.statement_permit != null or apply.statement_server != self or apply.kernel_owner_source != self.kernel_owner_source or
                                 status.conf_state.voters_outgoing.len != 0) return error.ReadUnavailable;
-                            const fence = route.write_route_fence.?;
+                            const fence = proposal_fence.?;
                             const timeline = fence.statement_timeline.?;
                             const commands = @import("statement_entry.zig");
                             const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
@@ -60792,6 +60844,28 @@ fn consumerTests() type {
             try std.testing.expect(ready.peers_statement_v1);
             try std.testing.expectEqual(linked_storage and @import("../common/data_raft_protocol.zig").statement_v1_ready, ready.admitsStatementInstall(plan.conf_state_fingerprint));
             try std.testing.expect(!ready.admitsStatementInstall(plan.conf_state_fingerprint +% 1));
+            // A previously activated group can still have a profile-12
+            // voter. Changing the voter set requires a fresh backup probe
+            // even if the numeric protocol floor is unchanged.
+            var voters = [_]u64{ 1, 2, 3, 4 };
+            var backup_plan = plan;
+            backup_plan.conf_state_fingerprint = DataServer.dataRaftConfStateFingerprint(.{ .voters = &voters });
+            const before = server.dataRaftBatchProtocolPreflight(alloc, backup_plan, floor, deadline, null);
+            try std.testing.expect(before.peers_statement_v1);
+            voters[3] = 5;
+            backup_plan.conf_state_fingerprint = DataServer.dataRaftConfStateFingerprint(.{ .voters = &voters });
+            try std.testing.expect(before.conf_state_fingerprint != backup_plan.conf_state_fingerprint);
+            try std.testing.expect(!before.admitsStatementInstall(backup_plan.conf_state_fingerprint));
+            backup_plan.peers = &.{ plan.peers[0], plan.peers[1], .{ .node_id = 5, .raft_url = "http://peer-5" } };
+            fake.decoders[2] = 12;
+            const prior_profile = server.dataRaftBatchProtocolPreflight(alloc, backup_plan, floor, deadline, null);
+            try std.testing.expectEqual(floor, prior_profile.activatable_version);
+            try std.testing.expect(!prior_profile.peers_statement_v1);
+            try std.testing.expect(!prior_profile.admitsStatementInstall(backup_plan.conf_state_fingerprint));
+            fake.decoders[2] = Fake.profile;
+            const reprobed = server.dataRaftBatchProtocolPreflight(alloc, backup_plan, floor, deadline, null);
+            try std.testing.expect(reprobed.peers_statement_v1);
+            try std.testing.expectEqual(DataServer.statementProtocolReady(), reprobed.admitsStatementInstall(backup_plan.conf_state_fingerprint));
             server.metadata_http_service = null;
             try std.testing.expectError(if (DataServer.statementProtocolReady()) error.DeadlineExceeded else error.UnsupportedRaftBatchProtocolVersion, DataServer.receiveStatementSuccessor(&server, alloc, 21, "docs", 1, @splat(0), 0));
             for ([_]bool{ false, true }) |retire| {

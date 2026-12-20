@@ -29,6 +29,11 @@ pub const Request = @import("native_query_cut_contract.zig").Request;
 pub const Control = struct {
     parent: Cancellation,
     deadline_ns: u64,
+    pub fn forRequest(request: Request, parent: Cancellation) Control {
+        const now = @import("antfly_platform").time.monotonicNs();
+        const expiry = now +| (request.expires_ms -| nowMs()) *| std.time.ns_per_ms;
+        return .{ .parent = parent, .deadline_ns = if (request.timeout_ms) |ms| @min(expiry, now +| ms *| std.time.ns_per_ms) else expiry };
+    }
     fn check(raw: *const anyopaque) !void {
         const self: *const Control = @ptrCast(@alignCast(raw));
         try self.parent.check();
@@ -195,10 +200,12 @@ pub fn readLease(a: A, io: std.Io, db_path: []const u8, id: []const u8, cancella
     return readLeasePath(io, path, cancellation);
 }
 fn readLeasePath(io: std.Io, path: []const u8, cancellation: Cancellation) !Guard {
+    try cancellation.check();
     const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
     errdefer file.close(io);
-    while (!try file.tryLock(io, .shared)) {
+    while (true) {
         try cancellation.check();
+        if (try file.tryLock(io, .shared)) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     return .{ .io = io, .file = file };
@@ -228,6 +235,28 @@ fn ownReadLease(a: A, guard: *Guard) !@import("native_query_cut_contract.zig").R
     const owner = try a.create(ReadLeaseOwner);
     owner.* = .{ .allocator = a, .guard = guard.* };
     return .{ .context = owner, .release = ReadLeaseOwner.release };
+}
+
+test "external lake native warming rejects canceled uncontended publication and reader locks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try @import("../../common/test_directory.zig").TestDirectory.init("native-canceled-lock");
+    defer directory.cleanup();
+    const db_path = try std.fmt.allocPrint(a, "{s}/db", .{directory.path()});
+    defer a.free(db_path);
+    const id: [64]u8 = @splat('a');
+    var stopped = std.atomic.Value(bool).init(true);
+    const token: Cancellation = .fromAtomic(&stopped);
+    try std.testing.expectError(error.Canceled, lock(a, io, db_path, token));
+    var parent = try lock(a, io, db_path, .none);
+    defer parent.deinit();
+    try std.testing.expectError(error.Canceled, readLeaseOwned(a, io, db_path, &id, token));
+    const path = try std.fmt.allocPrint(a, "{s}.query-pins/{s}.lease", .{ db_path, id });
+    defer a.free(path);
+    const exclusive = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+    defer exclusive.close(io);
+    try std.testing.expect(try exclusive.tryLock(io, .exclusive));
+    exclusive.unlock(io);
 }
 
 test "native query owned read lease releases failed admission and closes exactly once" {
@@ -268,6 +297,7 @@ test "native query owned read lease releases failed admission and closes exactly
 }
 
 pub fn lock(a: A, io: std.Io, db_path: []const u8, cancellation: Cancellation) !Guard {
+    try cancellation.check();
     const parent = try std.fmt.allocPrint(a, "{s}.query-pins", .{db_path});
     defer a.free(parent);
     try fs_paths.createDirPathPortable(io, parent);
@@ -275,8 +305,9 @@ pub fn lock(a: A, io: std.Io, db_path: []const u8, cancellation: Cancellation) !
     defer a.free(path);
     const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
     errdefer file.close(io);
-    while (!try file.tryLock(io, .exclusive)) {
+    while (true) {
         try cancellation.check();
+        if (try file.tryLock(io, .exclusive)) break;
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     return .{ .io = io, .file = file };

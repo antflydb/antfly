@@ -1412,7 +1412,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "requiresCoordinatorFusion gates",
             "graphRetrieverFusionRequest widens",
             "union requests keep the coordinator window",
-            "distributed reachable collects",
+            "distributed reachable",
             "retained read owner",
             "retained read RPC",
             "algebraic partial response base64",
@@ -2007,6 +2007,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-api-graph-atomic-lane-test", "Qualify captured-owner atomic graph dispatch and protected-effect guards").dependOn(&graph_atomic_lane_run.step);
     const run_api_table_reads_docid_tests = @import("linked_tests.zig").runPair(b, api_table_reads_linked_tests, write_implementation_tests);
     b.step("antfly-api-table-read-test", "Run table-read routing and internal group contracts").dependOn(&run_api_table_reads_docid_tests.step);
+    const graph_scope_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{ "distributed reachable", "retained read client admission retries", "retained read owner owns controls" });
+    graph_scope_run.addArg("--require-no-skips");
+    b.step("antfly-api-graph-scope-test", "Verify pinned graph scope admission and owner binding").dependOn(&graph_scope_run.step);
     const normalization_transport_run = addFilteredTestRunArtifactWithRuntimeFilters(b, api_table_reads_linked_tests.executable, &.{"retained read client"});
     normalization_transport_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-normalization-transport-test", "Verify exact normalization errors, owned pages and non-replayable retained-read failures")

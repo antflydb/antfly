@@ -121,7 +121,11 @@ test "lsm physical usage pins active files across concurrent publication" {
                 }
                 // The old run remains readable even after it has been retired
                 // by publication and cleanup has had a chance to reclaim it.
-                pinned = (try memory.storage().fileSize(path)) != 0;
+                const bytes = try memory.storage().fileSize(path);
+                pinned = bytes != 0;
+                const manager = backend.options.resource_manager.?;
+                try std.testing.expect(manager.statement_retained_file_bytes.load(.acquire) >= bytes);
+                try std.testing.expect(manager.statementRetentionPressureIsHard());
             }
             return memory.storage().fileSize(path);
         }
@@ -129,7 +133,10 @@ test "lsm physical usage pins active files across concurrent publication" {
     const alloc = std.testing.allocator;
     var memory = storage_io.MemoryStorage.init(alloc);
     defer memory.deinit();
+    var manager = @import("../resource_manager.zig").ResourceManager.init(.{ .statement_retained_file_limit_bytes = 1 });
+    defer manager.deinit(alloc);
     var backend = try Backend.open(alloc, "/usage-publication", .{
+        .resource_manager = &manager,
         .storage = memory.storage(),
         .wal_enabled = false,
         .flush_threshold = 1,
@@ -158,6 +165,8 @@ test "lsm physical usage pins active files across concurrent publication" {
         _ = try backend.runMaintenanceStep();
     }
     try std.testing.expectError(error.FileNotFound, memory.storage().fileSize(old));
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
 }
 
 test "lsm physical usage counts active ledger overlap once and checks overflow" {

@@ -2876,13 +2876,18 @@ pub fn metadataApplyStoreProjection(
                     const value = handle.store.statementBase(group_id, input.incarnation, input.table, input.ids, ranges, budget) catch |err| break :blk storageOwnerStatusFromError(err);
                     break :blk metadataProjectionJson(alloc, out_json, value);
                 },
-                .statement_split_basis, .statement_split_base, .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
+                .statement_split_basis, .statement_split_base, .statement_activation_page, .statement_pending_page, .statement_activation_matches, .statement_split_page, .statement_split_freeze, .statement_split_decision, .statement_split_delivery, .statement_split_matches, .statement_split_published => {
                     if (request.control.version != kernel_owner_abi.query_abi_version) break :blk .invalid_abi;
                     const budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget = .{
                         .deadline_ns = if (request.control.has_execution_deadline != 0) request.control.execution_deadline_ns else null,
                         .cancellation = ownerQueryCancellation(&request.control),
                     };
                     switch (input_request) {
+                        .statement_activation_page => |page| {
+                            var scan = page.scan;
+                            const candidate = handle.store.nextActivationCandidate(alloc, group_id, page.prefix, &scan, budget) catch |err| break :blk storageOwnerStatusFromError(err);
+                            break :blk metadataProjectionJson(alloc, out_json, .{ .scan = scan, .found = candidate != null });
+                        },
                         .statement_pending_page => |start| {
                             var after = start;
                             const table = handle.store.nextPendingStatement(group_id, &after, budget) catch |err| break :blk storageOwnerStatusFromError(err);
@@ -6529,6 +6534,11 @@ pub fn storageOwnerStatementAtRaftEntry(owner: ?*anyopaque, request: *const kern
         ordered.applyParticipant(handle.alloc, &handle.db, entry.table_name.slice(), fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice()) catch |err| {
             return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
         };
+        return .ok;
+    }
+    if (payload == .backup) {
+        ordered.applyBackup(handle.alloc, &handle.db, fence, .{ .term = entry.raft_term, .index = entry.raft_index }, &request.stamp, entry.request_json.slice(), true) catch |err|
+            return storageOwnerStatusFromError(@import("../storage/server_db_adapter.zig").normalizeOrderedApplyError(err));
         return .ok;
     }
     var rows = ordered.decodeRows(handle.alloc, payload, if (entry.request_json.len == 0) null else entry.request_json.slice()) catch |err| return storageOwnerStatusFromError(err);

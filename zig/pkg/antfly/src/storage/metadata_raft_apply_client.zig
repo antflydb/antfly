@@ -446,6 +446,22 @@ pub const RaftApplyStore = struct {
             return error.InvalidTableTransitionFence;
     }
 
+    pub const ActivationScan = contract.ActivationScan;
+
+    pub fn nextActivationCandidate(self: *RaftApplyStore, a: std.mem.Allocator, group: u64, prefix: ?[]const u8, scan: *ActivationScan, budget: ProjectionBudget) !?contract.ActivationCandidate {
+        const page = try self.controlledProjection(contract.ActivationScanPage, a, group, .{ .statement_activation_page = .{ .prefix = prefix, .scan = scan.* } }, budget);
+        try page.scan.validate();
+        if (page.found) {
+            const candidate = try page.scan.candidate();
+            if (prefix) |filter| {
+                if (page.scan.database.id != system_catalog.default_database_id or page.scan.namespace.id != system_catalog.default_namespace_id or
+                    !std.mem.startsWith(u8, candidate.target.table, filter)) return error.StorageKernelFailure;
+            }
+        }
+        scan.* = page.scan;
+        return if (page.found) try scan.candidate() else null;
+    }
+
     pub fn nextPendingStatement(self: *RaftApplyStore, group: u64, after: *u64, budget: ProjectionBudget) !?u64 {
         return self.statementPage(group, after, .{ .statement_pending_page = after.* }, budget);
     }

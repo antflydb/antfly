@@ -2061,7 +2061,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
     objects = root / "buckets" / "antfly" / "objects"
     objects.mkdir(parents=True)
 
-    def put_file(name, amount):
+    def put_file(name, amount, vector="[1,0]"):
         path = tmp_path / name
         pq.write_table(
             pa.Table.from_pylist(
@@ -2069,7 +2069,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
                     {
                         "body": f"needle marker{amount}",
                         "amount": amount,
-                        "dense_native": "[1,0]",
+                        "dense_native": vector,
                         "sparse_native": '{"1":2}',
                     }
                 ]
@@ -2089,7 +2089,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         )
         staged.replace(objects / name)
 
-    put_file("part.parquet", 1)
+    put_file("part.parquet", 1, "[1,1]")
     server = StandaloneAntflyServer(binary, "127.0.0.1", 0, metrics=True)
     failed = True
     try:
@@ -2491,7 +2491,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         assert before[1:] == ([1], 1)
         # The new key sorts before the indexed file. A matching count or
         # position is not evidence that the old object still exists.
-        put_file("a-part2.parquet", 2)
+        put_file("a-part2.parquet", 2, "[0,2]")
         # No declaration mutation or retry on query errors. The first
         # read should wake publication while the previous cut is usable.
         # Tokens carry independent lease expirations. Prove their meaning
@@ -2591,12 +2591,67 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
             assert response.status_code == 503, response.text
             assert "hits" not in response.json()
 
+        # Before replacement only the dense winner (2) contributes. After
+        # replacement the dense winner (1) and the new text match (3)
+        # contribute even though the fused page returns just one of them.
+        def replacement_page(token=None, *, allow_gap=False):
+            query = dict(
+                dense_request,
+                embeddings={"dense_native": [0, 2]},
+                full_text_search={"match": "marker3", "field": "body"},
+                full_text_index="body_text",
+                limit=1,
+                fields=["body", "amount"],
+                aggregations={"total": {"type": "sum", "field": "amount"}},
+            )
+            if token is not None:
+                query["remote_snapshot"] = token
+            response = requests.post(
+                server.api_url + "/tables/incremental/query",
+                json=query,
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=60,
+            )
+            payload = response.json()
+            if allow_gap and response.status_code == 503:
+                # The external object can disappear before publication.
+                assert "hits" not in payload and "responses" not in payload, payload
+                return None
+            assert response.status_code == 200, payload
+            result = payload["responses"][0] if "responses" in payload else payload
+            assert result["status"] == 200 and result["remote_snapshot"], result
+            (hit,) = result["hits"]["hits"]
+            amount = hit["_source"]["amount"]
+            assert hit["_source"]["body"] == f"needle marker{amount}", result
+            total = result["aggregations"]["total"]["value"]
+            assert (amount, total) in {(2, 2), (1, 4), (3, 4)}, result
+            return result["remote_snapshot"], hit["_id"], amount, total
+
+        old_page = replacement_page()
+        assert old_page[2:] == (2, 2)
         # Growth cannot mask a same-size replacement or a missing object.
-        put_file("a-part2.parquet", 3)
+        put_file("a-part2.parquet", 3, "[2,0]")
         put_file("extra.parquet", 4)
         assert_unavailable()
         (objects / "extra.parquet").unlink()
-        rebuild(2)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            replacement = executor.submit(rebuild, 2)
+            deadline = time.monotonic() + 100
+            observed_new = None
+            while True:
+                page = replacement_page(allow_gap=True)
+                if page is not None and page[3] == 4:
+                    observed_new = page
+                if replacement.done():
+                    replacement.result()
+                    break
+                assert time.monotonic() < deadline, server.debug_logs()
+                time.sleep(0.05)
+        new_page = replacement_page()
+        assert new_page[3] == 4 and new_page[0] != old_page[0], new_page
+        for page in (observed_new, new_page):
+            if page is not None:
+                assert replacement_page(page[0]) == page
         verify([1, 3])
         (objects / "part.parquet").unlink()
         put_file("extra.parquet", 4)
@@ -2606,7 +2661,7 @@ def test_native_remote_incremental_generations_keep_public_identity_and_file_art
         (objects / "other.parquet").unlink()
         rebuild(3)
         verify([3])
-        put_file("part.parquet", 1)
+        put_file("part.parquet", 1, "[1,1]")
         rebuild(4)
         verify([1, 3])
         # A previously cached selected first file becomes the full corpus.

@@ -2545,6 +2545,7 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
             \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
         );
         try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+        try db.addIndex(.{ .name = "alternate", .kind = .full_text, .config_json = "{}" });
         try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
         try db.addIndex(.{ .name = "east", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
     }
@@ -2576,7 +2577,7 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
         .{ .key = "x", .value = "{\"body\":\"archive archive\",\"n\":2,\"_embeddings\":{\"vec\":[0,1],\"east\":[0,1]}}" },
         .{ .key = "y", .value = "{\"body\":\"other\",\"n\":3,\"_embeddings\":{\"vec\":[0.5,1],\"east\":[0.5,1]}}" },
     }, .sync_level = .full_index });
-    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 8, 8, 30 * std.time.ns_per_s);
+    var registry = try WirePeer.registry.Registry.init(alloc, std.testing.io, 42, 12, 12, 30 * std.time.ns_per_s);
     defer registry.deinit();
     var peer = WirePeer{ .lifetime = &registry, .db = &right };
     var local = WirePeer{ .lifetime = &registry, .db = &left, .reject_pin = false };
@@ -2682,6 +2683,34 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
     const zero_shard = try routes.rankedShardRequest(a, vector_count) orelse return error.ExpectedZeroVectorReduction;
     var zero_pins = try Owner.acquire(&coordinator, a, zero_shard, false);
     defer zero_pins.deinit();
+    var background = ordered;
+    background.aggregations_json =
+        \\{"all":{"type":"significant_terms","field":"body","min_doc_count":2},"matching":{"type":"significant_terms","field":"body","min_doc_count":2,"background_filter":{"match":{"body":"archive"}}}}
+    ;
+    try std.testing.expect(try routes.rankedShardRequest(a, background) == null);
+    var unanchored = vectors;
+    unanchored.aggregations_json = background.aggregations_json;
+    try std.testing.expect(try routes.ownerRankedShardRequest(a, unanchored) == null);
+    const background_shard = try routes.ownerRankedShardRequest(a, background) orelse return error.ExpectedHybridBackground;
+    var background_pins = try Owner.acquire(&coordinator, a, background_shard, false);
+    defer background_pins.deinit();
+    var multi = background;
+    multi.full_text = null;
+    multi.full_text_queries = &.{
+        .{ .name = "archives", .index_name = "alternate", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
+        .{ .name = "others", .index_name = "text", .query = .{ .match = .{ .field = "body", .text = "other" } } },
+    };
+    multi.aggregations_json =
+        \\{"all":{"type":"significant_terms","field":"body","min_doc_count":3},"matching":{"type":"significant_terms","field":"body","min_doc_count":3,"background_filter":{"match":{"body":"archive"}}}}
+    ;
+    try std.testing.expectError(error.UnsupportedQueryRequest, routes.ownerRankedShardRequest(a, multi));
+    multi.primary_text_index_name = "missing";
+    try std.testing.expectError(error.UnsupportedQueryRequest, routes.ownerRankedShardRequest(a, multi));
+    multi.primary_text_index_name = "text";
+    try std.testing.expect(try routes.rankedShardRequest(a, multi) == null);
+    const multi_shard = try routes.ownerRankedShardRequest(a, multi) orelse return error.ExpectedMultiHybridBackground;
+    var multi_pins = try Owner.acquire(&coordinator, a, multi_shard, false);
+    defer multi_pins.deinit();
     try right.batch(.{ .deletes = &.{"x"}, .sync_level = .full_index });
     try left.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"body\":\"replacement\",\"n\":9,\"_embeddings\":{\"vec\":[0,1],\"east\":[0,1]}}" }}, .sync_level = .full_index });
     for (0..2) |_| {
@@ -2707,6 +2736,47 @@ fn hybridOwners(comptime Owner: type, vector_store: bool) !void {
         try std.testing.expect(std.mem.indexOf(u8, next.hits[0].stored_data.?, "\"n\"") == null);
         try std.testing.expectEqualStrings("10", reduced.aggregation_results[0].value_json.?);
         try std.testing.expectEqual(2, reduced.shard_reads.len);
+
+        // The fused foreground includes the text tail c and vector-only y.
+        // Both backgrounds still see the old a and the deleted remote x.
+        var stats = query_api.QueryResponseMeta{};
+        defer stats.deinit(a);
+        var ranked = try routes.executeRankedCohort(a, &.{ 21, 34 }, background, &background_pins, &stats);
+        defer ranked.deinit();
+        try std.testing.expectEqual(1, ranked.hits.len);
+        try std.testing.expectEqualStrings(next.hits[0].id, ranked.hits[0].id);
+        try std.testing.expectEqual(2, stats.aggregation_results.len);
+        for (stats.aggregation_results) |metric| {
+            const metadata = try std.json.parseFromSlice(std.json.Value, a, metric.metadata_json.?, .{});
+            defer metadata.deinit();
+            const all = std.mem.eql(u8, metric.name, "all");
+            try std.testing.expectEqual(@as(i64, 4), metadata.value.object.get("fg_doc_count").?.integer);
+            try std.testing.expectEqual(@as(i64, if (all) 5 else 3), metadata.value.object.get("bg_doc_count").?.integer);
+            // Only archive occurs in two or more foreground documents.
+            try std.testing.expectEqual(1, metric.buckets.len);
+            try std.testing.expectEqual(3, metric.buckets[0].count);
+            try std.testing.expectEqual(@as(?i64, 3), metric.buckets[0].bg_count);
+        }
+
+        // The second scorer brings b into the foreground. Both vector
+        // winners are already present, so the union contains five rows.
+        var multi_meta = query_api.QueryResponseMeta{};
+        defer multi_meta.deinit(a);
+        var multi_page = try routes.executeRankedCohort(a, &.{ 21, 34 }, multi, &multi_pins, &multi_meta);
+        defer multi_page.deinit();
+        try std.testing.expectEqual(1, multi_page.hits.len);
+        try std.testing.expectEqual(2, multi_meta.aggregation_results.len);
+        for (multi_meta.aggregation_results) |metric| {
+            const metadata = try std.json.parseFromSlice(std.json.Value, a, metric.metadata_json.?, .{});
+            defer metadata.deinit();
+            const all = std.mem.eql(u8, metric.name, "all");
+            try std.testing.expectEqual(@as(i64, 5), metadata.value.object.get("fg_doc_count").?.integer);
+            try std.testing.expectEqual(@as(i64, if (all) 5 else 3), metadata.value.object.get("bg_doc_count").?.integer);
+            try std.testing.expectEqual(1, metric.buckets.len);
+            try std.testing.expectEqual(3, metric.buckets[0].count);
+            try std.testing.expectEqual(@as(?i64, 3), metric.buckets[0].bg_count);
+        }
+
         var limited = query_api.QueryResponseMeta{};
         defer limited.deinit(a);
         try std.testing.expectError(error.QueryCandidateBudgetExceeded, routes.executeRankedCohortBounded(a, &.{ 21, 34 }, reduce, &domain, &limited, 2));

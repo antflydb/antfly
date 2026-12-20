@@ -41,6 +41,67 @@ child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
+### Main implementation and verification status
+
+| Capability | Implementation | Qualification required |
+|---|---|---|
+| Activation and recovery | Durable freeze roster, participant recovery, ordered backup controls and automatic catalog selection implemented on main. | Cursor wrap, owner replacement and restore passed focused checks. Verify legacy discovery, delayed backup rejection, migration and recovery through replacement before default activation. |
+| Query coverage | Routed graph and ranked readers share the owner fence. Ordered primary membership, Boolean complements, vote thresholds and multi-text hybrid backgrounds await qualification. Per-list scopes and named bindings are implemented. Producer ACL traversal and secondary reads remain open. | Compile and test owner RPC, mixed local and remote traversal, revocation, stale graph coverage, hybrid backgrounds and Lake replacement. |
+| Availability | Preserve acknowledged pre-execution Backpressured across RPC. Release the failed pin before bounded reacquisition. | Repeat all split cases with zero failed post-publication reads. Never replay a delivered page or a mutation. |
+| Lifetime | Repository deadlines and lock cancellation implemented. Renewal uses request-local deadlines and sticky loss. Page and retired-file pressure now feed admission. Verify physical accounting. | Prove reclamation, stable budgets, and progress under slow and canceled requests. |
+| Public semantics | Logical minimum and retained-reader paths exist. Audit remaining engine coverage and expiration. | Cross-table token rejection, current authorization and accurate coverage and freshness at delivery. |
+| Release | Normal builds still disable activation. | Complete main, then backport, independently qualify v0.3.x and cut the RC. |
+
+On December 19 the activated build before the graph and remote pressure
+changes passed 129/129 build steps and 16 focused tests. With 120 batches
+and forced scans, #2164 passed all 247 concurrent reads over 120,000 rows
+on 16 shards. No mixed versions, incorrect buckets or post-activation
+errors occurred. The 232 materialized queries had 3,106 ms p99 and the
+15 forced scans had 6,892 ms p99. Combined p99 was 6,731 ms at 2.79 reads/s.
+Batch p99 was 989 ms. Up to 11 commits completed during one scan. All
+144 transactions retired. Five setup probes returned 503 and one was
+legacy before activation. This run cannot establish replacement safety.
+
+The earlier binary passed loss of a participant leader after commit,
+Lake hybrid replacement and both overtaken split copies. The subsequent
+ordered-backup build passed 129/129 steps and 18 tests. The loopback
+hourly failover, split, reachable and membership suites passed 10/16.
+A focused restore rerun accepted the fresh token, rejected the old token
+before dispatch and served a new write on all nodes. The fixture now
+accepts the precise pre-dispatch 400 as well as typed query rejection.
+
+Open failures on that build include two committed-pending splits
+(follower delivery and coordinator acknowledgment), two ordered graph
+pages that requested artifact storage, and ranked graph capture after
+activation. The corrected graph fixture reached the storage callback,
+which rejected an incompatible timeline. Require warmed text and dense
+cuts to cross activation without reusing a pre-baseline transaction,
+all graph versions to agree with their rows, and every split to complete
+with one BEGIN per participant and eventual retirement.
+
+### Migration and recovery on main
+
+The distributed runtime separates protocol readiness from new migrations.
+The build option `-Dstatement-timeline=recover` enables decoding, idle
+closes and durable recovery. Deploy decoder support to all participants
+before using `-Dstatement-timeline=migrate`. This option adds background
+discovery of published tables. Neither option is enabled by default.
+Use a disposable cluster with `ANTFLY_HOURLY_ACTIVATION_SCAN=migrate`
+to verify automatic enrollment of a control table outside the test prefix.
+
+Each maintenance turn checks pending work before walking the catalog.
+A bounded cursor owns database, namespace and table names and IDs across
+the storage owner boundary. A cursor is a scheduling hint. A fresh leader
+can discard it. The leader resolves the qualified name again and checks
+the observed table ID, definition and transition fence before preparation.
+Skip temporary namespaces, in-flight restores, schema and engine transitions,
+SQL-backed tables and unsupported storage engines. The restore completion
+fingerprint alone does not exclude an otherwise ready range.
+
+Profile 13 adds ordered backup controls. Reprobe applying replicas and
+validate their configuration fingerprint at append. The ordinary batch
+version floor cannot certify support for these controls.
+
 ### Activated qualification procedure
 
 Use a disposable local cluster per case. In `zig`, build with

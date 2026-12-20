@@ -912,7 +912,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
 
     def reader(index):
         counts = Counter()
-        latency = Counter()
+        routes = {}
         with requests.Session() as session:
             session.headers.update(api.s.headers)
             session.auth = api.s.auth
@@ -934,7 +934,13 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                     scan_progress.append(committed - before)
                 counts[outcome] += 1
                 elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
-                latency[elapsed_ms] += 1
+                # Separate planner-selected fallbacks from deliberate exact
+                # scans. A combined p99 varies with the mix of those paths.
+                route = outcome[0] if successful(outcome) else "failed"
+                category = (route, exact)
+                if category not in routes:
+                    routes[category] = Counter()
+                routes[category][elapsed_ms] += 1
                 if elapsed_ms >= 1000:
                     print(
                         f"slow reader={index} start_ms={(started - epoch) // 1_000_000} "
@@ -942,7 +948,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                         flush=True,
                     )
                 if stop.is_set():
-                    return counts, latency
+                    return counts, routes
 
     epoch = time.monotonic_ns()
     with ThreadPoolExecutor(4) as pool:
@@ -968,8 +974,14 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             stop.set()
     elapsed = time.monotonic() - start
     results, latency = Counter(), Counter()
+    by_route = {}
     for job in jobs:
-        counts, times = job.result()
+        counts, routes = job.result()
+        times = Counter()
+        for category, bins in routes.items():
+            by_route.setdefault(category, Counter()).update(bins)
+            times.update(bins)
+        assert sum(times.values()) == sum(counts.values())
         failures = sum(c for k, c in counts.items() if not successful(k))
         print(
             f"hourly reader reads={sum(counts.values())} failures={failures} "
@@ -978,6 +990,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         assert sum(counts.values()) > 0
         results.update(counts)
         latency.update(times)
+    for (route, forced), bins in sorted(by_route.items()):
+        print(
+            f"hourly route={route} forced_scan={forced} reads={sum(bins.values())} "
+            f"read_p99_ms={percentile_99_ms(bins)} max_ms={max(bins)}"
+        )
     if force_scan:
         assert scan_progress and max(scan_progress) > 0, scan_progress
         print(

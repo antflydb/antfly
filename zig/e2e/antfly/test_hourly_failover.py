@@ -335,18 +335,24 @@ def test_hourly_restore_forks_timeline(replicated_cluster):
             ),
             timeout=30,
         )
-        result = stale.json()
-        row = result.get("responses", [result])[0]
-        assert row.get("status", stale.status_code) in (400, 409, 422), stale.text[:256]
-        assert not row.get("aggregations") and not row.get("hits")
+        # Request validation may reject a foreign timeline before query dispatch.
+        if not (
+            stale.status_code == 400 and stale.text.strip() == "invalid query request"
+        ):
+            result = stale.json()
+            row = result.get("responses", [result])[0]
+            assert row.get("status", stale.status_code) in (400, 409, 422), stale.text[
+                :256
+            ]
+            assert not row.get("aggregations") and not row.get("hits")
         write(session, 1, {k: dict(v, at=second) for k, v in source["docs"].items()})
         for node in range(3):
             read(session, node, second, minimum=fresh)
 
 
 @pytest.mark.skipif(
-    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") != "1",
-    reason="requires the isolated hourly_* activation build",
+    os.getenv("ANTFLY_HOURLY_ACTIVATION_SCAN") not in {"1", "migrate"},
+    reason="requires an isolated hourly_* or automatic migration build",
 )
 def test_hourly_catalog_activation(replicated_cluster):
     """A scan must wrap, honor the public prefix and isolate revision tokens."""
@@ -384,13 +390,16 @@ def test_hourly_catalog_activation(replicated_cluster):
                 assert time.monotonic() < deadline, activation_errors(cluster)
                 time.sleep(0.25)
 
-        excluded = create("control_hourly")
+        migrate = os.environ["ANTFLY_HOURLY_ACTIVATION_SCAN"] == "migrate"
+        control = create("control_hourly")
         last = create("hourly_zeta")
         first_token = read(last, activated=True)
         # Insert behind the scan cursor after the first activation.
         earlier = create("hourly_alpha")
         assert read(earlier, activated=True) != first_token
-        read(excluded, activated=False)
+        control_token = read(control, activated=migrate)
+        if migrate:
+            assert control_token and control_token != first_token
         url, query = earlier
         wrong = dict(
             query,

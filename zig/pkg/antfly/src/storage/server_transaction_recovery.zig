@@ -245,8 +245,15 @@ fn runRecoveryPageWithConfig(
         summary.recovery.scanned_records += 1;
         if (txn.timeline_recovery != .legacy) {
             completion_scanned += 1;
-            const done = recoverTimeline(alloc, &manager, config, txn, &summary, now_ns) catch blk: {
+            const done = recoverTimeline(alloc, &manager, config, txn, &summary, now_ns) catch |err| blk: {
                 summary.record_failures += 1;
+                if (err == error.ResourceBudgetExceeded or err == error.OutOfMemory) {
+                    // The prefix used the available worker slots. Retry the
+                    // first unscheduled hint before wrapping to that prefix.
+                    summary.recovery.deferred_unresolved += 1;
+                    summary.next_scan_after = last_visited;
+                    break :transaction;
+                }
                 break :blk false;
             };
             if (!done) summary.recovery.deferred_unresolved += 1;
@@ -483,6 +490,7 @@ test "transaction recovery never sends a timeline abort through a version-only r
         legacy: usize = 0,
         delivered: usize = 0,
         hints: usize = 0,
+        saturated: bool = false,
         fn hint(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, key: transactions_mod.TxnId, state: transactions_mod.ParticipantState) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(identity, owner);
@@ -502,6 +510,7 @@ test "transaction recovery never sends a timeline abort through a version-only r
         fn deliver(ptr: *anyopaque, owner: transactions_mod.RecoveryOwner, decision: transactions_mod.CoordinatorDecision, retry_cut: u64) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(identity, owner);
+            if (self.saturated) return error.ResourceBudgetExceeded;
             try std.testing.expectEqual(id, decision.id);
             try std.testing.expectEqual(transactions_mod.TxnStatus.aborted, decision.status);
             try std.testing.expect(decision.logical == null);
@@ -537,6 +546,13 @@ test "transaction recovery never sends a timeline abort through a version-only r
     const missing = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
     try std.testing.expectEqual(1, missing.recovery.deferred_unresolved);
     cfg.recover_timeline_fn = Recorder.deliver;
+    recorder.saturated = true;
+    const cursor: transactions_mod.TxnId = @splat(10);
+    const blocked = try runRecoveryPageWithConfig(a, store, cfg, 500, cursor, 1);
+    try std.testing.expectEqual(cursor, blocked.next_scan_after.?);
+    try std.testing.expectEqual(1, blocked.recovery.deferred_unresolved);
+    try std.testing.expectEqual(0, recorder.delivered);
+    recorder.saturated = false;
     const delivered = try runRecoveryPageWithConfig(a, store, cfg, 500, null, 1);
     try std.testing.expectEqual(1, delivered.notification_successes);
     try std.testing.expectEqual(1, recorder.delivered);

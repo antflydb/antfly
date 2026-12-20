@@ -17976,8 +17976,8 @@ pub const ProvisionedTableWriteSource = struct {
 
             if (!raft_apply_marker_reset) {
                 // A restored generation contains document state, not the
-                // destination replica's Raft history. Reset the group-local
-                // replay fence before this isolated generation is sealed.
+                // destination replica's Raft history. A resumed candidate
+                // must pass the same timeline drain check before sealing.
                 try db.clearOrderedApplyReceipt();
                 raft_apply_marker_reset = true;
             }

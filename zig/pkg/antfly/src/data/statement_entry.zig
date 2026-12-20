@@ -661,10 +661,55 @@ pub fn applySeal(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt
     }, cmd.predecessor.term, cmd.action, cmd.seal);
 }
 
+// A backup changes the topology fence and the ordered receipt, never
+// document visibility. Keep it out of the row projector and changefeed.
+const BackupControl = struct {
+    const topology = local.storage_db_relational_integrity_topology_contract;
+    fence: topology.Fence,
+    action: @FieldType(topology.Command, "action"),
+
+    fn request(self: @This(), route: *const Fence) !Request {
+        const req = Request{ .relational_topology = .{ .fence = self.fence, .action = self.action } };
+        try topology.validateBackupControlBatch(req);
+        const ns = route.route.identity_namespace;
+        if (self.fence.owner_group_id != route.route.group_id or
+            !self.fence.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }))
+            return error.InvalidTimelineOwner;
+        return req;
+    }
+
+    fn encode(self: @This(), a: std.mem.Allocator, target: Target) ![]u8 {
+        try target.validate();
+        _ = try self.request(target.fence);
+        const body = try std.json.Stringify.valueAlloc(a, self, .{});
+        defer a.free(body);
+        return encodeBody(a, target, try Stamp.encode(target.fence, .{ .backup = Participant.digest(body) }), body, null);
+    }
+
+    fn parse(a: std.mem.Allocator, route: *const Fence, expected: [32]u8, body: []const u8) !Request {
+        if (body.len > 4096 or !std.meta.eql(Participant.digest(body), expected)) return error.InvalidTimelineRecord;
+        const control = try std.json.parseFromSlice(@This(), a, body, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        defer control.deinit();
+        return control.value.request(route);
+    }
+};
+
+pub fn applyBackup(a: std.mem.Allocator, db: anytype, fence: *const Fence, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, stamp: *const Stamp.Bytes, body: []const u8, bypass: bool) !void {
+    const payload = try Stamp.decode(stamp, fence);
+    if (payload != .backup) return error.UnsupportedTimelineEffect;
+    const req = try BackupControl.parse(a, fence, payload.backup, body);
+    const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
+    try db.applyOrderedTimelineBackup(req, receipt, timeline.lineage, bypass);
+}
+
 pub const Owned = struct {
     source: ?SourceControl = null,
     seal: ?SealCommand = null,
     seal_body: ?[]u8 = null,
+    // A validated control can lose its admission epoch while queued in Raft.
+    // Only deterministic fence decisions may advance the no-effect checkpoint.
+    backup_rejection: ?error{ IntegrityTopologyBusy, IntegrityTopologyChanged, IntegrityTopologyFenceMissing, IntegrityTopologyCompleted, IntegrityCatalogChanged } = null,
+    backup_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
     committed_participant: bool = false,
     stamp: Stamp.Bytes,
@@ -679,6 +724,7 @@ pub const Owned = struct {
             }
         }
         if (self.seal_body) |body| a.free(body);
+        if (self.backup_body) |body| a.free(body);
         if (self.participant_body) |body| a.free(body);
         if (self.rows) |*r| r.deinit(a);
         self.* = undefined;
@@ -687,7 +733,7 @@ pub const Owned = struct {
 
 fn check(payload: Stamp.Payload, rows: ?Request) !void {
     switch (payload) {
-        .participant, .seal => return error.UnsupportedTimelineEffect,
+        .participant, .seal, .backup => return error.UnsupportedTimelineEffect,
         .close => if (rows != null) return error.UnsupportedTimelineEffect,
         .rows => {
             const req = rows orelse return error.MissingTimelineRows;
@@ -1039,6 +1085,11 @@ pub const StagedPrepare = struct {
 };
 
 pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, probe: visibility.TimelineProbe, now: admission.Admission, last_index: u64, clock: visibility.RowClock, rows: Request, readback: ?ParticipantProbe, plan: ?*const DecisionPlan) ![]u8 {
+    if (rows.relational_topology) |control| {
+        try BackupControl.topology.validateBackupControlBatch(rows);
+        try admitMutation(target, before, probe, now, last_index, clock);
+        return (BackupControl{ .fence = control.fence, .action = control.action }).encode(a, target);
+    }
     const transaction = rows.transaction orelse return proposeRows(a, target, before, probe, now, clock, rows);
     const observed = readback orelse return error.ReadUnavailable;
     try admitMutation(target, before, probe, now, last_index, clock);
@@ -1210,6 +1261,12 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
     const descriptor = try std.json.Stringify.valueAlloc(a, target.descriptor, .{});
     defer a.free(descriptor);
     if (!std.mem.eql(u8, descriptor, wire.descriptor_json)) return error.InvalidTimelineOwner;
+    if (payload == .backup) {
+        if (action != null) return error.InvalidTimelineRecord;
+        const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
+        _ = try BackupControl.parse(a, target.fence, payload.backup, body);
+        return .{ .stamp = wire.statement_v1, .rows = null, .backup_body = try a.dupe(u8, body) };
+    }
     if ((action != null) != (payload == .seal)) return error.InvalidTimelineRecord;
     if (payload == .seal) {
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
@@ -1233,6 +1290,7 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
 pub fn apply(a: std.mem.Allocator, db: anytype, target: Target, receipt: local.storage_db_apply_receipts.OrderedApplyReceipt, bytes: []const u8, bypass: bool) !void {
     var owned = try decode(a, target, bytes);
     defer owned.deinit(a);
+    if (owned.backup_body) |body| return applyBackup(a, db, target.fence, receipt, &owned.stamp, body, bypass);
     if (owned.seal_body) |body| return applySeal(a, db, target.fence, receipt, &owned.stamp, body);
     if (owned.participant_body) |body| return applyParticipant(a, db, target.table, target.fence, receipt, &owned.stamp, body);
     const rows = if (owned.rows) |value| value.req else null;
@@ -1258,6 +1316,21 @@ pub fn checkOrderedEnvelope() !void {
         .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
     };
     const payload: Stamp.Payload = .{ .rows = .{ .lineage = timeline.lineage, .physical = 9007199254740993, .dependency = @fromBackingInt(1 << 98) } };
+    for ([_]@FieldType(BackupControl.topology.Command, "action"){ .begin, .release, .cancel }) |action| {
+        var backup = BackupControl{ .fence = .{ .transition_id = 1, .attempt = 1, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .catalog_digest = @splat(3) }, .action = action };
+        const wire = try backup.encode(a, target);
+        defer a.free(wire);
+        var recovered = try decode(a, target, wire);
+        defer recovered.deinit(a);
+        try std.testing.expect(recovered.rows == null and recovered.backup_body != null);
+        const control = try Stamp.decode(&recovered.stamp, &fence);
+        const decoded = try BackupControl.parse(a, &fence, control.backup, recovered.backup_body.?);
+        try std.testing.expectEqual(action, decoded.relational_topology.?.action);
+        try std.testing.expectError(error.InvalidTimelineRecord, BackupControl.parse(a, &fence, control.backup, "{}"));
+        backup.fence.owner_group_id = 7;
+        backup.fence.peer_group_id = 7;
+        try std.testing.expectError(error.InvalidTimelineOwner, backup.encode(a, target));
+    }
     const close: Stamp.Payload = .{ .close = @fromBackingInt(1 << 99) };
     var req: Request = .{ .timestamp_ns = 17, .writes = &.{.{ .key = "x", .value = "{}" }} };
     if (comptime @hasField(Request, "source_producer")) req.source_producer = .ordinary;

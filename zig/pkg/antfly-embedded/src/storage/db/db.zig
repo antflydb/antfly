@@ -9801,6 +9801,18 @@ pub const DB = struct {
         });
     }
 
+    /// Ordered backup fences share ordinary topology admission and commit
+    /// their timeline position with the fence, without advancing visibility.
+    pub fn applyOrderedTimelineBackup(self: *DB, req: types.BatchRequest, receipt: OrderedApplyReceipt, lineage: [16]u8, bypass: bool) !void {
+        try @import("relational/integrity/topology_contract.zig").validateBackupControlBatch(req);
+        try self.batchInternalCommit(req, null, .{
+            .validate_range_ownership = false,
+            .wait_for_sync_level = false,
+            .bypass_replication_write_gate = bypass,
+            .ordered_apply_receipt = receipt,
+        }, lineage);
+    }
+
     /// Internal ordered row command. The caller must validate the route,
     /// writer protocol and dependency lineage before appending this entry.
     pub fn applyOrderedTimelineMutation(self: *DB, request: types.BatchRequest, identity: OrderedApplyReceipt, clock: apply_receipts.visibility.RowClock, bypass_write_gate: bool) anyerror!void {
@@ -10361,6 +10373,15 @@ pub const DB = struct {
         return self.installOrderedTimeline(entry, bounds, .{ .initial = instant });
     }
 
+    fn retireTimelineCutsLocked(self: *DB) void {
+        // Replay can publish pending primary cuts outside apply admission.
+        // Drain those publishers before removing the old domain.
+        const manager = self.core.index_manager;
+        manager.catalog_mutex.lockExclusive();
+        defer manager.catalog_mutex.unlockExclusive();
+        manager.releaseTextCuts();
+    }
+
     const TimelineInstall = union(enum) {
         seal: struct { prior_term: u64, action: apply_receipts.visibility.SealAction, value: apply_receipts.visibility.SourceSeal },
         initial: @import("../statement_timeline.zig").Time,
@@ -10422,7 +10443,13 @@ pub const DB = struct {
             }
         }
         const progress = try apply_receipts.visibility.Progress.load(&txn, entry.owner);
-        if (disposition == .apply and !checking) try txn.commit() else txn.abort();
+        if (disposition == .apply and !checking) {
+            try txn.commit();
+            // A baseline changes the primary visibility domain without
+            // advancing the document sequence. Drop only the owner's cuts
+            // under apply exclusion. Existing reader forks remain valid.
+            if (install != .seal) self.retireTimelineCutsLocked();
+        } else txn.abort();
         return .{ .binding = binding, .progress = progress };
     }
 
@@ -10978,7 +11005,26 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("clearOrderedApplyReceipt", .{self});
         lockApply(self);
         defer self.core.unlockApply();
-        try self.core.store.putBatch(&.{}, &.{internal_keys.ordered_document_applied_entry_key[0..]});
+        try resetHistoricalApplyHistory(self.core.store, null, true);
+    }
+
+    fn resetHistoricalApplyHistory(store: *docstore_mod.DocStore, origin: ?native_backup.Origin, clear_legacy: bool) !void {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        const source: ?apply_receipts.visibility.Binding = if (origin) |image| .{
+            .root = image.physical_root_incarnation,
+            .namespace = image.namespace orelse .{},
+        } else null;
+        if (!try apply_receipts.visibility.stageHistoricalReset(&txn, source)) {
+            // Preserve legacy import timing. Prepared restore already clears
+            // the receipt explicitly before publishing its isolated root.
+            if (!clear_legacy or try apply_receipts.readOrderedApplyReceiptTxn(&txn) == null) {
+                txn.abort();
+                return;
+            }
+            try txn.delete(&internal_keys.ordered_document_applied_entry_key);
+        }
+        try txn.commit();
     }
 
     fn batchReplicatedApplyWithMarker(self: *DB, req: types.BatchRequest, applied_lsn_marker: ?u64) anyerror!void {
@@ -13699,12 +13745,12 @@ pub const DB = struct {
     fn batchInternalWithVisibility(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions) anyerror!void {
         if (opts.visibility_completion != null or !opts.wait_for_sync_level or
             (req.sync_level != .enrichments and req.sync_level != .full_index) or !self.core.index_manager.hasGroupSources())
-            return self.batchInternalCommit(req, profile, opts);
+            return self.batchInternalCommit(req, profile, opts, null);
         var completion: execution_resources.BatchVisibilityCompletion = .{};
         defer completion.deinit(self.alloc);
         var commit_opts = opts;
         commit_opts.visibility_completion = &completion;
-        try self.batchInternalCommit(req, profile, commit_opts);
+        try self.batchInternalCommit(req, profile, commit_opts, null);
         if (completion.sequence) |sequence| {
             // Group visibility can publish more control mutations. Release the
             // large preparation/commit frame before driving those writes; small
@@ -14001,7 +14047,7 @@ pub const DB = struct {
         return .{ .json = try std.json.Stringify.valueAlloc(a, state, .{}) };
     }
 
-    noinline fn batchInternalCommit(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions) anyerror!void {
+    noinline fn batchInternalCommit(self: *DB, req: types.BatchRequest, profile: ?*BatchProfile, opts: BatchExecutionOptions, backup_lineage: ?[16]u8) anyerror!void {
         if (self.sql_persistence != null and opts.checked_native_atomic == null and req.transaction == null and req.reject_graph_transform_projections) {
             try req.requireAtomicIntentShape();
             return self.batchNativeAtomic(req, profile, opts);
@@ -14275,7 +14321,7 @@ pub const DB = struct {
         }
         if (req.relational_generation_gc != null) return self.applyGenerationGcBatch(req, opts);
         if (req.relational_topology != null or req.split_transition != null) {
-            return self.applyRelationalTopologyBatch(req, opts);
+            return self.applyRelationalTopologyBatch(req, opts, backup_lineage);
         }
         // One budget spans transforms, provider memoization, optimistic retries
         // and commit-side consumption. No request-owned allocation may outlive
@@ -28592,14 +28638,13 @@ pub const DB = struct {
         const origin = try request.namespace(self.core.identity_namespace);
         const cache_id = try request.cacheId(self.alloc, self.core.identity_namespace);
         defer self.alloc.free(cache_id);
+        const control = cut.Control.forRequest(request, cancellation);
         stage = "capture";
-        if (request.create) try self.captureQueryCut(request, cancellation);
+        if (request.create) try self.captureQueryCut(request, control.token());
         stage = "local_manifest";
         const io = self.backend_runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable;
         const path = try cut.pathAlloc(self.alloc, self.core.path, cache_id);
         defer self.alloc.free(path);
-        const expiry_deadline = monotonicTimeNs() +| (request.expires_ms -| cut.nowMs()) * std.time.ns_per_ms;
-        const control: cut.Control = .{ .parent = cancellation, .deadline_ns = if (request.timeout_ms) |value| @min(monotonicTimeNs() +| value *| std.time.ns_per_ms, expiry_deadline) else expiry_deadline };
         var guard = try cut.lock(self.alloc, io, self.core.path, control.token());
         var guarded = true;
         defer if (guarded) guard.deinit();
@@ -28616,9 +28661,11 @@ pub const DB = struct {
         } else false;
         if (!local_usable and self.lite_query_snapshot != null) return error.CatalogGenerationChanged;
         if (!local_usable) if (self.backend_runtime.query_cut_repository) |repository| {
-            // The read lease retains the caller's token beyond this stack frame.
+            // Only the caller's token can outlive this frame. Send the
+            // remaining budget through the repository's millisecond ABI.
             stage = "repository_lease";
-            if (try repository.openRead(io, path, request, origin, cancellation)) |opened| {
+            try control.token().check();
+            if (try repository.openRead(io, path, request.forDeadline(control.deadline_ns), origin, cancellation)) |opened| {
                 var lease = opened;
                 errdefer lease.deinit();
                 // The remote manifest is immutable. No local capture or
@@ -28627,6 +28674,7 @@ pub const DB = struct {
                 guard.deinit();
                 guarded = false;
                 stage = "repository_database";
+                try control.token().check();
                 var readonly = try DB.open(self.alloc, path, .{
                     .open_mode = .query_readonly,
                     .query_indexes = request.indexes,
@@ -30157,6 +30205,10 @@ pub const DB = struct {
             try opened_primary.store.delete(@import("relational/integrity/topology.zig").fence_key);
         if (!streaming_store)
             try db_core.importChangeJournalSnapshot(alloc, &opened_primary.store, snapshot_root);
+        // Verify the complete source image before detaching its apply
+        // history, and do so before any repair opens the destination DB.
+        if (purpose == .historical_table)
+            try resetHistoricalApplyHistory(&opened_primary.store, if (native_manifest) |manifest| manifest.primary.origin else null, false);
         // The candidate root owns its identity. Creating it while the staged
         // capability is still held makes identity part of the durable tree
         // that is sealed and atomically published, rather than an open-time
@@ -39292,7 +39344,7 @@ pub const DB = struct {
         if (payload != null) try self.flushDurableReplicationOutboxes();
     }
 
-    fn applyRelationalTopologyBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions) !void {
+    fn applyRelationalTopologyBatch(self: *DB, req: types.BatchRequest, opts: BatchExecutionOptions, backup_lineage: ?[16]u8) !void {
         if (req.relational_index_maintenance != null) return error.InvalidBatchRequest;
         const hidden_handoff_install = if (req.relational_topology) |control| control.action == .install_generation_handoff else false;
         if (hidden_handoff_install) {
@@ -39422,7 +39474,7 @@ pub const DB = struct {
             null;
         defer if (payload) |bytes| self.alloc.free(bytes);
         if (req.relational_topology) |command| {
-            try self.applyRelationalTopologyControlWithReplication(command, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload, opts.native_fk_generation_entry, if (native_control) .{ .request = req, .replay = opts.native_topology_position, .mirror = mirror_control, .command_digest = if (opts.native_fk_generation_control) try @import("native_topology_receipt.zig").commandDigest(self.alloc, command) else null } else null);
+            try self.applyTopologyWithTimeline(command, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload, opts.native_fk_generation_entry, if (native_control) .{ .request = req, .replay = opts.native_topology_position, .mirror = mirror_control, .command_digest = if (opts.native_fk_generation_control) try @import("native_topology_receipt.zig").commandDigest(self.alloc, command) else null } else null, backup_lineage);
         } else {
             try self.applyRangeFinalization(req.split_transition.?, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload);
         }
@@ -39445,6 +39497,19 @@ pub const DB = struct {
         native_receipt: ?OrderedApplyReceipt,
         native_control: ?NativeTopologyContext,
     ) !void {
+        return self.applyTopologyWithTimeline(command, ordered_receipt, replication_lsn, replication_payload, native_receipt, native_control, null);
+    }
+
+    fn applyTopologyWithTimeline(
+        self: *DB,
+        command: @import("relational/integrity/topology.zig").Command,
+        ordered_receipt: ?OrderedApplyReceipt,
+        replication_lsn: ?u64,
+        replication_payload: ?[]const u8,
+        native_receipt: ?OrderedApplyReceipt,
+        native_control: ?NativeTopologyContext,
+        backup_lineage: ?[16]u8,
+    ) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         // The dedicated schema-job adapter must validate admission and join
         // progress with its authoritative apply/outbox transaction. Ordinary
@@ -39458,10 +39523,12 @@ pub const DB = struct {
         defer if (structural_held) self.local_execution.index_structural_mutation_mutex.unlock();
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
-        if (ordered_receipt) |entry| switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry)) {
-            .already_applied => return,
-            .apply => {},
-        };
+        if (backup_lineage == null) {
+            if (ordered_receipt) |entry| switch (try orderedApplyDisposition(try readOrderedApplyReceipt(self.alloc, self.core.store), entry)) {
+                .already_applied => return,
+                .apply => {},
+            };
+        }
         const graph_catalog_lock_required = command.graph_retirement != null or
             (command.fence.role == .rewrite_source and (command.action == .cancel or command.action == .abort_transition));
         if (graph_catalog_lock_required and !self.core.index_manager.catalog_mutex.tryLockExclusive()) return error.StorageBusy;
@@ -39471,6 +39538,15 @@ pub const DB = struct {
         if (!command.fence.namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
         var txn = try self.core.store.beginWriteTxn();
         errdefer txn.abort();
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const backup_markers = if (backup_lineage) |lineage| markers: {
+            const entry = ordered_receipt orelse return error.InvalidOrderedApplyReceipt;
+            const writes = try metadata.prepareBackup(&txn, entry, self.statementBinding(), lineage) orelse {
+                txn.abort();
+                return;
+            };
+            break :markers writes;
+        } else null;
         if (try doc_identity.loadNamespaceTxn(&txn)) |stored| {
             if (!stored.eql(command.fence.namespace)) return error.IdentityNamespaceMismatch;
         } else {
@@ -39832,7 +39908,9 @@ pub const DB = struct {
             .provision_initial_child, .release_initial_child, .cancel_initial_child => unreachable, // Handled before generic topology transaction.
             .prune => try @import("relational/integrity/handoff.zig").prune(self.alloc, &txn, command.fence, self.core.byteRange()),
         };
-        if (ordered_receipt) |entry| {
+        if (backup_markers) |markers| {
+            for (markers) |marker| try txn.put(marker.key, marker.value);
+        } else if (ordered_receipt) |entry| {
             var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
             const marker = orderedApplyReceiptWrite(entry, &marker_buf);
             try txn.put(marker.key, marker.value);
@@ -62160,6 +62238,7 @@ pub const DB = struct {
         full_text_domain: bool = false,
         empty_vector_window: bool = false,
         text_list_stats: ListStats = &.{},
+        list_scopes: []doc_set.ResolvedDocFilter = &.{},
         window: ?*VectorAggregationWindow = null,
         text_execution: ?db_query_search.SearchTextQueryExecutor = null,
         vectors: []index_manager_mod.IndexManager.DenseReadSnapshot,
@@ -62236,6 +62315,7 @@ pub const DB = struct {
             return db_query_search.searchComposed(a, req, .{
                 .ctx = self,
                 .text_list_stats = self.text_list_stats,
+                .pinned_list_filters = self.list_scopes,
                 .search_text_query = textQuery,
                 .search_text = text,
                 .search_dense = vector,
@@ -62275,10 +62355,63 @@ pub const DB = struct {
         temporal_decline: @import("../../api/query_execution_contract.zig").TemporalDecline = .scan_missing_temporal_index,
         constraints: []const aggregations_mod.FixedConstraint = &.{},
 
+        named_scope: BindingMap = .empty,
         scope: ?doc_set.ResolvedDocFilter = null,
+        list_scopes: []doc_set.ResolvedDocFilter = &.{},
+
+        scope_bound: bool = false,
+        scope_used: bool = false,
+
+        const BindingMap = std.StringHashMapUnmanaged(OrdinalPredicate);
+
+        /// The caller owns the rewrite only through this call. Copy its four
+        /// predicate slots, never the caller's authority, deadline or plan.
+        pub fn bindScope(statement: *@This(), req: types.SearchRequest) !void {
+            try statement.validateCurrent();
+            if (statement.scope_bound or statement.scope_used or statement.scope != null) return error.RetainedReadSequenceMismatch;
+            if (statement.constraints.len != 0 or statement.temporal != null) return error.UnsupportedQueryRequest;
+            const a = statement.arena.allocator();
+            var next = statement.reader.request;
+            // A rewrite may replace predicates only for reserved components.
+            if (next.doc_filter_bindings.len != req.doc_filter_bindings.len) return error.UnsupportedQueryRequest;
+            for (next.doc_filter_bindings, req.doc_filter_bindings) |before, after| {
+                try db_query_search.checkSearchRequestDeadline(next);
+                if (!std.mem.eql(u8, before.name, after.name)) return error.UnsupportedQueryRequest;
+            }
+            if (next.list_filters.len != req.list_filters.len) return error.UnsupportedQueryRequest;
+            for (next.list_filters, req.list_filters) |before, after| {
+                if (!std.mem.eql(u8, before.list, after.list)) return error.UnsupportedQueryRequest;
+            }
+            next.filter_query_json = try a.dupe(u8, req.filter_query_json);
+            next.exclusion_query_json = try a.dupe(u8, req.exclusion_query_json);
+            const bindings = try a.alloc(types.NamedDocFilterBinding, req.doc_filter_bindings.len);
+            for (bindings, req.doc_filter_bindings) |*dst, src| {
+                try db_query_search.checkSearchRequestDeadline(next);
+                dst.* = .{ .name = try a.dupe(u8, src.name), .filter_query_json = try a.dupe(u8, src.filter_query_json) };
+            }
+            next.doc_filter_bindings = bindings;
+            const lists = try a.alloc(types.ListFilter, req.list_filters.len);
+            for (lists, req.list_filters) |*dst, src| {
+                try db_query_search.checkSearchRequestDeadline(next);
+                dst.* = .{ .list = try a.dupe(u8, src.list), .filter_query_json = try a.dupe(u8, src.filter_query_json) };
+            }
+            next.list_filters = lists;
+            next.parsed_filter = null;
+            next.parsed_exclusion = null;
+            next.parsed_filters = null;
+            try statement.validateCurrent();
+            statement.reader.request = next;
+            statement.scope_bound = true;
+        }
+
+        fn beginScopeUse(statement: *@This()) !void {
+            try statement.validateCurrent();
+            statement.scope_used = true;
+        }
 
         /// The returned bytes never borrow a pin or a per-call bitmap.
         pub fn backgroundCounts(statement: *@This(), a: Allocator, candidates: ?[]const u8) ![]u8 {
+            try statement.beginScopeUse();
             try statement.validateCurrent();
             const domain = try statement.backgroundDomain();
             const req = statement.reader.request;
@@ -62296,6 +62429,7 @@ pub const DB = struct {
         }
 
         pub fn temporalReduce(statement: *@This(), a: Allocator, shards: ?[]const u8) ![]u8 {
+            try statement.beginScopeUse();
             statement.discardReservations();
             try statement.validateCurrent();
             const projection = statement.temporal orelse {
@@ -62360,7 +62494,7 @@ pub const DB = struct {
 
         pub fn canAlign(statement: *const @This()) bool {
             const reader = &statement.reader;
-            if (reader.publication == null or reader.reservation == null or reader.asset != null or
+            if (statement.scope_bound or statement.scope_used or reader.publication == null or reader.reservation == null or reader.asset != null or
                 reader.parent_source != null or statement.vectors.len != statement.reserved_vectors.len or statement.scope != null) return false;
             for (reader.peers) |peer| if (peer.reservation == null or peer.target != reader.target) return false;
             return true;
@@ -62482,7 +62616,203 @@ pub const DB = struct {
             return try doc_set.unionAlloc(a, &moved, &hidden) orelse return error.UnsupportedQueryRequest;
         }
 
-        fn resolveFilter(arena: Allocator, db: *DB, txn: anytype, request: types.SearchRequest, generation: u64, needs_visibility: bool, reader: ?*TextStatement, bounds: types.ByteRange) !doc_set.ResolvedDocFilter {
+        /// A complement describes every ordinal outside a finite set.
+        /// Never enumerate the universe or turn a negated clause into an
+        /// unrestricted scan. Owner, policy and visibility masks remain
+        /// independent constraints even for a double negative.
+        const OrdinalPredicate = struct {
+            finite: doc_set.ResolvedDocSet = .none,
+            inverted: bool = false,
+
+            fn from(value: doc_set.ResolvedDocSet) OrdinalPredicate {
+                return if (value == .all) .{ .inverted = true } else .{ .finite = value };
+            }
+
+            fn negate(value: OrdinalPredicate) OrdinalPredicate {
+                return .{ .finite = value.finite, .inverted = !value.inverted };
+            }
+
+            fn both(left: OrdinalPredicate, a: Allocator, right: OrdinalPredicate) !OrdinalPredicate {
+                const finite = if (left.inverted and right.inverted)
+                    try doc_set.unionAlloc(a, &left.finite, &right.finite)
+                else if (left.inverted)
+                    try doc_set.differenceAlloc(a, &right.finite, &left.finite)
+                else if (right.inverted)
+                    try doc_set.differenceAlloc(a, &left.finite, &right.finite)
+                else
+                    try doc_set.intersectAlloc(a, &left.finite, &right.finite);
+                return .{ .finite = finite orelse return error.UnsupportedQueryRequest, .inverted = left.inverted and right.inverted };
+            }
+
+            fn either(left: OrdinalPredicate, a: Allocator, right: OrdinalPredicate) !OrdinalPredicate {
+                return (try left.negate().both(a, right.negate())).negate();
+            }
+
+            fn constrain(value: OrdinalPredicate, a: Allocator, filter: *doc_set.ResolvedDocFilter) !void {
+                if (value.inverted) {
+                    filter.exclude = try doc_set.unionAlloc(a, &filter.exclude, &value.finite) orelse return error.UnsupportedQueryRequest;
+                } else {
+                    filter.include = try doc_set.intersectAlloc(a, &filter.include, &value.finite) orelse return error.UnsupportedQueryRequest;
+                }
+            }
+
+            /// Every complemented clause starts with one vote for every
+            /// document. Only ordinals whose vote differs need storage.
+            const Votes = struct {
+                baseline: i64 = 0,
+                deltas: std.AutoHashMapUnmanaged(doc_identity.DocOrdinal, i64) = .empty,
+
+                fn count(self: *Votes, a: Allocator, req: types.SearchRequest, ordinal: doc_identity.DocOrdinal, delta: i64) !void {
+                    try db_query_search.checkSearchRequestDeadline(req);
+                    const item = try self.deltas.getOrPut(a, ordinal);
+                    if (!item.found_existing) {
+                        if (self.deltas.count() > doc_identity.default_max_nonvisible_doc_set_entries) return error.QueryCandidateBudgetExceeded;
+                        item.value_ptr.* = 0;
+                    }
+                    item.value_ptr.* += delta;
+                }
+
+                fn add(self: *Votes, a: Allocator, req: types.SearchRequest, part: OrdinalPredicate) !void {
+                    if (part.inverted) self.baseline += 1;
+                    const delta: i64 = if (part.inverted) -1 else 1;
+                    switch (part.finite) {
+                        .none => {},
+                        .ordinals => |items| for (items) |ordinal| try self.count(a, req, ordinal, delta),
+                        .ordinal_bitmap => |bits| {
+                            var iter = bits.iterator();
+                            while (iter.next()) |ordinal| try self.count(a, req, ordinal, delta);
+                        },
+                        else => return error.UnsupportedQueryRequest,
+                    }
+                }
+
+                fn finish(self: *Votes, a: Allocator, req: types.SearchRequest, minimum: usize) !OrdinalPredicate {
+                    const threshold: i64 = @intCast(minimum);
+                    const inverted = self.baseline >= threshold;
+                    const items = try a.alloc(doc_identity.DocOrdinal, self.deltas.count());
+                    var n: usize = 0;
+                    var iter = self.deltas.iterator();
+                    while (iter.next()) |entry| {
+                        try db_query_search.checkSearchRequestDeadline(req);
+                        if ((self.baseline + entry.value_ptr.* >= threshold) == inverted) continue;
+                        items[n] = entry.key_ptr.*;
+                        n += 1;
+                    }
+                    return .{ .finite = try doc_set.fromOrdinalsAlloc(a, items[0..n]), .inverted = inverted };
+                }
+            };
+        };
+
+        /// Resolve the dependency-ordered wire bindings once, after any
+        /// graph rewrites and fence alignment. Only completed predecessors
+        /// are visible while evaluating a binding. The ordinal sets and
+        /// their table live in the same arena as this statement's scope.
+        fn namedPredicates(statement: *@This()) !*const BindingMap {
+            const reader = &statement.reader;
+            const req = reader.request;
+            if (statement.named_scope.count() == req.doc_filter_bindings.len) return &statement.named_scope;
+            try statement.beginScopeUse();
+            const a = statement.arena.allocator();
+            const source: ?*TextStatement = if (reader.source != null and hasBackgroundAnchor(req)) reader.primaryReader() else null;
+            var values: BindingMap = .empty;
+            for (req.doc_filter_bindings) |binding| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                if (binding.name.len == 0 or binding.filter_query_json.len == 0 or values.contains(binding.name))
+                    return error.InvalidQueryRequest;
+                const value = try predicateOrdinals(a, &reader.txn, req, source, binding.filter_query_json, true, &values);
+                try values.put(a, binding.name, value);
+            }
+            try statement.validateCurrent();
+            statement.named_scope = values;
+            return &statement.named_scope;
+        }
+
+        fn predicateOrdinals(a: Allocator, txn: anytype, req: types.SearchRequest, reader: ?*TextStatement, json: []const u8, bound: bool, named: *const BindingMap) !OrdinalPredicate {
+            // The text snapshot has no key-to-ordinal index. Resolve graph
+            // memberships in the matching primary transaction, even when
+            // conjoined with a text predicate by the authorization layer.
+            if (!bound and named.count() == 0)
+                return OrdinalPredicate.from(try db_query_search.pinnedParentOrdinals(a, req, try predicateSource(reader), json));
+            const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+            return predicateNode(a, txn, req, reader, tree, 0, named);
+        }
+
+        fn predicateNode(a: Allocator, txn: anytype, req: types.SearchRequest, reader: ?*TextStatement, node: std.json.Value, depth: usize, named: *const BindingMap) anyerror!OrdinalPredicate {
+            const contract = @import("../../search/pattern_filter_contract.zig");
+            try db_query_search.checkSearchRequestDeadline(req);
+            if (depth > 64) return error.InvalidQueryRequest;
+            const object = try contract.requireSingleRoot(node);
+            if (object.get("ref")) |reference| {
+                if (reference != .string or reference.string.len == 0) return error.InvalidQueryRequest;
+                return named.get(reference.string) orelse error.InvalidQueryRequest;
+            }
+            if (object.contains("match_none")) return .{};
+            if (object.contains("match_all")) return .{ .inverted = true };
+            if (object.get("doc_id")) |value| {
+                const ids = if (value == .object) value.object.get("ids") orelse return error.InvalidQueryRequest else value;
+                if (ids != .array or ids.array.items.len == 0) return error.InvalidQueryRequest;
+                const keys = try a.alloc([]const u8, ids.array.items.len);
+                for (keys, ids.array.items) |*key, item| {
+                    if (item != .string) return error.InvalidQueryRequest;
+                    key.* = item.string;
+                }
+                return OrdinalPredicate.from(try resolveScope(a, req, txn, keys));
+            }
+            inline for (.{ "conjuncts", "disjuncts" }, 0..) |name, i| {
+                if (object.get(name)) |items| {
+                    if (items != .array or items.array.items.len == 0) return error.InvalidQueryRequest;
+                    var set = OrdinalPredicate{ .inverted = i == 0 };
+                    for (items.array.items) |child| {
+                        const part = try predicateNode(a, txn, req, reader, child, depth + 1, named);
+                        set = if (i == 0) try set.both(a, part) else try set.either(a, part);
+                    }
+                    return set;
+                }
+            }
+            if (object.get("bool")) |value| {
+                if (value != .object) return error.InvalidQueryRequest;
+                const clauses = value.object;
+                try contract.validateBool(clauses);
+                var set = OrdinalPredicate{ .inverted = true };
+                inline for (.{ "must", "filter" }) |name| {
+                    if (clauses.get(name)) |items| {
+                        for (items.array.items) |child| {
+                            const part = try predicateNode(a, txn, req, reader, child, depth + 1, named);
+                            set = try set.both(a, part);
+                        }
+                    }
+                }
+                const should = clauses.get("should");
+                const minimum = try contract.minimumShould(clauses, if (should) |items| items.array.items.len else 0, clauses.contains("must") or clauses.contains("filter"));
+                if (minimum == 0 and should != null) {
+                    // Optional clauses still have to reference valid names.
+                    for (should.?.array.items) |child| {
+                        _ = try predicateNode(a, txn, req, reader, child, depth + 1, named);
+                    }
+                } else if (minimum != 0) {
+                    const children = should.?.array.items;
+                    var any: OrdinalPredicate = .{};
+                    var votes: OrdinalPredicate.Votes = .{};
+                    defer votes.deltas.deinit(a);
+                    for (children) |child| {
+                        const part = try predicateNode(a, txn, req, reader, child, depth + 1, named);
+                        if (minimum == 1) any = try any.either(a, part) else try votes.add(a, req, part);
+                    }
+                    set = try set.both(a, if (minimum == 1) any else try votes.finish(a, req, minimum));
+                }
+                if (clauses.get("must_not")) |items| {
+                    for (items.array.items) |child| {
+                        const part = try predicateNode(a, txn, req, reader, child, depth + 1, named);
+                        set = try set.both(a, part.negate());
+                    }
+                }
+                return set;
+            }
+            const json = try std.json.Stringify.valueAlloc(a, node, .{});
+            return OrdinalPredicate.from(try db_query_search.pinnedParentOrdinals(a, req, try predicateSource(reader), json));
+        }
+
+        fn resolveFilter(arena: Allocator, db: *DB, txn: anytype, request: types.SearchRequest, generation: u64, needs_visibility: bool, reader: ?*TextStatement, bounds: types.ByteRange, bound: bool, named: *const BindingMap) !doc_set.ResolvedDocFilter {
             const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
             const filter_json = request.filter_query_json;
             const exclude_json = request.exclusion_query_json;
@@ -62494,14 +62824,59 @@ pub const DB = struct {
                 filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &negative) orelse return error.UnsupportedQueryRequest;
             }
             if (filter_json.len != 0) {
-                const include = try db_query_search.pinnedParentOrdinals(arena, request, try predicateSource(reader), filter_json);
-                filter.include = try doc_set.intersectAlloc(arena, &filter.include, &include) orelse return error.UnsupportedQueryRequest;
+                const include = try predicateOrdinals(arena, txn, request, reader, filter_json, bound, named);
+                try include.constrain(arena, &filter);
             }
             if (exclude_json.len != 0) {
-                const exclude = try db_query_search.pinnedParentOrdinals(arena, request, try predicateSource(reader), exclude_json);
-                filter.exclude = try doc_set.unionAlloc(arena, &filter.exclude, &exclude) orelse return error.UnsupportedQueryRequest;
+                const exclude = try predicateOrdinals(arena, txn, request, reader, exclude_json, bound, named);
+                try exclude.negate().constrain(arena, &filter);
             }
             return filter;
+        }
+
+        fn validateLists(req: types.SearchRequest) !void {
+            for (req.list_filters, 0..) |entry, i| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                if (entry.list.len == 0 or entry.filter_query_json.len == 0) return error.UnsupportedQueryRequest;
+                for (req.list_filters[0..i]) |prior| {
+                    if (std.mem.eql(u8, entry.list, prior.list)) return error.UnsupportedQueryRequest;
+                }
+                var matches: usize = 0;
+                if (req.full_text != null and std.mem.eql(u8, entry.list, "$full_text_results")) matches += 1;
+                for (req.full_text_queries) |list| {
+                    if (std.mem.eql(u8, entry.list, list.name)) matches += 1;
+                }
+                for (req.dense_queries) |list| {
+                    if (std.mem.eql(u8, entry.list, list.index_name)) matches += 1;
+                }
+                if (matches != 1) return error.UnsupportedQueryRequest;
+            }
+        }
+
+        fn resolveLists(a: Allocator, txn: anytype, req: types.SearchRequest, reader: ?*TextStatement, shared: doc_set.ResolvedDocFilter, named: *const BindingMap) ![]doc_set.ResolvedDocFilter {
+            if (req.list_filters.len == 0) return &.{};
+            const scopes = try a.alloc(doc_set.ResolvedDocFilter, req.list_filters.len);
+            for (req.list_filters, scopes) |entry, *effective| {
+                try db_query_search.checkSearchRequestDeadline(req);
+                // Keys from reachable belong to the pinned primary. Text
+                // leaves in the same predicate use its matching snapshot.
+                const part = try predicateOrdinals(a, txn, req, reader, entry.filter_query_json, true, named);
+                effective.* = shared;
+                try part.constrain(a, effective);
+            }
+            return scopes;
+        }
+
+        fn textScope(statement: *@This(), shared: types.SearchRequest, i: usize) !types.SearchRequest {
+            if (shared.list_filters.len == 0) return shared;
+            if (shared.list_filters.len != statement.list_scopes.len) return error.UnsupportedQueryRequest;
+            const name = if (shared.full_text_queries.len != 0) shared.full_text_queries[i].name else "$full_text_results";
+            var component = shared;
+            component.list_filters = &.{};
+            for (shared.list_filters, statement.list_scopes) |entry, *effective| {
+                if (std.mem.eql(u8, entry.list, name)) component.resolved_doc_filter = effective;
+            }
+            return component;
         }
 
         /// Resolve the statement's visibility after releasing capture fences.
@@ -62515,20 +62890,26 @@ pub const DB = struct {
                 const filter_json = request.filter_query_json;
                 const exclude_json = request.exclusion_query_json;
                 const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
-                if (statement.owner_range.start.len == 0 and statement.owner_range.end.len == 0 and !reader.needs_visibility and ((reader.asset == null and !background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
+                if (request.list_filters.len == 0 and request.doc_filter_bindings.len == 0 and !statement.scope_bound and statement.owner_range.start.len == 0 and statement.owner_range.end.len == 0 and !reader.needs_visibility and ((reader.asset == null and !background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
                     (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
                 if (request.resolved_doc_filter != null or !try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 for (reader.peers) |*peer| {
                     try db_query_search.checkSearchRequestDeadline(request);
                     if (!try peer.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 }
-                statement.scope = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, reader.primaryReader(), statement.owner_range);
+                const named = try statement.namedPredicates();
+                const list_reader: ?*TextStatement = if (reader.peers.len == 0 or hasBackgroundAnchor(request)) reader.primaryReader() else null;
+                const source = if (named.count() == 0) reader.primaryReader() else list_reader;
+                const shared = try resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named);
+                statement.list_scopes = try resolveLists(arena, &reader.txn, request, list_reader, shared, named);
+                statement.scope = shared;
             }
             request.filter_doc_ids_positive = false;
             request.filter_doc_ids = &.{};
             request.exclude_doc_ids = &.{};
             request.filter_query_json = "";
             request.exclusion_query_json = "";
+            request.doc_filter_bindings = &.{};
             request.resolved_doc_filter = &statement.scope.?;
             return request;
         }
@@ -62571,18 +62952,9 @@ pub const DB = struct {
 
         /// Multiple named scorers need a single explicit population.
         /// Resolve by index name, independently of ranking order.
-        fn primaryComponent(req: types.SearchRequest) ?usize {
-            if (req.full_text_queries.len <= 1) return 0;
-            const primary = req.primary_text_index_name orelse return null;
-            if (primary.len == 0) return null;
-            for (req.full_text_queries, 0..) |list, i|
-                if (std.mem.eql(u8, list.index_name, primary)) return i;
-            return null;
-        }
-
-        pub fn hasBackgroundAnchor(req: types.SearchRequest) bool {
-            return primaryComponent(req) != null;
-        }
+        const primaryComponent = @import("../../api/query_execution_contract.zig").statementPrimaryComponent;
+        pub const hasBackgroundAnchor = @import("../../api/query_execution_contract.zig").hasBackgroundAnchor;
+        pub const hasUniqueHybridPrimary = @import("../../api/query_execution_contract.zig").hasUniqueHybridPrimary;
 
         fn checkBackground(statement: *@This()) !void {
             const reader = &statement.reader;
@@ -62614,14 +62986,26 @@ pub const DB = struct {
             const temporal = statement.constraints.len != 0;
             const req = if (temporal) @import("../../api/aggregation_plan.zig").statementScanPage(reader.request) else reader.request;
             if (req.index_name != null) return error.UnsupportedQueryRequest;
+            const membership = statement.scope_bound and @import("../../api/query_execution_contract.zig").primaryMembershipPage(req);
+            if (!membership and (req.order_by.len != 0 or !req.include_stored or !req.include_all_fields or req.fields.len != 0))
+                return error.RetainedReadSequenceMismatch;
             const contract = @import("../../api/query_contract.zig");
             // A remote pin can serve multiple folds. Charge predicate
             // buffers, scope and boundaries to each execution, not the pin.
             var scan_arena = std.heap.ArenaAllocator.init(a);
             defer scan_arena.deinit();
             const arena = scan_arena.allocator();
-            const positive = try contract.statementRowFilterAlloc(arena, req.filter_query_json, req.filter_text, false);
-            const negative = try contract.statementRowFilterAlloc(arena, req.exclusion_query_json, req.exclusion_text, true);
+            // Resolve rewritten doc_id leaves against the same ordinal domain
+            // as the rows. Mixed row predicates still use the stored matcher.
+            const ordinal_scope: ?doc_set.ResolvedDocFilter = if (membership and req.filter_text == null and req.exclusion_text == null)
+                resolveFilter(arena, reader.db, &reader.txn, req, reader.generation, reader.needs_visibility, null, statement.owner_range, true, &BindingMap.empty) catch |err| switch (err) {
+                    error.UnsupportedQueryRequest => null,
+                    else => return err,
+                }
+            else
+                null;
+            const positive: []const u8 = if (ordinal_scope != null) "" else try contract.statementRowFilterAlloc(arena, req.filter_query_json, req.filter_text, false);
+            const negative: []const u8 = if (ordinal_scope != null) "" else try contract.statementRowFilterAlloc(arena, req.exclusion_query_json, req.exclusion_text, true);
             const Matcher = db_query_graph.PreparedPatternFilter;
             var include = if (positive.len != 0) try Matcher.init(a, positive) else null;
             defer if (include) |*plan| plan.deinit();
@@ -62635,12 +63019,14 @@ pub const DB = struct {
             visibility.filter_text = null;
             visibility.exclusion_query_json = "";
             visibility.exclusion_text = null;
-            const scope = try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range);
+            const scope = ordinal_scope orelse try resolveFilter(arena, reader.db, &reader.txn, visibility, reader.generation, reader.needs_visibility, null, statement.owner_range, false, &BindingMap.empty);
             const Scan = struct {
                 pin: *RankedStatement,
                 filter: doc_set.ResolvedDocFilter,
                 positive: ?*const Matcher,
                 negative: ?*const Matcher,
+                membership: bool,
+                total: u32 = 0,
                 limit: usize,
                 hits: std.ArrayListUnmanaged(types.SearchHit) = .empty,
                 alloc: Allocator,
@@ -62655,6 +63041,27 @@ pub const DB = struct {
                 used: usize = 0,
                 input_bytes: usize = 0,
 
+                fn accept(collector: *@This(), id: []const u8, ordinal: doc_identity.DocOrdinal, doc: ?[]const u8) !void {
+                    collector.total = std.math.add(u32, collector.total, 1) catch return error.QueryCandidateBudgetExceeded;
+                    // Primary keys arrive in ascending ID order. Continue
+                    // counting after the page fills, but never truncate a fold.
+                    if (collector.hits.items.len >= collector.limit) {
+                        if (collector.membership) return;
+                        return error.QueryCandidateBudgetExceeded;
+                    }
+                    const alloc = collector.alloc;
+                    const request = collector.pin.reader.request;
+                    var hit = types.SearchHit{ .id = try alloc.dupe(u8, id), .doc_ordinal = ordinal, .score = 1 };
+                    errdefer hit.deinit(alloc);
+                    if (collector.membership and request.order_by.len != 0)
+                        hit.sort_values = try types.cloneJsonValues(alloc, &.{.{ .string = id }});
+                    if (!collector.membership or request.include_stored) {
+                        const bytes = try alloc.dupe(u8, doc orelse return error.CatalogGenerationChanged);
+                        hit.stored_data = if (collector.membership) try RankedStatement.projectOwnedRow(alloc, request, id, bytes) else bytes;
+                    }
+                    try collector.hits.append(alloc, hit);
+                }
+
                 fn flush(collector: *@This()) !void {
                     if (collector.used == 0) return;
                     try collector.pin.validateCurrent();
@@ -62665,6 +63072,10 @@ pub const DB = struct {
                     for (mapped, 0..) |entry, i| {
                         const ordinal = entry orelse return error.IdentityReadGenerationChanged;
                         if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) continue;
+                        if (collector.membership and collector.positive == null and collector.negative == null and !view.request.include_stored) {
+                            try collector.accept(collector.keys[i], ordinal, null);
+                            continue;
+                        }
                         collector.keys[included] = collector.keys[i];
                         collector.ordinals[included] = ordinal;
                         included += 1;
@@ -62678,11 +63089,7 @@ pub const DB = struct {
                         const doc = value orelse return error.CatalogGenerationChanged;
                         if (collector.positive) |plan| if (!try plan.matchesStored(temp, id, doc)) continue;
                         if (collector.negative) |plan| if (try plan.matchesStored(temp, id, doc)) continue;
-                        if (collector.hits.items.len >= collector.limit) return error.QueryCandidateBudgetExceeded;
-                        try collector.hits.ensureUnusedCapacity(collector.alloc, 1);
-                        const owned = try collector.alloc.dupe(u8, id);
-                        errdefer collector.alloc.free(owned);
-                        collector.hits.appendAssumeCapacity(.{ .id = owned, .doc_ordinal = ordinal, .score = 1, .stored_data = try collector.alloc.dupe(u8, doc) });
+                        try collector.accept(id, ordinal, doc);
                     }
                     collector.used = 0;
                     collector.input_bytes = 0;
@@ -62711,6 +63118,7 @@ pub const DB = struct {
                 .filter = scope,
                 .positive = if (include) |*plan| plan else null,
                 .negative = if (exclude) |*plan| plan else null,
+                .membership = membership,
                 .alloc = a,
                 .scratch = .init(a),
                 .pending = .init(a),
@@ -62726,8 +63134,7 @@ pub const DB = struct {
             try reader.db.core.store.scanStoredDocumentRowsReadTxnWithContext(&reader.txn, lower, upper, false, &collector, Scan.check, Scan.visit);
             try collector.flush();
             try statement.validateCurrent();
-            const count = collector.hits.items.len;
-            return .{ .request = req, .result = .{ .alloc = a, .hits = try collector.hits.toOwnedSlice(a), .total_hits = @intCast(count), .read_revision = reader.revision, .target_revision = reader.target, .identity_read_generation = reader.generation } };
+            return .{ .request = req, .result = .{ .alloc = a, .hits = try collector.hits.toOwnedSlice(a), .total_hits = collector.total, .read_revision = reader.revision, .target_revision = reader.target, .identity_read_generation = reader.generation } };
         }
 
         fn componentReader(statement: *@This(), i: usize) !*TextStatement {
@@ -62802,10 +63209,11 @@ pub const DB = struct {
         }
 
         pub fn componentStats(statement: *@This(), a: Allocator, i: usize) !@FieldType(types.SearchRequest, "distributed_text_stats") {
+            try statement.beginScopeUse();
             statement.discardReservations();
             try statement.validateCurrent();
             const reader = try statement.componentReader(i);
-            var req = try statement.scopedRequest(false);
+            var req = try statement.textScope(try statement.scopedRequest(false), i);
             if (statement.reader.peers.len != 0) {
                 req.full_text_queries = req.full_text_queries[i..][0..1];
                 req.index_name = reader.source.?.name;
@@ -62817,6 +63225,7 @@ pub const DB = struct {
         }
 
         pub fn search(statement: *@This(), a: Allocator, term_stats: @FieldType(types.SearchRequest, "distributed_text_stats")) !SearchWithCapturedRequestResult {
+            try statement.beginScopeUse();
             statement.discardReservations();
             try db_query_search.checkSearchRequestDeadline(statement.reader.request);
             const db = statement.reader.db;
@@ -62830,6 +63239,7 @@ pub const DB = struct {
         /// retains these pins through the merge and returns each winner to
         /// the reader that selected its ordinal.
         pub fn searchShard(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
+            try statement.beginScopeUse();
             statement.discardReservations();
             const reader = &statement.reader;
             if (statement.vector_only) {
@@ -62838,7 +63248,7 @@ pub const DB = struct {
                 try reader.db.enforcePortableRuntimeGate();
                 var arena = std.heap.ArenaAllocator.init(a);
                 defer arena.deinit();
-                var page = try reader.db.executeVectorLists(a, arena.allocator(), reader, statement.vectors, statement.owner_range, true);
+                var page = try reader.db.executeVectorLists(a, arena.allocator(), reader, statement.vectors, statement.owner_range, true, statement.scope_bound, try statement.namedPredicates());
                 errdefer page.result.deinit();
                 try statement.validateCurrent();
                 return .{ .request = page.request, .result = page.result };
@@ -62865,8 +63275,9 @@ pub const DB = struct {
             if (reader.request.hierarchy_group_level != .unit or !reader.passages) return error.UnsupportedQueryRequest;
             const ref = hit.artifact_ref orelse return error.InvalidChunkArtifact;
             const ordinal = try doc_identity.lookupLiveOrdinalTxn(a, &reader.txn, ref.document_id) orelse return;
-            _ = try statement.scopedRequest(false);
-            if (statement.scope) |scope| {
+            const component = try statement.textScope(try statement.scopedRequest(false), 0);
+            if (component.resolved_doc_filter) |raw| {
+                const scope: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
                 if (scope.hasLegacy() or scope.include == .doc_keys or scope.exclude == .doc_keys) return error.UnsupportedQueryRequest;
                 if (!scope.include.containsOrdinal(ordinal) or scope.exclude.containsOrdinal(ordinal)) return;
             }
@@ -62935,8 +63346,17 @@ pub const DB = struct {
             const name = reader.asset orelse return;
             if (per_list.len != 1) return error.CatalogGenerationChanged;
             try db_query_search.checkSearchRequestDeadline(reader.request);
+            var scoped = try statement.textScope(try statement.scopedRequest(false), 0);
+            if (reader.request.list_filters.len != 0) {
+                // Descendant lookup consumes a single parent ordinal and
+                // clears the search filter. Check the parent before that.
+                const ordinal = winner.doc_ordinal orelse return error.UnsupportedQueryRequest;
+                const raw = scoped.resolved_doc_filter orelse return error.UnsupportedQueryRequest;
+                const effective: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(raw));
+                if (!effective.include.containsOrdinal(ordinal) or effective.exclude.containsOrdinal(ordinal))
+                    return error.CatalogGenerationChanged;
+            }
             if (reader.passages) {
-                var scoped = try statement.scopedRequest(false);
                 scoped.index_name = reader.source.?.name;
                 scoped.full_text_queries = &.{};
                 if (!statement.direct) scoped.full_text = statement.term;
@@ -62948,6 +63368,7 @@ pub const DB = struct {
         }
 
         pub fn searchComponents(statement: *@This(), a: Allocator, per_list: ListStats) !SearchWithCapturedRequestResult {
+            try statement.beginScopeUse();
             statement.discardReservations();
             if (per_list.len != statement.reader.peers.len + 1) return error.CatalogGenerationChanged;
             if (per_list.len == 1) return statement.search(a, per_list[0]);
@@ -63052,7 +63473,7 @@ pub const DB = struct {
                 (!entry.index.supportsNamespaceRead() and !manager.vectorBlockProjectionRequiredForDenseIndex(name))) return error.UnsupportedQueryRequest;
             const owner_range = self.core.byteRange();
             try self.proveVectorSearchAccessPath(name, .dense_vector, owner_range.start.len != 0 or owner_range.end.len != 0 or frontier.needs_visibility or
-                hasNativeDocIdConstraints(req) or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0);
+                hasNativeDocIdConstraints(req) or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.list_filters.len != 0 or req.doc_filter_bindings.len != 0);
             if (reader == null) _ = entry.statement_requested.fetchMax(frontier.target, .release);
             entries[n] = entry;
             n += 1;
@@ -63169,7 +63590,7 @@ pub const DB = struct {
             // valid scorer, but cannot establish a table-wide predicate or
             // serve as a complete primary partner for vector candidates.
             if (!owner.coversPrimaryDocuments() and
-                (req.dense_queries.len != 0 or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
+                (req.dense_queries.len != 0 or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.list_filters.len != 0 or req.doc_filter_bindings.len != 0 or
                     try self.core.textIndexIsChunkBacked(a, list.index_name))) return error.UnsupportedQueryRequest;
         }
         const dense = try scratch.alloc(*VectorEntry, req.dense_queries.len);
@@ -63253,7 +63674,7 @@ pub const DB = struct {
             (req.return_mode != .parent and req.return_mode != .member) or req.profile)) return error.UnsupportedQueryRequest;
         if ((req.full_text != null and req.full_text_queries.len != 0) or
             (direct != null and (req.full_text != null or req.full_text_queries.len != 0)) or
-            req.dense != null or (direct == null and req.query != .match_all) or req.doc_filter_bindings.len != 0 or
+            req.dense != null or (direct == null and req.query != .match_all) or (req.doc_filter_bindings.len != 0 and fence == null) or
             req.document_authority_mode != .none or req.filter_ids.len != 0 or req.exclude_ids.len != 0) return error.UnsupportedQueryRequest;
         var shape = req;
         shape.read_mode = .published;
@@ -63265,6 +63686,11 @@ pub const DB = struct {
         if (direct != null) shape.query = .{ .match_all = {} };
         shape.full_text = null;
         shape.full_text_queries = &.{};
+        if (req.list_filters.len != 0) {
+            if (fence == null) return error.UnsupportedQueryRequest;
+            try RankedStatement.validateLists(req);
+            shape.list_filters = &.{};
+        }
         if (multi_text) shape.merge_config = null;
         // Highlighting runs once on the final hits with the retained
         // analyzer and the unprojected statement rows.
@@ -63328,6 +63754,8 @@ pub const DB = struct {
         errdefer arena.deinit();
         const temporal_contract = @import("../../api/query_execution_contract.zig");
         const constraints = if (fence != null) try temporal_contract.temporalStatementConstraints(arena.allocator(), req) else null;
+        const membership = fence != null and temporal_contract.primaryMembershipPage(req) and RankedStatement.supportsReductionPage(req);
+        if (membership) shape.order_by = &.{};
         if (fence != null and direct == null and req.full_text_queries.len == 0 and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and temporal_contract.supportsPrimaryRowFilters(req)) {
             shape.filter_text = null;
             shape.exclusion_text = null;
@@ -63338,7 +63766,6 @@ pub const DB = struct {
         }
         const named = if (req.full_text_queries.len > 0) req.full_text_queries[0] else null;
         const selected = if (named != null and named.?.index_name.len > 0) named.?.index_name else req.index_name;
-        if (req.index_name) |explicit| if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) return error.UnsupportedQueryRequest;
         // An explicitly bound match-all list still has a text reader.
         // Primary scans have no component statistics or index binding.
         const indexed_all = fence != null and constraints == null and selected != null and
@@ -63346,11 +63773,19 @@ pub const DB = struct {
         const primary = !indexed_all and named == null and direct == null and (req.full_text == null or req.full_text.? == .match_all) and !hybrid and fence != null;
         const vector_only = fence != null and req.dense_queries.len != 0 and !@import("query/control_contract.zig").hasStatementText(req);
         const term: types.TextQuery = if (primary or vector_only) .{ .match_all = {} } else if (named) |list| list.query else direct orelse req.full_text orelse return error.UnsupportedQueryRequest;
+        if (primary and (req.list_filters.len != 0 or req.doc_filter_bindings.len != 0)) return error.UnsupportedQueryRequest;
         if (!primary and !vector_only and !statementTextSupported(term, indexed_all or (hybrid and fence != null), 32)) return error.UnsupportedQueryRequest;
         // Identify all required readers before acquiring the apply boundary.
         const aggregates = try @import("../../api/query_contract.zig").parseAggregationRequestsJson(arena.allocator(), req.aggregations_json);
         if (grouped_unit and !aggregations_mod.supportsStatementRows(aggregates)) return error.UnsupportedQueryRequest;
         const background = !aggregations_mod.supportsStatementRows(aggregates);
+        // The vector partner remains the first scorer. Background counts
+        // use the separately bound, unique primary in the same text cut.
+        if (multi_text and ((hybrid and background) or ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0) and req.primary_text_index_name != null))) {
+            if (!RankedStatement.hasUniqueHybridPrimary(req)) return error.UnsupportedQueryRequest;
+        } else if (req.index_name) |explicit| {
+            if (explicit.len > 0 and !std.mem.eql(u8, explicit, selected.?)) return error.UnsupportedQueryRequest;
+        }
         if (fence != null) {
             // Never park behind an apply owner while holding other shards.
             try self.enforcePortableRuntimeGate();
@@ -63379,8 +63814,8 @@ pub const DB = struct {
         var reader = if (primary) blk: {
             // Zero scoring components. Use the same native primary, schema,
             // identity and policy ownership as a ranked statement.
-            if ((constraints == null and (!req.include_stored or !req.include_all_fields or req.limit == 0 or req.index_name != null)) or
-                req.fields.len != 0 or !temporal_contract.supportsPrimaryRowFilters(req) or
+            if ((constraints == null and !membership and (!req.include_stored or !req.include_all_fields or req.limit == 0 or req.index_name != null)) or
+                (!membership and req.fields.len != 0) or !temporal_contract.supportsPrimaryRowFilters(req) or
                 req.highlight != null or req.primary_text_index_name != null or
                 (req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
                 req.index_alias_fences.len != 0 or req.offset != 0 or
@@ -63482,6 +63917,9 @@ pub const DB = struct {
         request.distributed_text_stats = term_stats;
         const collect_parents = defer_matches and statement.aggregates.len != 0;
         const aggregates: []const aggregations_mod.SearchAggregationRequest = if (defer_matches or statement.retain_lists) &.{} else statement.aggregates;
+        // A hybrid list reduction requires the coordinator's retained
+        // component windows. The local replay path has no per-list scope.
+        if (hybrid and request.list_filters.len != 0 and aggregates.len != 0) return error.UnsupportedQueryRequest;
         const background = !aggregations_mod.supportsStatementRows(aggregates);
         if (background) {
             if (term_stats.len != 0 or !aggregations_mod.supportsStatementDomain(aggregates, true)) return error.UnsupportedQueryRequest;
@@ -63506,6 +63944,7 @@ pub const DB = struct {
         scoped.offset = 0;
         var combined = scoped;
         if (aggregates.len != 0) combined.count_only = false;
+        if (!multi_text) scoped = try statement.textScope(scoped, 0);
         scoped.index_name = reader.source.?.name;
         scoped.full_text_queries = &.{};
         if (!statement.direct) scoped.full_text = term;
@@ -63565,12 +64004,12 @@ pub const DB = struct {
         var neighbors = VectorAggregationWindow{ .arena = arena.allocator() };
         const window = if (hybrid and aggregates.len != 0) &neighbors else null;
         var result = if (multi_text and !hybrid) blk: {
-            var composition = HybridStatement{ .retain_lists = statement.retain_lists, .text_execution = execution, .vectors = &.{}, .text_list_stats = list_stats };
+            var composition = HybridStatement{ .list_scopes = statement.list_scopes, .retain_lists = statement.retain_lists, .text_execution = execution, .vectors = &.{}, .text_list_stats = list_stats };
             break :blk try composition.run(a, combined);
         } else if (hybrid) blk: {
             if (metrics_only) break :blk try db_query_search.searchTextQuery(a, selection, term, execution);
             for (statement.vectors) |*pin| try pin.prepareReader();
-            var composition: HybridStatement = .{ .retain_lists = statement.retain_lists, .full_text_domain = statement.retain_lists and statement.aggregates.len != 0, .empty_vector_window = statement.retain_lists and zero_vector_window, .text_list_stats = list_stats, .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .control = .{ .cancellation = request.cancellation, .deadline_ns = request.execution_deadline_ns }, .snapshot = &statement.vectors[0] } };
+            var composition: HybridStatement = .{ .list_scopes = statement.list_scopes, .retain_lists = statement.retain_lists, .full_text_domain = statement.retain_lists and statement.aggregates.len != 0, .empty_vector_window = statement.retain_lists and zero_vector_window, .text_list_stats = list_stats, .window = window, .text_execution = execution, .vectors = statement.vectors, .primary = .{ .db = reader.db, .schema_view = reader.schema, .identity_generation = reader.generation, .control = .{ .cancellation = request.cancellation, .deadline_ns = request.execution_deadline_ns }, .snapshot = &statement.vectors[0] } };
             break :blk try composition.run(a, combined);
         } else try db_query_search.searchTextQuery(a, selection, term, execution);
         errdefer result.deinit();
@@ -63596,7 +64035,7 @@ pub const DB = struct {
                 full.include_all_fields = !numeric;
                 full.defer_stored_projection = false;
                 full.fields = &.{};
-                var composition = HybridStatement{ .text_execution = execution, .vectors = &.{} };
+                var composition = HybridStatement{ .list_scopes = statement.list_scopes, .text_execution = execution, .vectors = &.{} };
                 var rows = try composition.run(a, full);
                 defer rows.deinit();
                 try plan.requireCompleteAggregationFullResult(full, rows, "named text");
@@ -63683,6 +64122,7 @@ pub const DB = struct {
         const unit = req.hierarchy_group_level == .unit;
         if (unit and !self.core.textIndexSupportsUnitGrouping(name)) return error.UnsupportedHierarchyGrouping;
         if (!try self.core.textIndexIsChunkBacked(a, name)) {
+            if ((req.list_filters.len != 0 or req.doc_filter_bindings.len != 0) and (!ranked.coversPrimaryDocuments() or ranked.isPrivacyProjection())) return error.UnsupportedQueryRequest;
             if (req.primary_text_index_name) |primary| if (!std.mem.eql(u8, name, primary)) return error.UnsupportedQueryRequest;
             return self.captureTextReaderLocked(a, arena, req, name, term, .primary);
         }
@@ -63709,7 +64149,7 @@ pub const DB = struct {
         errdefer statement.release();
         statement.asset = try arena.allocator().dupe(u8, asset);
         statement.passages = passages;
-        if (background or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) {
+        if (background or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or req.list_filters.len != 0 or req.doc_filter_bindings.len != 0) {
             var primary = req.primary_text_index_name;
             if (primary == null) {
                 for (self.core.index_manager.text_indexes.items) |*candidate| {
@@ -64301,6 +64741,7 @@ pub const DB = struct {
     // Standalone named lists use the same acquisition, ranking and fusion
     // as a hybrid. Only indexed field predicates need a text reader.
     fn searchVectorLists(self: *DB, a: Allocator, arena: *std.heap.ArenaAllocator, req: types.SearchRequest, apply_held: *bool, executing: *bool) !?SearchWithDenseProfileResult {
+        if (req.doc_filter_bindings.len != 0) return null;
         var capture = try self.captureVectorListsLocked(a, arena, req) orelse return null;
         defer capture.reader.release();
         defer for (capture.pins) |*pin| pin.deinit();
@@ -64309,7 +64750,7 @@ pub const DB = struct {
         apply_held.* = false;
         try self.requireStatementWindow(window);
         executing.* = true;
-        return try self.executeVectorLists(a, arena.allocator(), &capture.reader, capture.pins, capture.owner_range, false);
+        return try self.executeVectorLists(a, arena.allocator(), &capture.reader, capture.pins, capture.owner_range, false, false, &RankedStatement.BindingMap.empty);
     }
 
     const VectorInputs = struct {
@@ -64324,7 +64765,11 @@ pub const DB = struct {
         if (target < (req.minimum_revision orelse 0)) return error.IndexRebuilding;
         var stamped = try self.searchRequestAtCurrentIdentityGeneration(req);
         const summary = self.core.identity_visibility.summary;
-        const structured = req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0;
+        const structured = if (req.doc_filter_bindings.len != 0)
+            req.primary_text_index_name != null
+        else
+            req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0 or
+                (req.list_filters.len != 0 and req.primary_text_index_name != null);
         var predicate: ?TextStatement = null;
         errdefer if (predicate) |*reader| reader.release();
         if (structured) {
@@ -64358,7 +64803,7 @@ pub const DB = struct {
         return .{ .reader = captured, .pins = pins, .owner_range = owner_range };
     }
 
-    fn executeVectorLists(self: *DB, a: Allocator, scratch: Allocator, reader: *TextStatement, pins: []VectorPin, owner_range: types.ByteRange, retain_lists: bool) !SearchWithDenseProfileResult {
+    fn executeVectorLists(self: *DB, a: Allocator, scratch: Allocator, reader: *TextStatement, pins: []VectorPin, owner_range: types.ByteRange, retain_lists: bool, bound: bool, named: *const RankedStatement.BindingMap) !SearchWithDenseProfileResult {
         const stamped = reader.request;
         const req = stamped;
         const revision = reader.revision;
@@ -64371,7 +64816,8 @@ pub const DB = struct {
         var scoped = stamped;
         const pinned_summary = try doc_identity.readVisibilitySummaryTxn(txn);
         if (reader.source) |*source| if (!try source.snapshot.hasDocOrdinalCoverage()) return error.IndexRebuilding;
-        const filter = try RankedStatement.resolveFilter(scratch, self, txn, stamped, generation, if (pinned_summary) |proof| !doc_identity.allVisibleFromSummary(proof, generation) else true, if (reader.source != null) reader else null, owner_range);
+        const filter = try RankedStatement.resolveFilter(scratch, self, txn, stamped, generation, if (pinned_summary) |proof| !doc_identity.allVisibleFromSummary(proof, generation) else true, if (reader.source != null) reader else null, owner_range, bound, named);
+        scoped.doc_filter_bindings = &.{};
         scoped.filter_doc_ids_positive = false;
         scoped.filter_doc_ids = &.{};
         scoped.exclude_doc_ids = &.{};
@@ -64387,6 +64833,7 @@ pub const DB = struct {
         if (aggregates.len != 0 and scoped.limit > @import("../../api/aggregation_plan.zig").aggregationFullResultBudget()) return error.QueryCandidateBudgetExceeded;
         var windows = VectorAggregationWindow{ .arena = scratch };
         var composition = HybridStatement{
+            .list_scopes = try RankedStatement.resolveLists(scratch, txn, stamped, if (reader.source != null) reader else null, filter, named),
             .retain_lists = retain_lists,
             .empty_vector_window = retain_lists and @import("query/control_contract.zig").composedVectorComponentWindow(req) == 0,
             .primary = .{ .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, .snapshot = &pins[0], .db = self, .schema_view = schema, .identity_generation = generation },
@@ -78772,6 +79219,7 @@ const SourceRebase = struct {
         }
         const marker = source.cut.marker;
         try db.finalizeRangeLocked(.{ .kind = .finalize, .transition_id = marker.transition_id, .attempt_epoch = marker.attempt_epoch, .destination_group_id = marker.destination_group_id, .split_key = source.key }, .{ .term = self.entry.term, .index = self.entry.index }, null, null, self);
+        db.retireTimelineCutsLocked();
         return .{ .binding = binding, .progress = self.progress.? };
     }
 
@@ -141252,6 +141700,33 @@ fn checkPublishedSource(comptime chunks: bool, comptime lite: bool) !void {
             try std.testing.expectError(error.Cancelled, db.search(a, interrupted));
             try std.testing.expect(cancel.fired);
         }
+        {
+            var passages = grouped;
+            passages.aggregations_json = "";
+            passages.query = .{ .match_all = {} };
+            passages.full_text = null;
+            passages.full_text_queries = &.{.{ .name = "passages", .index_name = "unit_text", .query = .{ .match = .{ .field = "_all", .text = "alpha" } } }};
+            passages.index_name = "unit_text";
+            passages.primary_text_index_name = "parents";
+            passages.list_filters = &.{.{ .list = "passages", .filter_query_json = "{\"match_none\":{}}" }};
+            var retained = blk: {
+                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                defer fence.release();
+                break :blk try db.captureRankedStatementAtFence(a, passages, &fence);
+            };
+            defer retained.deinit();
+            try retained.bindScope(.{ .list_filters = &.{.{ .list = "passages", .filter_query_json = "{\"doc_id\":[\"doc:keep\"]}" }} });
+            const stats = try retained.componentStats(a, 0);
+            defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+            var page = try retained.searchShard(a, &.{stats});
+            defer page.result.deinit();
+            try std.testing.expectEqual(1, page.result.hits.len);
+            const winner = &page.result.hits[0];
+            try std.testing.expectEqualStrings("doc:keep", winner.id);
+            try std.testing.expectEqual(0, winner.chunk_hits.len);
+            try retained.expandShardWinner(a, winner, &.{stats});
+            try std.testing.expectEqual(3, winner.chunk_hits.len);
+        }
         var groups = try db.search(a, grouped);
         defer groups.deinit();
         try std.testing.expect(groups.read_revision != null);
@@ -141481,6 +141956,87 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     };
     var held = try db.captureRankedStatement(a, req, null);
     defer held.deinit();
+    // Reserve the graph slots before traversal and bind the resulting
+    // memberships to the same owners. The shared exclusion still wins.
+    var component_request = req;
+    component_request.limit = 8;
+    component_request.aggregations_json = "";
+    component_request.primary_text_index_name = "right";
+    component_request.index_name = "right";
+    component_request.exclude_doc_ids = &.{"a"};
+    component_request.filter_query_json = "{\"ref\":\"allowed\"}";
+    component_request.exclusion_query_json = "{\"ref\":\"blocked\"}";
+    component_request.doc_filter_bindings = &.{
+        .{ .name = "reachable", .filter_query_json = "{\"match_none\":{}}" },
+        .{ .name = "allowed", .filter_query_json = "{\"disjuncts\":[{\"ref\":\"reachable\"},{\"doc_id\":[\"b\",\"d\"]}]}" },
+        .{ .name = "blocked", .filter_query_json = "{\"doc_id\":[\"d\"]}" },
+        .{ .name = "selected", .filter_query_json = "{\"bool\":{\"filter\":[{\"ref\":\"allowed\"},{\"ref\":\"reachable\"},{\"match\":{\"body\":\"archive\"}}]}}" },
+    };
+    const reserved_lists = [_]types.ListFilter{
+        .{ .list = "first", .filter_query_json = "{\"match_none\":{}}" },
+        .{ .list = "next", .filter_query_json = "{\"match_none\":{}}" },
+        .{ .list = "vec", .filter_query_json = "{\"match_none\":{}}" },
+    };
+    component_request.list_filters = reserved_lists[0..if (vector) 3 else 2];
+    var filtered = blk: {
+        var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+        defer fence.release();
+        var invalid = component_request;
+        invalid.list_filters = &.{.{ .list = "unknown", .filter_query_json = "{\"match_all\":{}}" }};
+        try std.testing.expectError(error.UnsupportedQueryRequest, db.captureRankedStatementAtFence(a, invalid, &fence));
+        break :blk try db.captureRankedStatementAtFence(a, component_request, &fence);
+    };
+    defer filtered.deinit();
+    const resolved = [_]types.ListFilter{
+        .{ .list = "first", .filter_query_json = "{\"ref\":\"selected\"}" },
+        .{ .list = "next", .filter_query_json = "{\"match_none\":{}}" },
+        .{ .list = "vec", .filter_query_json = "{\"ref\":\"allowed\"}" },
+    };
+    try std.testing.expectError(error.UnsupportedQueryRequest, filtered.bindScope(.{ .doc_filter_bindings = component_request.doc_filter_bindings, .list_filters = resolved[1..] }));
+    var bound_request = component_request;
+    bound_request.list_filters = resolved[0..component_request.list_filters.len];
+    var graph_bindings = component_request.doc_filter_bindings[0..4].*;
+    bound_request.doc_filter_bindings = &graph_bindings;
+    graph_bindings[0].name = "wrong";
+    try std.testing.expectError(error.UnsupportedQueryRequest, filtered.bindScope(bound_request));
+    graph_bindings[0] = .{ .name = "reachable", .filter_query_json = "{\"doc_id\":[\"a\",\"c\"]}" };
+    try filtered.bindScope(bound_request);
+    graph_bindings[0].filter_query_json = "{\"match_none\":{}}";
+    const first_stats = try filtered.componentStats(a, 0);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, first_stats);
+    const next_stats = try filtered.componentStats(a, 1);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, next_stats);
+    try std.testing.expectEqual(1, first_stats[0].global_doc_count);
+    try std.testing.expectEqual(0, next_stats[0].global_doc_count);
+    try std.testing.expectEqual(4, filtered.named_scope.count());
+    const retained_names = filtered.named_scope.getPtr("reachable").?;
+    if (!lite and !vector) {
+        const valid = types.NamedDocFilterBinding{ .name = "later", .filter_query_json = "{\"match_all\":{}}" };
+        for ([_]types.NamedDocFilterBinding{
+            valid,
+            .{ .name = "", .filter_query_json = "{\"match_all\":{}}" },
+            .{ .name = "bad", .filter_query_json = "" },
+            .{ .name = "bad", .filter_query_json = "{\"ref\":\"\"}" },
+            .{ .name = "bad", .filter_query_json = "{\"ref\":\"bad\"}" },
+            .{ .name = "bad", .filter_query_json = "{\"ref\":\"later\"}" },
+            .{ .name = "bad", .filter_query_json = "{\"ref\":\"missing\"}" },
+            .{ .name = "bad", .filter_query_json = "{\"bool\":{\"must\":[{\"match_all\":{}}],\"should\":[{\"ref\":\"missing\"}]}}" },
+        }) |bad| {
+            var invalid = component_request;
+            invalid.list_filters = &.{};
+            invalid.filter_query_json = "";
+            invalid.exclusion_query_json = "";
+            invalid.doc_filter_bindings = &.{ bad, valid };
+            var rejected = blk: {
+                var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+                defer fence.release();
+                break :blk try db.captureRankedStatementAtFence(a, invalid, &fence);
+            };
+            defer rejected.deinit();
+            try std.testing.expectError(error.InvalidQueryRequest, rejected.componentStats(a, 0));
+            try std.testing.expectEqual(0, rejected.named_scope.count());
+        }
+    }
     var aligning: ?DB.RankedStatement = null;
     defer if (aligning) |*reserved| reserved.deinit();
     {
@@ -141645,6 +142201,23 @@ fn checkMultipleTextIndexes(comptime lite: bool, comptime vector: bool) !void {
     var slow = try held.search(a, &.{});
     defer slow.result.deinit();
     try check.run(slow.result, 1, 1, if (vector) 23 else 12);
+    for (0..2) |_| {
+        var filtered_page = try filtered.searchShard(a, &.{ first_stats, next_stats });
+        defer filtered_page.result.deinit();
+        try std.testing.expectEqual(@as(usize, if (vector) 2 else 1), filtered_page.result.hits.len);
+        var saw_deleted = false;
+        for (filtered_page.result.hits) |hit| {
+            if (std.mem.eql(u8, hit.id, "c")) {
+                saw_deleted = true;
+            } else {
+                try std.testing.expect(vector);
+                try std.testing.expectEqualStrings("b", hit.id);
+            }
+            try std.testing.expectEqual(1, hit.index_scores.len);
+        }
+        try std.testing.expect(saw_deleted);
+        try std.testing.expect(retained_names == filtered.named_scope.getPtr("reachable").?);
+    }
     // Row c has since been deleted. Its two spans must come from the
     // original body, using both named readers even without source output.
     var excerpts = try pinned.search(a, &.{});
@@ -141800,6 +142373,30 @@ fn checkMultipleVectorLists(comptime lite: bool, comptime with_text: bool) !void
             if (platform_time.monotonicNs() >= seeded_by) return error.MissedInitialVectorPublication;
             sleepNs(std.time.ns_per_ms);
         }
+    }
+    if (!with_text) {
+        var limited = fixture.request();
+        limited.dense_queries = limited.dense_queries[0..2];
+        limited.aggregations_json = "";
+        limited.doc_filter_bindings = &.{
+            .{ .name = "keys", .filter_query_json = "{\"doc_id\":[\"a\"]}" },
+            .{ .name = "visible", .filter_query_json = "{\"ref\":\"keys\"}" },
+        };
+        limited.filter_query_json = "{\"ref\":\"visible\"}";
+        limited.list_filters = &.{
+            .{ .list = "left", .filter_query_json = "{\"ref\":\"keys\"}" },
+            .{ .list = "right", .filter_query_json = "{\"match_none\":{}}" },
+        };
+        var retained = blk: {
+            var fence = (try db.tryStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            break :blk try db.captureRankedStatementAtFence(a, limited, &fence);
+        };
+        defer retained.deinit();
+        var hits = try retained.searchShard(a, &.{});
+        defer hits.result.deinit();
+        try std.testing.expectEqual(1, hits.result.hits.len);
+        try std.testing.expectEqualStrings("a", hits.result.hits[0].id);
     }
     try fixture.run(&db, 1, 1, 12);
     {
@@ -166571,6 +167168,77 @@ test "db native deferred restore preserves generated dense generation without em
     try std.testing.expectEqualStrings("doc:native", text_result.hits[0].id);
 }
 
+test "storage.db snapshot admission historical restore detaches only a drained statement timeline and allows a fresh baseline" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Time = @import("../statement_timeline.zig").Time;
+    const visibility = apply_receipts.visibility;
+    var source_dir = try TestDirectory.init("historical-timeline-source");
+    defer source_dir.cleanup();
+    var target_dir = try TestDirectory.init("historical-timeline-target");
+    defer target_dir.cleanup();
+    const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 7, .shard_id = 8, .range_id = 9 }, .start_index_workers = false, .start_optional_runtimes = false, .ttl_cleanup = .{ .enabled = false } };
+    const snapshots = try std.fmt.allocPrint(a, "{s}.snapshots", .{source_dir.path()});
+    defer a.free(snapshots);
+    defer std.Io.Dir.cwd().deleteTree(io, snapshots) catch {};
+    const snapshot_root = try std.fmt.allocPrint(a, "{s}/active", .{snapshots});
+    defer a.free(snapshot_root);
+    var source = try DB.open(a, source_dir.path(), options);
+    defer source.close();
+    const owner: visibility.Owner = .{ .lineage = @splat(1), .incarnation = source.statementBinding().domain().? };
+    const range = source.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(range.start, range.end);
+    _ = try source.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 2, .index = 7, .predecessor = 0 }, Time.tick(7), bounds);
+    try source.applyOrderedTimelineMutation(.{ .timestamp_ns = 8, .writes = &.{.{ .key = "before", .value = "{}" }} }, .{ .term = 2, .index = 8 }, .{ .lineage = owner.lineage, .physical = 8 }, true);
+    _ = try source.snapshotNative("active");
+    {
+        var transition = try generation_lifecycle.beginProcessExclusive(target_dir.path());
+        defer transition.deinit();
+        var staged = try transition.beginStaging();
+        defer staged.deinit();
+        try std.testing.expect(try DB.restoreSnapshotToLocalDeferredRuntimeRepairWithIo(&staged, a, io, snapshot_root, staged.path(), options));
+        var restored_options = options;
+        restored_options.staged_generation = &staged;
+        var restored = try DB.open(a, staged.path(), restored_options);
+        defer restored.close();
+        try std.testing.expect(try restored.orderedApplyReceipt() == null);
+        try restored.clearOrderedApplyReceipt();
+        const fresh: visibility.Owner = .{ .lineage = @splat(2), .incarnation = restored.statementBinding().domain().? };
+        _ = try restored.applyOrderedTimelineBaseline(.{ .owner = fresh, .term = 1, .index = 1, .predecessor = 0 }, Time.tick(1), bounds);
+        try restored.applyOrderedTimelineMutation(.{ .timestamp_ns = 2, .writes = &.{.{ .key = "after", .value = "{}" }} }, .{ .term = 1, .index = 2 }, .{ .lineage = fresh.lineage, .physical = 2 }, true);
+        for ([_][]const u8{ "before", "after" }) |key| {
+            const row = (try restored.get(a, key)) orelse return error.TestUnexpectedResult;
+            defer a.free(row);
+        }
+    }
+    {
+        // A replica snapshot keeps the source head paired with its marker.
+        var transition = try generation_lifecycle.beginProcessExclusive(target_dir.path());
+        defer transition.deinit();
+        var staged = try transition.beginStaging();
+        defer staged.deinit();
+        try DB.restoreIdentityPreservingSnapshotToStagedGeneration(&staged, a, snapshot_root, staged.path(), options, options.identity_namespace.?);
+        var replica_options = options;
+        replica_options.staged_generation = &staged;
+        var replica = try DB.open(a, staged.path(), replica_options);
+        defer replica.close();
+        var read = try replica.core.store.beginReadTxn();
+        defer read.abort();
+        try std.testing.expectEqualDeep(owner, (try visibility.recoveryOwner(&read)).?);
+        try std.testing.expectEqual(@as(u64, 8), (try visibility.Progress.load(&read, owner)).position.index);
+    }
+    const current = (try source.probeMountedTimeline(owner.lineage, bounds)).?.progress;
+    try std.testing.expectEqual(@as(u64, 8), current.position.index);
+    {
+        var txn = try source.core.store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try apply_receipts.stageVisibility(&txn, .{ .owner = owner, .term = 2, .index = 9, .predecessor = 8 }, .{ .prepare = .{ .id = @splat(3), .vote = try current.propose(9, Time.tick(0)) } });
+        try txn.commit();
+    }
+    try std.testing.expectError(error.TimelineDrainRequired, source.clearOrderedApplyReceipt());
+    try std.testing.expectEqual(@as(u64, 9), (try source.probeMountedTimeline(owner.lineage, bounds)).?.progress.position.index);
+}
+
 test "native backup origin staged restore rejects mismatched cuts without replacing live data" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -183828,6 +184496,142 @@ test "storage.db snapshot admission distinguishes abort and commit at identical 
     }
 }
 
+test "storage.db snapshot admission binds primary graph membership before ordered paging" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("primary-graph-membership");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","additionalProperties":true,"x-antfly-dynamic-indexing":{"mode":"infer_types"}}}}}
+    );
+    try db.batch(.{ .writes = &.{
+        .{ .key = "c", .value = "{\"n\":3}" },
+        .{ .key = "a", .value = "{\"n\":1,\"secret\":true}" },
+        .{ .key = "b", .value = "{\"n\":2}" },
+        .{ .key = "d", .value = "{\"n\":4}" },
+    }, .sync_level = .full_index });
+    const Capture = struct {
+        fn open(owner: *DB, req: types.SearchRequest) !DB.RankedStatement {
+            var fence = (try owner.tryStatementReadFence()) orelse return error.MissingStatementFence;
+            defer fence.release();
+            return owner.captureRankedStatementAtFence(std.testing.allocator, req, &fence);
+        }
+    };
+    const reserved: types.SearchRequest = .{
+        .full_text = .{ .match_all = {} },
+        .limit = 1,
+        .include_stored = false,
+        .include_all_fields = false,
+        .order_by = &.{.{ .field = "_id" }},
+        .filter_query_json = "{\"match_none\":{}}",
+        .exclusion_query_json = "{\"match_none\":{}}",
+    };
+    var ids = try Capture.open(&db, reserved);
+    defer ids.deinit();
+    var fields = reserved;
+    fields.include_stored = true;
+    fields.fields = &.{"n"};
+    fields.limit = 2;
+    var projected = try Capture.open(&db, fields);
+    defer projected.deinit();
+    var unsupported = reserved;
+    unsupported.order_by = &.{.{ .field = "n" }};
+    try std.testing.expectError(error.UnsupportedQueryRequest, Capture.open(&db, unsupported));
+    try db.batch(.{
+        .writes = &.{.{ .key = "a", .value = "{\"n\":9}" }},
+        .deletes = &.{"c"},
+        .sync_level = .full_index,
+    });
+    const bound: types.SearchRequest = .{
+        .filter_query_json = "{\"bool\":{\"filter\":[{\"doc_id\":[\"c\",\"b\",\"a\",\"missing\"]}]}}",
+        .exclusion_query_json = "{\"doc_id\":[\"b\"]}",
+    };
+    try ids.bindScope(bound);
+    // A match-all and a negated child supply two default votes. b
+    // loses the second vote. c regains it through the positive child.
+    try projected.bindScope(.{
+        .filter_query_json =
+        \\{"bool":{"should":[{"match_all":{}},{"bool":{"must_not":[{"doc_id":["b","c"]}]}},{"doc_id":["c","c"]}],"minimum_should_match":2}}
+        ,
+        .exclusion_query_json =
+        \\{"bool":{"must_not":[{"doc_id":["a","c"]}]}}
+        ,
+    });
+    var first = try ids.searchShard(a, &.{});
+    defer first.result.deinit();
+    try std.testing.expectEqual(2, first.result.total_hits);
+    try std.testing.expectEqual(1, first.result.hits.len);
+    try std.testing.expectEqualStrings("a", first.result.hits[0].id);
+    try std.testing.expectEqualStrings("a", first.result.hits[0].sort_values[0].string);
+    try std.testing.expect(first.result.hits[0].stored_data == null);
+    var page = try projected.searchShard(a, &.{});
+    defer page.result.deinit();
+    try std.testing.expectEqual(2, page.result.hits.len);
+    try std.testing.expectEqualStrings("{\"n\":1}", page.result.hits[0].stored_data.?);
+    try std.testing.expectEqualStrings("c", page.result.hits[1].sort_values[0].string);
+    try std.testing.expectEqualStrings("{\"n\":3}", page.result.hits[1].stored_data.?);
+}
+
+test "storage.db snapshot admission commits backup fences with timeline progress and preserves the visibility clock" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("timeline-backup");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const owner = apply_receipts.visibility.Owner{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
+    const active = db.core.byteRange();
+    const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+    const baseline = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, @import("../statement_timeline.zig").Time.tick(7), bounds);
+    const identity = try db.relationalTopologyIdentity();
+    const fence: @import("relational/integrity/topology_contract.zig").Fence = .{ .transition_id = 1, .attempt = 1, .admission_epoch = identity.next_epoch, .owner_group_id = 2, .peer_group_id = 2, .role = .backup_snapshot, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest };
+    var req: types.BatchRequest = .{ .relational_topology = .{ .fence = fence, .action = .begin } };
+    const begin: OrderedApplyReceipt = .{ .term = 1, .index = 2 };
+    req.relational_topology.?.fence.catalog_digest[0] ^= 1;
+    try std.testing.expectError(error.IntegrityCatalogChanged, db.applyOrderedTimelineBackup(req, begin, owner.lineage, true));
+    try std.testing.expectEqualDeep(baseline.progress, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
+    try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
+    req.relational_topology.?.fence = fence;
+    try db.applyOrderedTimelineBackup(req, begin, owner.lineage, true);
+    try db.applyOrderedTimelineBackup(req, begin, owner.lineage, true);
+    try std.testing.expect((try db.relationalTopologyStatus()).fence.?.eql(fence));
+    try std.testing.expectError(error.IncompatibleTimeline, db.applyOrderedTimelineBackup(req, begin, @splat(2), true));
+    try std.testing.expectError(error.ConflictingOrderedApplyReceipt, db.applyOrderedTimelineBackup(req, .{ .term = 2, .index = 2 }, owner.lineage, true));
+    var mixed = req;
+    mixed.writes = &.{.{ .key = "mixed", .value = "{}" }};
+    try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineBackup(mixed, begin, owner.lineage, true));
+    mixed = req;
+    mixed.relational_topology.?.sql_drop_control = true;
+    try std.testing.expectError(error.InvalidBatchRequest, db.applyOrderedTimelineBackup(mixed, begin, owner.lineage, true));
+    var expected = baseline.progress;
+    expected.position = begin;
+    try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
+    req.relational_topology.?.action = .release;
+    expected.position.index = 3;
+    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
+    try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
+    req.relational_topology.?.action = .begin;
+    req.relational_topology.?.fence.admission_epoch = (try db.relationalTopologyIdentity()).next_epoch;
+    req.relational_topology.?.fence.transition_id += 1;
+    expected.position.index = 4;
+    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
+    req.relational_topology.?.action = .cancel;
+    expected.position.index = 5;
+    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
+    try std.testing.expect((try db.relationalTopologyStatus()).fence == null);
+    try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
+
+    // A delayed proposal cannot reopen a canceled attempt or prevent a new owner.
+    req.relational_topology.?.action = .begin;
+    try std.testing.expectError(error.IntegrityTopologyCompleted, db.applyOrderedTimelineBackup(req, .{ .term = 2, .index = 6 }, owner.lineage, true));
+    try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
+    req.relational_topology.?.fence.admission_epoch = (try db.relationalTopologyIdentity()).next_epoch;
+    req.relational_topology.?.fence.transition_id += 1;
+    expected.position = .{ .term = 2, .index = 7 };
+    try db.applyOrderedTimelineBackup(req, expected.position, owner.lineage, true);
+    try std.testing.expectEqualDeep(expected, (try db.probeMountedTimeline(owner.lineage, bounds)).?.progress);
+}
+
 test "storage.db snapshot admission sees idle closes on cached text and dense publications" {
     const a = std.testing.allocator;
     const T = @import("../statement_timeline.zig").Time;
@@ -183858,17 +184662,6 @@ test "storage.db snapshot admission sees idle closes on cached text and dense pu
             try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"cosine\",\"external\":true}" });
         } else try db.addIndex(.{ .name = "body", .kind = .full_text, .config_json = "{}" });
         const owner = apply_receipts.visibility.Owner{ .lineage = @splat(1), .incarnation = db.statementBinding().domain().? };
-        {
-            var w = try db.core.store.beginWriteTxn();
-            errdefer w.abort();
-            _ = try apply_receipts.stageVisibility(&w, .{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, .{ .baseline = T.tick(1) });
-            try w.commit();
-        }
-        try db.applyTimelineRows(&.{.{ .key = "a", .value = if (vector) "{\"body\":\"manual\",\"_embeddings\":{\"vec\":[1,0]}}" else "{\"body\":\"manual\"}" }}, &.{}, .{
-            .entry = .{ .owner = owner, .term = 1, .index = 2, .predecessor = 1 },
-            .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(2) },
-        }, false);
-        try waitForDerivedReplayTarget(&db);
         const req = if (vector) types.SearchRequest{
             .dense_queries = &.{.{ .name = "nearest", .index_name = "vec", .query = .{ .vector = &.{ 1, 0 }, .k = 1 } }},
             .limit = 1,
@@ -183877,8 +184670,57 @@ test "storage.db snapshot admission sees idle closes on cached text and dense pu
             .full_text = .{ .match = .{ .field = "body", .text = "manual" } },
             .limit = 1,
         };
+        // Warm both the primary and derived reader cache before migration.
+        try db.batch(.{ .writes = &.{.{ .key = "a", .value = if (vector) "{\"body\":\"legacy\",\"_embeddings\":{\"vec\":[1,0]}}" else "{\"body\":\"legacy\"}" }}, .sync_level = .full_index });
+        try waitForDerivedReplayTarget(&db);
+        {
+            var legacy = try Harness.capture(&db, req);
+            defer legacy.deinit();
+            try std.testing.expect(try legacy.visibilityWindow() == null);
+            const active = db.core.byteRange();
+            const bounds = @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end);
+            _ = try db.applyOrderedTimelineBaseline(.{ .owner = owner, .term = 1, .index = 1, .predecessor = 0 }, T.tick(1), bounds);
+            var migrated = try Harness.capture(&db, req);
+            defer migrated.deinit();
+            try std.testing.expect(try migrated.visibilityWindow() != null);
+            try std.testing.expect(try legacy.visibilityWindow() == null);
+        }
+        try db.applyTimelineRows(&.{.{ .key = "a", .value = if (vector) "{\"body\":\"manual\",\"_embeddings\":{\"vec\":[1,0]}}" else "{\"body\":\"manual\"}" }}, &.{}, .{
+            .entry = .{ .owner = owner, .term = 1, .index = 2, .predecessor = 1 },
+            .assignment = .{ .physical = 2, .dependency = T.tick(1), .proposed = T.tick(2) },
+        }, false);
+        try waitForDerivedReplayTarget(&db);
         var held = try Harness.capture(&db, req);
         defer held.deinit();
+        {
+            var bound = try Harness.capture(&db, req);
+            defer bound.deinit();
+            var json = "{\"bool\":{\"filter\":[{\"doc_id\":[\"a\"]}],\"must_not\":[{\"match_none\":{}}]}}".*;
+            try bound.bindScope(.{ .filter_query_json = &json, .limit = 99, .authorization_filter_query_json = "foreign" });
+            @memset(&json, 'x');
+            try std.testing.expectEqual(req.limit, bound.reader.request.limit);
+            try std.testing.expectEqualStrings(req.authorization_filter_query_json, bound.reader.request.authorization_filter_query_json);
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, bound.bindScope(.{}));
+            var page = try bound.searchShard(a, if (vector) &.{} else &.{&.{}});
+            defer page.result.deinit();
+            try std.testing.expectEqual(1, page.result.hits.len);
+            try std.testing.expectEqualStrings("a", page.result.hits[0].id);
+        }
+        {
+            var excluded = try Harness.capture(&db, req);
+            defer excluded.deinit();
+            try excluded.bindScope(.{ .exclusion_query_json = "{\"doc_id\":[\"a\"]}" });
+            var page = try excluded.searchShard(a, if (vector) &.{} else &.{&.{}});
+            defer page.result.deinit();
+            try std.testing.expectEqual(0, page.result.hits.len);
+        }
+        {
+            var used = try Harness.capture(&db, req);
+            defer used.deinit();
+            var page = try used.searchShard(a, if (vector) &.{} else &.{&.{}});
+            defer page.result.deinit();
+            try std.testing.expectError(error.RetainedReadSequenceMismatch, used.bindScope(.{}));
+        }
         const old = (try held.visibilityWindow()).?;
         try std.testing.expect(try old.interval(owner.incarnation) == null);
         try db.applyOrderedTimelineClose(.{ .term = 1, .index = 3 }, owner, T.tick(9));

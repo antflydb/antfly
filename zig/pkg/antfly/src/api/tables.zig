@@ -2262,6 +2262,22 @@ fn validateRuntimeDerivableSchemaJson(alloc: std.mem.Allocator, schema_json: []c
     defer runtime_schema_mod.freeSchema(alloc, runtime_schema);
 }
 
+fn needsHybridBackground(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !bool {
+    if (req.dense_queries.len == 0 or req.full_text_queries.len < 2 or req.aggregations_json.len == 0) return false;
+    const query = @import("antfly_local_sources").api_query;
+    const shapes = try query.parseAggregationRequestsJson(alloc, req.aggregations_json);
+    defer query.freeAggregationRequests(alloc, shapes);
+    const aggregation_contract = @import("antfly_local_sources").storage_db_aggregations_contract;
+    return aggregation_contract.supportsStatementDomain(shapes, true) and !aggregation_contract.supportsStatementRows(shapes);
+}
+
+/// The graph and the primary rows must share one statement. An incidental
+/// text index or a cross-request cut would change the reader contract.
+pub fn primaryReachablePage(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) !bool {
+    return @import("antfly_local_sources").api_local_query_contract.primaryMembershipPage(req) and
+        try @import("distributed_reachable.zig").hasPredicate(alloc, req);
+}
+
 pub fn routeQueryRequestToActiveReadIndex(
     alloc: std.mem.Allocator,
     table: *const metadata_table_manager.TableRecord,
@@ -2272,15 +2288,25 @@ pub fn routeQueryRequestToActiveReadIndex(
     // The default text index is incidental for exact row reductions.
     // Binding it here changes owner admission and can force independent
     // shard reads. Explicit index selections still follow normal routing.
-    if (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*)) return;
-    if (!queryNeedsPrimaryTextIndex(req.*)) return;
+    if (@import("antfly_local_sources").api_local_query_contract.primaryReduction(req.*) or try primaryReachablePage(alloc, req.*)) return;
+    const hybrid_background = try needsHybridBackground(alloc, req.*);
+    if (!hybrid_background and !queryNeedsPrimaryTextIndex(req.*)) return;
 
     const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse {
+        if (hybrid_background) return error.UnsupportedQueryRequest;
         if (req.full_text != null and req.primary_text_index_name == null) try checkAmbiguousTextIndex(alloc, table);
         return;
     };
     errdefer alloc.free(active_name);
 
+    if (hybrid_background) {
+        if (req.primary_text_index_name) |name| {
+            if (!std.mem.eql(u8, name, active_name)) return error.UnsupportedQueryRequest;
+        }
+        var bound = req.*;
+        bound.primary_text_index_name = active_name;
+        if (!@import("antfly_local_sources").api_local_query_contract.hasUniqueHybridPrimary(bound)) return error.UnsupportedQueryRequest;
+    }
     if (req.primary_text_index_name == null) {
         req.primary_text_index_name = try alloc.dupe(u8, active_name);
     }
@@ -4302,7 +4328,7 @@ fn antflyTypeName(value: runtime_schema_mod.AntflyType) []const u8 {
 fn queryNeedsPrimaryTextIndex(req: db_mod.types.SearchRequest) bool {
     if (req.hierarchy_children != null) return false;
     if (req.full_text != null) return true;
-    if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0) return true;
+    if (req.filter_query_json.len > 0 or req.exclusion_query_json.len > 0 or req.list_filters.len > 0 or req.doc_filter_bindings.len > 0) return true;
     if (req.full_text_queries.len > 0) return false;
 
     return switch (req.query) {
@@ -7045,6 +7071,43 @@ test "metadata.query routing selects read schema full text index" {
     defer if (reduction.primary_text_index_name) |name| std.testing.allocator.free(name);
     try routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &reduction);
     try std.testing.expect(reduction.index_name == null and reduction.primary_text_index_name == null);
+}
+
+test "metadata.query hybrid background binds exactly one published primary regardless of scorer order" {
+    const a = std.testing.allocator;
+    const table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "docs",
+        .schema_json = "{\"version\":0}",
+        .indexes_json = "{\"full_text_index_v0\":{\"type\":\"full_text\"},\"other\":{\"type\":\"full_text\"},\"vec\":{\"type\":\"embeddings\",\"dimension\":2}}",
+        .placement_role = "data",
+    };
+    var lists = [_]db_mod.types.NamedFullTextQuery{
+        .{ .name = "one", .index_name = "other", .query = .{ .match = .{ .field = "body", .text = "archive" } } },
+        .{ .name = "two", .index_name = "other", .query = .{ .match = .{ .field = "body", .text = "other" } } },
+    };
+    var req: db_mod.types.SearchRequest = .{
+        .full_text_queries = &lists,
+        .dense_queries = &.{.{ .name = "vec", .index_name = "vec", .query = .{ .vector = &.{ 0, 1 }, .k = 2 } }},
+        .aggregations_json = "{\"all\":{\"type\":\"significant_terms\",\"field\":\"body\"}}",
+    };
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &table, &req));
+    lists[1].index_name = "full_text_index_v0";
+    lists[0].index_name = "full_text_index_v0";
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &table, &req));
+    lists[0].index_name = "other";
+    var ambiguous = table;
+    ambiguous.schema_json = "{\"version\":7}";
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &ambiguous, &req));
+    req.primary_text_index_name = "other";
+    try std.testing.expectError(error.UnsupportedQueryRequest, routeQueryRequestToActiveReadIndex(a, &table, &req));
+    req.primary_text_index_name = null;
+    try routeQueryRequestToActiveReadIndex(a, &table, &req);
+    defer a.free(req.index_name.?);
+    defer a.free(req.primary_text_index_name.?);
+    try std.testing.expectEqualStrings("full_text_index_v0", req.primary_text_index_name.?);
+    try std.testing.expectEqualStrings("full_text_index_v0", req.index_name.?);
+    try std.testing.expectEqualStrings("other", req.full_text_queries[0].index_name);
 }
 
 test "metadata.query routing validates named full text retrieval and keeps schema filters separate" {

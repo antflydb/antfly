@@ -3897,8 +3897,9 @@ fn executeMultiTableCommitOnce(
         fanout_slots,
         options,
     );
-    const follower_start: usize = @min(fanout_slots.len, 1);
-    for (fanout_slots[follower_start..], follower_start..) |slot, participant_index| {
+    // All slots were reset before follower delivery. Slot zero may now
+    // carry a failed coordinator seal or retirement, even with no followers.
+    for (fanout_slots, 0..) |slot, participant_index| {
         if (slot.err) |err| {
             const participant = participants.items[participant_index];
             const visibility_error = isPostCommitVisibilityError(err);
@@ -4332,6 +4333,27 @@ fn runPrepareFanout(
     }
 }
 
+// Only after an irrevocable decision. A retry sends the same decision or
+// proof request to the same group. Never repeat a proposal or prepare.
+fn retryStatementDelivery(err: anyerror) bool {
+    return switch (err) {
+        error.LeaderUnavailable,
+        error.GroupLeaderUnavailable,
+        error.NotLeader,
+        error.ReadUnavailable,
+        error.RaftApplyWriterUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        => true,
+        else => false,
+    };
+}
+
+fn allowStatementRediscovery(options: ExecuteOptions) !void {
+    try options.post_commit_cancellation.check();
+    try options.completion_context.ensureActive();
+    if (options.external_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.DeadlineExceeded;
+}
+
 const ResolveFollowerFanoutTask = struct {
     fn run(
         worker: ParticipantWorker,
@@ -4395,7 +4417,7 @@ fn runResolveFollowerFanout(
     std.debug.assert(participants.len == participant_ids.len and participants.len == slots.len);
     for (slots) |*slot| slot.reset();
     if (participants.len <= 1) {
-        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, true);
+        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, true, options);
         return;
     }
     const width = fanoutWidth(options, participants.len - 1);
@@ -4444,7 +4466,18 @@ fn runResolveFollowerFanout(
                 &slots[i],
             );
         }
-        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, true))
+        // Revisit only unavailable, unacknowledged followers. All fanout
+        // tasks have joined, so no two dispatches can own the same slot.
+        if (participants[0].route_fence) |route| if (route.statement_timeline != null) {
+            for (start..end) |i| {
+                const err = slots[i].err orelse continue;
+                if (slots[i].acknowledgement_ready or !retryStatementDelivery(err)) continue;
+                allowStatementRediscovery(options) catch break;
+                slots[i].reset();
+                ResolveFollowerFanoutTask.run(worker, &participants[0], &participants[i], participant_ids[i], txn_id, commit_version, sync_level, resume_committed, options.post_commit_cancellation, &slots[i]);
+            }
+        };
+        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, true, options))
             acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, true);
     }
 }
@@ -6706,30 +6739,49 @@ fn statementParticipants(participants: []const ParticipantTxn) !bool {
 /// All follower windows must finish before sealing the coordinator.
 /// Each owner independently verifies its peers. A transport success
 /// alone cannot authorize retirement. Never split a seal into ACKs.
-fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []const ParticipantFanoutSlot) !void {
+fn finishStatementParticipants(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []const ParticipantFanoutSlot, options: ExecuteOptions, pending: *usize) !void {
+    pending.* = 0;
     if (participants.len == 0 or participants.len > 64 or participants.len != ids.len or slots.len != ids.len)
         return error.InvalidTxnRequest;
-    for (slots[1..]) |slot| if (!slot.acknowledgement_ready) return error.IncompleteDelivery;
+    for (slots[1..], 1..) |slot, i| if (!slot.acknowledgement_ready) {
+        pending.* = i;
+        return error.IncompleteDelivery;
+    };
     const send = worker.vtable.acknowledge_many_group orelse return error.TimelineDecisionRequired;
+    var rediscovered = false;
     for (0..participants.len + 1) |step| {
         const i = if (step == participants.len) 0 else step;
+        pending.* = i;
         const member = participants[i];
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         // First ask the coordinator to certify delivery. The full roster
         // identifies a retirement request on every subsequent call.
-        try send(worker.ptr, arena.allocator(), member.group_id, member.table_name, .{ .txn_id = txn_id, .participants = if (step == 0) ids[0..1] else ids });
+        const req = TxnAcknowledgeManyRequest{ .txn_id = txn_id, .participants = if (step == 0) ids[0..1] else ids };
+        send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req) catch |err| {
+            // Resolve the leader again for just this idempotent seal or
+            // retirement. Never repeat BEGIN, a mutation or the decision.
+            // One extra dispatch per transaction, independent of fanout.
+            // Local Raft dispatch returns LeaderUnavailable directly. The
+            // routed HTTP handler maps it to GroupLeaderUnavailable.
+            if (rediscovered or !retryStatementDelivery(err)) return err;
+            try allowStatementRediscovery(options);
+            rediscovered = true;
+            _ = arena.reset(.free_all);
+            try send(worker.ptr, arena.allocator(), member.group_id, member.table_name, req);
+        };
     }
 }
 
-fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []ParticipantFanoutSlot, end: usize, committed: bool) bool {
+fn acknowledgeStatementWindow(worker: ParticipantWorker, txn_id: db_mod.types.TxnId, participants: []const ParticipantTxn, ids: []const []const u8, slots: []ParticipantFanoutSlot, end: usize, committed: bool, options: ExecuteOptions) bool {
     if (participants.len == 0 or participants[0].route_fence == null or participants[0].route_fence.?.statement_timeline == null) return false;
     if (end == participants.len) {
-        finishStatementParticipants(worker, txn_id, participants, ids, slots) catch |err| {
-            for (slots) |*slot| {
-                slot.acknowledgement_err = err;
-                if (committed) slot.propagation_pending = true;
-            }
+        var pending: usize = 0;
+        finishStatementParticipants(worker, txn_id, participants, ids, slots, options, &pending) catch |err| {
+            // The decision has one outstanding delivery barrier. Attribute
+            // the failure to its actual target, not every roster member.
+            slots[pending].acknowledgement_err = err;
+            if (committed) slots[pending].propagation_pending = true;
         };
     }
     return true;
@@ -6776,9 +6828,10 @@ fn runAbortFollowerFanout(
     options: ExecuteOptions,
 ) void {
     std.debug.assert(participants.len == participant_ids.len and participants.len == slots.len);
-    if (participants.len <= 1) {
-        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, false);
-        return;
+    if (participants.len == 0) return;
+    slots[0].reset();
+    if (participants.len == 1) {
+        _ = acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, participants.len, false, options);
     }
     const width = fanoutWidth(options, participants.len - 1);
     var start: usize = 1;
@@ -6796,12 +6849,15 @@ fn runAbortFollowerFanout(
             }
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
-        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, false))
+        if (!acknowledgeStatementWindow(worker, txn_id, participants, participant_ids, slots, end, false, options))
             acknowledgeFollowerWindow(worker, txn_id, participants, participant_ids, slots, start, end, false);
     }
-    for (slots[1..], 1..) |slot, i| {
+    for (slots, 0..) |slot, i| {
         if (slot.err) |err| std.log.warn("transaction abort delivery failed table={s} group_id={} err={s}", .{ participants[i].table_name, participants[i].group_id, @errorName(err) });
-        if (slot.acknowledgement_err) |err| std.log.warn("transaction abort acknowledgement deferred table={s} group_id={} err={s}", .{ participants[0].table_name, participants[0].group_id, @errorName(err) });
+        if (slot.acknowledgement_err) |err| {
+            const target = if (participants[0].route_fence != null and participants[0].route_fence.?.statement_timeline != null) i else 0;
+            std.log.warn("transaction abort acknowledgement deferred table={s} group_id={} err={s}", .{ participants[target].table_name, participants[target].group_id, @errorName(err) });
+        }
     }
 }
 
@@ -7164,7 +7220,9 @@ fn implementationTests() type {
 
         test "distributed txn acknowledgement windows batch only proven followers and preserve recovery debt" {
             const Recorder = struct {
-                order: [4]u64 = @splat(0),
+                order: [5]u64 = @splat(0),
+                unavailable: u8 = 0,
+                leader_error: anyerror = error.GroupLeaderUnavailable,
                 batches: usize = 0,
                 singles: usize = 0,
                 members: usize = 0,
@@ -7186,6 +7244,10 @@ fn implementationTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (self.batches < self.order.len) self.order[self.batches] = group;
                     self.batches += 1;
+                    if (group == 8 and self.unavailable != 0) {
+                        self.unavailable -= 1;
+                        return self.leader_error;
+                    }
                     try std.testing.expect(req.participants.len <= 64);
                     for (req.participants) |id| try std.testing.expect(!std.mem.eql(u8, id, "excluded"));
                     if (self.failure) |err| return err;
@@ -7199,15 +7261,41 @@ fn implementationTests() type {
             var slots: [132]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
             slots[2] = .{ .err = error.GroupLeaderUnavailable };
             const txn: db_mod.types.TxnId = @splat(1);
+            var pending: usize = 0;
             var ordered_recorder = Recorder{};
             var ordered_members = participants[0..3].*;
             ordered_members[1].group_id = 8;
             ordered_members[2].group_id = 9;
             const roster = [_][]const u8{ "leader", "one", "two" };
-            try std.testing.expectError(error.IncompleteDelivery, finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, slots[0..3]));
+            try std.testing.expectError(error.IncompleteDelivery, finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, slots[0..3], .{}, &pending));
             try std.testing.expectEqual(0, ordered_recorder.batches);
-            try finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, &@as([3]ParticipantFanoutSlot, @splat(.{ .acknowledgement_ready = true })));
-            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, &ordered_recorder.order);
+            const ready: [3]ParticipantFanoutSlot = @splat(.{ .acknowledgement_ready = true });
+            try finishStatementParticipants(ordered_recorder.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 9, 7 }, ordered_recorder.order[0..4]);
+            var transient = Recorder{ .unavailable = 1 };
+            try finishStatementParticipants(transient.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, &transient.order);
+            try std.testing.expectEqual(10, transient.members);
+            try std.testing.expect(!retryStatementDelivery(error.RaftBatchWriteOutcomeUnknown));
+            try std.testing.expect(!retryStatementDelivery(error.DecisionConflict));
+            try std.testing.expect(!retryStatementDelivery(error.UnexpectedHttpStatus));
+            var busy = Recorder{ .unavailable = 1, .leader_error = error.ReadUnavailable };
+            try finishStatementParticipants(busy.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, &busy.order);
+            var local_loss = Recorder{ .unavailable = 1, .leader_error = error.LeaderUnavailable };
+            try finishStatementParticipants(local_loss.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending);
+            try std.testing.expectEqualSlices(u64, &.{ 7, 8, 8, 9, 7 }, &local_loss.order);
+            try std.testing.expectEqual(10, local_loss.members);
+            var offline = Recorder{ .unavailable = 2 };
+            try std.testing.expectError(error.GroupLeaderUnavailable, finishStatementParticipants(offline.worker(), txn, &ordered_members, &roster, &ready, .{}, &pending));
+            try std.testing.expectEqual(3, offline.batches);
+            try std.testing.expectEqual(1, pending);
+            var seal_lost = Recorder{ .failure = error.ConnectionRefused };
+            try std.testing.expectError(error.ConnectionRefused, finishStatementParticipants(seal_lost.worker(), txn, ordered_members[0..1], roster[0..1], ready[0..1], .{}, &pending));
+            try std.testing.expectEqual(0, pending);
+            var expired = Recorder{ .unavailable = 1 };
+            try std.testing.expectError(error.DeadlineExceeded, finishStatementParticipants(expired.worker(), txn, &ordered_members, &roster, &ready, .{ .external_deadline_ns = 1 }, &pending));
+            try std.testing.expectEqual(2, expired.batches);
             try std.testing.expectEqual(10, ordered_recorder.members);
             acknowledgeFollowerWindow(recorder.worker(), txn, &participants, &ids, &slots, 1, slots.len, true);
             try std.testing.expectEqual(@as(usize, 3), recorder.batches);

@@ -140,7 +140,8 @@ pub fn errorStatus(err: anyerror) u16 {
 }
 
 pub const Request = struct {
-    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background, ranked_fence },
+    operation: enum { admit, capture, validate, snapshot, open, open_snapshot, open_frozen, next, normalize, range_proofs, close, cancel, renew_snapshot, graph_page, graph_snapshot, graph_invoke, admit_graph, graph_open, ranked_prepare, ranked_pin, ranked_stats, ranked_search, ranked_temporal, ranked_validate, ranked_align, ranked_placement, ranked_background, ranked_fence, ranked_bind_scope },
+    ranked_scope: ?owner_mod.Owner.RankedScope = null,
     ranked_body: ?[]const u8 = null,
     ranked_capture: ?registry.Token = null,
     ranked_component: ?usize = null,
@@ -223,6 +224,8 @@ const native_page = @import("retained_read_page.zig");
 pub const ranked_placement_capability: u64 = 1;
 pub const ranked_background_capability: u64 = 2;
 pub const ranked_window_capability: u64 = 4;
+// Echo this bit only for a preparation that reserved a one-shot bind.
+pub const ranked_scope_capability: u64 = 8;
 
 fn rankedReply(alloc: std.mem.Allocator, revision: owner_mod.Owner.RankedRevision, capabilities: u64) ![]u8 {
     // A migrated owner cannot let an older coordinator certify this pin
@@ -300,6 +303,7 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
     // Reuse the existing body slot to preserve the strict legacy wire shape.
     // A null background body requests the pinned analyzer recipe.
     if ((input.operation != .ranked_background and (input.operation == .ranked_prepare) != (input.ranked_body != null)) or
+        (input.operation == .ranked_bind_scope) != (input.ranked_scope != null) or
         (input.operation == .ranked_pin) != (input.ranked_capture != null) or
         (input.operation == .ranked_stats) != (input.ranked_component != null) or
         (input.operation == .ranked_search) != (input.ranked_lists != null)) return error.InvalidRetainedReadQuery;
@@ -381,9 +385,14 @@ pub fn execute(alloc: std.mem.Allocator, owner: owner_mod.Owner, scope: registry
             return encode(alloc, .{});
         },
         .ranked_prepare => {
-            const token = try owner.prepareRanked(scope, input.connection, table, input.ranked_body.?, deadline);
+            if (input.sequence != 0 and input.sequence != ranked_scope_capability) return error.InvalidRetainedReadQuery;
+            const token = try owner.prepareRankedFor(scope, input.connection, table, input.ranked_body.?, deadline, input.sequence == ranked_scope_capability);
             errdefer owner.registry.close(token, scope) catch {};
-            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability });
+            return encode(alloc, .{ .token = token, .sequence = ranked_placement_capability | ranked_background_capability | ranked_window_capability | input.sequence });
+        },
+        .ranked_bind_scope => {
+            try owner.bindRankedScope(scope, input.token orelse return error.InvalidRetainedReadToken, input.ranked_scope.?);
+            return encode(alloc, .{ .sequence = ranked_scope_capability });
         },
         .ranked_pin => {
             const token = input.token orelse return error.InvalidRetainedReadToken;

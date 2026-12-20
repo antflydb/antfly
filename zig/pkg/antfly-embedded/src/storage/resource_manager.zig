@@ -412,6 +412,9 @@ pub const default_dense_retained_file_bytes = 1024 * 1024 * 1024;
 
 pub const Options = struct {
     dense_retained_file_bytes: usize = default_dense_retained_file_bytes,
+    /// Shared advisory limit for retired files held by reader or directory pins.
+    /// Zero disables this gate. Disk bytes never count against resident memory.
+    statement_retained_file_limit_bytes: u64 = 1024 * 1024 * 1024,
     /// Aggregate host-memory budget for every memory slice owned by this
     /// manager. A zero limit preserves the legacy unlimited behavior for
     /// tests and callers that do not own a process envelope.
@@ -1601,6 +1604,8 @@ pub const ResourceManager = struct {
     disk_safety_floor_max_bytes: u64,
     capacity_domains: std.AutoHashMapUnmanaged(CapacityDomainId, MutableCapacityDomain) = .empty,
     dense_retained_files: DenseFileBudget,
+    statement_retained_file_limit_bytes: u64,
+    statement_retained_file_bytes: @import("antfly_platform").atomic.Value(u64) = .init(0),
     query_embedding_cache_budget: cache_budget.CacheBudget,
     query_embedding_cache_ttl_ns: u64,
     query_embedding_max_inflight: usize,
@@ -1645,6 +1650,7 @@ pub const ResourceManager = struct {
             .disk_safety_floor_divisor = options.disk_safety_floor_divisor,
             .disk_safety_floor_max_bytes = options.disk_safety_floor_max_bytes,
             .dense_retained_files = DenseFileBudget.init(options.dense_retained_file_bytes),
+            .statement_retained_file_limit_bytes = options.statement_retained_file_limit_bytes,
             .query_embedding_cache_budget = cache_budget.CacheBudget.init(options.query_embedding_cache_bytes),
             .query_embedding_cache_ttl_ns = options.query_embedding_cache_ttl_ns,
             .query_embedding_max_inflight = @max(@as(usize, 1), options.query_embedding_max_inflight),
@@ -4091,13 +4097,26 @@ pub const ResourceManager = struct {
         }
     }
 
+    /// Retirement and final release can run under backend locks. A separate
+    /// disk counter avoids re-entering the manager or invoking reclaimers.
+    pub fn chargeRetiredFile(self: *ResourceManager, bytes: u64) void {
+        _ = self.statement_retained_file_bytes.fetchAdd(bytes, .release);
+    }
+
+    pub fn dischargeRetiredFile(self: *ResourceManager, bytes: u64) void {
+        const prior = self.statement_retained_file_bytes.fetchSub(bytes, .release);
+        std.debug.assert(prior >= bytes);
+    }
+
     /// Check the aggregate and the resources pinned by a single published
     /// search statement under one observation of the resource ledger.
     pub fn statementRetentionPressureIsHard(self: *ResourceManager) bool {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         if (pressureFor(self.memory.budget, self.memory.used_bytes) == .hard) return true;
-        inline for (.{ .full_text_segment_residency, .full_text_statement_visibility, .lite_docstore_snapshot_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
+        if (self.statement_retained_file_limit_bytes != 0 and
+            self.statement_retained_file_bytes.load(.acquire) > self.statement_retained_file_limit_bytes) return true;
+        inline for (.{ .full_text_segment_residency, .full_text_statement_visibility, .lite_docstore_snapshot_cache, .lite_native_page_cache, .lsm_wal_retention, .lsm_compaction_work }) |slice| {
             if (self.slicePressureLocked(slice) == .hard) return true;
         }
         return false;

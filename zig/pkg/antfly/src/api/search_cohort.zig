@@ -1247,6 +1247,7 @@ const Fixture = struct {
     windows: ?[2]visibility_clock.Window = null,
     next_idle: ?visibility_clock.Window = null,
     displaced: usize = 0,
+    busy_pin: bool = false,
     signal: std.atomic.Value(bool) = .init(false),
     alignment: enum { none, recover, overtake, replace, cancel, lost } = .none,
     fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
@@ -1326,6 +1327,10 @@ const Fixture = struct {
             try std.testing.expectEqual(ptr, fence.ptr);
             const reacquiring = state.validated >= state.width;
             try std.testing.expectEqual(@as(usize, if (reacquiring or state.independent) 1 else state.width), state.held);
+            if (state.busy_pin and state.pinned == 1 and state.displaced == 0) {
+                state.displaced += 1;
+                return error.Backpressured;
+            }
             const revision = owner.initial orelse owner.id * 123;
             var proof: Proof = .{ .table_id = 7, .group_id = owner.id, .topology_epoch = 8, .schema_version = 9, .read_revision = revision, .target_revision = revision, .identity_generation = owner.id };
             proof.publication = @splat(@intCast(owner.id));
@@ -1405,6 +1410,33 @@ const Fixture = struct {
         try std.testing.expectError(error.CatalogGenerationChanged, cohort.reader(999));
     }
 };
+
+test "retained read client search cohort releases a busy pin fence before readmission" {
+    const T = visibility_clock.Time;
+    var state = Fixture{ .independent = true, .busy_pin = true, .windows = .{
+        visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+        visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42),
+    } };
+    var first = Fixture.Owner{ .state = &state, .id = 10 };
+    var second = Fixture.Owner{ .state = &state, .id = 4 };
+    const parts = [_]Participant(Fixture.Pin){ first.participant("", "m"), second.participant("m", null) };
+    var opts = Fixture.options;
+    opts.required_lineage = @splat(1);
+    opts.replay_budget = .init(null);
+    var turn: CaptureQueue.Turn = .{};
+    opts.capture_turn = &turn;
+    {
+        var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+        defer cohort.deinit();
+        try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+        try std.testing.expectEqual(2, state.pinned);
+        try std.testing.expectEqual(0, state.held);
+    }
+    try std.testing.expectEqual(1, turn.window_retries);
+    try std.testing.expectEqual(3, state.admitted);
+    try std.testing.expectEqual(2, state.validated);
+    try std.testing.expectEqual(0, state.pinned);
+}
 
 test "retained read client search cohort keeps a hot pin while an idle range closes" {
     const T = visibility_clock.Time;

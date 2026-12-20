@@ -5203,6 +5203,21 @@ fn topologyActivationAdmission(service: anytype, bytes: []const u8, readiness: T
         !std.meta.eql(activation.membership_fingerprint, readiness.protected_membership_fingerprint)) return error.TableTopologyProtocolUpgradeRequired;
     return .{ .readiness = readiness, .source_mutation = false };
 }
+// Only the recovery tail of an already admitted split may rely on the
+// durable V5 decoder floor. Mixed batches and new work still probe peers.
+fn resumesStatementSplit(commands: []const metadata_storage.TransitionCommand) bool {
+    if (commands.len != 1) return false;
+    return switch (commands[0]) {
+        .publish_statement_split => true,
+        .advance_statement_split => |step| switch (step.record.phase) {
+            .rolling_back => step.previous == .cutover_pending,
+            .rolled_back => step.previous == .rolling_back,
+            else => false,
+        },
+        else => false,
+    };
+}
+
 fn prepareCoordinatedDecoderAdmission(service: anytype, commands: []const metadata_storage.TransitionCommand) !CoordinatedDecoderAdmission {
     return prepareCoordinatedDecoderAdmissionWithContext(service, commands, .{});
 }
@@ -5303,7 +5318,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         try service.cachedCoordinatedDecoderReadiness(required_version);
     const readiness = if (decoders.required()) blk: {
         if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
-        const fresh = try service.probeTopologyDecoders(request, @max(1, required_version), false, false, decoders, commands.len == 1 and commands[0] == .publish_statement_split);
+        const fresh = try service.probeTopologyDecoders(request, @max(1, required_version), false, false, decoders, resumesStatementSplit(commands));
         if (numeric) |prior| if (!tableTopologyReadinessEqual(prior, fresh)) return error.TableTopologyProtocolUpgradeRequired;
         break :blk fresh;
     } else numeric.?;
@@ -11425,6 +11440,16 @@ pub const MetadataHttpService = struct {
         return try self.localSessionLeadershipTerm(request) orelse error.NotLeader;
     }
 
+    // Match the voting membership required by statementPlacementKey at
+    // publication. A departing replica may still be marked serving after
+    // it has left the voter set. Its receipt cannot complete recovery.
+    fn statementVoter(member: raft_reconciler.PlacementIntent, group: u64) bool {
+        const node = member.record.local_node_id;
+        return member.record.group_id == group and member.serving_state == .serving and
+            std.mem.indexOfScalar(u64, member.peer_node_ids, node) != null and
+            std.mem.indexOfScalar(u64, member.learner_node_ids, node) == null;
+    }
+
     pub fn installationStore(stores: anytype, range: TimelineActivation.Range) !@TypeOf(stores[0]) {
         const owner = range.placement;
         var selected: ?@TypeOf(stores[0]) = null;
@@ -11566,9 +11591,7 @@ pub const MetadataHttpService = struct {
         for (ranges, 0..) |route, ordinal| {
             var failure: anyerror = error.InvalidTimelineOwner;
             for (placements) |member| {
-                if (member.record.group_id != route.group or member.serving_state != .serving or
-                    std.mem.indexOfScalar(u64, member.learner_node_ids, member.record.local_node_id) != null or
-                    std.mem.indexOfScalar(u64, member.peer_node_ids, member.record.local_node_id) == null) continue;
+                if (!statementVoter(member, route.group)) continue;
                 const candidate = for (stores) |item| {
                     if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live and
                         (item.api_url.len != 0 or (parents != null and item.node_id == parents.?.node))) break item;
@@ -11679,8 +11702,7 @@ pub const MetadataHttpService = struct {
             // and enrollment again under one metadata transaction.
             var failure: anyerror = error.InvalidTimelineOwner;
             for (placements) |member| {
-                if (member.record.group_id != range.group or member.serving_state != .serving or
-                    std.mem.indexOfScalar(u64, member.learner_node_ids, member.record.local_node_id) != null) continue;
+                if (!statementVoter(member, range.group)) continue;
                 const candidate = for (stores) |item| {
                     if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live) break item;
                 } else continue;
@@ -11712,9 +11734,15 @@ pub const MetadataHttpService = struct {
         try self.publishStatementSplit(term, .{ .table = table, .decision = id, .owners = responses }, request);
     }
 
+    pub const ActivationCursor = struct {
+        pending: u64 = 0,
+        scan: metadata_storage.RaftApplyStore.ActivationScan = .{},
+    };
+
     /// The scan is a hint. Re-read the plan under current authority before
     /// proposing anything, including on a metadata-only replacement node.
-    pub fn resumePreparedStatement(self: *MetadataHttpService, after: *u64, installer: StatementInstaller) !void {
+    pub fn resumePreparedStatement(self: *MetadataHttpService, cursor: *ActivationCursor, installer: StatementInstaller) !void {
+        const after = &cursor.pending;
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         const request = api_operation.RequestContext{ .deadline_ns = deadline };
         _ = self.statementLeaderTerm(request) catch |err| switch (err) {
@@ -11723,10 +11751,19 @@ pub const MetadataHttpService = struct {
         };
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const table = try store.nextPendingStatement(self.metadata_group_id, after, .{ .deadline_ns = deadline }) orelse {
-            // Exercise the real maintenance driver only in an explicitly
-            // selected isolated cluster. Existing work always takes priority.
-            const name = if (@hasDecl(@import("root"), "statement_qualification_table")) @import("root").statement_qualification_table else "";
-            if (comptime name.len != 0) try self.startQualifiedStatement(name, installer, deadline);
+            // A full page of activation receipts is not end of scan.
+            // Resume before starting new migrations on the next turn.
+            if (after.* != 0) return;
+            const runtime = @import("root");
+            const name = if (@hasDecl(runtime, "statement_qualification_table")) runtime.statement_qualification_table else "";
+            const migrate = @hasDecl(runtime, "statement_migrate") and runtime.statement_migrate;
+            if (comptime migrate or std.mem.endsWith(u8, name, "*")) {
+                var scratch = std.heap.ArenaAllocator.init(self.alloc);
+                defer scratch.deinit();
+                const prefix: ?[]const u8 = if (comptime migrate) null else name[0 .. name.len - 1];
+                const candidate = try store.nextActivationCandidate(scratch.allocator(), self.metadata_group_id, prefix, &cursor.scan, .{ .deadline_ns = deadline }) orelse return;
+                try self.startStatementMigration(candidate.target, candidate.id, installer, deadline);
+            } else if (comptime name.len != 0) try self.startStatementMigration(.{ .table = name }, null, installer, deadline);
             return;
         };
         // Bound scanning independently of delivery. Restarting at range zero
@@ -11741,21 +11778,33 @@ pub const MetadataHttpService = struct {
         try self.runStatementActivation(table, null, installer, .{ .deadline_ns = deadline +| allowance });
     }
 
-    fn startQualifiedStatement(self: *MetadataHttpService, logical_name: []const u8, installer: StatementInstaller, deadline: u64) !void {
+    fn startStatementMigration(self: *MetadataHttpService, target: @import("antfly_local_sources").system_catalog_domain.Target, expected_id: ?u64, installer: StatementInstaller, deadline: u64) !void {
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const group = self.metadata_group_id;
-        // A public name is bound to a random physical storage name. Resolve
-        // only the requested default-namespace binding, never a prefix scan.
-        const target = try @import("antfly_local_sources").system_catalog_domain.Target.parse(logical_name);
         const binding = try store.resolveSystemCatalogTable(scratch.allocator(), group, target) orelse return;
+        if (expected_id) |id| if (binding.table_id != id) return;
         if (binding.statement_timeline != null) return;
         const name = binding.name;
         const view = try store.captureCatalogTableDefinition(scratch.allocator(), group, name, deadline);
         if (view.tables.len != 1 or view.ranges.len == 0 or view.ranges.len > 4096) return;
         const record = view.tables[0];
         if (record.table_id != binding.table_id or record.statement_timeline != null or !std.mem.eql(u8, record.name, name)) return;
+        // Never prepare a partial restore or an in-flight storage/schema
+        // migration. The durable prepare CAS rechecks the full definition,
+        // transition generation, active locks and SQL participants.
+        if (record.storage.engine != .local or record.storage_migration != null or
+            record.sql_persistence != null or record.sql_materialized_view_id != null or
+            record.read_schema_json.len != 0 or record.relational_retirement_json.len != 0 or
+            record.restore_backup_id.len != 0 or record.restore_location.len != 0) return;
+        for (view.ranges) |range| {
+            if (range.restore_backup_id.len != 0 or range.restore_artifact_backup_id.len != 0 or
+                range.restore_location.len != 0 or range.restore_snapshot_path.len != 0 or
+                range.restore_connection.len != 0 or range.restore_artifact_sha256.len != 0 or
+                range.restore_artifact_size_bytes != 0 or range.restore_native_manifest_size_bytes != 0 or
+                range.restore_native_manifest_sha256.len != 0) return;
+        }
         const fence = try store.getTableTransitionFence(group, record.table_id);
         if (fence.active_count != 0) return;
         const incarnation = (try store.statementProtocol(group, .{ .deadline_ns = deadline })).incarnation orelse return error.MissingMetadataIncarnation;
@@ -11845,9 +11894,7 @@ pub const MetadataHttpService = struct {
             var client = @import("../api/http_client.zig").ApiHttpClient.init(scratch.allocator(), svc.raft.host.http_host.request_executor);
             _ = client.withInternalServiceAuth(svc.internal_service_secret, svc.internal_service_issuer);
             for (placements) |member| {
-                if (member.record.group_id != group_id or member.serving_state != .serving or
-                    std.mem.indexOfScalar(u64, member.peer_node_ids, member.record.local_node_id) == null or
-                    std.mem.indexOfScalar(u64, member.learner_node_ids, member.record.local_node_id) != null) continue;
+                if (!statementVoter(member, group_id)) continue;
                 const candidate = for (stores) |item| {
                     if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live) break item;
                 } else continue;
@@ -11919,22 +11966,21 @@ pub const MetadataHttpService = struct {
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             const incarnation = (try store.statementProtocol(group, budget)).incarnation orelse return error.MissingMetadataIncarnation;
             if (!std.meta.eql(expected, incarnation)) return error.InvalidTableTransitionFence;
-            const records = try store.listRanges(a, group);
-            defer store.freeRanges(a, records);
-            var selected: std.ArrayList(metadata_table_manager.RangeRecord) = .empty;
-            for (records) |record| {
-                if (record.table_id != table_id) continue;
-                if (selected.items.len == 4096) return error.InvalidTableTransitionFence;
-                try selected.append(a, record);
-            }
+            // Resolve only the expected physical table. A restored table
+            // can reuse a name, never the old identity or activation plan.
+            const view = try store.captureCatalogTableProjection(a, group, name, self.request.deadline_ns);
+            if (view.tables.len != 1 or view.tables[0].table_id != table_id or
+                view.ranges.len == 0 or view.ranges.len > 4096) return error.InvalidTableTransitionFence;
+            try self.checkpoint();
+            const selected = try a.dupe(metadata_table_manager.RangeRecord, view.ranges);
             const Order = struct {
                 fn less(_: void, left: metadata_table_manager.RangeRecord, right: metadata_table_manager.RangeRecord) bool {
                     return std.mem.lessThan(u8, left.start_key, right.start_key);
                 }
             };
-            std.mem.sort(metadata_table_manager.RangeRecord, selected.items, {}, Order.less);
-            const ids = try a.alloc(u64, selected.items.len);
-            for (ids, selected.items) |*id, record| id.* = record.group_id;
+            std.mem.sort(metadata_table_manager.RangeRecord, selected, {}, Order.less);
+            const ids = try a.alloc(u64, selected.len);
+            for (ids, selected) |*id, record| id.* = record.group_id;
             const routes = try a.alloc(@import("storage/statement_frontier.zig").Base.Range, ids.len);
             // The projection validates the complete sorted cover, membership
             // and transition fence in a single storage read transaction.
@@ -12112,6 +12158,7 @@ pub const MetadataHttpService = struct {
         } };
         const encoded = try freeze.encode(a);
         try driver.checkpoint();
+        _ = try self.statementSplitReadiness(term, prior, driver.request, false);
         var pending = row;
         pending.phase = .cutover_pending;
         try self.advanceStatementSplit(term, .{ .activation = activation, .generation = captured.generation, .previous = .replay_deltas, .record = pending, .freeze = encoded }, context);
@@ -12296,6 +12343,28 @@ pub const MetadataHttpService = struct {
         if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
     }
 
+    // A freeze already needs recovery if its metadata leader dies. Persist
+    // the exact protected roster before any owner may seal. Thereafter a
+    // survivor can finish or roll back under the same durable decoder floor.
+    fn statementSplitReadiness(self: *MetadataHttpService, term: u64, prior: TimelineActivation.Intent, request: api_operation.RequestContext, recovering: bool) !TableTopologyProtocolReadiness {
+        const store = self.projectedStore() orelse return error.MissingMetadataStore;
+        const group = self.metadata_group_id;
+        var admission = try self.probeTopologyDecoders(request, metadata_topology_protocol.durable_activation_version, false, true, .{ .timeline = true, .split = true }, recovering);
+        if (admission.term != term) return error.NotLeader;
+        const durable = try store.topologyActivation(group) orelse return error.TableTopologyProtocolUpgradeRequired;
+        if (!durable.satisfies(.{
+            .version = admission.required_version,
+            .incarnation = prior.incarnation,
+            .member_count = admission.protected_member_count,
+            .membership_fingerprint = admission.protected_membership_fingerprint,
+            .statement_split_v5 = true,
+        })) return error.TableTopologyProtocolUpgradeRequired;
+        // Activation can itself raise the numeric schema floor.
+        // Carry the version actually committed for this exact roster.
+        admission.required_version = durable.version;
+        return admission;
+    }
+
     /// The controller passes the term under which it gathered the sealed
     /// cover. A stale proposal can commit as a no-op, so the applied index
     /// alone must never authorize a successor installation.
@@ -12321,21 +12390,7 @@ pub const MetadataHttpService = struct {
             const expected = try decision.freezeRequest().encode(self.alloc);
             defer self.alloc.free(expected);
             if (!std.mem.eql(u8, frozen, expected)) return error.InvalidTableTransitionFence;
-            // Do not enter the irreversible phase until a replacement
-            // leader can independently recover the exact decoder roster.
-            var admission = try self.probeTopologyDecoders(request, metadata_topology_protocol.durable_activation_version, false, true, .{ .timeline = true, .split = true }, false);
-            if (admission.term != term) return error.NotLeader;
-            const durable = try store.topologyActivation(group) orelse return error.TableTopologyProtocolUpgradeRequired;
-            if (!durable.satisfies(.{
-                .version = admission.required_version,
-                .incarnation = decision.prior.incarnation,
-                .member_count = admission.protected_member_count,
-                .membership_fingerprint = admission.protected_membership_fingerprint,
-                .statement_split_v5 = true,
-            })) return error.TableTopologyProtocolUpgradeRequired;
-            // Activation can itself raise the numeric schema floor.
-            // Carry the version actually committed for this exact roster.
-            admission.required_version = durable.version;
+            const admission = try self.statementSplitReadiness(term, decision.prior, request, true);
             const receipt = try self.proposeTransitionCommandWithReceiptInContext(.{ .decide_statement_split = encoded }, term, .{ .readiness = admission, .source_mutation = false }, null, request, true, null);
             try self.waitForTransitionAppliedWithContext(receipt, request);
             const committed = try store.decidedStatementSplit(self.alloc, group, decision.prior.table, budget) orelse return error.InvalidTableTransitionFence;
@@ -14603,9 +14658,8 @@ pub const MetadataHttpService = struct {
                 zig017_return_error = zig017_err;
                 return zig017_err;
             })) |activation| {
-                // Only an already decided publication can use the durable
-                // proof without a fresh probe. New work must verify live
-                // support even after a same-ID restart.
+                // A frozen split can finish or retire on a surviving
+                // majority. New work still verifies live decoder support.
                 if ((!named or (completing_split and split_only)) and activation.satisfies(required_activation)) return expected_readiness;
             }
         }
@@ -23784,6 +23838,49 @@ test "relation reconciliation worker HTTP capability observation does not append
     try checkMetadataPublication(false);
 }
 
+test "statement recovery cursor owns its catalog binding across the projection wire" {
+    const a = std.testing.allocator;
+    const wire = @import("storage/raft_apply_contract.zig");
+    var cursor: wire.ActivationScan = .{};
+    try std.testing.expectError(error.InvalidCatalogName, cursor.candidate());
+    try cursor.database.set(.{ .kind = .database, .id = 10, .name = "tenant" });
+    try cursor.namespace.set(.{ .kind = .namespace, .id = 11, .parent_id = 10, .name = "private" });
+    try cursor.table.set(.{ .kind = .table, .id = 12, .parent_id = 11, .name = "events" });
+    cursor.advance_database = false;
+    cursor.advance_namespace = false;
+    const input = wire.CatalogProjectionRequest{ .statement_activation_page = .{ .prefix = null, .scan = cursor } };
+    const data = try std.json.Stringify.valueAlloc(a, input, .{});
+    defer a.free(data);
+    const decoded = try std.json.parseFromSlice(wire.CatalogProjectionRequest, a, data, .{});
+    defer decoded.deinit();
+    const page = decoded.value.statement_activation_page;
+    try std.testing.expect(page.prefix == null);
+    cursor = .{};
+    const candidate = try page.scan.candidate();
+    try std.testing.expectEqual(12, candidate.id);
+    try std.testing.expectEqualStrings("tenant", candidate.target.database);
+    try std.testing.expectEqualStrings("private", candidate.target.namespace);
+    try std.testing.expectEqualStrings("events", candidate.target.table);
+    var invalid = page.scan;
+    invalid.table.len = invalid.table.bytes.len + 1;
+    try std.testing.expectError(error.InvalidCatalogName, invalid.candidate());
+}
+
+test "statement recovery skips a departing serving replica before successor delivery" {
+    var member = raft_reconciler.PlacementIntent{
+        .record = .{ .group_id = 100, .replica_id = 1, .local_node_id = 1 },
+        .store_id = 1,
+        .peer_node_ids = &.{ 2, 3 },
+        .serving_state = .serving,
+    };
+    try std.testing.expect(!MetadataHttpService.statementVoter(member, 100));
+    member.peer_node_ids = &.{ 1, 2, 3 };
+    try std.testing.expect(MetadataHttpService.statementVoter(member, 100));
+    try std.testing.expect(!MetadataHttpService.statementVoter(member, 101));
+    member.learner_node_ids = &.{1};
+    try std.testing.expect(!MetadataHttpService.statementVoter(member, 100));
+}
+
 test "statement frontier legacy replay requires explicit commands and preserves the head across service rounds" {
     try checkMetadataPublication(true);
 }
@@ -23952,7 +24049,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         try std.testing.expectError(error.InvalidTableTransitionFence, svc.runStatementActivation(99, stale_request, transport, request));
         try std.testing.expectEqual(@as(usize, 0), receiver.attempts);
         try std.testing.expectError(error.Timeout, svc.runStatementActivation(99, expected, transport, request));
-        var after: u64 = 0;
+        var activation_cursor: MetadataHttpService.ActivationCursor = .{};
         var recovery = std.heap.ArenaAllocator.init(a);
         defer recovery.deinit();
         const migration_bytes = try store.getStatementPreparationWithBudget(recovery.allocator(), group, 99, .{}) orelse return error.MissingStatementPreparation;
@@ -23963,7 +24060,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
                 return error.UnexpectedSplitDelivery;
             }
         }.unexpected });
-        try svc.resumePreparedStatement(&after, transport);
+        try svc.resumePreparedStatement(&activation_cursor, transport);
         try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
         try svc.runStatementActivation(99, expected, transport, request);
         try std.testing.expectEqual(@as(usize, 2), receiver.attempts);
@@ -24060,6 +24157,15 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         const selected = try splitPlanCommand(&svc, step.record, 0, request);
         try std.testing.expect(selected == .advance_statement_split);
         try std.testing.expectEqualDeep(step, selected.advance_statement_split);
+        try std.testing.expect(!resumesStatementSplit(&.{selected}));
+        var rollback = selected;
+        rollback.advance_statement_split.previous = .cutover_pending;
+        rollback.advance_statement_split.record.phase = .rolling_back;
+        try std.testing.expect(resumesStatementSplit(&.{rollback}));
+        try std.testing.expect(!resumesStatementSplit(&.{ rollback, selected }));
+        rollback.advance_statement_split.previous = .rolling_back;
+        rollback.advance_statement_split.record.phase = .rolled_back;
+        try std.testing.expect(resumesStatementSplit(&.{rollback}));
         var wrong_name = step.record;
         wrong_name.table_contract.table_name = "other";
         try std.testing.expectError(error.InvalidTableTransitionFence, splitPlanCommand(&svc, wrong_name, 0, request));
@@ -24164,7 +24270,7 @@ fn checkMetadataPublication(comptime check_frontier: bool) !void {
         };
         var parent = Parent{ .service = &svc, .term = decision_term, .expected = retirement_digest, .ack = retired };
         const parents = MetadataHttpService.ParentInstaller{ .ptr = &parent, .node = 1, .deliver = Parent.deliver };
-        after = 0;
+        var after: u64 = 0;
         try std.testing.expectError(error.Timeout, svc.resumeStatementParents(&after, parents, transport));
         try std.testing.expect(svc.early_parent == null);
         try std.testing.expect(!(try svc.decisionAdmission(admission, .{})).stable);

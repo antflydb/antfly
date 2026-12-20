@@ -80,8 +80,14 @@ pub const Read = struct {
         temporal: *const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8,
         release: *const fn (*anyopaque) void,
         background: ?*const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8 = null,
+        bind_scope: ?*const fn (*anyopaque, types.SearchRequest) anyerror!void = null,
     };
     const Abi = callbacks.Boundary(VTable);
+
+    pub fn bindScope(self: Read, req: types.SearchRequest) !void {
+        const bind = self.vtable.bind_scope orelse return error.UnsupportedQueryRequest;
+        return Abi.call("bind_scope", self.boundary_dispatch, bind, .{ self.ptr, req });
+    }
 
     pub fn alignReserved(self: *Read) !bool {
         if (!self.reserved) return false;
@@ -135,6 +141,10 @@ pub const Read = struct {
                 if (comptime !@hasDecl(DB.RankedStatement, "alignReserved")) return null;
                 if (!try pin.alignReserved()) return null;
                 return pin.identity();
+            }
+            fn bind(raw: *anyopaque, req: types.SearchRequest) !void {
+                if (comptime !@hasDecl(DB.RankedStatement, "bindScope")) return error.UnsupportedQueryRequest;
+                try from(raw).pin.bindScope(req);
             }
             fn check(raw: *anyopaque) !void {
                 try from(raw).pin.validateCurrent();
@@ -192,7 +202,7 @@ pub const Read = struct {
         return .{
             .ptr = owner,
             .reserved = if (@hasDecl(DB.RankedStatement, "canAlign")) owner.pin.canAlign() else false,
-            .vtable = &.{ .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
+            .vtable = &.{ .bind_scope = Owner.bind, .align_reserved = Owner.advance, .validate = Owner.check, .field = Owner.field, .stats = Owner.stats, .search = Owner.rank, .temporal = Owner.temporal, .background = Owner.background, .release = Owner.release },
             .read_revision = owner.pin.revision(),
             .target_revision = target,
             .schema_version = schema,

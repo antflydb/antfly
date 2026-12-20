@@ -3412,7 +3412,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     const statement_worker_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
-        .filters = &.{ "statement frontier legacy replay", "metadata table topology protocol requires", "mixed metadata batches preserve every named decoder", "statement split decisions require both timeline", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
+        .filters = &.{ "statement recovery", "statement frontier legacy replay", "metadata table topology protocol requires", "mixed metadata batches preserve every named decoder", "statement split decisions require both timeline", "statement split reply binds the receiver", "restore staging authority HTTP rejects unscoped requests" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/statement_test_runner.zig"), .mode = .simple },
     });
     const statement_worker_run = addFilteredTestRunArtifact(b, statement_worker_tests);
@@ -3781,7 +3781,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("lite-allocator-test", "Qualify revision-4 ownership, retirement and independent page reuse").dependOn(&addFilteredTestRunArtifact(b, lite_allocator_tests).step);
     const lite_reclamation_tests = b.addTest(.{
         .root_module = lite_native_test_mod,
-        .filters = &.{ "lite reclamation", "lite group commit", "lite online vacuum" },
+        .filters = &.{ "lite reclamation", "lite raw value leases gate statement retention", "lite group commit", "lite online vacuum" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("lite-reclamation-test", "Qualify Lite owner reclamation, reader retention and storage pressure").dependOn(&addFilteredTestRunArtifact(b, lite_reclamation_tests).step);
@@ -8145,6 +8145,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .root_module = db_test_mod,
         .filters = &.{
             "storage.db snapshot admission",
+            "lsm physical usage pins active files across concurrent publication",
+            "published text query pins documents during concurrent replacement",
             "published text query pins multiple vector lists",
             "published text query pins standalone multiple vector lists",
             "db query capture per-index distances gate votes and grouped evidence before fusion",

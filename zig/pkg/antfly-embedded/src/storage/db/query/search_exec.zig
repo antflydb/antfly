@@ -1034,6 +1034,9 @@ fn composedComponents(buffer: []ComposedComponent, req: types.SearchRequest) []C
 }
 
 pub const ComposedSearchExecutor = struct {
+    /// Borrowed for this call, in request.list_filters order. Each entry
+    /// already includes the shared owner, visibility and predicate masks.
+    pinned_list_filters: []doc_set.ResolvedDocFilter = &.{},
     /// Statistics are keyed by list position. Two indexes may share a field
     /// name while assigning different frequencies to exactly the same term.
     text_list_stats: []const @FieldType(types.SearchRequest, "distributed_text_stats") = &.{},
@@ -1295,6 +1298,10 @@ pub fn searchComposed(
     executor: ComposedSearchExecutor,
 ) !types.SearchResult {
     resetLastSortRejectionDiagnostic();
+    if (executor.pinned_list_filters.len != 0 and
+        (executor.pinned_list_filters.len != req.list_filters.len or executor.search_components != null or
+            executor.resolve_structured_doc_filter != null or executor.resolve_structured_text_doc_filter != null))
+        return error.UnsupportedQueryRequest;
     if (executor.text_list_stats.len != 0 and
         (executor.text_list_stats.len != req.full_text_queries.len or executor.search_components != null))
         return error.UnsupportedQueryRequest;
@@ -1346,6 +1353,7 @@ pub fn searchComposed(
     // require those component-local bodies.
     const defer_component_bodies = composedDefersComponentBodies(req);
     var shared_req = req;
+    if (executor.pinned_list_filters.len != 0) shared_req.list_filters = &.{};
     const capture = req.captured_relations.len > 0 and !req.fusion_union;
     const capture_window = capture and req.relationAggregationsNeedWindow();
     if (capture) {
@@ -2031,8 +2039,10 @@ const ListFilterSet = struct {
     }
 
     fn request(self: *ListFilterSet, executor: anytype, base: types.SearchRequest, list: []const u8) !types.SearchRequest {
-        const own = for (self.original.list_filters) |entry| {
-            if (std.mem.eql(u8, entry.list, list)) break entry.filter_query_json;
+        const own = for (self.original.list_filters, 0..) |entry, i| {
+            if (!std.mem.eql(u8, entry.list, list)) continue;
+            if (executor.pinned_list_filters.len != 0) return withFilter(base, &executor.pinned_list_filters[i]);
+            break entry.filter_query_json;
         } else return base;
         for (self.resolved.items) |entry| if (std.mem.eql(u8, entry.list, list)) return withFilter(base, entry.filter);
         const resolve = executor.resolve_structured_doc_filter orelse return error.UnsupportedQueryRequest;
@@ -35661,6 +35671,46 @@ fn testPublishedText(comptime use_lite: bool) !void {
     var pool: PublishedText.Pool = .{ .io = std.testing.io, .budget = 16 << 20 };
     defer pool.drain();
     try pool.publish(0, 1, .{ .source = try (PinnedTextSource{ .snapshot = try text_entry.persistent.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc), .primary = try store.beginReadTxn(), .text_revision = 1, .primary_revision = 1 }, 1);
+    {
+        // Pressure can arrive after the producer pins the primary but before
+        // replay reveals the segment charge. A rejected build still owns its
+        // transaction and reservation until the producer abandons it.
+        const baseline = pool.used;
+        const readers = if (use_lite) (try backend.reclamationStatus()).retained_readers else backend.snapshotMaintenanceStats().active_readers;
+        var replay: PublishedText.Replay = .{ .pool = &pool };
+        defer replay.close();
+        replay.committed(1);
+        try replay.capture(&store);
+        const captured = if (use_lite) (try backend.reclamationStatus()).retained_readers else backend.snapshotMaintenanceStats().active_readers;
+        try std.testing.expectEqual(readers + 1, captured);
+        try std.testing.expectEqual(baseline + @sizeOf(PublishedText), pool.used);
+        {
+            var source = try (PinnedTextSource{ .snapshot = try text_entry.persistent.writer.acquireStatementSnapshot(), .name = "ft", .text_analysis = .{}, .runtime_schema = .{} }).share(alloc);
+            defer if (replay.pending != null) source.deinit();
+            defer pool.updatePressure(.{});
+            // The candidate shares the current segments but is charged separately.
+            // Leave enough for the reservation and one byte too little to resize.
+            const pressure = pool.budget - 2 * baseline + 1;
+            for ([_]PublishedText.Pool.Pressure{
+                .{ .pinned_pages = pressure },
+                .{ .obsolete_files = pressure },
+                .{ .compaction_blocked = true },
+            }) |sample| {
+                pool.updatePressure(sample);
+                try std.testing.expectError(error.RetentionBudgetExceeded, replay.completed(source, 1));
+                try std.testing.expectEqual(@as(usize, 1), pool.pending);
+                try std.testing.expectEqual(baseline + @sizeOf(PublishedText), pool.used);
+                var current = try PublishedText.Reader.open(&pool, .published, .none);
+                defer current.close();
+                try std.testing.expectEqualStrings("original", try current.txn.get("doc:a"));
+            }
+        }
+        replay.close();
+        try std.testing.expectEqual(@as(usize, 0), pool.pending);
+        try std.testing.expectEqual(baseline, pool.used);
+        const remaining = if (use_lite) (try backend.reclamationStatus()).retained_readers else backend.snapshotMaintenanceStats().active_readers;
+        try std.testing.expectEqual(readers, remaining);
+    }
     var harness = Harness{ .pool = &pool, .persistent = &text_entry.persistent, .store = &store };
     try std.testing.expectError(error.Timeout, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .at_least, .minimum_revision = 2, .execution_deadline_ns = platform_time.monotonicNs() + std.time.ns_per_ms }, .match_all, null, &harness));
     try std.testing.expectError(error.InvalidQueryRequest, PublishedText.query(&pool, alloc, .{ .index_name = "ft", .read_mode = .snapshot }, .match_all, null, &harness));

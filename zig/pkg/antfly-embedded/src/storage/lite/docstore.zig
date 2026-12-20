@@ -2098,7 +2098,9 @@ fn reclamationCountsRetiredInodesUntilPinnedReadersReleaseImpl(alloc: Allocator,
     // reservation (CreateOptions.use_redo_log's doc comment) -- that
     // reservation is already included in the measured total this budget
     // is anchored to.
-    var store = try Store.createWithOptions(alloc, path, .{ .no_sync = true, .io = std.testing.io, .use_redo_log = use_redo_log, .reclamation = .{ .enabled = false } });
+    var manager = resource_manager_mod.ResourceManager.init(.{ .statement_retained_file_limit_bytes = 1 });
+    defer manager.deinit(alloc);
+    var store = try Store.createWithOptions(alloc, path, .{ .resource_manager = &manager, .no_sync = true, .io = std.testing.io, .use_redo_log = use_redo_log, .reclamation = .{ .enabled = false } });
     defer store.close();
     var write = try store.beginWrite();
     try write.put("doc", "old");
@@ -2113,6 +2115,8 @@ fn reclamationCountsRetiredInodesUntilPinnedReadersReleaseImpl(alloc: Allocator,
     _ = try store.vacuum();
     var status = try store.reclamationStatus();
     try std.testing.expectEqual(before, status.retired_file_bytes);
+    try std.testing.expectEqual(before, manager.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expect(manager.statementRetentionPressureIsHard());
     try std.testing.expectEqual(@as(u64, 1), status.retired_generations);
     try std.testing.expectEqualStrings("old", try old.get("doc"));
     // The old inode consumes the aggregate budget even though the visible
@@ -2143,6 +2147,8 @@ fn reclamationCountsRetiredInodesUntilPinnedReadersReleaseImpl(alloc: Allocator,
     old_open = false;
     status = try store.reclamationStatus();
     try std.testing.expectEqual(@as(u64, 0), status.retired_file_bytes);
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
+    try std.testing.expect(!manager.statementRetentionPressureIsHard());
     try std.testing.expectEqual(@as(u64, 0), status.retired_generations);
     try std.testing.expectEqual(@as(u64, 1), status.retained_readers);
     write = try store.beginWrite();
@@ -4635,6 +4641,8 @@ pub const Store = struct {
             generation.next_retired = self.retired_generations;
             self.retired_generations = generation;
             self.retired_file_bytes +|= generation.retained_bytes;
+            // Charge the retired inode once, independent of reader count.
+            if (self.resource_manager) |manager| manager.chargeRetiredFile(generation.retained_bytes);
         }
     }
 
@@ -4683,9 +4691,10 @@ pub const Store = struct {
             var link = &self.retired_generations;
             while (link.* != generation) link = &link.*.?.next_retired;
             link.* = generation.next_retired;
-            self.retired_file_bytes -|= generation.retained_bytes;
             if (self.artifact_registry) |registry| registry.releaseReaderFence(generation.owner_generation);
             generation.file.close();
+            self.retired_file_bytes -|= generation.retained_bytes;
+            if (self.resource_manager) |manager| manager.dischargeRetiredFile(generation.retained_bytes);
             self.allocator.destroy(generation);
             self.admission_refresh_size = 0;
             self.read_mutex.unlock(io);
@@ -16562,6 +16571,49 @@ test "lite prepared admission expires idle cached sources but preserves active u
     try live.admitPreparedGenerationAssumeLocked(&staged.file, old_bytes);
     try std.testing.expect(!source.acquireUse());
     try std.testing.expectEqual(@as(u64, 0), live.totalRetiredFileBytes());
+}
+
+test "lite reclamation charges one retired inode through reader and artifact handoff" {
+    const a = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{ .statement_retained_file_limit_bytes = 1 });
+    defer manager.deinit(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "artifact-handoff.aflite");
+    defer a.free(path);
+    const next = try testPath(a, tmp, "artifact-replacement.aflite");
+    defer a.free(next);
+    const options: CreateOptions = .{ .resource_manager = &manager, .io = std.testing.io, .no_sync = true, .reclamation = .{ .enabled = false } };
+    var live = try Store.createWithOptions(a, path, options);
+    defer live.close();
+    live.maintenance_start_suppressed = true;
+    var staged = try Store.createWithOptions(a, next, options);
+    defer staged.close();
+    staged.maintenance_start_suppressed = true;
+    try live.file.putIndexCatalogRecord("run", "old");
+    try staged.file.putIndexCatalogRecord("run", "new");
+    const size = (try live.file.file.stat(std.testing.io)).size;
+    {
+        var first = try live.openArtifactSource("run");
+        defer first.close();
+        {
+            var second = try live.openArtifactSource("run");
+            defer second.close();
+            {
+                var read = try live.beginRead();
+                defer read.abort();
+                _ = try live.replaceWithPreparedGeneration(&staged);
+                try std.testing.expectEqual(size, manager.statement_retained_file_bytes.load(.acquire));
+            }
+            try std.testing.expectEqual(size, manager.statement_retained_file_bytes.load(.acquire));
+        }
+        try std.testing.expectEqual(size, manager.statement_retained_file_bytes.load(.acquire));
+        try std.testing.expect(manager.statementRetentionPressureIsHard());
+        var bytes: [3]u8 = undefined;
+        try first.readInto(0, &bytes);
+        try std.testing.expectEqualStrings("old", &bytes);
+    }
+    try std.testing.expectEqual(@as(u64, 0), manager.statement_retained_file_bytes.load(.acquire));
 }
 
 test "lite cached source teardown and retirement progress while publication is blocked" {

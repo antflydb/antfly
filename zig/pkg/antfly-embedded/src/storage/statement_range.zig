@@ -457,12 +457,24 @@ pub const MetadataReceipt = struct {
     };
 
     pub fn prepareAt(self: *MetadataReceipt, store: *@import("docstore.zig").DocStore, incoming: @import("db/types.zig").OrderedApplyReceipt, effect: Effect, binding: ?Binding) !?[]const @import("docstore.zig").KVPair {
-        const receipts = @import("db/apply_receipts.zig");
         var read = try store.beginProbeTxn();
         defer read.abort();
-        const prior = try receipts.readOrderedApplyReceiptTxn(&read);
+        return self.prepareTxn(&read, incoming, effect, binding, null);
+    }
+
+    pub fn prepareBackup(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, binding: Binding, lineage: Id) !?[]const @import("docstore.zig").KVPair {
+        return self.prepareTxn(txn, incoming, .metadata, binding, lineage);
+    }
+
+    fn prepareTxn(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, effect: Effect, binding: ?Binding, required_lineage: ?Id) !?[]const @import("docstore.zig").KVPair {
+        const receipts = @import("db/apply_receipts.zig");
+        const prior = try receipts.readOrderedApplyReceiptTxn(txn);
         const disposition = try receipts.orderedApplyDisposition(prior, incoming);
-        const current = try appliedHead(&read, prior, binding);
+        const current = try appliedHead(txn, prior, binding);
+        if (required_lineage) |lineage| {
+            const migrated = current orelse return error.MissingTimelineBaseline;
+            if (!std.meta.eql(migrated.entry.owner.lineage, lineage)) return error.IncompatibleTimeline;
+        }
         if (effect == .rows) {
             if (effect.rows.clock) |clock| {
                 const migrated = current orelse return error.MissingTimelineBaseline;
@@ -671,6 +683,47 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
     }
     try requireDrained(txn);
     return progress;
+}
+
+/// Detach a drained source history from an unpublished historical copy.
+/// Use the source identity here. The newly allocated root cannot own this
+/// head, and identity-preserving recovery must keep the entire image.
+pub fn stageHistoricalReset(txn: *@import("docstore.zig").DocStore.Txn, source: ?Binding) !bool {
+    const owner = try recoveryOwner(txn) orelse return false;
+    if (source) |binding| {
+        const domain = binding.domain() orelse return error.InvalidTimelineOwner;
+        if (!std.meta.eql(owner.incarnation, domain)) return error.InvalidTimelineOwner;
+    }
+    const progress = try drainedParent(txn, owner);
+    if (progress.seal != null) return error.TimelineSealed;
+
+    // Never mutate beneath the cursor or discard an unknown journal family.
+    // The drain above checked each outcome against its delivery journal.
+    var decisions: std.ArrayList(Id) = .empty;
+    defer decisions.deinit(txn.alloc);
+    var rejection = false;
+    {
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var next = try cursor.seekAtOrAfter(&prefix);
+        while (next) |row| : (next = try cursor.next()) {
+            if (!std.mem.startsWith(u8, row.key, &prefix)) break;
+            if (std.mem.eql(u8, row.key, &state_key)) continue;
+            if (std.mem.eql(u8, row.key, &rejection_key)) {
+                if (row.value.len != 16) return error.InvalidTimelineRecord;
+                rejection = true;
+                continue;
+            }
+            if (row.key.len != decision_prefix.len + 16 or !std.mem.startsWith(u8, row.key, &decision_prefix))
+                return error.InvalidTimelineRecord;
+            try decisions.append(txn.alloc, row.key[decision_prefix.len..][0..16].*);
+        }
+    }
+    for (decisions.items) |id| try txn.delete(&decisionKey(id));
+    if (rejection) try txn.delete(&rejection_key);
+    try txn.delete(&state_key);
+    try txn.delete(&keys.ordered_document_applied_entry_key);
+    return true;
 }
 
 /// A seal advances the applied cursor only. Existing readers and their

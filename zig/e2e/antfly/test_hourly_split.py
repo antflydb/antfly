@@ -109,6 +109,9 @@ class FreezeGate:
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.moved = threading.Event()
+        self.advanced = threading.Event()
+        self.copied_sequence = None
+        self.advanced_sequence = None
         self.successor = threading.Event()
         self.copied_by = None
         self.retired = set()
@@ -145,6 +148,14 @@ class FreezeGate:
         with self.lock:
             if body.get("copy") and group == self.source and "copy" in reply:
                 self.copied_by = index
+                self.copied_sequence = int(reply["copy"]["sequence"])
+            if (
+                body.get("parent") == "freeze"
+                and group == self.source
+                and "advanced" in reply
+            ):
+                self.advanced_sequence = int(reply["advanced"]["sequence"])
+                self.advanced.set()
             if body.get("parent") == "freeze" and "moved" in reply:
                 self.moved.set()
             if body.get("parent") == "restore_and_retire" and "retired" in reply:
@@ -219,16 +230,137 @@ def test_hourly_signed_split_rollback(rollback_cluster, owner_link_fault):
     run_split(rollback_cluster, "distributed", owner_link_fault)
 
 
-class DecisionGate:
-    """Hold SSD1 successor delivery on every route until a new leader retries."""
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the opt-in timeline qualification binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["split_advance"], indirect=True)
+@pytest.mark.parametrize("replace_leader", [False, True], ids=["same", "election"])
+def test_hourly_split_copy_overtaken(
+    rollback_cluster, owner_link_fault, replace_leader
+):
+    run_split(
+        rollback_cluster,
+        "distributed",
+        owner_link_fault,
+        advance=True,
+        replace_leader=replace_leader,
+    )
 
-    def __init__(self, fault, table):
+
+def replace_before_seal(cluster, gate, original, cover):
+    # The copy is durable but a late source write has overtaken it. Only
+    # the elected replacement may observe the signed cursor and abort.
+    leader = cluster.metadata_leader_id(timeout_s=30)
+    assert leader is not None
+    victim = cluster.metadata_procs[leader - 1]
+    assert victim.poll() is None
+    victim.kill()
+    victim.wait(timeout=10)
+    try:
+        successor = cluster.metadata_leader_id(timeout_s=60)
+        assert successor is not None and successor != leader
+        gate.blocked.clear()
+        assert gate.blocked.wait(60), split_errors(cluster)
+        assert not gate.advanced.is_set() and not gate.moved.is_set()
+        assert not gate.successor.is_set()
+        gate.release.set()
+
+        def retired():
+            assert not gate.successor.is_set() and not gate.moved.is_set()
+            return gate.advanced.is_set() and gate.receipts() == set(original)
+
+        assert wait_until(retired, timeout_s=90, interval_s=0.25), (
+            gate.receipts(),
+            split_errors(cluster),
+        )
+        current = cluster.metadata_leader_id(timeout_s=30)
+        assert current is not None and current != leader
+        snapshot = cluster.metadata_snapshot(current - 1, request_timeout_s=5)
+        assert cover(snapshot) == original
+    finally:
+        gate.release.set()
+        cluster.restart_crashed_node(metadata=True, index=leader - 1)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the opt-in timeline qualification binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["split_lost_successor"], indirect=True)
+def test_hourly_split_successor_reply_loss(rollback_cluster, owner_link_fault):
+    run_split(rollback_cluster, "distributed", lost_replies=owner_link_fault)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the opt-in timeline qualification binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["split_ack"], indirect=True)
+def test_hourly_split_completion_rediscovery(rollback_cluster, owner_link_fault):
+    run_split(rollback_cluster, "distributed", completion_fault=owner_link_fault)
+
+
+class CompletionGate:
+    """Reject the first roster retirement after successful certification."""
+
+    def __init__(self, fault):
+        self.lock = threading.Lock()
+        self.calls = []
+        self.begins = []
+        fault.block = self.block
+
+    def block(self, index, body):
+        path = body.get("_fault_path", "")
+        with self.lock:
+            if path.endswith("/txn-begin"):
+                self.begins.append((path, body["txn_id"], tuple(body["participants"])))
+            if not path.endswith("/txn-acknowledge-many"):
+                return False
+            roster = tuple(body["participants"])
+            self.calls.append((path, body["txn_id"], roster))
+            return len(self.calls) == 2 and len(roster) > 1
+
+    def verify(self):
+        with self.lock:
+            first, failed, repeated, *tail = self.calls
+            # BEGIN fans out once per participant. A second BEGIN on any
+            # group, even with the same transaction ID, is a write replay.
+            roster = failed[2]
+            groups = {member.rsplit(":", 1)[-1] for member in roster}
+            assert len(groups) == len(roster)
+            assert all(call[1:] == failed[1:] for call in self.begins)
+
+            def targets(calls):
+                return Counter(
+                    path.split("/groups/", 1)[1].split("/", 1)[0]
+                    for path, _, _ in calls
+                )
+
+            assert targets(self.begins) == Counter(groups)
+            assert targets([repeated, *tail]) == Counter(groups)
+            assert len(first[2]) == 1 and len(failed[2]) > 1
+            assert failed == repeated
+            assert len(tail) == len(failed[2]) - 1
+            assert tail[-1][0] == first[0]
+            assert all(call[1] == first[1] for call in self.calls)
+            assert all(call[2] == failed[2] for call in tail)
+
+
+class DecisionGate:
+    """Interrupt SSD1 delivery before installation or after owner apply."""
+
+    def __init__(self, fault, table, *, lose_first_reply=False):
         self.table = table
         self.lock = threading.Lock()
         self.blocked = threading.Event()
         self.release = threading.Event()
         self.digests = set()
         self.installed = set()
+        self.deliveries = Counter()
+        if lose_first_reply:
+            self.release.set()
+            fault.drop_reply = self.drop
         self.observe_original = fault.observe_response
         fault.observe_response = self.observe
         fault.block = self.block
@@ -255,24 +387,74 @@ class DecisionGate:
         if self.matches(body) and response.status_code == 200:
             if "successor" in response.json():
                 with self.lock:
-                    self.installed.add(int(body["group"]))
+                    group = int(body["group"])
+                    self.installed.add(group)
+                    self.deliveries[group] += 1
+                    # The proxy passes the same request-local dictionary to
+                    # drop_reply after observe_response. Wire bytes are intact.
+                    body["_drop_successor"] = self.deliveries[group] == 1
+
+    def drop(self, index, body):
+        return body.get("_drop_successor", False)
+
+    def verify(self, groups):
+        with self.lock:
+            (decision,) = self.digests
+            assert len(decision) == 32 and any(decision)
+            assert self.installed == groups, self.deliveries
+            assert min(self.deliveries.values()) >= 2, self.deliveries
 
     def state(self):
         with self.lock:
             return self.digests.copy(), self.installed.copy()
 
 
-def interrupt_decision(cluster, gate, original, cover):
-    # resumeStatementSplit only sends successor=true after a linearizable
-    # read of the committed decision. Its digest is Publication.identity(SSD1).
-    assert gate.blocked.wait(180), split_errors(cluster)
-    digests, installed = gate.state()
-    assert not installed
-    (decision,) = digests
-    assert len(decision) == 32 and any(decision)
+class ElectionFreezeGate(FreezeGate):
+    """Hold the source seal while tracking the persisted freeze across terms."""
+
+    def __init__(self, fault, table, source):
+        self.decision = DecisionGate(fault, table)
+        self.digests = set()
+        super().__init__(fault, table, source)
+
+    def block(self, index, body):
+        if self.decision.matches(body):
+            return self.decision.block(index, body)
+        if (
+            self.matches(body)
+            and body.get("parent") == "freeze"
+            and int(body["group"]) == self.source
+        ):
+            with self.lock:
+                self.digests.add(bytes(body["digest"]))
+        return super().block(index, body)
+
+    def check_pending(self, snapshot, original, cover):
+        assert cover(snapshot) == original
+        assert any(
+            int(row["source_group_id"]) == self.source
+            and row["phase"] == "cutover_pending"
+            for row in snapshot["split_transitions"]
+        ), snapshot["split_transitions"]
+        assert self.copied_sequence is not None
+        assert not self.advanced.is_set() and not self.moved.is_set()
+        assert not self.receipts()
+        assert self.decision.state() == (set(), set())
+        with self.lock:
+            (freeze,) = self.digests
+            assert len(freeze) == 32 and any(freeze)
+
+
+def interrupt_decision(cluster, gate, original, cover, *, freeze=None):
+    blocked = freeze or gate
+    assert blocked.blocked.wait(180), split_errors(cluster)
+    initial = gate.state()
 
     leader = cluster.metadata_leader_id(timeout_s=30)
     assert leader is not None
+    if freeze:
+        snapshot = cluster.metadata_snapshot(leader - 1, request_timeout_s=5)
+        freeze.check_pending(snapshot, original, cover)
     victim = cluster.metadata_procs[leader - 1]
     assert victim.poll() is None
     victim.kill()
@@ -282,14 +464,30 @@ def interrupt_decision(cluster, gate, original, cover):
         assert successor is not None and successor != leader
         # A new attempt must occur after the election while delivery is
         # still blocked. A completed split before the crash cannot pass.
-        gate.blocked.clear()
-        assert gate.blocked.wait(60), split_errors(cluster)
-        assert gate.state() == ({decision}, set())
+        blocked.blocked.clear()
+        assert blocked.blocked.wait(60), split_errors(cluster)
+        assert gate.state() == initial
         response = cluster.metadata_snapshot_response(
             successor - 1, request_timeout_s=5
         )
         response.raise_for_status()
         assert cover(response.json()) == original
+        if freeze:
+            # No intervening write. The elected leader must seal the same
+            # copy and commit SSD1 while successor delivery is still held.
+            freeze.check_pending(response.json(), original, cover)
+            freeze.release.set()
+            assert gate.blocked.wait(180), split_errors(cluster)
+            assert not freeze.advanced.is_set() and not freeze.moved.is_set()
+            assert not freeze.receipts()
+            snapshot = cluster.metadata_snapshot(successor - 1, request_timeout_s=5)
+            assert cover(snapshot) == original
+        # resumeStatementSplit only sends successor=true after a linearizable
+        # read of the committed decision. Its digest is Publication.identity(SSD1).
+        digests, installed = gate.state()
+        assert not installed
+        (decision,) = digests
+        assert len(decision) == 32 and any(decision)
         gate.release.set()
 
         def published():
@@ -308,6 +506,7 @@ def interrupt_decision(cluster, gate, original, cover):
             response.raise_for_status()
             groups = set(cover(response.json()))
             if groups == set(original):
+                assert cover(response.json()) == original
                 return False
             assert set(original) < groups and len(groups) == len(original) + 1
             assert gate.state() == ({decision}, groups)
@@ -318,6 +517,8 @@ def interrupt_decision(cluster, gate, original, cover):
             split_errors(cluster),
         )
     finally:
+        if freeze:
+            freeze.release.set()
         gate.release.set()
         cluster.restart_crashed_node(metadata=True, index=leader - 1)
 
@@ -329,6 +530,15 @@ def interrupt_decision(cluster, gate, original, cover):
 @pytest.mark.parametrize("owner_link_fault", ["split_decision"], indirect=True)
 def test_hourly_split_metadata_decision_recovery(rollback_cluster, owner_link_fault):
     run_split(rollback_cluster, "distributed", decision_fault=owner_link_fault)
+
+
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_HOURLY_TIMELINE_TABLE"),
+    reason="requires the opt-in timeline qualification binary",
+)
+@pytest.mark.parametrize("owner_link_fault", ["split_freeze_election"], indirect=True)
+def test_hourly_split_metadata_freeze_recovery(rollback_cluster, owner_link_fault):
+    run_split(rollback_cluster, "distributed", freeze_fault=owner_link_fault)
 
 
 @pytest.fixture
@@ -473,7 +683,19 @@ class DebtGate(FreezeGate):
         ), (self.terminals(), split_errors(self.cluster))
 
 
-def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None):
+def run_split(
+    cluster,
+    seed,
+    fault=None,
+    *,
+    advance=False,
+    replace_leader=False,
+    decision_fault=None,
+    freeze_fault=None,
+    debt_fault=None,
+    lost_replies=None,
+    completion_fault=None,
+):
     name = os.environ["ANTFLY_HOURLY_TIMELINE_TABLE"]
     assert re.fullmatch(r"hourly_[a-z0-9_]+", name)
     assert cluster.host == "127.0.0.1"
@@ -583,8 +805,17 @@ def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None
                 key: {"at": hours[2 * tag], "other": hours[2 * tag + 1]}
                 for key in batch_keys
             }
+            endpoint = urls[tag % 3]
+            completion = None
+            if completion_fault and tag == 3:
+                # Every participant must be observed on the wire. The
+                # metadata frontend cannot short-circuit a local owner.
+                endpoint = (
+                    cluster.metadata_leader_public_url(timeout_s=30) + f"/tables/{name}"
+                )
+                completion = CompletionGate(completion_fault)
             response = s.post(
-                urls[tag % 3] + "/batch",
+                endpoint + "/batch",
                 json={"inserts": docs, "sync_level": "full_index"},
                 timeout=60,
             )
@@ -597,8 +828,10 @@ def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None
                 batch_keys
             ), body
             assert not body.get("failure") and not body.get("failed"), body
+            if completion:
+                completion.verify()
 
-        def verify(tag, groups):
+        def verify(tag, groups, *, unchanged=0):
             # Check the indexed histogram alone, then the matching odd
             # hour from primary rows in a compound statement.
             for offset, compound in enumerate((False, True), start=1):
@@ -629,7 +862,10 @@ def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None
                 )
                 for key in aggs:
                     buckets = row["aggregations"][key]["buckets"]
-                    expected = {hours[2 * tag + int(key == "x")]: len(keys)}
+                    shift = int(key == "x")
+                    expected = {hours[2 * tag + shift]: len(keys) - unchanged}
+                    if unchanged:
+                        expected[hours[shift]] = unchanged
                     assert not list(histogram_errors(key, buckets, expected)), (
                         tag,
                         key,
@@ -673,6 +909,10 @@ def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None
         original = cover(snapshot)
         if fault:
             gate = FreezeGate(fault, table_id, source)
+        if freeze_fault:
+            freeze = ElectionFreezeGate(freeze_fault, table_id, source)
+        if lost_replies:
+            reply_gate = DecisionGate(lost_replies, table_id, lose_first_reply=True)
         if decision_fault:
             decision_gate = DecisionGate(decision_fault, table_id)
         if debt_fault:
@@ -690,7 +930,36 @@ def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None
         )
         print("split requested", flush=True)
         if fault:
-            interrupt_freeze(cluster, gate, before)
+            if advance:
+                # Keep the parent writable after the copy has been attested.
+                # A multi-shard BEGIN would hit the topology fence instead.
+                changed = (boundary, "doc:025", "doc:047")
+                try:
+                    assert gate.blocked.wait(180), split_errors(cluster)
+                    assert gate.copied_by in (0, 1, 2)
+                    baseline = gate.copied_sequence
+                    assert baseline is not None
+                    assert not gate.advanced.is_set() and not gate.moved.is_set()
+                    write(1, changed)
+                    assert not gate.successor.is_set()
+                    if replace_leader:
+                        replace_before_seal(cluster, gate, original, cover)
+                finally:
+                    gate.release.set()
+
+                def observed_advance():
+                    assert not gate.moved.is_set(), "owner changed before cursor proof"
+                    assert not gate.successor.is_set(), "published an overtaken copy"
+                    return gate.advanced.is_set()
+
+                assert wait_until(observed_advance, timeout_s=60, interval_s=0.2), (
+                    baseline,
+                    gate.receipts(),
+                    split_errors(cluster),
+                )
+                assert gate.advanced_sequence > baseline
+            else:
+                interrupt_freeze(cluster, gate, before)
 
             def recovered():
                 assert not gate.successor.is_set()
@@ -715,11 +984,21 @@ def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None
                 gate.receipts(),
                 split_errors(cluster),
             )
-            verify(0, before)
-            write(1)
-            verify(1, before)
+            if advance:
+                # Require the boundary and later updates to survive rollback
+                # before overwriting all original groups in one transaction.
+                assert not gate.moved.is_set()
+                verify(1, before, unchanged=len(keys) - len(changed))
+                write(2)
+                verify(2, before)
+            else:
+                verify(0, before)
+                write(1)
+                verify(1, before)
             assert not gate.successor.is_set()
             return
+        if freeze_fault:
+            interrupt_decision(cluster, freeze.decision, original, cover, freeze=freeze)
         if decision_fault:
             interrupt_decision(cluster, decision_gate, original, cover)
         if debt_fault:
@@ -730,6 +1009,11 @@ def run_split(cluster, seed, fault=None, *, decision_fault=None, debt_fault=None
             return
         successor_id, after = topology(4)
         assert successor_id == table_id and before < after
+        if freeze_fault:
+            assert freeze.decision.state()[1] == after
+            assert not freeze.receipts()
+        if lost_replies:
+            reply_gate.verify(after)
         # The new placement must cover exactly the requested suffix.
         (daughter,) = after - before
         for snap in cluster.last_metadata_snapshots:

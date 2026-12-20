@@ -167,8 +167,17 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &result.cache_identity, &self.cache_identity)) return error.ExternalLakeIndexCredentialsChanged;
         return result;
     }
+    fn lockBinding(self: *Store, token: @import("antfly_cancellation").CancellationToken) !void {
+        // A concurrent binding may be waiting for provider time. Its
+        // transport budget must not extend another reader's admission.
+        while (true) {
+            try token.check();
+            if (self.binding_mutex.tryLock()) return;
+            @import("antfly_platform").time.yieldBriefly();
+        }
+    }
     pub fn bindPublication(self: *Store, publication: local.metadata_lake_index_catalog.Publication, token: @import("antfly_cancellation").CancellationToken) !void {
-        @import("antfly_platform").sync.lockYielding(&self.binding_mutex);
+        try self.lockBinding(token);
         defer self.binding_mutex.unlock();
         if (self.cloud_binding) |*held| {
             return held.bindPublication(publication, token);
@@ -176,7 +185,7 @@ pub const Store = struct {
         self.cloud_binding = try @import("lake_cloud_publication.zig").Binding.init(self.implementation.alloc, &self.implementation, publication, token);
     }
     pub fn bindGenerationMap(self: *Store, cloud: ?local.metadata_lake_index_catalog.CloudGenerations, token: @import("antfly_cancellation").CancellationToken) !void {
-        @import("antfly_platform").sync.lockYielding(&self.binding_mutex);
+        try self.lockBinding(token);
         defer self.binding_mutex.unlock();
         const selected = cloud orelse return;
         if (self.cloud_binding != null) return error.CatalogGenerationChanged;
@@ -203,6 +212,10 @@ test "external lake native artifact storage survives reopen and excludes read ca
     var config = try local.common_config.Config.parseFromSlice(a, json);
     defer config.deinit();
     var writer = try Store.open(a, &config, null, false);
+    const expired: local.serverless_query_lake_read_context.Context = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.DeadlineExceeded, writer.bindGenerationMap(null, @import("lake_index_selection.zig").readCancellation(&expired)));
+    try std.testing.expect(writer.binding_mutex.tryLock());
+    writer.binding_mutex.unlock();
     const identity = writer.identity;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
