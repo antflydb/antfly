@@ -36,6 +36,7 @@ const liveNamespace = "knowledge/v1/facts/" + liveDomain + "/"
 const liveKey = "source://job/" + liveSource + "/records/k1/" + liveDomain + "/" + liveDomain
 
 type projectionFixture struct {
+	curated            bool
 	authorityID        uint32
 	maxEdits           uint8
 	keys               map[string]string
@@ -48,11 +49,20 @@ type projectionFixture struct {
 
 func (p *projectionFixture) TenantAuthority(context.Context, string, string, string) ([]byte, error) {
 	a := tenantAuthority{Policy: tenantLivePolicy{AuthorityID: p.authorityID, MaxEdits: p.maxEdits, SourceTable: liveTable, CatalogTable: liveCatalog, SourceTableID: p.inputID, CatalogTableID: p.catalogID, Namespace: liveNamespace, Promote: true, Fuzzy: true}, Owners: map[string]tenantLiveOwner{}}
+	if p.curated {
+		a.Policy.Curated = true
+		a.Policy.Fuzzy = false
+		a.Policy.SimilarityMilli = 960
+		a.Policy.NameWeightMilli = 100
+	}
 	for _, ev := range p.events {
 		id := ev.Evidence.ID
 		owner := tenantLiveOwner{RecordKey: liveKey, SourceID: liveSource, Revision: "v1", LocalID: id, Explicit: true, AcquisitionID: liveDomain, Publication: "approved", Expires: p.deadline}
 		if p.keys != nil {
 			owner.RecordKey = p.keys[id]
+		}
+		if p.curated && id == "b" {
+			owner.Redirect = "a"
 		}
 		if id == "r" {
 			owner.Targets = []string{"b"}
@@ -85,7 +95,35 @@ func TestTenantAuthorityRejectsCrossedBindings(t *testing.T) {
 	if err = authority.validate(rows); err != nil {
 		t.Fatal(err)
 	}
+	root := authority.Owners["r"]
+	root.Redirect = "b"
+	authority.Owners["r"] = root
+	if authority.validate(rows) == nil {
+		t.Fatal("unconfigured redirect")
+	}
+	authority.Policy.Curated = true
+	authority.Policy.SimilarityMilli = 900
+	authority.Policy.NameWeightMilli = 100
+	if err := authority.validate(rows); err != nil || authority.Policy.version() != 6 {
+		t.Fatalf("live v6: %v", err)
+	}
 	original := authority.Owners["b"]
+	for _, id := range []string{"r", "missing", "b"} {
+		inverse := original
+		inverse.Redirect = id
+		authority.Owners["b"] = inverse
+		if authority.validate(rows) == nil {
+			t.Fatal("accepted invalid target", id)
+		}
+	}
+	authority.Owners["b"] = original
+	root.Redirect = ""
+	authority.Owners["r"] = root
+	authority.Policy.NameWeightMilli = 1001
+	if authority.validate(rows) == nil {
+		t.Fatal("accepted invalid weight")
+	}
+	authority.Policy.NameWeightMilli = 0
 	for _, mutation := range []string{"missing", "record", "domain", "mention", "expiry", "edge", "namespace"} {
 		target := original
 		switch mutation {

@@ -150,8 +150,8 @@ Choose matching and display policy before deriving keys.
   to `map[string]any{"promote": true}`. The private native resolver still
   assigns exact keys to each mention. The tenant reader derives the name
   and sorted aliases again from that reader's surviving contributions.
-  Native candidate search, arbitrary scorers, curation redirects and
-  upstream extraction artifacts are excluded from this recipe.
+  Keep upstream extraction artifacts and shared native candidate lists
+  private. The tenant reader builds its own candidates as described below.
 - The reader considers exact keys in descending order of visible support,
   breaking ties by key. Only elected keys attract other spellings. If
   `Alice` wins over `Alyce`, the latter cannot bridge to `Alyne`.
@@ -159,6 +159,46 @@ Choose matching and display policy before deriving keys.
   A withdrawal can change the winning key or label. Store evidence IDs
   for revocation. A relationship also needs its particular target mention
   to remain visible, even if another source supports the same entity.
+
+### Reader-specific resolution
+
+Set the following fields on every `KnowledgeDomain` in the same restricted
+group **before** pinning. Changing them changes the namespace. Upgrade
+readers before publishing version 6, rebuild from source and issue a fresh
+grant. Existing versions 4 and 5 retain their original matching rules.
+
+- Enable `Curated` for issuer-approved redirects. After `AddRecord`, call
+  `projection.Redirect(fromEvidenceID, toEvidenceID)` with two returned
+  IDs in the same namespace and entity type. The target supplies the
+  canonical key. Staging rejects cycles, chains, conflicts and missing
+  endpoints. A redirect applies only while both precise contributions are
+  visible. A peer carrying the same spelling cannot replace either one.
+- Set `SimilarityMilli` from 1 to 1000 to enable approximate matching.
+  For example, 970 requires a score of at least 0.97. With the default
+  `NameWeightMilli` of zero the score is cosine similarity over quantized
+  vectors. At 200 the score is 80% cosine and 20% common slug prefix length
+  divided by the longer slug length in bytes. A weight requires a threshold.
+  Use an edit radius of zero and disable `Fuzzy` when semantic matches
+  should be the only automatic merges.
+
+The reader first intersects the grant with source, record, mention and
+optional external decisions. It then elects spelling representatives.
+Visible curated endpoints take precedence and do not enter the semantic
+index. For each remaining elected spelling, the first visible evidence
+ID in byte order supplies its vector. Four eight-bit random projection
+bands hold up to 32 elected candidates each, partitioned by namespace
+and type. The highest passing score wins. Ties favor earlier elections.
+The index is discarded after the read. It can miss neighbors. Exact
+retrieval scoring does not turn approximate entity resolution into an
+exhaustive comparison.
+
+Only deterministic built-in scoring runs in the reader. The reader
+stops with a program limit error after 268,435,456 candidate vector
+components. It rechecks the same authority observations before release.
+Revoking a contribution can split a group or elect a new spelling on the
+next request without rebuilding a global entity index.
+
+### Publishing a projection
 
 Use the operator's publisher and a complete reviewed profile. Pin the
 deployment offline with `domains.PinAll(profile)` and deploy the pinned
@@ -386,6 +426,10 @@ the active evidence IDs after a primary permission change, an issuer
 withdrawal and a record deletion. The mounted SQL suite separately
 checks enforcement on authenticated queries. The VOPR tests replay all
 six interleavings of the read and release steps with a revocation and
-restoration of the original permission.
+restoration of the original permission. Each schedule checks the edit-distance,
+curated and semantic paths. A separate deterministic case generates 5,000
+distinct 32-dimensional vectors and gives each one to two spellings.
+It checks both false merges and the fraction of identical pairs recovered.
+This synthetic case does not predict recall for real names and embeddings.
 
 The native source suite puts four sources across three domains in a single pair of tables. It checks overlapping names and local IDs, provenance, a foreign relationship, promotion, cold restart, independent deletion and curation. The resolver tests check the concrete candidate range before top-k. VOPR interleaves another domain’s write with a lost promotion acknowledgement and retry, then substitutes the other resolution and checks that the sink receives no write. It replays each schedule exactly with a simulated store and sink.

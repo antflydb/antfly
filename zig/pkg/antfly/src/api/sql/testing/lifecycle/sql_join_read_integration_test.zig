@@ -407,8 +407,11 @@ const ProfileCampaign = struct {
 
 test "mounted SQL original joins tenant profile pins publication after cold activation" {
     const Config = local.common_config.Config;
+    var automatic = try Config.parseFromSlice(std.testing.allocator, "{\"tenant_isolation\":{\"tables\":[]}}");
+    defer automatic.deinit();
+    try std.testing.expect(automatic.auth_enabled);
     for ([_][]const u8{
-        \\{"tenant_isolation":{"tables":[]}}
+        \\{"enable_auth":false,"tenant_isolation":{"tables":[]}}
         ,
         \\{"enable_auth":true,"tenant_isolation":{"tables":[{"table_id":1}]}}
         ,
@@ -739,6 +742,7 @@ const GrantCampaign = struct {
         const owner: live.Owner = .{ .source_id = liveID, .record_key = liveKey, .revision = "v1", .local_id = "a", .explicit = true, .acquisition_id = liveDigest, .publication = "approved", .expires = 4102444800 };
         var owners = [_]live.Owner{ owner, owner, owner };
         owners[1].local_id = "b";
+        owners[1].redirect = "a";
         owners[2].local_id = "r";
         owners[2].targets = &.{"b"};
         const page = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
@@ -753,10 +757,10 @@ const GrantCampaign = struct {
             .angular = [_]u32{},
             .terms = [_]u32{},
         }, .{}));
-        const policy: live.Policy = .{ .catalog_table = liveCatalog, .source_table = liveInput, .catalog_table_id = (try fixture.waitServingSchema(ctx, liveCatalog, 0)).table_id, .source_table_id = (try fixture.waitServingSchema(ctx, liveInput, 0)).table_id, .promote = true, .fuzzy = true, .namespace = liveNs };
+        const policy: live.Policy = .{ .catalog_table = liveCatalog, .source_table = liveInput, .catalog_table_id = (try fixture.waitServingSchema(ctx, liveCatalog, 0)).table_id, .source_table_id = (try fixture.waitServingSchema(ctx, liveInput, 0)).table_id, .promote = true, .fuzzy = false, .curated = true, .similarity_milli = 980, .namespace = liveNs };
         const root = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
             .authority = policy,
-            .version = 4,
+            .version = 6,
             .tenant_id = "alpha",
             .audience_id = "red",
             .collection = "handbook",

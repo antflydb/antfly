@@ -20,6 +20,8 @@ import json
 import os
 import secrets
 import shutil
+import socket
+import struct
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager
@@ -540,13 +542,20 @@ def _activate_tenant_tables(
     c, tables, transaction_limits=None, *, max_concurrent_requests=8
 ):
     config = json.loads(c.config_path.read_text())
-    config["enable_auth"] = True
+    if isinstance(c, PgwireBackupCluster):
+        config.pop("enable_auth", None)
+    else:
+        config["enable_auth"] = True
     config["tenant_isolation"] = {
         "tables": tables,
+        "gateway_sql_writes": isinstance(c, PgwireBackupCluster)
+        and any(t.get("sql_set_writes") for t in tables),
         "grants_table_id": c.table_ids["tenant_grants"],
         "max_concurrent_requests": max_concurrent_requests,
         "pgwire_reads": isinstance(c, PgwireBackupCluster),
         "pgwire_sessions": isinstance(c, PgwireBackupCluster),
+        "pgwire_writes": isinstance(c, PgwireBackupCluster)
+        and any(t.get("native_sql_writes") or t.get("sql_set_writes") for t in tables),
     }
     if transaction_limits:
         config["tenant_isolation"]["transaction_limits"] = transaction_limits
@@ -1004,24 +1013,29 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
     key = f"v1/{_encode(b't0')}/{_encode(b'basic:tenant-worker')}"
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
-        response = admin.post(
-            c.metadata_admin_urls[0] + "/auth/v1/users/" + username,
-            json={
-                "password": password,
-                "metadata": {"tenant_id": "t0", "auth_revision": 1},
-                "initial_policies": [
-                    {"resource": table, "resource_type": "table", "type": op}
-                    for table in tables
-                    for op in (
-                        ("read", "write", "replicate")
-                        if replication
-                        else ("read", "write")
-                    )
-                ],
-            },
-            timeout=15,
-        )
-        assert response.status_code == 201, response.text[:250]
+        # Data and metadata listeners have independent local account stores.
+        ingresses = [c.metadata_admin_urls[0]]
+        if isinstance(c, PgwireBackupCluster):
+            ingresses.append(c.data_urls[0])
+        for ingress in ingresses:
+            response = admin.post(
+                ingress + "/auth/v1/users/" + username,
+                json={
+                    "password": password,
+                    "metadata": {"tenant_id": "t0", "auth_revision": 1},
+                    "initial_policies": [
+                        {"resource": table, "resource_type": "table", "type": op}
+                        for table in tables
+                        for op in (
+                            ("read", "write", "replicate")
+                            if replication
+                            else ("read", "write")
+                        )
+                    ],
+                },
+                timeout=15,
+            )
+            assert response.status_code == 201, response.text[:250]
 
     def grant(**fields):
         with requests.Session() as admin:
@@ -1066,6 +1080,195 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
 
 def _native_key(tenant, key):
     return f"t/{_encode(tenant.encode())}/{_encode(key.encode())}"
+
+
+@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+def test_tenant_pgwire_writes(tenant_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    c = tenant_cluster
+    base = _install_document_cluster(
+        c, 2, documents=True, native=True, indexed_writes=True
+    )[0]
+    password = secrets.token_urlsafe(24)
+    tables = ("tenant_docs", "native_docs", "native_rows")
+    grant, sql, _ = _tenant_worker(c, base, tables, password=password)
+    grant()
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="tenant-worker",
+        password=password,
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        own = _native_key("t0", "inserted")
+        for table in tables:
+            insert = f"INSERT INTO {table} (_id,account,label,embedding) VALUES (%s,%s,%s,'[1,0]') RETURNING account,label"
+            for key, owner in [(own, "t1"), (_native_key("t1", "other"), "t0")]:
+                with pytest.raises(psycopg.Error):
+                    conn.execute(insert, (key, owner, "bad"), prepare=True)
+            assert conn.execute(
+                insert, (own, "t0", "new"), prepare=True
+            ).fetchall() == [("t0", "new")]
+            with pytest.raises(psycopg.Error):
+                conn.execute(f"UPDATE {table} SET account='t1' WHERE _id=%s", (own,))
+            update = f"UPDATE {table} SET label=%s WHERE _id=%s RETURNING account,label"
+            assert conn.execute(update, ("done", own), prepare=True).fetchall() == [
+                ("t0", "done")
+            ]
+            conn.execute("BEGIN")
+            with pytest.raises(psycopg.Error):
+                conn.execute(f"DELETE FROM {table}")
+            conn.execute("ROLLBACK")
+            assert sql(f"SELECT account,label FROM {table} WHERE _id=$1", [own])[
+                "rows"
+            ] == [["t0", "done"]]
+            assert (
+                conn.execute(
+                    f"DELETE FROM {table} WHERE _id=%s", (own,), prepare=True
+                ).rowcount
+                == 1
+            )
+        grant(enabled=False)
+        with pytest.raises(psycopg.Error):
+            conn.execute(insert, (own, "t0", "revoked"), prepare=True)
+        grant()
+        assert (
+            sql(f"SELECT account,label FROM {table} WHERE _id=$1", [own])["rows"] == []
+        )
+    c.assert_processes_alive()
+
+
+@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+def test_tenant_gateway_sql_writes(tenant_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    c = tenant_cluster
+    base = _install_document_cluster(
+        c, 2, documents=True, indexed_writes=True, native=True
+    )[0]
+    grant_key = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
+    table_id = c.table_ids["tenant_docs"]
+    key = _native_key("t0", "a")
+
+    def grant(enabled):
+        with requests.Session() as admin:
+            admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+            _seed_cluster_docs_when_writable(
+                c,
+                admin,
+                "tenant_grants",
+                {
+                    grant_key: {
+                        "enabled": True,
+                        "revision": 1,
+                        "audience_id": "red",
+                        "gateway_sql_writes": enabled,
+                    }
+                },
+            )
+
+    def token(target, write=True, table="tenant_docs"):
+        return signed_headers(
+            "t0",
+            table,
+            "tenant-e2e",
+            os.environ["ANTFLY_TRUSTED_PRINCIPAL_SECRET"].encode(),
+            write=write,
+            write_table_id=target,
+        )
+
+    def update(headers, status, table="tenant_docs", row=key):
+        r = requests.post(
+            base + "/sql",
+            headers=headers,
+            json={
+                "statement": f"UPDATE {table} SET label='gateway' WHERE _id=$1 RETURNING label",
+                "parameters": [row],
+            },
+            timeout=20,
+        )
+        assert r.status_code == status, r.text[:180]
+        if status == 200:
+            assert r.json()["rows"] == [["gateway"]]
+
+    update(token(table_id), 403)
+    grant(True)
+    update(token(None), 403)
+    update(token(c.table_ids["tenant_copy"]), 403)
+    update(token(table_id, False), 403)
+    update(token(table_id), 200)
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="__antfly_trusted_principal__",
+        password=token(table_id)["X-Antfly-Trusted-Principal"],
+        sslmode="disable",
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        stmt = "UPDATE tenant_docs SET label=%s WHERE _id=%s RETURNING label"
+        assert conn.execute(stmt, ("prepared", key), prepare=True).fetchall() == [
+            ("prepared",)
+        ]
+        grant(False)
+        with pytest.raises(psycopg.Error):
+            conn.execute(stmt, ("revoked", key), prepare=True)
+        assert conn.execute("SELECT label FROM tenant_docs").fetchall() == [
+            ("prepared",)
+        ]
+        grant(True)
+        conn.execute(
+            "INSERT INTO tenant_docs (_id,account,label,embedding) VALUES (%s,'t0','extra','[1,0]')",
+            (_native_key("t0", "extra"),),
+        )
+        _revoke_returning_portal(conn, grant)
+        assert conn.execute("SELECT label FROM tenant_docs").fetchall() == [
+            ("updated",),
+            ("updated",),
+        ]
+    grant(True)
+    for table in ("native_docs", "native_rows"):
+        update(
+            token(c.table_ids[table], table=table), 200, table, _native_key("t0", "old")
+        )
+    c.assert_processes_alive()
+
+
+def _revoke_returning_portal(conn, grant):
+    # libpq normally fetches every RETURNING row in one Execute. Fetch
+    # exactly one and replace the grant before requesting the next page.
+    from bench_pgwire_density import frame
+
+    def responses(reader, stop):
+        tags = []
+        while True:
+            header = reader.read(5)
+            assert len(header) == 5
+            length = struct.unpack("!I", header[1:])[0]
+            assert 4 <= length <= 1 << 20
+            assert len(reader.read(length - 4)) == length - 4
+            tags.append(header[:1])
+            if tags[-1] == stop:
+                return tags
+            assert stop != b"s" or tags[-1] not in (b"E", b"C")
+
+    sql = b"UPDATE tenant_docs SET label='updated' RETURNING label"
+    with socket.fromfd(conn.fileno(), socket.AF_INET, socket.SOCK_STREAM) as wire:
+        wire.settimeout(15)
+        with wire.makefile("rb") as reader:
+            wire.sendall(
+                frame(b"P", b"\0" + sql + b"\0\0\0")
+                + frame(b"B", b"page\0\0" + struct.pack("!HHH", 0, 0, 0))
+                + frame(b"E", b"page\0" + struct.pack("!I", 1))
+                + frame(b"H")
+            )
+            assert responses(reader, b"s").count(b"D") == 1
+            grant(False)
+            wire.sendall(frame(b"E", b"page\0" + struct.pack("!I", 0)) + frame(b"S"))
+            tags = responses(reader, b"Z")
+            assert b"E" in tags and b"D" not in tags and b"C" not in tags
 
 
 def test_tenant_native_sql_writes(tenant_cluster):

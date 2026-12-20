@@ -36,6 +36,9 @@ pub const Policy = struct {
     promote: bool,
     fuzzy: bool,
     max_edits: u8 = 0,
+    curated: bool = false,
+    similarity_milli: u16 = 0,
+    name_weight_milli: u16 = 0,
     authority_id: u32 = 0,
 };
 
@@ -49,6 +52,7 @@ pub const Owner = struct {
     publication: S,
     expires: i64,
     targets: []const S = &.{},
+    redirect: S = "",
 };
 
 const Tables = struct { source: S, catalog: S };

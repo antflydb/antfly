@@ -39,7 +39,12 @@ const (
 // ContributionACL isolates restricted recipes from uniform audiences.
 // Fuzzy defaults to one edit. MaxEdits can raise the bound to four.
 // AuthorityID requires a matching node-local live ACL provider.
+// Curated enables explicit evidence redirects. SimilarityMilli enables
+// reader-local semantic resolution. NameWeightMilli blends in name similarity.
 type KnowledgeDomain struct {
+	Curated         bool   `json:"curated,omitempty"`
+	SimilarityMilli uint16 `json:"similarity_milli,omitempty"`
+	NameWeightMilli uint16 `json:"name_weight_milli,omitempty"`
 	ContributionACL bool   `json:"contribution_acl,omitempty"`
 	MaxEdits        uint8  `json:"max_edits,omitempty"`
 	AuthorityID     uint32 `json:"authority_id,omitempty"`
@@ -53,7 +58,10 @@ type KnowledgeDomain struct {
 }
 
 func (d KnowledgeDomain) identity() (string, error) {
-	if (d.Fuzzy || d.AuthorityID != 0) && !d.ContributionACL || d.MaxEdits > 4 || (d.MaxEdits != 0 && !d.Fuzzy) {
+	if d.SimilarityMilli > 1000 || d.NameWeightMilli > 1000 || (d.NameWeightMilli != 0 && d.SimilarityMilli == 0) {
+		return "", errors.New("invalid semantic matching policy")
+	}
+	if (d.Fuzzy || d.AuthorityID != 0 || d.Curated || d.SimilarityMilli != 0) && !d.ContributionACL || d.MaxEdits > 4 || (d.MaxEdits != 0 && !d.Fuzzy) {
 		return "", errors.New("invalid knowledge contribution authority or edit distance")
 	}
 	if d.ContributionACL && d.SharedGroup == "" || !canonicalID(d.SourceID) || !validBindingName(d.TenantID) || !validBindingName(d.AudienceID) || len(d.TenantID) > 256 || len(d.AudienceID) > 256 {
@@ -73,7 +81,10 @@ func (d KnowledgeDomain) identity() (string, error) {
 			}
 			// A change of authority or matching radius must not reuse old
 			// primary or entity namespaces, even with an unchanged group.
-			if d.MaxEdits != 0 || d.AuthorityID != 0 {
+			if d.Curated || d.SimilarityMilli != 0 {
+				scope := fmt.Sprintf("v3/%d/%d/%t/%d/%d/", d.MaxEdits, d.AuthorityID, d.Curated, d.SimilarityMilli, d.NameWeightMilli)
+				name, tag = scope+name, scope+tag
+			} else if d.MaxEdits != 0 || d.AuthorityID != 0 {
 				scope := fmt.Sprintf("v2/%d/%d/", d.MaxEdits, d.AuthorityID)
 				name, tag = scope+name, scope+tag
 			}

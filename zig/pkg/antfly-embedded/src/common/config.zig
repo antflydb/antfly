@@ -1076,7 +1076,9 @@ pub const Config = struct {
             if (wire.replication_publication) |publication| alloc.free(publication);
             if (wire.replication_spool) |spool| alloc.free(spool.directory);
         };
-        const auth_enabled = try optionalBoolField(root, "enable_auth") orelse false;
+        // Selecting the tenant profile always selects authentication. An
+        // explicit contradiction remains a configuration error.
+        const auth_enabled = try optionalBoolField(root, "enable_auth") orelse (root.get("tenant_isolation") != null);
         const tenant_profile: ?TenantProfile = if (root.get("tenant_isolation")) |input| blk: {
             if (!auth_enabled) return error.InvalidConfig;
             var parsed = std.json.parseFromValue(TenantProfile, alloc, input, .{}) catch return error.InvalidConfig;

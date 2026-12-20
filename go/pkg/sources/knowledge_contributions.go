@@ -97,6 +97,7 @@ func (r *contributionRecord) permits(owner contributionOwner, principal string) 
 }
 
 type knowledgeEvent struct {
+	redirect   string
 	targets    []string
 	owner      contributionOwner
 	Tenant     string       `json:"tenant_id"`
@@ -110,17 +111,19 @@ type knowledgeEvent struct {
 // Build it on the issuer, never from a tenant request. Source and reader
 // indexes are built once and reused for the entire publication.
 type KnowledgeProjection struct {
-	client                       Publisher
-	catalog                      string
-	tenant, audience, collection string
-	input, namespace             string
-	promote, fuzzy               bool
-	maxEdits                     uint8
-	authorityID                  uint32
-	owners                       map[string]projectionSource
-	events                       []knowledgeEvent
-	seen                         map[string]bool
-	readers                      map[string]map[string][]int
+	client                           Publisher
+	catalog                          string
+	tenant, audience, collection     string
+	input, namespace                 string
+	promote, fuzzy                   bool
+	maxEdits                         uint8
+	authorityID                      uint32
+	owners                           map[string]projectionSource
+	events                           []knowledgeEvent
+	seen                             map[string]int
+	curated                          bool
+	similarityMilli, nameWeightMilli uint16
+	readers                          map[string]map[string][]int
 }
 
 func (s projectionSource) current(r CatalogRecord) bool {
@@ -198,10 +201,13 @@ func (index *KnowledgeProjector) Open(ctx context.Context, group, tenant, audien
 	if len(sources) == 0 || !validBindingName(collection) || len(collection) > 256 {
 		return nil, errors.New("invalid knowledge projection scope")
 	}
-	q := &KnowledgeProjection{client: index.client, catalog: index.catalog, tenant: tenant, audience: audience, collection: collection, owners: map[string]projectionSource{}, readers: map[string]map[string][]int{}, seen: map[string]bool{}}
+	q := &KnowledgeProjection{client: index.client, catalog: index.catalog, tenant: tenant, audience: audience, collection: collection, owners: map[string]projectionSource{}, readers: map[string]map[string][]int{}, seen: map[string]int{}}
 	first := sources[0]
 	q.input = first.source.Table
 	q.namespace = first.source.Knowledge.Entities[0].Namespace
+	q.curated = first.domain.Curated
+	q.similarityMilli = first.domain.SimilarityMilli
+	q.nameWeightMilli = first.domain.NameWeightMilli
 	q.fuzzy = first.domain.Fuzzy
 	q.maxEdits = first.domain.MaxEdits
 	q.authorityID = first.domain.AuthorityID
@@ -356,7 +362,7 @@ func (q *KnowledgeProjection) AddRecord(ctx context.Context, sourceID, relativeK
 	for i, m := range mentions {
 		r := resolved[m.LocalID]
 		id := idFor(m.LocalID)
-		if q.seen[id] {
+		if _, exists := q.seen[id]; exists {
 			return nil, errors.New("duplicate contribution")
 		}
 		ids[i] = id
@@ -376,7 +382,7 @@ func (q *KnowledgeProjection) AddRecord(ctx context.Context, sourceID, relativeK
 		return nil, errors.New("owner changed during projection")
 	}
 	for i, m := range mentions {
-		q.seen[ids[i]] = true
+		q.seen[ids[i]] = len(q.events) + i
 		for _, principal := range m.Readers {
 			if principal == "" || !permitsContribution(s.Permissions, principal) || !record.permits(events[i].owner, principal) {
 				continue
@@ -393,6 +399,23 @@ func (q *KnowledgeProjection) AddRecord(ctx context.Context, sourceID, relativeK
 
 func permitsContribution(p *Permissions, principal string) bool {
 	return p.Mode == "" && (p.Public || slices.Contains(p.Readers, principal))
+}
+
+// Redirect binds a curated decision to two specific pieces of evidence
+// in this projection. A reader missing either one sees no redirect.
+// The SDK validates the complete mapping at publication time.
+func (q *KnowledgeProjection) Redirect(from, to string) error {
+	i, fromOK := q.seen[from]
+	j, toOK := q.seen[to]
+	if !q.curated || !fromOK || !toOK || from == to {
+		return errors.New("unbound knowledge redirect")
+	}
+	src, dst := q.events[i].Evidence.EntityID, q.events[j].Evidence.EntityID
+	if src == dst || src[:strings.LastIndex(src, "/")+1] != dst[:strings.LastIndex(dst, "/")+1] || q.events[i].redirect != "" {
+		return errors.New("invalid or duplicate knowledge redirect")
+	}
+	q.events[i].redirect = to
+	return nil
 }
 
 // TenantEvents is the wire boundary with the independently versioned SDK.
@@ -441,12 +464,22 @@ func (q *KnowledgeProjection) TenantAuthority(ctx context.Context, tenant, audie
 		o := ev.owner
 		binding := q.owners[o.sourceID]
 		witness := map[string]any{"source_id": o.sourceID, "record_key": o.key, "local_id": o.localID, "revision": o.revision, "explicit": o.explicit, "publication": binding.revision, "expires": binding.expires, "acquisition_id": binding.domain.AcquisitionID}
+		if ev.redirect != "" {
+			witness["redirect"] = ev.redirect
+		}
 		if len(ev.targets) > 0 {
 			witness["targets"] = ev.targets
 		}
 		owners[ev.Evidence.ID] = witness
 	}
 	policy := map[string]any{"source_table": q.input, "source_table_id": inputID, "catalog_table": catalog, "catalog_table_id": catalogID, "namespace": q.namespace, "promote": q.promote, "fuzzy": q.fuzzy}
+	if q.curated {
+		policy["curated"] = true
+	}
+	if q.similarityMilli != 0 {
+		policy["similarity_milli"] = q.similarityMilli
+		policy["name_weight_milli"] = q.nameWeightMilli
+	}
 	if q.maxEdits != 0 {
 		policy["max_edits"] = q.maxEdits
 	}

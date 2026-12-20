@@ -26,7 +26,7 @@ const wire = @import("antfly_metadata_openapi").types;
 const A = std.mem.Allocator;
 const S = []const u8;
 
-const State = struct {
+pub const State = struct {
     access: docs.Access,
     cuts: *Adapter.TenantPolicies,
     adapter: *Adapter,
@@ -35,6 +35,37 @@ const State = struct {
     stream: ?docs.Stream,
     committed: ?docs.Response = null,
     sources: std.AutoArrayHashMapUnmanaged(u64, docs.Stream) = .empty,
+
+    // Prepared transports must check every resolved input against the
+    // statement's original binding before the executor can mutate anything.
+    binding: ?struct { ptr: *anyopaque, check: *const fn (*anyopaque, catalog.Table) anyerror!void } = null,
+
+    pub fn open(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, req: docs.Route) !State {
+        if (x.table.has_triggers or x.table.has_incoming_foreign_keys or x.table.read_authority != null) return error.Forbidden;
+        if (x.entry.native_sql_writes) {
+            if (req.attempt != null) return error.Forbidden;
+            if (x.table.sql_persistence) |persistence| if (persistence.kind != .permanent) return error.Forbidden;
+            try authorizeNative(adapter, x, req.op);
+            try checkNativeKeys(x);
+            for (x.table.columns) |column| if (column.sequence_default != null) return error.Forbidden;
+        }
+        return .{ .access = x, .cuts = cuts, .adapter = adapter, .native = adapter.backend(), .route = req, .stream = if (x.entry.native_sql_writes) null else try docs.Stream.open(x) };
+    }
+
+    pub fn backend(self: *State) catalog.Backend {
+        return .{ .ptr = self, .vtable = &callbacks, .execution_io = self.native.execution_io, .supports_native_relation_lifetimes = self.native.supports_native_relation_lifetimes };
+    }
+
+    pub fn run(self: *State, a: A, bound: catalog.Backend, transport: local.sql_runtime.Limits) !local.sql_runtime.Result {
+        var limits = transport;
+        limits.mutation_rows = docs.sql_mutation_limit;
+        limits.result_rows = docs.sql_mutation_limit;
+        limits.scan_rows = 65536;
+        var result = try local.sql_runtime.execute(a, bound, self.route.program.?, self.route.params, limits);
+        errdefer result.deinit();
+        if ((if (self.committed) |c| c.affected else 0) != result.output.rows_affected) return error.InvalidSqlBackendResponse;
+        return result;
+    }
 
     fn admitted(self: *const State, id: u64) bool {
         return id == self.access.table.id or self.sources.contains(id);
@@ -72,9 +103,11 @@ const State = struct {
                 if (self.sources.count() >= 8) return error.SqlProgramLimitExceeded;
                 try self.sources.put(a, src.table.id, try docs.Stream.open(src));
             }
+            if (self.binding) |pin| try pin.check(pin.ptr, src.table);
             return src.table;
         }
         var table = self.access.table;
+        if (self.binding) |pin| try pin.check(pin.ptr, table);
         table.sql_select_required = true;
         return table;
     }
@@ -239,24 +272,14 @@ fn checkNativeKeys(x: docs.Access) !void {
 }
 
 pub fn execute(x: docs.Access, cuts: *Adapter.TenantPolicies, adapter: *Adapter, req: docs.Route) !docs.Response {
-    if (x.table.has_triggers or x.table.has_incoming_foreign_keys or x.table.read_authority != null) return error.Forbidden;
-    if (x.entry.native_sql_writes) {
-        if (req.attempt != null) return error.Forbidden;
-        if (x.table.sql_persistence) |persistence| if (persistence.kind != .permanent) return error.Forbidden;
-        try authorizeNative(adapter, x, req.op);
-        try checkNativeKeys(x);
-        for (x.table.columns) |column| if (column.sequence_default != null) return error.Forbidden;
-    }
     var slot = try x.server.acquireSqlExecution(true);
     defer slot.release();
     defer adapter.releaseExecutionOwners();
-    var state = State{ .access = x, .cuts = cuts, .adapter = adapter, .native = adapter.backend(), .route = req, .stream = if (x.entry.native_sql_writes) null else try docs.Stream.open(x) };
-    const backend: catalog.Backend = .{ .ptr = &state, .vtable = &State.callbacks, .execution_io = state.native.execution_io, .supports_native_relation_lifetimes = state.native.supports_native_relation_lifetimes };
-    var result = try local.sql_runtime.execute(x.a, backend, req.program.?, req.params, .{ .mutation_rows = docs.sql_mutation_limit, .result_rows = docs.sql_mutation_limit, .scan_rows = 65536 });
+    var state = try State.open(x, cuts, adapter, req);
+    var result = try state.run(x.a, state.backend(), .{});
     defer result.deinit();
     const out = result.output;
     var response = state.committed orelse docs.Response{ .body = "" };
-    if (response.affected != out.rows_affected) return error.InvalidSqlBackendResponse;
     if (req.attempt) |attempt| {
         if (state.committed == null) {
             var tx = try docs.Control.init(x);

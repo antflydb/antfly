@@ -147,6 +147,30 @@ pub const Access = struct {
     }
 };
 
+pub fn bindAccess(a: A, adapter: *sql.Adapter, req: Route, before: grants.Cut, tenant: S, bounds: scope.Range, name: S) !Access {
+    const server = adapter.server;
+    const config = server.tenantProfile() orelse return error.Forbidden;
+    const active = adapter.context;
+    const caller = if (adapter.identity.*) |*value| value else return error.Forbidden;
+    const tables = try adapter.resolveMany(a, &.{.{ .database = "default", .namespace = "public", .table = name }}, .read);
+    if (tables.len != 1) return error.Forbidden;
+    const table = tables[0];
+    const entry = try config.lookup(table.id);
+    if (entry.native_sql_writes) {
+        if (!req.sqlWrite() or req.attempt != null) return error.Forbidden;
+    } else if (table.storage_mode != .document or !entry.document_api or !entry.tenant_keys or entry.audience_scoped or entry.shared_reference) return error.Forbidden;
+    try adapter.verify(a, table);
+    if (caller.gateway_policy) |*gateway| {
+        gateway.write_admitted = config.gateway_sql_writes and before.version != 0 and before.gateway_sql_writes and
+            gateway.write_table == table.id and req.sqlWrite() and req.attempt == null and
+            (entry.sql_set_writes or entry.native_sql_writes) and
+            try http.tablePermissionCurrentlyAllowed(caller.*, name, .write);
+        if (req.sqlWrite() and !gateway.write_admitted) return error.Forbidden;
+    }
+    const proof = try server.rowPolicyReadProof(a, caller, active, table.id, table.physical_name, "default", table.schema_version) orelse return error.Forbidden;
+    return Access{ .a = a, .server = server, .context = active, .caller = caller.*, .tenant = tenant, .bounds = bounds, .table = table, .entry = entry, .proof = proof, .grant = before, .filter = try http.resolveEffectiveRowFilterJson(a, caller.*, table.physical_name) };
+}
+
 pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, context: Context, req: Route, query: S, body: S) !Response {
     // Binding a table may replace the permission array when it adds
     // physical aliases. Keep one owner and observe its updated slice.
@@ -167,16 +191,8 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     if (held) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);
     var cuts: sql.Adapter.TenantPolicies = .{ .allocator = a };
     var adapter: sql.Adapter = .{ .server = server, .identity = identity, .context = active, .tenant_policies = &cuts };
-    const tables = try adapter.resolveMany(a, &.{.{ .database = "default", .namespace = "public", .table = name }}, .read);
-    if (tables.len != 1) return error.Forbidden;
-    const table = tables[0];
-    const entry = try config.lookup(table.id);
-    if (entry.native_sql_writes) {
-        if (!req.sqlWrite() or req.attempt != null) return error.Forbidden;
-    } else if (table.storage_mode != .document or !entry.document_api or !entry.tenant_keys or entry.audience_scoped or entry.shared_reference) return error.Forbidden;
-    try adapter.verify(a, table);
-    const proof = try server.rowPolicyReadProof(a, caller, active, table.id, table.physical_name, "default", table.schema_version) orelse return error.Forbidden;
-    const access = Access{ .a = a, .server = server, .context = active, .caller = caller.*, .tenant = tenant, .bounds = bounds, .table = table, .entry = entry, .proof = proof, .grant = before, .filter = try http.resolveEffectiveRowFilterJson(a, caller.*, table.physical_name) };
+    const access = try bindAccess(a, &adapter, req, before, tenant, bounds, name);
+    const table = access.table;
     const response: Response = switch (req.op) {
         .lookup => try access.lookup(req.key, query),
         .scan => .{ .body = try access.scan(body, false), .ndjson = true },
@@ -187,7 +203,7 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
                 try postings.candidates(access, input.query)
             else
                 try access.scan(try input.scanBody(a), true);
-            break :blk .{ .body = try engine.run(a, rows, input, tenant, bounds.from, entry.tenant_column, name, active) };
+            break :blk .{ .body = try engine.run(a, rows, input, tenant, bounds.from, access.entry.tenant_column, name, active) };
         },
         .batch, .insert, .update, .delete, .reindex, .transform, .restore, .native_job, .transaction => try mutate(access, &cuts, &adapter, req, body),
         .changes => try changes(access, body),
@@ -298,13 +314,21 @@ pub fn loadGuarded(x: Access, table: S, keys: []const S, observed: []Predicate) 
 
 fn mutate(x: Access, cuts: *sql.Adapter.TenantPolicies, adapter: *sql.Adapter, req: Route, body: S) !Response {
     const name = (x.table.scope orelse return error.Forbidden).name;
-    if (x.entry.native_sql_writes and req.sqlWrite()) {
-        if (x.filter != null or x.caller.gateway_policy != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+    // Gateway writes always use the set writer, including point statements.
+    // That writer checks the grant in the transaction and signs only SQL DML.
+    if (x.caller.gateway_policy) |gateway| {
+        if (!gateway.write_admitted or !req.sqlWrite() or x.filter != null) return error.Forbidden;
         var route_sql = req;
         route_sql.program = req.program orelse req.point_program orelse return error.Forbidden;
         return @import("tenant_set.zig").execute(x, cuts, adapter, route_sql);
     }
-    if (!x.entry.document_writes or x.filter != null or x.caller.gateway_policy != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+    if (x.entry.native_sql_writes and req.sqlWrite()) {
+        if (x.filter != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
+        var route_sql = req;
+        route_sql.program = req.program orelse req.point_program orelse return error.Forbidden;
+        return @import("tenant_set.zig").execute(x, cuts, adapter, route_sql);
+    }
+    if (!x.entry.document_writes or x.filter != null or !try http.tablePermissionCurrentlyAllowed(x.caller, name, .write)) return error.Forbidden;
     if (req.attempt) |attempt| try attempt.check(x);
     switch (req.op) {
         .transaction => return @import("tenant_transaction.zig").execute(x, cuts, adapter, req.table, body),

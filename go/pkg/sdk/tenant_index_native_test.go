@@ -271,6 +271,24 @@ func testNativeLiveKnowledge(t *testing.T, ctx context.Context, admin, reader *A
 	// Exercise a broad live grant in addition to the sparse bitmap test.
 	source["status"] = "searchable"
 	insert(liveCatalog, liveSource, catalog)
+	// Stage a new version 6 generation. The orthogonal vectors and disabled
+	// fuzzy rule leave the evidence redirect as the only possible merger.
+	access["b"] = permission
+	insert(liveTable, liveKey, doc)
+	scope.Generation++
+	provider.curated = true
+	handle, err = admin.StageTenantKnowledge(ctx, scope, provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err = handle.Grant(ctx, principal, 1, issued, time.Unix(expiry, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(2, true)
+	delete(access, "b")
+	insert(liveTable, liveKey, doc)
+	check(2, false)
 	scope.Generation++
 	testNativeLiveScale(t, ctx, admin, reader, scope, principal, issued, provider.inputID, provider.catalogID, expiry)
 }

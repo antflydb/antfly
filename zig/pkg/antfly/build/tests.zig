@@ -5651,6 +5651,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{"DB index request races VOPR exact replays"},
+        // The mounted DB race root reached 11,663,261,696 bytes on Darwin
+        // Debug with the live resolver replays. Schedule it as a production
+        // VOPR compile so it does not inherit the smaller generic test claim.
+        .max_rss = production_vopr_compile_max_rss,
     });
     const run_db_index_race_vopr_tests = b.addRunArtifact(db_index_race_vopr_tests);
     const db_index_race_vopr_test_step = b.step(

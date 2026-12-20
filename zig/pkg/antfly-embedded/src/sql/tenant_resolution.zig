@@ -115,9 +115,147 @@ fn consider(names: []Name, idx: usize, best: *usize, maybe: ?usize) void {
     if (near(names[idx].key, names[other].key)) best.* = other;
 }
 
+pub fn queryBits(vector: []const f64) u32 {
+    var sums: [32]f64 = @splat(0);
+    for (vector, 1..) |x, n| {
+        var v: u32 = @as(u32, @intCast(n)) *% 0x9e3779b9;
+        v = (v ^ (v >> 16)) *% 0x85ebca6b;
+        v = (v ^ (v >> 13)) *% 0xc2b2ae35;
+        v ^= v >> 16;
+        for (&sums, 0..) |*sum, bit| sum.* += if ((v >> @intCast(bit)) & 1 == 1) x else -x;
+    }
+    var bits: u32 = 0;
+    for (sums, 0..) |s, i| if (s >= 0) {
+        bits |= @as(u32, 1) << @intCast(i);
+    };
+    return bits;
+}
+
+// Four 8-bit locality-sensitive hash bands per type. Keep the first
+// 32 elected names in each band, ordered by visible support then key.
+// Buckets and representatives exist only for the duration of this read.
+const CandidateIndex = struct {
+    const Band = struct { scope: u64, code: u16 };
+    const Node = struct { key: S, index: usize, codes: S, norm: f64, next: ?usize };
+    const Bucket = struct { head: ?usize = null, count: usize = 0 };
+    bands: std.AutoHashMapUnmanaged(Band, Bucket) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+    remaining: usize = 256 * 1024 * 1024,
+
+    fn elect(self: *CandidateIndex, a: A, names: []const Name, i: usize, encoded: S, d: usize, minimum: u16, weight: u16) !usize {
+        const key = names[i].key;
+        const p = stem(key);
+        if (p == key.len) return error.Forbidden;
+        const decoder = std.base64.standard.Decoder;
+        if ((decoder.calcSizeForSlice(encoded) catch return error.Forbidden) != d) return error.Forbidden;
+        var buffer: [1024]u8 = undefined;
+        const codes = buffer[0..d];
+        decoder.decode(codes, encoded) catch return error.Forbidden;
+        var values: [1024]f64 = undefined;
+        var norm: f64 = 0;
+        for (codes, values[0..d]) |byte, *x| {
+            if (byte == 0) return error.Forbidden;
+            x.* = @as(f64, @floatFromInt(byte)) - 128;
+            norm += x.* * x.*;
+        }
+        if (norm == 0) return i;
+        const bits = queryBits(values[0..d]);
+        const scope = std.hash.Wyhash.hash(0, key[0..p]);
+        var keys: [4]Band = undefined;
+        var best = i;
+        var high: f64 = @floatFromInt(minimum);
+        var seen: [128]usize = undefined;
+        var count: usize = 0;
+        for (&keys, 0..) |*band, k| {
+            band.* = .{ .scope = scope, .code = @intCast(k * 256 + ((bits >> @intCast(k * 8)) & 255)) };
+            var next = (self.bands.get(band.*) orelse continue).head;
+            while (next) |n| {
+                const node = self.nodes.items[n];
+                next = node.next;
+                if (stem(node.key) != p or !std.mem.eql(u8, key[0..p], node.key[0..p]) or std.mem.indexOfScalar(usize, seen[0..count], node.index) != null) continue;
+                seen[count] = node.index;
+                count += 1;
+                if (self.remaining < d) return error.SqlProgramLimitExceeded;
+                self.remaining -= d;
+                var dot: f64 = 0;
+                for (values[0..d], node.codes) |x, y| dot += x * (@as(f64, @floatFromInt(y)) - 128);
+                const cosine = dot / @sqrt(norm * node.norm);
+                const prefix = std.mem.indexOfDiff(u8, key[p..], node.key[p..]) orelse key.len - p;
+                const lexical = @as(f64, @floatFromInt(prefix)) / @as(f64, @floatFromInt(@max(key.len, node.key.len) - p));
+                const score = @as(f64, @floatFromInt(1000 - weight)) * cosine + @as(f64, @floatFromInt(weight)) * lexical;
+                if (score > high or (score == high and node.index < best)) {
+                    best = node.index;
+                    high = score;
+                }
+            }
+        }
+        if (best != i) return best;
+        var owned: ?S = null;
+        for (keys) |band| {
+            const entry = try self.bands.getOrPut(a, band);
+            if (!entry.found_existing) entry.value_ptr.* = .{};
+            const bucket = entry.value_ptr;
+            if (bucket.count == 32) continue;
+            if (owned == null) owned = try a.dupe(u8, codes);
+            try self.nodes.append(a, .{ .key = key, .index = i, .codes = owned.?, .norm = norm, .next = bucket.head });
+            bucket.head = self.nodes.items.len - 1;
+            bucket.count += 1;
+        }
+        return i;
+    }
+};
+
 pub const Resolution = struct {
     names: []Name,
     by_key: std.StringHashMapUnmanaged(usize),
+
+    /// Resolve only the active slice, after both local and external ACLs.
+    /// A directive names evidence on each side, never just an entity.
+    pub fn refine(self: Resolution, scratch: A, rows: []const []const Json, links: []const S, dimensions: usize, minimum: u16, weight: u16, ctx: anytype) !void {
+        if (rows.len != links.len or minimum > 1000 or weight > 1000 or (minimum == 0 and weight != 0)) return error.Forbidden;
+        var arena = std.heap.ArenaAllocator.init(scratch);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var ids: std.StringHashMapUnmanaged(usize) = .empty;
+        const decisions = try a.alloc(?usize, self.names.len);
+        @memset(decisions, null);
+        const representatives = try a.alloc(?usize, self.names.len);
+        @memset(representatives, null);
+        for (rows, 0..) |row, i| {
+            try ctx.ensureActive();
+            const index = self.by_key.get(row[3].string) orelse return error.Forbidden;
+            const entry = try ids.getOrPut(a, row[2].string);
+            if (entry.found_existing) return error.Forbidden;
+            entry.value_ptr.* = index;
+            const old = representatives[index];
+            if (old == null or std.mem.lessThan(u8, row[2].string, rows[old.?][2].string)) representatives[index] = i;
+        }
+        for (rows, links) |row, id| {
+            if (id.len == 0) continue;
+            const to = ids.get(id) orelse continue;
+            const from = ids.get(row[2].string).?;
+            const src = self.names[from].key;
+            const dst = self.names[to].key;
+            if (from == to or stem(src) == src.len or stem(dst) == dst.len or !std.mem.eql(u8, src[0..stem(src)], dst[0..stem(dst)]) or
+                (decisions[from] orelse to) != to or (decisions[to] orelse to) != to) return error.Forbidden;
+            decisions[from] = to;
+            decisions[to] = to;
+        }
+        if (minimum != 0) {
+            if (dimensions == 0 or dimensions > 1024) return error.Forbidden;
+            var index: CandidateIndex = .{};
+            for (self.names, 0..) |name, i| {
+                if (decisions[i] != null or name.canonical != i) continue;
+                try ctx.ensureActive();
+                const row = rows[representatives[i].?];
+                decisions[i] = try index.elect(a, self.names, i, row[5].string, dimensions, minimum, weight);
+            }
+        }
+        for (self.names, 0..) |*name, i| {
+            const root = name.canonical.?;
+            name.canonical = decisions[i] orelse decisions[root] orelse root;
+        }
+    }
 
     pub fn key(self: Resolution, original: S) S {
         const i = self.by_key.get(original) orelse return original;
@@ -367,4 +505,30 @@ fn editOracle(l: S, r: S) usize {
         }
     }
     return cost[r.len];
+}
+
+test "curation needs both specific visible contributions and semantic candidates stay type-local" {
+    const Ctx = struct {
+        pub fn ensureActive(_: @This()) !void {}
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try std.json.parseFromSliceLeaky([]const []const Json, a,
+        \\[["","","a","p/alice","Alice","/4A="],["","","b","p/bob","Bob","gP8="],["","","c","p/alice","ALICE","/4A="],["","","d","p/robert","Robert","gP8="],["","","e","org/bob","Org","gP8="]]
+    , .{});
+    const t = std.testing;
+    const cur = try resolveWithin(a, t.allocator, rows, 0, Ctx{});
+    try cur.refine(t.allocator, rows, &.{ "", "a", "", "", "" }, 2, 0, 0, Ctx{});
+    try t.expectEqualStrings("p/alice", cur.key("p/bob"));
+    const denied = try resolveWithin(a, t.allocator, rows[1..], 0, Ctx{});
+    try denied.refine(t.allocator, rows[1..], &.{ "a", "", "", "" }, 2, 990, 0, Ctx{});
+    try t.expectEqualStrings("p/bob", denied.key("p/bob"));
+    try t.expectEqualStrings("p/bob", denied.key("p/robert"));
+    try t.expectEqualStrings("org/bob", denied.key("org/bob"));
+    const weighted = try resolveWithin(a, t.allocator, rows, 0, Ctx{});
+    try weighted.refine(t.allocator, rows, &.{ "", "", "", "", "" }, 2, 990, 250, Ctx{});
+    try t.expectEqualStrings("p/robert", weighted.key("p/robert"));
+    try t.expectError(error.Forbidden, weighted.refine(t.allocator, rows, &.{ "b", "a", "", "", "" }, 2, 0, 0, Ctx{}));
+    try t.expectError(error.Forbidden, weighted.refine(t.allocator, rows, &.{ "e", "", "", "", "" }, 2, 0, 0, Ctx{}));
 }

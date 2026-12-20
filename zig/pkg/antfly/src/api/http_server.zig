@@ -2258,7 +2258,13 @@ pub const AuthenticatedIdentity = struct {
     trusted_changefeed_owner: ?[32]u8 = null,
     /// Issued only for a tenant audience after verification with the
     /// configured external issuer. Internal credentials never set this.
-    gateway_policy: ?struct { revision: u64, expires: i64 } = null,
+    gateway_policy: ?struct {
+        revision: u64,
+        expires: i64,
+        write_table: ?u64 = null,
+        // Set only on the request's credential after checking the live grant.
+        write_admitted: bool = false,
+    } = null,
     tenant_session: []u8 = &.{},
 
     /// True only for an audience-bound node/service credential. A generic
@@ -10121,7 +10127,21 @@ pub const ApiHttpServer = struct {
         permission: usermgr.PermissionType,
     ) ![]u8 {
         if (identity.gateway_policy) |gateway| {
-            if (permission != .read or scope.purpose != .ordinary or scope.access != .read or
+            const read = permission == .read and scope.purpose == .ordinary and scope.access == .read;
+            // A SQL mutation uses separate owner checks to find the old
+            // row, normalize its replacement, check relational constraints,
+            // and publish the new image.
+            // Each proof is scoped to one phase on the admitted target.
+            const mutation_phase = switch (scope.purpose) {
+                .update, .update_select, .delete, .delete_select, .normalize, .normalize_select, .integrity => scope.access == .read,
+                .sql_write => scope.access == .write,
+                .ordinary => false,
+            };
+            const write = permission == .write and mutation_phase and
+                gateway.write_admitted and gateway.write_table == scope.table_id and identity.tenant_session.len != 0 and
+                (if (self.tenantProfile()) |profile| profile.gateway_sql_writes else false) and
+                try tablePermissionCurrentlyAllowed(identity.*, scope.table, .read);
+            if ((!read and !write) or
                 identity.is_internal_service or identity.live_user_manager != null or
                 !std.mem.startsWith(u8, identity.credential_principal, "trusted:")) return error.RowPolicyAuthenticationRequired;
             if (!try tablePermissionCurrentlyAllowed(identity.*, scope.table, permission)) return error.Forbidden;
@@ -10267,7 +10287,10 @@ pub const ApiHttpServer = struct {
             .policy_generation = serving.generation,
             .catalog_epoch = serving.catalog_epoch,
             .purpose = purpose,
-            .access = if (sql_delegation != null and permission == .write and (purpose == .ordinary or purpose == .sql_write)) .write else .read,
+            // Local users derive access when the manager signs. Gateway
+            // credentials have no local manager to perform that conversion.
+            .access = if (permission == .write and ((sql_delegation != null and (purpose == .ordinary or purpose == .sql_write)) or
+                (authenticated.gateway_policy != null and purpose == .sql_write))) .write else .read,
         };
         const signed = if (sql_delegation) |value| delegated: {
             if (authenticated.is_internal_service) return error.Forbidden;
@@ -10505,7 +10528,13 @@ pub const ApiHttpServer = struct {
                 revision <= 0 or exp <= now or issued > now or exp -| issued > 300) return error.Unauthorized;
             const tenant = active_tenant.?;
             if (payload.get("tenant")) |claim| if (claim != .string or !std.mem.eql(u8, claim.string, tenant)) return error.Unauthorized;
-            break :blk .{ .revision = @intCast(revision), .expires = exp };
+            const write_table: ?u64 = if (payload.get("tenant_sql_write_table_id")) |field| write: {
+                const id = jsonStringValue(field) orelse return error.Unauthorized;
+                if (id.len == 0 or id[0] == '0' or id.len > 20) return error.Unauthorized;
+                for (id) |digit| if (!std.ascii.isDigit(digit)) return error.Unauthorized;
+                break :write std.fmt.parseInt(u64, id, 10) catch return error.Unauthorized;
+            } else null;
+            break :blk .{ .revision = @intCast(revision), .expires = exp, .write_table = write_table };
         } else null;
         return .{
             .username = try self.alloc.dupe(u8, subject),

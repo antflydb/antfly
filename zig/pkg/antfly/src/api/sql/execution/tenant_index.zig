@@ -113,21 +113,7 @@ fn fetch(a: A, server: *http.ApiHttpServer, table: S, digest: S, ctx: Context) !
 
 // Version 1 projection, kept in sync with the SDK publisher. Deterministic
 // signed planes avoid putting random seeds or platform hashes on the wire.
-fn queryBits(vector: []const f64) u32 {
-    var sums: [32]f64 = @splat(0);
-    for (vector, 1..) |x, n| {
-        var v: u32 = @as(u32, @intCast(n)) *% 0x9e3779b9;
-        v = (v ^ (v >> 16)) *% 0x85ebca6b;
-        v = (v ^ (v >> 13)) *% 0xc2b2ae35;
-        v ^= v >> 16;
-        for (&sums, 0..) |*sum, bit| sum.* += if ((v >> @intCast(bit)) & 1 == 1) x else -x;
-    }
-    var bits: u32 = 0;
-    for (sums, 0..) |s, i| if (s >= 0) {
-        bits |= @as(u32, 1) << @intCast(i);
-    };
-    return bits;
-}
+const queryBits = engine.resolution.queryBits;
 
 fn matchesTerm(text: S, term: S) bool {
     var words = std.mem.tokenizeAny(u8, text, " \t\n\r.,!?;:/()[]{}\"");
@@ -199,10 +185,11 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const root = try fetch(a, server, table, pub1.digest, ctx);
     var bytes: usize = root.len;
     const manifest = std.json.parseFromSliceLeaky(Manifest, a, root, .{}) catch return error.Forbidden;
-    const restricted = manifest.version >= 3 and manifest.version <= 5;
-    if ((manifest.version == 4 or manifest.version == 5) != (manifest.authority != null)) return error.Forbidden;
+    const restricted = manifest.version >= 3 and manifest.version <= 6;
+    if ((manifest.version >= 4) != (manifest.authority != null)) return error.Forbidden;
     if (manifest.authority) |policy| {
-        if ((manifest.version == 5) != (policy.authority_id != 0 or policy.max_edits != 0)) return error.Forbidden;
+        const expected: u8 = if (policy.curated or policy.similarity_milli != 0) 6 else if (policy.authority_id != 0 or policy.max_edits != 0) 5 else 4;
+        if (manifest.version != expected or policy.similarity_milli > 1000 or policy.name_weight_milli > 1000 or (policy.similarity_milli == 0 and policy.name_weight_milli != 0)) return error.Forbidden;
         if (policy.max_edits > 4 or (policy.max_edits != 0 and !policy.fuzzy)) return error.Forbidden;
     }
     if (restricted != (cut.access_digest.len != 0) or
@@ -221,6 +208,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const rows = try a.alloc([]Json, if (access) |v| v.count else manifest.rows);
     const positions = if (restricted) try a.alloc(u32, rows.len) else null;
     const mask = try a.alloc(engine.Match, rows.len);
+    const redirects = if (manifest.version == 6) try a.alloc(S, rows.len) else null;
     const edges = if (manifest.authority != null) try a.alloc([]const S, rows.len) else null;
     var withdrawn: std.StringHashMapUnmanaged(void) = .empty;
     if (edges != null) for (cut.withdrawn) |id| try withdrawn.put(a, id, {});
@@ -303,6 +291,8 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
                 const owner = page.owners[i];
                 if (!try fence.allows(a, scratch, server, ctx, owner, row[1])) continue;
                 if (fence.external) |*check| try check.add(a, row[0], owner);
+                if (owner.redirect.len != 0 and !manifest.authority.?.curated) return error.Forbidden;
+                if (redirects) |mapping| mapping[visible] = try a.dupe(u8, owner.redirect);
                 if (owner.targets.len > 128) return error.Forbidden;
                 const targets = try a.alloc(S, owner.targets.len);
                 for (owner.targets, targets) |id, *out| out.* = try a.dupe(u8, id);
@@ -335,6 +325,7 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
             rows[visible] = rows[i];
             mask[visible] = mask[i];
             edges.?[visible] = edges.?[i];
+            if (redirects) |mapping| mapping[visible] = mapping[i];
             positions.?[visible] = positions.?[i];
             visible += 1;
         }
@@ -342,6 +333,10 @@ pub fn search(a: A, scratch: A, server: *http.ApiHttpServer, ctx: Context, req: 
     const active = rows[0..visible];
     const grouping = if (manifest.authority) |policy| try engine.resolution.resolveWithin(a, scratch, active, @max(policy.max_edits, @as(u8, @intFromBool(policy.fuzzy))), ctx) else null;
     if (grouping) |g| {
+        if (redirects) |mapping| {
+            const policy = manifest.authority.?;
+            try g.refine(scratch, active, mapping[0..visible], manifest.dimensions, policy.similarity_milli, policy.name_weight_milli, ctx);
+        }
         // An edge needs the specific target contribution, even when
         // another visible record independently supports the same name.
         var by_id: std.StringHashMapUnmanaged(S) = .empty;

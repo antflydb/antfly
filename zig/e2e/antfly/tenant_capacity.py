@@ -33,7 +33,7 @@ def encode(data):
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
 
-def signed_headers(tenant, table, issuer, secret):
+def signed_headers(tenant, table, issuer, secret, *, write=False, write_table_id=None):
     now = int(time.time())
     claims = {
         "iss": issuer,
@@ -44,7 +44,12 @@ def signed_headers(tenant, table, issuer, secret):
         "iat": now,
         "exp": now + 120,
         "metadata": {"tenant_id": tenant, "tenant_ids": [tenant]},
-        "operations": ["read"],
+        "operations": ["read", "write"] if write else ["read"],
+        **(
+            {"tenant_sql_write_table_id": str(write_table_id)}
+            if write_table_id is not None
+            else {}
+        ),
         "tables": [table],
     }
     payload = (

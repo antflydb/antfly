@@ -25,6 +25,20 @@ import (
 	"testing"
 )
 
+func TestTenantFrameSize(t *testing.T) {
+	const overhead = 28
+	const largest = int(^uint(0) >> 1)
+	size, err := tenantFrameSize(maxLogFrame-overhead, overhead)
+	if err != nil || size != maxLogFrame {
+		t.Fatalf("maximum frame: %d %v", size, err)
+	}
+	for _, lengths := range [][2]int{{maxLogFrame - overhead + 1, overhead}, {largest, overhead}, {1, largest}, {-1, 0}, {0, -1}} {
+		if _, err := tenantFrameSize(lengths[0], lengths[1]); err != errTenantBackup {
+			t.Fatalf("accepted invalid frame lengths %v", lengths)
+		}
+	}
+}
+
 func TestTenantSnapshotSegments(t *testing.T) {
 	ctx := t.Context()
 	key := bytes.Repeat([]byte{7}, 32)

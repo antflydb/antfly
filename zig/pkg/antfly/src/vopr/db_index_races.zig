@@ -1517,7 +1517,7 @@ const MentionRevocation = struct {
         const raw = if (primary == 2) header ++ "{\"readers\":[\"other\"]}}}" else header ++ "{\"readers\":[\"reader\"]}}}";
         const acl = try resolver.RecordAccess.parse(a, a, raw, primary, "s", "reader");
         const rows = try std.json.parseFromSliceLeaky([]const []const std.json.Value, a,
-            \\[["t","red","a","person/alice","Alice"],["t","red","b","person/alyxe","Alyxe"]]
+            \\[["t","red","a","person/alice","Alice","/4A="],["t","red","b","person/alyxe","Alyxe","/4A="]]
         , .{});
         if (!acl.allows("r", "b", true)) return error.LostIndependentContribution;
         const start: usize = @intFromBool(!acl.allows("r", "a", true));
@@ -1525,7 +1525,20 @@ const MentionRevocation = struct {
             pub fn ensureActive(_: @This()) !void {}
         };
         const group = try resolver.resolveWithin(a, a, rows[start..], 2, context{});
-        return std.mem.eql(u8, group.label(group.key("person/alyxe")), "Alice");
+        const elected_alice = std.mem.eql(u8, group.label(group.key("person/alyxe")), "Alice");
+        // Exercise each independent election path in exactly the same
+        // capture, withdrawal, restoration and release interleavings.
+        const links = [_][]const u8{ "", "a" };
+        const empty = [_][]const u8{ "", "" };
+        const curated = try resolver.resolveWithin(a, a, rows[start..], 0, context{});
+        try curated.refine(a, rows[start..], links[start..], 2, 0, 0, context{});
+        const semantic = try resolver.resolveWithin(a, a, rows[start..], 0, context{});
+        try semantic.refine(a, rows[start..], empty[start..], 2, 1000, 0, context{});
+        for ([_]resolver.Resolution{ curated, semantic }) |result| {
+            if (std.mem.eql(u8, result.label(result.key("person/alyxe")), "Alice") != elected_alice)
+                return error.InconsistentVisibleRepresentative;
+        }
+        return elected_alice;
     }
     pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
         var arena = std.heap.ArenaAllocator.init(a);
@@ -1566,6 +1579,50 @@ const MentionRevocation = struct {
     }
 };
 
+test "DB index request races VOPR exact replays bounded semantic candidates at ten thousand visible mentions" {
+    const resolver = @import("antfly_local_sources").sql_runtime.tenant_retrieval.resolution;
+    const context = struct {
+        pub fn ensureActive(_: @This()) !void {}
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pairs = 5000;
+    const rows = try a.alloc([]const std.json.Value, 2 * pairs);
+    const links = try a.alloc([]const u8, rows.len);
+    @memset(links, "");
+    // Each pair has one unique 32-dimensional sign vector. The second
+    // name can miss the first in a full band but must never join a peer.
+    for (0..pairs) |i| {
+        const signs = @as(u32, @intCast(i + 1)) *% 0x9e3779b9;
+        var codes: [32]u8 = undefined;
+        for (&codes, 0..) |*byte, bit| byte.* = if ((signs >> @intCast(bit)) & 1 == 1) 150 else 106;
+        const encoder = std.base64.standard.Encoder;
+        const encoded = encoder.encode(try a.alloc(u8, encoder.calcSize(codes.len)), &codes);
+        for (0..2) |j| {
+            const key = try std.fmt.allocPrint(a, "person/{d:0>5}-{d}", .{ i, j });
+            const row = try a.alloc(std.json.Value, 6);
+            @memset(row, .{ .string = key });
+            row[5] = .{ .string = encoded };
+            rows[2 * i + j] = row;
+        }
+    }
+    const groups = try resolver.resolveWithin(a, std.testing.allocator, rows, 0, context{});
+    try groups.refine(std.testing.allocator, rows, links, 32, 1000, 0, context{});
+    var recalled: usize = 0;
+    for (0..pairs) |i| {
+        const first = rows[2 * i][3].string;
+        const second = rows[2 * i + 1][3].string;
+        try std.testing.expectEqualStrings(first, groups.key(first));
+        const elected = groups.key(second);
+        if (std.mem.eql(u8, first, elected)) {
+            recalled += 1;
+        } else try std.testing.expectEqualStrings(second, elected);
+    }
+    std.debug.print("tenant semantic matching identical pairs={d}/{d}\n", .{ recalled, pairs });
+    try std.testing.expect(recalled >= pairs * 95 / 100);
+}
+
 test "DB index request races VOPR exact replays live mention revocation and restoration" {
     const S = MentionRevocation;
     const a = std.testing.allocator;
@@ -1578,7 +1635,7 @@ test "DB index request races VOPR exact replays live mention revocation and rest
         .{ S.revoke, S.restore, S.capture, S.release },
     }) |order| {
         var script = vopr.choice.Scripted{ .selections = &order };
-        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-acl-v5", .target = "native", .optimize = @tagName(builtin.mode) });
+        var artifact = try vopr.runner.run(S, a, script.source(), .{ .system = "antfly", .transition_budget = 4, .source_revision = "knowledge-acl-v6", .target = "native", .optimize = @tagName(builtin.mode) });
         defer artifact.deinit();
         try std.testing.expectEqual(@as(u64, 0), artifact.summary.?.property_failures);
         var replay = try vopr.replay.exact(S, a, &artifact);

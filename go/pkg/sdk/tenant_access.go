@@ -145,7 +145,7 @@ func (m *tenantManifest) contributionVersionValid() bool {
 	if m.Authority == nil {
 		return m.Version == 3
 	}
-	return m.Version == m.Authority.version() && m.Authority.MaxEdits <= 4 && (m.Authority.MaxEdits == 0 || m.Authority.Fuzzy)
+	return m.Version == m.Authority.version() && m.Authority.validMatching()
 }
 
 // Use the authenticated sorted page boundaries to visit only directories

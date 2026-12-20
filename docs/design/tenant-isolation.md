@@ -50,12 +50,32 @@ and policy tables private, including on other listeners and older nodes.
 
 ### PostgreSQL wire protocol
 
+Adding `tenant_isolation` enables authentication when the setting is
+omitted. Explicitly disabling it fails configuration validation.
+
 A listener requires `pgwire_reads` and an explicit grants table. Its backend
 exposes authenticated Describe and Execute for one-shot SELECT statements in
 `default.public`. Both acquire tenant capacity, read the grant, record policy
 generations while binding and validate both before returning. The configuration
 rejects replication publication and spool settings. The listener exposes no
 replication, native streaming or COPY callbacks.
+
+With `pgwire_writes` enabled, Describe and Execute bind autocommit DML to
+the same restricted table resolver and transaction callbacks as HTTP SQL.
+The grant is a commit predicate. Validate prepared table bindings before
+publication and recheck grant and policy observations before releasing
+`RETURNING`. Suspended portals retain the original grant, credential
+revision and policy stamps. Each subsequent page checks them again without
+executing the mutation. Revocation after commit can suppress the response.
+Check the committed row before retrying a write whose result was lost.
+
+For [gateway SQL writes](../reference/auth.md#gateway-sql-writes), the
+request credential records approval for one physical target after checking
+the profile, grant and signed ID. Issue separate proofs for the old-row
+scan, normalization, relational integrity checks and SQL publication.
+Only publication has write access.
+Every phase checks the admitted physical ID and both table permissions.
+Token expiry still bounds each proof's lifetime.
 
 `pgwire_sessions` additionally permits read-only READ COMMITTED blocks
 and buffered SELECT cursors. A bare BEGIN selects read-only mode. Reject
@@ -631,7 +651,8 @@ The server accepts no tenant-supplied executable or file path.
 | Uniform evidence | Use the protected audience projection. The caller cannot choose the audience. |
 | Published contributions | Bind an ordinal bitmap to a specific immutable publication, credential, revision and expiry. Skip denied directories and intersect postings with that bitmap before fetching vectors. |
 | Live contributions | Check current source and record permissions, deduplicate observations and validate the grant, records and catalog entries together with version and digest predicates in a distributed read-only prepare. |
-| External authority | Optional version 5 extension for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
+| [Reader-specific resolution](source-knowledge.md#reader-specific-resolution) | Version 6 builds semantic candidates only after the last ACL intersection. Both named contributions must survive for a curation decision to apply. |
+| External authority | Optional version 5 or 6 extension for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
 
 The document posting directory lives in the private control table under
 `c1/<table-id>/t/<tenant>/i1/`. Each document has a reverse directory
@@ -806,6 +827,35 @@ The tenant profile excludes unrestricted SQL sessions, cluster backups,
 physical WAL, general changefeeds, native host programs, agents and MCP.
 These paths can cross tenant boundaries or retain authority beyond an
 individual request. Keep administrative operations on private credentials and listeners.
+
+### Reproducing SQL write and resolver checks
+
+Build the server and run these commands from the repository root. The
+PostgreSQL cases use disposable ports and three local metadata processes
+plus three data processes. The SDK probe runs inside the mounted SQL tests.
+
+```sh
+(cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
+(cd zig && ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test db-index-race-vopr-test)
+(cd zig && ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly pytest e2e/antfly/test_tenant_failover.py -k 'tenant_pgwire or tenant_gateway_sql_writes or tenant_native_sql_writes')
+```
+
+The local SDK run staged and granted 10,000 live mentions across 100
+records in 48.52 seconds. An exact read took 7.47 seconds. After the ACL
+and revision changes, a read took 7.99 seconds and 9,899 mentions were
+eligible. This case uses edit-distance matching. A separate version 6
+generation uses orthogonal vectors with fuzzy matching disabled. It verifies
+that a visible redirect merges the names and that withdrawing the source
+mention removes the alias and the relationship. The retrieval benchmark
+on 10,000 documents recovered 98 of 100 exact results across ten queries.
+It measures search recall, independently of entity matching.
+
+The DB index race VOPR target also measures semantic matching on a
+synthetic set of 5,000 distinct 32-dimensional sign vectors with two
+different spellings per vector. At a cosine threshold of 1.0 the bounded
+index joined 4,982 of 5,000 identical pairs (99.64%) with zero merges
+between distinct vectors. The 18 missed pairs remained separate. Real
+embeddings and label distributions need their own recall measurement.
 
 ### Replaying interrupted index operations
 

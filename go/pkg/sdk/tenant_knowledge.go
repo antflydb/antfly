@@ -29,17 +29,21 @@ import (
 // Source-backed projections provide a second, independently checked
 // authority. The job stream cannot choose privileged lookup targets.
 type tenantLivePolicy struct {
-	AuthorityID    uint32 `json:"authority_id,omitempty"`
-	MaxEdits       uint8  `json:"max_edits,omitempty"`
-	SourceTable    string `json:"source_table"`
-	SourceTableID  uint64 `json:"source_table_id"`
-	CatalogTable   string `json:"catalog_table"`
-	CatalogTableID uint64 `json:"catalog_table_id"`
-	Namespace      string `json:"namespace"`
-	Promote        bool   `json:"promote"`
-	Fuzzy          bool   `json:"fuzzy"`
+	Curated         bool   `json:"curated,omitempty"`
+	SimilarityMilli uint16 `json:"similarity_milli,omitempty"`
+	NameWeightMilli uint16 `json:"name_weight_milli,omitempty"`
+	AuthorityID     uint32 `json:"authority_id,omitempty"`
+	MaxEdits        uint8  `json:"max_edits,omitempty"`
+	SourceTable     string `json:"source_table"`
+	SourceTableID   uint64 `json:"source_table_id"`
+	CatalogTable    string `json:"catalog_table"`
+	CatalogTableID  uint64 `json:"catalog_table_id"`
+	Namespace       string `json:"namespace"`
+	Promote         bool   `json:"promote"`
+	Fuzzy           bool   `json:"fuzzy"`
 }
 type tenantLiveOwner struct {
+	Redirect      string   `json:"redirect,omitempty"`
 	SourceID      string   `json:"source_id"`
 	RecordKey     string   `json:"record_key"`
 	Revision      string   `json:"revision"`
@@ -61,15 +65,23 @@ var (
 )
 
 func (p tenantLivePolicy) version() int {
+	if p.Curated || p.SimilarityMilli != 0 {
+		return 6
+	}
 	if p.MaxEdits != 0 || p.AuthorityID != 0 {
 		return 5
 	}
 	return 4
 }
 
+func (p tenantLivePolicy) validMatching() bool {
+	return p.MaxEdits <= 4 && (p.MaxEdits == 0 || p.Fuzzy) && p.SimilarityMilli <= 1000 && p.NameWeightMilli <= 1000 &&
+		(p.NameWeightMilli == 0 || p.SimilarityMilli != 0)
+}
+
 func (a *tenantAuthority) validate(rows []TenantEvidence) error {
 	p := a.Policy
-	if p.MaxEdits > 4 || (p.MaxEdits != 0 && !p.Fuzzy) || len(a.Owners) != len(rows) || p.CatalogTableID == 0 || p.SourceTableID == 0 || p.CatalogTableID == p.SourceTableID ||
+	if !p.validMatching() || len(a.Owners) != len(rows) || p.CatalogTableID == 0 || p.SourceTableID == 0 || p.CatalogTableID == p.SourceTableID ||
 		!strings.HasPrefix(p.SourceTable, "knowledge_src_") || !tenantIdentifier.MatchString(p.CatalogTable) || !tenantIdentifier.MatchString(p.SourceTable) ||
 		!liveNamespacePattern.MatchString(p.Namespace) {
 		return errors.New("invalid source authority")
@@ -81,6 +93,8 @@ func (a *tenantAuthority) validate(rows []TenantEvidence) error {
 	}
 	type mention struct{ key, local string }
 	seen := make(map[mention]bool, len(rows))
+	redirects := make(map[string]string)
+	destinations := make(map[string]bool)
 	for _, row := range rows {
 		o, ok := a.Owners[row.ID]
 		prefix := "source://job/" + o.SourceID + "/records/k1/" + domain
@@ -90,6 +104,14 @@ func (a *tenantAuthority) validate(rows []TenantEvidence) error {
 			return errors.New("unbound contribution")
 		}
 		seen[identity] = true
+		if o.Redirect != "" {
+			src, dst := row.EntityID, byID[o.Redirect]
+			if !p.Curated || dst == "" || src == dst || src[:strings.LastIndex(src, "/")+1] != dst[:strings.LastIndex(dst, "/")+1] ||
+				destinations[src] || redirects[dst] != "" || (redirects[src] != "" && redirects[src] != dst) {
+				return errors.New("unbound, ambiguous or chained knowledge redirect")
+			}
+			redirects[src], destinations[dst] = dst, true
+		}
 		// Both the evidence edge and the entity edge must come from the
 		// same record. A visible peer cannot stand in for a denied target.
 		neighbors := make(map[string]bool, len(o.Targets))

@@ -174,16 +174,40 @@ func TestContributionRecordRequiresLiveOwner(t *testing.T) {
 	}
 }
 
+func TestProjectionCuratedRedirect(t *testing.T) {
+	q := &KnowledgeProjection{seen: map[string]int{"a": 0, "b": 1, "c": 2}}
+	for _, id := range []string{"ns/person/a", "ns/person/b", "ns/org/c"} {
+		q.events = append(q.events, knowledgeEvent{Evidence: contribution{EntityID: id}})
+	}
+	require.Error(t, q.Redirect("a", "b"))
+	q.curated = true
+	require.Error(t, q.Redirect("a", "missing"))
+	require.Error(t, q.Redirect("missing", "b"))
+	require.Error(t, q.Redirect("a", "c"))
+	require.NoError(t, q.Redirect("a", "b"))
+	require.Error(t, q.Redirect("a", "b"))
+	require.Equal(t, "b", q.events[0].redirect)
+}
+
 func TestTenantAuthorityPin(t *testing.T) {
 	p, pins := sharedFixtureResolution(t, "http://127.0.0.1:8080", true, true)
 	d := pins[0]
 	initial, err := d.RecordNamespace()
 	require.NoError(t, err)
-	for _, kind := range []string{"authority", "distance", "missing", "excess", "mixed"} {
+	for _, kind := range []string{"authority", "distance", "curated", "semantic", "weight", "threshold", "missing", "excess", "mixed"} {
 		changed := d
 		switch kind {
 		case "authority":
 			changed.AuthorityID++
+		case "curated":
+			changed.Curated = true
+		case "semantic":
+			changed.SimilarityMilli = 900
+			changed.NameWeightMilli = 50
+		case "weight":
+			changed.NameWeightMilli = 10
+		case "threshold":
+			changed.SimilarityMilli = 1001
 		case "distance":
 			changed.MaxEdits = 4
 		case "missing":
@@ -194,7 +218,7 @@ func TestTenantAuthorityPin(t *testing.T) {
 			changed.ContributionACL = false
 		}
 		value, err := changed.RecordNamespace()
-		if kind == "authority" || kind == "distance" {
+		if kind == "authority" || kind == "distance" || kind == "curated" || kind == "semantic" {
 			require.NoError(t, err)
 			require.NotEqual(t, initial, value)
 		} else {

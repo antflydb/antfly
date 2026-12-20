@@ -36,6 +36,10 @@ pub const Profile = struct {
     /// Zero preserves deployments that have never enrolled an epoch.
     grant_epoch: u64 = 0,
     pgwire_reads: bool = false,
+    /// Reuse guarded SQL set mutations for autocommit DML.
+    pgwire_writes: bool = false,
+    /// Require a signed table ID and a per-credential write grant.
+    gateway_sql_writes: bool = false,
     /// Permit credential-bound read-only blocks and buffered SELECT cursors.
     pgwire_sessions: bool = false,
     tables: []const Table,
@@ -165,8 +169,8 @@ pub const Profile = struct {
 
     pub fn validate(self: Profile) !void {
         try self.transaction_limits.validate();
-        if (self.pgwire_sessions and !self.pgwire_reads) return error.InvalidConfig;
-        if ((self.pgwire_reads or self.grant_epoch != 0) and self.grants_table_id == null) return error.InvalidConfig;
+        if ((self.pgwire_sessions or self.pgwire_writes) and !self.pgwire_reads) return error.InvalidConfig;
+        if ((self.pgwire_reads or self.gateway_sql_writes or self.grant_epoch != 0) and self.grants_table_id == null) return error.InvalidConfig;
         if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
         if (self.external_acl) |acl| {
             if (self.grants_table_id == null or acl.authority_id == 0 or acl.port == 0 or acl.timeout_ms == 0 or acl.timeout_ms > 30000)
@@ -474,6 +478,8 @@ test "native SQL, snapshot, log and executable job capabilities are independent 
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     entry.allow_global_conflicts = false;
     try profile.validate();
+    profile.pgwire_writes = true;
+    try std.testing.expectError(error.InvalidConfig, profile.validate());
     profile.pgwire_sessions = true;
     try std.testing.expectError(error.InvalidConfig, profile.validate());
     profile.pgwire_reads = true;

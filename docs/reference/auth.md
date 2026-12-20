@@ -323,7 +323,9 @@ policy DDL above for the grant and activation.
 
 The optional `tenant_isolation` setting in the native server configuration
 admits one-shot HTTP SQL reads and explicitly enabled document and pgwire operations.
-Authentication defaults remain unchanged when the setting is absent. Configure every public node
+Providing the profile enables authentication automatically. An explicit
+`"enable_auth": false` fails startup. Deployments without the profile
+retain their authentication settings. Configure every public node
 before exposing it. Configure `antfly.trusted_principal.secret` with at
 least 32 bytes and set `antfly.trusted_principal.issuer`. Distributed
 deployments also need a separate `antfly.internal_service.secret` and
@@ -397,7 +399,44 @@ COMMIT;
 A changed grant invalidates the block even when the audience and public
 revision stay the same. Roll back before starting another transaction.
 Revocation also blocks delivery of buffered rows. Keep COPY, physical
-replication, advisory locks, sequences and writes off this listener.
+replication, advisory locks and sequences off this listener.
+
+### Tenant pgwire writes
+
+Set `"pgwire_writes": true` alongside `"pgwire_reads": true` and the
+pinned `grants_table_id`. Enable `sql_set_writes` on the target document
+stream or `native_sql_writes` on the target permanent table. The client
+needs read and write permissions and an active grant. Use autocommit,
+including with prepared statements and `RETURNING`. Explicit blocks
+remain read-only. The server rejects writes with credential row filters.
+Provision local accounts on each listener that authenticates the client.
+For example, a data listener and a separate metadata HTTP ingress can have
+independent user stores. A single shared live grant still governs the same
+tenant and credential principal across those ingresses.
+
+```sql
+UPDATE documents SET label = $1 WHERE _id = $2 RETURNING label;
+```
+
+### Gateway SQL writes
+
+Grant this capability separately on each side of the trust boundary.
+
+1. Enable `"gateway_sql_writes": true` under `tenant_isolation`. Pin the
+   grants table and opt in the destination as above. PostgreSQL clients
+   also need both pgwire switches.
+2. Set `gateway_sql_writes` on the live grant for the tenant and trusted
+   principal. Rotate the grant when withdrawing access.
+3. Have the issuer sign a user assertion with `read` and `write` on the
+   logical table and a `tenant_sql_write_table_id` claim containing the
+   physical ID as a decimal string. Issue a fresh assertion after a
+   table replacement. Never take this ID from an untrusted request.
+
+The gateway can execute single-statement INSERT, UPDATE and DELETE over
+HTTP SQL and pgwire. The server checks the target ID and both permissions
+for each phase of the mutation, including old-row reads, normalization and
+relational integrity checks. Direct document mutations, delegated view proofs and
+administrative jobs remain unavailable to that credential.
 
 ### SQL writes on existing tables
 
@@ -1503,7 +1542,7 @@ A missing, expired or mismatched access object fails closed. The plain
 #### Live source authorization
 
 Use the [standalone source projection](../design/source-knowledge.md#contribution-access-on-shared-entities)
-and `StageTenantKnowledge` for versions 4 and 5. These add immutable table IDs,
+and `StageTenantKnowledge` for versions 4 through 6. These add immutable table IDs,
 source and record bindings, lease deadlines and local mention IDs to
 the protected publication. Only a trusted operator can select the
 projection. Clients use the same `SearchTenantIndex` call. After upgrading
@@ -1519,8 +1558,10 @@ coordinator even on read requests. A conflict, unavailable participant or
 unconfirmed visibility blocks the result. Each request has its own lookup
 cache. Budget for one lookup per distinct record and source plus validation
 across all participating shards.
-Version 4 covers changes committed to Antfly. For a direct upstream
-check, configure version 5 as described below.
+Version 4 covers changes committed to Antfly. Version 5 adds a configurable
+edit radius and optional direct upstream checks. Version 6 also supports
+[reader-specific semantic resolution and curation](../design/source-knowledge.md#reader-specific-resolution).
+Both newer versions support the upstream check described below.
 
 Optional fuzzy matching and alias promotion run after these checks.
 Only visible evidence can select a representative name, support a score
@@ -1704,10 +1745,10 @@ Shared index statistics and timing isolation remain unqualified.
 | --- | --- |
 | Native SQL over HTTP | Local Basic and API-key proofs use the owner evaluator. Each base relation needs its own grant. The join regression covers independent credential filters, outer join NULLs and restart. |
 | Document owners | Primary lookup, bounded scan and SQL document sessions check the complete stored document before projecting fields. The document evaluator supports top-level string columns. Missing or non-string required values deny the row. Batch and transaction gates check existing and proposed images. Distributed mutation recovery still needs qualification. |
-| Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. Gateway writes and delegated view proofs remain denied. Strip untrusted principal and internal headers at ingress. |
+| Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. A [gateway SQL write](#gateway-sql-writes) also requires a signed physical table ID and separate deployment and grant permissions. Strip untrusted principal and internal headers at ingress. |
 | Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, scoped document postings, per-request retrieval or verified collection indexes with bounded traversal. The opt-in document query uses authorized primary images. General persistent search and graph routes stay closed. |
 | Remote and forwarded requests | Participating owners need the signed proof and current generation. Forwarded document reads also require internal service authentication and a policy acknowledgement before consuming a successful response. The quota test transfers leadership and stops a data leader among three local voters. Local tests cover one rolling upgrade and fresh-cluster recovery. Qualify your upgrade path, remote fallbacks, recovery procedure and independent host failure on the intended deployment. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
-| pgwire | Opt-in SELECT, read-only transactions and buffered cursors with grant and policy rechecks. Use a protected listener. |
+| pgwire | Opt-in SELECT, read-only transactions, buffered cursors and [autocommit DML](#tenant-pgwire-writes) with grant and policy rechecks. Use a protected listener. |
 | MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
 | Cursor and change delivery | Document pages, change polls and the private logical log recheck permission per request. General CDC and unrestricted retained cursors remain closed. |
