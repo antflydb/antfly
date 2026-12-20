@@ -115,7 +115,7 @@ pub const Owner = struct {
         _ = try (try std.json.parseFromSliceLeaky(graph.outcomes.Outcome, self.a, bytes, .{})).result();
         return source.admitted(self.captured.metadata_group_id);
     }
-    pub fn prepare(self: *Owner, input: contract.TableCommitRequest) !contract.TableCommitRequest {
+    pub fn prepare(self: *Owner, input: contract.TableCommitRequest, reads: anytype) !contract.TableCommitRequest {
         if (self.prepared != null or input.relational_schema_version != null or input.schema_version != null) return error.CatalogGenerationChanged;
         try self.context.ensureActive();
         var keys: std.StringHashMapUnmanaged(void) = .empty;
@@ -132,7 +132,7 @@ pub const Owner = struct {
         const reader = self.server.table_reads orelse return error.IntegrityCatalogUnavailable;
         for (read.entries, 0..) |*entry, index| {
             const key = iterator.next().?.*;
-            const old = try reader.lookup(self.a, input.table_name, key, .{ .include_primary_digest = true, .execution_deadline_ns = self.context.deadline_ns, .execution_io = self.context.deadline_io, .cancellation = self.context.cancellation }, .read_index);
+            const old = try reads.lookup(false, self.context, self.server.embedding_provider_runtime.io, reader, self.a, input.table_name, key, .{ .include_primary_digest = true, .execution_deadline_ns = self.context.deadline_ns, .execution_io = self.context.deadline_io, .cancellation = self.context.cancellation });
             if (old) |value| {
                 if (value.version == 0 or value.expected_content_digest == null) return error.MissingPrimaryObservation;
                 try self.charge(value.json.len);

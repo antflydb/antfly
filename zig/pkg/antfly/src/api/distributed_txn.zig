@@ -717,6 +717,7 @@ pub const ParticipantWorker = struct {
             table_name: []const u8,
             req: TxnResolveRequest,
             deadline_ns: u64,
+            cancellation: db_mod.types.CancellationToken,
         ) anyerror!void = null,
         status_group_until: ?*const fn (
             ptr: *anyopaque,
@@ -776,12 +777,17 @@ pub const ParticipantWorker = struct {
     }
 
     pub fn resolveGroupUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+        return self.resolveBarrierUntil(alloc, group_id, table_name, req, deadline_ns, .none);
+    }
+
+    fn resolveBarrierUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+        try cancellation.check();
         try ensureDecisionRecoveryDeadline(deadline_ns);
         // A legacy implementation cannot prove that its routing or transport
         // honors this deadline. Fail closed instead of turning a bounded
         // recovery operation back into an unbounded request.
         const resolve = self.vtable.resolve_group_until orelse return error.CommitDecisionUnknown;
-        try resolve(self.ptr, alloc, group_id, table_name, req, deadline_ns);
+        try resolve(self.ptr, alloc, group_id, table_name, req, deadline_ns, cancellation);
     }
 
     pub fn statusGroupUntil(self: ParticipantWorker, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, txn_id: db_mod.types.TxnId, deadline_ns: u64) !db_mod.types.TxnStatus {
@@ -1309,14 +1315,14 @@ pub const HostedParticipantWorker = struct {
         try resolveGroupWithin(ptr, alloc, group_id, table_name, req, cancellation, self.recovery_deadline_ns, false);
     }
 
-    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
-        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, .none, deadline_ns, false);
+    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+        try resolveGroupWithin(ptr, alloc, group_id, table_name, req, cancellation, deadline_ns, false);
     }
 
     fn resolveGroupWithin(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, cancellation: db_mod.types.CancellationToken, deadline_ns: ?u64, through_service: bool) !void {
         const self: *HostedParticipantWorker = @ptrCast(@alignCast(ptr));
         if (deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
-        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0 };
+        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns orelse 0, .parent = cancellation };
         const operation_cancellation = if (deadline_ns != null) deadline_cancellation.token() else cancellation;
         var route = (try (if (req.route_fence) |fence| table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader) else table_router.resolveGroupRoute(alloc, self.catalog, self.router, group_id, .prefer_leader))) orelse return error.UnknownGroup;
         defer route.deinit(alloc);
@@ -1608,6 +1614,7 @@ fn ensureDecisionRecoveryDeadline(deadline_ns: u64) !void {
 }
 
 const DecisionRecoveryCancellation = struct {
+    parent: db_mod.types.CancellationToken = .none,
     deadline_ns: u64,
 
     fn token(self: *const DecisionRecoveryCancellation) db_mod.types.CancellationToken {
@@ -1616,6 +1623,7 @@ const DecisionRecoveryCancellation = struct {
 
     fn isCancelled(ptr: *const anyopaque) bool {
         const self: *const DecisionRecoveryCancellation = @ptrCast(@alignCast(ptr));
+        self.parent.check() catch return true;
         return platform_time.monotonicNs() >= self.deadline_ns;
     }
 };
@@ -1698,9 +1706,9 @@ pub const LocalTableWriteParticipantWorker = struct {
         _ = (try resolveGroupLocalWithRequest(self.writes, alloc, group_id, table_name, req, cancellation)) orelse return error.UnknownGroup;
     }
 
-    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+    fn resolveGroupUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
         try ensureDecisionRecoveryDeadline(deadline_ns);
-        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns };
+        var deadline_cancellation = DecisionRecoveryCancellation{ .deadline_ns = deadline_ns, .parent = cancellation };
         try resolveGroupWithCancellation(ptr, alloc, group_id, table_name, req, deadline_cancellation.token());
     }
 
@@ -3910,18 +3918,29 @@ fn executeMultiTableCommitOnce(
                     });
                     return error.CommitDecisionUnknown;
                 };
-                switch (durable_status) {
-                    .committed => {
+                switch (durable_status.status) {
+                    .committed => barrier: {
                         abort_on_error = false;
-                        // The decision is durable, but the requested sync or
-                        // visibility barrier did not complete. Preserve that
-                        // failure while finishing best-effort propagation.
+                        var failure = durable_status.barrier_failure orelse break :barrier;
+                        // A status lookup may find the durable decision after
+                        // leadership changes. Reissue only that same decision
+                        // with its original epoch and sync level, once.
+                        if (retryStatementDelivery(failure)) retry: {
+                            allowStatementRediscovery(options) catch break :retry;
+                            const limit = platform_time.monotonicNs() +| coordinator_resolution_timeout_ns;
+                            const deadline = @min(limit, options.external_deadline_ns orelse limit);
+                            worker.resolveBarrierUntil(alloc, participant.group_id, participant.table_name, decision, deadline, options.post_commit_cancellation) catch |retry_err| {
+                                failure = retry_err;
+                                break :retry;
+                            };
+                            break :barrier;
+                        }
                         std.log.warn("transaction commit visibility barrier failed table={s} group_id={} err={s}", .{
-                            participant.table_name, participant.group_id, @errorName(err),
+                            participant.table_name, participant.group_id, @errorName(failure),
                         });
                         visibility_pending = true;
-                        visibility_repair_required = err == error.EnrichmentWorkerFailed;
-                        visibility_retry_pending = err != error.EnrichmentWorkerFailed;
+                        visibility_repair_required = failure == error.EnrichmentWorkerFailed;
+                        visibility_retry_pending = !visibility_repair_required;
                     },
                     .pending => {
                         // Once the commit submission may have crossed the
@@ -4051,13 +4070,20 @@ const coordinator_resolution_retry_ns: u64 = 25 * std.time.ns_per_ms;
 /// identity. Status is probed after every failed submission; retries are
 /// idempotent and occur only on this failure path, keeping the normal commit
 /// path at one Raft round trip.
+// Durable status alone says nothing about completion of a requested
+// visibility barrier. Only an exact resolve response proves both.
+const DecisionRecovery = struct {
+    status: db_mod.types.TxnStatus,
+    barrier_failure: ?anyerror,
+};
+
 fn resolveCoordinatorDecisionAfterFailure(
     alloc: std.mem.Allocator,
     worker: ParticipantWorker,
     participant: ParticipantTxn,
     decision: TxnResolveRequest,
     initial_resolve_error: anyerror,
-) !db_mod.types.TxnStatus {
+) !DecisionRecovery {
     return try resolveCoordinatorDecisionAfterFailureUntil(
         alloc,
         worker,
@@ -4075,7 +4101,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
     decision: TxnResolveRequest,
     initial_resolve_error: anyerror,
     deadline_ns: u64,
-) !db_mod.types.TxnStatus {
+) !DecisionRecovery {
     var attempts: usize = 1;
     var last_resolve_error = initial_resolve_error;
     var last_status_error: ?anyerror = null;
@@ -4091,7 +4117,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             break :status_failure null;
         };
         if (status) |observed| switch (observed) {
-            .committed, .aborted => return observed,
+            .committed, .aborted => return .{ .status = observed, .barrier_failure = last_resolve_error },
             .pending => {},
         };
         if (platform_time.monotonicNs() >= deadline_ns) {
@@ -4115,7 +4141,7 @@ fn resolveCoordinatorDecisionAfterFailureUntil(
             if (now_ns < deadline_ns) sleepNs(@min(coordinator_resolution_retry_ns, deadline_ns - now_ns));
             continue;
         };
-        return .committed;
+        return .{ .status = .committed, .barrier_failure = null };
     }
 }
 
@@ -8628,7 +8654,8 @@ fn consumerTests() type {
                     self.status_calls += 1;
                     return error.InjectedStatusFailure;
                 }
-                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     try ensureDecisionRecoveryDeadline(deadline_ns);
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
@@ -8647,7 +8674,8 @@ fn consumerTests() type {
                 .{ .txn_id = txn_id, .commit_version = 10_001, .status = .committed, .topology_epoch = 0, .sync_level = .write },
                 error.InjectedResolveFailure,
             );
-            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status);
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status.status);
+            try std.testing.expect(status.barrier_failure == null);
             try std.testing.expectEqual(@as(usize, 1), recorder.status_calls);
             try std.testing.expectEqual(@as(usize, 1), recorder.resolve_calls);
         }
@@ -8680,7 +8708,8 @@ fn consumerTests() type {
                     self.status_calls += 1;
                     return error.InjectedStatusFailure;
                 }
-                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     try ensureDecisionRecoveryDeadline(deadline_ns);
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
@@ -8735,7 +8764,8 @@ fn consumerTests() type {
                     try std.testing.expectEqual(self.expected_deadline_ns, deadline_ns);
                     return error.InjectedStatusFailure;
                 }
-                fn resolveUntil(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     self.resolve_until_calls += 1;
                     try std.testing.expectEqual(self.expected_deadline_ns, deadline_ns);
@@ -8754,7 +8784,8 @@ fn consumerTests() type {
                 error.InjectedResolveFailure,
                 deadline_ns,
             );
-            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status);
+            try std.testing.expectEqual(db_mod.types.TxnStatus.committed, status.status);
+            try std.testing.expect(status.barrier_failure == null);
             try std.testing.expectEqual(@as(usize, 1), recorder.status_until_calls);
             try std.testing.expectEqual(@as(usize, 1), recorder.resolve_until_calls);
 
@@ -10609,6 +10640,7 @@ fn consumerTests() type {
                 abort_calls: usize = 0,
                 second_conflict: bool = false,
                 retry_ambiguous_coordinator: bool = false,
+                lost_leader: bool = false,
                 worker_failure: bool = false,
                 post_commit_policy_failure: ?anyerror = null,
                 follower_retry_pending: bool = false,
@@ -10640,6 +10672,13 @@ fn consumerTests() type {
                     }
                     if (group_id == 7001) {
                         self.coordinator_resolve_calls += 1;
+                        if (self.lost_leader) {
+                            self.first_committed = true;
+                            if (self.coordinator_resolve_calls == 1) return error.LeaderUnavailable;
+                            self.coordinator_retry_sync_level = req.sync_level;
+                            if (self.worker_failure) return error.EnrichmentWorkerFailed;
+                            return;
+                        }
                         if (self.retry_ambiguous_coordinator) {
                             if (self.coordinator_resolve_calls == 1) return error.InjectedPostCommitAckFailure;
                             self.coordinator_retry_sync_level = req.sync_level;
@@ -10661,7 +10700,8 @@ fn consumerTests() type {
                     if (group_id == 7001 and self.first_committed) return .committed;
                     return .pending;
                 }
-                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64) !void {
+                fn resolveUntil(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: TxnResolveRequest, deadline_ns: u64, cancellation: db_mod.types.CancellationToken) !void {
+                    try cancellation.check();
                     try ensureDecisionRecoveryDeadline(deadline_ns);
                     return try resolve(ptr, alloc, group_id, table_name, req);
                 }
@@ -10904,7 +10944,31 @@ fn consumerTests() type {
                 .{ .report_post_commit_failure = false },
             );
             try std.testing.expect(ambiguous == .committed);
+            try std.testing.expect(!ambiguous.committed.visibility_pending);
             try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .write), recorder.coordinator_retry_sync_level);
+            for ([_]bool{ false, true }) |repair_required| {
+                recorder = .{ .lost_leader = true, .worker_failure = repair_required };
+                const recovered = try executeMultiTableCommitWithOptions(
+                    std.testing.allocator,
+                    FakeCatalog.iface(),
+                    recorder.worker(),
+                    ambiguous_txn_id,
+                    40_000,
+                    40_001,
+                    &.{.{ .table_name = "docs", .writes = &.{
+                        .{ .key = "doc:a", .value = "{}" },
+                        .{ .key = "doc:z", .value = "{}" },
+                    } }},
+                    .enrichments,
+                    null,
+                    .{ .report_post_commit_failure = false },
+                );
+                try std.testing.expectEqual(repair_required, recovered.committed.visibility_pending);
+                try std.testing.expectEqual(repair_required, recovered.committed.visibility_repair_required);
+                try std.testing.expectEqual(@as(usize, 2), recorder.coordinator_resolve_calls);
+                try std.testing.expectEqual(@as(?db_mod.types.SyncLevel, .enrichments), recorder.coordinator_retry_sync_level);
+                try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
+            }
             try std.testing.expectEqual(@as(usize, 0), recorder.abort_calls);
         }
 

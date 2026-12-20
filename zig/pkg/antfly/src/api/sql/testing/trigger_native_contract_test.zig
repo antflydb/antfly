@@ -20,6 +20,49 @@ const native = @import("antfly_local_sources").sql_catalog.trigger_native_admiss
 
 test "trigger native preparation fences user authority owner body preimages and no-refire ordered replay" {
     try native.checkPreparationAuthority(std.testing.allocator);
+    try checkPreimageReadAdmission();
+}
+
+fn checkPreimageReadAdmission() !void {
+    const local = @import("antfly_local_sources");
+    const raw = @import("../triggers/raw.zig");
+    const Reader = struct {
+        calls: usize = 0,
+        failure: ?anyerror = error.StorageReadTemporarilyUnavailable,
+
+        pub fn lookup(self: *@This(), alloc: std.mem.Allocator, table: []const u8, key: []const u8, options: anytype, _: enum { read_index }) !?local.api_table_read_source.LookupResponse {
+            return self.lookupMutationPreimage(alloc, table, key, options);
+        }
+
+        pub fn lookupMutationPreimage(self: *@This(), _: std.mem.Allocator, _: []const u8, _: []const u8, _: anytype) !?local.api_table_read_source.LookupResponse {
+            self.calls += 1;
+            if (self.failure) |err| {
+                self.failure = null;
+                return err;
+            }
+            return null;
+        }
+    };
+    var reader: Reader = .{};
+    var reads: raw.CaptureReads = .{};
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    try std.testing.expect(try reads.lookup(true, .{}, io, &reader, a, "t", "k", .{}) == null);
+    try std.testing.expectEqual(@as(usize, 2), reader.calls);
+    reader.failure = error.Forbidden;
+    try std.testing.expectError(error.Forbidden, reads.lookup(true, .{}, io, &reader, a, "t", "k", .{}));
+    var signal = std.atomic.Value(bool).init(true);
+    const request: local.api_operation.RequestContext = .{ .cancellation = local.api_operation.CancellationToken.fromAtomic(&signal) };
+    try std.testing.expectError(error.Canceled, reads.lookup(true, request, io, &reader, a, "t", "k", .{}));
+    try std.testing.expectError(error.DeadlineExceeded, reads.lookup(true, .{ .deadline_ns = 0 }, io, &reader, a, "t", "k", .{}));
+    try std.testing.expectEqual(@as(usize, 3), reader.calls);
+    reader.failure = error.StorageReadTemporarilyUnavailable;
+    try std.testing.expect(try reads.lookup(false, .{}, io, &reader, a, "t", "other", .{}) == null);
+    try std.testing.expectEqual(@as(u8, 2), reads.retries);
+    reads.retries = 8;
+    reader.failure = error.StorageReadTemporarilyUnavailable;
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, reads.lookup(true, .{}, io, &reader, a, "t", "other", .{}));
+    try std.testing.expectEqual(@as(usize, 6), reader.calls);
 }
 
 test "trigger native v3 wire owns receipt program and proof and forbids public or downgraded admission" {
