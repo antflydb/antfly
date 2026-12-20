@@ -62,6 +62,7 @@ def metadata_transport_fault(monkeypatch, request):
     }.get(mode)
     withhold_prepared_outcome = mode == "prepared_abort_unconfirmed"
     drop_sequence = mode == "sequence_reply"
+    drop_schema = mode == "schema_reply"
     withheld_outcome = (
         "sql_sequence_outcome"
         if drop_sequence
@@ -80,7 +81,7 @@ def metadata_transport_fault(monkeypatch, request):
             with fault_lock:
                 stall = (
                     enabled.is_set()
-                    and not (prepared_action or drop_sequence)
+                    and not (prepared_action or drop_sequence or drop_schema)
                     and (stall_all or not observed.is_set())
                     and self.command == "GET"
                     and self.path == fault_path
@@ -98,7 +99,7 @@ def metadata_transport_fault(monkeypatch, request):
             # progress even when catalog requests have ordinary network latency.
             if (
                 enabled.is_set()
-                and not drop_sequence
+                and not (drop_sequence or drop_schema)
                 and self.path.startswith("/internal/v2/catalog/")
             ):
                 time.sleep(0.05)
@@ -111,6 +112,12 @@ def metadata_transport_fault(monkeypatch, request):
                 and self.path == "/internal/v1/system-catalog"
                 else {}
             )
+            schema_request = (
+                drop_schema
+                and enabled.is_set()
+                and self.command == "POST"
+                and self.path.endswith("/schema:mutate")
+            )
             sequence = call.get("sql_sequence_mutate", {})
             mutation = call.get("sql_prepared_mutate", {})
             operation = mutation.get("operation", {})
@@ -120,7 +127,9 @@ def metadata_transport_fault(monkeypatch, request):
             ) == LOST_REPLY_SEQUENCE and "create" in sequence.get("operation", {})
             with fault_lock:
                 if committed_reply and (
-                    target_create or mutation == committed_reply[0].mutation
+                    schema_request
+                    or target_create
+                    or mutation == committed_reply[0].mutation
                 ):
                     committed_reply[0].replayed = True
                 block_outcome = (
@@ -145,6 +154,19 @@ def metadata_transport_fault(monkeypatch, request):
                 },
                 timeout=10,
             ) as response:
+                if schema_request and response.ok:
+                    with fault_lock:
+                        if not committed_reply:
+                            committed_reply.append(
+                                CatalogReply(
+                                    self.server.upstream,
+                                    json.loads(body),
+                                    response.json(),
+                                )
+                            )
+                            observed.set()
+                            self.close_connection = True
+                            return
                 if call and response.ok:
                     with fault_lock:
                         admitted = operation.get("admit", {}).get("identity", {})
@@ -280,9 +302,13 @@ def stalled_discovery_backup_cluster(
 def test_backup_restore_discovers_leader_past_stalled_topology(
     stalled_discovery_backup_cluster, metadata_transport_fault
 ):
-    backups.test_three_by_three_cluster_backup_restore_through_metadata_public_api(
-        stalled_discovery_backup_cluster
-    )
+    try:
+        backups.test_three_by_three_cluster_backup_restore_through_metadata_public_api(
+            stalled_discovery_backup_cluster
+        )
+    except AssertionError as exc:
+        exc.add_note(stalled_discovery_backup_cluster.debug_logs()[-24000:])
+        raise
     assert metadata_transport_fault[1].is_set()
 
 
@@ -300,6 +326,72 @@ def test_catalog_mutations_do_not_wait_for_diagnostic_status(
             timeout=15,
         )
         assert response.ok, (response.status_code, response.text)
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize("metadata_transport_fault", ["schema_reply"], indirect=True)
+def test_schema_commit_lost_reply_is_observed_without_redelivery(
+    metadata_transport_fault, three_by_three_backup_cluster, replicated_api
+):
+    cluster = three_by_three_backup_cluster
+    enabled, dropped, _, replies = metadata_transport_fault
+    table = "schema_lost_reply"
+    api = replicated_api
+    api.create_table(table, num_shards=1)
+    assert wait_until(
+        lambda: cluster.fully_replicated_topology(table, shard_count=1),
+        timeout_s=90,
+    ), cluster.debug_logs()
+    # Prime the issuing gateway's cached descriptor before the write.
+    assert api.get_table(table)["schema"].get("version", 0) == 0
+    schema = {
+        "document_schemas": {
+            "default": {
+                "schema": {
+                    "type": "object",
+                    "properties": {"title": {"type": "string"}},
+                }
+            }
+        }
+    }
+    enabled.set()
+    response = api._request("PUT", f"/tables/{table}/schema", schema)
+    assert dropped.is_set(), (response.status_code, response.text, cluster.debug_logs())
+    assert response.status_code == 409, response.text
+    assert response.headers.get("X-Antfly-Raft-Mutation-Outcome") == "unknown-v1"
+    assert replies[0].success["version"] == 1
+
+    def observed_schema(base):
+        observer = type(api)(api.s, base, None)
+
+        def read():
+            result = observer._request("GET", f"/tables/{table}")
+            if result.status_code in (503, 504):
+                return None
+            assert result.ok, (result.status_code, result.text, cluster.debug_logs())
+            current = result.json()["schema"]
+            version = current.get("version", 0)
+            if version == 0:
+                return None
+            assert version == 1, current
+            properties = current["document_schemas"]["default"]["schema"]["properties"]
+            assert properties["title"]["type"] == "string"
+            return current
+
+        current = wait_until(read, timeout_s=30)
+        assert current, cluster.debug_logs()
+        return current
+
+    committed = observed_schema(cluster.data_api_urls[0])
+    # Recover without the metadata voter that replied or any warm gateway
+    # cache. Only reads are allowed after the ambiguous public response.
+    stopped = cluster.metadata_admin_urls.index(replies[0].upstream)
+    survivors = tuple(i for i in range(len(cluster.metadata_procs)) if i != stopped)
+    cluster.restart_cold_majority(metadata=True, voters=survivors)
+    cluster.restart_cold_majority(metadata=False, voters=(1, 2))
+    for voter in (1, 2):
+        assert observed_schema(cluster.data_api_urls[voter]) == committed
+    assert not replies[0].replayed
 
 
 def _recover_prepared_catalog_reply(cluster, original):

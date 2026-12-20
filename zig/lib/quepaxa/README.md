@@ -612,6 +612,17 @@ A caller binds a `GroupWriter` to a mounted group and requests a minimum guarant
 
 The shared `RoutedBatchWriter` bounds participant writes by the earlier of the caller’s deadline and the forwarding budget. Local callbacks preserve cancellation and carry that absolute deadline through nested operations, including DAG source fencing. When forwarding over HTTP, the client caps both the forwarding and catalog admission headers at the remaining transport timeout. A zero budget or a catalog route for a different group fails before dispatch. The existing `RoutedRaftBatchWriter` name remains an alias for callers of the same callback interface. [Routed participant writes](../../pkg/antfly/src/api/internal_group_operations.zig)
 
+For schema changes, extension lifecycle commands, enrichment definitions
+and table restores, the [data gateway](../../pkg/antfly/src/data/runtime.zig)
+uses the same mutation routing rules with both engines. Discovery and direct
+delivery share one deadline. The [metadata client](../../pkg/antfly/src/metadata/http_client.zig)
+sends once per candidate. Another attempt requires evidence that the request
+was never sent, the peer refused admission, or the atomic command lost its
+slot without taking effect. If the reply is lost after delivery or the
+required result cannot be decoded, the gateway reports an unknown outcome
+and invalidates cached catalog observations. Read the current state before
+deciding whether to issue another mutation.
+
 The Raft table mount runs ordinary batches through the data server's admission and apply waiter. Its commit wait verifies the original group instance and term, and requires a completed Ready or a quorum-committed entry at the matching durable WAL position. The QuePaxa group writer verifies result receipts against the command digest and history hash. Callers of that interface can recover a result by retrying the same request ID and bytes. [Raft data path](../../pkg/antfly/src/data/runtime.zig) and [QuePaxa group](../../pkg/antfly/src/quepaxa/peer.zig)
 
 A QuePaxa table mount accepts routed inserts, deletes and transforms from the provisioned table write source. Each voter binds its manifest to the table name, table ID, metadata group, metadata incarnation and supported row protocol. The first chosen command records that binding in full and activates protocol 43. The receiver checks every key against the authoritative range map, performs storage admission, and passes the timestamp and revision scheme to the shared row encoder. A competing command at the authorized slot forces a fresh read and validation of the original route. The compiled owner descriptor must match the catalog authority and revision used to admit the keys. Ordinary writes pause while a split or merge is active in the shard projection. The hosted shard-operation adapter prepares, starts and rolls back QuePaxa split attempts with a committed work token and a matching linearizable catalog record. It activates protocol 79 before prepare so a surviving quorum can still roll back after voter loss. Rollback records a terminal attempt even if prepare never reached the source, so a delayed prepare cannot reopen it. During destination bootstrap, the mounted source can page rows from the reconciled native projection. Each page verifies the work token, split attempt, range and applied source index. A continuation with an obsolete index fails so the transfer can restart at a fresh cut. The catalog can reserve three destination voters against the active split attempt. Data servers mount those voters for peer traffic and bind each durable history to that attempt. The destination stays unavailable to public reads and writes during bootstrap. Rollback revokes the reservation and retires its placement intents, and the retained genesis prevents the destination group ID from being reused. A private destination can durably apply the shared split begin and completion checkpoints, bounded row batches, and ordered deltas with a fenced work token. An all-voter barrier activates decoder 80 before the first import. The mounted test covers owner loss during bootstrap, replay after cold reopen, and stale work and sequence rejection. The hosted bootstrap worker streams the bounded baseline through authenticated, catalog-scoped requests to the reserved destination. It acknowledges the source only after the destination applies the completion checkpoint. The mounted integration case uses separate voter groups and a data HTTP listener. Hosted catch-up replays bounded pages of committed source deltas through the same transport and advances the source acknowledgement after destination apply. The mounted test verifies recovery when the destination commits a delta but its success reply is lost. The hosted source can finalize once the catalog authorizes finalization and the committed destination acknowledgement covers the source sequence. The finalized source rejects reads requiring a fresh proof and ordinary writes against the older range. The mounted test verifies this fence, owner handoff, and an idempotent finalization retry. The catalog cutover command requires signed receipts from a quorum of each shard for the same split attempt and sequence. It shortens the source range, publishes the destination, and marks the transition finalized in one transaction. Decoder enrollment lets a surviving metadata quorum publish after a voter fails. Data voters can issue root-signed receipts through the authenticated split control endpoint. The source checks its durable terminal record and retained acknowledgement. The destination checks the native import marker, range and replay sequence together. Both use a quorum-confirmed applied prefix. The catalog retains the certified cut after retiring the transition. A destination reuses the same application identity and WAL on reopen, and starts public service after its local checkpoint and native import state match the catalog cut. For an admitted split, the catalog work owner follows the shared transition controller for preparation, bootstrap, replay, and rollback. It commits each required phase before dispatching its data-side action. To publish the cutover, it finalizes the source, collects matching receipts from both shards, and uses its current ownership token. A new work owner can resume from the retained source acknowledgement. [Routed table mount](../../pkg/antfly/src/data/quepaxa_table.zig)
@@ -1369,6 +1380,22 @@ migration case passed all 12 times. Schema check repair passed 39 of 40
 times. One unscoped Raft run timed out after 90 seconds with two of three
 schema acknowledgments. The third voter reported replay at sequence 2
 with a target of 3. This remains a release blocker.
+
+A later [stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-19-debug-macos-arm64.json)
+at `f25d3faaa4` passed all 156 tests in 1 hour 3 minutes 13 seconds. It
+covered the same 249 operations and exercised SQL foreign-key validation
+after cold restart. The paired schema repair stress run at `ea15972b7a`
+passed 40 of 40 cases. A previous Debug run stalled on Raft resolver
+promotion with resolution at sequence 15 and the accepted decision at 17.
+Five additional repetitions per engine passed at `f25d3faaa4`. These runs
+did not establish the cause of the earlier stalls.
+
+The [merge suite](../../e2e/antfly/test_online_merge_recovery.py) at
+`aad114420c` passed 16 cases after internal graph reads began preserving
+temporary storage contention across HTTP. The Raft donor-owned DAG case was
+skipped because the fixture requires QuePaxa shard ownership. All three
+five-voter DAG placements passed, as did four additional paired repetitions
+of the active graph cutover. The full matrix above predates this read fix.
 
 The matrix checks outcomes within each workflow's deadline. Earlier runs
 observed read timeouts, temporary projection unavailability and delayed
