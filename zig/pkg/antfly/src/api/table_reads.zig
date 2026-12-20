@@ -3851,6 +3851,11 @@ pub const ProvisionedTableReadSource = struct {
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
             return error.CatalogGenerationChanged;
+        // A gap or overlap in the pinned catalog cannot heal by waiting
+        // for owners. Only a valid partition with lagging physical range
+        // digests may be reacquired under the same statement deadline.
+        if (prepared.full_ranked_span and !table_catalog.rangesCoverKeyspace(ranges))
+            return error.CatalogGenerationChanged;
         // Validate the complete cover before admission. The route also
         // rejects duplicate group IDs before acquiring any owner fences.
         var floors: []u64 = &.{};
@@ -5873,7 +5878,7 @@ pub const ProvisionedTableReadSource = struct {
                     alloc.free(routes);
                     alloc.free(group_ids);
                 };
-                if (activity == null) table_catalog.validatePinnedTopologyEpochUntil(alloc, self.catalog, table_name, route.topology_epoch, deadline_ns) catch |err| switch (err) {
+                if (activity == null) table_catalog.validatePinnedSpanUntil(alloc, self.catalog, table_name, route, deadline_ns) catch |err| switch (err) {
                     error.TopologyChanged => {
                         if (pinned_catalog != null) return err;
                         if (activity) |*held| held.deinit();
@@ -5901,7 +5906,7 @@ pub const ProvisionedTableReadSource = struct {
             try self.prepareGroupsForReadAdmission(alloc, group_ids, request, consistency);
             var activity = self.beginPreparedRead(table_name, kind);
             errdefer if (activity) |*held| held.deinit();
-            table_catalog.validatePinnedTopologyEpochUntil(alloc, self.catalog, table_name, route.topology_epoch, deadline_ns) catch |err| switch (err) {
+            table_catalog.validatePinnedSpanUntil(alloc, self.catalog, table_name, route, deadline_ns) catch |err| switch (err) {
                 error.TopologyChanged => {
                     if (pinned_catalog != null) return err;
                     if (activity) |*held| held.deinit();

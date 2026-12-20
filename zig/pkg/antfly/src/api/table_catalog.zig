@@ -661,6 +661,61 @@ test "retained read client search cohort completion probes preserve each activat
     }
 }
 
+test "retained read client search cohort confirms a newer pinned activation against the same authority" {
+    const Fixture = struct {
+        cached: *RoutingGeneration,
+        live: *RoutingGeneration,
+        confirmations: usize = 0,
+
+        fn snapshot(_: *anyopaque, _: ?u64) !metadata_api.CatalogRoutingSnapshot {
+            return error.UnexpectedSnapshot;
+        }
+
+        fn free(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {
+            unreachable;
+        }
+
+        fn acquire(ptr: *anyopaque, _: RoutingBudget, authoritative: bool) !*RoutingGeneration {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (authoritative) self.confirmations += 1;
+            const selected = if (authoritative) self.live else self.cached;
+            selected.retain();
+            return selected;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const incarnation: [32]u8 = @splat('a');
+    var tables = [_]metadata_table_manager.TableRecord{.{ .table_id = 7, .name = "docs" }};
+    var ranges = [_]metadata_table_manager.RangeRecord{.{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" }};
+    const cached = try RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 16, .tables = &tables, .ranges = &ranges }, .{});
+    defer cached.release();
+    tables[0].statement_timeline = try metadata_table_manager.TableRecord.StatementTimeline.derive(incarnation, 7, 1);
+    const live = try RoutingGeneration.create(alloc, .{ .metadata_group_id = 1, .metadata_incarnation = incarnation, .catalog_revision = 17, .tables = &tables, .ranges = &ranges }, .{});
+    defer live.release();
+    var fixture = Fixture{ .cached = cached, .live = live };
+    const base = CatalogSource{ .ptr = &fixture, .vtable = &.{
+        .admin_snapshot = emptyAdminSnapshot,
+        .free_admin_snapshot = emptyFreeAdminSnapshot,
+        .routing_snapshot = Fixture.snapshot,
+        .linearizable_routing_snapshot = Fixture.snapshot,
+        .free_routing_snapshot = Fixture.free,
+        .acquire_routing_generation = Fixture.acquire,
+    } };
+    live.retain();
+    var session = live.session(alloc, base, true);
+    defer session.deinit();
+    var span = try routedSpanSnapshotUntil(alloc, session.catalog(), "docs", "", "", null);
+    defer span.deinit(alloc);
+    try validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null);
+    try std.testing.expectEqual(1, fixture.confirmations);
+    fixture.live = cached;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    fixture.live = live;
+    span.metadata_group_id += 1;
+    try std.testing.expectError(error.TopologyChanged, validatePinnedSpanUntil(alloc, session.catalog(), "docs", span, null));
+    try std.testing.expectEqual(2, fixture.confirmations);
+}
+
 test "retained read client search cohort invalidates the route on timeline activation" {
     const table = metadata_table_manager.TableRecord{ .table_id = 7, .name = "docs" };
     const range = metadata_table_manager.RangeRecord{ .group_id = 7001, .range_id = 11, .table_id = 7, .start_key = "" };
@@ -2252,6 +2307,21 @@ pub fn validatePinnedTopologyEpoch(
     expected_epoch: u64,
 ) !void {
     return try validatePinnedTopologyEpochUntil(alloc, catalog, table_name, expected_epoch, null);
+}
+
+/// A timeline installation can reach the statement's pinned catalog
+/// before a positive cache entry expires. Validate the captured fence,
+/// including the whole table epoch, with the original request budget.
+pub fn validatePinnedSpanUntil(
+    alloc: std.mem.Allocator,
+    catalog: CatalogSource,
+    table_name: []const u8,
+    span: RoutedSpanSnapshot,
+    deadline_ns: ?u64,
+) !void {
+    if (span.statement_timeline != null and span.routes.len != 0)
+        return validateCatalogRouteFenceUntil(alloc, catalog, table_name, span.fenceAt(0), deadline_ns);
+    return validatePinnedTopologyEpochUntil(alloc, catalog, table_name, span.topology_epoch, deadline_ns);
 }
 
 pub fn validatePinnedTopologyEpochUntil(
