@@ -7952,6 +7952,7 @@ def test_offline_artifact_encryption_and_data_key_replacement(tmp_path):
     link.unlink()
     assert not destination.exists()
     first = run(*encrypt)
+    assert first["object_cipher_counts"] == {"aes256-gcm": 1}
     assert first["verified_object_count"] == 1 and first["logical_bytes"] == len(
         payload
     )

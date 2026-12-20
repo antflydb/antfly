@@ -223,7 +223,6 @@ pub fn readSegmentHeader(allocator: Allocator, storage: Storage, path: []const u
 pub const CipherVerification = struct {
     sha256: [32]u8,
     aes256_gcm_frames: u64 = 0,
-    chacha20_poly1305_frames: u64 = 0,
 };
 
 /// Authenticate one retained journal segment in its actual sequence order.
@@ -281,7 +280,6 @@ pub fn verifyCheckpointCiphertext(allocator: Allocator, source: @import("../../s
     return .{
         .sha256 = verified.sha256,
         .aes256_gcm_frames = @intFromBool(verified.suite == .aes_256_gcm),
-        .chacha20_poly1305_frames = 0,
     };
 }
 

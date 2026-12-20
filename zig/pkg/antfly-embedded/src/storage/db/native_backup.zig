@@ -1388,14 +1388,12 @@ const WalFrames = @import("../protected_vector_wal.zig");
 
 pub const ProjectionCiphers = struct {
     aes256_gcm_artifacts: u64 = 0,
-    chacha20_poly1305_artifacts: u64 = 0,
-    xchacha20_poly1305_artifacts: u64 = 0,
     wal_extents: u64 = 0,
     wal_ciphers: WalFrames.CipherCounts = .{},
     cipher_free_controls: u64 = 0,
 
     pub fn total(self: ProjectionCiphers) u64 {
-        return self.aes256_gcm_artifacts + self.chacha20_poly1305_artifacts + self.xchacha20_poly1305_artifacts +
+        return self.aes256_gcm_artifacts +
             self.wal_extents + self.cipher_free_controls;
     }
 
@@ -1408,7 +1406,6 @@ pub const ProjectionCiphers = struct {
     fn addWal(self: *ProjectionCiphers, counts: WalFrames.CipherCounts) void {
         self.wal_extents += 1;
         self.wal_ciphers.aes256_gcm_records += counts.aes256_gcm_records;
-        self.wal_ciphers.xchacha20_poly1305_records += counts.xchacha20_poly1305_records;
     }
 
     fn addRun(self: *ProjectionCiphers, suite: @import("../lsm_backend/run_cipher.zig").Suite) void {
@@ -1419,7 +1416,6 @@ pub const ProjectionCiphers = struct {
 
     fn addCheckpoint(self: *ProjectionCiphers, checkpoint: @import("managed_primary_transfer.zig").CipherInventory) void {
         self.aes256_gcm_artifacts += checkpoint.aes256_gcm_runs;
-        self.chacha20_poly1305_artifacts += checkpoint.chacha20_poly1305_runs;
         self.aes256_gcm_artifacts += 1;
     }
 };
@@ -2645,7 +2641,6 @@ test "backup preflight binds both graph checkpoints to their index and direction
     };
     const result = try inspectMountedProjectionCiphers(a, io, root, &snapshot, &parent, .none);
     try std.testing.expectEqual(@as(u64, 2), result.aes256_gcm_artifacts);
-    try std.testing.expectEqual(@as(u64, 0), result.xchacha20_poly1305_artifacts);
     // An intact checkpoint from the other direction or a sibling graph
     // must fail even when its manifest is valid under the same parent.
     try tmp.dir.writeFile(io, .{ .sub_path = reverse, .data = first });
@@ -2789,7 +2784,6 @@ test "backup preflight authenticates archived vector and posting WAL commit boun
     try std.testing.expectEqual(@as(u64, 3), result.aes256_gcm_artifacts);
     try std.testing.expectEqual(@as(u64, 5), result.wal_extents);
     try std.testing.expectEqual(@as(u64, 6), result.wal_ciphers.aes256_gcm_records);
-    try std.testing.expectEqual(@as(u64, 0), result.wal_ciphers.xchacha20_poly1305_records);
     try std.testing.expectEqual(@as(u64, 1), result.cipher_free_controls);
     try std.testing.expectEqual(@as(u64, 9), result.total());
 

@@ -284,7 +284,6 @@ pub fn enrollPinnedPrimary(a: Allocator, io: std.Io, pin: *const @import("../lsm
 pub const CipherInventory = struct {
     manifest_cipher: []const u8,
     aes256_gcm_runs: usize = 0,
-    chacha20_poly1305_runs: usize = 0,
 };
 
 /// Identify the cipher of every run in a sealed, already integrity-checked
@@ -408,7 +407,6 @@ const Verification = struct {
     size_bytes: u64,
     manifest_cipher: []const u8,
     aes256_gcm_runs: usize = 0,
-    chacha20_poly1305_runs: usize = 0,
     envelope_sha256: [64]u8,
     lsm_scope: ?wal.IndexLsmScope = null,
     index_name: ?[]const u8 = null,

@@ -614,7 +614,7 @@ pub const StoreInspection = struct {
             if (self.report.native_cipher_unclassified_artifacts) |*remaining| {
                 // The native shard manifest, envelope, and sealed LSM manifest
                 // accompany the run files just counted from the mounted cut.
-                const classified = ciphers.aes256_gcm_runs + ciphers.chacha20_poly1305_runs + projection_ciphers.total() +
+                const classified = ciphers.aes256_gcm_runs + projection_ciphers.total() +
                     3 + @as(u64, @intFromBool(export_receipt_verified));
                 remaining.* = std.math.sub(u64, remaining.*, classified) catch return error.InvalidNativeBackupManifest;
             }
@@ -2755,7 +2755,6 @@ test "backup preflight requires the trusted owner and key for a managed native p
     try std.testing.expectEqualStrings("primary", descriptor.get("key_reference").?.string);
     try std.testing.expectEqualStrings("aes256-gcm", receipt.checkpoint_ciphers.manifest_cipher);
     try std.testing.expect(receipt.checkpoint_ciphers.aes256_gcm_runs > 0);
-    try std.testing.expectEqual(@as(usize, 0), receipt.checkpoint_ciphers.chacha20_poly1305_runs);
     // Two sealed LSM manifests and at least one immutable text segment.
     try std.testing.expect(receipt.projection_ciphers.aes256_gcm_artifacts >= 3);
     try std.testing.expectEqual(receipt.projection_ciphers.total(), receipt.projection_ciphers.aes256_gcm_artifacts);

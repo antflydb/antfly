@@ -45,12 +45,10 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const Verification = struct {
     sha256: [32]u8,
     aes256_gcm_records: u64,
-    xchacha20_poly1305_records: u64,
 };
 
 pub const CipherCounts = struct {
     aes256_gcm_records: u64 = 0,
-    xchacha20_poly1305_records: u64 = 0,
 };
 
 const Cancellation = @import("antfly_cancellation").CancellationToken;
@@ -109,7 +107,6 @@ pub fn verifyScoped(a: Allocator, scope: *const cipher.Protection, file: std.Io.
     return .{
         .sha256 = audit.hash.?.finalResult(),
         .aes256_gcm_records = audit.counts.aes256_gcm_records,
-        .xchacha20_poly1305_records = audit.counts.xchacha20_poly1305_records,
     };
 }
 

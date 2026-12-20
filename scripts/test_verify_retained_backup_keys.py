@@ -990,7 +990,6 @@ def test_directory_checkpoint_audits_manifest_and_runs(
             wrapping_key_id="key",
             sha256=("ff" if mode == "different_digest" else "ab") * 32,
             aes256_gcm_runs=int(mode != "missing_run_evidence"),
-            chacha20_poly1305_runs=0,
             **identity,
             **_directory_envelope_fields(mode),
         )
@@ -1015,7 +1014,7 @@ def test_directory_checkpoint_audits_manifest_and_runs(
         assert result["manifest_cipher"] == "aes256-gcm"
         assert result["envelope_cipher"] == ("aes256-gcm")
         assert result["run_ids"] == [1]
-        assert result["run_cipher_counts"] == {"aes256-gcm": 1, "chacha20-poly1305": 0}
+        assert result["run_cipher_counts"] == {"aes256-gcm": 1}
         assert result["envelope_sha256"] == envelope_digest
         for field, value in identity.items():
             assert result[field] == value
@@ -1284,7 +1283,6 @@ def test_index_control_requires_authenticated_member_inventory(
                 generation=copy["generation"],
                 committed_bytes=copy["committed_bytes"],
                 aes256_gcm_records=1,
-                xchacha20_poly1305_records=0,
             )
             if mode == "changed_control":
                 control.write_bytes(b"changed control")
@@ -1418,7 +1416,7 @@ def test_directory_wal_retirement_requires_exact_envelope_and_segment(
             sha256="aa" * 32,
             envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
             aes256_gcm_records=1,
-            xchacha20_poly1305_records=int(mode == "mixed"),
+            **({"xchacha20_poly1305_records": 1} if mode == "mixed" else {}),
             **identity,
             **_directory_envelope_fields(mode),
         )
@@ -1517,7 +1515,6 @@ def test_directory_manifest_audit_covers_both_formats(
             envelope_sha256=("dd" if mode == "wrong_envelope" else "bb") * 32,
             envelope_cipher="aes256-gcm",
             aes256_gcm_frames=2 if mode == "wrong_count" else 1,
-            chacha20_poly1305_frames=0,
         )
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
@@ -1540,7 +1537,6 @@ def test_directory_manifest_audit_covers_both_formats(
         assert result["envelope_cipher"] == "aes256-gcm"
         assert result["manifest_cipher_counts"] == {
             "aes256-gcm": 1,
-            "chacha20-poly1305": 0,
         }
         assert result["sequence"] == 0
     else:
@@ -1742,11 +1738,11 @@ def test_derived_index_lsm_audit_requires_scope_and_logical_index_name(
             "store_id": "cc" * 16,
             "wrapping_key_id": "key",
             "envelope_cipher": "aes256-gcm",
-            "aes256_gcm_records": 1,
-            "xchacha20_poly1305_records": 0,
-            "aes256_gcm_frames": 1,
-            "chacha20_poly1305_frames": 0,
-            "index_cipher": "aes256-gcm",
+            **{
+                "directory_wal_segment": {"aes256_gcm_records": 1},
+                "directory_manifest_artifact": {"aes256_gcm_frames": 1},
+                "directory_index_artifact": {"index_cipher": "aes256-gcm"},
+            }[format_name],
         }
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
@@ -2890,6 +2886,7 @@ def test_physical_generation_requires_complete_stable_wrapper_inventory(
         ("records_without_segments", 2),
         ("negative_count", 2),
         ("boolean_count", 2),
+        ("overflow_count", 2),
         ("unknown_counter", 2),
     ],
 )
@@ -2944,7 +2941,6 @@ def test_raft_directory_cipher_retirement(
         wal_ciphers=dict(
             segments=2,
             aes256_gcm_records=4,
-            xchacha20_poly1305_records=0,
         ),
         manifest_ciphers=dict(
             journals=3,
@@ -2953,12 +2949,9 @@ def test_raft_directory_cipher_retirement(
             unverified_checkpoints=int(unknown),
             links=3,
             aes256_gcm_frames=3,
-            xchacha20_poly1305_frames=0,
-            chacha20_poly1305_frames=0,
         ),
         run_ciphers=dict(
             aes256_gcm_files=2,
-            chacha20_poly1305_files=0,
         ),
     )
     manifest = counters["manifest_ciphers"]
@@ -2971,7 +2964,6 @@ def test_raft_directory_cipher_retirement(
             links=0,
             sealed_manifests=3,
             aes256_gcm_frames=3,
-            xchacha20_poly1305_frames=0,
         )
         counters["run_ciphers"]["aes256_gcm_files"] = 0
     if scenario == "snapshot":
@@ -2989,7 +2981,7 @@ def test_raft_directory_cipher_retirement(
     elif scenario == "missing_counter":
         del counters["manifest_ciphers"]["unverified_checkpoints"]
     elif scenario == "missing_sealed_counter":
-        del manifest["xchacha20_poly1305_frames"]
+        del manifest["sealed_manifests"]
     elif scenario == "missing_manifest_owner":
         manifest["checkpoints"] = 2
     elif scenario == "missing_journal":
@@ -3003,19 +2995,19 @@ def test_raft_directory_cipher_retirement(
             checkpoints=1,
             sealed_manifests=2,
             aes256_gcm_frames=1,
-            chacha20_poly1305_frames=2,
         )
     elif scenario == "missing_checkpoint_frames":
         manifest.update(
             checkpoints=2,
             sealed_manifests=1,
             aes256_gcm_frames=1,
-            xchacha20_poly1305_frames=2,
         )
     elif scenario == "records_without_segments":
         counters["wal_ciphers"]["segments"] = 0
     elif scenario == "negative_count":
         counters["wal_ciphers"]["segments"] = -1
+    elif scenario == "overflow_count":
+        manifest["aes256_gcm_frames"] = 2**64
     elif scenario == "boolean_count":
         counters["run_ciphers"]["aes256_gcm_files"] = True
     elif scenario == "unknown_counter":
@@ -3422,19 +3414,15 @@ def test_native_primary_archive_checks_inner_keys(
                 "wal_extents": 0,
                 "wal_ciphers": {
                     "aes256_gcm_records": 0,
-                    "xchacha20_poly1305_records": 0,
                 },
                 "cipher_free_controls": 0,
-                "aes256_gcm_artifacts": 2 + int(receipt_change == "cipher_projection"),
-                "chacha20_poly1305_artifacts": 0,
-                "xchacha20_poly1305_artifacts": 0
+                "aes256_gcm_artifacts": 2 + int(receipt_change == "cipher_projection")
                 if receipt_change != "cipher_invalid_projection"
                 else -1,
             },
             "checkpoint_ciphers": {
                 "manifest_cipher": "aes256-gcm",
                 "aes256_gcm_runs": 1 + int(receipt_change == "cipher_run"),
-                "chacha20_poly1305_runs": 0,
             }
             if receipt_change != "cipher_missing_run"
             else None,
@@ -3469,7 +3457,7 @@ def test_native_primary_archive_checks_inner_keys(
         if receipt_change in ("cipher_control", "cipher_invalid_control"):
             protection["projection_ciphers"].update(
                 wal_extents=0,
-                wal_ciphers={"aes256_gcm_records": 0, "xchacha20_poly1305_records": 0},
+                wal_ciphers={"aes256_gcm_records": 0},
                 cipher_free_controls=1 if receipt_change == "cipher_control" else True,
             )
         return {
@@ -4068,7 +4056,6 @@ def test_raft_snapshot_cipher_retirement(
             manifest_cipher="aes256-gcm",
             runs=1,
             aes256_gcm_runs=1,
-            chacha20_poly1305_runs=0,
         )
         receipt["transfer_ciphers"].update(
             primary=checkpoint,
@@ -4257,7 +4244,6 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
         manifest_cipher="aes256-gcm",
         runs=1,
         aes256_gcm_runs=1,
-        chacha20_poly1305_runs=0,
     )
     transfer = dict(
         payload=dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm"),
@@ -4300,7 +4286,7 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
     elif change == "boolean":
         checkpoint["aes256_gcm_runs"] = True
     elif change == "negative":
-        checkpoint.update(aes256_gcm_runs=2, chacha20_poly1305_runs=-1)
+        checkpoint["aes256_gcm_runs"] = -1
     elif change == "too_many":
         checkpoint.update(runs=999999, aes256_gcm_runs=999999)
     elif change == "under_count":
@@ -4308,7 +4294,7 @@ def test_raft_snapshot_rejects_inconsistent_transfer_ciphers(change):
     elif change == "over_count":
         checkpoint["runs"] = 0
     elif change == "missing_count":
-        del checkpoint["chacha20_poly1305_runs"]
+        del checkpoint["aes256_gcm_runs"]
     for check in (True, False):
         with pytest.raises(ValueError):
             retention.retained_dependencies(row, check)
@@ -4498,7 +4484,7 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
         wrapping_key_id="old",
         data_key_id="artifact-data:v1:" + "a1" * 32,
         envelope_cipher="aes256-gcm",
-        object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+        object_cipher_counts={"aes256-gcm": 1},
         verified_object_count=1,
         file_count=4,
         logical_bytes=3,
@@ -4587,7 +4573,7 @@ def test_retained_root_reconciliation(tmp_path, monkeypatch, fmt):
     assert retention.verify(copy, args, {})["status"] == "verified_other_key"
     for field, value in (
         ("verified_object_count", True),
-        ("object_cipher_counts", {"aes256-gcm": 1}),
+        ("object_cipher_counts", {"aes256-gcm": 1, "unknown": 0}),
         ("data_key_id", None),
         ("data_key_id", "artifact-data:v1:" + "00" * 32),
         ("data_key_id", "artifact-data:v1:" + "AA" * 32),
@@ -5307,3 +5293,20 @@ def test_managed_checks_count_distinct_grant_pairs_once(tmp_path):
     path.write_text(json.dumps(config))
     with pytest.raises(VerificationError, match="duplicate"):
         load_managed_recovery_checks(path, [])
+
+
+@pytest.mark.parametrize(
+    "fields", [retention.RUN_CIPHERS, retention.WAL_CIPHERS, retention.MANIFEST_CIPHERS]
+)
+def test_directory_counters_require_exact_suite_inventory(fields):
+    (field,) = fields
+    report = {field: 1, "size_bytes": 100}
+    assert retention.directory_cipher_counts(report, fields) == {"aes256-gcm": 1}
+    for suffix in ("runs", "records", "frames"):
+        for count in (0, 1):
+            with pytest.raises(ValueError):
+                retention.directory_cipher_counts(
+                    {**report, f"unknown_{suffix}": count}, fields
+                )
+    with pytest.raises(ValueError):
+        retention.directory_cipher_counts({}, fields)

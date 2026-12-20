@@ -4334,7 +4334,7 @@ test "data raft apply store managed snapshot seals spool and logical export for 
         const suites = keys.ciphers;
         for ([_]@TypeOf(suites.primary.?){ suites.primary.?, suites.frozen.? }) |snapshot| {
             try std.testing.expect(snapshot.runs > 0);
-            try std.testing.expectEqual(snapshot.runs, snapshot.aes256_gcm_runs + snapshot.chacha20_poly1305_runs);
+            try std.testing.expectEqual(snapshot.runs, snapshot.aes256_gcm_runs);
         }
     }
     reader = .fixed(portable.written());

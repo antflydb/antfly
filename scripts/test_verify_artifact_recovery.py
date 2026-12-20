@@ -47,7 +47,7 @@ def drill(tmp_path, monkeypatch):
             physical_bytes=16,
             verified_object_count=1,
             envelope_cipher="aes256-gcm",
-            object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+            object_cipher_counts={"aes256-gcm": 1},
         )
         inventory = tmp_path / f"{name}.json"
         inventory.write_text(

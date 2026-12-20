@@ -26,12 +26,12 @@ const Allocator = std.mem.Allocator;
 
 const Counts = struct {
     aes: u64 = 0,
-    chacha: u64 = 0,
     logical: u64 = 0,
     physical: u64 = 0,
 
     fn record(self: *Counts, size: u64, aes: bool) !void {
-        if (aes) self.aes += 1 else self.chacha += 1;
+        if (!aes) return error.UnsupportedArtifactCipher;
+        self.aes += 1;
         self.logical = try std.math.add(u64, self.logical, size);
     }
 };
@@ -206,10 +206,10 @@ pub fn run(a: Allocator, io: std.Io, directory: []const u8, namespace: Digest, k
         .namespace = &std.fmt.bytesToHex(&namespace, .lower),
         .sha256 = &std.fmt.bytesToHex(tree.finalResult(), .lower),
         .envelope_sha256 = &std.fmt.bytesToHex(&envelope, .lower),
-        .verified_object_count = counts.aes + counts.chacha,
+        .verified_object_count = counts.aes,
         .file_count = leaves.items.len,
         .logical_bytes = counts.logical,
         .physical_bytes = counts.physical,
-        .object_cipher_counts = .{ .@"aes256-gcm" = counts.aes, .@"chacha20-poly1305" = counts.chacha },
+        .object_cipher_counts = .{ .@"aes256-gcm" = counts.aes },
     }, .{});
 }

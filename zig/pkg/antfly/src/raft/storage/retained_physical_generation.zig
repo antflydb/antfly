@@ -183,29 +183,22 @@ const Member = struct {
 const WalCipherEvidence = struct {
     segments: usize = 0,
     aes256_gcm_records: u64 = 0,
-    xchacha20_poly1305_records: u64 = 0,
 };
 
 const RunCipherEvidence = struct {
     aes256_gcm_files: usize = 0,
-    chacha20_poly1305_files: usize = 0,
 };
 
 const ManifestCipherEvidence = struct {
     journals: usize = 0,
     checkpoints: usize = 0,
     sealed_manifests: usize = 0,
-    // Standalone sealed manifests use the WAL suite. Journal edits and
-    // paged checkpoints use the run suite with a shorter ChaCha nonce.
-    xchacha20_poly1305_frames: u64 = 0,
     unverified_checkpoints: usize = 0,
     links: usize = 0,
     aes256_gcm_frames: u64 = 0,
-    chacha20_poly1305_frames: u64 = 0,
 
     fn add(self: *ManifestCipherEvidence, evidence: manifest_set.CipherVerification) [32]u8 {
         self.aes256_gcm_frames += evidence.aes256_gcm_frames;
-        self.chacha20_poly1305_frames += evidence.chacha20_poly1305_frames;
         return evidence.sha256;
     }
 };
@@ -624,7 +617,6 @@ const Scan = struct {
         const counts = &self.wal_ciphers.?;
         counts.segments += 1;
         counts.aes256_gcm_records += evidence.aes256_gcm_records;
-        counts.xchacha20_poly1305_records += evidence.xchacha20_poly1305_records;
         return evidence.sha256;
     }
 
@@ -891,8 +883,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     var state: local.storage_lsm_backend_state.State = .{};
     defer state.deinit(a);
     try state.upsert(a, .{}, "record", "value", false);
-    for ([_]@TypeOf(wal_key.write_suite){ .aes256_gcm, .aes256_gcm }, 1..) |suite, sequence| {
-        wal_key.setWriteSuite(suite);
+    for (1..3) |sequence| {
         _ = try lsm_wal.appendStateWithOptions(storage, a, memory_root, &state, true, .{ .protection = &wal_key });
         _ = try lsm_wal.appendReplay(storage, a, memory_root, sequence, "value", true, .{ .protection = &wal_key });
     }
@@ -933,8 +924,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
     try tmp.dir.createDirPath(io, run_dir);
     var run_key = wal_key.runs.?;
     defer run_key.deinit();
-    for ([_]run_cipher.Suite{ .aes_256_gcm, .aes_256_gcm }, 1..) |suite, id| {
-        run_key.write_suite = suite;
+    for (1..3) |id| {
         const name = try std.fmt.allocPrint(a, "{d}.tbl", .{id});
         defer a.free(name);
         const staged = try std.fs.path.join(a, &.{ memory_root, name });
@@ -957,7 +947,7 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
         // after the complete run has passed through the transfer hash.
         const Reader = run_cipher.Reader;
         var footer: Reader.Footer = wire[wire.len - @sizeOf(Reader.Footer) ..][0..@sizeOf(Reader.Footer)].*;
-        try std.testing.expectEqual(suite, try Reader.verifyFooter(&footer, wire.len, &run_key, id));
+        try std.testing.expectEqual(run_cipher.Suite.aes_256_gcm, try Reader.verifyFooter(&footer, wire.len, &run_key, id));
         try std.testing.expectError(error.InvalidTableFile, Reader.verifyFooter(&footer, wire.len - 1, &run_key, id));
         try std.testing.expectError(error.AuthenticationFailed, Reader.verifyFooter(&footer, wire.len, &run_key, id + 1));
         footer[footer.len - 1] ^= 1;
@@ -998,7 +988,6 @@ test "retained ordinary Raft state audits all three owners and rejects unlisted 
         const plain = try manifest.encodeAlloc(a, .{ .next_run_id = 1, .runs = &.{} });
         defer a.free(plain);
         for (owners) |owner| {
-            wal_key.setWriteSuite(.aes256_gcm);
             const sealed = try local.storage_lsm_backend.checkpoint_format.seal(a, &wal_key, plain);
             defer a.free(sealed);
             var dir = try tmp.dir.openDir(io, owner.dir, .{});

@@ -164,9 +164,9 @@ def check_retained_root(
     )
     assert report["physical_bytes"] == sum(map(len, files.values()))
     assert report["file_count"] == len(files)
-    assert (
-        sum(report["object_cipher_counts"].values()) == report["verified_object_count"]
-    )
+    assert report["object_cipher_counts"] == {
+        "aes256-gcm": report["verified_object_count"]
+    }
     assert (
         subprocess.run(
             [*verify, "--max-input-bytes", str(report["physical_bytes"] - 1)],

@@ -266,7 +266,6 @@ pub fn verifyDirectoryWalSegment(alloc: Allocator, io: std.Io, request: Director
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
         .aes256_gcm_records = verified.aes256_gcm_records,
-        .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -324,7 +323,6 @@ pub fn verifyDirectoryIndexWal(alloc: Allocator, io: std.Io, request: DirectoryI
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
         .aes256_gcm_records = verified.aes256_gcm_records,
-        .xchacha20_poly1305_records = verified.xchacha20_poly1305_records,
     }, .{ .emit_null_optional_fields = false });
 }
 
@@ -530,7 +528,6 @@ pub fn verifyDirectoryManifestArtifact(alloc: Allocator, io: std.Io, request: Di
         .envelope_sha256 = artifact.envelope_sha256,
         .store_id = std.fmt.bytesToHex(artifact.protection.scope_id, .lower),
         .aes256_gcm_frames = evidence.aes256_gcm_frames,
-        .chacha20_poly1305_frames = evidence.chacha20_poly1305_frames,
     }, .{ .emit_null_optional_fields = false });
 }
 

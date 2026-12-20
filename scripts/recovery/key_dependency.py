@@ -21,7 +21,6 @@ from dataclasses import asdict, dataclass, fields
 
 RUN_CIPHERS = {
     "aes256_gcm_runs": "aes256-gcm",
-    "chacha20_poly1305_runs": "chacha20-poly1305",
 }
 RAFT_SNAPSHOT_OWNER = re.compile(
     r"antfly/data-raft/wal/v1/([0-9a-f]{32})/([1-9][0-9]*)/([1-9][0-9]*)"
@@ -162,14 +161,18 @@ def raft_wrapper_suites(row, check_ciphers):
     return suites
 
 
+def valid_cipher_count(value):
+    """Storage inspectors emit unsigned counters, never JSON booleans."""
+    return type(value) is int and 0 <= value < 2**64
+
+
 def checkpoint_run_ids(ids, counts):
     """Keep the authenticated manifest order, including the empty checkpoint."""
     if (
         not isinstance(ids, list)
         or not isinstance(counts, dict)
         or counts.keys() != set(RUN_CIPHERS.values())
-        or any(type(v) is not int or v < 0 for v in counts.values())
-        or counts["chacha20-poly1305"] != 0
+        or any(not valid_cipher_count(v) for v in counts.values())
         or len(ids) != sum(counts.values())
         or any(type(v) is not int or not 0 < v < 2**64 for v in ids)
         or len(set(ids)) != len(ids)
@@ -763,11 +766,10 @@ def raft_transfer_ciphers(receipt, roles, required):
             or set(checkpoint)
             != {"envelope_cipher", "manifest_cipher", "runs", *RUN_CIPHERS}
             or any(
-                type(checkpoint[field]) is not int or checkpoint[field] < 0
+                not valid_cipher_count(checkpoint[field])
                 for field in ("runs", *RUN_CIPHERS)
             )
             # native_snapshot.max_files includes the manifest and envelope.
-            or checkpoint["chacha20_poly1305_runs"] != 0
             or checkpoint["runs"] > 1_000_000 - 2
             or sum(checkpoint[field] for field in RUN_CIPHERS) != checkpoint["runs"]
         ):

@@ -559,7 +559,7 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
         wrapping_key_id="current",
         envelope_cipher="aes256-gcm",
         manifest_cipher="aes256-gcm",
-        run_cipher_counts={"aes256-gcm": 3, "chacha20-poly1305": 0},
+        run_cipher_counts={"aes256-gcm": 3},
         matched_archive_ciphers=[],
         status="verified_other_key",
     )
@@ -585,12 +585,12 @@ def test_local_retired_run_cipher_is_recomputed(retirement):
             "directory_primary_checkpoint",
             dict(
                 manifest_cipher="aes256-gcm",
-                run_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+                run_cipher_counts={"aes256-gcm": 1},
             ),
         ),
         (
             "directory_wal_segment",
-            dict(wal_cipher_counts={"aes256-gcm": 0, "xchacha20-poly1305": 0}),
+            dict(wal_cipher_counts={"aes256-gcm": 0}),
         ),
         ("directory_index_artifact", dict(index_cipher="aes256-gcm")),
         ("directory_source_control", dict(control_cipher="aes256-gcm")),
@@ -1656,9 +1656,9 @@ def test_identical_directory_artifacts_across_rewraps(
     plan, reports, write, now = inventories
     template = next(s for s in plan["scopes"] if s["id"] == "local")
     if fmt in ("directory_wal_segment", "directory_index_wal"):
-        details = {"wal_cipher_counts": {"aes256-gcm": 1, "xchacha20-poly1305": 0}}
+        details = {"wal_cipher_counts": {"aes256-gcm": 1}}
     if fmt == "directory_manifest_artifact":
-        details = {"manifest_cipher_counts": {"aes256-gcm": 1, "chacha20-poly1305": 0}}
+        details = {"manifest_cipher_counts": {"aes256-gcm": 1}}
 
     def add(name, digest, key):
         scope = deepcopy(template)
@@ -1761,7 +1761,7 @@ def test_identical_directory_artifacts_across_rewraps(
         # a digest. Their envelopes still count toward key retirement.
         for entry, copy, update in ((first, original, pin_first), (item, row, pin)):
             entry["sha256"] = copy["expected_sha256"] = hashlib.sha256(b"").hexdigest()
-            copy["wal_cipher_counts"] = {"aes256-gcm": 0, "xchacha20-poly1305": 0}
+            copy["wal_cipher_counts"] = {"aes256-gcm": 0}
             update()
         assert evidence.reconcile(write(), lambda: now)["status"] == evidence.DEPENDENCY
         row["wal_cipher_counts"]["aes256-gcm"] = 1
@@ -2610,16 +2610,12 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
                         checkpoint_ciphers={
                             "manifest_cipher": "aes256-gcm",
                             "aes256_gcm_runs": g,
-                            "chacha20_poly1305_runs": 0,
                         },
                         projection_ciphers={
                             "aes256_gcm_artifacts": g,
-                            "chacha20_poly1305_artifacts": 0,
-                            "xchacha20_poly1305_artifacts": 0,
                             "wal_extents": 1,
                             "wal_ciphers": {
                                 "aes256_gcm_records": g,
-                                "xchacha20_poly1305_records": 0,
                             },
                             "cipher_free_controls": 0,
                         },
@@ -2817,9 +2813,7 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
         if fmt in evidence.RAFT_DIRECTORY_FORMATS and change.endswith("_ciphers"):
             row.update(
                 files=32,
-                wal_ciphers=dict(
-                    segments=1, aes256_gcm_records=1, xchacha20_poly1305_records=0
-                ),
+                wal_ciphers=dict(segments=1, aes256_gcm_records=1),
                 manifest_ciphers=dict(
                     journals=3,
                     checkpoints=3,
@@ -2827,10 +2821,8 @@ def test_raft_mirrors_bind_the_same_wrappers(inventories, tmp_path, fmt, change)
                     unverified_checkpoints=0,
                     links=3,
                     aes256_gcm_frames=3,
-                    chacha20_poly1305_frames=0,
-                    xchacha20_poly1305_frames=0,
                 ),
-                run_ciphers=dict(aes256_gcm_files=1, chacha20_poly1305_files=0),
+                run_ciphers=dict(aes256_gcm_files=1),
             )
         doc["copies"].append(item)
         report["copies"].append(row)
@@ -3167,7 +3159,6 @@ def test_native_primary_binding_survives_archive_reencryption(
                         checkpoint_ciphers={
                             "manifest_cipher": "aes256-gcm",
                             "aes256_gcm_runs": len(copies),
-                            "chacha20_poly1305_runs": 0,
                         },
                     )
                 ],
@@ -3286,7 +3277,7 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
             envelope_sha256=live["expected_sha256"],
             envelope_cipher=live["envelope_cipher"],
             manifest_cipher="aes256-gcm",
-            run_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+            run_cipher_counts={"aes256-gcm": 1},
             wrapping_key_id=live["wrapping_key_id"],
             status="verified_other_key",
         )
@@ -4797,7 +4788,6 @@ def test_fleet_reconciles_transfer_ciphers_across_retained_snapshots(rewrap, con
             manifest_cipher="aes256-gcm",
             runs=1,
             aes256_gcm_runs=1,
-            chacha20_poly1305_runs=0,
         )
         transfer = dict(
             payload=dict(cipher="aes256-gcm", envelope_cipher="aes256-gcm"),
@@ -5033,7 +5023,7 @@ def test_retained_artifact_mirrors_agree(inventories, tmp_path, fmt, change):
                 wrapping_key_id="active",
                 envelope_cipher="aes256-gcm",
                 data_key_id="artifact-data:v1:" + "be" * 32,
-                object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+                object_cipher_counts={"aes256-gcm": 1},
                 verified_object_count=1,
                 file_count=4,
                 logical_bytes=123,
@@ -5074,7 +5064,7 @@ def artifact_plan(snapshot_plan, tmp_path):
             wrapping_key_id="previous",
             envelope_cipher="aes256-gcm",
             data_key_id="artifact-data:v1:" + tag * 32,
-            object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+            object_cipher_counts={"aes256-gcm": 1},
             verified_object_count=1,
             file_count=4,
             logical_bytes=123,
@@ -7082,7 +7072,7 @@ def test_shared_snapshot_checks_each_retained_payload(
         doc["copies"][0]["sha256"] = original["expected_sha256"]
         if fmt == "directory_wal_segment":
             fields = dict(lane="main", segment=9)
-            details = dict(wal_cipher_counts={"aes256-gcm": 1, "xchacha20-poly1305": 0})
+            details = dict(wal_cipher_counts={"aes256-gcm": 1})
         else:
             fields = dict(kind="text_segment", artifact_id=2, index_name="body")
             details = dict(index_cipher="aes256-gcm")
@@ -7454,7 +7444,7 @@ def test_snapshot_mount_rechecks_retained_payload(
             expected_sha256=digest,
             object_id=original["object_id"],
             wrapping_key_id="new",
-            wal_cipher_counts={"aes256-gcm": 1, "xchacha20-poly1305": 0},
+            wal_cipher_counts={"aes256-gcm": 1},
             status="verified_other_key",
         )
     )
@@ -8667,7 +8657,7 @@ def test_mounted_checkpoint_replays_native_commitment(
         commitment += run.to_bytes(8, "little") + hashlib.sha256(contents).digest()
     item["sha256"] = proof["expected_sha256"] = hashlib.sha256(commitment).hexdigest()
     proof["run_ids"] = list(runs)
-    proof["run_cipher_counts"] = {"aes256-gcm": len(runs), "chacha20-poly1305": 0}
+    proof["run_cipher_counts"] = {"aes256-gcm": len(runs)}
     if fault == "replaced_after_hash":
         original_digest = hashlib.file_digest
 
@@ -8929,7 +8919,7 @@ def test_snapshot_mount_rechecks_artifact(
             wrapping_key_id="new",
             envelope_cipher="aes256-gcm",
             data_key_id="artifact-data:v1:" + "ab" * 32,
-            object_cipher_counts={"aes256-gcm": 1, "chacha20-poly1305": 0},
+            object_cipher_counts={"aes256-gcm": 1},
             verified_object_count=1,
             file_count=3 + (fault == "count"),
             logical_bytes=1,

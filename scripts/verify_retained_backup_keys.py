@@ -48,6 +48,7 @@ from recovery.key_dependency import (
     raft_wrapper_suites,
     validate_wrapper_layers,
     checkpoint_run_ids,
+    valid_cipher_count,
     source_artifact_cipher,
     valid_source_pin,
     ARCHIVE_CIPHERS,
@@ -89,16 +90,12 @@ MAX_REPOSITORY_MANIFEST_BYTES = 64 * 1024 * 1024
 RETIREMENT_CIPHERS = ARCHIVE_CIPHERS
 PROJECTION_CIPHERS = {
     "aes256_gcm_artifacts": "aes256-gcm",
-    "chacha20_poly1305_artifacts": "chacha20-poly1305",
-    "xchacha20_poly1305_artifacts": "xchacha20-poly1305",
 }
 WAL_CIPHERS = {
     "aes256_gcm_records": "aes256-gcm",
-    "xchacha20_poly1305_records": "xchacha20-poly1305",
 }
 MANIFEST_CIPHERS = {
     "aes256_gcm_frames": "aes256-gcm",
-    "chacha20_poly1305_frames": "chacha20-poly1305",
 }
 INDEX_ARTIFACT_KINDS = (
     "text_segment",
@@ -749,6 +746,14 @@ def local_archive_ciphers(protection, check_ciphers, *, require_payload=False):
     return suites
 
 
+def directory_cipher_counts(report, fields):
+    """Reject unknown suite counters before reducing a CLI report to its inventory."""
+    counters = {key for key in report if key.endswith(("_runs", "_records", "_frames"))}
+    if counters != fields.keys():
+        raise ValueError("unexpected directory cipher counters")
+    return {suite: report[name] for name, suite in fields.items()}
+
+
 def raft_directory_ciphers(copy):
     """Check all three owner scans before clearing a retained generation."""
     suites = set()
@@ -758,7 +763,7 @@ def raft_directory_ciphers(copy):
         if (
             not isinstance(row, dict)
             or set(row) != set(fields).union(extra)
-            or any(type(n) is not int or n < 0 for n in row.values())
+            or any(not valid_cipher_count(n) for n in row.values())
         ):
             raise ValueError("invalid Raft directory counters")
         suites.update(cipher for key, cipher in fields.items() if row[key])
@@ -769,15 +774,11 @@ def raft_directory_ciphers(copy):
         "run_ciphers",
         {
             "aes256_gcm_files": "aes256-gcm",
-            "chacha20_poly1305_files": "chacha20-poly1305",
         },
     )
     manifest = counters(
         "manifest_ciphers",
-        {
-            **MANIFEST_CIPHERS,
-            "xchacha20_poly1305_frames": "xchacha20-poly1305",
-        },
+        MANIFEST_CIPHERS,
         (
             "checkpoints",
             "sealed_manifests",
@@ -793,15 +794,11 @@ def raft_directory_ciphers(copy):
     current = manifest["checkpoints"] - pinned
     historical = manifest["unverified_checkpoints"] + pinned
     aes = manifest["aes256_gcm_frames"]
-    xchacha = manifest["xchacha20_poly1305_frames"]
-    chacha = manifest["chacha20_poly1305_frames"]
     if (
         current < 0
         or sealed + current != 3
         or manifest["journals"] < current
-        or xchacha > sealed
-        or aes + xchacha < sealed
-        or aes + xchacha + chacha < 3 + pinned
+        or aes < 3 + pinned
         or (not wal["segments"] and any(wal.values()))
     ):
         raise ValueError("inconsistent Raft directory cipher coverage")
@@ -867,7 +864,7 @@ def retained_dependencies(copy, check_ciphers, *, owner=None):
         values = copy[field]
         if not isinstance(values, dict) or set(values) != set(names.values()):
             raise ValueError("incomplete local cipher counts")
-        if any(type(n) is not int or n < 0 for n in values.values()):
+        if any(not valid_cipher_count(n) for n in values.values()):
             raise ValueError("invalid local cipher count")
         return {name for name, count in values.items() if count}
 
@@ -1739,7 +1736,7 @@ def verify_directory_checkpoint(
         ):
             return {"status": "unverified", "reason": "invalid_identity"}
         manifest_cipher = report["manifest_cipher"]
-        counts = {suite: report[name] for name, suite in RUN_CIPHERS.items()}
+        counts = directory_cipher_counts(report, RUN_CIPHERS)
         order = {}
         if "run_ids" in report:
             ids = checkpoint_run_ids(report["run_ids"], counts)
@@ -1747,7 +1744,7 @@ def verify_directory_checkpoint(
                 raise ValueError("checkpoint members differ from manifest")
             order["run_ids"] = ids
         if manifest_cipher not in ARCHIVE_CIPHERS or any(
-            type(count) is not int or count < 0 for count in counts.values()
+            not valid_cipher_count(count) for count in counts.values()
         ):
             return {"status": "unverified", "reason": "archive_cipher_unverified"}
         if (
@@ -2018,11 +2015,11 @@ def verify_directory_artifact(
                     details[field] = report[field]
         else:
             names = WAL_CIPHERS if is_wal else MANIFEST_CIPHERS
-            counts = {suite: report[name] for name, suite in names.items()}
+            counts = directory_cipher_counts(report, names)
             details = {
                 ("wal_cipher_counts" if is_wal else "manifest_cipher_counts"): counts
             }
-        if any(type(count) is not int or count < 0 for count in counts.values()):
+        if any(not valid_cipher_count(count) for count in counts.values()):
             return {"status": "unverified", "reason": "archive_cipher_unverified"}
         if (
             type(report["size_bytes"]) is not int
@@ -2317,7 +2314,7 @@ def native_primary_ciphers(primary):
     def count(row, name):
         nonlocal complete
         value = row.get(name)
-        if type(value) is not int or not 0 <= value < 2**64:
+        if not valid_cipher_count(value):
             complete = False
             return 0
         return value
@@ -2533,7 +2530,7 @@ def validate_root_evidence(row):
     if (
         not isinstance(counts, dict)
         or counts.keys() != set(RUN_CIPHERS.values())
-        or any(type(n) is not int or n < 0 for n in counts.values())
+        or any(not valid_cipher_count(n) for n in counts.values())
         or any(
             type(row.get(field)) is not int or not 0 <= row[field] < 2**64
             for field in (

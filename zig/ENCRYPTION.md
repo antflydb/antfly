@@ -13,6 +13,14 @@ path. Intermediate encrypted files created during development of this PR
 have no supported reader or upgrade path. Keep the released source store
 or a verified export until recovery of the new generation succeeds.
 
+Use the CLI and retirement verifier from the same build. Directory, WAL,
+Raft, native archive, artifact and pgwire spool inventories report only
+AES-256-GCM counters. Regenerate retirement evidence after upgrading from
+a development build. A missing counter or an unexpected suite, even one
+reporting zero objects, cannot prove full cipher coverage. A partial scan
+can still establish that a key or cipher is in use.
+[Retained key verifier](../scripts/verify_retained_backup_keys.py)
+
 The exception for [released secret records](pkg/antfly-embedded/src/common/secret_record.zig)
 is read-only support for AFSE v1. New records use AFSE v2. Storage key
 envelopes reject AFSE v1. Previously released signed artifacts may require

@@ -677,6 +677,7 @@ def test_spool_offline_copy_and_rekey(tmp_path):
     path.write_bytes(payload)
     initial = json.loads(storage(*encrypt))
     assert initial["logical_bytes"] == len(payload)
+    assert initial["object_cipher_counts"] == {"aes256-gcm": 1}
     assert initial["verified_object_count"] == 1
     assert initial["namespace"] != logical
     assert path.read_bytes() == payload

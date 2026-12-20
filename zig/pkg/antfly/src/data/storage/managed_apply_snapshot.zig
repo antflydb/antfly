@@ -304,7 +304,6 @@ const CheckpointCiphers = struct {
     manifest_cipher: []const u8,
     runs: u64,
     aes256_gcm_runs: u64 = 0,
-    chacha20_poly1305_runs: u64 = 0,
 };
 
 pub const TransferCiphers = struct {

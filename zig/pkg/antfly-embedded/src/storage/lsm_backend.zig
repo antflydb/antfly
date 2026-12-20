@@ -12511,7 +12511,7 @@ fn implementationTests() type {
                 std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
                 try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);
                 try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("aes256_gcm_records").?.integer);
-                try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
+                try std.testing.expect(!parsed.value.object.contains("xchacha20_poly1305_records"));
 
                 const vectorindex = @import("antfly_vectorindex");
                 const control_wire = if (is_posting) block: {
@@ -12871,7 +12871,6 @@ fn implementationTests() type {
             var original_input: std.Io.Reader = .fixed(original);
             const before_rekey = try set.verifyJournalCiphertext(&original_input, original.len, &scope, id, first_sequence);
             try std.testing.expect(before_rekey.aes256_gcm_frames > 0);
-            try std.testing.expectEqual(@as(u64, 0), before_rekey.chacha20_poly1305_frames);
             const codec = @import("lsm_backend/manifest_edit_cipher.zig");
             scope.setWriteSuite(.aes256_gcm);
             const wire = try codec.sealAlloc(a, &scope, id, sequence, "partial body that must never reach replay");
@@ -12912,7 +12911,6 @@ fn implementationTests() type {
                 defer a.free(complete);
                 var input: std.Io.Reader = .fixed(complete);
                 const verified = try set.verifyJournalCiphertext(&input, complete.len, &scope, id, first_sequence);
-                try std.testing.expectEqual(before_rekey.chacha20_poly1305_frames, verified.chacha20_poly1305_frames);
                 try std.testing.expectEqual(before_rekey.aes256_gcm_frames + 1, verified.aes256_gcm_frames);
                 var digest: [32]u8 = undefined;
                 std.crypto.hash.sha2.Sha256.hash(complete, &digest, .{});

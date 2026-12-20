@@ -1329,7 +1329,6 @@ const RecordView = struct {
 pub const SegmentCipherVerification = struct {
     sha256: [32]u8,
     aes256_gcm_records: u64,
-    xchacha20_poly1305_records: u64,
 };
 
 /// Audit a selected physical segment, including retained records skipped by
@@ -1339,7 +1338,7 @@ pub fn verifyRetainedSegment(allocator: Allocator, input: *std.Io.Reader, size: 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var scratch: std.ArrayListUnmanaged(u8) = .empty;
     defer scratch.deinit(allocator);
-    var result: SegmentCipherVerification = .{ .sha256 = undefined, .aes256_gcm_records = 0, .xchacha20_poly1305_records = 0 };
+    var result: SegmentCipherVerification = .{ .sha256 = undefined, .aes256_gcm_records = 0 };
     var offset: u64 = 0;
     while (offset < size) {
         if (size - offset < cipher.overhead) return error.CorruptLsmWal;
@@ -3467,8 +3466,7 @@ test "lsm retained WAL audit verifies AES in both lanes and rejects damaged reco
     var state: State = .{};
     defer state.deinit(a);
     try state.upsert(a, .{}, "record", "value", false);
-    for ([_]cipher.Suite{ .aes256_gcm, .aes256_gcm }, 1..) |suite, sequence| {
-        key.setWriteSuite(suite);
+    for (1..3) |sequence| {
         _ = try appendStateWithOptions(storage, a, root, &state, true, .{ .protection = &key });
         _ = try appendReplay(storage, a, root, sequence, "value", true, .{ .protection = &key });
     }
@@ -3491,7 +3489,7 @@ test "lsm retained WAL audit verifies AES in both lanes and rejects damaged reco
         const parsed = try std.json.parseFromSlice(std.json.Value, a, report, .{});
         defer parsed.deinit();
         try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("aes256_gcm_records").?.integer);
-        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("xchacha20_poly1305_records").?.integer);
+        try std.testing.expect(!parsed.value.object.contains("xchacha20_poly1305_records"));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(wire, &digest, .{});
         try std.testing.expectEqualStrings(&std.fmt.bytesToHex(digest, .lower), parsed.value.object.get("sha256").?.string);
