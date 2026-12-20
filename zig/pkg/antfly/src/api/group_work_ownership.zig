@@ -64,6 +64,22 @@ pub const Source = struct {
         publish_generation_gc: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, GenerationGc, WorkToken, RequestContext) anyerror!void = null,
     };
 
+    /// Bind a maintenance pass before reading catalog input. A resumed pass
+    /// must never replace its existing authority with a newer assignment.
+    pub fn bindMetadataWork(self: Source, group: u64, context: *RequestContext) !bool {
+        const capture = self.vtable.capture_metadata orelse return false;
+        const token = capture(self.ptr, group, context.*) catch |err| switch (err) {
+            error.NotLeader => return false,
+            else => return err,
+        };
+        if (token.group != group or token.generation == 0) return false;
+        if (context.metadata_work) |previous| {
+            if (!std.meta.eql(previous, token)) return false;
+        }
+        context.metadata_work = token;
+        return true;
+    }
+
     pub fn isLocalLeader(self: Source, group_id: u64) bool {
         return self.vtable.is_local_leader(self.ptr, group_id);
     }

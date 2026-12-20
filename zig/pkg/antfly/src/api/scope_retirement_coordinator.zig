@@ -38,10 +38,12 @@ pub fn stepRetainedTemporary(server: *Server, work: scopes.Work, context: local.
 
 fn stepInternal(server: *Server, after: u64, context: local.api_operation.RequestContext, retained_work: ?scopes.Work) !u64 {
     const group = if (retained_work) |work| work.head.lookup.group else server.cfg.prepared_transaction_group_id;
+    var bound = context;
+    const standalone = server.cfg.deployment_mode == .standalone;
     const leads_metadata = if (server.cfg.prepared_transaction_leadership) |leadership|
-        leadership.isLocalLeader(group)
+        leadership.isLocalLeader(group) and (standalone or try leadership.bindMetadataWork(group, &bound))
     else
-        server.cfg.deployment_mode == .standalone;
+        standalone;
     const drive_child = if (retained_work) |work| work.head.progress.phase == .retiring_tables else false;
     if (!leads_metadata and !drive_child) return after;
     return stepWithCatalog(.{
@@ -50,8 +52,8 @@ fn stepInternal(server: *Server, after: u64, context: local.api_operation.Reques
         .source = server,
         .call = callPublicCatalog,
         .group = group,
-        .standalone = server.cfg.deployment_mode == .standalone,
-    }, after, context, leads_metadata, retained_work, .{ .ptr = server, .step = stepPublicChild });
+        .standalone = standalone,
+    }, after, bound, leads_metadata, retained_work, .{ .ptr = server, .step = stepPublicChild });
 }
 
 fn callPublicCatalog(raw: *anyopaque, alloc: std.mem.Allocator, context: local.api_operation.RequestContext, call: Call) anyerror![]u8 {
@@ -194,12 +196,25 @@ test "SQL relation lifetime standalone cleanup keeps metadata leadership and exa
     try head.validate();
     const Spy = struct {
         calls: usize = 0,
+        generation: u64 = 0,
+        fn leader(_: *anyopaque, group: u64) bool {
+            return group == 2188;
+        }
+        fn capture(raw: *anyopaque, group: u64, _: local.api_operation.RequestContext) !local.api_operation.GroupWorkToken {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .group = group, .node = 1, .generation = self.generation, .incarnation = @splat(3), .engine = .raft };
+        }
         fn status(_: *anyopaque) anyerror!@import("../metadata/api.zig").MetadataStatus {
             return error.TestUnexpectedStatusRead;
         }
-        fn catalog(raw: *anyopaque, _: std.mem.Allocator, _: local.api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
+        fn catalog(raw: *anyopaque, _: std.mem.Allocator, request: local.api_operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) anyerror![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
+            if (self.generation != 0) {
+                const token = request.metadata_work orelse return error.MissingMetadataWork;
+                try std.testing.expectEqual(self.generation, token.generation);
+                try std.testing.expectEqual(2188, token.group);
+            } else try std.testing.expect(request.metadata_work == null);
             if (call != .scope_retirement_submit) return error.TestUnexpectedRetirementEffect;
             try std.testing.expectEqual(@as(u64, 2188), call.scope_retirement_submit.operation.drain.lookup.group);
             return error.TestCapturedRetirementEffect;
@@ -223,6 +238,20 @@ test "SQL relation lifetime standalone cleanup keeps metadata leadership and exa
     server.cfg.prepared_transaction_leadership = null;
     try std.testing.expectError(error.TestCapturedRetirementEffect, stepRetainedTemporary(&server, exact, context));
     try std.testing.expectEqual(@as(usize, 1), spy.calls);
+    // A worker returning to the same node in another term cannot resume
+    // the old pass. A new pass carries the current term to the proposal.
+    server.cfg.deployment_mode = .distributed;
+    server.cfg.prepared_transaction_leadership = .{ .ptr = &spy, .vtable = &.{ .is_local_leader = Spy.leader } };
+    try stepRetainedTemporary(&server, exact, context);
+    spy.generation = 7;
+    var stale = context;
+    stale.metadata_work = try Spy.capture(&spy, 2188, context);
+    spy.generation += 1;
+    server.cfg.prepared_transaction_leadership = .{ .ptr = &spy, .vtable = &.{ .is_local_leader = Spy.leader, .capture_metadata = Spy.capture } };
+    try stepRetainedTemporary(&server, exact, stale);
+    try std.testing.expectEqual(1, spy.calls);
+    try std.testing.expectError(error.TestCapturedRetirementEffect, stepRetainedTemporary(&server, exact, context));
+    try std.testing.expectEqual(2, spy.calls);
     var ordinary = head;
     ordinary.temporary_owner = null;
     try ordinary.validate();

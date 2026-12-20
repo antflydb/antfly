@@ -564,6 +564,12 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     try std.testing.expect(current.node == token.node and current.generation > token.generation);
     try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true }, cleanup));
     try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, cleanup));
+    // A lock supervisor uses ordinary catalog mutations too. Its captured
+    // term must reach admission even when the operation is not journal GC.
+    var close = cleanup;
+    close.sql_lock_mutate.admission.nonce = @splat(8);
+    close.sql_lock_mutate.operation = .close_step;
+    try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = scheduled }, close));
     var foreign = try capture(selector.ptr, group, .{});
     foreign.incarnation[0] ^= 1;
     try std.testing.expectError(error.NotLeader, public_server.source.systemCatalog(a, .{ .setting_admin = true, .metadata_work = foreign }, cleanup));

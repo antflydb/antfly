@@ -22,16 +22,18 @@ const wire = @import("../../../metadata/retirement/scope/wire.zig");
 const Server = @import("../../http_server.zig").ApiHttpServer;
 
 pub fn step(server: *Server, input: local.api_operation.RequestContext) !void {
+    var context = input;
     const group = server.cfg.prepared_transaction_group_id;
     if (server.cfg.prepared_transaction_leadership) |leadership| {
         if (!leadership.isLocalLeader(group)) return;
+        if (server.cfg.deployment_mode != .standalone and !try leadership.bindMetadataWork(group, &context)) return;
     } else if (server.cfg.deployment_mode != .standalone) return;
     const now = @import("antfly_platform").time.monotonicNs();
     const previous = server.temporary_cleanup_poll_after_ns.load(.acquire);
     if (previous > now or server.temporary_cleanup_poll_after_ns.cmpxchgStrong(previous, now +| 100 * std.time.ns_per_ms, .acq_rel, .acquire) != null) return;
     var after = server.temporary_cleanup_cursor.load(.monotonic);
     defer server.temporary_cleanup_cursor.store(after, .monotonic);
-    try stepCatalog(server.alloc, server.source, group, &after, input);
+    try stepCatalog(server.alloc, server.source, group, &after, context);
 }
 
 pub fn stepCatalog(alloc: std.mem.Allocator, source: anytype, group: u64, after: *u64, input: local.api_operation.RequestContext) !void {

@@ -446,7 +446,9 @@ pub fn mutateSqlLocks(svc: anytype, alloc: std.mem.Allocator, context: operation
     defer if (locked) svc.unlockCatalogMutation();
     try svc.validateTableTopologyProtocolReadinessWithContext(context, readiness);
     try context.ensureActive();
-    const receipt = if (request.operation == .notification_gc)
+    // Every catalog worker carries its original assignment through admission,
+    // including lock expiry and scope retirement.
+    const receipt = if (context.metadata_work != null)
         try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_sql_lock_scope = bytes })
     else
         try svc.proposeTransitionCommandWithReceipt(.{ .apply_sql_lock_scope = bytes });
@@ -551,7 +553,10 @@ pub fn mutateSqlPrepared(svc: anytype, alloc: std.mem.Allocator, context: operat
     if (request.operation == .admit) try (try request.operation.admit.identity.owner(alloc)).requireFreshVoteAt(@import("antfly_platform").clock.Clock.real().nowRealtimeNs());
     if (request.operation == .replication_admit)
         try (try request.operation.replication_admit.input.identity.owner(alloc)).requireFreshVoteAt(@import("antfly_platform").clock.Clock.real().nowRealtimeNs());
-    const receipt = try svc.proposeTransitionCommandWithReceipt(.{ .apply_sql_prepared_transaction = bytes });
+    const receipt = if (context.metadata_work != null)
+        try @import("../metadata/service.zig").proposeCatalogWithContext(svc, context, .{ .apply_sql_prepared_transaction = bytes })
+    else
+        try svc.proposeTransitionCommandWithReceipt(.{ .apply_sql_prepared_transaction = bytes });
     svc.unlockCatalogMutation();
     locked = false;
     svc.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;

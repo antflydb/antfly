@@ -1114,6 +1114,15 @@ revision. Shard effects remain with the data owners. The metadata HTTP suite
 submits an empty database retirement through the signed scope-retirement
 route and retries it through a different voter. After a worker handoff, the
 former worker's drain is rejected and the new worker removes the database.
+Raft metadata workers bind the catalog group, incarnation, node and term
+before scanning retirement, abandoned temporary namespace, lock expiry and
+prepared transaction work. The proposal path rechecks that token under the
+Raft runtime lock. A resumed pass cannot exchange its old token for a new
+term on the same node. Concurrent data workers retain their separate
+participant and registry revision checks.
+[Scope coordinator](../../pkg/antfly/src/api/scope_retirement_coordinator.zig) ·
+[Transaction maintenance](../../pkg/antfly/src/api/sql/session/prepared_coordinator.zig)
+
 The [production process fixture](../../bench/consensus/README.md)
 also exercises populated `DROP SCHEMA CASCADE` and `DROP DATABASE` through
 both engines. It checks publication and recovers the same committed receipt

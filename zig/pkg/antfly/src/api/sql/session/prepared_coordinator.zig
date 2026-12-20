@@ -1172,9 +1172,11 @@ fn recoverSessionWithContext(server: *http.ApiHttpServer, txn_id: [16]u8, bytes:
     _ = (try server.txn_sessions.markExternalPreparationReceiptAcknowledged(server.alloc, txn_id)) orelse return error.SqlTransactionNotActive;
 }
 
-fn canRunMaintenance(server: *http.ApiHttpServer) bool {
+fn bindMaintenance(server: *http.ApiHttpServer, context: *local.api_operation.RequestContext) !bool {
     if (server.cfg.prepared_transaction_leadership) |leadership| {
-        return leadership.isLocalLeader(server.cfg.prepared_transaction_group_id);
+        const group = server.cfg.prepared_transaction_group_id;
+        if (!leadership.isLocalLeader(group)) return false;
+        return server.cfg.deployment_mode == .standalone or try leadership.bindMetadataWork(group, context);
     }
     return server.cfg.deployment_mode == .standalone or
         (server.cfg.sql_transaction_maintenance_concurrent and server.mutationBackgroundExecutionPermitted());
@@ -1185,13 +1187,13 @@ fn canRunMaintenance(server: *http.ApiHttpServer) bool {
 /// One indexed owner and one native quantum per call; unresolved decisions
 /// remain held while the cursor advances so they cannot starve other owners.
 pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../system_catalog/lock_authority.zig").scopes.Work) !bool {
-    if (!canRunMaintenance(server)) return false;
     const types = @import("../../../system_catalog/lock_authority.zig");
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
     const time = @import("antfly_platform").time;
-    const context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = time.monotonicNs() +| std.time.ns_per_s };
+    var context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = time.monotonicNs() +| std.time.ns_per_s };
+    if (!try bindMaintenance(server, &context)) return false;
     const now_ms = time.realtimeNs() / std.time.ns_per_ms;
     const actor: registry.Actor = .{ .session_user = .bootstrap, .credential = "" };
     const query: types.Query = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .work = .{ .observed_at_ms = now_ms, .after = after.*, .wrap = true } };
@@ -1224,14 +1226,15 @@ pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../s
 /// Each advancement compares the durable revision and checks the native
 /// participant owner, including when QuePaxa data workers race on the same work.
 pub fn advanceWork(server: *http.ApiHttpServer, after: *?[16]u8) !void {
-    const general_maintenance = canRunMaintenance(server);
+    var context: local.api_operation.RequestContext = .{ .setting_admin = true, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s };
+    const general_maintenance = try bindMaintenance(server, &context);
     const graph_resolver = if (server.mutationBackgroundExecutionPermitted()) server.cfg.dag_source_resolver else null;
     if (!general_maintenance and graph_resolver == null) return;
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
     const time = @import("antfly_platform").time;
-    var source: Registry = .{ .server = server, .context = .{ .setting_admin = true, .deadline_ns = time.monotonicNs() +| 5 * std.time.ns_per_s }, .database_id = 1 };
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
     const cut = try source.snapshot(a, .{ .work = after.* });
     if (cut.records.len == 0) {
         after.* = null;
