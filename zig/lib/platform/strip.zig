@@ -114,6 +114,10 @@ fn hostGenerator(run: *std.Build.Step.Run) ?*std.Build.Step {
     const exe = run.producer orelse return null;
     if (exe.kind != .exe or exe.root_module.optimize != .safe or
         !exe.root_module.resolved_target.?.query.eql(run.step.owner.graph.host.query)) return null;
+    // A generator can also run in check-only mode without output arguments.
+    // Respect a pinned host profile on those runs. Source-less test linkers
+    // also start with strip=false, but must follow their test objects.
+    if (exe.root_module.root_source_file != null and exe.root_module.strip == false) return &exe.step;
     for (run.argv.items) |arg| switch (arg) {
         .output_file, .output_directory, .output_file_dep => return &exe.step,
         else => {},

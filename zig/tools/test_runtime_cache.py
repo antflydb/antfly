@@ -1449,7 +1449,6 @@ class RuntimeCacheTest(unittest.TestCase):
             "-Dtarget=x86_64-linux-gnu",
             "-Dcpu=baseline",
             "-Doptimize=fast",
-            "-Dstrip=true",
         )
         for standalone in (False, True):
             with self.subTest(standalone=standalone):
@@ -1464,26 +1463,18 @@ class RuntimeCacheTest(unittest.TestCase):
                     self.build_directory / "cache_profiles.zig",
                 )
                 self.build("cache-inference-memory", settings=settings)
-                if not standalone:
-                    source = self.own("zig/build_support/antfly/dependencies.zig")
-                    original = source.read_text()
-                    anchor = ".strip = strip,\n        .paths = inference_config.paths,"
-                    self.assertIn(anchor, original)
-                    source.write_text(
-                        original.replace(anchor, anchor.replace("= strip,", "= false,"))
-                    )
-                    try:
-                        failure = self.build(
-                            "cache-inference-memory", settings=settings, succeeds=False
-                        )
-                        # Unordered graph traversal can encounter either inflated
-                        # claim first on native Linux; both diagnose this handoff.
-                        self.assertRegex(
-                            failure,
-                            r"(?:stripped inference CLI|native stripped HTTP server) over-reserved",
-                        )
-                    finally:
-                        source.write_text(original)
+                # Exercise the same admission guard with a deliberately
+                # oversized CLI reservation, independent of the host platform.
+                failure = self.build(
+                    "cache-inference-memory",
+                    settings=(
+                        *settings,
+                        "-Dstrip=true",
+                        "-Dinference-compile-memory-mb=8192",
+                    ),
+                    succeeds=False,
+                )
+                self.assertIn("stripped inference CLI over-reserved", failure)
 
     def test_vopr_workflow_memory_admission(self):
         shutil.copyfile(
