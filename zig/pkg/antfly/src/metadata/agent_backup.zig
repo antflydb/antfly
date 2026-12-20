@@ -26,7 +26,14 @@ const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 const projection_magic = "AFAGBKP1";
 const history_magic = "AFAGBKP2";
 const common_roster_magic = "AFAGBKP3";
-const header_size = 160;
+// V4 and V5 authenticate the lengths immediately before the tag. This lets
+// each projection stream once, without keeping both images resident or
+// seeking back through the file to recompute the MAC. V1–V3 used a header.
+const streamed_history_magic = "AFAGBKP4";
+const streamed_common_roster_magic = "AFAGBKP5";
+const prefix_size = 144;
+const lengths_size = 16;
+const header_size = prefix_size + lengths_size;
 const tag_size = 32;
 const job_voter_count = 3;
 const roster_size = job_voter_count * @sizeOf(u64);
@@ -60,15 +67,23 @@ pub const HistoryPin = struct {
     alloc: std.mem.Allocator,
     ptr: *anyopaque,
     members: [job_voter_count]u64,
-    write: *const fn (*anyopaque, std.mem.Allocator, *std.Io.Writer, u64) anyerror!u64,
+    write: *const fn (*anyopaque, std.mem.Allocator, *std.Io.Writer, u64, *const RequestContext) anyerror!u64,
     deinit: *const fn (*anyopaque, std.mem.Allocator) void,
 
     pub fn init(a: std.mem.Allocator, pin: anytype) !HistoryPin {
         const Pin = @TypeOf(pin);
         const Adapter = struct {
-            fn write(raw: *anyopaque, alloc: std.mem.Allocator, writer: *std.Io.Writer, limit: u64) !u64 {
+            fn write(raw: *anyopaque, alloc: std.mem.Allocator, writer: *std.Io.Writer, limit: u64, request: *const RequestContext) !u64 {
                 const self: *const Pin = @ptrCast(@alignCast(raw));
-                return self.writeCommittedCommands(alloc, writer, limit);
+                // isCancelled falls back to check_fn when there is no
+                // transport probe. Never renew a lease under a WAL scan lock.
+                var probe = request.*;
+                probe.cancellation.check_fn = null;
+                return self.writeCommittedCommandsCancelable(alloc, writer, limit, probe.deadlineCancellation()) catch |err| {
+                    // Resolve a deadline or scoped expiry outside the WAL lock.
+                    if (err == error.Canceled) try request.ensureActive();
+                    return err;
+                };
             }
 
             fn destroy(raw: *anyopaque, alloc: std.mem.Allocator) void {
@@ -98,23 +113,18 @@ pub const Cut = struct {
         if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
             return error.InvalidAgentBackupName;
         try request.ensureActive();
-        var catalog = try self.catalog.source.materialize(a);
-        defer catalog.deinit(a);
-        var jobs = try self.jobs.source.materialize(a);
-        defer jobs.deinit(a);
-        const size = try std.math.add(u64, try packageSize(catalog.len(), jobs.len()), roster_size);
-        if (size >= limit) return error.SnapshotTooLarge;
+        const overhead = header_size + tag_size + roster_size;
+        if (limit <= overhead) return error.SnapshotTooLarge;
+        const budget = limit - overhead;
 
-        var header: [header_size]u8 = undefined;
+        var header: [prefix_size]u8 = undefined;
         const shared_members = std.meta.eql(self.catalog.members, @as(?[job_voter_count]u64, self.job_history.members));
-        header[0..8].* = if (shared_members) common_roster_magic.* else history_magic.*;
+        header[0..8].* = if (shared_members) streamed_common_roster_magic.* else streamed_history_magic.*;
         header[8..88].* = try self.catalog.grant.encode();
         std.mem.writeInt(u64, header[88..96], self.catalog.index, .big);
         std.mem.writeInt(u64, header[96..104], self.catalog.term, .big);
         std.mem.writeInt(u64, header[104..112], self.jobs.index, .big);
         header[112..144].* = self.jobs.prefix;
-        std.mem.writeInt(u64, header[144..152], catalog.len(), .big);
-        std.mem.writeInt(u64, header[152..160], jobs.len(), .big);
 
         var destination = try dir.createFileAtomic(io, name, .{ .replace = false, .permissions = .fromMode(0o600) });
         defer destination.deinit(io);
@@ -123,13 +133,24 @@ pub const Cut = struct {
         var authenticated = std.Io.Writer.Hashed(Hmac).initHasher(&file_writer.interface, startTag(key), &buffer);
         const out = &authenticated.writer;
         out.writeAll(&header) catch |err| return file_writer.err orelse err;
-        writeMaterialization(catalog, out) catch |err| return file_writer.err orelse err;
-        writeMaterialization(jobs, out) catch |err| return file_writer.err orelse err;
+        const catalog_len = self.catalog.source.writeTo(a, out, budget) catch |err| return file_writer.err orelse err;
+        if (catalog_len >= budget) return error.SnapshotTooLarge;
+        try request.ensureActive();
+        const jobs_len = self.jobs.source.writeTo(a, out, budget - catalog_len) catch |err| return file_writer.err orelse err;
+        const size = try std.math.add(u64, try packageSize(catalog_len, jobs_len), roster_size);
+        if (size >= limit) return error.SnapshotTooLarge;
+        try request.ensureActive();
         var roster: [roster_size]u8 = undefined;
         for (self.job_history.members, 0..) |node, index|
             std.mem.writeInt(u64, roster[index * 8 ..][0..8], node, .big);
         out.writeAll(&roster) catch |err| return file_writer.err orelse err;
-        const history_len = self.job_history.write(self.job_history.ptr, a, out, limit - size) catch |err| return file_writer.err orelse err;
+        const history_len = self.job_history.write(self.job_history.ptr, a, out, limit - size, &request) catch |err| return file_writer.err orelse err;
+        if (history_len > limit - size) return error.SnapshotTooLarge;
+        try request.ensureActive();
+        var lengths: [lengths_size]u8 = undefined;
+        std.mem.writeInt(u64, lengths[0..8], catalog_len, .big);
+        std.mem.writeInt(u64, lengths[8..16], jobs_len, .big);
+        out.writeAll(&lengths) catch |err| return file_writer.err orelse err;
         out.flush() catch |err| return file_writer.err orelse err;
         file_writer.interface.writeAll(&authenticated.hasher.finalResult()) catch |err| return file_writer.err orelse err;
         if (try destination.file.length(io) != size + history_len) return error.InvalidAgentBackup;
@@ -139,13 +160,6 @@ pub const Cut = struct {
         try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, dir);
     }
 };
-
-fn writeMaterialization(image: checkpoint.Materialization, out: *std.Io.Writer) !void {
-    switch (image) {
-        .bytes => |bytes| try out.writeAll(bytes),
-        .artifact => |artifact| try artifact.writeTo(out),
-    }
-}
 
 fn packageSize(catalog_len: u64, jobs_len: u64) !u64 {
     if (catalog_len == 0 or jobs_len == 0) return error.InvalidAgentBackup;
@@ -210,14 +224,19 @@ pub const Package = struct {
     pub fn open(bytes: []const u8, expected: Grant, key: [32]u8, limit: u64) !Package {
         if (bytes.len > limit) return error.SnapshotTooLarge;
         if (bytes.len <= header_size + tag_size) return error.InvalidAgentBackup;
-        const shared_members = std.mem.eql(u8, bytes[0..8], common_roster_magic);
-        const has_history = shared_members or std.mem.eql(u8, bytes[0..8], history_magic);
-        if (!has_history and !std.mem.eql(u8, bytes[0..8], projection_magic)) return error.InvalidAgentBackup;
-        const catalog_len = std.mem.readInt(u64, bytes[144..152], .big);
-        const jobs_len = std.mem.readInt(u64, bytes[152..160], .big);
+        const magic = bytes[0..8];
+        const streamed_shared = std.mem.eql(u8, magic, streamed_common_roster_magic);
+        const streamed = streamed_shared or std.mem.eql(u8, magic, streamed_history_magic);
+        const shared_members = streamed_shared or std.mem.eql(u8, magic, common_roster_magic);
+        const has_history = streamed or shared_members or std.mem.eql(u8, magic, history_magic);
+        if (!has_history and !std.mem.eql(u8, magic, projection_magic)) return error.InvalidAgentBackup;
+        const payload_end = bytes.len - tag_size;
+        const lengths_offset = if (streamed) payload_end - lengths_size else prefix_size;
+        const lengths = bytes[lengths_offset..][0..lengths_size];
+        const catalog_len = std.mem.readInt(u64, lengths[0..8], .big);
+        const jobs_len = std.mem.readInt(u64, lengths[8..16], .big);
         const projection_len = packageSize(catalog_len, jobs_len) catch return error.InvalidAgentBackup;
         if (projection_len > bytes.len or (!has_history and projection_len != bytes.len)) return error.InvalidAgentBackup;
-        const payload_end = bytes.len - tag_size;
         var mac = startTag(key);
         mac.update(bytes[0..payload_end]);
         const tag = mac.finalResult();
@@ -229,15 +248,17 @@ pub const Package = struct {
         const catalog_term = std.mem.readInt(u64, bytes[96..104], .big);
         const jobs_index = std.mem.readInt(u64, bytes[104..112], .big);
         if (catalog_index == 0 or catalog_term == 0 or jobs_index == 0) return error.InvalidAgentBackup;
-        const jobs_offset = header_size + @as(usize, @intCast(catalog_len));
-        const history_offset = @as(usize, @intCast(projection_len)) - tag_size;
+        const payload_start: usize = if (streamed) prefix_size else header_size;
+        const history_end = if (streamed) lengths_offset else payload_end;
+        const jobs_offset = payload_start + @as(usize, @intCast(catalog_len));
+        const history_offset = jobs_offset + @as(usize, @intCast(jobs_len));
         const prefix = bytes[112..144].*;
-        const history = if (has_history) try JobHistory.open(bytes[history_offset..payload_end], jobs_index, prefix) else null;
+        const history = if (has_history) try JobHistory.open(bytes[history_offset..history_end], jobs_index, prefix) else null;
         return .{
             .grant = grant,
             .catalog_index = catalog_index,
             .catalog_term = catalog_term,
-            .catalog_payload = bytes[header_size..jobs_offset],
+            .catalog_payload = bytes[payload_start..jobs_offset],
             .jobs = .{ .index = jobs_index, .prefix = prefix, .payload = bytes[jobs_offset..history_offset] },
             .job_history = history,
             .catalog_members = if (shared_members) history.?.members else null,

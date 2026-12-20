@@ -1722,6 +1722,24 @@ test "command backup preserves opaque, slot-bound and windowed decisions" {
     const limit = 3 * qp.BackupCommand.header_size + "opaqueslotwindowed".len;
     var backup: std.Io.Writer.Allocating = .init(a);
     defer backup.deinit();
+    const Probe = struct {
+        remaining: u64,
+
+        pub fn isCancelled(self: *@This()) bool {
+            if (self.remaining == 0) return true;
+            self.remaining -= 1;
+            return false;
+        }
+    };
+    // Stop first during replay and then after streaming one record. Neither
+    // cancellation may consume the pin or change the committed prefix.
+    var replay = Probe{ .remaining = 1 };
+    try std.testing.expectError(error.Canceled, pin.writeCommittedCommandsCancelable(a, &backup.writer, limit, &replay));
+    try std.testing.expectEqual(0, backup.written().len);
+    var export_probe = Probe{ .remaining = pin.lsn + 1 };
+    try std.testing.expectError(error.Canceled, pin.writeCommittedCommandsCancelable(a, &backup.writer, limit, &export_probe));
+    try std.testing.expectEqual(qp.BackupCommand.header_size + "opaque".len, backup.written().len);
+    backup.writer.end = 0;
     try std.testing.expectEqual(limit, try pin.writeCommittedCommands(a, &backup.writer, limit));
     try std.testing.expectEqual(request, std.mem.readInt(u128, backup.written()[0..16], .big));
     try std.testing.expectEqual("opaque".len, std.mem.readInt(u32, backup.written()[16..20], .big));

@@ -184,7 +184,41 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         try std.testing.expectError(error.AgentBackupCatalogChanged, first.verifyAgentBackupCatalog(cut.catalog, .{}));
 
         const encoded_backup = try tmp.dir.readFileAlloc(io, "agent-backup", a, .limited(limit));
+        try std.testing.expectEqualStrings("AFAGBKP5", encoded_backup[0..8]);
         const package = try agent_backup.Package.open(encoded_backup, grant, backup_key, limit);
+        // Both pins must still describe the original cut after the live mutation.
+        // A failure in the last history entry must leave no published artifact.
+        try std.testing.expectError(error.SnapshotTooLarge, cut.write(alloc, io, tmp.dir, "short", backup_key, encoded_backup.len - 1, .{}));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "short", .{}));
+        const CancelDuringReplay = struct {
+            fn probe(_: *const anyopaque) bool {
+                return true;
+            }
+
+            fn checkpoint(_: *const anyopaque) !void {}
+        };
+        try std.testing.expectError(error.Canceled, cut.write(alloc, io, tmp.dir, "canceled", backup_key, limit, .{
+            .cancellation = .{ .ptr = &cut, .is_cancelled_fn = CancelDuringReplay.probe, .check_fn = CancelDuringReplay.checkpoint },
+        }));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "canceled", .{}));
+        try cut.write(alloc, io, tmp.dir, "exact", backup_key, encoded_backup.len, .{});
+        try std.testing.expectEqualSlices(u8, encoded_backup, try tmp.dir.readFileAlloc(io, "exact", a, .limited(limit)));
+        {
+            // Older backups put both lengths before the catalog.
+            const legacy = try a.dupe(u8, encoded_backup);
+            const trailer = legacy.len - 48;
+            @memcpy(legacy[0..8], "AFAGBKP3");
+            @memcpy(legacy[144..160], encoded_backup[trailer..][0..16]);
+            @memcpy(legacy[160 .. legacy.len - 32], encoded_backup[144..trailer]);
+            var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&backup_key);
+            mac.update("Antfly paired agent backup v1");
+            mac.update(legacy[0 .. legacy.len - 32]);
+            @memcpy(legacy[legacy.len - 32 ..], &mac.finalResult());
+            const previous = try agent_backup.Package.open(legacy, grant, backup_key, limit);
+            try std.testing.expectEqualSlices(u8, package.catalog_payload, previous.catalog_payload);
+            try std.testing.expectEqualSlices(u8, package.jobs.payload, previous.jobs.payload);
+            try std.testing.expectEqual(package.catalog_members, previous.catalog_members);
+        }
         try std.testing.expectEqual(cut.catalog.index, package.catalog_index);
         try std.testing.expectEqual(cut.catalog.term, package.catalog_term);
         try std.testing.expectEqual(cut.jobs.index, package.jobs.index);
@@ -357,6 +391,8 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
         }
         const parked_compacted = try std.fs.path.join(a, &.{ catalog_root, "parked-compacted-metadata-apply-store" });
         try std.Io.Dir.renamePreserve(cwd, catalog_projection, cwd, parked_compacted, io);
+        // Without the live projection the old cut predates the retained WAL.
+        @import("antfly_test_error_logs").expectErrorLogs(1);
         try std.testing.expectError(error.WrongApplicationHistory, runtime.Server.init(alloc, paired_cfg));
 
         // The test owns all original voters and fences them by stopping all

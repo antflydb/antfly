@@ -496,9 +496,9 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             /// Run off the replica lock. Replay exactly the pinned prefix,
             /// even if the live WAL has since grown.
-            fn openPinned(pinned: VoterRewrite, a: std.mem.Allocator) !Self {
+            fn openPinned(pinned: VoterRewrite, a: std.mem.Allocator, cancellation: anytype) !Self {
                 if (pinned.lsn > pinned.wal.lastLsn()) return error.WrongPredecessorHistory;
-                var view = try recoverHistoryPrefix(a, pinned.wal, pinned.config, pinned.prior, pinned.lsn);
+                var view = try recoverHistoryPrefix(a, pinned.wal, pinned.config, pinned.prior, pinned.lsn, cancellation);
                 errdefer view.deinit();
                 if (view.committed != pinned.cut.index or !std.meta.eql(view.prefix_hash, pinned.cut.hash))
                     return error.WrongPredecessorHistory;
@@ -516,7 +516,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
 
             pub fn prepare(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, compaction: Compaction) !PreparedVoterRewrite {
                 if (destination == pinned.wal) return error.ExistingReplicaLog;
-                var view = try pinned.openPinned(a);
+                var view = try pinned.openPinned(a, null);
                 defer view.deinit();
                 const cut = try view.writeCompactedVoter(a, destination, compaction);
                 return .{ .pinned = pinned, .log = try recoverCompactedVoter(a, destination, pinned.config, cut, compaction) };
@@ -526,7 +526,7 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             /// catch-up against the live source before selecting this WAL.
             pub fn prepareCatchUp(pinned: VoterRewrite, a: std.mem.Allocator, destination: *Wal, donor: anytype, compaction: Compaction) !Self {
                 if (destination == pinned.wal) return error.ExistingReplicaLog;
-                var view = try pinned.openPinned(a);
+                var view = try pinned.openPinned(a, null);
                 defer view.deinit();
                 try view.writeCaughtUpVoter(a, destination, donor, compaction);
                 return recoverCompactedVoter(a, destination, pinned.config, compaction.snapshot, compaction);
@@ -596,13 +596,21 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             /// It carries neither promises nor votes. An application backup
             /// must separately authenticate the history, scope and exact cut.
             pub fn writeCommittedCommands(pinned: VoterRewrite, a: std.mem.Allocator, writer: *std.Io.Writer, limit: u64) !u64 {
+                return pinned.writeCommittedCommandsCancelable(a, writer, limit, null);
+            }
+
+            /// A nonblocking isCancelled probe may run under the WAL scan lock.
+            /// On cancellation the caller must discard the partial output.
+            pub fn writeCommittedCommandsCancelable(pinned: VoterRewrite, a: std.mem.Allocator, writer: *std.Io.Writer, limit: u64, cancellation: anytype) !u64 {
                 if (pinned.config.epoch != 1 or pinned.config.snapshot_base != null or pinned.prior != null)
                     return error.UnsupportedBackupHistory;
-                var view = try pinned.openPinned(a);
+                var view = try pinned.openPinned(a, cancellation);
                 defer view.deinit();
                 var written: u64 = 0;
                 var cursor: u64 = 0;
-                while (try view.next(a, cursor)) |entry| {
+                while (cursor < pinned.cut.index) {
+                    try checkCancellation(cancellation);
+                    const entry = try view.next(a, cursor) orelse return error.MissingConsensusRecord;
                     defer entry.content.deinit(a);
                     const kind: qp.BackupCommand.Kind = switch (view.payloads.get(entry.value).?.identity) {
                         .command => .command,
@@ -1132,10 +1140,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
         }
 
         fn recoverHistoryFrames(a: std.mem.Allocator, wal: *Wal, config: Config, archive: ?HistoryFormat) !Self {
-            return recoverHistoryPrefix(a, wal, config, archive, null);
+            return recoverHistoryPrefix(a, wal, config, archive, null, null);
         }
 
-        fn recoverHistoryPrefix(a: std.mem.Allocator, wal: *Wal, config: Config, archive: ?HistoryFormat, pinned_lsn: ?u64) !Self {
+        inline fn checkCancellation(probe: anytype) !void {
+            if (@TypeOf(probe) != @TypeOf(null) and probe.isCancelled()) return error.Canceled;
+        }
+
+        fn recoverHistoryPrefix(a: std.mem.Allocator, wal: *Wal, config: Config, archive: ?HistoryFormat, pinned_lsn: ?u64, cancellation: anytype) !Self {
             var self = try init(a, wal, config);
             self.archive_cut = if (archive) |value| if (value.kind == .archive) value.cut else null else null;
             self.compacted_snapshot = if (archive) |value| if (value.compaction) |compaction| compaction.snapshot else null else null;
@@ -1152,12 +1164,14 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
             if (@hasDecl(Wal, "replayFrom")) {
                 const Replay = struct {
                     log: *Self,
+                    probe: @TypeOf(cancellation),
                     last: u64,
                     archive: ?HistoryFormat,
                     key: ?[Mac.mac_length]u8,
                     compaction_mac: *?Mac,
 
                     fn visit(ctx: @This(), lsn: u64, frame: []const u8) anyerror!Wal.ScanAction {
+                        try checkCancellation(ctx.probe);
                         const expected = ctx.log.store.last_lsn + 1;
                         if (lsn > expected) return error.MissingConsensusRecord;
                         if (lsn != expected) return error.WrongLogSequence;
@@ -1166,10 +1180,11 @@ pub fn ReplicaLog(comptime voters: usize, comptime Wal: type) type {
                         return if (lsn == ctx.last) .stop else .@"continue";
                     }
                 };
-                try wal.replayFrom(1, Replay{ .log = &self, .last = last, .archive = archive, .key = archive_key, .compaction_mac = &compaction_mac }, Replay.visit);
+                try wal.replayFrom(1, Replay{ .log = &self, .probe = cancellation, .last = last, .archive = archive, .key = archive_key, .compaction_mac = &compaction_mac }, Replay.visit);
                 if (self.store.last_lsn != last) return error.MissingConsensusRecord;
             } else {
                 while (self.store.last_lsn < last) {
+                    try checkCancellation(cancellation);
                     const lsn = self.store.last_lsn + 1;
                     const row = try wal.readAt(a, lsn) orelse return error.MissingConsensusRecord;
                     defer a.free(row.data);

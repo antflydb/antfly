@@ -447,7 +447,7 @@ def exercise_paired_backup(binary, root, *, fresh_openssl=None):
         host.wait_for(3, f"paired agent backup written path={backup}")
         with backup.open("rb") as artifact:
             header = artifact.read(96)
-            if len(header) != 96 or header[:8] != b"AFAGBKP3":
+            if len(header) != 96 or header[:8] not in (b"AFAGBKP3", b"AFAGBKP5"):
                 raise AssertionError("unexpected paired backup format")
             catalog_cut = int.from_bytes(header[88:96], "big")
         if backup.stat().st_mode & 0o077:
@@ -538,7 +538,11 @@ def admit_replacements(host, backup, header, openssl):
         )
         challenge = bytes.fromhex(
             subprocess.check_output(
-                [host.binary, "--stage-agent-recovery", plan],
+                [
+                    *server_command(host.binary, "metadata"),
+                    "--stage-agent-recovery",
+                    plan,
+                ],
                 env=env,
                 text=True,
                 timeout=90,
@@ -574,7 +578,7 @@ def admit_replacements(host, backup, header, openssl):
         )
         receipt = host.root / f"recovery-{node}.sig"
         command = [
-            host.binary,
+            *server_command(host.binary, "metadata"),
             "--admit-agent-recovery",
             plan,
             "--agent-recovery-signature",

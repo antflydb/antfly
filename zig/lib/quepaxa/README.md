@@ -164,6 +164,14 @@ returned key in the `Idempotency-Key` header on the write and every retry. The p
 binds the token to the table and credential. An expired key returns HTTP
 410. Existing group-and-client-key headers keep their original semantics.
 
+Paired agent backups stream the pinned catalog, job projection and command
+history into one private file. The authenticated trailer carries the two
+projection lengths. The writer checks the remaining byte budget at each
+stage and publishes only after sync. Cancellation during WAL replay or
+history export discards the partial file. Readers also accept the earlier
+header-length layouts. Each projection still needs space for its validated
+rows during encoding.
+
 The paired agent backup's command-history export preserves opaque,
 slot-bound, and windowed identities. The restore path recomputes the
 original digest for each slot and compares the recovered prefix to the
