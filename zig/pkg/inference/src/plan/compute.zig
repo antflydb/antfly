@@ -1425,12 +1425,6 @@ pub const PlanCompute = struct {
         return interval;
     }
 
-    /// `ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching frames off.
-    fn relaunchEnabled() bool {
-        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_RELAUNCH") orelse return true;
-        return !std.mem.eql(u8, value, "0");
-    }
-
     fn relaunchDiagEnabled() bool {
         const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return false;
         return std.mem.eql(u8, value, "1");
@@ -1442,10 +1436,10 @@ pub const PlanCompute = struct {
     /// a decode step; uploads, which run before the frame, may take
     /// anything. A rewrite runs the same way each time its calls do.
     fn segmentStatic(self: *PlanCompute, nodes: []*Node) bool {
-        if (self.guide == null or !self.guide_ok or !relaunchEnabled()) {
+        if (self.guide == null or !self.guide_ok) {
             if (relaunchDiagEnabled() and self.relaunch_diag_logged < 8) {
                 self.relaunch_diag_logged += 1;
-                std.log.info("plan: segment not offered for relaunch: guide={s} guide_ok={} relaunch_enabled={}", .{ if (self.guide == null) "none" else "present", self.guide_ok, relaunchEnabled() });
+                std.log.info("plan: segment not offered for relaunch: guide={s} guide_ok={}", .{ if (self.guide == null) "none" else "present", self.guide_ok });
             }
             return false;
         }

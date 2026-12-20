@@ -797,6 +797,16 @@ pub fn prepareWithOptions(
 
     const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
     if (debug_cuda_session) std.log.info("cuda-session: prepare host weights start path={s}", .{model_path});
+    // Every load drops the artifact from the file cache when it finishes, so
+    // a start reads the weights from storage. The A4B load reads its sources
+    // through its own staged pipeline.
+    if (a4b_inference == null) {
+        if (model_manifest.gguf_path orelse model_manifest.safetensors_path) |artifact| {
+            const read_ahead_started_ns = platform.time.monotonicNs();
+            const bytes = c_file.readAheadFile(allocator, artifact) catch 0;
+            if (bytes != 0) std.log.info("inference_model_load backend=cuda phase=read_ahead bytes={d} elapsed_ms={d}", .{ bytes, (platform.time.monotonicNs() -| read_ahead_started_ns) / std.time.ns_per_ms });
+        }
+    }
     const host_prepare_started_ns = platform.time.monotonicNs();
     manifest_owned = false; // fromOwnedManifest consumes it even on failure.
     var loaded_model = try model_definition.LoadedModel.fromOwnedManifest(allocator, model_path, model_manifest);

@@ -980,6 +980,11 @@ pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config
     if (text_obj.get("sliding_window")) |v| if (jsonU32(v)) |val| {
         config.sliding_window = val;
     };
+    // Qwen2 and Qwen2.5 publish a window with `use_sliding_window: false`:
+    // their attention is full, so the window does not apply.
+    if (text_obj.get("use_sliding_window")) |v| if (v == .bool and !v.bool) {
+        config.sliding_window = 0;
+    };
     if (obj.get("num_local_experts")) |v| if (jsonU32(v)) |val| {
         config.num_local_experts = val;
     };

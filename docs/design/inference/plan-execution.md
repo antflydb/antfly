@@ -598,8 +598,7 @@ under one key agree, the frame keeps its own executable. From then on
 - it launches the executable.
 
 The plan then does its bookkeeping as if every node had run.
-`Stats.relaunched` counts these segments, and
-`ANTFLY_INFERENCE_PLAN_RELAUNCH=0` turns relaunching off. An allocation
+`Stats.relaunched` counts these segments. An allocation
 outside the arena, a result header that is not plain, or a free of a tensor
 outside the arena leaves the frame unrelaunchable. The arena reuses places,
 so the log tells an input's free apart from a later free of the same address
@@ -1220,8 +1219,7 @@ pipelined step is slow because its token reaches the next step as a device
 id, and the embedding gather then uploads LightOnOCR's host-side table
 (about 600 MB as F32) on every token (`embeddingLookupTensorOp` falls to
 `primGatherOp`). A recurrent model therefore takes unpipelined planned
-steps (`ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE=1` tries pipelining) until
-the table can stay on the device. The step's side weights (conv kernel,
+steps until the table can stay on the device. The step's side weights (conv kernel,
 `A_log`, `dt_bias`, norm) are cached by the model value's identity; read
 back on every step, they would also stall a pipelined frame.
 
@@ -1581,6 +1579,142 @@ floating-point instruction sequence; `row_gemv` gained NVFP4 and MXFP8
 formats over repacked 32-value blocks, rendered only where an entry uses
 them.
 
+## CUDA results on the GB10, 2026-12-19
+
+Measured on one GB10 against llama.cpp with the same GGUF, prompt and
+token budget, greedy, three runs a side. The host is shared, so readings
+taken while another tenant held the GPU are left out.
+
+| Model | Case | Antfly | llama.cpp |
+|-------|------|--------|-----------|
+| Qwen3 0.6B Q4_K_M | decode, short prompt | 280 tok/s | 361-364 tok/s |
+| Qwen3 0.6B Q4_K_M | decode after 3,614 tokens | 144 tok/s | 214 tok/s |
+| Qwen3 0.6B Q4_K_M | prefill, 3,614 tokens | 496-516 ms | 162-170 ms |
+| Gemma 4 E2B | decode, short / long | 129 / 118 tok/s | 127 / 114 tok/s |
+| Gemma 4 E2B | prefill, 3,465 tokens | 783-785 ms | 213-261 ms |
+| Gemma 4 E4B | decode, short | 55-60 tok/s | 54 tok/s |
+| Gemma 4 A4B | decode, short | 82.8-83.5 tok/s | 60.5-60.7 tok/s |
+| Gemma 4 A4B | decode after 3,465 tokens | 73.2 tok/s | 54.0-54.4 tok/s |
+| Gemma 4 A4B | prefill, 3,465 tokens | 4.0 s | 1.5 s |
+| Gemma 4 E2B | audio, decode | 108-110 tok/s | 108-115 tok/s |
+| Gemma 4 E4B | audio, decode | 64-65 tok/s | 48-55 tok/s |
+| Qwen4 35B-A3B Q4_K_M | decode (`qwen4-ops`) | 28.9-29.0 tok/s | 44-58 tok/s |
+
+llama.cpp has no video input on that host (no ffmpeg) and no whisper.cpp
+build, so A4B video (56-60 tok/s decode) and Whisper have no reference
+there. The image rows are not in the table: llama.cpp caps an image at 280
+tokens by default and the CLI numbers include one-time encoder setup, so
+those need the equal-token warm-server recipe.
+
+What changed to get here:
+
+- **Qwen3 decode frames relaunch.** Two launches carried per-step values
+  in their arguments, so no two recordings matched: dense grouped
+  attention baked the KV length and position, and the q8 RMS ring advanced
+  across steps. Attention now reads the step's device words (batch 1, one
+  query row, no mask, bias or sliding window) and the ring phase resets at
+  `uploadStep`. Launches per token went from about 540 to 17.5 and decode
+  from 238 to 280 tok/s. After a long prompt a step still takes about 129
+  launches.
+- **Temporary buffers are matched by size.** The device temporary cache
+  handed the smallest cached buffer at least as large as the request, so
+  a 4 KB request took a 42 MB buffer and the next 42 MB request paid a
+  synchronous allocation (about 1.6 ms). `Policy.tempFits` accepts a
+  cached buffer only when the waste is at most the request or a slack
+  (`ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB`; 1 MiB by default for
+  resident A4B). A4B image preparation went from about 1.5 s to 1.0-1.2 s
+  with the same output.
+- **One-row Q8_0 projections.** The latest Qwen4 release stores most
+  matrices as Q8_0. A single row went to a kernel with one thread per
+  output walking the whole input (500 us a call) or to the tensor-core
+  kernel, which unpacks the matrix for one row. Both now take the tiled
+  one-row kernel: 7.7 to 20 tok/s. The summation order differs, so long
+  greedy outputs can diverge from the old kernel's; the ids checked
+  against llama.cpp are unchanged. What remains is launch count: about
+  3,500 launches a token, most of them the hyper-connection read and
+  write built from elementwise ops.
+- **Qwen4 release.** The release is qualified by content (architecture,
+  block count, widths, PLE arrays, tensor count), not file hash, and the
+  PLE table format (IQ4_NL or Q5_0) comes from the GGUF. `qwen4-ops`
+  matches llama.cpp's ids on text and its prompt-token count with an
+  image. The hand-built CUDA graph hard-codes the earlier release's
+  tensor types (Q4_K token embedding, Q5_0 table) and refuses the new
+  release; it still serves the ModelOpt NVFP4 checkpoint until the ops
+  forward loads that one too.
+- **Qwen4 hyper-connections and narrow projections.** The stream read
+  and write of each hyper-connection are one kernel each instead of a
+  chain of elementwise ops, and a one-row F32 projection with an input of
+  2,048 or more (the routers and the shared-expert gate) takes the tiled
+  kernel instead of one thread per output walking the input. Decode went
+  from 20 to 29 tok/s. Q8_0 projections use the tiled kernel at every
+  row count, which took a 223-token prefill from 4.99 s to 2.88 s. The
+  ids checked against llama.cpp are unchanged; longer greedy outputs
+  differ from the previous kernels' in summation order. A one-row BF16
+  projection on the tiled kernel was slower than the vendor GEMM (25.7
+  to 26.4 against 27.1 to 28.2 tok/s) and was not kept.
+- **A4B decode attention after a long prompt.** The value consumer of the
+  contiguous decode attention walked every visible key in one block (185
+  us a call at 3,000 keys against 11 us on a short prompt). Eight blocks
+  now each reduce one chronological share to a (max, denominator, sums)
+  triple and a second kernel folds the shares in order. Decode after a
+  3,465-token prompt went from 55.7 to 73.2 tok/s with the same ids.
+  `ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VALUE_SPLITK=0` restores the single
+  block.
+- **Int8 tensor-core products are not a prefill route.** A Q4_0 or Q4_K
+  weight against a Q8_1 activation on `m16n8k32` integer MMA reached 4.5
+  to 10 TFLOP/s on the GB10, against 56 to 87 for the BF16 vendor GEMM at
+  2,048 rows.
+- **Gemma 4 content streams token by token.** The server held all public
+  content until the end of the turn whenever the model had a reasoning
+  channel, although nothing consumed reasoning deltas. Content is now
+  deferred only when a reasoning callback is wired. E2B and E4B stream
+  48 chunks with the first at 21 to 63 ms warm on Metal and CUDA; the
+  non-streaming output is unchanged.
+- **Load-time hashing.** A Linux build targets the baseline CPU, so the
+  standard library's SHA-256 ran in software (about 0.4 GB/s on the
+  GB10). Model files are hashed twice at load: the receipt check of a
+  managed installation and, for EmbeddingGemma 2, the identity digest.
+  `util/sha256.zig` checks the running CPU for the SHA instructions, and
+  the identity digest of the weights is remembered beside the file under
+  the file's identity and change times. An EmbeddingGemma 2 cold start
+  went from 9.8 s to 3.0 s with the same model identity. The A4B
+  prepared-pack check uses the same hash.
+- **Cold file reads.** A load drops its weight file from the OS file
+  cache when it finishes, so that a unified-memory host does not hold the
+  weights twice, and the next start reads the file back from storage.
+  That read went through page faults on the mapping: one readahead window
+  per fault during the upload, and one 4 KiB page per fault where host
+  preparation reads the tensor region, which is advised random. A CUDA
+  load now reads the file once in order before it prepares host weights
+  (`c_file.readAheadFile`). On the GB10, cold starts with 64 generated
+  tokens went from 26 to 31 s to 2.0 s for Qwen3 0.6B, from 9.1 to
+  10.4 s to 4.4 s for E2B and from 13.9 to 14.5 s to 6.9 s for E4B,
+  with identical output. A4B reads its sources through its own staged
+  pipeline and is unchanged at 4.2 to 4.5 s.
+- **Chat timing for resident sessions.** `chat --print-timing` divided a
+  resident session's tokens by the whole turn, prefill included, so
+  Inkling 2 and Qwen4 sessions reported a fraction of their decode rate.
+  It now uses the span after the first token. Inkling 2 on Metal decodes
+  at 23.1 tok/s through the session. `inkling2-ops` started at 20.4 and
+  is at 21.9 with identical token ids after three changes: one stacked
+  projection per distinct input instead of one per projection (21.0),
+  one two-query depth mix per bank table shared by the two gated
+  residuals that read it (21.2), and releasing each visit's temporaries
+  at the end of the visit so the frame's buffer pool reuses them instead
+  of allocating about 1,400 buffers per token (21.9). Mixing each whole
+  bank query table once per loop pass, as the session does, instead of
+  once per visit removes 43 of 160 depth-mix kernels per token (22.3).
+  Opening one compute encoder per visit instead of one per kernel (about
+  1,375 per token; the session uses 3) gives 22.8. Frame timelines show
+  the host is not the limit: it encodes a step in about 4 ms and then
+  waits on the device.
+  Submitting the frame after every visit is the best interval measured
+  (wider intervals were up to 2% slower, one submit per token 10%
+  slower), and sampling costs 0.16 ms per token.
+- **Split GGUF checkpoints.** `antfly inference pull` selects a split
+  checkpoint as its complete shard set, merges it, re-parses the merged
+  file and only then removes the shards and writes the receipt.
+
 ## Not done
 
 - **Decoders beyond the plain step.** A planned decode step serves the
@@ -1648,8 +1782,9 @@ them.
   decodes at 79.1 to 80.1 tokens per second against 78.9 to 79.8 for the
   executor; E2B at 139.4 and 139.1 against 146.5 and 148.1. Each E2B step
   records about a thousand plan nodes and Metal does not relaunch frames,
-  so the executor keeps Gemma for now (`ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`
-  sends it to the pipeline).
+  so the executor keeps Gemma for now. `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`
+  alone does not send the CLI to the pipeline: the automatic prepared
+  runtime still takes Gemma 4.
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42

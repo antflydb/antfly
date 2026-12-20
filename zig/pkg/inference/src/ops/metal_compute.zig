@@ -8869,16 +8869,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (request.sources == 0 or request.sources > 8 or request.rows == 0 or request.width == 0) return null;
+        if (request.query_count == 0 or (request.query_count > 1 and request.gamma != null)) return null;
         const last = metalTensorOf(request.last) orelse return null;
         const query = metalTensorOf(request.query) orelse return null;
         const blocks = if (request.blocks) |t| metalTensorOf(t) orelse return null else null;
         if (request.sources > 1 and blocks == null) return null;
         const addend = if (request.addend) |t| metalTensorOf(t) orelse return null else null;
         const gamma = if (request.gamma) |t| metalTensorOf(t) orelse return null else null;
-        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (gamma != null) .i16 else .f32, .private, &.{ @intCast(request.rows), @intCast(request.width) });
+        var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (gamma != null) .i16 else .f32, .private, &.{ @intCast(request.rows * request.query_count), @intCast(request.width) });
         var live = true;
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
         const mixer: metal_runtime.ResidualMixBf16 = .{
+            .query_count = request.query_count,
             .rows = request.rows,
             .width = request.width,
             .sources = request.sources,
@@ -9095,7 +9097,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
         var owned: Owned = .{};
         defer for (&owned.tensors) |*entry| if (entry.*) |*t| self.retireTemporaryWorkspaceValue(t);
-        const message = try owned.add(0, self.allocator, runtime, .f32, &.{ rows, width });
+        const shared_message = if (request.message) |t| metalTensorOf(t) orelse return null else null;
+        const message = shared_message orelse try owned.add(0, self.allocator, runtime, .f32, &.{ rows, width });
         const pair = try owned.add(1, self.allocator, runtime, .i16, &.{ rows, 2 * width });
         const rank = try owned.add(2, self.allocator, runtime, .i16, &.{ rows, @intCast(request.rank) });
         const gate_values = try owned.add(3, self.allocator, runtime, .f32, &.{ rows, 2 * width });
@@ -9103,7 +9106,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const frame_owned = try self.beginDeviceRouteFrame();
         defer self.endDeviceRouteFrame(frame_owned) catch {};
         const bank: metal_runtime.ResidualMixBf16 = .{ .rows = request.rows, .width = request.width, .sources = 2, .epsilon = request.epsilon };
-        try bank.encode(runtime, .{ .blocks = first, .last = second, .query = query }, message);
+        if (shared_message == null) try bank.encode(runtime, .{ .blocks = first, .last = second, .query = query }, message);
         const controller: metal_runtime.GatedResidualBf16 = .{ .rows = request.rows, .width = request.width, .rank = request.rank, .epsilon = request.epsilon };
         try controller.encode(runtime, destination, message, .{ .down = down, .gates = gates, .gamma = gamma }, .{ .pair = pair, .rank = rank, .gates = gate_values }, output);
         const result = owned.tensors[4].?;

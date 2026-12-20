@@ -349,7 +349,7 @@ pub const ArtifactDigestCache = struct {
         if (builtin.is_test and forbid_hashing_for_test) return error.UnexpectedModelRehash;
         var file = try std.Io.Dir.cwd().openFile(io, artifact.canonical_path, .{});
         defer file.close(io);
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var hasher = @import("../util/sha256.zig").Sha256.init(.{});
         var buffer: [64 * 1024]u8 = undefined;
         while (true) {
             try control.check();
@@ -467,7 +467,7 @@ pub fn chunkPlanningSnapshotWithControl(a: std.mem.Allocator, io: std.Io, manife
         hash.update(&.{0});
         var file = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer file.close(io);
-        var file_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        var file_hash = @import("../util/sha256.zig").Sha256.init(.{});
         var buffer: [64 * 1024]u8 = undefined;
         while (true) {
             try control.check();

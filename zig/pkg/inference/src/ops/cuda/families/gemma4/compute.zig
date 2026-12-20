@@ -1426,6 +1426,11 @@ pub fn loadA4bResidentFromHostStore(
     // 5.1 against 2.9 s; a 291-token image prompt: 393 against 187 ms).
     if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL") == null)
         self.tuned_route_gates.q4_0_cublas_prefill = true;
+    // The vision tower's 42 MiB activations miss the temporary cache when a
+    // small request has taken their buffer, and a fresh allocation that size
+    // takes about 1.6 ms. Bounding the waste keeps them cached.
+    if (residentA4bHd72VisionDefaults(self) and platform.env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB") == null)
+        self.runtime_policy.temp_fit_slack_bytes = 1024 * 1024;
 }
 
 fn cudaMtpVerifyDeviceResultEnabled() bool {

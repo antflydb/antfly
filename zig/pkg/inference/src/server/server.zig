@@ -264,6 +264,24 @@ fn shouldDeferStreamContentForReasoning(
         config.grammar == null;
 }
 
+/// Deferring content only reorders it relative to reasoning that is itself
+/// streamed incrementally via the pipeline's reasoning_callback. A pipeline
+/// without that field never streams reasoning token by token in the first
+/// place: whatever reasoning_text it produces is always emitted as one block
+/// (see the non-deferred branch in handleStream), so there is no interleaving
+/// to protect and deferring would only serialize every public-channel delta
+/// behind the entire generation. Public/private channel safety itself is
+/// enforced upstream, in the per-token projection generateStreaming already
+/// applies (NativeGenerationPipeline's Gemma4Projection / final-channel
+/// gating); this function never weakens that.
+fn shouldDeferStreamContent(
+    pipeline: anytype,
+    config: generation.GenerationConfig,
+) bool {
+    const streams_reasoning = comptime @hasField(@TypeOf(pipeline.*), "reasoning_callback");
+    return streams_reasoning and shouldDeferStreamContentForReasoning(pipeline, config);
+}
+
 test "DiffusionGemma direct and batch dispatch recognize the resident model" {
     inline for (.{ backends_mod.BackendType.cuda, backends_mod.BackendType.metal }) |kind| {
         if (comptime (kind == .cuda and build_options.enable_cuda) or (kind == .metal and build_options.enable_metal)) {
@@ -290,6 +308,49 @@ test "channel streaming defers content only when reasoning can precede it" {
     try std.testing.expect(!shouldDeferStreamContentForReasoning(&pipeline, .{ .grammar = "json" }));
     const ordinary = Probe{ .gpt_config = .{ .family = .llama } };
     try std.testing.expect(!shouldDeferStreamContentForReasoning(&ordinary, .{}));
+}
+
+test "Gemma4 content streams token by token with no reasoning_callback wired" {
+    // NativeGenerationPipeline (the pipeline Gemma4 generation actually runs
+    // on) has no reasoning_callback field, so it never streams reasoning
+    // incrementally; its reasoning_text (if any) is always emitted as one
+    // block in the non-deferred branch of handleStream. Before the fix,
+    // shouldDeferStreamContentForReasoning alone decided defer_content, so
+    // every ordinary Gemma4 request (enable_thinking left unset, i.e. not
+    // explicitly false) deferred ALL public content until generation
+    // finished — collapsing streaming into a single end-of-generation chunk,
+    // exactly the reported "one chunk, TTFT == total time" symptom.
+    const NoReasoningPipeline = struct { gpt_config: gpt_model_mod.Config };
+    const pipeline = NoReasoningPipeline{ .gpt_config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+    } };
+
+    // The underlying signal (reasoning may precede content) is still true...
+    try std.testing.expect(shouldDeferStreamContentForReasoning(&pipeline, .{}));
+    // ...but without a reasoning_callback there is nothing to reorder against,
+    // so the pipeline must not defer content.
+    try std.testing.expect(!shouldDeferStreamContent(&pipeline, .{}));
+    try std.testing.expect(!shouldDeferStreamContent(&pipeline, .{ .enable_thinking = false }));
+    try std.testing.expect(!shouldDeferStreamContent(&pipeline, .{ .enable_thinking = true }));
+
+    // A pipeline that does wire reasoning_callback (e.g. inkling2/qwen4-style)
+    // keeps the original deferred-ordering behavior when it also uses
+    // Gemma4-style channels.
+    const ReasoningPipeline = struct {
+        gpt_config: gpt_model_mod.Config,
+        reasoning_callback: ?*const fn (*anyopaque, []const u8) bool = null,
+    };
+    const reasoning_pipeline = ReasoningPipeline{ .gpt_config = .{
+        .family = .gemma,
+        .gemma4_channel_protocol = true,
+    } };
+    try std.testing.expect(shouldDeferStreamContent(&reasoning_pipeline, .{}));
+    try std.testing.expect(!shouldDeferStreamContent(&reasoning_pipeline, .{ .enable_thinking = false }));
+
+    // A non-channel model never defers regardless of reasoning_callback.
+    const ordinary_no_reasoning = NoReasoningPipeline{ .gpt_config = .{ .family = .llama } };
+    try std.testing.expect(!shouldDeferStreamContent(&ordinary_no_reasoning, .{}));
 }
 
 fn serverA4bTelemetryEnabled() bool {
@@ -23218,6 +23279,7 @@ pub const Node = struct {
 
         var chunk_payload: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer chunk_payload.deinit();
+        const streams_reasoning = comptime @hasField(@TypeOf(pipeline.*), "reasoning_callback");
         var stream_ctx = StreamCtx{
             .writer = &writer,
             .stream_id = stream_id,
@@ -23226,7 +23288,7 @@ pub const Node = struct {
             .payload = &chunk_payload,
             .parser = tool_parser,
             .request_context = ctx,
-            .defer_content = shouldDeferStreamContentForReasoning(pipeline, config),
+            .defer_content = shouldDeferStreamContent(pipeline, config),
             .generation_admission = if (comptime @hasField(@TypeOf(pipeline.*), "generation_admission")) pipeline.generation_admission else null,
             .request_started_ns = if (comptime @hasField(@TypeOf(pipeline.*), "request_started_ns")) pipeline.request_started_ns else 0,
         };
@@ -23238,7 +23300,6 @@ pub const Node = struct {
             pipeline.continue_fn = StreamCtx.shouldContinue;
         }
 
-        const streams_reasoning = comptime @hasField(@TypeOf(pipeline.*), "reasoning_callback");
         if (streams_reasoning) {
             pipeline.reasoning_ctx = @ptrCast(&stream_ctx);
             pipeline.reasoning_callback = StreamCtx.onReasoning;

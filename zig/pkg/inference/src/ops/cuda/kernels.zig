@@ -480,6 +480,51 @@ fn fourColumnValueEligible(r: GeneratedGqaScorePreworkRequest, score_capacity: u
         r.value_format == 2 and r.value_row_bytes % 8 == 0 and value_addr % 8 == 0;
 }
 
+/// Mirrors the CUDA constant `antfly_value_splitk_shares` in
+/// cuda_paged_f16_warp_key_score.cuh. The two must agree: the partial and
+/// combine kernels address the shared workspace with this share count baked
+/// in on both the host and device sides.
+var value_splitk_consumer_logged = std.atomic.Value(bool).init(false);
+
+const value_splitk_shares: u32 = 8;
+const value_splitk_max_heads: usize = 16;
+const value_splitk_max_head_dim: usize = 512;
+const value_splitk_max_tiles: usize = value_splitk_max_head_dim / 128;
+
+const ValueSplitkWorkspaceLayout = struct {
+    partial_sum_offset: usize,
+    partial_max_offset: usize,
+    partial_denom_offset: usize,
+    total_bytes: usize,
+};
+
+fn valueSplitkWorkspaceLayout() ValueSplitkWorkspaceLayout {
+    const sum_bytes = @as(usize, value_splitk_shares) * value_splitk_max_heads * value_splitk_max_head_dim * @sizeOf(f32);
+    const meta_slots = @as(usize, value_splitk_shares) * value_splitk_max_heads * value_splitk_max_tiles;
+    const meta_bytes = meta_slots * @sizeOf(f32);
+    return .{
+        .partial_sum_offset = 0,
+        .partial_max_offset = sum_bytes,
+        .partial_denom_offset = sum_bytes + meta_bytes,
+        .total_bytes = sum_bytes + 2 * meta_bytes,
+    };
+}
+
+// The serial and cols4 consumers were qualified for a fixed set of
+// contiguous (unpaged) buffer sizes. Beyond those, the split-K value
+// consumer covers any contiguous F16 shape the packaged warp-score route
+// can reach: it owns its own workspace sized for `value_splitk_max_heads`
+// heads and `value_splitk_max_head_dim` columns, rather than reusing the
+// small fixed buffer tiers `contiguousVectorAttentionCapacity` qualifies.
+fn splitkContiguousValueEligible(r: GeneratedGqaScorePreworkRequest, score_capacity: u32, value_addr: u64) bool {
+    return r.batch == 1 and r.q_seq_len == 1 and r.format == 2 and r.block_count == 0 and
+        r.value_format == 2 and r.value_row_bytes % 8 == 0 and value_addr % 8 == 0 and
+        r.head_dim % 128 == 0 and r.head_dim > 0 and r.head_dim <= value_splitk_max_head_dim and
+        r.num_heads > 0 and r.num_heads <= value_splitk_max_heads and r.num_kv_heads > 0 and
+        (r.num_heads % r.num_kv_heads) == 0 and score_capacity > 0 and
+        r.physical_token_capacity >= score_capacity;
+}
+
 fn generatedGqaScorePreworkTiled64Eligible(
     request: GeneratedGqaScorePreworkRequest,
     selection: GeneratedGqaScorePreworkSelection,
@@ -2762,6 +2807,10 @@ pub const KernelModule = struct {
     moe_combine_rows_f32: driver_mod.CUfunction = null,
     route_select_softmax: driver_mod.CUfunction = null,
     route_select_biased_sigmoid: driver_mod.CUfunction = null,
+    stream_rms_norm_weighted_f32: driver_mod.CUfunction = null,
+    stream_gate_silu_f32: driver_mod.CUfunction = null,
+    stream_gated_reduce_f32: driver_mod.CUfunction = null,
+    stream_residual_gate_f32: driver_mod.CUfunction = null,
     route_reduce: driver_mod.CUfunction = null,
     route_group_count: driver_mod.CUfunction = null,
     route_group_layout: driver_mod.CUfunction = null,
@@ -2868,6 +2917,9 @@ pub const KernelModule = struct {
     value_contiguous_f16_pair2_prefetch32_warp_prefix: driver_mod.CUfunction = null,
     value_contiguous_f16_cols4_prefetch32_warp_prefix: driver_mod.CUfunction = null,
     value_contiguous_f16_cols4_full_tiles_warp_prefix: driver_mod.CUfunction = null,
+    value_contiguous_f16_cols4_splitk_partial: driver_mod.CUfunction = null,
+    value_contiguous_f16_cols4_splitk_combine: driver_mod.CUfunction = null,
+    value_splitk_workspace: buffer_mod.DeviceBuffer = .{},
     paged_score_f16_hd512_warp_per_key: driver_mod.CUfunction = null,
     paged_score_hd512_cap5120: driver_mod.CUfunction = null,
     paged_value_serial_hd512_cap5120: driver_mod.CUfunction = null,
@@ -3421,7 +3473,9 @@ pub const KernelModule = struct {
         if (comptime isRoutedPlaneSymbol(field) or std.mem.eql(u8, field, "routed_down_q4_0_q8_1_f32_tile2_w2") or std.mem.eql(u8, field, "linear_q4_0_q8_1_f32_tile2_w8") or std.mem.eql(u8, field, "linear_q4_0_qkv_q8_1_f32_tile2_w4")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "value_contiguous_f16_pair2_prefetch32_warp_prefix") or
             std.mem.eql(u8, field, "value_contiguous_f16_cols4_prefetch32_warp_prefix") or
-            std.mem.eql(u8, field, "value_contiguous_f16_cols4_full_tiles_warp_prefix")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
+            std.mem.eql(u8, field, "value_contiguous_f16_cols4_full_tiles_warp_prefix") or
+            std.mem.eql(u8, field, "value_contiguous_f16_cols4_splitk_partial") or
+            std.mem.eql(u8, field, "value_contiguous_f16_cols4_splitk_combine")) return cuda_artifact.is_fatbin and major == 12 and minor == 1;
         if (comptime std.mem.eql(u8, field, "gemma4_vision_attention_registers")) return gemma4VisionRegisterArtifactEligible(cuda_artifact.hasBf16WmmaCodeFor(major, minor), major, minor);
         if (comptime std.mem.eql(u8, field, "linear_gemma4_q4_0_bf16_raw")) return bundledQ4_0TcHmmaBf16Supported(major, minor);
         if (comptime std.mem.eql(u8, field, "e4b_down_prefetch_l2")) return major == 12 and minor == 1;
@@ -4241,6 +4295,9 @@ pub const KernelModule = struct {
         var gqa_attention_generated_workspace = try buffer_mod.DeviceBuffer.alloc(ctx, generatedGqaDecodeWorkspaceBytes());
         errdefer gqa_attention_generated_workspace.free(ctx);
 
+        var value_splitk_workspace = try buffer_mod.DeviceBuffer.alloc(ctx, valueSplitkWorkspaceLayout().total_bytes);
+        errdefer value_splitk_workspace.free(ctx);
+
         var gqa_attention_decode_splitk_online_workspace: buffer_mod.DeviceBuffer = .{};
         if (gqa_decode_profile.selectsSplitkOnlineSm89()) {
             gqa_attention_decode_splitk_online_workspace = allocGqaSplitkOnlineDecodeWorkspace(ctx) catch |err| blk: {
@@ -4266,6 +4323,7 @@ pub const KernelModule = struct {
         loaded.q4_q8_projection_k2560_n256 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ple_gate_q8_1_f32") else null;
         loaded.q4_q8_projection_k256_n2560 = if (ctx.info.compute_major == 8 and ctx.info.compute_minor == 9) loadOptionalFunction(ctx, module, "antfly_gemma4_small_ple_projection_q8_1_f32") else null;
         loaded.gqa_attention_generated_workspace = gqa_attention_generated_workspace;
+        loaded.value_splitk_workspace = value_splitk_workspace;
         loaded.gqa_attention_decode_splitk_online_workspace = gqa_attention_decode_splitk_online_workspace;
         loaded.gqa_decode_profile = gqa_decode_profile;
         loaded.gqa_prefill_profile = gqa_prefill_profile_config.profile;
@@ -4341,6 +4399,7 @@ pub const KernelModule = struct {
         self.paged_prefill_state = .disabled;
         self.paged_causal_tiles.deinit(ctx);
         self.gqa_attention_generated_workspace.free(ctx);
+        self.value_splitk_workspace.free(ctx);
         self.gqa_attention_decode_splitk_online_workspace.free(ctx);
         if (self.runtime_jit_module_count > 0) ctx.makeCurrent() catch {};
         while (self.popRuntimeJitModule()) |module| {
@@ -4462,6 +4521,18 @@ pub const KernelModule = struct {
     pub fn hasGemma4A4BNormFusionPrimitives(self: *const KernelModule) bool {
         return self.gemma4_a4b_rms_norm_triple_f32 != null and
             self.gemma4_a4b_parallel_ffn_post_residual_f32 != null;
+    }
+
+    /// The three fused kernels the multi-stream hyper-connection read uses
+    /// around its two unchanged linear projections.
+    pub fn hasStreamHyperConnectionReadPrimitives(self: *const KernelModule) bool {
+        return self.stream_rms_norm_weighted_f32 != null and
+            self.stream_gate_silu_f32 != null and
+            self.stream_gated_reduce_f32 != null;
+    }
+
+    pub fn hasStreamHyperConnectionWritePrimitive(self: *const KernelModule) bool {
+        return self.stream_residual_gate_f32 != null;
     }
 
     pub fn hasGemma4A4BExactLmHeadPrimitive(self: *const KernelModule) bool {
@@ -7539,6 +7610,139 @@ pub const KernelModule = struct {
         var eps_value = eps;
         var params = launch_abi.addresses(.{ &dst_ptr, &shared_ptr, &shared_weight_ptr, &routed_ptr, &routed_weight_ptr, &combined_weight_ptr, &residual_ptr, &rows_u32, &dim_u32, &eps_value });
         try launchRows(function, ctx, total_rows, &params);
+    }
+
+    /// Multi-stream hyper-connection read, stage (a): RMS-normalize each of
+    /// `streams` `hidden`-wide sub-rows of every one of `rows` physical rows
+    /// independently (one block per `(row, stream)` pair, the existing
+    /// 256-thread tree), then multiply by the matching slice of the
+    /// full-width `weight` row. `lib/tile` `stream_hyperconn`.
+    pub fn launchStreamRmsNormWeightedF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        weight: buffer_mod.DeviceBuffer,
+        rows: usize,
+        streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) driver_mod.Error!void {
+        const total_rows = try checkedTensorElements(rows, streams);
+        const count = try checkedTensorElements(total_rows, hidden);
+        try checkBytes(dst, count);
+        try checkBytes(input, count);
+        try checkBytes(weight, try checkedTensorElements(streams, hidden));
+        if (count == 0) return;
+        const function = self.stream_rms_norm_weighted_f32 orelse return error.CudaKernelUnavailable;
+        var dst_ptr = dst.ptr;
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var streams_u32 = try toU32(streams);
+        var hidden_u32 = try toU32(hidden);
+        var eps_value = eps;
+        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &streams_u32, &hidden_u32, &eps_value });
+        try launchRows(function, ctx, total_rows, &params);
+    }
+
+    /// Multi-stream hyper-connection read, stage (b): scale the down
+    /// projection's raw `[rows, low_width]` output, SiLU its first
+    /// `gate_width` columns into `gate_input`, and copy any remaining
+    /// columns unactivated into the separate `inject` output (skipped when
+    /// `inject_width` is 0). `lib/tile` `stream_hyperconn`.
+    pub fn launchStreamGateSiluF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        gate_input: buffer_mod.DeviceBuffer,
+        inject: buffer_mod.DeviceBuffer,
+        raw_low: buffer_mod.DeviceBuffer,
+        rows: usize,
+        low_width: usize,
+        gate_width: usize,
+        inject_width: usize,
+        scale: f32,
+    ) driver_mod.Error!void {
+        const total = try checkedTensorElements(rows, low_width);
+        try checkBytes(raw_low, total);
+        try checkBytes(gate_input, try checkedTensorElements(rows, gate_width));
+        if (inject_width != 0) try checkBytes(inject, try checkedTensorElements(rows, inject_width));
+        if (total == 0) return;
+        const function = self.stream_gate_silu_f32 orelse return error.CudaKernelUnavailable;
+        var gate_input_ptr = gate_input.ptr;
+        var inject_ptr = inject.ptr;
+        var raw_low_ptr = raw_low.ptr;
+        var rows_u32 = try toU32(rows);
+        var low_width_u32 = try toU32(low_width);
+        var gate_width_u32 = try toU32(gate_width);
+        var inject_width_u32 = try toU32(inject_width);
+        var scale_value = scale;
+        var params = launch_abi.addresses(.{ &gate_input_ptr, &inject_ptr, &raw_low_ptr, &rows_u32, &low_width_u32, &gate_width_u32, &inject_width_u32, &scale_value });
+        try launch1d(function, ctx, total, &params);
+    }
+
+    /// Multi-stream hyper-connection read, stage (c): sigmoid the up
+    /// projection's `[rows, streams * hidden]` output, multiply it
+    /// elementwise by the stage-(a) normalized streams, sum the `streams`
+    /// resulting `hidden`-wide rows left to right, and scale by
+    /// `1 / streams`. `lib/tile` `stream_hyperconn`.
+    pub fn launchStreamGatedReduceF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        mixed: buffer_mod.DeviceBuffer,
+        normed: buffer_mod.DeviceBuffer,
+        gate: buffer_mod.DeviceBuffer,
+        rows: usize,
+        streams: usize,
+        hidden: usize,
+    ) driver_mod.Error!void {
+        const total = try checkedTensorElements(rows, hidden);
+        const full = try checkedTensorElements(total, streams);
+        try checkBytes(mixed, total);
+        try checkBytes(normed, full);
+        try checkBytes(gate, full);
+        if (total == 0) return;
+        const function = self.stream_gated_reduce_f32 orelse return error.CudaKernelUnavailable;
+        var mixed_ptr = mixed.ptr;
+        var normed_ptr = normed.ptr;
+        var gate_ptr = gate.ptr;
+        var rows_u32 = try toU32(rows);
+        var streams_u32 = try toU32(streams);
+        var hidden_u32 = try toU32(hidden);
+        var params = launch_abi.addresses(.{ &mixed_ptr, &normed_ptr, &gate_ptr, &rows_u32, &streams_u32, &hidden_u32 });
+        try launch1d(function, ctx, total, &params);
+    }
+
+    /// Multi-stream hyper-connection write: `res + update[col % hidden] *
+    /// (2 * sigmoid(inject[col / hidden]))` over every one of the
+    /// `rows * streams * hidden` residual columns. `lib/tile`
+    /// `stream_hyperconn`.
+    pub fn launchStreamResidualGateF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        out: buffer_mod.DeviceBuffer,
+        res: buffer_mod.DeviceBuffer,
+        update: buffer_mod.DeviceBuffer,
+        inject: buffer_mod.DeviceBuffer,
+        rows: usize,
+        streams: usize,
+        hidden: usize,
+    ) driver_mod.Error!void {
+        const full = try checkedTensorElements(try checkedTensorElements(rows, streams), hidden);
+        try checkBytes(out, full);
+        try checkBytes(res, full);
+        try checkBytes(update, try checkedTensorElements(rows, hidden));
+        try checkBytes(inject, try checkedTensorElements(rows, streams));
+        if (full == 0) return;
+        const function = self.stream_residual_gate_f32 orelse return error.CudaKernelUnavailable;
+        var out_ptr = out.ptr;
+        var res_ptr = res.ptr;
+        var update_ptr = update.ptr;
+        var inject_ptr = inject.ptr;
+        var rows_u32 = try toU32(rows);
+        var streams_u32 = try toU32(streams);
+        var hidden_u32 = try toU32(hidden);
+        var params = launch_abi.addresses(.{ &out_ptr, &res_ptr, &update_ptr, &inject_ptr, &rows_u32, &streams_u32, &hidden_u32 });
+        try launch1d(function, ctx, full, &params);
     }
 
     pub fn launchElementwiseF32(
@@ -11707,12 +11911,32 @@ pub const KernelModule = struct {
                 self.value_contiguous_f16_cols4_prefetch32_warp_prefix
         else
             null;
+        // Long-context decode: neither fixed-capacity cols4 buffer tier above
+        // applies once the contiguous KV allocation grows past them, but the
+        // packaged warp-score route is still active. Split the visible key
+        // range across blocks instead of falling back to the plain one-warp
+        // serial consumer, which walks every key on a single warp regardless
+        // of context length.
+        const splitk_value_eligible = four_column_value == null and short_contiguous_value == null and
+            warp_value != null and splitkContiguousValueEligible(request, score_capacity_u32, r.v.ptr) and
+            self.value_splitk_workspace.ptr != 0 and
+            self.value_splitk_workspace.len >= valueSplitkWorkspaceLayout().total_bytes and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CONTIGUOUS_VALUE_SPLITK", true);
+        const splitk_value_partial = if (splitk_value_eligible) self.value_contiguous_f16_cols4_splitk_partial else null;
+        const splitk_value_combine = if (splitk_value_eligible) self.value_contiguous_f16_cols4_splitk_combine else null;
+        const splitk_value = if (splitk_value_partial != null and splitk_value_combine != null) splitk_value_partial else null;
         var chunk_count_u32: u32 = cuda_kernel_renderer.generated_attention_score_prework_chunks;
         var chunk_size_u32: u32 = @intCast(
             (@as(usize, score_capacity_u32) + @as(usize, chunk_count_u32) - 1) / @as(usize, chunk_count_u32),
         );
         var score_params = launch_abi.addresses(.{ &scores_ptr, &arguments.q, &arguments.k, &arguments.block_table, &arguments.batch, &arguments.q_seq_len, &arguments.kv_seq_len, &arguments.num_heads, &arguments.num_kv_heads, &arguments.head_dim, &arguments.query_position_offset, &arguments.kv_position_offset, &arguments.sliding_window, &arguments.total_sequence_len, &arguments.key_row_bytes, &arguments.base_key_row_bytes, &arguments.block_count, &arguments.page_size_tokens, &arguments.format, &arguments.physical_token_capacity, &score_capacity_u32, &chunk_size_u32, &chunk_count_u32, &arguments.decode_scalars });
         var consume_params = launch_abi.addresses(.{ &arguments.dst, &scores_ptr, &arguments.v, &arguments.block_table, &arguments.batch, &arguments.q_seq_len, &arguments.kv_seq_len, &arguments.num_heads, &arguments.num_kv_heads, &arguments.head_dim, &arguments.query_position_offset, &arguments.kv_position_offset, &arguments.sliding_window, &arguments.total_sequence_len, &arguments.value_row_bytes, &arguments.block_count, &arguments.page_size_tokens, &arguments.value_format, &arguments.physical_token_capacity, &score_capacity_u32, &arguments.decode_scalars });
+        const splitk_layout = valueSplitkWorkspaceLayout();
+        var splitk_partial_sum_ptr = self.value_splitk_workspace.ptr + splitk_layout.partial_sum_offset;
+        var splitk_partial_max_ptr = self.value_splitk_workspace.ptr + splitk_layout.partial_max_offset;
+        var splitk_partial_denom_ptr = self.value_splitk_workspace.ptr + splitk_layout.partial_denom_offset;
+        var splitk_partial_params = launch_abi.addresses(.{ &splitk_partial_sum_ptr, &splitk_partial_max_ptr, &splitk_partial_denom_ptr, &scores_ptr, &arguments.v, &arguments.num_heads, &arguments.num_kv_heads, &arguments.head_dim, &arguments.query_position_offset, &arguments.kv_position_offset, &arguments.sliding_window, &arguments.kv_seq_len, &arguments.total_sequence_len, &arguments.value_row_bytes, &arguments.block_count, &arguments.physical_token_capacity, &score_capacity_u32, &arguments.decode_scalars });
+        var splitk_combine_params = launch_abi.addresses(.{ &arguments.dst, &splitk_partial_sum_ptr, &splitk_partial_max_ptr, &splitk_partial_denom_ptr, &arguments.num_heads, &arguments.head_dim });
 
         const consume_launch = switch (consumer) {
             .serial => plan.reduction_launch,
@@ -11808,20 +12032,57 @@ pub const KernelModule = struct {
         const coefficient_keys: u32 = if (r.head_dim == 512 and r.physical_token_capacity > 1024 and
             r.physical_token_capacity <= 2560 and selection.score_capacity <= 4096) 2560 else 1024;
         const consumer_shared_bytes = if (parallel_coefficients) (coefficient_keys + coefficient_keys / 32) * @sizeOf(u32) else consume_launch.dynamic_shared_memory_bytes;
-        try ctx.launchKernel(
-            four_column_value orelse short_contiguous_value orelse warp_value orelse consume,
-            consume_grid_x,
-            consume_grid_y,
-            1,
-            consume_threads,
-            1,
-            1,
-            if (warp_value != null) 0 else consumer_shared_bytes,
-            ctx.stream,
-            &consume_params,
-            null,
-        );
-        ctx.noteKernelLaunch();
+        if (splitk_value) |partial_fn| {
+            try ctx.launchKernel(
+                partial_fn,
+                consume_grid_x,
+                value_splitk_shares,
+                1,
+                32,
+                1,
+                1,
+                0,
+                ctx.stream,
+                &splitk_partial_params,
+                null,
+            );
+            ctx.noteKernelLaunch();
+            try ctx.launchKernel(
+                splitk_value_combine.?,
+                consume_grid_x,
+                1,
+                1,
+                32,
+                1,
+                1,
+                0,
+                ctx.stream,
+                &splitk_combine_params,
+                null,
+            );
+            ctx.noteKernelLaunch();
+            if (!value_splitk_consumer_logged.swap(true, .monotonic)) {
+                std.log.info(
+                    "cuda_value_splitk_consumer: event=active num_heads={d} head_dim={d} sliding_window={d} physical_capacity={d} score_capacity={d} shares={d}",
+                    .{ r.num_heads, r.head_dim, r.sliding_window, r.physical_token_capacity, score_capacity_u32, value_splitk_shares },
+                );
+            }
+        } else {
+            try ctx.launchKernel(
+                four_column_value orelse short_contiguous_value orelse warp_value orelse consume,
+                consume_grid_x,
+                consume_grid_y,
+                1,
+                consume_threads,
+                1,
+                1,
+                if (warp_value != null) 0 else consumer_shared_bytes,
+                ctx.stream,
+                &consume_params,
+                null,
+            );
+            ctx.noteKernelLaunch();
+        }
         switch (consumer) {
             .tiled64 => noteGeneratedGqaScorePreworkConsumerEvent(
                 .active,
@@ -23137,6 +23398,76 @@ test "GB10 A4B paged score prework selects measured local and global F16 layouts
     try std.testing.expect(generatedGqaScorePreworkSelectionFor(request, .automatic, 12, 1) == null);
 }
 
+test "GB10 A4B long-context value split-K is eligible exactly where cols4 is not" {
+    // Measured shapes from a 3000-token A4B prompt (kv_seq_len=3469): both the
+    // local window and the growing global head stay in the contiguous
+    // (block_count=0) layout, but physical_token_capacity=3488 is outside every
+    // fixed tier contiguousVectorAttentionCapacity recognizes, so cols4 is not
+    // selected. The split-K consumer must cover exactly this gap.
+    const a4b_local = GeneratedGqaScorePreworkRequest{
+        .batch = 1,
+        .q_seq_len = 1,
+        .kv_seq_len = 3469,
+        .num_heads = 16,
+        .num_kv_heads = 8,
+        .head_dim = 256,
+        .sliding_window = 1024,
+        .mask_len = 0,
+        .bias_mode = 0,
+        .key_row_bytes = 4096,
+        .base_key_row_bytes = 4096,
+        .value_row_bytes = 4096,
+        .block_count = 0,
+        .page_size_tokens = 16,
+        .format = 2,
+        .value_format = 2,
+        .physical_token_capacity = 3488,
+    };
+    try std.testing.expect(!contiguousVectorAttentionCapacity(3488, 1024, 1024));
+    try std.testing.expect(!fourColumnValueEligible(a4b_local, 1024, 8));
+    try std.testing.expect(splitkContiguousValueEligible(a4b_local, 1024, 8));
+
+    var a4b_global = a4b_local;
+    a4b_global.num_kv_heads = 2;
+    a4b_global.head_dim = 512;
+    a4b_global.sliding_window = 0;
+    a4b_global.key_row_bytes = 2048;
+    a4b_global.base_key_row_bytes = 2048;
+    a4b_global.value_row_bytes = 2048;
+    try std.testing.expect(!contiguousVectorAttentionCapacity(3488, 3488, 0));
+    try std.testing.expect(!fourColumnValueEligible(a4b_global, 3488, 8));
+    try std.testing.expect(splitkContiguousValueEligible(a4b_global, 3488, 8));
+
+    // Short-context shapes that cols4 already covers must not newly qualify
+    // for split-K: the caller only reaches it when four_column_value is null.
+    var short_local = a4b_local;
+    short_local.physical_token_capacity = 1392;
+    short_local.kv_seq_len = 1388;
+    try std.testing.expect(fourColumnValueEligible(short_local, 1024, 8));
+    try std.testing.expect(splitkContiguousValueEligible(short_local, 1024, 8));
+
+    // Paged (block_count != 0) V layouts are not addressed directly and stay
+    // on the dedicated paged routes.
+    var paged = a4b_global;
+    paged.block_count = 161;
+    paged.physical_token_capacity = 5152;
+    try std.testing.expect(!splitkContiguousValueEligible(paged, 3488, 8));
+
+    // head_dim must tile evenly into 128-wide column groups and fit the
+    // workspace's fixed head/head_dim bounds.
+    var odd_head_dim = a4b_local;
+    odd_head_dim.head_dim = 320;
+    try std.testing.expect(!splitkContiguousValueEligible(odd_head_dim, 1024, 8));
+    var too_many_heads = a4b_local;
+    too_many_heads.num_heads = 32;
+    too_many_heads.num_kv_heads = 16;
+    try std.testing.expect(!splitkContiguousValueEligible(too_many_heads, 1024, 8));
+    var misaligned_row_bytes = a4b_local;
+    misaligned_row_bytes.value_row_bytes = 4094;
+    try std.testing.expect(!splitkContiguousValueEligible(misaligned_row_bytes, 1024, 8));
+    try std.testing.expect(!splitkContiguousValueEligible(a4b_local, 1024, 4));
+}
+
 test "generated CUDA paged score prework selects exact Gemma 4 one-KV-head boundaries" {
     var request = GeneratedGqaScorePreworkRequest{
         .batch = 1,
@@ -24197,6 +24528,145 @@ test "CUDA dense fast attention scalar replay rereads positions lengths and valu
             try std.testing.expectEqual(expected, actual[head * dim + d]);
         };
         for (actual[count..]) |guard| try std.testing.expectEqual(@as(f32, -777), guard);
+    }
+}
+
+test "CUDA split-K paged value consumer matches the serial consumer on random scores and values" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    var ctx = context_mod.CudaContext.initDefault() catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer ctx.deinit();
+    var module = try KernelModule.load(&ctx);
+    defer module.unload(&ctx);
+    const serial_fn = module.paged_value_f16_warp_prefix orelse return error.SkipZigTest;
+    const partial_fn = module.value_contiguous_f16_cols4_splitk_partial orelse return error.SkipZigTest;
+    const combine_fn = module.value_contiguous_f16_cols4_splitk_combine orelse return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    const Case = struct { heads: usize, kv_heads: usize, dim: usize, keys: usize };
+    const cases = [_]Case{
+        // A4B's measured local layout, a key count that leaves a partial
+        // 32-key tile.
+        .{ .heads = 16, .kv_heads = 8, .dim = 256, .keys = 777 },
+        // A4B's measured global layout at a long-context key count well
+        // past every fixed cols4 buffer tier.
+        .{ .heads = 16, .kv_heads = 2, .dim = 512, .keys = 2500 },
+        // Small shape within one 32-key tile, every split but the first empty.
+        .{ .heads = 2, .kv_heads = 1, .dim = 128, .keys = 11 },
+    };
+    var prng = std.Random.DefaultPrng.init(0xa4b5171c);
+    const random = prng.random();
+    for (cases) |case| {
+        const tiles = case.dim / 128;
+        const keys: u32 = @intCast(case.keys);
+        const score_count = case.heads * case.keys;
+        const kv_count = case.keys * case.kv_heads * case.dim;
+        const out_count = case.heads * case.dim;
+
+        const host_scores = try allocator.alloc(f32, score_count);
+        defer allocator.free(host_scores);
+        // Spread scores over several units so softmax is neither flat nor
+        // one-hot, exercising both the "already near the running max" and
+        // "raises the max" branches of the online recurrence.
+        for (host_scores) |*x| x.* = random.floatNorm(f32) * 3.0;
+        const host_v = try allocator.alloc(f16, kv_count);
+        defer allocator.free(host_v);
+        for (host_v) |*x| x.* = @floatCast(random.floatNorm(f32));
+
+        var scores = try buffer_mod.DeviceBuffer.alloc(&ctx, score_count * 4);
+        defer scores.free(&ctx);
+        var v = try buffer_mod.DeviceBuffer.alloc(&ctx, kv_count * 2);
+        defer v.free(&ctx);
+        var dst_serial = try buffer_mod.DeviceBuffer.alloc(&ctx, out_count * 4);
+        defer dst_serial.free(&ctx);
+        var dst_splitk = try buffer_mod.DeviceBuffer.alloc(&ctx, out_count * 4);
+        defer dst_splitk.free(&ctx);
+        var partial_sum = try buffer_mod.DeviceBuffer.alloc(&ctx, value_splitk_shares * case.heads * case.dim * 4);
+        defer partial_sum.free(&ctx);
+        var partial_max = try buffer_mod.DeviceBuffer.alloc(&ctx, value_splitk_shares * case.heads * tiles * 4);
+        defer partial_max.free(&ctx);
+        var partial_denom = try buffer_mod.DeviceBuffer.alloc(&ctx, value_splitk_shares * case.heads * tiles * 4);
+        defer partial_denom.free(&ctx);
+
+        try scores.copyFromHost(&ctx, std.mem.sliceAsBytes(host_scores));
+        try v.copyFromHost(&ctx, std.mem.sliceAsBytes(host_v));
+
+        var scores_ptr = scores.ptr;
+        var v_ptr = v.ptr;
+        var dst_serial_ptr = dst_serial.ptr;
+        var dst_splitk_ptr = dst_splitk.ptr;
+        var partial_sum_ptr = partial_sum.ptr;
+        var partial_max_ptr = partial_max.ptr;
+        var partial_denom_ptr = partial_denom.ptr;
+        var block_table_ptr: u64 = 0;
+        var decode_scalars_ptr: u64 = 0;
+
+        var num_heads: u32 = @intCast(case.heads);
+        var num_kv_heads: u32 = @intCast(case.kv_heads);
+        var head_dim: u32 = @intCast(case.dim);
+        var query_position_offset: u32 = keys - 1;
+        var kv_position_offset: u32 = 0;
+        var sliding_window: u32 = 0;
+        var kv_seq_len: u32 = keys;
+        var total_sequence_len: u32 = keys;
+        var value_row_bytes: u32 = @intCast(case.kv_heads * case.dim * 2);
+        var block_count: u32 = 0;
+        var page_size_tokens: u32 = 0;
+        var value_format: u32 = 2;
+        var physical_token_capacity: u32 = keys;
+        var score_capacity: u32 = keys;
+        var batch: u32 = 1;
+        var q_seq_len: u32 = 1;
+
+        var serial_params = launch_abi.addresses(.{
+            &dst_serial_ptr,          &scores_ptr,            &v_ptr,
+            &block_table_ptr,         &batch,                 &q_seq_len,
+            &kv_seq_len,              &num_heads,             &num_kv_heads,
+            &head_dim,                &query_position_offset, &kv_position_offset,
+            &sliding_window,          &total_sequence_len,    &value_row_bytes,
+            &block_count,             &page_size_tokens,      &value_format,
+            &physical_token_capacity, &score_capacity,        &decode_scalars_ptr,
+        });
+        try ctx.launchKernel(serial_fn, try toU32(case.heads * tiles), 1, 1, 128, 1, 1, 0, ctx.stream, &serial_params, null);
+        ctx.noteKernelLaunch();
+
+        var partial_params = launch_abi.addresses(.{
+            &partial_sum_ptr,         &partial_max_ptr, &partial_denom_ptr,
+            &scores_ptr,              &v_ptr,           &num_heads,
+            &num_kv_heads,            &head_dim,        &query_position_offset,
+            &kv_position_offset,      &sliding_window,  &kv_seq_len,
+            &total_sequence_len,      &value_row_bytes, &block_count,
+            &physical_token_capacity, &score_capacity,  &decode_scalars_ptr,
+        });
+        try ctx.launchKernel(partial_fn, try toU32(case.heads * tiles), value_splitk_shares, 1, 32, 1, 1, 0, ctx.stream, &partial_params, null);
+        ctx.noteKernelLaunch();
+
+        var combine_params = launch_abi.addresses(.{ &dst_splitk_ptr, &partial_sum_ptr, &partial_max_ptr, &partial_denom_ptr, &num_heads, &head_dim });
+        try ctx.launchKernel(combine_fn, try toU32(case.heads * tiles), 1, 1, 32, 1, 1, 0, ctx.stream, &combine_params, null);
+        ctx.noteKernelLaunch();
+
+        const serial_out = try allocator.alloc(f32, out_count);
+        defer allocator.free(serial_out);
+        const splitk_out = try allocator.alloc(f32, out_count);
+        defer allocator.free(splitk_out);
+        try dst_serial.copyToHost(&ctx, std.mem.sliceAsBytes(serial_out));
+        try dst_splitk.copyToHost(&ctx, std.mem.sliceAsBytes(splitk_out));
+        try ctx.synchronize();
+
+        var max_abs_err: f32 = 0;
+        var max_rel_err: f32 = 0;
+        for (serial_out, splitk_out) |expected, actual| {
+            const abs_err = @abs(expected - actual);
+            if (abs_err > max_abs_err) max_abs_err = abs_err;
+            if (@abs(expected) > 1e-3) {
+                const rel_err = abs_err / @abs(expected);
+                if (rel_err > max_rel_err) max_rel_err = rel_err;
+            }
+        }
+        try std.testing.expect(max_abs_err < 5e-4);
+        try std.testing.expect(max_rel_err < 5e-4);
     }
 }
 

@@ -510,6 +510,50 @@ pub const ParallelFfnPostResidualRequest = struct {
     eps: f32,
 };
 
+/// The multi-stream hyper-connection read: normalize each of `streams`
+/// `hidden`-wide sub-rows of `res` by itself times `stream_weight`, project
+/// down to `low_width` (`down_weight`, unchanged linear call), scale by
+/// `scale` and SiLU the first `gate_width` columns, project back up to
+/// `streams * hidden` (`up_weight`, unchanged linear call), sigmoid-gate the
+/// normalized streams, sum them and scale by `1 / streams`. `inject_width`
+/// 0 means the down projection has no trailing inject columns (the output
+/// head's hyper-connection has none). Backends may fuse the per-stream
+/// norm, the SiLU gate-input stage and the sigmoid/sum/scale stage around
+/// the two projections; see `qwen4_ops.zig`'s `mix`.
+pub const MultiStreamGatedReadRequest = struct {
+    res: CT,
+    stream_weight: CT,
+    down_weight: CT,
+    up_weight: CT,
+    rows: usize,
+    streams: usize,
+    hidden: usize,
+    low_width: usize,
+    gate_width: usize,
+    inject_width: usize,
+    scale: f32,
+    eps: f32,
+};
+
+pub const MultiStreamGatedReadResult = struct {
+    mixed: CT,
+    inject: ?CT,
+};
+
+/// The multi-stream hyper-connection write: for every residual column
+/// `i = stream * hidden + col`, `res[i] + update[col] * (2 *
+/// sigmoid(inject[stream]))`. Backends may fuse the sigmoid, the
+/// stream-to-residual-width expand, the update broadcast, the multiply and
+/// the residual add; see `qwen4_ops.zig`'s `addStreams`.
+pub const MultiStreamGatedWriteRequest = struct {
+    res: CT,
+    update: CT,
+    inject: CT,
+    rows: usize,
+    streams: usize,
+    hidden: usize,
+};
+
 pub const DotGeneral2DManyRequest = struct {
     allocator: std.mem.Allocator,
     lhs: []const CT,
@@ -1159,6 +1203,10 @@ pub const ResidualDepthMixRequest = struct {
     last: CT,
     addend: ?CT = null,
     query: CT,
+    /// Above one, `query` is `[query_count, width]` and the F32 output holds
+    /// one `[rows, width]` mix per query, in query order, each equal to the
+    /// single-query mix. `gamma` must be null. A backend may decline it.
+    query_count: u32 = 1,
     sources: u32,
     rows: u32,
     width: u32,
@@ -1209,6 +1257,10 @@ pub const GatedResidualRequest = struct {
     bank_first: CT,
     bank_second: CT,
     query: CT,
+    /// The message when the caller already holds it (a `ResidualDepthMix`
+    /// of the two bank blocks against `query` at `epsilon`), so several
+    /// controllers over one bank share a mix. A backend may decline it.
+    message: ?CT = null,
     down: CT,
     gates: CT,
     gamma: CT,
@@ -3755,6 +3807,12 @@ pub const ComputeBackend = struct {
         /// residual add used by Gemma 4 A4B decode.
         parallelFfnPostResidual: ?*const fn (ctx: *anyopaque, request: *const ParallelFfnPostResidualRequest) anyerror!?CT = null,
 
+        /// Multi-stream hyper-connection read/write around two unchanged
+        /// linear projections. See `MultiStreamGatedReadRequest`/
+        /// `MultiStreamGatedWriteRequest`.
+        multiStreamGatedRead: ?*const fn (ctx: *anyopaque, request: *const MultiStreamGatedReadRequest) anyerror!?MultiStreamGatedReadResult = null,
+        multiStreamGatedWrite: ?*const fn (ctx: *anyopaque, request: *const MultiStreamGatedWriteRequest) anyerror!?CT = null,
+
         /// Y = layer_norm(A + B). Backends may fuse residual add and layer norm;
         /// callers fall back to add + layerNorm.
         addLayerNorm: ?*const fn (ctx: *anyopaque, a: CT, b: CT, gamma: CT, beta: CT, dim: usize, eps: f32) anyerror!?CT = null,
@@ -6034,6 +6092,16 @@ pub const ComputeBackend = struct {
 
     pub fn parallelFfnPostResidual(self: *const ComputeBackend, request: *const ParallelFfnPostResidualRequest) !?CT {
         if (self.vtable.parallelFfnPostResidual) |f| return f(self.ptr, request);
+        return null;
+    }
+
+    pub fn multiStreamGatedRead(self: *const ComputeBackend, request: *const MultiStreamGatedReadRequest) !?MultiStreamGatedReadResult {
+        if (self.vtable.multiStreamGatedRead) |f| return f(self.ptr, request);
+        return null;
+    }
+
+    pub fn multiStreamGatedWrite(self: *const ComputeBackend, request: *const MultiStreamGatedWriteRequest) !?CT {
+        if (self.vtable.multiStreamGatedWrite) |f| return f(self.ptr, request);
         return null;
     }
 

@@ -11704,6 +11704,21 @@ fn useMxbaiQ8TiledKernel(rows: usize, in_dim: usize, out_dim: usize) bool {
     return cudaQ8TiledKernelsEnabled() and rows > 0 and in_dim % 256 == 0 and (isApprovedQuantLinearShape(in_dim, out_dim) or structured_encoder_binding.ettinProjectionShape(in_dim, out_dim));
 }
 
+/// One row without a bias stays off the tensor-core kernel unless a variant is
+/// named, for the same reason as `q4TiledVariantFor`: it unpacks the whole
+/// matrix for one row. Qwen4 decode on a GB10 spent 128 us per 2048x512
+/// projection there.
+fn q8NoBiasVariant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
+    if (rows == 1 and cudaQMatmulVariantChoice() == .auto) return null;
+    return mxbaiQ8Variant(rows, in_dim, out_dim);
+}
+
+/// One-row F32 projections with a wide input and a narrow output (routers and
+/// scalar gates) otherwise run one thread per output, serial over the input.
+fn cudaF32OneRowWideInputTiledEnabled() bool {
+    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_F32_ONE_ROW_WIDE_INPUT_TILED", true);
+}
+
 fn mxbaiQ8Variant(rows: usize, in_dim: usize, out_dim: usize) ?kernels_mod.QMatmulVariant {
     if (!useMxbaiQ8TiledKernel(rows, in_dim, out_dim)) return null;
     const variant = cudaQMatmulKernelVariant() orelse return null;
@@ -26085,7 +26100,7 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
     } else if (weight_tensor.quant_type) |quant_type| {
         switch (quant_type) {
             .known => |known| switch (known) {
-                .Q8_0 => if (mxbaiQ8Variant(rows, in_dim, out_dim)) |variant| {
+                .Q8_0 => if (q8NoBiasVariant(rows, in_dim, out_dim)) |variant| {
                     if (try launchQ8TcHmmaNoBias(self, variant, device, input_tensor.buffer, weight_tensor, rows, in_dim, out_dim)) {
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
                     } else {
@@ -26093,14 +26108,14 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_simt, .none, tcFallbackReason(weight_tensor, variant, .q8_0_hmma), rows, in_dim, out_dim, 0);
                     }
                 } else {
-                    if (rows == 1 and cudaQ4_0DecodeTile8GlobalEnabled()) {
-                        self.kernels.launchLinearQ8_0Tile4F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
-                            error.CudaKernelUnavailable, error.InvalidCudaState => try self.kernels.launchLinearQ8_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim),
-                            else => return err,
-                        };
-                    } else {
-                        try self.kernels.launchLinearQ8_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim);
-                    }
+                    // The tiled kernel splits each output's sum across a thread
+                    // block. The one-thread-per-output kernel walks the whole
+                    // input serially (Qwen4 on a GB10: 500 us for one 8192-wide
+                    // row, 3 ms for a 33-row prefill chunk).
+                    self.kernels.launchLinearQ8_0Tile4F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
+                        error.CudaKernelUnavailable, error.InvalidCudaState => try self.kernels.launchLinearQ8_0F32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim),
+                        else => return err,
+                    };
                     self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_simt, .none, tcUnavailableReason(), rows, in_dim, out_dim, 0);
                 },
                 .Q4_0 => {
@@ -26379,7 +26394,8 @@ fn linearF32NoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, inpu
         self.dispatch_stats.note(self.allocator, .linear_no_bias, .f32, .dense_lt, .none, .none, rows, in_dim, out_dim, 0);
     } else if (cudaF32LinearTiledEnabled() and rows <= 16 and in_dim >= 512 and
         (out_dim >= 512 or
-            (self.gemma4.a4b_runtime != null and isA4bRouterDecodeShape(rows, in_dim, out_dim))))
+            (self.gemma4.a4b_runtime != null and isA4bRouterDecodeShape(rows, in_dim, out_dim)) or
+            (rows == 1 and in_dim >= 2048 and cudaF32OneRowWideInputTiledEnabled())))
     {
         self.kernels.launchLinearF32Tiled(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim) catch |tiled_err| switch (tiled_err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => try self.kernels.launchLinearF32(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, rows, in_dim, out_dim),
@@ -29393,6 +29409,108 @@ fn parallelFfnPostResidualOp(
     self.stats.launch_norm += 1;
     return output.intoTensor();
 }
+
+/// Multi-stream hyper-connection read (`lib/tile` `stream_hyperconn`):
+/// stage (a) fuses the per-stream RMS norm and stream-weight multiply,
+/// stage (b) fuses the down projection's output scale, SiLU and inject
+/// slice, and stage (c) fuses the up projection's sigmoid, the per-stream
+/// multiply, the four-stream sum and the final scale. The two linear
+/// projections between them are the ordinary unchanged `linearNoBias`.
+fn multiStreamGatedReadOp(ctx: *anyopaque, request: *const ops.MultiStreamGatedReadRequest) anyerror!?ops.MultiStreamGatedReadResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.kernels.hasStreamHyperConnectionReadPrimitives()) return null;
+    if (request.rows == 0 or request.streams == 0 or request.hidden == 0 or request.gate_width == 0) return null;
+    const residual_width = request.streams * request.hidden;
+    if (request.low_width < request.gate_width or request.low_width != request.gate_width + request.inject_width) return null;
+
+    const res_t = tensorFromCt(request.res);
+    const weight_t = tensorFromCt(request.stream_weight);
+    try ensureF32(res_t);
+    try ensureF32(weight_t);
+    try ensureCount(res_t, request.rows * residual_width);
+    try ensureCount(weight_t, residual_width);
+
+    // Stage (a): per-stream RMS norm times the matching weight slice.
+    var normed_out = try OwnedF32Output.alloc(self, res_t.shape, res_t.elem_count);
+    errdefer normed_out.deinit();
+    try self.kernels.launchStreamRmsNormWeightedF32(&self.ctx, normed_out.buffer, res_t.buffer, weight_t.buffer, request.rows, request.streams, request.hidden, request.eps);
+    self.stats.launch_norm += 1;
+    const normed = normed_out.intoTensor();
+    defer freeTensor(ctx, normed);
+    const normed_t = tensorFromCt(normed);
+
+    // Unchanged linear call: down projection to `low_width`.
+    const raw_low = try linearNoBias(ctx, normed, request.down_weight, request.rows, residual_width, request.low_width);
+    defer freeTensor(ctx, raw_low);
+    const raw_low_t = tensorFromCt(raw_low);
+    try ensureF32(raw_low_t);
+    try ensureCount(raw_low_t, request.rows * request.low_width);
+
+    // Stage (b): scale, SiLU the gate columns, copy the inject columns.
+    var gate_input: CT = undefined;
+    var inject: ?CT = null;
+    if (request.inject_width != 0) {
+        var outs = try OwnedF32Outputs(2).alloc2(self, request.rows, .{ request.gate_width, request.inject_width }, .{ request.rows * request.gate_width, request.rows * request.inject_width });
+        errdefer outs.discard();
+        try self.kernels.launchStreamGateSiluF32(&self.ctx, outs.buffers[0], outs.buffers[1], raw_low_t.buffer, request.rows, request.low_width, request.gate_width, request.inject_width, request.scale);
+        self.stats.launch_elementwise += 1;
+        gate_input = outs.intoTensor(0);
+        inject = outs.intoTensor(1);
+    } else {
+        var out = try OwnedF32Output.alloc2(self, request.rows, request.gate_width, request.rows * request.gate_width);
+        errdefer out.deinit();
+        try self.kernels.launchStreamGateSiluF32(&self.ctx, out.buffer, out.buffer, raw_low_t.buffer, request.rows, request.low_width, request.gate_width, 0, request.scale);
+        self.stats.launch_elementwise += 1;
+        gate_input = out.intoTensor();
+    }
+    defer freeTensor(ctx, gate_input);
+    errdefer if (inject) |tensor| freeTensor(ctx, tensor);
+
+    // Unchanged linear call: up projection back to the full residual width.
+    const gate = try linearNoBias(ctx, gate_input, request.up_weight, request.rows, request.gate_width, residual_width);
+    defer freeTensor(ctx, gate);
+    const gate_t = tensorFromCt(gate);
+    try ensureF32(gate_t);
+    try ensureCount(gate_t, request.rows * residual_width);
+
+    // Stage (c): sigmoid, multiply by the normalized streams, sum the
+    // streams left to right, and scale by 1 / streams.
+    var mixed_out = try OwnedF32Output.alloc2(self, request.rows, request.hidden, request.rows * request.hidden);
+    errdefer mixed_out.deinit();
+    try self.kernels.launchStreamGatedReduceF32(&self.ctx, mixed_out.buffer, normed_t.buffer, gate_t.buffer, request.rows, request.streams, request.hidden);
+    self.stats.launch_elementwise += 1;
+    const mixed = mixed_out.intoTensor();
+
+    return .{ .mixed = mixed, .inject = inject };
+}
+
+/// Multi-stream hyper-connection write (`lib/tile` `stream_hyperconn`):
+/// fuses the inject sigmoid, the doubling, the stream-to-residual-width
+/// expand, the update broadcast, the multiply and the residual add into
+/// one launch.
+fn multiStreamGatedWriteOp(ctx: *anyopaque, request: *const ops.MultiStreamGatedWriteRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.kernels.hasStreamHyperConnectionWritePrimitive()) return null;
+    if (request.rows == 0 or request.streams == 0 or request.hidden == 0) return null;
+    const residual_width = request.streams * request.hidden;
+
+    const res_t = tensorFromCt(request.res);
+    const update_t = tensorFromCt(request.update);
+    const inject_t = tensorFromCt(request.inject);
+    try ensureF32(res_t);
+    try ensureF32(update_t);
+    try ensureF32(inject_t);
+    try ensureCount(res_t, request.rows * residual_width);
+    try ensureCount(update_t, request.rows * request.hidden);
+    try ensureCount(inject_t, request.rows * request.streams);
+
+    var out = try OwnedF32Output.alloc(self, res_t.shape, res_t.elem_count);
+    errdefer out.deinit();
+    try self.kernels.launchStreamResidualGateF32(&self.ctx, out.buffer, res_t.buffer, update_t.buffer, inject_t.buffer, request.rows, request.streams, request.hidden);
+    self.stats.launch_elementwise += 1;
+    return out.intoTensor();
+}
+
 const UnaryOp = enum { gelu, relu, quick_gelu, sigmoid, tanh };
 
 fn unaryHost(ctx: *anyopaque, input: CT, op: UnaryOp) anyerror!CT {
@@ -30155,7 +30273,7 @@ fn bf16Output(self: *CudaCompute, rows: usize, width: usize, f32_values: bool) !
 fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     // The module mixes at epsilon 1e-6.
-    if (request.block_indices != 0x76543210 or request.sources == 0 or request.sources > 8 or request.epsilon != 1e-6) return null;
+    if (request.block_indices != 0x76543210 or request.sources == 0 or request.sources > 8 or request.epsilon != 1e-6 or request.query_count != 1) return null;
     const mix = @import("residual_block_mix_bf16.zig");
     const shape: mix.Shape = .{ .rows = request.rows, .width = request.width };
     const blocks: buffer_mod.DeviceBuffer = if (request.blocks) |t| tensorFromCt(t).buffer else .{};
@@ -30346,6 +30464,8 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
 fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const blas = if (self.cublaslt) |*value| value else return null;
+    // The pair kernel mixes the bank itself.
+    if (request.message != null) return null;
     const rows: usize = request.rows;
     const width: usize = request.width;
     const rank: usize = request.rank;
@@ -37402,6 +37522,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .rmsNormBare = &rmsNormBare,
     .rmsNormTriple = &rmsNormTripleOp,
     .parallelFfnPostResidual = &parallelFfnPostResidualOp,
+    .multiStreamGatedRead = &multiStreamGatedReadOp,
+    .multiStreamGatedWrite = &multiStreamGatedWriteOp,
     .gelu = &gelu,
     .geluExact = &geluExact,
     .relu = &relu,

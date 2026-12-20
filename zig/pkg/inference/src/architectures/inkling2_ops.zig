@@ -119,19 +119,19 @@ const Controller = struct {
 
 const Layer = struct {
     local: bool,
-    q: CT,
-    r: CT,
-    gate: CT,
-    sink: CT,
-    k: CT,
-    v: CT,
+    /// Every input projection as one output-major matrix, in the order
+    /// q, r, gate, sink, k, k_dynamic, v, v_dynamic (the dynamic taps on
+    /// global layers only). The three groups below are views of it, one per
+    /// input, so a step issues one projection per distinct input.
+    projections: CT,
+    query: CT,
+    key: CT,
+    value: CT,
     out: CT,
     q_scale: CT,
     r_scale: CT,
     k_taps: CT,
     v_taps: CT,
-    k_dynamic: ?CT = null,
-    v_dynamic: ?CT = null,
     /// `[rel_extent, d_rel]`, output-major.
     relative_basis: CT,
     /// The query, key and value input norms (one, shared, on local layers).
@@ -247,9 +247,29 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     }.of;
     var layer: Layer = undefined;
     layer.local = local;
-    inline for (.{ "q", "r", "gate", "sink", "k", "v" }) |name| {
-        const key = @field(weights.Weight, name);
-        @field(layer, name) = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, key, local), width(text, key), hidden));
+    {
+        const global = [_]weights.Weight{ .q, .r, .gate, .sink, .k, .k_dynamic, .v, .v_dynamic };
+        const keys: []const weights.Weight = if (local) &weights.projection_weights else &global;
+        var rows: usize = 0;
+        for (keys) |key| rows += width(text, key);
+        const stacked = try allocator.alloc(u8, rows * hidden * 2);
+        defer allocator.free(stacked);
+        var offset: usize = 0;
+        for (keys) |key| {
+            const bytes = try attn.bytes(source, index, key, local);
+            if (bytes.len != width(text, key) * hidden * 2) return error.InvalidInkling2Layer;
+            @memcpy(stacked[offset..][0..bytes.len], bytes);
+            offset += bytes.len;
+        }
+        layer.projections = try S.keep(&owned, allocator, try uploadBf16(cb, stacked, rows, hidden));
+        var query_rows: usize = 0;
+        for (weights.query_weights) |key| query_rows += width(text, key);
+        const group_rows = (rows - query_rows) / 2;
+        var first: usize = 0;
+        inline for (.{ "query", "key", "value" }, .{ query_rows, group_rows, group_rows }) |name, count| {
+            @field(layer, name) = try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = layer.projections, .first = first * hidden, .rows = @intCast(count), .cols = @intCast(hidden) })) orelse return error.UnsupportedOperation);
+            first += count;
+        }
     }
     const q_width = width(text, .q);
     const kv_width = width(text, .k);
@@ -260,12 +280,6 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     // tap-major `[4][channel]`; both are the same element count.
     layer.k_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_taps, local), kv_width, 4));
     layer.v_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_taps, local), kv_width, 4));
-    layer.k_dynamic = null;
-    layer.v_dynamic = null;
-    if (!local) {
-        layer.k_dynamic = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_dynamic, local), width(text, .k_dynamic), hidden));
-        layer.v_dynamic = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_dynamic, local), width(text, .v_dynamic), hidden));
-    }
     const basis = try weights.transposeRelative(allocator, try attn.bytes(source, index, .relative_basis, local), text.d_rel, text.rel_extent);
     defer allocator.free(basis);
     layer.relative_basis = try S.keep(&owned, allocator, try uploadBf16(cb, basis, text.rel_extent, text.d_rel));
@@ -457,6 +471,12 @@ const Step = struct {
     page_ids: [2]?CT = .{ null, null },
     depth: usize = 0,
     prelude_depth: usize = 0,
+    /// The bank messages of the current loop pass, one tensor per query
+    /// table (attention and expert streams, then key and value) holding a
+    /// row for every looped layer's two queries. The bank changes only at
+    /// a restore, so one mix per table serves every visit until the next.
+    bank_pairs: [2]?CT = .{ null, null },
+    bank_pairs_declined: bool = false,
 
     fn keep(self: *Step, tensor: CT) !CT {
         errdefer self.cb.free(tensor);
@@ -471,7 +491,15 @@ const Step = struct {
     fn deinit(self: *Step) void {
         for (self.temps.items) |t| self.cb.free(t);
         self.temps.deinit(self.allocator);
+        self.releaseBankMessages();
         for (self.next) |kinds| for (kinds) |maybe| if (maybe) |t| self.cb.free(t);
+    }
+
+    fn releaseBankMessages(self: *Step) void {
+        for (&self.bank_pairs) |*slot| if (slot.*) |t| {
+            self.cb.free(t);
+            slot.* = null;
+        };
     }
 
     fn hidden(self: *const Step) u32 {
@@ -514,6 +542,36 @@ const Step = struct {
         return self.row(table, 2 * (layer - self.model.text.loop_config.core_start) + lane, self.hidden());
     }
 
+    /// The bank mix one controller of this visit reads, a row of the mix of
+    /// its whole query table against the bank. Null where the backend
+    /// mixes one query at a time.
+    fn bankMessage(self: *Step, layer: usize, stream: checkpoint.ControllerStream) !?CT {
+        if (self.bank_pairs_declined) return null;
+        const keyed = stream == .k or stream == .v;
+        const lane: usize = @intFromBool(stream == .v or stream == .mlp);
+        const width = self.hidden();
+        const slot = &self.bank_pairs[@intFromBool(keyed)];
+        if (slot.* == null) {
+            const table = if (keyed) self.model.cross_kv_queries else self.model.cross_queries;
+            const loop = self.model.text.loop_config;
+            const mixed = try self.cb.residualDepthMix(&.{
+                .blocks = try self.row(self.seq.bank, 0, width),
+                .last = try self.row(self.seq.bank, 1, width),
+                .query = table,
+                .query_count = 2 * @as(u32, loop.core_end - loop.core_start),
+                .sources = 2,
+                .rows = 1,
+                .width = width,
+                .epsilon = self.model.text.rms_norm_eps,
+            }) orelse {
+                self.bank_pairs_declined = true;
+                return null;
+            };
+            slot.* = mixed;
+        }
+        return try self.row(slot.*.?, 2 * (layer - self.model.text.loop_config.core_start) + lane, width);
+    }
+
     /// The controller blend of a later pass: `destination` (the F32 stack
     /// mix) against the two banked blocks.
     fn controller(self: *Step, layer_index: usize, stream: checkpoint.ControllerStream, destination: CT, gamma: CT) !CT {
@@ -524,6 +582,7 @@ const Step = struct {
             .bank_first = try self.row(self.seq.bank, 0, self.hidden()),
             .bank_second = try self.row(self.seq.bank, 1, self.hidden()),
             .query = try self.controllerQuery(layer_index, stream),
+            .message = try self.bankMessage(layer_index, stream),
             .down = weights_for.down,
             .gates = weights_for.gates,
             .gamma = gamma,
@@ -532,6 +591,20 @@ const Step = struct {
             .rank = self.model.text.loop_config.gate_rank,
             .epsilon = self.model.text.rms_norm_eps,
         }));
+    }
+
+    /// One projection of `input` by a stack of matrices; `parts[i]` views
+    /// the `widths[i]` outputs of the i-th, or stays null at width zero.
+    fn project(self: *Step, input: CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
+        var total: u32 = 0;
+        for (widths) |cols| total += cols;
+        const projected = try self.linear(input, weight, in_width, total, false);
+        var first: usize = 0;
+        for (parts, widths) |*part, cols| {
+            if (cols == 0) continue;
+            part.* = try self.need(try self.cb.elementView(&.{ .tensor = projected, .first = first, .rows = 1, .cols = cols }));
+            first += cols;
+        }
     }
 
     fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
@@ -628,6 +701,7 @@ const Step = struct {
             .restore => {
                 if (self.depth != self.prelude_depth + 2) return error.InvalidResidualSchedule;
                 try self.copyRows(self.seq.bank, 0, self.seq.stack, self.prelude_depth + 1, 2);
+                self.releaseBankMessages();
                 self.depth = self.prelude_depth;
                 try self.copyRows(self.seq.stack, self.depth, self.seq.prelude, 0, 1);
             },
@@ -669,19 +743,31 @@ const Step = struct {
         const q_width = heads * @as(u32, text.head_dim);
         const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
         const r_width = heads * @as(u32, text.d_rel);
-        const q = try self.linear(inputs[0], layer.q, hidden_width, q_width, false);
-        const r = try self.linear(inputs[0], layer.r, hidden_width, r_width, false);
-        const gate = try self.linear(inputs[0], layer.gate, hidden_width, q_width, false);
-        const sink = try self.linear(inputs[0], layer.sink, hidden_width, heads, false);
-        const k = try self.linear(inputs[1], layer.k, hidden_width, kv_width, false);
-        const v = try self.linear(inputs[2], layer.v, hidden_width, kv_width, false);
+        // Output rows of one projection are independent, so the slices of
+        // a stacked projection equal separate projections of the same input.
+        const dynamic_width: u32 = if (layer.local) 0 else kv_width / text.head_dim * text.sconv_kernel_size;
+        const widths = [_]u32{ q_width, r_width, q_width, heads, kv_width, dynamic_width, kv_width, dynamic_width };
+        var parts: [widths.len]?CT = @splat(null);
+        if (inputs[1] == inputs[0] and inputs[2] == inputs[0]) {
+            try self.project(inputs[0], layer.projections, hidden_width, &widths, &parts);
+        } else {
+            try self.project(inputs[0], layer.query, hidden_width, widths[0..4], parts[0..4]);
+            try self.project(inputs[1], layer.key, hidden_width, widths[4..6], parts[4..6]);
+            try self.project(inputs[2], layer.value, hidden_width, widths[6..8], parts[6..8]);
+        }
+        const q = parts[0].?;
+        const r = parts[1].?;
+        const gate = parts[2].?;
+        const sink = parts[3].?;
+        const k = parts[4].?;
+        const k_dynamic = parts[5];
+        const v = parts[6].?;
+        const v_dynamic = parts[7];
         const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
         const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads, .cols = text.d_rel }));
         const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads, .in_width = text.d_rel, .out_width = text.rel_extent }));
-        const k_dynamic = if (layer.k_dynamic) |w| try self.linear(inputs[1], w, hidden_width, kv_width / text.head_dim * text.sconv_kernel_size, false) else null;
-        const v_dynamic = if (layer.v_dynamic) |w| try self.linear(inputs[2], w, hidden_width, kv_width / text.head_dim * text.sconv_kernel_size, false) else null;
 
         const group_index: usize = @intFromBool(visit.group == .sliding);
         const pair = self.seq.planes[group_index][visit.slot];
@@ -768,6 +854,7 @@ const Step = struct {
         const text = self.model.text;
         const index = visit.weight_layer;
         const layer = &self.model.layers[index];
+        const mark = self.temps.items.len;
         const projected = try self.attention(visit, ordinal);
         const attn = try self.tapConv(ordinal, 2, projected, layer.attn_taps);
         const boundary = index % text.n_layers_per_attn_res_block == 0;
@@ -787,6 +874,12 @@ const Step = struct {
         }));
         try self.copyRows(self.seq.stack, completed, sum, 0, 1);
         self.depth = completed;
+        // The visit's results are in the stack and the next histories, so
+        // its temporaries go back now: a backend that reuses released
+        // buffers within a frame then serves the next visit from them
+        // instead of allocating a step's worth of outputs.
+        for (self.temps.items[mark..]) |t| self.cb.free(t);
+        self.temps.shrinkRetainingCapacity(mark);
     }
 };
 
@@ -808,8 +901,13 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
     const embedded = try state.need(try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     try state.copyRows(seq.stack, 0, embedded, 0, 1);
     for (model.schedule, 0..) |visit, ordinal| {
-        try state.advance(visit);
-        try state.visitLayer(visit, ordinal);
+        // One compute encoder per visit rather than one per kernel.
+        const scoped = framed and try cb.decoderRuntimeBeginPlannedComputeScope();
+        {
+            defer if (scoped) cb.decoderRuntimeEndPlannedComputeScope();
+            try state.advance(visit);
+            try state.visitLayer(visit, ordinal);
+        }
         if (framed) cb.decoderRuntimeStreamFrame();
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;

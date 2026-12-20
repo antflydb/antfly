@@ -201,6 +201,7 @@ pub const regions = r.regions(&.{
     r.cudaSourceFamily("kv.storage.direct", @embedFile("native/cuda/kv_storage.cu")),
     r.cudaSourceFamily("normalization.direct", @embedFile("native/cuda/normalization_direct.cu")),
     r.cudaSourceFamily("projection.q4q8.rows", program.render(@import("antfly_tile").q4_q8_projection.rows_impl_source, cuda_phases.projection)),
+    r.cudaSourceFamily("residual.stream_hyperconn", @import("antfly_tile").stream_hyperconn.cuda_source),
     r.shared(r.shared(r.cudaSourceFamily("projection.direct", program.render(@embedFile("native/cuda/projection_direct.cu"), cuda_phases.projection)), &.{ .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 21, .export_name = "antfly_linear_q4_k_qkv_nobias_f32_tiled", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" }, .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 22, .export_name = "antfly_linear_q4_k_q4_k_f32_qkv_nobias_tiled", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" } }), &.{ pairedProjectionUse(11, "antfly_linear_q4_0_pair_activation_f32_tile4_w4"), pairedProjectionUse(12, "antfly_linear_q4_0_pair_activation_q8_1_f32_tile8") }),
     // Preserve existing source keys after retiring the unused single-block selector.
     r.cudaFamily("selection.direct.0", struct {

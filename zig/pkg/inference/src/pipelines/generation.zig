@@ -6572,9 +6572,8 @@ pub const NativeGenerationPipeline = struct {
         }
         // A recurrent model's pipelined steps run at a tenth of its ordinary
         // planned steps on Metal (LightOnOCR-3: 13 against 157 tok/s), so it
-        // takes those unless `ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE=1`.
-        const recurrent_pipeline = plain.recurrent == null or platform.env.getenvBool("ANTFLY_GPT_PLAIN_KV_RECURRENT_PIPELINE");
-        if (greedy and recurrent_pipeline and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
+        // takes those.
+        if (greedy and plain.recurrent == null and !plain.pipeline_declined and PlainKvDecode.pipelines(&self.cb)) {
             if (try self.plainKvPipelinedStep(plain, allocator, ids, decode_state)) |token| {
                 if (plain.recurrent) |*state| state.committed = ids.len;
                 return .{ .token = token };

@@ -5574,6 +5574,153 @@ extern "C" __global__ void antfly_value_contiguous_f16_cols4_prefetch32_warp_pre
 extern "C" __global__ void antfly_value_contiguous_f16_cols4_full_tiles_warp_prefix(ANTFLY_GQA_SCORE_CONSUMER_PARAMS) {
     antfly_value_contiguous_prefetch32_warp_prefix<4, true>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
+
+// Split-K value consumer for key ranges beyond the fixed contiguous buffer
+// sizes antfly_value_contiguous_prefetch32_warp_prefix was qualified for
+// (long-context decode, where that one warp walking every key serially left
+// most SMs idle). A chronological 1/antfly_value_splitk_shares share of the
+// visible window is one thread block instead of the whole window being one
+// warp, so GB10 can run many shares concurrently. Each partial block
+// publishes its local online (max, denominator, weighted sum) triple over
+// scores already written by the paged score kernels above; a second kernel
+// folds the fixed share count in chronological order with the same
+// alpha/beta rescale the serial and cols4 consumers use. Splitting changes
+// F32 summation order, so results can differ from the serial path in low
+// bits; qualify a new share count against the numerical test next to this
+// kernel before changing it. Both kernels keep the cols4 consumer's
+// contiguous (unpaged) V requirement.
+constexpr unsigned antfly_value_splitk_shares = 8;
+
+template<unsigned Columns>
+__device__ __forceinline__ void antfly_value_contiguous_splitk_partial(
+    float* partial_sum,
+    float* partial_max,
+    float* partial_denom,
+    const float* scores,
+    const unsigned char* v,
+    unsigned int num_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    unsigned int query_position_offset,
+    unsigned int kv_position_offset,
+    unsigned int sliding_window,
+    unsigned int kv_seq_len,
+    unsigned int total_sequence_len,
+    unsigned int value_row_bytes,
+    unsigned int block_count,
+    unsigned int physical_token_capacity,
+    unsigned int score_capacity,
+    const unsigned int* decode_scalars) {
+    if (decode_scalars) {
+        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
+    }
+    const unsigned columns = Columns * blockDim.x;
+    if (blockDim.x != 32 || head_dim % columns || block_count != 0 || (value_row_bytes & 7u) != 0) return;
+    const unsigned tiles = head_dim / columns;
+    const unsigned head = blockIdx.x / tiles;
+    const unsigned tile = blockIdx.x % tiles;
+    const unsigned column = tile * columns + Columns * threadIdx.x;
+    const unsigned split = blockIdx.y;
+    if (head >= num_heads || split >= antfly_value_splitk_shares) return;
+    const unsigned kv_head = head / (num_heads / num_kv_heads);
+    const unsigned lane = threadIdx.x % 32;
+    unsigned begin = 0, end = 0;
+    if (kv_seq_len && query_position_offset >= kv_position_offset) {
+        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len,
+            kv_position_offset, sliding_window, begin, end)
+    }
+    if (end < begin) begin = end;
+    if (end - begin > score_capacity || end > physical_token_capacity) return;
+
+    const unsigned count_total = end - begin;
+    const unsigned sub_begin = begin + (unsigned)(
+        (unsigned long long)count_total * split / antfly_value_splitk_shares);
+    const unsigned sub_end = begin + (unsigned)(
+        (unsigned long long)count_total * (split + 1u) / antfly_value_splitk_shares);
+
+    constexpr float floor = -3.402823466e+38f;
+    float maximum = floor, denominator = 0;
+    float sum[Columns] = {};
+    const unsigned head_offset = kv_head * head_dim + column;
+    const float* head_scores = scores + size_t(head) * score_capacity;
+    for (unsigned base = sub_begin; base < sub_end; base += 32)
+        antfly_value_contiguous_tile<Columns, false>(begin, base, min(32u, sub_end - base), lane,
+            head_scores, v, value_row_bytes, head_offset, maximum, denominator, sum);
+
+    const size_t slot = (size_t)split * num_heads * tiles + (size_t)head * tiles + tile;
+    partial_max[slot] = maximum;
+    partial_denom[slot] = denominator;
+    const size_t sum_base = ((size_t)split * num_heads + head) * head_dim + column;
+    #pragma unroll
+    for (unsigned i = 0; i < Columns; ++i) partial_sum[sum_base + i] = sum[i];
+    (void)total_sequence_len;
+}
+
+// Folds the antfly_value_splitk_shares partials written above in split
+// (chronological) order, using the same online-softmax combine the serial
+// and cols4 consumers compute inline: for two partial triples (m1, d1, s1)
+// and (m2, d2, s2), new_max = max(m1, m2); d = d1 * exp(m1 - new_max) +
+// d2 * exp(m2 - new_max); s = s1 * exp(m1 - new_max) + s2 * exp(m2 - new_max).
+template<unsigned Columns>
+__device__ __forceinline__ void antfly_value_contiguous_splitk_combine(
+    float* dst,
+    const float* partial_sum,
+    const float* partial_max,
+    const float* partial_denom,
+    unsigned int num_heads,
+    unsigned int head_dim) {
+    const unsigned columns = Columns * blockDim.x;
+    if (blockDim.x != 32 || head_dim % columns) return;
+    const unsigned tiles = head_dim / columns;
+    const unsigned head = blockIdx.x / tiles;
+    const unsigned tile = blockIdx.x % tiles;
+    const unsigned column = tile * columns + Columns * threadIdx.x;
+    if (head >= num_heads) return;
+
+    constexpr float floor = -3.402823466e+38f;
+    float maximum = floor, denominator = 0;
+    float sum[Columns] = {};
+    #pragma unroll
+    for (unsigned split = 0; split < antfly_value_splitk_shares; ++split) {
+        const size_t slot = (size_t)split * num_heads * tiles + (size_t)head * tiles + tile;
+        const float split_max = partial_max[slot];
+        const float split_denom = partial_denom[slot];
+        if (split_denom > 0.0f) {
+            const float next_max = fmaxf(maximum, split_max);
+            const float alpha = denominator > 0.0f ? expf(maximum - next_max) : 0.0f;
+            const float beta = expf(split_max - next_max);
+            denominator = __fmaf_rn(denominator, alpha, split_denom * beta);
+            const size_t sum_base = ((size_t)split * num_heads + head) * head_dim + column;
+            #pragma unroll
+            for (unsigned i = 0; i < Columns; ++i)
+                sum[i] = __fmaf_rn(sum[i], alpha, beta * partial_sum[sum_base + i]);
+            maximum = next_max;
+        }
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < Columns; ++i)
+        dst[head * head_dim + column + i] = denominator > 0.0f ? sum[i] / denominator : 0.0f;
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_splitk_partial(
+    float* partial_sum, float* partial_max, float* partial_denom,
+    const float* scores, const unsigned char* v,
+    unsigned int num_heads, unsigned int num_kv_heads, unsigned int head_dim,
+    unsigned int query_position_offset, unsigned int kv_position_offset, unsigned int sliding_window,
+    unsigned int kv_seq_len, unsigned int total_sequence_len, unsigned int value_row_bytes,
+    unsigned int block_count, unsigned int physical_token_capacity, unsigned int score_capacity,
+    const unsigned int* decode_scalars) {
+    antfly_value_contiguous_splitk_partial<4>(partial_sum, partial_max, partial_denom, scores, v,
+        num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window,
+        kv_seq_len, total_sequence_len, value_row_bytes, block_count, physical_token_capacity,
+        score_capacity, decode_scalars);
+}
+
+extern "C" __global__ void antfly_value_contiguous_f16_cols4_splitk_combine(
+    float* dst, const float* partial_sum, const float* partial_max, const float* partial_denom,
+    unsigned int num_heads, unsigned int head_dim) {
+    antfly_value_contiguous_splitk_combine<4>(dst, partial_sum, partial_max, partial_denom, num_heads, head_dim);
+}
 #endif
 // The long-prefix SM121 schedule shares the paged score and serial value
 // programs above. Keep shorter contexts on their original shared-memory size.
@@ -10898,6 +11045,90 @@ __device__ __forceinline__ void antfly_q4_0_q8_1_rows_impl(
 }
 
 // tile-codegen:end projection.q4q8.rows family
+
+// tile-codegen:begin residual.stream_hyperconn.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_rms_norm_weighted_f32(
+    float* dst, const float* input, const float* weight,
+    unsigned int streams, unsigned int hidden, float eps
+) {
+    const unsigned int block = blockIdx.x;
+    const unsigned int stream = block % streams;
+    const size_t base = (size_t)block * hidden;
+    const size_t weight_base = (size_t)stream * hidden;
+    __shared__ float partial[256];
+    const float scale = antfly_row_rms_tree_inverse(hidden, eps, partial,
+        [&](unsigned i) { return input[base + i]; });
+    for (unsigned int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const size_t idx = base + i;
+        dst[idx] = (input[idx] * scale) * weight[weight_base + i];
+    }
+}
+
+// tile-codegen:end residual.stream_hyperconn.0 family
+
+// tile-codegen:begin residual.stream_hyperconn.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_gate_silu_f32(
+    float* gate_input, float* inject, const float* raw_low,
+    unsigned int rows, unsigned int low_width, unsigned int gate_width,
+    unsigned int inject_width, float scale
+) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)rows * low_width;
+    if (i >= total) return;
+    const unsigned int row = (unsigned int)(i / low_width);
+    const unsigned int col = (unsigned int)(i - (size_t)row * low_width);
+    const float value = raw_low[i] * scale;
+    if (col < gate_width) {
+        gate_input[(size_t)row * gate_width + col] = antfly_decoder_activation_precise_f32(value, 2u);
+        return;
+    }
+    const unsigned int inject_col = col - gate_width;
+    if (inject_col < inject_width) inject[(size_t)row * inject_width + inject_col] = value;
+}
+
+// tile-codegen:end residual.stream_hyperconn.1 family
+
+// tile-codegen:begin residual.stream_hyperconn.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_gated_reduce_f32(
+    float* mixed, const float* normed, const float* gate,
+    unsigned int rows, unsigned int streams, unsigned int hidden
+) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)rows * hidden;
+    if (idx >= total) return;
+    const unsigned int row = (unsigned int)(idx / hidden);
+    const unsigned int col = (unsigned int)(idx - (size_t)row * hidden);
+    const size_t row_base = (size_t)row * streams * hidden;
+    float sum = 0.0f;
+    for (unsigned int s = 0; s < streams; ++s) {
+        const size_t off = row_base + (size_t)s * hidden + col;
+        const float gated_sigmoid = 1.0f / (1.0f + expf(-gate[off]));
+        sum = __fadd_rn(sum, __fmul_rn(normed[off], gated_sigmoid));
+    }
+    mixed[idx] = sum * (1.0f / (float)streams);
+}
+
+// tile-codegen:end residual.stream_hyperconn.2 family
+
+// tile-codegen:begin residual.stream_hyperconn.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_residual_gate_f32(
+    float* out, const float* res, const float* update, const float* inject,
+    unsigned int rows, unsigned int streams, unsigned int hidden
+) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int stream_width = streams * hidden;
+    const size_t total = (size_t)rows * stream_width;
+    if (idx >= total) return;
+    const unsigned int row = (unsigned int)(idx / stream_width);
+    const unsigned int rem = (unsigned int)(idx - (size_t)row * stream_width);
+    const unsigned int stream = rem / hidden;
+    const unsigned int col = rem - stream * hidden;
+    const float gate_sigmoid = 1.0f / (1.0f + expf(-inject[(size_t)row * streams + stream]));
+    const float doubled = gate_sigmoid * 2.0f;
+    out[idx] = __fadd_rn(res[idx], __fmul_rn(update[(size_t)row * hidden + col], doubled));
+}
+// tile-codegen:end residual.stream_hyperconn.3 family
+
 // Named two-row operand staging retains SM100 register usage (32 versus 40).
 // tile-codegen:begin projection.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
