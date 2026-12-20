@@ -7899,6 +7899,16 @@ principal and the caller through the document visibility check.
 [Grant encoding and tests](pkg/antfly-embedded/src/usermgr/row_policy_authority.zig)
 · [Tenant document operations](pkg/antfly/src/api/sql/execution/tenant_documents.zig)
 
+The [tenant gateway contract](../docs/design/tenant-gateway.md) also applies
+when storage is encrypted. A tenant SQL capability probe must have an empty
+body, the expected fence and a live grant for the signed gateway identity.
+It cannot request settlement. A successful probe describes the connection's
+capabilities. Each subsequent operation still needs authorization. Revocation
+can prevent an open transaction from committing, and restoring a grant at a
+new revision requires a fresh assertion.
+[Gateway integration tests](e2e/antfly/test_tenant_failover.py)
+· [Go issuer and grant lifecycle tests](../go/pkg/sdk/tenant_gateway_test.go)
+
 Managed document and SQL point reads recheck the local authorization
 revision, user instance and credential after the data response. SQL
 range reads retain the admitting credential and repeat the check before
