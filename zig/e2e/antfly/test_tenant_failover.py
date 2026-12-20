@@ -2273,6 +2273,47 @@ def test_tenant_online_backup_admission(tenant_cluster, tmp_path):
 def test_tenant_policy_transfer(
     recovery_cluster, tmp_path, storage_mode, shards, backup_format
 ):
+    _check_tenant_policy_transfer(
+        recovery_cluster, tmp_path, storage_mode, shards, backup_format
+    )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize("storage_mode,shards", [("document", 3), ("relational", 1)])
+def test_encrypted_tenant_policy_transfer(request, monkeypatch, storage_mode, shards):
+    """Recover a volume-protected portable repository with fresh Raft keys."""
+    from encrypted_volumes import encrypted_disk
+
+    with encrypted_disk("tenant-recovery") as (work, offline):
+        roots = []
+
+        @contextmanager
+        def cluster():
+            if roots:
+                # All source processes and their local keyrings have gone away.
+                assert not roots[0].exists()
+                with offline():
+                    assert not (work / "repository").exists()
+                assert (work / "repository").is_dir()
+            with monkeypatch.context() as env:
+                env.setenv("TMPDIR", str(work))
+                for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"):
+                    env.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
+                with _tenant_cluster(request, env, encrypted_root=work) as c:
+                    assert (
+                        work.is_mount() and c.root.stat().st_dev == work.stat().st_dev
+                    )
+                    roots.append(c.root)
+                    yield c
+
+        _check_tenant_policy_transfer(cluster, work, storage_mode, shards, "portable")
+        assert len(roots) == 2
+    record_volume_evidence(request)
+
+
+def _check_tenant_policy_transfer(
+    recovery_cluster, tmp_path, storage_mode, shards, backup_format
+):
     """Restore all tables privately and reconcile later withdrawals before serving."""
     repository = tmp_path / "repository"
     repository.mkdir()

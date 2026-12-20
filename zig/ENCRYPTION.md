@@ -11012,7 +11012,7 @@ clear its key dependencies.
 
 #### Local encrypted replica recovery
 
-Run the 15-case recovery check from the repository root with the E2E
+Run the 17-case recovery check from the repository root with the E2E
 Python environment and the CLI under test.
 
 ```sh
@@ -11034,12 +11034,24 @@ Four portable handoffs cover document and relational tables in both
 directions between Raft and QuePaxa with protection enabled on both
 clusters. The tenant test withdraws a grant across failover and checks
 document queries, change polling and jobs after restart while a second
-tenant retains vector access. Every case must report a mounted encrypted
+tenant retains vector access. Two more cases restore tenant policies on
+document and relational tables. The source cluster and its keyrings are
+removed before the portable repository is remounted on the encrypted
+volume. The fresh Raft cluster must quarantine restored rows across voter
+restarts and reject archived grants after policy installation. Reissuing
+current grants must leave a tenant withdrawn after backup unable to read.
+These cases rely on volume encryption for the repository. They do not
+test a separately encrypted portable stream.
+
+Every case must report a mounted encrypted
 volume and complete cleanup. This scope uses local connections and provides
 no evidence about deployed TLS or cloud recovery identities.
 
-All 15 cases passed on encrypted APFS in 707.19 seconds with the stripped
-macOS Debug CLI at SHA-256 prefix `d9f5a8216c1c`. The separate QuePaxa
+Both tenant restores, the grant withdrawal case and the Go gateway SDK
+check passed on encrypted APFS with stripped macOS Debug CLI
+`2c01887d55de`. Each restore transferred 140 tenants to a fresh cluster.
+The original 15 cases passed on encrypted APFS in 707.19 seconds with
+stripped macOS Debug CLI `d9f5a8216c1c`. The separate QuePaxa
 activation tests verified that both backup endpoints returned
 `503 backup_decoder_unavailable` with an offline voter before activation.
 No backup was published. When the voter returned, the cluster accepted
@@ -11116,15 +11128,22 @@ leader, voter set and visible storage root remain stable. Joint consensus
 or unknown leadership blocks follower activation. The same ownership
 fence is checked again before publication. [Raft repair scheduler](pkg/antfly/src/data/runtime.zig)
 
-For a new external vector generation, repair discovers previously committed
-artifacts in pages of up to 256 keys or 64 matching artifacts. Under the
-apply lock it checks the live generation, row and artifact before recording
-a produced outcome. Repeating a page is idempotent. The pass starts over
-if interrupted before the shadow build. It adds a key scan to initial
-repair. Ordered coverage stays with the ordered publisher. Neither a
-missing vector nor a count of physical postings proves a source outcome.
+For a self-named external vector index, the dense or sparse shadow
+rebuild supplies the artifact keys for coverage accounting. Before saving
+the rebuild cursor, repair checks the live generation, row and artifact
+under the apply lock in groups of at most 64. Repeating a group after a
+crash is idempotent. Coverage resumes with the candidate and needs no
+separate discovery scan. The physical dense target count still has its
+own bootstrap. Ordered coverage stays with the ordered publisher. Neither
+a missing vector nor a count of physical postings proves a source outcome.
 
-Stripped macOS Debug CLI `8965585072be` passed the previously failing
+The embedded encrypted follower test forced one artifact per batch,
+reopened the store after the first batch and verified the saved count and
+cursor. It then deleted one vector behind the cursor and one ahead of it.
+Both dense and sparse repairs finished with exactly one covered document.
+
+Stripped macOS Debug CLI `2c01887d55de` passed all six vector and both
+graph restart cases after this change. CLI `8965585072be` passed the previously failing
 backfill ordering on encrypted APFS with Raft and QuePaxa. Both indexes
 were created after 67 rows had reached the three voters. Each API reported
 67 produced outcomes for each index, then 66 after one deletion and two

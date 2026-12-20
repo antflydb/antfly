@@ -4228,7 +4228,7 @@ def _exercise_encrypted_vectors(cluster, session, admission):
     assert topology is not None, cluster.debug_logs()
     (group,) = topology[1]
 
-    # Cross both the 64-artifact and 256-key scan boundaries. Remove one
+    # Cross the 64-artifact coverage accounting boundary. Remove one
     # backfilled row after the first cold reopen, leaving the top hits intact.
     extras = [secrets.token_hex(24) for _ in range(65)] if preexisting else []
     expected = len(keys) + len(extras)

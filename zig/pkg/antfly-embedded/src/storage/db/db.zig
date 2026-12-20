@@ -24523,8 +24523,10 @@ pub const DB = struct {
             effective_options.yield_check != null;
         var repair_issue_counter: AtomicU64 = .init(0);
         defer yield_progress.unresolved_artifacts = repair_issue_counter.load(.monotonic);
-        if (durable_repair_id != null and !resume_building and !resume_candidate and !source_projection.relational)
-            try self.reconcileAuthoredVectorCoverage(alloc, cfg, effective_options);
+        const authored_coverage = if (durable_repair_id != null and !source_projection.relational)
+            try AuthoredVectorCoverage.init(self, alloc, cfg)
+        else
+            null;
         var shadow_ctx = AsyncContext{
             .alloc = alloc,
             .io = self.backend_runtime.io(),
@@ -24603,11 +24605,13 @@ pub const DB = struct {
                 defer shadow_ctx.snapshot_read_txn = null;
                 const count: u64 = switch (cfg.kind) {
                     .dense_vector => count_blk: {
-                        var slice = try rebuildDenseIndexForTargetCoverageSliceContext(
+                        var slice = try rebuildDenseIndexSlice(
                             &shadow_ctx,
                             cfg.name,
                             working_set_plan.dense_rebuild_batch_items,
                             build_resume_key,
+                            .automatic,
+                            authored_coverage,
                         );
                         defer slice.deinit(alloc);
                         const count: u64 = persisted_build_reprocessed +| @as(u64, @intCast(slice.rebuilt));
@@ -24656,7 +24660,7 @@ pub const DB = struct {
                         break :count_blk count;
                     },
                     .sparse_vector => count_blk: {
-                        var slice = try rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(&shadow_ctx, cfg.name, if (builtin.is_test) test_dense_repair_rebuild_batch_size orelse 256 else 256, build_resume_key);
+                        var slice = try rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(&shadow_ctx, cfg.name, if (builtin.is_test) test_dense_repair_rebuild_batch_size orelse 256 else 256, build_resume_key, authored_coverage);
                         defer slice.deinit(alloc);
                         const count = persisted_build_reprocessed +| @as(u64, @intCast(slice.rebuilt));
                         if (!slice.complete()) {
@@ -42470,57 +42474,55 @@ pub const DB = struct {
         return empty.visibility_summary;
     }
 
-    /// Existing external artifacts can predate this coverage generation.
-    /// Reconcile positive outcomes in small live cuts. A shadow snapshot is
-    /// insufficient here: a delete may already have removed its marker.
-    fn reconcileAuthoredVectorCoverage(self: *DB, alloc: Allocator, cfg: types.IndexConfig, options: types.ArtifactRepairRunOptions) !void {
-        if (!try self.core.index_manager.isReplicaAuthoredVector(cfg)) return;
-        const generation = internal_keys.derivedCoverageGenerationForConfig(cfg.coverage_generation, cfg.config_json);
-        const dims = if (cfg.kind == .dense_vector) try index_manager_mod.denseConfigDimensions(alloc, cfg) else null;
-        const Page = struct {
-            arena: Allocator,
-            name: []const u8,
-            keys: std.ArrayList([]const u8) = .empty,
-            scanned: usize = 0,
-            next: ?[]const u8 = null,
+    /// Only a private repair candidate can reconcile pre-admission artifacts.
+    /// The serving manager owns coverage. Never use the private snapshot as
+    /// evidence that a row or embedding is still live.
+    const AuthoredVectorCoverage = struct {
+        owner: *DB,
+        name: []const u8,
+        generation: u64,
+        dims: ?u32,
 
-            fn visit(ptr: ?*anyopaque, key: []const u8, _: []const u8) !docstore_mod.DocStore.ScanAction {
-                const page: *@This() = @ptrCast(@alignCast(ptr.?));
-                if (internal_keys.isEmbeddingArtifactKey(key) and internal_keys.matchesEmbeddingArtifactName(key, page.name))
-                    try page.keys.append(page.arena, try page.arena.dupe(u8, key));
-                page.scanned += 1;
-                if (page.scanned < 256 and page.keys.items.len < 64) return .@"continue";
-                page.next = try page.arena.dupe(u8, key);
-                return .stop;
-            }
-        };
-        var lower = try self.core.documentRangeLowerAlloc("");
-        defer self.core.alloc.free(lower);
-        var exclusive = false;
-        while (true) {
-            try checkArtifactRepairCancelled(options);
-            try checkArtifactRepairActivationOwner(options);
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const a = arena.allocator();
-            var page = Page{ .arena = a, .name = cfg.name };
-            // Discover keys outside apply. Re-read both the primary and the
-            // artifact under apply before recording a generation outcome.
-            try self.core.store.scanWithContext(lower, "", .{ .keys_only = true, .lower_exclusive = exclusive }, &page, Page.visit);
-            if (page.keys.items.len != 0) {
+        fn init(owner: *DB, alloc: Allocator, cfg: types.IndexConfig) !?@This() {
+            if (!try owner.core.index_manager.isReplicaAuthoredVector(cfg)) return null;
+            return .{
+                .owner = owner,
+                .name = cfg.name,
+                .generation = internal_keys.derivedCoverageGenerationForConfig(cfg.coverage_generation, cfg.config_json),
+                .dims = if (cfg.kind == .dense_vector) try index_manager_mod.denseConfigDimensions(alloc, cfg) else null,
+            };
+        }
+
+        /// Borrow the rebuild batch before its cursor can become durable.
+        /// Retry after a crash is safe because the same document marker and
+        /// its counters are changed atomically under the live apply lock.
+        fn account(coverage: @This(), ctx: *AsyncContext, writes: anytype) !void {
+            const self = coverage.owner;
+            const alloc = ctx.alloc;
+            std.debug.assert(ctx.index_manager != self.core.index_manager and ctx.snapshot_read_txn != null);
+            var start: usize = 0;
+            while (start < writes.len) : (start += 64) {
+                try checkArtifactRepairCancelled(ctx.repair_options);
+                try checkArtifactRepairActivationOwner(ctx.repair_options);
+                const end = @min(writes.len, start + 64);
+                var arena = std.heap.ArenaAllocator.init(alloc);
+                defer arena.deinit();
+                const a = arena.allocator();
                 try self.lockApplyForPortableRuntime();
                 defer self.core.unlockApply();
                 const manager = self.core.index_manager;
-                if (manager.coverageGenerationForIndex(cfg.name) != generation) return error.RepairSourceChanged;
+                if (manager.coverageGenerationForIndex(coverage.name) != coverage.generation) return error.RepairSourceChanged;
                 var outcomes: std.ArrayList(DerivedCoverageDocOutcome) = .empty;
                 {
                     var probe = try self.core.store.beginProbeTxnWithBlockCacheAdmission(.transient);
                     defer probe.abort();
                     // Ordered coverage is exclusively owned by publication.
                     if (try @import("artifact_publication.zig").authority(&probe) != null) return;
-                    for (page.keys.items) |key| {
+                    for (writes[start..end]) |write| {
+                        const key = write.artifact_key orelse continue;
+                        if (!internal_keys.isEmbeddingArtifactKey(key)) continue;
                         const identity = (try internal_keys.parseEmbeddingArtifactKeyAlloc(a, key)) orelse continue;
-                        if (!std.mem.eql(u8, identity.artifact_name, cfg.name) or internal_keys.isInternalUserKey(identity.doc_key) or
+                        if (!std.mem.eql(u8, identity.artifact_name, coverage.name) or internal_keys.isInternalUserKey(identity.doc_key) or
                             !manager.byte_range.contains(identity.doc_key)) continue;
                         _ = probe.get(try internal_keys.documentKeyAlloc(a, identity.doc_key)) catch |err| switch (err) {
                             error.NotFound => continue,
@@ -42530,7 +42532,7 @@ pub const DB = struct {
                             error.NotFound => continue,
                             else => return err,
                         };
-                        if (dims) |expected| {
+                        if (coverage.dims) |expected| {
                             const actual = enrichment_artifact_codec.decodeDenseEmbeddingDims(raw) catch |err| {
                                 if (isRecoverableEmbeddingArtifactError(err)) continue;
                                 return err;
@@ -42547,15 +42549,10 @@ pub const DB = struct {
                         try outcomes.append(a, .{ .doc_key = identity.doc_key, .outcome = .produced });
                     }
                 }
-                try setDerivedCoverageOutcomes(alloc, self.core.store, manager, cfg.name, outcomes.items);
+                try setDerivedCoverageOutcomes(alloc, self.core.store, manager, coverage.name, outcomes.items);
             }
-            const next = page.next orelse break;
-            const owned = try self.core.alloc.dupe(u8, next);
-            self.core.alloc.free(lower);
-            lower = owned;
-            exclusive = true;
         }
-    }
+    };
 
     fn externalCoverageHasStoredArtifacts(self: *DB, cfg: types.IndexConfig) !bool {
         if (cfg.kind != .dense_vector and cfg.kind != .sparse_vector) return false;
@@ -48730,7 +48727,7 @@ pub const DB = struct {
 
         var rebuilt: usize = 0;
         for (names.items) |name| {
-            var result = try rebuildDenseIndexSlice(self.async_context, name, 2048, null, .restore);
+            var result = try rebuildDenseIndexSlice(self.async_context, name, 2048, null, .restore, null);
             defer result.deinit(self.async_context.alloc);
             if (!result.complete()) return error.RestoreDenseCoverageProofIncomplete;
             rebuilt += result.rebuilt;
@@ -80781,7 +80778,7 @@ fn rebuildDenseIndexFromPrimaryVectorsContext(
     index_name: []const u8,
     rebuild_chunk_size: usize,
 ) !usize {
-    var result = try rebuildDenseIndexSlice(ctx, index_name, rebuild_chunk_size, null, .primary);
+    var result = try rebuildDenseIndexSlice(ctx, index_name, rebuild_chunk_size, null, .primary, null);
     defer result.deinit(ctx.alloc);
     std.debug.assert(result.complete());
     return result.rebuilt;
@@ -81074,7 +81071,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsContext(
     index_name: []const u8,
     rebuild_chunk_size: usize,
 ) !usize {
-    var result = try rebuildDenseIndexSlice(ctx, index_name, rebuild_chunk_size, null, .artifacts);
+    var result = try rebuildDenseIndexSlice(ctx, index_name, rebuild_chunk_size, null, .artifacts, null);
     defer result.deinit(ctx.alloc);
     std.debug.assert(result.complete());
     return result.rebuilt;
@@ -81086,6 +81083,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
     entry: *const index_manager_mod.IndexManager.DenseIndex,
     rebuild_chunk_size: usize,
     resume_key: ?[]const u8,
+    authored_coverage: ?DB.AuthoredVectorCoverage,
 ) !DenseRebuildSliceResult {
     const expected_dims = entry.dims;
     var owned_snapshot: ?docstore_mod.DocStore.Txn = if (ctx.snapshot_read_txn == null)
@@ -81132,6 +81130,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
         expected_dims: u32,
         source_read: *docstore_mod.DocStore.Txn,
         rebuild_chunk_size: usize,
+        coverage: ?DB.AuthoredVectorCoverage,
         pending_bytes: usize = 0,
         writes: std.ArrayListUnmanaged(mapper.DenseEmbeddingWrite) = .empty,
         rebuilt: usize = 0,
@@ -81146,6 +81145,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
 
         fn flush(state: *@This()) !void {
             defer state.pending_bytes = 0;
+            if (state.coverage) |coverage| try coverage.account(state.ctx, state.writes.items);
             try flushDenseArtifactRebuildChunkContext(state.ctx, state.index_name, &state.writes, state.source_read);
         }
 
@@ -81224,6 +81224,7 @@ fn rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(
     };
 
     var state = ScanState{
+        .coverage = authored_coverage,
         .ctx = ctx,
         .index_name = index_name,
         .expected_dims = expected_dims,
@@ -81254,19 +81255,10 @@ fn rebuildDenseIndexForTargetCoverageContext(
     index_name: []const u8,
     rebuild_chunk_size: usize,
 ) !usize {
-    var result = try rebuildDenseIndexForTargetCoverageSliceContext(ctx, index_name, rebuild_chunk_size, null);
+    var result = try rebuildDenseIndexSlice(ctx, index_name, rebuild_chunk_size, null, .automatic, null);
     defer result.deinit(ctx.alloc);
     std.debug.assert(result.complete());
     return result.rebuilt;
-}
-
-fn rebuildDenseIndexForTargetCoverageSliceContext(
-    ctx: *AsyncContext,
-    index_name: []const u8,
-    rebuild_chunk_size: usize,
-    resume_key: ?[]const u8,
-) !DenseRebuildSliceResult {
-    return rebuildDenseIndexSlice(ctx, index_name, rebuild_chunk_size, resume_key, .automatic);
 }
 
 fn rebuildDenseIndexSlice(
@@ -81275,6 +81267,7 @@ fn rebuildDenseIndexSlice(
     rebuild_chunk_size: usize,
     resume_key: ?[]const u8,
     source: enum { automatic, primary, artifacts, restore },
+    authored_coverage: ?DB.AuthoredVectorCoverage,
 ) !DenseRebuildSliceResult {
     // Pin the index before choosing its source, and hold the same admission
     // through capture, WAL commit, and publication for either rebuild path.
@@ -81289,7 +81282,7 @@ fn rebuildDenseIndexSlice(
         .artifacts => true,
     };
     if (!artifacts) return rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
-    var result = try rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key);
+    var result = try rebuildDenseIndexFromStoredEmbeddingArtifactsSliceAssumeApplyLocked(ctx, index_name, entry, rebuild_chunk_size, resume_key, authored_coverage);
     errdefer result.deinit(ctx.alloc);
     if (source == .restore and densePublicationTargetUsesArtifactCounter(entry)) {
         // Only a complete, unresumed scan of the private generation proves
@@ -81337,13 +81330,13 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsContext(
     index_name: []const u8,
     rebuild_chunk_size: usize,
 ) !usize {
-    var result = try rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx, index_name, rebuild_chunk_size, null);
+    var result = try rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx, index_name, rebuild_chunk_size, null, null);
     defer result.deinit(ctx.alloc);
     std.debug.assert(result.complete());
     return result.rebuilt;
 }
 
-fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext, index_name: []const u8, rebuild_chunk_size: usize, resume_key: ?[]const u8) !DenseRebuildSliceResult {
+fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext, index_name: []const u8, rebuild_chunk_size: usize, resume_key: ?[]const u8, authored_coverage: ?DB.AuthoredVectorCoverage) !DenseRebuildSliceResult {
     const index_entry = ctx.index_manager.sparseIndex(index_name) orelse return .{};
     const lower = if (resume_key) |key| try ctx.alloc.dupe(u8, key) else try documentRangeLowerAlloc(ctx.alloc, "");
     defer ctx.alloc.free(lower);
@@ -81355,6 +81348,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
         ctx: *AsyncContext,
         index_name: []const u8,
         rebuild_chunk_size: usize,
+        coverage: ?DB.AuthoredVectorCoverage,
         pending_bytes: usize = 0,
         writes: std.ArrayListUnmanaged(mapper.SparseEmbeddingWrite) = .empty,
         rebuilt: usize = 0,
@@ -81372,6 +81366,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
 
         fn flush(state: *@This()) !void {
             defer state.pending_bytes = 0;
+            if (state.coverage) |coverage| try coverage.account(state.ctx, state.writes.items);
             try flushSparseArtifactRebuildChunkContext(state.ctx, state.index_name, &state.writes);
         }
 
@@ -81481,6 +81476,7 @@ fn rebuildSparseIndexFromStoredEmbeddingArtifactsSliceContext(ctx: *AsyncContext
     };
 
     var state = ScanState{
+        .coverage = authored_coverage,
         .ctx = ctx,
         .index_name = index_name,
         .rebuild_chunk_size = rebuild_chunk_size,
@@ -191352,6 +191348,8 @@ test "highlight deferred unit expansion keeps private parent out of evidence" {
 }
 
 test "replica local authored vector repair on an encrypted follower requires ownership and excludes providers" {
+    test_dense_repair_rebuild_batch_size = 1;
+    defer test_dense_repair_rebuild_batch_size = null;
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -191377,11 +191375,14 @@ test "replica local authored vector repair on an encrypted follower requires own
         options.primary_backend = .{ .lsm = db_config.primary_lsm_options_default };
         options.primary_backend.lsm.directory_key = .{ .io = io, .provider = ring.provider(), .owner = if (sparse) "sparse" else "dense", .index_format = .graph };
         var db = try DB.open(a, dir.path(), options);
-        defer db.close();
+        var opened = true;
+        defer if (opened) db.close();
         // A follower can receive the committed artifacts before it observes
-        // the catalog activation. Only one of the two rows has a vector.
+        // the catalog activation. One row has no vector.
         try db.batch(.{ .writes = &.{
             .{ .key = "covered", .value = if (sparse) "{\"body\":\"alpha\",\"_embeddings\":{\"img\":{\"indices\":[7],\"values\":[1]}}}" else "{\"body\":\"alpha\",\"_embeddings\":{\"img\":[1,0,0]}}" },
+            .{ .key = "pending", .value = if (sparse) "{\"body\":\"alpha\",\"_embeddings\":{\"img\":{\"indices\":[7],\"values\":[1]}}}" else "{\"body\":\"alpha\",\"_embeddings\":{\"img\":[1,0,0]}}" },
+            .{ .key = "removed", .value = if (sparse) "{\"body\":\"alpha\",\"_embeddings\":{\"img\":{\"indices\":[7],\"values\":[1]}}}" else "{\"body\":\"alpha\",\"_embeddings\":{\"img\":[1,0,0]}}" },
             .{ .key = "other", .value = "{\"body\":\"beta\"}" },
         } });
         const cfg = types.IndexConfig{
@@ -191399,6 +191400,37 @@ test "replica local authored vector repair on an encrypted follower requires own
         try std.testing.expect(denied.deferred and !denied.repaired);
         if (!sparse) try std.testing.expectEqual(@as(?u64, null), try DB.loadDenseArtifactTargetCounter(a, db.core.store, cfg.name));
         fence.owns = true;
+        const Yield = struct {
+            fn requested(_: *anyopaque) bool {
+                return true;
+            }
+        };
+        var token: u8 = 0;
+        repair.yield_check = .{ .ptr = &token, .is_requested = Yield.requested };
+        const generation = db.core.index_manager.coverageGenerationForIndex(cfg.name).?;
+        for (1..3) |count| {
+            if (count == 2) {
+                db.close();
+                opened = false;
+                options.open_mode = .writer_no_replay;
+                db = try DB.open(a, dir.path(), options);
+                opened = true;
+                const saved = try loadDerivedCoverageCounters(a, db.core.store, cfg.name, generation, null, db.async_context);
+                try std.testing.expectEqual(@as(?u64, 1), saved.produced);
+            }
+            const step = try db.advanceIndexRepairIntent(a, repair_id, repair);
+            try std.testing.expect(step.busy and !step.repaired);
+            try std.testing.expectEqual(@as(u64, 1), step.documents_reprocessed);
+            var state = try db.loadIndexRepairEntryById(a, repair_id);
+            defer state.deinit(a);
+            try std.testing.expect(state.intent.build_resume_key != null);
+            try std.testing.expectEqual(@as(u64, count), state.intent.build_reprocessed);
+            const counts = try loadDerivedCoverageCounters(a, db.core.store, cfg.name, generation, null, db.async_context);
+            try std.testing.expectEqual(@as(?u64, count), counts.produced);
+        }
+        // Delete one already accounted vector and one beyond the saved cursor.
+        try db.batch(.{ .deletes = &.{ "pending", "removed" }, .sync_level = .write });
+        repair.yield_check = null;
         for (0..20) |_| {
             const step = try db.advanceIndexRepairIntent(a, repair_id, repair);
             if (step.repaired) break;
