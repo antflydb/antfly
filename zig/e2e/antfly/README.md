@@ -290,9 +290,10 @@ recovery after a cold restart, grouped sources, foreign keys, row policies,
 schema publication with a lost reply or coordinator crash, SQL extension
 loading, catalog lifecycle, enrichment worker handoff, rolling restarts and
 tenant isolation. The tenant scenarios use authenticated data gateways on
-both engines. They cover native SQL, transaction admission across nine tables
-by default, and receipt replay after losing the grant shard owner. The
-separate Raft metadata ingress cases retain their original coverage.
+both engines. They cover native SQL, document transforms and restores,
+transaction admission across nine tables by default, and receipt replay after
+losing the grant shard owner. The separate Raft metadata ingress cases
+retain their original coverage.
 The same binary and paired-operation checks
 apply to every added case. Check
 `matrix.include_recovery` in the report to distinguish the two runs.

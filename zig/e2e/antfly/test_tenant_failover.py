@@ -1918,6 +1918,7 @@ def test_tenant_transaction_admission_and_fragments(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_restore_and_transform(tenant_cluster):
     c = tenant_cluster
     base = _install_document_cluster(
