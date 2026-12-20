@@ -3698,7 +3698,7 @@ pub const ProvisionedTableReadSource = struct {
         fn participant(self: *@This()) sc.Participant(RoutedRankedPin) {
             const local = self.source.local_read_source;
             const recapturable = self.route == .local and self.catalog_fence.route.execution != .native_local and
-                self.consistency == .read_index and local != null and local.?.remote_statement_fences_safe;
+                self.consistency != .stale and local != null and local.?.remote_statement_fences_safe;
             return .{ .ctx = self, .group_id = self.catalog_fence.route.group_id, .admit = admit, .capture = capture, .pin = pin, .recapturable = recapturable };
         }
 

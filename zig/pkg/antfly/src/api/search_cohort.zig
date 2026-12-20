@@ -1159,7 +1159,12 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
             delay = @min(8 * std.time.ns_per_ms, delay * 2);
             try opts.check();
             try budget.checkpoint();
-            if (opts.capture_turn) |turn| turn.enter(.admit, part.group_id);
+            if (opts.capture_turn) |turn| {
+                // A local try-lock miss consumed no preparation and acquired
+                // no proof. A failed validation must repeat admission.
+                if (part.recapturable and turn.phase == .fence and err == error.Backpressured) continue;
+                turn.enter(.admit, part.group_id);
+            }
             try part.admit(part.ctx);
             continue;
         };
@@ -1205,7 +1210,11 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
                 turn.waiting_upper = std.mem.readInt(u128, &prior.visibility_window.?.upper, .big);
                 turn.waiting_lag = prior.target_revision - prior.read_revision;
             }
-            try part.admit(part.ctx);
+            // A validated local pin still owns this request's original
+            // admission. Recheck the route and prove the new frozen prefix
+            // in captureWindow. A failed validation still forces admission
+            // there. Remote preparations are consumed by the first pin.
+            if (!part.recapturable) try part.admit(part.ctx);
             var replacement = try captureWindow(Pin, alloc, part, opts);
             var transferred = false;
             defer if (!transferred) replacement.value.deinit();
@@ -1563,33 +1572,36 @@ test "retained read client search cohort releases a busy pin fence before readmi
 test "retained read client search cohort keeps a hot pin while an idle range closes" {
     const T = visibility_clock.Time;
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |replaced| {
-        var state = Fixture{ .independent = true, .alignment = if (replaced) .replace else .recover, .windows = .{
-            visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
-            visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(8) }, 40, 41),
-        }, .next_idle = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42) };
-        var hot = Fixture.Owner{ .state = &state, .id = 10 };
-        var idle = Fixture.Owner{ .state = &state, .id = 4 };
-        const parts = [_]Participant(Fixture.Pin){ hot.participant("", "m"), idle.participant("m", null) };
-        var opts = Fixture.options;
-        opts.required_lineage = @splat(1);
-        opts.replay_budget = .init(null);
-        var turn: CaptureQueue.Turn = .{};
-        opts.capture_turn = &turn;
-        const result = acquire(Fixture.Pin, a, &parts, opts);
-        if (replaced) {
-            try std.testing.expectError(error.CatalogGenerationChanged, result);
-        } else {
-            var cohort = try result;
-            defer cohort.deinit();
-            try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+    for ([_]bool{ false, true }) |local| {
+        for ([_]bool{ false, true }) |replaced| {
+            var state = Fixture{ .independent = true, .alignment = if (replaced) .replace else .recover, .windows = .{
+                visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(8), .upper = T.tick(10) }, 5, 6),
+                visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(8) }, 40, 41),
+            }, .next_idle = visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(3), .upper = T.tick(9) }, 42, 42) };
+            var hot = Fixture.Owner{ .state = &state, .id = 10 };
+            var idle = Fixture.Owner{ .state = &state, .id = 4 };
+            var parts = [_]Participant(Fixture.Pin){ hot.participant("", "m"), idle.participant("m", null) };
+            parts[1].recapturable = local;
+            var opts = Fixture.options;
+            opts.required_lineage = @splat(1);
+            opts.replay_budget = .init(null);
+            var turn: CaptureQueue.Turn = .{};
+            opts.capture_turn = &turn;
+            const result = acquire(Fixture.Pin, a, &parts, opts);
+            if (replaced) {
+                try std.testing.expectError(error.CatalogGenerationChanged, result);
+            } else {
+                var cohort = try result;
+                defer cohort.deinit();
+                try std.testing.expectEqual(@backingInt(T.tick(9)) - 1, @backingInt(cohort.read_time.?));
+            }
+            try std.testing.expectEqual(3, state.validated);
+            try std.testing.expectEqual(2, turn.window_retries);
+            try std.testing.expectEqual(1, state.displaced);
+            try std.testing.expectEqual(@as(usize, if (local) 3 else 4), state.admitted);
+            try std.testing.expectEqual(0, state.pinned);
+            try std.testing.expectEqual(0, state.held);
         }
-        try std.testing.expectEqual(3, state.validated);
-        try std.testing.expectEqual(2, turn.window_retries);
-        try std.testing.expectEqual(1, state.displaced);
-        try std.testing.expectEqual(4, state.admitted);
-        try std.testing.expectEqual(0, state.pinned);
-        try std.testing.expectEqual(0, state.held);
     }
 }
 
