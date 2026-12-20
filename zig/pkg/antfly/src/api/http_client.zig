@@ -6505,14 +6505,26 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
     const classified = struct {
         code: []const u8,
         retryable: bool,
+        status: ?[]const u8 = null,
+        transaction_id: ?[]const u8 = null,
     };
     if ((status == 403 or status == 503) and message.len > 0 and message.len <= 1024 and message[0] == '{') {
         if (std.json.parseFromSlice(classified, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
             defer parsed.deinit();
+            // An ID or a non-abort receipt conflicts with definite rejection.
+            // Never turn it into an invitation to replay a stateless batch.
+            if (parsed.value.transaction_id != null) return error.CommitDecisionUnknown;
+            if (parsed.value.status) |state| {
+                if (!std.mem.eql(u8, state, "aborted")) return error.CommitDecisionUnknown;
+            }
             if (status == 403 and !parsed.value.retryable and std.mem.eql(u8, parsed.value.code, "row_policy_denied"))
                 return error.TransactionPrepareAbortedRowPolicyDenied;
             if (status == 503 and parsed.value.retryable and std.mem.eql(u8, parsed.value.code, "transaction_precommit_aborted"))
                 return error.TransactionPrepareAbortedUnavailable;
+            if (status == 503 and parsed.value.retryable and parsed.value.status == null) {
+                if (std.mem.eql(u8, parsed.value.code, "transaction_precommit_read_unavailable")) return error.PreDecisionReadUnavailable;
+                if (std.mem.eql(u8, parsed.value.code, "constraint_activation_pending")) return error.ConstraintActivationPending;
+            }
         } else |_| {}
     }
     switch (status) {
@@ -6540,7 +6552,7 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
             return remoteGroupConflictError(message);
         },
         503 => {
-            if (std.mem.eql(u8, message, "write unavailable")) return error.LeaderUnavailable;
+            if (std.mem.eql(u8, message, "write unavailable")) return error.CommitDecisionUnknown;
             if (std.mem.eql(u8, message, "doc identity unavailable")) return error.DocIdentityUnavailable;
             if (std.mem.eql(u8, message, "maintenance routes unavailable on query-only runtime")) {
                 return error.Unavailable;
@@ -7010,7 +7022,11 @@ fn consumerTests() type {
             try std.testing.expectEqual(error.TransactionPrepareAbortedRowPolicyDenied, remotePublicBatchError(alloc, 403, "{\"code\":\"row_policy_denied\",\"retryable\":false}"));
             try std.testing.expectEqual(error.Forbidden, remotePublicBatchError(alloc, 403, "write permission required for every table affected by this mutation"));
             try std.testing.expectEqual(error.Forbidden, remotePublicBatchError(alloc, 403, "{\"code\":\"row_policy_denied\"}"));
-            try std.testing.expectEqual(error.LeaderUnavailable, remotePublicBatchError(alloc, 503, "write unavailable"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 503, "write unavailable"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"status\":\"committed_pending\",\"retryable\":true}"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"status\":\"aborted\",\"transaction_id\":\"invalid\",\"retryable\":true}"));
+            try std.testing.expectEqual(error.PreDecisionReadUnavailable, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_read_unavailable\",\"retryable\":true}"));
+            try std.testing.expectEqual(error.ConstraintActivationPending, remotePublicBatchError(alloc, 503, "{\"code\":\"constraint_activation_pending\",\"retryable\":true}"));
             try std.testing.expectEqual(error.TransactionPrepareAbortedUnavailable, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"retryable\":true}"));
             try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"retryable\":false}"));
             try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 503, "{\"code\":\"transaction_precommit_aborted\",\"retryable\":true,\"padding\":\"" ++ (z17RepeatString("x", 1024)) ++ "\"}"));

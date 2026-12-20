@@ -5030,6 +5030,8 @@ fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
     }
     if (status == 503) if (parsed.value.code) |code| {
         if (parsed.value.transaction_id == null and (parsed.value.retryable orelse true)) {
+            if (parsed.value.status == null and std.mem.eql(u8, code, "constraint_activation_pending"))
+                return .{ .err = error.SqlWriteCapacityUnavailable };
             if (parsed.value.status == null and std.mem.eql(u8, code, "transaction_precommit_read_unavailable"))
                 return .{ .err = error.SqlStatementReadUnavailable };
             if (std.mem.eql(u8, code, "transaction_precommit_aborted")) {
@@ -5040,7 +5042,6 @@ fn classifyMutationFailure(status: u16, body: []const u8) MutationFailure {
                 if (aborted) return .{ .err = error.SqlStatementReadUnavailable };
             }
         }
-        if (std.mem.eql(u8, code, "constraint_activation_pending")) return .{ .err = error.SqlWriteCapacityUnavailable, .transaction_id = id };
     };
     return .{ .err = definiteMutationFailure(status, parsed.value.@"error" orelse "") orelse error.SqlMutationOutcomeUnknown, .transaction_id = id };
 }
@@ -7212,6 +7213,14 @@ test "SQL statement read admission preserves an unknown mutation receipt without
         "{\"code\":\"transaction_precommit_read_unavailable\",\"transaction_id\":\"invalid\"}",
     }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);
     try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(500, "{\"code\":\"transaction_precommit_read_unavailable\"}").err);
+    inline for (.{
+        "{\"code\":\"constraint_activation_pending\",\"transaction_id\":\"invalid\"}",
+        "{\"code\":\"constraint_activation_pending\",\"retryable\":false}",
+        "{\"code\":\"constraint_activation_pending\",\"status\":\"pending\"}",
+    }) |body| try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, classifyMutationFailure(503, body).err);
+    const contradictory = classifyMutationFailure(503, "{\"code\":\"constraint_activation_pending\",\"retryable\":true,\"transaction_id\":\"0123456789abcdef0123456789abcdef\"}");
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, contradictory.err);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef", &contradictory.transaction_id.?);
     try std.testing.expectEqual(error.SqlWriteCapacityUnavailable, classifyMutationFailure(503, "{\"code\":\"constraint_activation_pending\"}").err);
     inline for (.{
         "{\"code\":\"transaction_precommit_aborted\",\"status\":\"committed_pending\"}",
