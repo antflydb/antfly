@@ -177,6 +177,42 @@ pub fn fromDigests(digests: [sidecars.len + 1][32]u8) [64]u8 {
     return std.fmt.bytesToHex(aggregate.finalResult(), .lower);
 }
 
+/// Hashing the checkpoint costs seconds per process start. The digest is
+/// remembered beside the file under the file's identity and change times, the
+/// same rule the artifact digest cache in `loaded_runtime.zig` applies.
+const WeightsMemo = struct { stamp: [32]u8, digest: [32]u8 };
+const weights_memo_suffix = ".antfly-embedding-sha256-cache";
+
+fn weightsStamp(io: std.Io, path: []const u8) ![32]u8 {
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(std.mem.asBytes(&stat.inode));
+    hash.update(std.mem.asBytes(&stat.size));
+    const mtime: i128 = stat.mtime.toNanoseconds();
+    const ctime: i128 = stat.ctime.toNanoseconds();
+    hash.update(std.mem.asBytes(&mtime));
+    hash.update(std.mem.asBytes(&ctime));
+    return hash.finalResult();
+}
+
+fn readWeightsMemo(a: std.mem.Allocator, io: std.Io, path: []const u8, stamp: [32]u8) ?[32]u8 {
+    const memo_path = std.mem.concat(a, u8, &.{ path, weights_memo_suffix }) catch return null;
+    defer a.free(memo_path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, memo_path, a, .limited(1024)) catch return null;
+    defer a.free(bytes);
+    const memo = std.json.parseFromSlice(WeightsMemo, a, bytes, .{}) catch return null;
+    defer memo.deinit();
+    return if (std.mem.eql(u8, &memo.value.stamp, &stamp)) memo.value.digest else null;
+}
+
+fn writeWeightsMemo(a: std.mem.Allocator, io: std.Io, path: []const u8, stamp: [32]u8, digest: [32]u8) void {
+    const memo_path = std.mem.concat(a, u8, &.{ path, weights_memo_suffix }) catch return;
+    defer a.free(memo_path);
+    const bytes = std.json.Stringify.valueAlloc(a, WeightsMemo{ .stamp = stamp, .digest = digest }, .{}) catch return;
+    defer a.free(bytes);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = memo_path, .data = bytes }) catch {};
+}
+
 pub fn snapshot(a: std.mem.Allocator, io: std.Io, directory: []const u8, weights: []const u8, control: Control) !Snapshot {
     const before = try signature(a, io, directory, weights);
     var digests: [sidecars.len + 1][32]u8 = undefined;
@@ -184,6 +220,11 @@ pub fn snapshot(a: std.mem.Allocator, io: std.Io, directory: []const u8, weights
         const name = if (i == sidecars.len) "weights" else sidecars[i];
         const path = try receipt.resolveContainedArtifactPath(a, io, directory, if (i == sidecars.len) std.fs.path.basename(weights) else name);
         defer a.free(path);
+        const weights_stamp: ?[32]u8 = if (i == sidecars.len) try weightsStamp(io, path) else null;
+        if (weights_stamp) |stamp| if (readWeightsMemo(a, io, path, stamp)) |digest| {
+            digests[i] = digest;
+            continue;
+        };
         var region = try file.MmapRegion.initLimited(a, path, if (i == sidecars.len) 4 * 1024 * 1024 * 1024 else 64 * 1024 * 1024);
         defer region.deinit();
         region.preserveFileCacheOnDeinit();
@@ -198,6 +239,7 @@ pub fn snapshot(a: std.mem.Allocator, io: std.Io, directory: []const u8, weights
             offset = end;
         }
         digests[i] = hash.finalResult();
+        if (weights_stamp) |stamp| if (std.mem.eql(u8, &stamp, &try weightsStamp(io, path))) writeWeightsMemo(a, io, path, stamp, digests[i]);
     }
     if (!std.mem.eql(u8, &before, &try signature(a, io, directory, weights))) return error.ModelArtifactsChanging;
     return .{ .digest = fromDigests(digests), .signature = before };
