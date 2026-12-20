@@ -378,7 +378,10 @@ pub const Operations = struct {
             error.UnknownGroup,
             error.ReadUnavailable,
             => error.GroupLeaderUnavailable,
-            error.StorageReadTemporarilyUnavailable => error.StorageReadTemporarilyUnavailable,
+            // Cutover can retire the physical owner between route admission
+            // and an edge probe. Let the caller retry the whole read against
+            // a fresh route, without losing this identity at the HTTP hop.
+            error.StorageBusy, error.WriterLocked, error.StorageOwnerAdmissionPending, error.StorageReadTemporarilyUnavailable => error.StorageReadTemporarilyUnavailable,
             // A bounded Raft quorum/apply wait is a retryable availability
             // outcome, independent of the caller's request deadline. Preserve
             // its identity so remote and local reads have the same contract.
@@ -2577,6 +2580,7 @@ fn consumerTests() type {
                         .query = publicQuery,
                         .query_group_local = groupQuery,
                         .preflight_query_group_local = groupPreflight,
+                        .graph_edges_group_local = groupEdges,
                         .scan_group_local = groupScan,
                         .text_stats_group_local = auxiliary,
                         .algebraic_partials_group_local = auxiliary,
@@ -2601,6 +2605,11 @@ fn consumerTests() type {
 
                 fn publicQuery(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
                     return null;
+                }
+
+                fn groupEdges(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: distributed_graph.GraphEdgesRequest, _: raft_mod.ReadConsistency) !?distributed_graph.GraphEdgesResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.scan_error;
                 }
 
                 fn groupQuery(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
@@ -2680,6 +2689,16 @@ fn consumerTests() type {
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
                 try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.scan(alloc, .{}, 7, "docs", "", "", .{}));
             }
+            var index_name = "links".*;
+            var key = "doc:a".*;
+            const edges = distributed_graph.GraphEdgesRequest{ .index_name = &index_name, .key = &key, .direction = .out };
+            for ([_]anyerror{ error.StorageBusy, error.WriterLocked, error.StorageOwnerAdmissionPending }) |failure| {
+                fake.scan_error = failure;
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.graphEdges(alloc, .{}, 7, "docs", edges));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.query(alloc, .{}, 7, "docs", .{}));
+            }
+            fake.scan_error = error.CorruptInput;
+            try std.testing.expectError(error.Internal, operations.graphEdges(alloc, .{}, 7, "docs", edges));
             fake.scan_error = error.InputOutput;
             try std.testing.expectError(error.Internal, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
             try std.testing.expect(Operations.mapCommonReadError(error.InputOutput) == null);
