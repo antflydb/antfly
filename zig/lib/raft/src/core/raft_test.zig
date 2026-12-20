@@ -346,6 +346,85 @@ test "raft normalizes zero no-limit defaults" {
     try std.testing.expectEqual(std.math.maxInt(usize), raft.cfg.max_inflight_bytes);
 }
 
+test "failed election append cannot serve reads in the new term" {
+    const Reject = struct {
+        fn check(_: *anyopaque, _: raft_mod.ProposalAdmission.Context) !void {
+            return error.ProposalDropped;
+        }
+    };
+    var storage = storage_mod.MemoryStorage.init(std.testing.allocator);
+    defer storage.deinit();
+    var raft = try raft_mod.Raft.init(std.testing.allocator, .{
+        .id = 1,
+        .group_id = 1,
+        .peers = &.{1},
+        .election_tick = 10,
+        .heartbeat_tick = 1,
+        .pre_vote = false,
+        .proposal_admission = .{ .ptr = &storage, .check = Reject.check },
+    }, storage.storage());
+    defer raft.deinit();
+    try std.testing.expectError(error.ProposalDropped, raft.campaign());
+    try std.testing.expectError(error.NotLeader, raft.readIndex("rejected"));
+    try std.testing.expectEqual(@as(usize, 0), raft.read_states.items.len);
+}
+
+test "new leader fences local and forwarded reads behind the inherited committed prefix" {
+    for ([_]bool{ false, true }) |lease| {
+        var storage = storage_mod.MemoryStorage.init(std.testing.allocator);
+        defer storage.deinit();
+        // Voters 1 and 3 durably stored entry 2. Leader 3 replied to the
+        // writer and died before telling 1 to advance its commit index.
+        try storage.append(&.{
+            .{ .index = 1, .term = 1, .data = @constCast("seed") },
+            .{ .index = 2, .term = 1, .data = @constCast("acknowledged") },
+        });
+        storage.setHardState(.{ .current_term = 1, .commit_index = 1 });
+        var raft = try raft_mod.Raft.init(std.testing.allocator, .{
+            .id = 1,
+            .group_id = 1,
+            .peers = &.{ 1, 2, 3 },
+            .election_tick = 10,
+            .heartbeat_tick = 1,
+            .pre_vote = false,
+            .check_quorum = true,
+            .read_only_option = if (lease) .lease_based else .safe,
+        }, storage.storage());
+        defer raft.deinit();
+        try raft.campaign();
+        clearMessages(&raft);
+        try raft.step(.{ .msg_type = .request_vote_response, .from = 2, .to = 1, .term = 2 });
+        clearMessages(&raft);
+        try raft.readIndex("local");
+        try raft.step(.{ .msg_type = .read_index, .from = 2, .to = 1, .context = @constCast("remote") });
+        raft.tick();
+        try std.testing.expectEqual(@as(usize, 2), raft.pending_reads.items.len);
+        try std.testing.expectEqual(@as(usize, 0), raft.read_states.items.len);
+        for (raft.messages.items) |msg| {
+            try std.testing.expect(msg.msg_type != .read_index_response);
+            if (msg.msg_type == .heartbeat) try std.testing.expectEqual(@as(usize, 0), msg.context.len);
+        }
+        clearMessages(&raft);
+        try raft.step(.{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 2, .log_index = 3 });
+        const ctx = for (raft.messages.items) |msg| {
+            if (msg.msg_type == .heartbeat and msg.to == 2) break try std.testing.allocator.dupe(u8, msg.context);
+        } else return error.MissingReadHeartbeat;
+        defer std.testing.allocator.free(ctx);
+        clearMessages(&raft);
+        try raft.step(.{ .msg_type = .heartbeat_response, .from = 2, .to = 1, .term = 2, .context = ctx });
+        try std.testing.expectEqual(@as(usize, 1), raft.read_states.items.len);
+        try std.testing.expectEqual(@as(u64, 3), raft.read_states.items[0].index);
+        try std.testing.expectEqualStrings("local", raft.read_states.items[0].request_ctx);
+        for (raft.messages.items) |msg| {
+            if (msg.msg_type != .read_index_response) continue;
+            try std.testing.expectEqual(@as(u64, 2), msg.to);
+            try std.testing.expectEqual(@as(u64, 3), msg.log_index);
+            try std.testing.expectEqualStrings("remote", msg.context);
+            break;
+        } else return error.MissingReadResponse;
+    }
+}
+
 test "duplicate read context ignores a delayed heartbeat for an earlier request" {
     var storage = storage_mod.MemoryStorage.init(std.testing.allocator);
     defer storage.deinit();
@@ -382,6 +461,9 @@ test "duplicate read context ignores a delayed heartbeat for an earlier request"
     });
     clearMessages(&raft);
     try std.testing.expectEqual(types.StateRole.leader, raft.soft_state.role);
+
+    try raft.step(.{ .msg_type = .append_entries_response, .from = 2, .to = 1, .term = 12, .log_index = 12 });
+    clearMessages(&raft);
 
     // Confirm the original request via node 2, leaving node 3's response delayed.
     try raft.readIndex("retry-context");
