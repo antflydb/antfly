@@ -4228,7 +4228,7 @@ const ScopedReplay = struct {
                 budget.failures = @max(budget.failures, legacy.failures);
                 budget.waits = @max(budget.waits, legacy.waits);
             }
-            if (enrichmentFailureSparesAttemptBudget(err)) budget.waits +|= 1 else budget.failures +|= 1;
+            if (err == error.ArtifactPublicationPending or enrichmentFailureSparesAttemptBudget(err)) budget.waits +|= 1 else budget.failures +|= 1;
             const owner_hint = self.hints.get(request_fp) orelse RetryHint{};
             const batch_hint = self.hints.get(member.fingerprint) orelse RetryHint{};
             const hint_ms = @max(owner_hint.delay_ms, batch_hint.delay_ms);
@@ -4436,6 +4436,7 @@ const FailureScope = struct {
     /// Publication errors belong to the pipeline, even when their error tag
     /// matches a provider error deferred earlier in this quantum.
     publication_failed: bool = false,
+    graph_plan_pending: bool = false,
     owner: ?FailureOwner = null,
     invocation: u64 = 0,
     scheduled_invocation: ?u64 = null,
@@ -4467,6 +4468,22 @@ const FailureScope = struct {
     fn publish(self: *FailureScope, runtime: *EnrichmentRuntime, window: *GeneratedReplayWindow, complete: bool) !void {
         flushGeneratedReplayWindowWithIdentity(runtime, window, if (complete) self.completedFingerprint() else 0) catch |err|
             return self.publicationFailure(err);
+    }
+
+    // A graph plan can need a resolver receipt that depends on a later
+    // document in this same scan. Keep the replay cut pinned by a durable
+    // ticket while allowing independent copy producers to publish their inputs.
+    fn parkGraphDependency(self: *const FailureScope, runtime: *EnrichmentRuntime, request: enrichment_types.GeneratedEnrichmentRequest, err: anyerror) !bool {
+        if (self.publication_failed or !self.graph_plan_pending or err != error.ArtifactPublicationPending) return false;
+        const scheduler = runtime.retry_scheduler orelse return false;
+        if (request.sequence == 0 or request.reprocess_generation != 0) return false;
+        var config = try asset_producer_mod.parseProducerConfig(runtime.alloc, request.producer_json);
+        defer config.deinit(runtime.alloc);
+        if (config.type != .copy) return false;
+        const owner = FailureOwner{ .request = request };
+        try scheduler.requireCurrentCapturedRequest(runtime, owner);
+        try scheduler.park(runtime, owner, requestFailureFingerprint(request), err);
+        return true;
     }
 
     /// Only synchronous scanner callers may clear the scanner-owned identity.
@@ -19081,12 +19098,13 @@ fn processPendingDocumentGroup(
         setActiveFailureFingerprint(runtime, requestFailureFingerprint(request));
         switch (request.kind) {
             .asset => {
-                const succeeded = processPlannedAsset(runtime, request, planned[request_index + 1 ..], deferred_assets, prepared_sources, window) catch |err| {
+                var scope = FailureScope{};
+                const succeeded = processPlannedAsset(runtime, request, planned[request_index + 1 ..], deferred_assets, prepared_sources, window, &scope) catch |err| {
                     // Scanner publication clears its active identity on failure.
                     // Do not reinstall the document owner on the scoped retry path.
                     if (runtime.active_failure_fingerprint == 0) return err;
-                    if (try scheduleScannerRetry(runtime, request, err)) {
-                        try delayed_artifacts.put(runtime.alloc, if (request.kind == .dense_embedding or request.kind == .sparse_embedding) requestEmbeddingName(request) else requestArtifactName(request), {});
+                    if (try scope.parkGraphDependency(runtime, request, err) or try scheduleScannerRetry(runtime, request, err)) {
+                        try delayed_artifacts.put(runtime.alloc, requestArtifactName(request), {});
                         continue;
                     }
                     if ((runtime.retry_scheduler == null or isEnrichmentControlError(err) or enrichmentErrorDisposition(err) != .retryable_request) and
@@ -20873,18 +20891,18 @@ fn processPlannedAsset(
     deferred: *std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRequest),
     prepared_sources: *PreparedDocumentSourceCache,
     window: *GeneratedReplayWindow,
+    scope: *FailureScope,
 ) !bool {
     const has_consumer = assetHasConsumer(request, remaining);
     if (!has_consumer) {
-        try processAssetOrDefer(runtime, request, deferred, prepared_sources, window);
+        try processAssetOrDefer(runtime, request, deferred, prepared_sources, window, scope);
         return true;
     }
-    var scope = FailureScope{};
     scope.enterRequest(request);
     var batch = PreparedAssetBatch{};
     defer batch.deinit(runtime.alloc);
-    processAsset(runtime, request, &batch, prepared_sources, window, &scope) catch |err| return scope.scannerFailure(runtime, err);
-    batch.flush(runtime, window, &scope) catch |err| return scope.scannerFailure(runtime, err);
+    processAsset(runtime, request, &batch, prepared_sources, window, scope) catch |err| return scope.scannerFailure(runtime, err);
+    batch.flush(runtime, window, scope) catch |err| return scope.scannerFailure(runtime, err);
     if (batch.retry_error) |err| return err;
     if (try skipPersistedRequestFailure(runtime, window, request)) return false;
     try flushGeneratedReplayWindow(runtime, window);
@@ -20897,6 +20915,7 @@ fn processAssetOrDefer(
     deferred: *std.ArrayListUnmanaged(enrichment_types.GeneratedEnrichmentRequest),
     prepared_sources: *PreparedDocumentSourceCache,
     window: *GeneratedReplayWindow,
+    scope: *FailureScope,
 ) !void {
     var config = try asset_producer_mod.parseProducerConfig(runtime.alloc, request.producer_json);
     defer config.deinit(runtime.alloc);
@@ -20909,9 +20928,8 @@ fn processAssetOrDefer(
     var batch = PreparedAssetBatch{};
     defer batch.deinit(runtime.alloc);
     // Keep the request owner for durable retry admission and terminal receipts.
-    var scope = FailureScope{};
     scope.enterRequest(request);
-    processAsset(runtime, request, &batch, prepared_sources, window, &scope) catch |err| return scope.scannerFailure(runtime, err);
+    processAsset(runtime, request, &batch, prepared_sources, window, scope) catch |err| return scope.scannerFailure(runtime, err);
     std.debug.assert(batch.items.items.len == 0);
 }
 
@@ -33887,6 +33905,9 @@ fn publishOrderedGraphForRuntime(runtime: *EnrichmentRuntime, request: enrichmen
     const options: ProducerPublicationOptions = .{ .budget_error = error.PublicationEncoderAdmissionDenied };
     const denial_before = publicationDenialGeneration(alloc);
     const ordered = prepareOrderedGraphPublications(runtime, alloc, request, expected_asset, owner, &encoded) catch |err| {
+        if (err == error.ArtifactPublicationPending) {
+            if (failure_scope) |scope| scope.graph_plan_pending = true;
+        }
         if (options.encodingError(alloc, denial_before, err) == error.PublicationEncoderAdmissionDenied)
             return publicationAdmissionOutcome(runtime, owner);
         return err;
@@ -35220,7 +35241,8 @@ test "enrichment runtime graph materializer rejects non-finite mapped weights" {
     defer window.deinit();
     const fingerprint = requestFailureFingerprint(request);
     setActiveFailureFingerprint(runtime, fingerprint);
-    try std.testing.expectError(error.InvalidGraphEdges, processPlannedAsset(runtime, request, &.{dependent}, &queued, &sources, &window));
+    var graph_scope = FailureScope{};
+    try std.testing.expectError(error.InvalidGraphEdges, processPlannedAsset(runtime, request, &.{dependent}, &queued, &sources, &window, &graph_scope));
     try std.testing.expectEqual(fingerprint, runtime.active_failure_fingerprint);
     try std.testing.expectEqual(@as(u32, 0), runtime.consecutive_retry_count);
 }
@@ -53602,7 +53624,8 @@ test "asset preparation is lazy and byte bounded across retryable provider batch
     try manager.addEnrichment(&erased_store, .{ .name = "generated", .kind = .asset, .field = "body", .producer_json = request.producer_json, .execution = .{ .batch_items = 8, .batch_bytes = 1 } });
     // There is deliberately no document in the store. Planning must retain
     // the request, not read/materialize it or invoke the provider.
-    try processAssetOrDefer(&runtime, request, &queued, &prepared_sources, &window);
+    var scanner_scope = FailureScope{};
+    try processAssetOrDefer(&runtime, request, &queued, &prepared_sources, &window, &scanner_scope);
     try std.testing.expectEqual(@as(usize, 1), queued.items.len);
     try std.testing.expectEqual(@as(usize, 0), harness.calls);
     // Once executing, the fixture must retain the primary revisions it captured.
@@ -54402,7 +54425,8 @@ test "asset batch fallback keeps the logical request retry budget" {
     runtime.store.vtable = &instrumented;
     defer runtime.store.vtable = original;
     setActiveFailureFingerprint(&runtime, requestFailureFingerprint(copy));
-    try std.testing.expectError(error.WriterLocked, processPlannedAsset(&runtime, copy, &.{dependent}, &queued, &sources, &window));
+    var copy_scope = FailureScope{};
+    try std.testing.expectError(error.WriterLocked, processPlannedAsset(&runtime, copy, &.{dependent}, &queued, &sources, &window, &copy_scope));
     try std.testing.expectEqual(@as(u64, 0), runtime.active_failure_fingerprint);
     try std.testing.expectEqual(@as(usize, 2), scheduler.state.tickets.items.len);
     try std.testing.expectEqual(@as(usize, 1), failure_capture.count);
@@ -54420,7 +54444,8 @@ test "asset batch fallback keeps the logical request retry budget" {
     runtime.config.worker_retry_max_attempts = 1;
     runtime.store.vtable = &instrumented;
     setActiveFailureFingerprint(&runtime, requestFailureFingerprint(extraction));
-    try std.testing.expectError(error.WriterLocked, processPlannedAsset(&runtime, extraction, &.{dependent}, &queued, &sources, &window));
+    var extraction_scope = FailureScope{};
+    try std.testing.expectError(error.WriterLocked, processPlannedAsset(&runtime, extraction, &.{dependent}, &queued, &sources, &window, &extraction_scope));
     try std.testing.expectEqual(@as(u64, 0), runtime.active_failure_fingerprint);
     try std.testing.expectEqual(@as(usize, 1), failure_capture.count);
 
@@ -54432,7 +54457,8 @@ test "asset batch fallback keeps the logical request retry budget" {
     runtime.store.vtable = original;
     runtime.failure_fn = LockedLedger.record;
     setActiveFailureFingerprint(&runtime, requestFailureFingerprint(extraction));
-    try std.testing.expectError(error.WriterLocked, processPlannedAsset(&runtime, extraction, &.{dependent}, &queued, &sources, &window));
+    var retry_scope = FailureScope{};
+    try std.testing.expectError(error.WriterLocked, processPlannedAsset(&runtime, extraction, &.{dependent}, &queued, &sources, &window, &retry_scope));
     try std.testing.expectEqual(@as(u64, 0), runtime.active_failure_fingerprint);
     try std.testing.expectEqual(@as(usize, 2), scheduler.state.tickets.items.len);
     const manifest_key = try internal_keys.artifactNamedPrefixAlloc(alloc, extraction.doc_key, "asset", extraction.artifact_name);
@@ -59942,6 +59968,70 @@ test "scoped retry workset preserves the due publication barrier without blockin
     try std.testing.expectEqual(@as(u64, 1), state.appliedThrough(state.scanned_sequence));
     if (!try dueWavePublicationPending(2, {}, null)) state.retire(a, due.tokens);
     try std.testing.expectEqual(@as(u64, 3), state.appliedThrough(state.scanned_sequence));
+}
+
+test "durable enrichment scoped retry pins graph dependencies without charging provider attempts" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "review-lease" });
+    defer store.deinit();
+    var erased = try backend_erased.storeFrom(a, store);
+    defer erased.deinit();
+    var manager = try index_manager_mod.IndexManager.init(a, "review-lease-unused-index-path");
+    defer manager.deinit();
+    var runtime = EnrichmentRuntime{
+        .alloc = a,
+        .io_impl = .{ .borrowed = std.testing.io },
+        .store = erased,
+        .owns_store = false,
+        .change_journal = undefined,
+        .replay_source = undefined,
+        .index_manager = &manager,
+        .write_ctx = undefined,
+        .write_fn = undefined,
+        .notify_ctx = undefined,
+        .notify_fn = undefined,
+        .config = .{},
+        .ownership = try ownership_mod.State.init(a, &erased, enrichment_lease.default_lease_key, .{ .lease_owned = true, .owner_id = "first" }),
+        .lease_fencing_enabled = true,
+    };
+    defer runtime.ownership.deinit(a);
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
+    var scheduler = ScopedReplay{ .state = .{ .scanned_sequence = 123 }, .lease_epoch = runtime.ownership.lease_epoch };
+    defer scheduler.deinit(a);
+    runtime.retry_scheduler = &scheduler;
+    defer runtime.retry_scheduler = null;
+    const request = enrichment_types.GeneratedEnrichmentRequest{
+        .kind = .asset,
+        .index_name = "copy",
+        .artifact_name = "copy",
+        .doc_key = "doc",
+        .source_field = "body",
+        .producer_json = "{\"type\":\"copy\"}",
+        .sequence = 7,
+    };
+    const source_key = try documentSourceStoreKeyAlloc(&runtime, request.doc_key);
+    defer a.free(source_key);
+    try storePutWithRetry(&runtime, source_key, "{}");
+    scheduler.rememberSource(&runtime, requestFailureFingerprint(request), sourceRecordDigest("{}"));
+    var scope = FailureScope{};
+    scope.enterRequest(request);
+    const pending = error.ArtifactPublicationPending;
+    try std.testing.expect(!try scope.parkGraphDependency(&runtime, request, pending));
+    scope.graph_plan_pending = true;
+    try storePutWithRetry(&runtime, source_key, "{\"changed\":true}");
+    try std.testing.expectError(error.EnrichmentSourceChanged, scope.parkGraphDependency(&runtime, request, pending));
+    try std.testing.expectEqual(@as(usize, 0), scheduler.state.tickets.items.len);
+    try storePutWithRetry(&runtime, source_key, "{}");
+    try std.testing.expect(try scope.parkGraphDependency(&runtime, request, pending));
+    var restored = try enrichment_state.loadScopedRetries(a, erased);
+    defer restored.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), restored.tickets.items.len);
+    try std.testing.expectEqual(@as(u64, 6), restored.appliedThrough(123));
+    const budget = restored.tickets.items[0].budgets.items[0];
+    try std.testing.expectEqual(@as(u32, 0), budget.failures);
+    try std.testing.expectEqual(@as(u32, 1), budget.waits);
 }
 
 test "durable enrichment scoped retry fences superseded metadata writers" {
