@@ -4486,6 +4486,7 @@ pub const ApiHttpServer = struct {
     last_sql_abort_cleanup_ns: std.atomic.Value(u64) = .init(0),
     last_session_cleanup_ns: std.atomic.Value(u64) = .init(0),
     last_session_lease_renew_ns: std.atomic.Value(u64) = .init(0),
+    session_renewal_in_flight: std.atomic.Value(bool) = .init(false),
     last_session_maintenance_schedule_ns: std.atomic.Value(u64) = .init(0),
     memory_in_flight: std.atomic.Value(bool) = .init(false),
     memory_range_cursor: std.atomic.Value(usize) = .init(0),
@@ -8530,7 +8531,8 @@ pub const ApiHttpServer = struct {
         // Upkeep admission failures must not suppress independent transaction
         // recovery. Scoped requests still require successful upkeep admission.
         self.maybeStartSqlCommandUpkeep();
-        if (self.session_maintenance_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+        if (self.session_maintenance_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null)
+            return self.scheduleOverdueSessionRenewal();
         if (self.cfg.backend_runtime == null or self.cfg.backend_runtime.?.threaded_jobs == null or self.session_maintenance_owner_id == 0) {
             defer self.session_maintenance_in_flight.store(false, .release);
             return self.runScheduledSessionMaintenance(pending_locks);
@@ -16620,15 +16622,55 @@ pub const ApiHttpServer = struct {
         alloc.free(@constCast(path));
     }
 
-    fn maybeRenewOwnedSessionLeases(self: *ApiHttpServer) !void {
-        // Native snapshot tokens need renewal even without transferable
-        // session-owner leases (including the standalone coordinator).
+    fn claimSessionRenewal(self: *ApiHttpServer) bool {
+        if (self.cfg.subscription_work != null or self.sql_command_upkeep_closing.load(.acquire)) return false;
+        if (self.session_renewal_in_flight.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return false;
+        // Native snapshot tokens also expire on coordinators without durable leases.
         const interval_ns = @min(self.cfg.session_owner_lease_renew_interval_ns orelse 5 * std.time.ns_per_s, 5 * std.time.ns_per_s);
+        const previous = self.last_session_lease_renew_ns.load(.acquire);
+        if (previous != 0 and platform_time.monotonicNs() -| previous < interval_ns) {
+            self.session_renewal_in_flight.store(false, .release);
+            return false;
+        }
+        return true;
+    }
+
+    fn finishSessionRenewal(ptr: *anyopaque) void {
+        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        self.session_renewal_in_flight.store(false, .release);
+    }
+
+    // Catalog cleanup can outlive a session lease. Let the runtime enqueue
+    // just the heartbeat while the previous full pass is still running.
+    // Share its shutdown owner and release the claim even on queue cancellation.
+    fn scheduleOverdueSessionRenewal(self: *ApiHttpServer) !void {
+        if (!self.claimSessionRenewal()) return;
+        if (self.cfg.backend_runtime == null or self.cfg.backend_runtime.?.threaded_jobs == null or self.session_maintenance_owner_id == 0) {
+            defer finishSessionRenewal(self);
+            return runSessionRenewal(self);
+        }
+        errdefer finishSessionRenewal(self);
+        try self.cfg.backend_runtime.?.durable_jobs.submit(.{
+            .owner_id = self.session_maintenance_owner_id,
+            .class = .maintenance,
+            .ptr = self,
+            .run = runSessionRenewal,
+            .deinit = finishSessionRenewal,
+        });
+    }
+
+    fn maybeRenewOwnedSessionLeases(self: *ApiHttpServer) !void {
+        if (!self.claimSessionRenewal()) return;
+        defer finishSessionRenewal(self);
+        try runSessionRenewal(self);
+    }
+
+    fn runSessionRenewal(ptr: *anyopaque) anyerror!void {
+        const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         const owner_node_id = self.localSessionNodeId();
-        const schedule_now_ns = platform_time.monotonicNs();
-        const previous_ns = self.last_session_lease_renew_ns.load(.acquire);
-        if (previous_ns != 0 and schedule_now_ns -| previous_ns < interval_ns) return;
-        self.last_session_lease_renew_ns.store(schedule_now_ns, .release);
+        self.last_session_lease_renew_ns.store(platform_time.monotonicNs(), .release);
+        errdefer self.last_session_lease_renew_ns.store(0, .release);
         // Lease expirations are durable and compared across processes, so they
         // must use the Unix realtime epoch. Monotonic time is only valid for
         // deciding when this process should run another renewal pass.
@@ -51622,7 +51664,11 @@ test "api session maintenance schedules on the shared executor clock" {
     try clock.advance(std.time.ns_per_s);
     server.sql_lock_work_pending.store(true, .release);
     server.session_maintenance_in_flight.store(true, .release);
+    server.last_session_lease_renew_ns.store(0, .release);
     try server.scheduleSessionMaintenance();
+    try std.testing.expect(server.last_session_lease_renew_ns.load(.acquire) != 0);
+    try std.testing.expect(!server.session_renewal_in_flight.load(.acquire));
+    try std.testing.expect(server.session_maintenance_in_flight.load(.acquire));
     try std.testing.expectEqual(@as(u64, 1), server.last_full_session_maintenance_schedule_ns.load(.acquire));
     server.session_maintenance_in_flight.store(false, .release);
     try clock.advance(100 * std.time.ns_per_ms);
@@ -51809,6 +51855,19 @@ test "api http server can renew owned session leases via explicit maintenance ho
 
     owner.last_session_lease_renew_ns.store(0, .release);
     try owner.runSessionMaintenanceOnce();
+
+    // Simulate a full pass blocked in catalog cleanup. A queued heartbeat
+    // owns the claim until canceled and must not consume its schedule slot.
+    owner.last_session_lease_renew_ns.store(0, .release);
+    owner.session_maintenance_in_flight.store(true, .release);
+    try std.testing.expect(owner.claimSessionRenewal());
+    try owner.scheduleOverdueSessionRenewal();
+    try std.testing.expectEqual(@as(u64, 0), owner.last_session_lease_renew_ns.load(.acquire));
+    ApiHttpServer.finishSessionRenewal(&owner);
+    try owner.scheduleSessionMaintenance();
+    try std.testing.expect(owner.last_session_lease_renew_ns.load(.acquire) != 0);
+    try std.testing.expect(owner.session_maintenance_in_flight.load(.acquire));
+    owner.session_maintenance_in_flight.store(false, .release);
 
     const info_uri = try std.fmt.allocPrint(alloc, "{s}{s}", .{ routes.Routes.transactions_prefix, txn_id_hex });
     defer alloc.free(info_uri);
