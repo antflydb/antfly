@@ -43,7 +43,7 @@ fn execute(ctx: *fixture.Context, headers: []const http.RequestHeader, statement
     return client.execute(&authenticated, statement, if (read) .read else .write_admission);
 }
 
-fn command(ctx: *fixture.Context, headers: []const http.RequestHeader, statement: []const u8, expected_error: ?[]const u8) !void {
+pub fn command(ctx: *fixture.Context, headers: []const http.RequestHeader, statement: []const u8, expected_error: ?[]const u8) !void {
     return commandRows(ctx, headers, statement, expected_error, null);
 }
 

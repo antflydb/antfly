@@ -1630,9 +1630,11 @@
           "mode": {
             "type": "string",
             "enum": [
-              "instance_one_audience"
+              "instance_one_audience",
+              "private_source_tables",
+              "shared_domain_tables"
             ],
-            "description": "Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported."
+            "description": "The operator isolates the instance, pins private tables, or binds shared tables to trusted domain-qualified source keys. Declarations alone grant no access. Cross-domain matching and promotion are forbidden."
           },
           "audience": {
             "type": "string",
