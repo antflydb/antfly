@@ -2847,6 +2847,33 @@ The signed cold-worker case passed in 106.53 seconds with the stripped macOS
 arm64 Debug CLI `b517a76adc92adde` and all four SDKs. This exercises local
 builds. Released packages need separate qualification.
 
+#### Local distribution package drill
+
+From the repository root, use the matching OpenSSL paths above and an
+already built CLI. Install the pinned TypeScript workspace dependencies
+and warm the Go SDK module cache first. The Go build isolates module
+resolution from `go.work` and keeps the proxy disabled.
+
+```sh
+PYTHONPATH=scripts uv run --project zig/e2e/antfly --extra lake \
+  python -m recovery.sdk_packages \
+  --binary zig/zig-out/bin/antfly \
+  --openssl-library "$ANTFLY_PQ_OPENSSL_LIBRARY" \
+  > zig/zig-out/sdk-packaged.json
+```
+
+The [runner](../scripts/recovery/sdk_packages.py) packages the Go module
+as a local pre-release ZIP, installs the wheel in an isolated Python
+environment, imports the installed npm tarball through both ESM and
+CommonJS, and builds the replay example from Cargo's unpacked crate.
+It uses the same signed cold-worker test. Every client must observe the
+original job, backup ID, idempotency key, manifest digest, verifier policy
+generation and destination policy while the mutable backup ref is absent.
+The report includes the package and executable digests. A skipped test
+or missing, duplicate or unexpected client observation fails the run.
+Temporary installs live under `zig/zig-out` and are removed after the run.
+This drill does not publish packages or verify registry downloads.
+
 The stripped macOS arm64 Debug CLI `1e69d79bbc33` passed both coordinator
 cases with [single-generation staging](../docs/reference/backup-preflight.md#stage-a-signed-native-restore)
 and fresh clusters of three metadata and three data voters. In the data

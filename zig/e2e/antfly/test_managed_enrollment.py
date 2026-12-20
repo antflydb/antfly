@@ -2204,7 +2204,7 @@ def test_native_point_write_after_leader_replacement(managed_enrollment_cluster)
     assert wait_until(read, timeout_s=45) == successor, cluster.debug_logs()
 
 
-def _check_sdk_restore_replay(cluster, name, request, completed):
+def _check_sdk_restore_replay(cluster, name, request, completed, record_property):
     """The source ref is gone. Only replay of the same durable admission can succeed."""
     root = Path(__file__).resolve().parents[3]
     leader = cluster.metadata_leader_id_once(request_timeout_s=2)
@@ -2248,13 +2248,29 @@ def _check_sdk_restore_replay(cluster, name, request, completed):
         check=True,
     )
 
+    packages = os.environ.get("ANTFLY_RESTORE_SDK_PACKAGES")
+
     def check_job(client, output):
         replay = json.loads(output)
-        for field in ("job_id", "phase", "destination_primary_key_policy_id"):
+        for field in (
+            "job_id",
+            "phase",
+            "backup_id",
+            "idempotency_key",
+            "destination_primary_key_policy_id",
+            "native_manifest_sha256",
+        ):
             assert replay[field] == completed[field], (client, field, replay[field])
+        if "manifest_policy_generation" in completed:
+            assert (
+                replay["manifest_policy_generation"]
+                == completed["manifest_policy_generation"]
+            )
+        if packages:
+            record_property("packaged_restore_client", client)
 
-    check_job("Zig CLI", result.stdout)
-    if os.environ.get("ANTFLY_RESTORE_SDK_REPLAY") != "1":
+    check_job("zig-cli", result.stdout)
+    if not packages and os.environ.get("ANTFLY_RESTORE_SDK_REPLAY") != "1":
         return
     payload = json.dumps(
         {
@@ -2275,29 +2291,64 @@ with AntflyClient(base_url=p["url"], username="admin", password=p["password"]) a
     job = client.restore_table(p["table"], RestoreRequest.from_dict(p["request"]), idempotency_key=p["key"])
     print(json.dumps(job.to_dict()))
 """
-    typescript = """
-import { AntflyClient } from "./dist/index.js";
-import { readFileSync } from "node:fs";
+    node_body = """
 const p = JSON.parse(readFileSync(0, "utf8"));
 const client = new AntflyClient({baseUrl:p.url, auth:{username:"admin", password:p.password}});
 console.log(JSON.stringify(await client.tables.restore(p.table,p.request,{idempotencyKey:p.key})));
 """
-    for cwd, command in (
-        ("go/pkg/sdk", ["go", "run", "./testdata/restore-replay"]),
-        ("py/packages/sdk", [".venv/bin/python", "-c", python]),
-        ("ts/packages/sdk", ["node", "--input-type=module", "-e", typescript]),
-        ("rs", ["target/debug/examples/restore_replay"]),
-    ):
+
+    def esm(module):
+        return [
+            "node",
+            "--input-type=module",
+            "-e",
+            f'import {{ AntflyClient }} from "{module}"; import {{ readFileSync }} from "node:fs";'
+            + node_body,
+        ]
+
+    if packages:
+        stage = Path(packages).resolve(strict=True)
+        assert stage.parent == root / "zig/zig-out" and stage.name.startswith(
+            "sdk-replay-"
+        )
+        cjs = 'const { AntflyClient } = require("@antfly/sdk"); const { readFileSync } = require("node:fs");'
+        probes = (
+            ("go-module", stage / "go", ["./restore-replay"]),
+            ("python-wheel", stage / "python", ["venv/bin/python", "-I", "-c", python]),
+            ("npm-esm", stage / "node", esm("@antfly/sdk")),
+            (
+                "npm-cjs",
+                stage / "node",
+                [
+                    "node",
+                    "--input-type=commonjs",
+                    "-e",
+                    "(async () => {"
+                    + cjs
+                    + node_body
+                    + "})().catch(e => { console.error(e); process.exitCode = 1; });",
+                ],
+            ),
+            ("rust-crate", stage / "rust", ["./restore-replay"]),
+        )
+    else:
+        probes = (
+            ("go", root / "go/pkg/sdk", ["go", "run", "./testdata/restore-replay"]),
+            ("python", root / "py/packages/sdk", [".venv/bin/python", "-c", python]),
+            ("typescript", root / "ts/packages/sdk", esm("./dist/index.js")),
+            ("rust", root / "rs", ["target/debug/examples/restore_replay"]),
+        )
+    for client, cwd, command in probes:
         result = subprocess.run(
             command,
-            cwd=root / cwd,
+            cwd=cwd,
             input=payload,
             text=True,
             stdout=subprocess.PIPE,
             check=True,
             timeout=120,
         )
-        check_job(cwd, result.stdout)
+        check_job(client, result.stdout)
 
 
 @pytest.mark.parametrize(
@@ -2315,7 +2366,7 @@ console.log(JSON.stringify(await client.tables.restore(p.table,p.request,{idempo
     ],
 )
 def test_native_encrypted_document_lifecycle(
-    managed_enrollment_cluster, signed_manifest
+    managed_enrollment_cluster, signed_manifest, record_property
 ):
     cluster = managed_enrollment_cluster
     policy = secrets.token_hex(16)
@@ -3077,6 +3128,12 @@ def test_native_encrypted_document_lifecycle(
                 cluster.cold_restart_metadata_voters()
             completed_job = wait_until(observe_public_restore, timeout_s=100)
             assert completed_job is not None, cluster.debug_logs()
+            assert completed_job["native_manifest_sha256"] == source_digest
+            if signed_manifest:
+                assert (
+                    completed_job["manifest_policy_generation"]
+                    == pinned_policy["generation"]
+                )
             retried_job = wait_until(admit_public_restore, timeout_s=40)
             assert retried_job is not None, cluster.debug_logs()
             assert retried_job["job_id"] == accepted_job["job_id"]
@@ -3104,7 +3161,11 @@ def test_native_encrypted_document_lifecycle(
             assert "idempotency key reused" in json.dumps(conflict), conflict
             assert lease_path.read_bytes() == original_lease
             _check_sdk_restore_replay(
-                cluster, public_restore_name, public_request, completed_job
+                cluster,
+                public_restore_name,
+                public_request,
+                completed_job,
+                record_property,
             )
             assert not lease_path.exists(), (
                 "terminal replay left its fenced lease behind"
