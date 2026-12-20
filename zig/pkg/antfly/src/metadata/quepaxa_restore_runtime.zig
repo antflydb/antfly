@@ -42,9 +42,7 @@ pub fn Runtime(comptime Group: type) type {
         writes: WriteSource,
         api: kernel.ApiHttpServer,
         handler: kernel.HttpxHandler,
-        active_generation: std.atomic.Value(u64) = .init(0),
-        ready_generation: std.atomic.Value(u64) = .init(0),
-        prepared_generation: u64 = 0,
+        dispatch: restore_jobs.Dispatch = .{},
         subscription_generation: std.atomic.Value(u64) = .init(0),
         attached: bool = false,
         progress: restore_jobs.Progress = .{},
@@ -114,8 +112,7 @@ pub fn Runtime(comptime Group: type) type {
 
         pub fn close(self: *Self) void {
             self.subscription_generation.store(0, .release);
-            self.ready_generation.store(0, .release);
-            self.active_generation.store(0, .release);
+            self.dispatch.suspendWork();
             kernel.deinitHandler(&self.handler);
             self.api.deinit();
             self.progress.detach(self.group.store);
@@ -168,32 +165,20 @@ pub fn Runtime(comptime Group: type) type {
 
         fn update(ptr: *anyopaque, token: ?WorkToken) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            self.subscription_generation.store(if (token) |owner| owner.generation else 0, .release);
+            const generation = if (token) |owner| owner.generation else 0;
+            if (!self.dispatch.current(generation)) self.dispatch.suspendWork();
+            self.subscription_generation.store(generation, .release);
             self.api.scheduleSessionMaintenance() catch |err| switch (err) {
                 error.Canceled, error.Cancelled => return err,
                 else => std.log.debug("QuePaxa subscription scheduling deferred err={s}", .{@errorName(err)}),
             };
-            const owner = token orelse {
-                self.ready_generation.store(0, .release);
-                self.active_generation.store(0, .release);
-                return;
-            };
-            if (self.prepared_generation != owner.generation or self.active_generation.load(.acquire) == 0) {
-                try catalog_http.ensureRestoreAdmissionReady(self.group);
-            }
+            if (token == null) return;
+            if (!self.dispatch.available()) try catalog_http.ensureRestoreAdmissionReady(self.group);
             if (!self.attached) {
                 try self.api.attachReplicatedRestoreJobStore(Jobs.persistence(self.group));
                 self.attached = true;
             }
-            if (self.prepared_generation != owner.generation) {
-                self.ready_generation.store(0, .release);
-                self.active_generation.store(owner.generation, .release);
-                errdefer self.active_generation.store(0, .release);
-                try self.api.prepareRestoreLeadership(owner.generation);
-                self.prepared_generation = owner.generation;
-            }
-            self.active_generation.store(owner.generation, .release);
-            self.ready_generation.store(owner.generation, .release);
+            try self.dispatch.prepare(&self.api, generation);
             try self.api.pollRestoreJobsOnce();
         }
 
@@ -207,7 +192,7 @@ pub fn Runtime(comptime Group: type) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             // Catalog snapshots can poll cancellation under the replica
             // mutex. Consult the scheduler's generation without reentering it.
-            return generation != 0 and self.active_generation.load(.acquire) == generation;
+            return self.dispatch.current(generation);
         }
 
         fn captureSubscriptionWork(ptr: *anyopaque) !?WorkToken {
@@ -232,7 +217,7 @@ pub fn Runtime(comptime Group: type) type {
 
         fn available(ptr: *anyopaque) bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return isCurrent(ptr, self.ready_generation.load(.acquire));
+            return self.dispatch.available();
         }
     };
 }

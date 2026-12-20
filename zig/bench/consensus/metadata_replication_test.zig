@@ -2488,6 +2488,73 @@ test "QuePaxa HTTP online merge catalog mutations require the current worker and
     try std.testing.expect((try survivor_store.getMergeTransition(temp, group, record.transition_id)) == null);
 }
 
+test "QuePaxa HTTP restore rebuilds a dequeued job after same-generation suspension" {
+    const catalog = antfly.metadata.quepaxa_catalog;
+    const Catalog = catalog.Group(@import("http_cluster.zig").Group);
+    const restore = antfly.public_api.restore_jobs;
+    const worker = antfly.metadata.quepaxa_restore_jobs;
+    var cluster: Cluster = undefined;
+    try cluster.initScoped(41, catalog.application_id, true, @import("http_cluster.zig").members, null, null, @splat('7'));
+    defer cluster.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const root = try std.fmt.allocPrint(tmp, ".zig-cache/tmp/{s}/restore-dispatch", .{cluster.dir.sub_path});
+    var store = try MetadataStore.init(a, .{ .root_dir = root });
+    defer store.deinit();
+    var mounted = try Catalog.open(&cluster.peers[0], &store, .enroll);
+    try mounted.activate();
+    const token = try mounted.claimWork(0);
+
+    const Api = struct {
+        jobs: restore.Store,
+        preparations: usize = 0,
+        fail: bool = false,
+
+        pub fn prepareRestoreLeadership(self: *@This(), generation: u64) !void {
+            if (self.fail) return error.MetadataSnapshotUnavailable;
+            try self.jobs.prepareReplicatedLeadership(a, generation);
+            self.preparations += 1;
+        }
+    };
+    var api = Api{ .jobs = restore.Store.initWithIo(a, std.testing.io) };
+    defer api.jobs.deinit();
+    try api.jobs.attachReplicated(worker.Store(Catalog).persistence(&mounted));
+    var dispatch: worker.Dispatch = .{};
+    try dispatch.prepare(&api, token.generation);
+    _ = try api.jobs.start(tmp, .{
+        .scope = .cluster,
+        .backup_id = "daily",
+        .location = "s3://archive/daily",
+        .connection = "archive-reader",
+        .idempotency_namespace = "principal:admin:cluster",
+        .idempotency_key = "resume",
+    });
+    const ids = try api.jobs.takePendingIds(tmp, 1);
+    try std.testing.expectEqual(1, ids.len);
+    const running = (try api.jobs.begin(tmp, ids[0])).?;
+    const original = try std.json.parseFromSliceLeaky(restore.JobState, tmp, running, .{});
+    try std.testing.expectEqual(.running, original.phase);
+    try dispatch.prepare(&api, token.generation);
+    try std.testing.expectEqual(1, api.preparations);
+
+    dispatch.suspendWork();
+    try std.testing.expect(!dispatch.available());
+    try std.testing.expect(!dispatch.current(token.generation));
+    api.fail = true;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, dispatch.prepare(&api, token.generation));
+    try std.testing.expect(!dispatch.available());
+    try std.testing.expect(!dispatch.current(token.generation));
+    api.fail = false;
+    try dispatch.prepare(&api, (try mounted.acquireWork()).generation);
+    try std.testing.expect(dispatch.available());
+    try std.testing.expectEqual(2, api.preparations);
+    const recovered = try std.json.parseFromSliceLeaky(restore.JobState, tmp, (try api.jobs.load(tmp, ids[0])).?, .{});
+    try std.testing.expectEqual(.queued, recovered.phase);
+    try std.testing.expectEqual(original.attempt_id, recovered.attempt_id);
+    try std.testing.expect(recovered.dispatch_sequence > original.dispatch_sequence);
+}
+
 test "QuePaxa HTTP catalog work publication fences a resumed owner after handoff" {
     const fixture = @import("http_cluster.zig");
     const catalog = antfly.metadata.quepaxa_catalog;

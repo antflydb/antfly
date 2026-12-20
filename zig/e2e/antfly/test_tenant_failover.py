@@ -2449,50 +2449,19 @@ def test_tenant_policy_transfer(
 
         job = wait_until(terminal, timeout_s=120)
         if not job or job["phase"] != "succeeded":
-            # Probe the last attempted staging plan without retrying admission.
-            # Only include progress counters, never plan inputs or credentials.
-            progress = None
-            attempt = int(last_progress.get("attempt_id", 0))
-            if attempt:
-                plan_id = list(struct.pack("<QQ", int(job_id), attempt))
-                for voter in destination.metadata_admin_urls:
-                    try:
-                        reply = requests.post(
-                            voter + "/internal/v1/system-catalog",
-                            headers={
-                                **internal_service_headers(),
-                                "X-Antfly-Raft-Mutation-Remaining-Ms": "3000",
-                                "X-Antfly-Raft-Mutation-Forwards-Remaining": "0",
-                                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-                            },
-                            json={"restore_coordinator_progress": plan_id},
-                            timeout=4,
-                        )
-                        progress = reply.status_code
-                        if reply.ok:
-                            state = reply.json() or {}
-                            progress = {
-                                key: state.get(key)
-                                for key in (
-                                    "state",
-                                    "revision",
-                                    "completed_owners",
-                                    "published_owners",
-                                )
-                            }
-                            break
-                    except (ValueError, requests.RequestException):
-                        continue
             details = [
                 line[:220]
                 for path in destination.metadata_log_paths + destination.data_log_paths
                 for line in path.read_text(errors="replace").splitlines()
-                if "restore" in line.lower()
-                and ("class=" in line or "err=" in line or "phase=" in line)
+                if (
+                    "restore" in line.lower()
+                    and ("class=" in line or "err=" in line or "phase=" in line)
+                )
+                or "QuePaxa metadata work " in line
             ]
             pytest.fail(
                 f"restore {job_id} progress={last_progress} unavailable_polls={unavailable}"
-                f" staging={progress} logs={details[-8:]}"
+                f" logs={details[-8:]}"
             )
         assert job["result"]["committed_table_count"] == 2
         for name in ("tenant_docs", "tenant_grants"):

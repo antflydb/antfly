@@ -23,6 +23,39 @@ const service = @import("service.zig");
 const storage = @import("storage/mod.zig");
 const staging = @import("restore_staging.zig");
 
+/// One supervisor writes these generations. Worker and HTTP threads read
+/// them independently. Losing quorum can suspend a dispatcher even when
+/// the catalog subsequently confirms the same assignment.
+pub const Dispatch = struct {
+    active: std.atomic.Value(u64) = .init(0),
+    ready: std.atomic.Value(u64) = .init(0),
+
+    pub fn suspendWork(self: *Dispatch) void {
+        self.ready.store(0, .release);
+        self.active.store(0, .release);
+    }
+
+    pub fn current(self: *const Dispatch, generation: u64) bool {
+        return generation != 0 and self.active.load(.acquire) == generation;
+    }
+
+    pub fn available(self: *const Dispatch) bool {
+        return self.current(self.ready.load(.acquire));
+    }
+
+    pub fn prepare(self: *Dispatch, api: anytype, generation: u64) !void {
+        if (generation == 0) return error.NotLeader;
+        if (self.ready.load(.acquire) == generation) return;
+        self.ready.store(0, .release);
+        self.active.store(generation, .release);
+        errdefer self.active.store(0, .release);
+        // A fenced attempt can exit after dequeue. Rebuild the durable FIFO
+        // before reopening admission, even if the generation did not change.
+        try api.prepareRestoreLeadership(generation);
+        self.ready.store(generation, .release);
+    }
+};
+
 /// Only committed projection signals advance this local scheduling hint.
 /// The apply callback runs under the store lock and cannot call the scheduler.
 pub const Progress = struct {

@@ -24486,8 +24486,11 @@ pub const ApiHttpServer = struct {
             return zig017_err;
         });
         defer worker_state.deinit();
-        errdefer if (zig017_return_error) |err| if (err == error.RestoreStagingYield and restore_staging_diagnostic_gate.admit(platform_time.monotonicNs())) {
-            std.log.info("restore work slice phase={s} rewrite_phase={s} owner={d} round={d}", .{ @tagName(job.value.state), @tagName(worker_state.value.rewrite_progress.phase), worker_state.value.rewrite_progress.owner, worker_state.value.rewrite_progress.round });
+        errdefer if (zig017_return_error) |err| if ((err == error.RestoreStagingYield or err == error.RestoreStagingWait or err == error.RestoreValidationPending) and restore_staging_diagnostic_gate.admit(platform_time.monotonicNs())) {
+            std.log.info("restore work slice job_id={d} attempt={d} phase={s} revision={d} completed={d} published={d} rewrite_phase={s} owner={d} round={d} class={s}", .{
+                restore.job_id,                                      staging_attempt,                           @tagName(job.value.state),                 job.value.revision, job.value.completed_owners, job.value.published_owners,
+                @tagName(worker_state.value.rewrite_progress.phase), worker_state.value.rewrite_progress.owner, worker_state.value.rewrite_progress.round, @errorName(err),
+            });
         };
         if (is_rewrite) rewrite_diagnostic = worker_state.value.rewrite_progress;
         const failed = worker_state.value.staging_failure.len != 0;
