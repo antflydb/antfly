@@ -668,7 +668,9 @@ pub const MetadataServer = struct {
 
     pub fn drainSqlConnections(self: *MetadataServer, deadline: runtime_lifecycle.ShutdownDeadline) void {
         const api = self.owned_public_http_server orelse return;
-        if (api.pgwireStats() == null) return;
+        // HTTP SQL sessions also run recovery. Once peers start exiting,
+        // starting another sequence of ReadIndex calls can consume the
+        // entire shutdown deadline even on a server without pgwire.
         if (self.owned_admin_listener) |listener| listener.stopWithDeadline(deadline);
         api.drainSqlConnections(deadline) catch |err| {
             std.log.warn("metadata SQL shutdown incomplete err={s}", .{@errorName(err)});

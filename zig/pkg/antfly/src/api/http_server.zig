@@ -5539,6 +5539,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn drainSqlConnections(self: *ApiHttpServer, deadline: @import("../common/runtime_lifecycle.zig").ShutdownDeadline) !void {
+        self.quiesceSessionMaintenance();
         self.stopPgwireIngress(deadline);
         self.stopSqlCommandUpkeep();
         if (self.cfg.backend_runtime) |runtime| {
@@ -6343,8 +6344,14 @@ pub const ApiHttpServer = struct {
         };
     }
 
-    fn stopSqlCommandUpkeep(self: *ApiHttpServer) void {
+    /// Stop admitting maintenance before the quorum driver and HTTP ingress
+    /// drain. Current operations keep their normal decision and cleanup rules.
+    fn quiesceSessionMaintenance(self: *ApiHttpServer) void {
         self.sql_command_upkeep_closing.store(true, .release);
+    }
+
+    fn stopSqlCommandUpkeep(self: *ApiHttpServer) void {
+        self.quiesceSessionMaintenance();
         const io = self.embedding_provider_runtime.io;
         self.sql_command_upkeep_mutex.lockUncancelable(io);
         defer self.sql_command_upkeep_mutex.unlock(io);
@@ -6373,26 +6380,34 @@ pub const ApiHttpServer = struct {
     }
 
     fn runLocalSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.runSqlCommandProducerMaintenanceOnce();
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         @import("sql/session/completion.zig").recoverUnpublished(self, self.alloc, 32) catch |err| {
             std.log.warn("unpublished SQL completion cleanup deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         @import("sql/session/completion.zig").retireSettledObservations(self, self.alloc, 64) catch |err| {
             std.log.warn("SQL completion observation retirement deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.retryPendingTransactionRecovery(32) catch |err| {
             std.log.warn("failed to advance stable transaction recovery err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (self.txn_sessions.durable) |store| {
             const now_ms = platform_time.realtimeNs() / std.time.ns_per_ms;
             @import("sql/session/connections.zig").reconcileExpired(store, &self.txn_sessions, self.alloc, now_ms) catch |err| {
                 std.log.warn("expired SQL connection cleanup deferred err={s}", .{@errorName(err)});
             };
         }
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         self.maybeCleanupExpiredSqlAbortReceipts() catch |err| {
             std.log.warn("SQL abort receipt cleanup deferred err={s}", .{@errorName(err)});
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         try self.maybeCleanupExpiredSessions();
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         try self.maybeRenewOwnedSessionLeases();
     }
     const PublicationCaptureWorker = @import("logical_replication_capture_worker.zig");
@@ -6703,6 +6718,7 @@ pub const ApiHttpServer = struct {
     }
 
     pub fn runSessionMaintenanceOnce(self: *ApiHttpServer) !void {
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         if (self.mutationBackgroundExecutionPermitted()) self.tenant_jobs.step(self) catch |err| switch (err) {
             error.TableNotFound, error.ReadUnavailable, error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable => {},
             else => std.log.warn("tenant job recovery deferred err={s}", .{@errorName(err)}),
@@ -6749,11 +6765,12 @@ pub const ApiHttpServer = struct {
             if (self.subscription_capture) |capture| capture.deinit();
             self.subscription_capture = null;
         }
-        if (self.cfg.subscription_work != null) return;
+        if (self.cfg.subscription_work != null or self.sql_command_upkeep_closing.load(.acquire)) return;
         self.runPublicationCaptureOnce() catch |err| switch (err) {
             error.Canceled, error.DeadlineExceeded, error.GroupLeaderUnavailable, error.LogicalCaptureControlChanged, error.LogicalCaptureReceiptPending, error.MetadataMutationOutcomeUnknown, error.TableTopologyProtocolUpgradeRequired => {},
             else => std.log.warn("publication capture maintenance deferred err={s}", .{@errorName(err)}),
         };
+        if (self.sql_command_upkeep_closing.load(.acquire)) return;
         // The metadata leader serves cluster backups even when its session
         // supervisor is local-only. Resume unfinished pin cleanup there after
         // failover, using the same durable cohort cursor as other coordinators.
@@ -6769,11 +6786,11 @@ pub const ApiHttpServer = struct {
             // The metadata issuer owns prepared decisions and native source
             // cleanup even when session maintenance is local-only.
             defer {
-                if (self.mutationBackgroundExecutionPermitted()) {
+                if (!self.sql_command_upkeep_closing.load(.acquire) and self.mutationBackgroundExecutionPermitted()) {
                     self.runPreparedRecoveryOnce();
-                    self.runSqlLockMaintenanceOnce();
+                    if (!self.sql_command_upkeep_closing.load(.acquire)) self.runSqlLockMaintenanceOnce();
                 }
-                self.runScopeRetirementMaintenanceOnce();
+                if (!self.sql_command_upkeep_closing.load(.acquire)) self.runScopeRetirementMaintenanceOnce();
             }
             return self.runLocalSessionMaintenanceOnce();
         }
@@ -8473,6 +8490,7 @@ pub const ApiHttpServer = struct {
 
         fn run(ptr: *anyopaque) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.server.sql_command_upkeep_closing.load(.acquire)) return;
             if (self.locks_only) return self.server.runSqlLockMaintenanceOnce();
             try self.server.runSessionMaintenanceOnce();
         }
@@ -70088,6 +70106,9 @@ test "SQL shutdown joins main pgwire ingress before source retirement and backen
     try server.drainSqlConnections(@import("../common/runtime_lifecycle.zig").ShutdownDeadline.afterMilliseconds(1000));
     try std.testing.expect(server.pgwire_listener == null);
     try std.testing.expect(server.sql_command_upkeep_closing.load(.acquire));
+    server.sql_command_work_due_ns = 0;
+    try server.runLocalSessionMaintenanceOnce();
+    try std.testing.expectEqual(@as(u64, 0), server.sql_command_work_due_ns);
     // The shared backend is still borrowed and usable after accept is joined.
     var rebound = try address.listen(io, .{ .reuse_address = true });
     rebound.deinit(io);
