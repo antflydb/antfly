@@ -86,7 +86,7 @@ const cdc_replication_round_interval_ms: u64 = 1_000;
 pub const metadata_run_round_slow_threshold_ns: u64 = std.time.ns_per_s;
 const metadata_run_round_slow_phase_threshold_ns: u64 = 500 * std.time.ns_per_ms;
 const metadata_run_round_trace_max_phases: usize = 32;
-const linearizable_metadata_read_prefix = "metadata:linearizable-read:";
+const AppliedReadTracker = @import("../raft/read_gate.zig").AppliedReadTracker;
 const linearizable_metadata_read_timeout_ns: u64 = 5 * std.time.ns_per_s;
 const linearizable_metadata_read_retry_ns: u64 = 50 * std.time.ns_per_ms;
 const metadata_proposal_driver_wait_ns: u64 = std.time.ns_per_ms;
@@ -5763,74 +5763,33 @@ fn applyTransitionMetrics(
     target.merge_ready_to_finalize = source.merge_ready_to_finalize;
 }
 
+// Metadata receives ReadStates after state-machine application. Consume
+// the observed index there, using the same restart-scoped opaque contexts
+// as data groups so a delayed follower reply cannot satisfy a new request.
 const LinearizableMetadataReadTracker = struct {
-    alloc: std.mem.Allocator,
-    metadata_group_id: raft_engine.core.types.GroupId,
-    mutex: std.Io.Mutex = .init,
-    next_request_id: std.atomic.Value(u64) = .init(1),
-    requests: std.AutoHashMapUnmanaged(u64, ?u64) = .empty,
+    barriers: AppliedReadTracker,
     downstream: ?raft_state_machine.ReadStateObserver = null,
 
+    fn create(alloc: std.mem.Allocator, io: std.Io, downstream: ?raft_state_machine.ReadStateObserver) !*@This() {
+        var incarnation: u128 = undefined;
+        try io.randomSecure(std.mem.asBytes(&incarnation));
+        const tracker = try alloc.create(@This());
+        tracker.* = .{ .barriers = .init(alloc, incarnation), .downstream = downstream };
+        return tracker;
+    }
+
     pub fn deinit(self: *@This()) void {
-        self.requests.deinit(self.alloc);
+        self.barriers.deinit();
         self.* = undefined;
     }
 
     fn observer(self: *@This()) raft_state_machine.ReadStateObserver {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .on_read_states = onReadStates,
-            },
-        };
+        return .{ .ptr = self, .vtable = &.{ .on_read_states = onReadStates } };
     }
 
-    fn registerRequest(self: *@This()) !u64 {
-        const request_id = self.next_request_id.fetchAdd(1, .monotonic);
-        self.mutex.lockUncancelable(std.Options.debug_io);
-        defer self.mutex.unlock(std.Options.debug_io);
-        try self.requests.put(self.alloc, request_id, null);
-        return request_id;
-    }
-
-    fn isComplete(self: *@This(), request_id: u64) bool {
-        return self.completedIndex(request_id) != null;
-    }
-
-    fn completedIndex(self: *@This(), request_id: u64) ?u64 {
-        self.mutex.lockUncancelable(std.Options.debug_io);
-        defer self.mutex.unlock(std.Options.debug_io);
-        return self.requests.get(request_id) orelse null;
-    }
-
-    fn markComplete(self: *@This(), request_id: u64, index: u64) void {
-        self.mutex.lockUncancelable(std.Options.debug_io);
-        defer self.mutex.unlock(std.Options.debug_io);
-        if (self.requests.getPtr(request_id)) |complete| {
-            if (complete.* == null) complete.* = index;
-        }
-    }
-
-    fn finishRequest(self: *@This(), request_id: u64) void {
-        self.mutex.lockUncancelable(std.Options.debug_io);
-        defer self.mutex.unlock(std.Options.debug_io);
-        _ = self.requests.remove(request_id);
-    }
-
-    fn onReadStates(
-        ptr: *anyopaque,
-        group_id: raft_engine.core.types.GroupId,
-        read_states: []const raft_engine.core.ReadState,
-    ) !void {
+    fn onReadStates(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId, read_states: []const raft_engine.core.ReadState) !void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        if (group_id == self.metadata_group_id) {
-            for (read_states) |read_state| {
-                if (!std.mem.startsWith(u8, read_state.request_ctx, linearizable_metadata_read_prefix)) continue;
-                const suffix = read_state.request_ctx[linearizable_metadata_read_prefix.len..];
-                const request_id = std.fmt.parseUnsigned(u64, suffix, 10) catch continue;
-                self.markComplete(request_id, read_state.index);
-            }
-        }
+        self.barriers.observeReadStates(group_id, read_states);
         if (self.downstream) |downstream| try downstream.onReadStates(group_id, read_states);
     }
 };
@@ -7664,13 +7623,8 @@ pub const MetadataService = struct {
     ) !MetadataService {
         const metadata_group_id = host_cfg.host.metadata_group_id orelse return error.MissingMetadataGroupId;
         var host_deps = deps.host;
-        const read_tracker = try alloc.create(LinearizableMetadataReadTracker);
+        const read_tracker = try LinearizableMetadataReadTracker.create(alloc, host_deps.host.io, host_deps.read_state_observer);
         var read_tracker_owned = true;
-        read_tracker.* = .{
-            .alloc = alloc,
-            .metadata_group_id = metadata_group_id,
-            .downstream = host_deps.read_state_observer,
-        };
         errdefer if (read_tracker_owned) {
             read_tracker.deinit();
             alloc.destroy(read_tracker);
@@ -7802,19 +7756,16 @@ pub const MetadataService = struct {
         request: api_operation.RequestContext,
     ) !void {
         const deadline_ns = try linearizableMetadataReadDeadline(request);
-        const request_id = try self.linearizable_read_tracker.registerRequest();
-        defer self.linearizable_read_tracker.finishRequest(request_id);
-        var request_ctx_buf: [64]u8 = undefined;
-        const request_ctx = try std.fmt.bufPrint(
-            &request_ctx_buf,
-            "{s}{d}",
-            .{ linearizable_metadata_read_prefix, request_id },
-        );
+        var request_ctx_buf: [96]u8 = undefined;
+        const barriers = &self.linearizable_read_tracker.barriers;
+        const registration = try barriers.register(self.metadata_group_id, &request_ctx_buf);
+        defer barriers.cancel(registration.token);
+        const request_ctx = registration.request_ctx;
 
         var next_request_ns: u64 = 0;
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (barriers.takeObservedIndex(registration.token) != null) return;
             const now_ns = platform_time.monotonicNs();
             if (now_ns >= next_request_ns) {
                 self.lockRuntime();
@@ -7832,7 +7783,7 @@ pub const MetadataService = struct {
                 defer self.unlockRuntime();
                 try self.raft.runRaftProgressOnly();
             }
-            if (self.linearizable_read_tracker.isComplete(request_id)) return;
+            if (barriers.takeObservedIndex(registration.token) != null) return;
             try request.ensureActive();
             platform_clock.Clock.real().sleepMs(1);
         }
@@ -10513,13 +10464,8 @@ pub const MetadataHttpService = struct {
         };
         var http_deps = deps.http;
         http_deps.http.backend_runtime = backend_runtime;
-        const read_tracker = try alloc.create(LinearizableMetadataReadTracker);
+        const read_tracker = try LinearizableMetadataReadTracker.create(alloc, backend_runtime.io() orelse return error.BackendIoUnavailable, http_deps.read_state_observer);
         var read_tracker_owned = true;
-        read_tracker.* = .{
-            .alloc = alloc,
-            .metadata_group_id = metadata_group_id,
-            .downstream = http_deps.read_state_observer,
-        };
         errdefer if (read_tracker_owned) {
             read_tracker.deinit();
             alloc.destroy(read_tracker);
@@ -13944,14 +13890,11 @@ pub const MetadataHttpService = struct {
         passive: bool,
     ) !u64 {
         const deadline_ns = try linearizableMetadataReadDeadline(request);
-        const request_id = try self.linearizable_read_tracker.registerRequest();
-        defer self.linearizable_read_tracker.finishRequest(request_id);
-        var request_ctx_buf: [64]u8 = undefined;
-        const request_ctx = try std.fmt.bufPrint(
-            &request_ctx_buf,
-            "{s}{d}",
-            .{ linearizable_metadata_read_prefix, request_id },
-        );
+        var request_ctx_buf: [96]u8 = undefined;
+        const barriers = &self.linearizable_read_tracker.barriers;
+        const registration = try barriers.register(self.metadata_group_id, &request_ctx_buf);
+        defer barriers.cancel(registration.token);
+        const request_ctx = registration.request_ctx;
 
         var next_request_ns: u64 = 0;
         var request_attempts: usize = 0;
@@ -13961,7 +13904,7 @@ pub const MetadataHttpService = struct {
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
         while (platform_time.monotonicNs() < deadline_ns) {
             try request.ensureActive();
-            if (self.linearizable_read_tracker.completedIndex(request_id)) |index| return index;
+            if (barriers.takeObservedIndex(registration.token)) |index| return index;
             const now_ns = platform_time.monotonicNs();
             if (now_ns >= next_request_ns) {
                 try self.lockRuntimeForRequest(request);
@@ -14002,13 +13945,13 @@ pub const MetadataHttpService = struct {
                     logMetadataRaftRoundDiagnostics(round);
                 }
             }
-            if (self.linearizable_read_tracker.completedIndex(request_id)) |index| return index;
+            if (barriers.takeObservedIndex(registration.token)) |index| return index;
             try request.ensureActive();
             platform_clock.Clock.real().sleepMs(1);
         }
-        if (self.linearizable_read_tracker.completedIndex(request_id)) |index| return index;
+        if (barriers.takeObservedIndex(registration.token)) |index| return index;
         try request.ensureActive();
-        self.logLinearizableReadTimeout(request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
+        self.logLinearizableReadTimeout(registration.token.request_id, request_attempts, not_leader_count, raft_rounds, slowest_round, latest_raft_diagnostics_snapshot);
         return error.MetadataLinearizableReadTimeout;
     }
 
@@ -24902,36 +24845,31 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
     try std.testing.expect(capture.calls >= 1);
 }
 
-test "linearizable metadata read tracker completes only matching request" {
-    var tracker = LinearizableMetadataReadTracker{
-        .alloc = std.testing.allocator,
-        .metadata_group_id = 42,
-    };
-    defer tracker.deinit();
-
-    const first_id = try tracker.registerRequest();
-    const second_id = try tracker.registerRequest();
-
-    const second_ctx = try std.fmt.allocPrint(std.testing.allocator, "{s}{d}", .{ linearizable_metadata_read_prefix, second_id });
-    defer std.testing.allocator.free(second_ctx);
-
-    try tracker.observer().onReadStates(43, &.{.{
-        .index = 1,
-        .request_ctx = second_ctx,
-    }});
-    try std.testing.expect(!tracker.isComplete(first_id));
-    try std.testing.expect(!tracker.isComplete(second_id));
-
-    try tracker.observer().onReadStates(42, &.{.{
-        .index = 1,
-        .request_ctx = second_ctx,
-    }});
-
-    try std.testing.expect(!tracker.isComplete(first_id));
-    try std.testing.expect(tracker.isComplete(second_id));
-
-    tracker.finishRequest(first_id);
-    tracker.finishRequest(second_id);
+test "metadata service linearizable metadata read tracker completes only matching request across restart" {
+    const alloc = std.testing.allocator;
+    var before: LinearizableMetadataReadTracker = .{ .barriers = .init(alloc, 1) };
+    defer before.deinit();
+    var after: LinearizableMetadataReadTracker = .{ .barriers = .init(alloc, 2) };
+    defer after.deinit();
+    var old_buf: [96]u8 = undefined;
+    var first_buf: [96]u8 = undefined;
+    var second_buf: [96]u8 = undefined;
+    const old = try before.barriers.register(42, &old_buf);
+    const first = try after.barriers.register(42, &first_buf);
+    const second = try after.barriers.register(42, &second_buf);
+    try std.testing.expectEqual(old.token, first.token);
+    const observer = after.observer();
+    try observer.onReadStates(42, &.{
+        .{ .index = 7, .request_ctx = @constCast(old.request_ctx) },
+        .{ .index = 8, .request_ctx = @constCast("metadata:linearizable-read:1") },
+    });
+    try observer.onReadStates(43, &.{.{ .index = 9, .request_ctx = @constCast(second.request_ctx) }});
+    try std.testing.expect(after.barriers.takeObservedIndex(first.token) == null);
+    try std.testing.expect(after.barriers.takeObservedIndex(second.token) == null);
+    try observer.onReadStates(42, &.{.{ .index = 10, .request_ctx = @constCast(second.request_ctx) }});
+    try std.testing.expect(after.barriers.takeObservedIndex(first.token) == null);
+    try std.testing.expectEqual(@as(?u64, 10), after.barriers.takeObservedIndex(second.token));
+    try std.testing.expect(after.barriers.takeObservedIndex(second.token) == null);
 }
 
 test "metadata service clears restore intent once all placement replicas report restore progress" {
@@ -25482,15 +25420,21 @@ test "metadata http service catalog cache is independent from volatile projectio
     try std.testing.expectEqual(@as(usize, 1), planning_view.tables.len);
     try std.testing.expectEqual(@as(usize, 0), planning_view.tables[0].schema_json.len);
     try std.testing.expectEqual(@as(u64, 77701), planning_view.ranges[0].group_id);
-    const full_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, full_view, .{});
+    const transfer = @import("snapshot_transfer.zig");
+    const full_bytes = try transfer.encodeBounded(std.testing.allocator, full_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(full_bytes);
-    const peers_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, peers_view, .{});
+    const peers_bytes = try transfer.encodeBounded(std.testing.allocator, peers_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(peers_bytes);
-    const planning_bytes = try std.json.Stringify.valueAlloc(std.testing.allocator, planning_view, .{});
+    const planning_bytes = try transfer.encodeBounded(std.testing.allocator, planning_view, transfer.control_snapshot_bytes);
     defer std.testing.allocator.free(planning_bytes);
+    std.debug.print("compact-view bytes full={d} peers={d} planning={d}\n", .{ full_bytes.len, peers_bytes.len, planning_bytes.len });
     try std.testing.expect(peers_bytes.len * 10 < full_bytes.len);
     try std.testing.expect(planning_bytes.len * 10 < full_bytes.len);
-    std.debug.print("compact-view bytes full={d} peers={d} planning={d}\n", .{ full_bytes.len, peers_bytes.len, planning_bytes.len });
+    for ([_][]const u8{ peers_bytes, planning_bytes }, [_]metadata_api.AdminSnapshot{ peers_view, planning_view }) |bytes, expected| {
+        const decoded = try std.json.parseFromSlice(metadata_api.AdminSnapshot, std.testing.allocator, bytes, .{});
+        defer decoded.deinit();
+        try std.testing.expectEqualDeep(expected, decoded.value);
+    }
 
     // Teardown closes callback admission permanently. A concurrent catalog
     // reader must observe cancellation instead of silently proceeding after
