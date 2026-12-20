@@ -2071,6 +2071,49 @@ class ScratchPolicy(unittest.TestCase):
             ],
         )
 
+    def test_embedded_file_restore_shares_verified_stream_staging(self):
+        capi = ROOT / "antfly-embedded/src/capi"
+        archive = (capi / "database_backup.zig").read_text()
+        db = (capi / "db.zig").read_text()
+        # Keep both file entry points off the in-memory parser. A mapping
+        # also retains the input working set during full archive scans.
+        whole_file = {
+            "mmap",
+            "createMemoryMap",
+            "readFileAlloc",
+            "allocRemaining",
+            "readToEndAlloc",
+        }
+        self.assertEqual(list(operations(archive, whole_file)), [])
+        for suffix in ("Directory", "LiteFile"):
+            entry = function_flow(db, "restorePortableBackupPathTo" + suffix)
+            self.assertIn(".PlainInput", entry)
+            self.assertIn("&backup.archive", entry)
+            self.assertEqual(list(operations(entry, whole_file)), [])
+        # AFB checksums cannot authorize managed records. Both transports
+        # must finish verification before staged index activation.
+        stream = archive[archive.index("pub const StreamArchive = struct") :]
+        self.assertIn("self.has_managedandsource==null", function_flow(stream, "init"))
+        self.assertIn("tryarchive.finish()", function_flow(archive, "stageStream"))
+        self.assertIn(
+            ".activateStream(", function_flow(db, "restorePortableSourceToLiteFile")
+        )
+        self.assertIn("!archive.verified", function_flow(archive, "populate"))
+        finish = function_flow(stream, "finish")
+        for check in (
+            "&expected",
+            "authorityTag(",
+            "self.nextFrame(",
+            "readSliceShort(",
+        ):
+            self.assertLess(finish.index(check), finish.index("self.verified=true"))
+        lite = function_flow(archive, "activateStream")
+        self.assertLess(
+            lite.index("stageStream("), lite.index("activateUnpublishedLite(")
+        )
+        directory = function_flow(db, "restoreDatabaseArchiveToDirectory")
+        self.assertLess(directory.index(".stageStream("), directory.index(".populate("))
+
     def test_filesystem_backup_publication_uses_private_staging(self):
         common = ROOT / "antfly-embedded/src/common/backup_files.zig"
         creation = {
