@@ -43,14 +43,63 @@ pub const MergeError = error{
     TensorCountMismatch,
 };
 
+/// Raised by `verifyMergedOutput` when a merged file re-parses but fails a
+/// post-write integrity check. `mergeSplitGguf` itself never produces a file
+/// that fails these checks; they exist to catch corruption between that
+/// write and the caller's later decision to delete the source shards.
+pub const VerifyError = error{
+    UnmergedSplitMetadata,
+};
+
 pub const MergeStats = struct {
     shard_count: u32,
     tensor_count: usize,
     output_bytes: u64,
 };
 
+/// A merged file re-parsed and validated from the bytes actually on disk,
+/// independent of the in-memory stats `mergeSplitGguf` returned when it
+/// wrote them. `sha256` is the lowercase hex digest of the whole file.
+pub const VerifiedMerge = struct {
+    tensor_count: usize,
+    output_bytes: u64,
+    sha256: [64]u8,
+};
+
+/// Re-parse and validate a file written by `mergeSplitGguf` before a caller
+/// deletes the shards it was built from: its tensor count must equal
+/// `expected_tensor_count` (normally the `tensor_count` `mergeSplitGguf`
+/// just returned), no `split.*` metadata key may have survived, and every
+/// tensor's data range must fit inside the file.
+pub fn verifyMergedOutput(
+    allocator: std.mem.Allocator,
+    output_path: []const u8,
+    expected_tensor_count: usize,
+) !VerifiedMerge {
+    var region = try c_file.MmapRegion.init(allocator, output_path);
+    defer region.deinit();
+    var parsed = try format.parse(allocator, region.data);
+    defer parsed.deinit(allocator);
+
+    if (parsed.tensors.len != expected_tensor_count) return MergeError.TensorCountMismatch;
+    for (parsed.metadata) |entry| {
+        if (std.mem.startsWith(u8, entry.key, "split.")) return VerifyError.UnmergedSplitMetadata;
+    }
+    try format.validateTensorDataRanges(&parsed, region.data.len);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(region.data, &digest, .{});
+    return .{
+        .tensor_count = parsed.tensors.len,
+        .output_bytes = region.data.len,
+        .sha256 = std.fmt.bytesToHex(digest, .lower),
+    };
+}
+
 /// The decomposed `-00001-of-00003.gguf` suffix of a split shard's file name.
-const SplitName = struct {
+/// Exported so callers that select and group Hub files (`registry/download.zig`)
+/// share this exact parse with the merge it then performs.
+pub const SplitName = struct {
     /// Everything before the shard index, e.g. "Qwen4-35B-A3B-Q4_K_M".
     prefix: []const u8,
     shard_index: u32,
@@ -58,7 +107,7 @@ const SplitName = struct {
     index_width: usize,
     count_width: usize,
 
-    fn pathFor(self: SplitName, allocator: std.mem.Allocator, dir: []const u8, shard_index: u32) ![]u8 {
+    pub fn pathFor(self: SplitName, allocator: std.mem.Allocator, dir: []const u8, shard_index: u32) ![]u8 {
         var index_buf: [20]u8 = undefined;
         var count_buf: [20]u8 = undefined;
         const index_str = zeroPad(&index_buf, shard_index, self.index_width);
@@ -72,7 +121,7 @@ const SplitName = struct {
 /// Parse the "-<index>-of-<count>.gguf" suffix off a split shard's base name.
 /// Returns null for a name that is not a split shard (e.g. an ordinary,
 /// unsplit GGUF file).
-fn parseSplitName(name: []const u8) ?SplitName {
+pub fn parseSplitName(name: []const u8) ?SplitName {
     if (!std.mem.endsWith(u8, name, ".gguf")) return null;
     const without_ext = name[0 .. name.len - ".gguf".len];
 

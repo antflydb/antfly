@@ -236,3 +236,133 @@ fn findMeta(metadata: []const format.MetadataEntry, key: []const u8) ?format.Met
     }
     return null;
 }
+
+test "verifyMergedOutput accepts a correctly merged file and reports its digest" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const metadata = [_]MetaFixture{
+        .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
+        .{ .key = "split.count", .value = .{ .u32 = 2 } },
+        .{ .key = "split.tensors.count", .value = .{ .u32 = 2 } },
+    };
+    const tensor_a = [_]f32{ 1.0, 2.0 };
+    const tensor_b = [_]f32{ 3.0, 4.0, 5.0 };
+
+    try writeShard(io, tmp.dir, allocator, "verify-00001-of-00002.gguf", &metadata, &.{});
+    try writeShard(io, tmp.dir, allocator, "verify-00002-of-00002.gguf", &.{}, &.{
+        .{ .name = "blk.0", .dims = &.{2}, .data = &tensor_a },
+        .{ .name = "blk.1", .dims = &.{3}, .data = &tensor_b },
+    });
+
+    const first_shard_path = try std.fs.path.join(allocator, &.{ tmp_path, "verify-00001-of-00002.gguf" });
+    defer allocator.free(first_shard_path);
+    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "verify-merged.gguf" });
+    defer allocator.free(output_path);
+
+    const stats = try merge.mergeSplitGguf(allocator, io, first_shard_path, output_path);
+    const verified = try merge.verifyMergedOutput(allocator, output_path, stats.tensor_count);
+    try std.testing.expectEqual(@as(usize, 2), verified.tensor_count);
+    try std.testing.expectEqual(stats.output_bytes, verified.output_bytes);
+
+    // The digest is of the exact bytes on disk: re-hashing them independently
+    // must agree with what verifyMergedOutput reported.
+    const merged_bytes = try tmp.dir.readFileAlloc(io, "verify-merged.gguf", allocator, .limited(1024 * 1024));
+    defer allocator.free(merged_bytes);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(merged_bytes, &digest, .{});
+    const expected_hex = std.fmt.bytesToHex(digest, .lower);
+    try std.testing.expectEqualStrings(&expected_hex, &verified.sha256);
+}
+
+test "verifyMergedOutput rejects a tensor count that disagrees with the caller's expectation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const metadata = [_]MetaFixture{
+        .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
+        .{ .key = "split.count", .value = .{ .u32 = 2 } },
+        .{ .key = "split.tensors.count", .value = .{ .u32 = 1 } },
+    };
+    const tensor_a = [_]f32{1.0};
+
+    try writeShard(io, tmp.dir, allocator, "mismatch-00001-of-00002.gguf", &metadata, &.{});
+    try writeShard(io, tmp.dir, allocator, "mismatch-00002-of-00002.gguf", &.{}, &.{
+        .{ .name = "blk.0", .dims = &.{1}, .data = &tensor_a },
+    });
+
+    const first_shard_path = try std.fs.path.join(allocator, &.{ tmp_path, "mismatch-00001-of-00002.gguf" });
+    defer allocator.free(first_shard_path);
+    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "mismatch-merged.gguf" });
+    defer allocator.free(output_path);
+
+    const stats = try merge.mergeSplitGguf(allocator, io, first_shard_path, output_path);
+    // A caller that insists on a different tensor count than the file
+    // actually holds (e.g. a stale expectation) must not be told the file is
+    // fine.
+    try std.testing.expectError(error.TensorCountMismatch, merge.verifyMergedOutput(allocator, output_path, stats.tensor_count + 1));
+}
+
+test "an interrupted (failing) merge leaves every shard in place and writes no file under the output name" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    // A declared tensor total that does not match the shards makes
+    // mergeSplitGguf fail after it has opened and validated every shard but
+    // before it writes anything at the output path -- the same failure shape
+    // as a merge interrupted partway through (mergeSplitGguf's own output
+    // write goes through a temp file and an atomic rename, so a real
+    // interruption during that write is equally incapable of producing a
+    // visible file at the final name).
+    const metadata = [_]MetaFixture{
+        .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
+        .{ .key = "split.count", .value = .{ .u32 = 2 } },
+        .{ .key = "split.tensors.count", .value = .{ .u32 = 99 } },
+    };
+    const tensor_a = [_]f32{1.0};
+
+    try writeShard(io, tmp.dir, allocator, "interrupted-00001-of-00002.gguf", &metadata, &.{});
+    try writeShard(io, tmp.dir, allocator, "interrupted-00002-of-00002.gguf", &.{}, &.{
+        .{ .name = "blk.0", .dims = &.{1}, .data = &tensor_a },
+    });
+
+    const first_shard_path = try std.fs.path.join(allocator, &.{ tmp_path, "interrupted-00001-of-00002.gguf" });
+    defer allocator.free(first_shard_path);
+    const output_path = try std.fs.path.join(allocator, &.{ tmp_path, "interrupted-merged.gguf" });
+    defer allocator.free(output_path);
+
+    try std.testing.expectError(error.TensorCountMismatch, merge.mergeSplitGguf(allocator, io, first_shard_path, output_path));
+
+    // Both shards are untouched and no file exists under the merged name.
+    try std.testing.expect((try tmp.dir.statFile(io, "interrupted-00001-of-00002.gguf", .{})).kind == .file);
+    try std.testing.expect((try tmp.dir.statFile(io, "interrupted-00002-of-00002.gguf", .{})).kind == .file);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "interrupted-merged.gguf", .{}));
+
+    // A re-run with correct metadata (as a retried pull would do with the
+    // same shards still on disk) now succeeds: the earlier failure did not
+    // leave any stale state behind that blocks a clean resume.
+    const fixed_metadata = [_]MetaFixture{
+        .{ .key = "general.architecture", .value = .{ .string = "qwen4exp" } },
+        .{ .key = "split.count", .value = .{ .u32 = 2 } },
+        .{ .key = "split.tensors.count", .value = .{ .u32 = 1 } },
+    };
+    try writeShard(io, tmp.dir, allocator, "interrupted-00001-of-00002.gguf", &fixed_metadata, &.{});
+    const stats = try merge.mergeSplitGguf(allocator, io, first_shard_path, output_path);
+    try std.testing.expectEqual(@as(usize, 1), stats.tensor_count);
+    _ = try merge.verifyMergedOutput(allocator, output_path, stats.tensor_count);
+}
