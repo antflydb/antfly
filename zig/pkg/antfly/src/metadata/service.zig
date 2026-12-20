@@ -11525,6 +11525,22 @@ pub const MetadataHttpService = struct {
         deliver: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, u64, [32]u8, u64, bool) anyerror!@import("../api/distributed_txn.zig").ParentReply,
     };
 
+    // Split repair is background work. Its original budget includes one
+    // delivery per range. Account for time spent on unsuccessful voters
+    // only when another eligible voter exists. Never extend a client
+    // deadline or carry an unused retry allowance to the next range.
+    const SplitDeliveryBudget = struct {
+        started: ?u64 = null,
+        const attempt_ns = 2 * std.time.ns_per_s;
+
+        fn next(self: *@This(), request: *api_operation.RequestContext, now: u64) void {
+            if (self.started) |previous| {
+                request.deadline_ns = request.deadline_ns.? +| @min(now -| previous, attempt_ns);
+            }
+            self.started = now;
+        }
+    };
+
     /// Scan only the existing active transition index. The cursor controls
     /// fairness and is safe to discard after any failure or election.
     pub fn resumeStatementParents(self: *MetadataHttpService, after: *u64, parents: ?ParentInstaller, inspector: StatementInstaller) !void {
@@ -11589,6 +11605,7 @@ pub const MetadataHttpService = struct {
         const replies = try a.alloc(TimelineActivation.Ack, if (retire) ranges.len else 0);
         const name = row.table_contract.table_name;
         for (ranges, 0..) |route, ordinal| {
+            var delivery: SplitDeliveryBudget = .{};
             var failure: anyerror = error.InvalidTimelineOwner;
             for (placements) |member| {
                 if (!statementVoter(member, route.group)) continue;
@@ -11596,9 +11613,10 @@ pub const MetadataHttpService = struct {
                     if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live and
                         (item.api_url.len != 0 or (parents != null and item.node_id == parents.?.node))) break item;
                 } else continue;
+                delivery.next(&request, platform_time.monotonicNs());
                 try request.ensureActive();
                 if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
-                const until = @min(request.deadline_ns.?, platform_time.monotonicNs() +| 2 * std.time.ns_per_s);
+                const until = @min(request.deadline_ns.?, platform_time.monotonicNs() +| SplitDeliveryBudget.attempt_ns);
                 const reply = (if (parents != null and candidate.node_id == parents.?.node)
                     parents.?.deliver(parents.?.ptr, a, route.group, name, table, id, until, retire)
                 else
@@ -11700,16 +11718,18 @@ pub const MetadataHttpService = struct {
             // The frozen signer may have lost leadership. Route to current
             // voting owners. The publication CAS verifies every signature
             // and enrollment again under one metadata transaction.
+            var delivery: SplitDeliveryBudget = .{};
             var failure: anyerror = error.InvalidTimelineOwner;
             for (placements) |member| {
                 if (!statementVoter(member, range.group)) continue;
                 const candidate = for (stores) |item| {
                     if (item.node_id == member.record.local_node_id and item.store_id == member.store_id and item.live) break item;
                 } else continue;
+                delivery.next(&request, platform_time.monotonicNs());
                 try request.ensureActive();
                 if (try self.statementLeaderTerm(request) != term) return error.NotLeader;
                 var attempt = request;
-                attempt.deadline_ns = @min(request.deadline_ns.?, platform_time.monotonicNs() +| 2 * std.time.ns_per_s);
+                attempt.deadline_ns = @min(request.deadline_ns.?, platform_time.monotonicNs() +| SplitDeliveryBudget.attempt_ns);
                 const local = if (installer) |host| host.deliver(host.ptr, candidate.node_id, term, current.name, table, range.group, id, attempt) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     failure = err;
@@ -11737,12 +11757,34 @@ pub const MetadataHttpService = struct {
     pub const ActivationCursor = struct {
         pending: u64 = 0,
         scan: metadata_storage.RaftApplyStore.ActivationScan = .{},
+
+        const Work = union(enum) {
+            recover_pending: u64,
+            start: struct {
+                target: @import("antfly_local_sources").system_catalog_domain.Target,
+                id: ?u64,
+            },
+        };
+
+        // Give recovery the first page every turn. An all-receipt page
+        // advances its own cursor and leaves this turn's installation
+        // budget available to the independent catalog scan.
+        fn next(self: *@This(), a: std.mem.Allocator, store: anytype, group: u64, deadline: u64, comptime migrate: bool, comptime name: []const u8) !?Work {
+            if (try store.nextPendingStatement(group, &self.pending, .{ .deadline_ns = deadline })) |id|
+                return .{ .recover_pending = id };
+            if (comptime migrate or std.mem.endsWith(u8, name, "*")) {
+                const prefix: ?[]const u8 = if (comptime migrate) null else name[0 .. name.len - 1];
+                const candidate = try store.nextActivationCandidate(a, group, prefix, &self.scan, .{ .deadline_ns = deadline }) orelse return null;
+                return .{ .start = .{ .target = candidate.target, .id = candidate.id } };
+            }
+            if (comptime name.len != 0) return .{ .start = .{ .target = .{ .table = name }, .id = null } };
+            return null;
+        }
     };
 
     /// The scan is a hint. Re-read the plan under current authority before
     /// proposing anything, including on a metadata-only replacement node.
     pub fn resumePreparedStatement(self: *MetadataHttpService, cursor: *ActivationCursor, installer: StatementInstaller) !void {
-        const after = &cursor.pending;
         const deadline = platform_time.monotonicNs() +| 5 * std.time.ns_per_s;
         const request = api_operation.RequestContext{ .deadline_ns = deadline };
         _ = self.statementLeaderTerm(request) catch |err| switch (err) {
@@ -11750,27 +11792,18 @@ pub const MetadataHttpService = struct {
             else => return err,
         };
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
-        const table = try store.nextPendingStatement(self.metadata_group_id, after, .{ .deadline_ns = deadline }) orelse {
-            // A full page of activation receipts is not end of scan.
-            // Resume before starting new migrations on the next turn.
-            if (after.* != 0) return;
-            const runtime = @import("root");
-            const name = if (@hasDecl(runtime, "statement_qualification_table")) runtime.statement_qualification_table else "";
-            const migrate = @hasDecl(runtime, "statement_migrate") and runtime.statement_migrate;
-            if (comptime migrate or std.mem.endsWith(u8, name, "*")) {
-                var scratch = std.heap.ArenaAllocator.init(self.alloc);
-                defer scratch.deinit();
-                const prefix: ?[]const u8 = if (comptime migrate) null else name[0 .. name.len - 1];
-                const candidate = try store.nextActivationCandidate(scratch.allocator(), self.metadata_group_id, prefix, &cursor.scan, .{ .deadline_ns = deadline }) orelse return;
-                try self.startStatementMigration(candidate.target, candidate.id, installer, deadline);
-            } else if (comptime name.len != 0) try self.startStatementMigration(.{ .table = name }, null, installer, deadline);
-            return;
-        };
-        // Bound scanning independently of delivery. Restarting at range zero
-        // with a fixed five-second limit starves even healthy large covers.
+        const runtime = @import("root");
+        const name = if (@hasDecl(runtime, "statement_qualification_table")) runtime.statement_qualification_table else "";
+        const migrate = @hasDecl(runtime, "statement_migrate") and runtime.statement_migrate;
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         const a = scratch.allocator();
+        const work = try cursor.next(a, store, self.metadata_group_id, deadline, migrate, name) orelse return;
+        const table = switch (work) {
+            .start => |candidate| return self.startStatementMigration(candidate.target, candidate.id, installer, deadline),
+            .recover_pending => |id| id,
+        };
+        // Bound scanning independently of delivery.
         const bytes = try store.getStatementPreparationWithBudget(a, self.metadata_group_id, table, .{ .deadline_ns = deadline }) orelse return;
         const plan = try TimelineActivation.decode(a, TimelineActivation.Intent, bytes);
         if (plan.ranges.len == 0 or plan.ranges.len > 4096) return error.InvalidTableTransitionFence;
@@ -23879,6 +23912,47 @@ test "statement recovery skips a departing serving replica before successor deli
     try std.testing.expect(!MetadataHttpService.statementVoter(member, 101));
     member.learner_node_ids = &.{1};
     try std.testing.expect(!MetadataHttpService.statementVoter(member, 100));
+}
+
+test "statement frontier legacy replay preserves later split ranges after slow nonleaders" {
+    var request: api_operation.RequestContext = .{ .deadline_ns = 37 * std.time.ns_per_s };
+    var now: u64 = 0;
+    for (0..16) |_| {
+        var range: MetadataHttpService.SplitDeliveryBudget = .{};
+        range.next(&request, now);
+        now += 2 * std.time.ns_per_s;
+        range.next(&request, now);
+        now += 400 * std.time.ns_per_ms;
+        try std.testing.expect(now < request.deadline_ns.?);
+    }
+    try std.testing.expectEqual(69 * std.time.ns_per_s, request.deadline_ns.?);
+}
+
+test "statement frontier legacy replay advances catalog across full receipt pages" {
+    const Cursor = MetadataHttpService.ActivationCursor;
+    const Store = struct {
+        scans: usize = 0,
+        fn nextPendingStatement(_: *@This(), _: u64, after: *u64, _: anytype) !?u64 {
+            // 65 completed receipts followed by one unresolved preparation.
+            after.* = @min(after.* + 32, 66);
+            return if (after.* == 66) 66 else null;
+        }
+        fn nextActivationCandidate(self: *@This(), _: std.mem.Allocator, _: u64, prefix: ?[]const u8, _: anytype, _: anytype) !?@import("storage/raft_apply_contract.zig").ActivationCandidate {
+            try std.testing.expect(prefix == null);
+            self.scans += 1;
+            return .{ .id = self.scans, .target = .{ .table = "eligible" } };
+        }
+    };
+    var store = Store{};
+    var cursor = Cursor{};
+    for (1..3) |step| {
+        const result = (try cursor.next(std.testing.allocator, &store, 1, 0, true, "")).?;
+        try std.testing.expectEqual(@as(?u64, step), result.start.id);
+        try std.testing.expectEqual(step * 32, cursor.pending);
+    }
+    const pending = (try cursor.next(std.testing.allocator, &store, 1, 0, true, "")).?;
+    try std.testing.expectEqual(66, pending.recover_pending);
+    try std.testing.expectEqual(2, store.scans);
 }
 
 test "statement frontier legacy replay requires explicit commands and preserves the head across service rounds" {
