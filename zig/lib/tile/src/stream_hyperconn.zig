@@ -45,6 +45,10 @@
 //! broadcast/expand, multiply and add an unfused one-hot linear expansion
 //! plus two concats performs, without materializing any of them.
 //!
+//! The multiply-then-add steps use `__fmul_rn`/`__fadd_rn`: the unfused
+//! chain rounds the product in one kernel and adds in another, and a
+//! contracted multiply-add here would change the low bits.
+//!
 //! Every formula matches an unfused unweighted composition term for term
 //! and operand for operand; see `qwen4_ops.zig`'s `mix`/`addStreams`
 //! fallbacks, which this family's CUDA backend bypasses when available.
@@ -105,7 +109,7 @@ pub const cuda_source =
     \\    for (unsigned int s = 0; s < streams; ++s) {
     \\        const size_t off = row_base + (size_t)s * hidden + col;
     \\        const float gated_sigmoid = 1.0f / (1.0f + expf(-gate[off]));
-    \\        sum = sum + normed[off] * gated_sigmoid;
+    \\        sum = __fadd_rn(sum, __fmul_rn(normed[off], gated_sigmoid));
     \\    }
     \\    mixed[idx] = sum * (1.0f / (float)streams);
     \\}
@@ -125,7 +129,7 @@ pub const cuda_source =
     \\    const unsigned int col = rem - stream * hidden;
     \\    const float gate_sigmoid = 1.0f / (1.0f + expf(-inject[(size_t)row * streams + stream]));
     \\    const float doubled = gate_sigmoid * 2.0f;
-    \\    out[idx] = res[idx] + update[(size_t)row * hidden + col] * doubled;
+    \\    out[idx] = __fadd_rn(res[idx], __fmul_rn(update[(size_t)row * hidden + col], doubled));
     \\}
     \\
 ;

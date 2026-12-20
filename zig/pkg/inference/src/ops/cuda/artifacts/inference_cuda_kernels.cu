@@ -10956,7 +10956,7 @@ extern "C" __global__ void antfly_stream_gated_reduce_f32(
     for (unsigned int s = 0; s < streams; ++s) {
         const size_t off = row_base + (size_t)s * hidden + col;
         const float gated_sigmoid = 1.0f / (1.0f + expf(-gate[off]));
-        sum = sum + normed[off] * gated_sigmoid;
+        sum = __fadd_rn(sum, __fmul_rn(normed[off], gated_sigmoid));
     }
     mixed[idx] = sum * (1.0f / (float)streams);
 }
@@ -10978,7 +10978,7 @@ extern "C" __global__ void antfly_stream_residual_gate_f32(
     const unsigned int col = rem - stream * hidden;
     const float gate_sigmoid = 1.0f / (1.0f + expf(-inject[(size_t)row * streams + stream]));
     const float doubled = gate_sigmoid * 2.0f;
-    out[idx] = res[idx] + update[(size_t)row * hidden + col] * doubled;
+    out[idx] = __fadd_rn(res[idx], __fmul_rn(update[(size_t)row * hidden + col], doubled));
 }
 // tile-codegen:end residual.stream_hyperconn.3 family
 
