@@ -3844,7 +3844,7 @@ pub const ProvisionedTableReadSource = struct {
     // Reacquire the whole vector only during admission. Each attempt
     // has unwound all fences, prepared tokens and readers before waiting.
     // Never retry scoring, projection or delivery.
-    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+    fn acquireStatement(self: *ProvisionedTableReadSource, comptime local: bool, ranges: []const *const metadata_table_manager.RangeRecord, a: std.mem.Allocator, table: []const u8, prepared: *PreparedSpanRead, req: db_mod.types.SearchRequest, minimum: []const db_mod.types.ShardMinimum, logical_floor: ?db_mod.types.StatementMinimum, consistency: raft_mod.ReadConsistency) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
         const deadline = @min(req.execution_deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
         const budget = self.catalog.budget(self.catalog.deadlineFrom(.{ .deadline_ns = deadline }));
         if (req.prepared_read_table_id != 0 and req.prepared_read_table_id != prepared.table_id)
@@ -3928,7 +3928,7 @@ pub const ProvisionedTableReadSource = struct {
             const attempt_start = platform_time.monotonicNs();
             turn.enter(.route, 0);
             attempts += 1;
-            var candidate = (if (local) self.acquireLocalRankedCohort(a, table, prepared, req) else self.acquireOwnerRankedCohort(a, table, prepared, req, consistency)) catch |err| {
+            var candidate = self.acquireRangeCheckedCohort(local, a, table, prepared, req, consistency, ranges) catch |err| {
                 failed_phases[@backingInt(turn.phase)] +|= 1;
                 if (err == error.CatalogRoutingSnapshotTimeout) return error.Timeout;
                 // An idle close or the very first migration entry can displace
@@ -6338,6 +6338,30 @@ pub const ProvisionedTableReadSource = struct {
     // The hosted route snapshot and provisioned admission are both
     // borrowed for one synchronous query. Nothing referring to the stack
     // adapter can outlive the pins, including their final validation RPC.
+    fn acquireRangeCheckedCohort(
+        self: *ProvisionedTableReadSource,
+        comptime local: bool,
+        a: std.mem.Allocator,
+        table: []const u8,
+        prepared: *PreparedSpanRead,
+        req: db_mod.types.SearchRequest,
+        consistency: raft_mod.ReadConsistency,
+        ranges: []const *const metadata_table_manager.RangeRecord,
+    ) !(if (local) LocalRankedCohort else @import("search_cohort.zig").Cohort(RoutedRankedPin)) {
+        var candidate = if (local)
+            try self.acquireLocalRankedCohort(a, table, prepared, req)
+        else
+            try self.acquireOwnerRankedCohort(a, table, prepared, req, consistency);
+        errdefer {
+            candidate.deinit();
+            if (!local) {
+                if (self.join_statement) |binding| binding.reset();
+            }
+        }
+        try requireRankedRanges(if (local) &candidate.pins else &candidate, ranges);
+        return candidate;
+    }
+
     /// A complete route does not imply that a split has reached every
     /// physical owner. Check all readers, even those with no matches,
     /// while the session still owns the authoritative boundaries.
@@ -6348,7 +6372,10 @@ pub const ProvisionedTableReadSource = struct {
             if (proof.group_id != range.group_id or proof.table_id != range.table_id) return error.CatalogGenerationChanged;
             const actual = proof.range_digest orelse return error.CatalogGenerationChanged;
             const expected = RoutedRankedPin.Native.rangeDigest(range.start_key, range.end_key orelse "");
-            if (!std.mem.eql(u8, &actual, &expected)) return error.CatalogGenerationChanged;
+            // A successor can be published while the physical owner is
+            // still installing its narrowed range. Reject the whole cut
+            // before evaluation and use the existing admission deadline.
+            if (!std.mem.eql(u8, &actual, &expected)) return error.ReadUnavailable;
         }
     }
 
@@ -6435,11 +6462,10 @@ pub const ProvisionedTableReadSource = struct {
         const prepared = if (comptime hosted) &borrowed else span;
         prepared.ranked_graph_indexes = indexes;
         defer prepared.ranked_graph_indexes = &.{};
-        var pins = try coordinator.acquireStatement(false, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency);
+        var pins = try coordinator.acquireStatement(false, ranges, alloc, table, prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency);
         statementPhase(origin, start_ns, "pinned", 0);
         defer pins.deinit();
         defer statementPhase(origin, start_ns, "release", 0);
-        try requireRankedRanges(&pins, ranges);
         if (reachable) {
             var graph = RankedGraphReader{ .pins = &pins, .ranges = ranges };
             resolved = try distributed_reachable.resolvePinned(alloc, &graph, table, &req);
@@ -6599,14 +6625,13 @@ pub const ProvisionedTableReadSource = struct {
                     if (try rankedShardRequest(alloc, statementProjectionInput(req))) |shard| capture: {
                         statementPhase(self, start_ns, "acquire", 0);
                         defer statementPhase(self, start_ns, "released", 0);
-                        var ranked = routed.acquireStatement(true, alloc, table_name, &prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| switch (err) {
+                        var ranked = routed.acquireStatement(true, routing_session.tableRanges(prepared.table_id), alloc, table_name, &prepared, shard, req.minimum_shard_revisions, req.minimum_statement, consistency) catch |err| switch (err) {
                             error.UnsupportedQueryRequest => break :capture,
                             else => return err,
                         };
                         statementPhase(self, start_ns, "pinned", 0);
                         defer ranked.deinit();
                         defer statementPhase(self, start_ns, "release", 0);
-                        try requireRankedRanges(&ranked.pins, routing_session.tableRanges(prepared.table_id));
                         var output = req;
                         if (query_contract.fieldProjectionStorageEligible(req)) output.defer_stored_projection = true;
                         return try routed.finishRankedQuery(alloc, table_name, output, group_ids, &ranked, start_ns, delivery);
@@ -23660,6 +23685,30 @@ fn consumerTests() type {
             var pruner_req = dense_only;
             pruner_req.pruner = .{ .min_score_ratio = 0.5 };
             try std.testing.expect(profiledDenseQuery(pruner_req) == null);
+        }
+
+        test "distributed query rejects a stale physical range before evaluating any hits" {
+            const Entry = struct { proof: @import("search_cohort.zig").Proof };
+            const range = metadata_table_manager.RangeRecord{ .table_id = 7, .group_id = 11, .start_key = "", .end_key = "m" };
+            var readers = [_]Entry{.{ .proof = .{
+                .table_id = 7,
+                .group_id = 11,
+                .topology_epoch = 2,
+                .read_revision = 3,
+                .target_revision = 3,
+                .identity_generation = 1,
+                .range_digest = RoutedRankedPin.Native.rangeDigest("", ""),
+            } }};
+            const cohort = struct { readers: []Entry }{ .readers = &readers };
+            const check = ProvisionedTableReadSource.requireRankedRanges;
+            try std.testing.expectError(error.ReadUnavailable, check(&cohort, &.{&range}));
+            cohort.readers[0].proof.range_digest = RoutedRankedPin.Native.rangeDigest("", "m");
+            try check(&cohort, &.{&range});
+            cohort.readers[0].proof.range_digest = null;
+            try std.testing.expectError(error.CatalogGenerationChanged, check(&cohort, &.{&range}));
+            cohort.readers[0].proof.group_id = 12;
+            cohort.readers[0].proof.range_digest = RoutedRankedPin.Native.rangeDigest("", "m");
+            try std.testing.expectError(error.CatalogGenerationChanged, check(&cohort, &.{&range}));
         }
 
         test "distributed query reacquires authoritative routing for a newer split fence only" {
