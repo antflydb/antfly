@@ -62,6 +62,9 @@ pub const Policy = struct {
     temp_cache_mb: ?usize = null,
     max_temp_buffers: ?usize = null,
     stable_temp_reuse: bool = false,
+    /// A cached temporary may serve a request when it is at most twice the
+    /// request or within this many bytes of it. Null accepts any larger one.
+    temp_fit_slack_bytes: ?usize = null,
     trace: bool = false,
     trace_skip: usize = 0,
     trace_limit: usize = 4096,
@@ -82,6 +85,7 @@ pub const Policy = struct {
             .temp_cache_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB"),
             .max_temp_buffers = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MAX_BUFFERS"),
             .stable_temp_reuse = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_TEMP_STABLE_REUSE", false),
+            .temp_fit_slack_bytes = if (env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB")) |kb| std.math.mul(usize, kb, 1024) catch null else null,
             .trace = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_TEMP_TRACE", false),
             .trace_skip = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_TRACE_SKIP") orelse 0,
             .trace_limit = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_TRACE_LIMIT") orelse 4096,
@@ -110,6 +114,15 @@ pub const Policy = struct {
     pub fn cacheBytes(self: Policy, training: bool) usize {
         const mb = self.temp_cache_mb orelse if (training) @as(usize, 2048) else 1024;
         return std.math.mul(usize, mb, 1024 * 1024) catch 0;
+    }
+
+    /// Whether a cached temporary of `cached` bytes may serve `requested`.
+    /// A small request that takes a much larger buffer leaves the next large
+    /// request to allocate, which costs time in proportion to its size.
+    pub fn tempFits(self: Policy, cached: usize, requested: usize) bool {
+        if (cached < requested) return false;
+        const slack = self.temp_fit_slack_bytes orelse return true;
+        return cached - requested <= @max(requested, slack);
     }
 
     pub fn bufferLimit(self: Policy, training: bool) usize {
@@ -173,4 +186,15 @@ test "split attention partition preserves short context decline and bounded long
     try std.testing.expectEqual(@as(usize, 3), global.chunk_count);
     const long = SplitAttention.select(std.math.maxInt(usize), 32, false, false).?;
     try std.testing.expectEqual(@as(usize, 128), long.chunk_count);
+}
+
+test "CUDA temporary fit bounds the waste a small request may take" {
+    const any = Policy{};
+    try std.testing.expect(any.tempFits(11 << 20, 4608));
+    try std.testing.expect(!any.tempFits(4096, 4608));
+    const bounded = Policy{ .temp_fit_slack_bytes = 1 << 20 };
+    try std.testing.expect(bounded.tempFits(1 << 20, 4608));
+    try std.testing.expect(!bounded.tempFits(11 << 20, 4608));
+    try std.testing.expect(bounded.tempFits(40 << 20, 20 << 20));
+    try std.testing.expect(!bounded.tempFits(42 << 20, 11 << 20));
 }

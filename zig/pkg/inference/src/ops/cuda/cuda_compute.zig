@@ -16617,7 +16617,7 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
                     best_index = i;
                     break;
                 }
-            } else if (buffer.len >= len and buffer.len < best_len) {
+            } else if (buffer.len < best_len and self.runtime_policy.tempFits(buffer.len, len)) {
                 best_index = i;
                 best_len = buffer.len;
                 if (buffer.len == len) break;
