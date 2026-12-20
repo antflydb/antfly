@@ -23728,7 +23728,7 @@ pub const ApiHttpServer = struct {
             const router = self.cfg.session_router orelse fallback_router.router();
             var cohort_marker = attempt_marker;
             cohort_marker.tables = cohort_tables.items;
-            cohort_session = BackupCohortSession.admit(op_alloc, self.source, self.table_reads orelse return zig017_failure: {
+            cohort_session = BackupCohortSession.admit(op_alloc, backup_io, self.source, self.table_reads orelse return zig017_failure: {
                 zig017_return_error = error.MetadataCapabilityUnavailable;
                 break :zig017_failure error.MetadataCapabilityUnavailable;
             }, self.table_writes orelse return zig017_failure: {

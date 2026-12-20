@@ -41,6 +41,34 @@ pub fn idForAttempt(attempt: []const u8) u64 {
 
 pub const PolicyPins = std.AutoHashMapUnmanaged(u64, cohort.TableProof.Policy);
 
+// Cold owners may serve documents before the native topology reader is
+// ready. Retry only this read, before constructing or publishing the job.
+// Keep a finite bound even for callers without a request deadline.
+fn admissionIdentity(alloc: std.mem.Allocator, io: std.Io, read: reads.TableReadSource, request: operation.RequestContext, table: []const u8, key: []const u8) !reads.LookupResponse {
+    var delay_ms: u32 = 25;
+    const attempts = 16;
+    for (0..attempts) |attempt| {
+        try request.ensureActive();
+        const result = read.lookup(alloc, table, key, .{
+            .relational_topology_json = "{\"mode\":\"identity\"}",
+            .execution_deadline_ns = request.deadline_ns,
+            .execution_io = request.deadline_io,
+            .cancellation = request.cancellation,
+        }, .read_index) catch |err| switch (err) {
+            error.StorageReadTemporarilyUnavailable, error.CatalogRoutingSnapshotTimeout, error.GroupLeaderUnavailable, error.NotLeader => {
+                if (attempt + 1 == attempts) return err;
+                const remaining = try request.remainingTimeoutMs();
+                try io.sleep(.fromMilliseconds(@min(delay_ms, remaining orelse delay_ms)), .awake);
+                delay_ms = @min(250, delay_ms * 2);
+                continue;
+            },
+            else => return err,
+        };
+        return result orelse error.TableNotFound;
+    }
+    unreachable;
+}
+
 pub fn Session(comptime Source: type) type {
     return struct {
         const Self = @This();
@@ -77,7 +105,7 @@ pub fn Session(comptime Source: type) type {
             unreachable;
         }
 
-        pub fn admit(alloc: std.mem.Allocator, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, router: router_api.HostedGroupRouter, catalog: catalog_api.CatalogSource, snapshot: *const metadata_api.AdminSnapshot, marker: anytype, policies: *const PolicyPins, location: []const u8, connection: []const u8) !Self {
+        pub fn admit(alloc: std.mem.Allocator, io: std.Io, source: Source, read: reads.TableReadSource, write: writes.TableWriteSource, request: operation.RequestContext, router: router_api.HostedGroupRouter, catalog: catalog_api.CatalogSource, snapshot: *const metadata_api.AdminSnapshot, marker: anytype, policies: *const PolicyPins, location: []const u8, connection: []const u8) !Self {
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -101,8 +129,7 @@ pub fn Session(comptime Source: type) type {
                 for (snapshot.ranges) |range| if (range.table_id == table.table_id) try ranges.append(a, range);
                 metadata.sortKeyspaceRanges(metadata.RangeRecord, ranges.items);
                 for (ranges.items) |range| {
-                    try request.ensureActive();
-                    var response = (try read.topologyStatus(alloc, table.name, range.start_key, "{\"mode\":\"identity\"}")) orelse return error.TableNotFound;
+                    var response = try admissionIdentity(alloc, io, read, request, table.name, range.start_key);
                     defer response.deinit(alloc);
                     const Identity = @import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity;
                     const native = try std.json.parseFromSlice(Identity, a, response.json, .{ .allocate = .alloc_always });
@@ -402,6 +429,7 @@ test "backup cohort admission waits for producer drain without advancing or repl
     const A = std.mem.Allocator;
     const Fake = struct {
         failure: ?anyerror = error.IntegrityTopologyBusy,
+        identity_reads: usize = 0,
         actions: usize = 0,
         checkpoints: usize = 0,
         recovered: ?cohort.Job = null,
@@ -416,9 +444,15 @@ test "backup cohort admission waits for producer drain without advancing or repl
             if (self.failure) |err| return err;
             return {};
         }
-        fn lookup(_: *anyopaque, _: A, _: []const u8, _: []const u8, opts: @import("antfly_local_sources").storage_db_types.LookupOptions, consistency: @import("../raft/read_gate.zig").ReadConsistency) !?reads.LookupResponse {
+        fn lookup(ptr: *anyopaque, _: A, _: []const u8, _: []const u8, opts: @import("antfly_local_sources").storage_db_types.LookupOptions, consistency: @import("../raft/read_gate.zig").ReadConsistency) !?reads.LookupResponse {
             try std.testing.expectEqual(.read_index, consistency);
             try std.testing.expect(opts.relational_topology_json.len != 0);
+            if (std.mem.eql(u8, opts.relational_topology_json, "{\"mode\":\"identity\"}")) {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                self.identity_reads += 1;
+                if (self.identity_reads == 2) return null;
+                if (self.identity_reads > 2) return error.CatalogChanged;
+            }
             return error.StorageReadTemporarilyUnavailable;
         }
         fn compareAndSetBackupCohort(self: *@This(), _: A, req: anytype, _: operation.RequestContext) !void {
@@ -449,6 +483,13 @@ test "backup cohort admission waits for producer drain without advancing or repl
     read_vtable.privacy_policy_version = null;
     var session: Session(*Fake) = .{ .alloc = a, .source = &fake, .read = .{ .ptr = &fake, .vtable = &read_vtable }, .write = .{ .ptr = &fake, .vtable = &write_vtable }, .request = .{}, .parsed = try std.json.parseFromSlice(cohort.Job, a, json, .{}), .seal_capacity = &.{}, .plan_digest = try job.planDigest(a) };
     defer session.deinit();
+    try std.testing.expectError(error.TableNotFound, admissionIdentity(a, std.testing.io, session.read, .{}, "docs", ""));
+    try std.testing.expectEqual(@as(usize, 2), fake.identity_reads);
+    try std.testing.expectError(error.CatalogChanged, admissionIdentity(a, std.testing.io, session.read, .{}, "docs", ""));
+    try std.testing.expectError(error.DeadlineExceeded, admissionIdentity(a, std.testing.io, session.read, .{ .deadline_ns = 0 }, "docs", ""));
+    try std.testing.expectEqual(@as(usize, 3), fake.identity_reads);
+    try std.testing.expectEqual(@as(usize, 0), fake.actions);
+    try std.testing.expectEqual(@as(usize, 0), fake.checkpoints);
     try std.testing.expectEqual(.retry_freeze, try session.prepareSlice());
     try std.testing.expectEqual(@as(u64, 1), session.parsed.value.revision);
     try std.testing.expectEqual(.freezing, session.parsed.value.state.phase);
