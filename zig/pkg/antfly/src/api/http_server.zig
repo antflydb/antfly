@@ -18559,6 +18559,7 @@ pub const ApiHttpServer = struct {
             => return err,
             else => {
                 if (normalizeQueryOperationalError(err)) |normalized| return normalized;
+                if (distributed_join.normalizeJoinPolicyError(err)) |policy| return policy;
                 std.log.err("foreign public table query execution failed table={s} err={}", .{ table_name, err });
                 return error.InternalFailure;
             },
@@ -28695,7 +28696,10 @@ pub const ApiHttpServer = struct {
             error.LibpqUnavailable => try contextualForeignSourceFailureResponse(self.alloc, table_name, .driver),
             error.ObjectTableJoinUnsupported => try contextual_operations.textAlloc(self.alloc, 400, "object table joins are not supported"),
             error.Forbidden => try contextual_operations.jsonErrorAlloc(self.alloc, 403, "forbidden"),
-            error.RowPolicyCatalogChanged => try contextual_operations.jsonErrorAlloc(self.alloc, 409, "row policy publication changed"),
+            error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => try contextual_operations.jsonErrorAlloc(self.alloc, 403, "row policy authentication required"),
+            error.RowPolicyCatalogChanged, error.RowPolicyReadersActive => try contextual_operations.jsonErrorAlloc(self.alloc, 409, "row policy publication changed"),
+            error.RowPolicyUnsupported, error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => try contextual_operations.jsonErrorAlloc(self.alloc, 409, "row policy does not support this query"),
+            error.RowPolicyAuthorityUnavailable => try contextual_operations.jsonErrorAlloc(self.alloc, 503, "row policy authority unavailable"),
             error.RetainedQuerySnapshotUnavailable => contextual_operations.jsonWithStatus(409, try self.alloc.dupe(u8, public_table_http.retained_snapshot_unavailable_body), false),
             error.ReadReceiptGenerationMismatch => contextual_operations.jsonWithStatus(409, try self.alloc.dupe(u8, public_table_http.read_receipt_generation_mismatch_body), false),
             error.PreparedGenerationChanged, error.CatalogGenerationChanged, error.TableGenerationChanged, error.LakeSourceOwnerRequired => try contextualQueryTemporarilyUnavailableResponse(self.alloc, .storage_read_temporarily_unavailable),
@@ -43270,6 +43274,18 @@ test "native join binds the retained right reader to its database and denies del
     var fixture = Fixture{};
     var server = ApiHttpServer.init(a, .{ .trusted_principal_secret = secret, .trusted_principal_issuer = "test" }, .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } }, null, null);
     defer server.deinit();
+    inline for (.{
+        .{ error.RowPolicyDenied, 403, "row policy authentication required" },
+        .{ error.RowPolicyCatalogChanged, 409, "row policy publication changed" },
+        .{ error.RowPolicyUnsupported, 409, "row policy does not support this query" },
+        .{ error.RowPolicyAuthorityUnavailable, 503, "row policy authority unavailable" },
+    }) |case| {
+        const policy_error = distributed_join.normalizeJoinPolicyError(case[0]).?;
+        var response = try server.publicQueryOperationErrorResponse("docs", "{}", policy_error);
+        defer response.deinit(a);
+        try std.testing.expectEqual(@as(u16, case[1]), response.status);
+        try std.testing.expect(std.mem.indexOf(u8, response.body, case[2]) != null);
+    }
     var auth = try initTestAuthManager(a);
     try bindTestAuthManager(a, &auth);
     defer auth.manager.deinit();

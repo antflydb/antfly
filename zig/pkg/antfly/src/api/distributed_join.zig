@@ -95,6 +95,17 @@ test "distributed join ownership and transport failures remain retryable and fai
     try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedJoinOperationalError(error.ResourceBudgetExceeded));
     try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedJoinOperationalError(error.FinalizerAcknowledgementUnavailable));
     try std.testing.expectEqual(error.InternalFailure, normalizeDistributedJoinOperationalError(error.InternalFailure));
+    inline for (.{
+        .{ error.Forbidden, error.RowPolicyAuthenticationRequired },
+        .{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired },
+        .{ error.RowPolicyReadersActive, error.RowPolicyCatalogChanged },
+        .{ error.RowPolicyTopologyUnsupported, error.RowPolicyUnsupported },
+        .{ error.RowPolicyAuthorityUnavailable, error.RowPolicyAuthorityUnavailable },
+    }) |case| {
+        try std.testing.expect(normalizeJoinPolicyError(case[0]).? == case[1]);
+        try std.testing.expect(normalizeDistributedJoinBindingError(case[0]) == case[1]);
+    }
+    try std.testing.expect(normalizeJoinPolicyError(error.UnknownGroup) == null);
 }
 
 /// Production-neutral observation points for durable distributed-join work.
@@ -1829,6 +1840,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
         error.Timeout => return error.Timeout,
         error.Cancelled => return error.Cancelled,
         else => {
+            if (normalizeJoinPolicyError(err)) |policy| return policy;
             const normalized = normalizeDistributedJoinOperationalError(err);
             if (native != null) std.log.warn("join statement primary failed err={s}", .{@errorName(err)});
             if (normalized == error.DistributedQueryUnavailable)
@@ -1894,6 +1906,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             error.Timeout => return error.Timeout,
             error.Cancelled => return error.Cancelled,
             else => {
+                if (normalizeJoinPolicyError(err)) |policy| return policy;
                 const normalized = normalizeDistributedJoinOperationalError(err);
                 if (normalized == error.DistributedQueryUnavailable)
                     return error.DistributedQueryUnavailable;
@@ -1931,6 +1944,7 @@ pub fn executeSupportedJoinedPublicTableQueryRequest(
             error.Timeout => return error.Timeout,
             error.Cancelled => return error.Cancelled,
             else => {
+                if (normalizeJoinPolicyError(err)) |policy| return policy;
                 const normalized = normalizeDistributedJoinOperationalError(err);
                 if (normalized == error.DistributedQueryUnavailable) return error.DistributedQueryUnavailable;
                 std.log.err("distributed join right query failed table={s} right_table={s} err={}", .{ table_name, join.right_table, err });
@@ -2579,12 +2593,21 @@ const DistributedJoinPartitionDispatch = struct {
     retry_delta: usize = 0,
 };
 
-fn normalizeDistributedJoinBindingError(err: anyerror) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled }) {
+// Both inputs can return an owner-side policy rejection. Preserve the table
+// query contract before classifying transport failures or retrying admission.
+pub fn normalizeJoinPolicyError(err: anyerror) ?public_table_http.TableApi.ExecuteQueryError {
     return switch (err) {
         error.Forbidden, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => error.RowPolicyAuthenticationRequired,
-        error.RowPolicyCatalogChanged => error.RowPolicyCatalogChanged,
-        error.RowPolicyUnsupported => error.RowPolicyUnsupported,
+        error.RowPolicyCatalogChanged, error.RowPolicyReadersActive => error.RowPolicyCatalogChanged,
+        error.RowPolicyUnsupported, error.RowPolicyMutationUnsupported, error.RowPolicyTopologyUnsupported => error.RowPolicyUnsupported,
         error.RowPolicyAuthorityUnavailable => error.RowPolicyAuthorityUnavailable,
+        else => null,
+    };
+}
+
+fn normalizeDistributedJoinBindingError(err: anyerror) (public_table_http.TableApi.ExecuteQueryError || error{ OutOfMemory, DocIdentityNamespaceMismatch, Timeout, Cancelled }) {
+    if (normalizeJoinPolicyError(err)) |policy| return policy;
+    return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Timeout, error.CatalogRoutingSnapshotTimeout, error.DeadlineExceeded => error.Timeout,
         error.Canceled, error.Cancelled => error.Cancelled,
