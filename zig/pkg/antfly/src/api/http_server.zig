@@ -32624,7 +32624,7 @@ pub const ApiHttpServer = struct {
             return try restoreJobStartErrorResponse(self.alloc, err)) |existing|
         {
             defer self.alloc.free(existing);
-            return self.restoreJobResponse(202, existing);
+            return self.replayNativeRestoreAdmission(existing);
         }
         if (self.cfg.deployment_mode.isStandalone() or self.hotStandbyMutationPolicy().failover_safe_mutations_only or
             (self.cfg.native_restore_keyring_file == null and self.cfg.native_backup_catalog_keyring_file == null) or
@@ -32693,7 +32693,7 @@ pub const ApiHttpServer = struct {
                     return try restoreJobStartErrorResponse(self.alloc, lookup_err)) |existing|
                 {
                     defer self.alloc.free(existing);
-                    return self.restoreJobResponse(202, existing);
+                    return self.replayNativeRestoreAdmission(existing);
                 }
             }
             return try restoreJobStartErrorResponse(self.alloc, err);
@@ -33176,6 +33176,15 @@ pub const ApiHttpServer = struct {
             .network_io = self.sharedApiNetworkIo(),
             .filesystem_io = self.sharedApiFilesystemIo(),
         });
+    }
+
+    fn replayNativeRestoreAdmission(self: *ApiHttpServer, existing: []const u8) !contextual_operations.OwnedResponse {
+        // Publication and filesystem cleanup cannot commit atomically. The
+        // durable admission already matched principal, request and policy.
+        // Retry cleanup only for its own terminal, fenced generation. This
+        // must remain best effort even if the repository has gone offline.
+        self.releaseTerminalNativeRestoreRetention(existing);
+        return self.restoreJobResponse(202, existing);
     }
 
     fn releaseTerminalNativeRestoreRetention(self: *ApiHttpServer, durable_record: []const u8) void {

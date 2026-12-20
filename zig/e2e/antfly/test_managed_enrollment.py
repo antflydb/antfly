@@ -2212,13 +2212,59 @@ def _check_sdk_restore_replay(cluster, name, request, completed):
     # SDKs send Basic auth separately. Fetch rejects URLs with userinfo.
     endpoint = urlsplit(cluster.metadata_public_urls[leader - 1])
     base_url = endpoint._replace(netloc=endpoint.netloc.rsplit("@", 1)[-1]).geturl()
+    env = os.environ.copy()
+    for var in ("ANTFLY_TOKEN", "ANTFLY_TLS_CA_FILE"):
+        env.pop(var, None)
+    env.update(
+        ANTFLY_URL=base_url.removesuffix("/db/v1"),
+        ANTFLY_USERNAME="admin",
+        ANTFLY_PASSWORD=AUTH_BOOTSTRAP_PASSWORD,
+    )
+    key = "encrypted-document-restore"
+    result = subprocess.run(
+        [
+            cluster.binary,
+            "--no-agent",
+            "--output",
+            "json",
+            "restore",
+            "--table",
+            name,
+            "--backup-id",
+            request["backup_id"],
+            "--connection",
+            request["connection"],
+            "--location",
+            request["location"],
+            "--destination-primary-key-policy-id",
+            request["destination_primary_key_policy_id"],
+            "--idempotency-key",
+            key,
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+
+    def check_job(client, output):
+        replay = json.loads(output)
+        for field in ("job_id", "phase", "destination_primary_key_policy_id"):
+            assert replay[field] == completed[field], (client, field, replay[field])
+
+    check_job("Zig CLI", result.stdout)
+    if os.environ.get("ANTFLY_RESTORE_SDK_REPLAY") != "1":
+        return
     payload = json.dumps(
         {
             "url": base_url,
             "password": AUTH_BOOTSTRAP_PASSWORD,
+            "authorization": "Basic "
+            + base64.b64encode(f"admin:{AUTH_BOOTSTRAP_PASSWORD}".encode()).decode(),
             "table": name,
             "request": request,
-            "key": "encrypted-document-restore",
+            "key": key,
         }
     )
     python = """
@@ -2240,6 +2286,7 @@ console.log(JSON.stringify(await client.tables.restore(p.table,p.request,{idempo
         ("go/pkg/sdk", ["go", "run", "./testdata/restore-replay"]),
         ("py/packages/sdk", [".venv/bin/python", "-c", python]),
         ("ts/packages/sdk", ["node", "--input-type=module", "-e", typescript]),
+        ("rs", ["target/debug/examples/restore_replay"]),
     ):
         result = subprocess.run(
             command,
@@ -2250,9 +2297,7 @@ console.log(JSON.stringify(await client.tables.restore(p.table,p.request,{idempo
             check=True,
             timeout=120,
         )
-        replay = json.loads(result.stdout)
-        for field in ("job_id", "phase", "destination_primary_key_policy_id"):
-            assert replay[field] == completed[field], (cwd, field, replay[field])
+        check_job(cwd, result.stdout)
 
 
 @pytest.mark.parametrize(
@@ -2928,7 +2973,8 @@ def test_native_encrypted_document_lifecycle(
         accepted_job = wait_until(admit_public_restore, timeout_s=65)
         assert accepted_job is not None, cluster.debug_logs()
         (lease_path,) = (repository / "leases").glob("restore-*")
-        assert json.loads(lease_path.read_bytes())["manifest_sha256"] == source_digest
+        original_lease = lease_path.read_bytes()
+        assert json.loads(original_lease)["manifest_sha256"] == source_digest
         displaced_ref = repository / "stored-metadata-ref"
 
         def request_restore_job(job_id, *, cancel=False):
@@ -3036,6 +3082,13 @@ def test_native_encrypted_document_lifecycle(
             assert retried_job["job_id"] == accepted_job["job_id"]
             assert retried_job["phase"] == "succeeded"
             assert retried_job["destination_primary_key_policy_id"] == public_policy
+            assert wait_until(lambda: not lease_path.exists(), timeout_s=15), (
+                cluster.debug_logs()
+            )
+            # Model repository recovery to the point just before the completed
+            # job released its lease. The immutable generation is still present.
+            with lease_path.open("xb") as lease:
+                lease.write(original_lease)
             # Resolve the conflict from the durable admission while the source
             # ref is still absent. A different policy must never reuse this job.
             conflict = wait_until(
@@ -3049,10 +3102,13 @@ def test_native_encrypted_document_lifecycle(
                 timeout_s=20,
             )
             assert "idempotency key reused" in json.dumps(conflict), conflict
-            if os.environ.get("ANTFLY_RESTORE_SDK_REPLAY") == "1":
-                _check_sdk_restore_replay(
-                    cluster, public_restore_name, public_request, completed_job
-                )
+            assert lease_path.read_bytes() == original_lease
+            _check_sdk_restore_replay(
+                cluster, public_restore_name, public_request, completed_job
+            )
+            assert not lease_path.exists(), (
+                "terminal replay left its fenced lease behind"
+            )
         finally:
             displaced_ref.rename(backup_ref)
 

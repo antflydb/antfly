@@ -2823,12 +2823,14 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
   e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle
 ```
 
-To check SDK restore admission, build the TypeScript SDK and install the
-Python SDK in its project environment. With the same OpenSSL settings and
-Go and Node on PATH, run the signed case from `zig/`:
+The native lifecycle test exercises the Zig CLI on every run. To include the
+other SDKs, build the TypeScript package and Rust replay example, then install
+the Python SDK in its project environment. With the same OpenSSL settings and
+Go and Node on PATH, run the signed case from `zig/`.
 
 ```sh
 (cd ../ts && node scripts/run-pinned-toolchain.mjs pnpm --filter @antfly/sdk build)
+(cd ../rs && cargo build --locked -j1 -p antfly-sdk --example restore_replay)
 uv sync --project ../py/packages/sdk
 ANTFLY_RESTORE_SDK_REPLAY=1 ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
   uv run --project e2e/antfly --extra lake pytest -q -rs \
@@ -2836,10 +2838,14 @@ ANTFLY_RESTORE_SDK_REPLAY=1 ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
 ```
 
 Require a pass without skips. With the mutable repository reference removed,
-the Go, Python and TypeScript clients must all recover the same completed
-job and destination policy using the original idempotency key. The same key
-with a different policy must return HTTP 409. This exercises the local SDK
-builds against the native server. Released packages need separate qualification.
+the Zig CLI and Go, Python, TypeScript and Rust clients must all recover
+the same completed job and destination policy using the original idempotency
+key. Reintroducing the original lease simulates a repository that missed the
+worker's final release. The same key with a different policy must return HTTP
+409 and leave that lease intact. The matching replay must release it.
+The signed cold-worker case passed in 106.53 seconds with the stripped macOS
+arm64 Debug CLI `b517a76adc92adde` and all four SDKs. This exercises local
+builds. Released packages need separate qualification.
 
 The stripped macOS arm64 Debug CLI `1e69d79bbc33` passed both coordinator
 cases with [single-generation staging](../docs/reference/backup-preflight.md#stage-a-signed-native-restore)
@@ -12242,8 +12248,10 @@ to recover the original job even if the backup ref moves.
 Filesystem repository restores acquire a fenced lease on the selected
 generation before admission and record its owner with the job. An attempt
 renews that exact lease before accessing the archive. Successful and terminal
-failed attempts release it, as does cancellation of a queued job. A lost
-admission or completion response can leave a lease until expiry. A lease
+failed attempts release it, as does cancellation of a queued job. An exact
+replay of a terminal native restore retries release of its own fenced lease
+using the stored digest, even if the source ref has moved. An offline repository
+or lost admission response can still leave a lease until expiry. A lease
 covers at least 24 hours from admission or renewal, or the configured attempt
 timeout plus an hour if that is longer. A deployment that may queue restores
 longer must retain those generations separately. Remote repository restores

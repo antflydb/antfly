@@ -101,6 +101,42 @@ pub enum MutationOutcome<T> {
     Committed(types::CommittedMutationOutcome),
 }
 
+fn validate_restore_policy(body: &types::RestoreRequest) -> Result<(), Error<types::Error>> {
+    if let Some(policy) = body.destination_primary_key_policy_id.as_deref()
+        && (policy.len() != 32
+            || policy.bytes().all(|c| c == b'0')
+            || !policy
+                .bytes()
+                .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+    {
+        return Err(Error::InvalidRequest(
+            "invalid destination key policy".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn decode_table_restore(
+    response: reqwest::Response,
+    request: &types::RestoreRequest,
+) -> Result<ResponseValue<types::RestoreJob>, Error<types::Error>> {
+    let job = ResponseValue::<types::RestoreJob>::from_response(response).await?;
+    if job.backup_id != *request.backup_id
+        || !matches!(job.scope, types::RestoreJobScope::Table)
+        || request
+            .destination_primary_key_policy_id
+            .as_deref()
+            .is_some_and(|requested| {
+                job.destination_primary_key_policy_id.as_deref() != Some(requested)
+            })
+    {
+        return Err(Error::Custom(
+            "restore admission does not match the requested backup or destination policy. Reconcile the original restore before retrying".into(),
+        ));
+    }
+    Ok(job)
+}
+
 async fn decode_mutation_response<T: serde::de::DeserializeOwned + std::fmt::Debug>(
     response: reqwest::Response,
     empty: Option<T>,
@@ -122,6 +158,47 @@ async fn decode_mutation_response<T: serde::de::DeserializeOwned + std::fmt::Deb
                 .map(MutationOutcome::Completed)
         }
         _ => Err(Error::UnexpectedResponse(response)),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn encrypted_restore_requires_the_admitted_policy_and_source() {
+    let policy = "a".repeat(32);
+    let mut body = serde_json::json!({
+        "backup_id": "daily", "connection": "reader", "location": "gs://bucket/backups",
+        "destination_primary_key_policy_id": policy,
+    });
+    let request: types::RestoreRequest = serde_json::from_value(body.clone()).unwrap();
+    validate_restore_policy(&request).unwrap();
+    body["destination_primary_key_policy_id"] = "0".repeat(32).into();
+    assert!(validate_restore_policy(&serde_json::from_value(body).unwrap()).is_err());
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for (source, pinned, valid) in [
+        ("daily", Some(policy.as_str()), true),
+        ("other", Some(policy.as_str()), false),
+        ("daily", Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"), false),
+        ("daily", None, false),
+    ] {
+        let job = serde_json::json!({
+            "job_id":"123", "attempt_id":1, "backup_id":source, "scope":"table",
+            "phase":"running", "cancel_requested":false, "completed_table_count":0,
+            "durability_pending_table_count":0, "published_table_count":0,
+            "created_at_ms":1, "updated_at_ms":2, "destination_primary_key_policy_id":pinned,
+        });
+        let response = http::Response::builder()
+            .status(202)
+            .body(reqwest::Body::from(job.to_string()))
+            .unwrap();
+        let result = runtime.block_on(decode_table_restore(response.into(), &request));
+        if valid {
+            assert_eq!(result.unwrap().job_id.as_str(), "123");
+        } else {
+            assert!(matches!(result, Err(Error::Custom(_))));
+        }
     }
 }
 
