@@ -1712,8 +1712,9 @@ What changed to get here:
   decodes at 79.1 to 80.1 tokens per second against 78.9 to 79.8 for the
   executor; E2B at 139.4 and 139.1 against 146.5 and 148.1. Each E2B step
   records about a thousand plan nodes and Metal does not relaunch frames,
-  so the executor keeps Gemma for now (`ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`
-  sends it to the pipeline).
+  so the executor keeps Gemma for now. `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=0`
+  alone does not send the CLI to the pipeline: the automatic prepared
+  runtime still takes Gemma 4.
 - **Resident models.** Qwen4's single-token decode runs through a plan
   (`ANTFLY_QWEN4_PLANNED_DECODE=1`, GGUF weights on the F16 cache): the
   request registers its step with `CudaCompute` and the plan calls its 42
