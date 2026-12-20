@@ -560,7 +560,13 @@ pub fn Graph(comptime Gpu: type) type {
             const r = d.r;
             if (d.model.* == .modelopt) {
                 try d.kernel(.ple_lookup_e4m3, 16, r, 128, &.{ d.model.modelopt.ple_table, d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple), d.model.modelopt.ple_scale });
-            } else try d.kernel(.ple_lookup, 16, r, 128, &.{ try d.weight(null, "per_layer_token_embd.weight"), d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple) });
+            } else {
+                // The lookup kernel reads 22-byte Q5_0 blocks. A release that
+                // stores the table in another format takes the ops path.
+                const table = try d.mat(null, "per_layer_token_embd.weight");
+                if (table.kind != .Q5_0) return error.UnsupportedMatrix;
+                try d.kernel(.ple_lookup, 16, r, 128, &.{ table.p, d.tokens, d.pos, d.model.pleConfig(), d.buf(.ple) });
+            }
             try d.projectGroup(l, d.buf(.ple), 2048, &.{ .{ "ple_key.weight", .key }, .{ "ple_value.weight", .value } });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.key), try d.weight(l, "ple_norm_key.weight"), d.buf(.key), 2048, 4, 0 });
             try d.kernel(.rownorm, 4, r, 256, &.{ d.buf(.res), try d.weight(l, "ple_norm_query.weight"), d.buf(.query), 2048, 4, 0 });
