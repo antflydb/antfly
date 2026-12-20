@@ -2020,14 +2020,6 @@ pub fn coherentLinearizableAdminSnapshot(
     return error.MetadataLinearizableReadTimeout;
 }
 
-fn linearizableMetadataReadDeadline(request: api_operation.RequestContext) !u64 {
-    // The Raft progress loop sleeps on native time. Keep the caller clock
-    // for request checkpoints and translate the cap for the native loop.
-    const native = try request.platformDeadline();
-    const local_deadline = platform_time.monotonicNs() +| linearizable_metadata_read_timeout_ns;
-    return @min(local_deadline, native.deadline_ns orelse local_deadline);
-}
-
 /// Return a compact catalog projection captured after a linearizable read
 /// barrier. This is used to confirm negative routing results without paying
 /// the cost of an administrative snapshot.
@@ -5768,6 +5760,7 @@ fn applyTransitionMetrics(
 // as data groups so a delayed follower reply cannot satisfy a new request.
 const LinearizableMetadataReadTracker = struct {
     metadata_group_id: u64,
+    io: std.Io,
     barriers: AppliedReadTracker,
     downstream: ?raft_state_machine.ReadStateObserver = null,
 
@@ -5775,8 +5768,21 @@ const LinearizableMetadataReadTracker = struct {
         var incarnation: u128 = undefined;
         try io.randomSecure(std.mem.asBytes(&incarnation));
         const tracker = try alloc.create(@This());
-        tracker.* = .{ .metadata_group_id = metadata_group_id, .barriers = .init(alloc, incarnation), .downstream = downstream };
+        tracker.* = .{ .io = io, .metadata_group_id = metadata_group_id, .barriers = .init(alloc, incarnation), .downstream = downstream };
         return tracker;
+    }
+
+    fn nowNs(self: *@This()) u64 {
+        return @intCast(@max(0, std.Io.Clock.now(.awake, self.io).nanoseconds));
+    }
+
+    fn deadline(self: *@This(), request: api_operation.RequestContext) !u64 {
+        // Yield on the same clock as the Raft transport. A blocking native
+        // sleep can prevent a cooperative owner from delivering the proof.
+        const start = self.nowNs();
+        const native = try request.platformDeadline();
+        const budget = if (native.deadline_ns) |end| end -| platform_time.monotonicNs() else linearizable_metadata_read_timeout_ns;
+        return start +| @min(budget, linearizable_metadata_read_timeout_ns);
     }
 
     pub fn deinit(self: *@This()) void {
@@ -7776,19 +7782,20 @@ pub const MetadataService = struct {
         self: *MetadataService,
         request: api_operation.RequestContext,
     ) !void {
-        const deadline_ns = try linearizableMetadataReadDeadline(request);
+        const tracker = self.linearizable_read_tracker;
+        const deadline_ns = try tracker.deadline(request);
         var request_ctx_buf: [96]u8 = undefined;
-        const barriers = &self.linearizable_read_tracker.barriers;
+        const barriers = &tracker.barriers;
         const registration = try barriers.register(self.metadata_group_id, &request_ctx_buf);
         defer barriers.cancel(registration.token);
         const request_ctx = registration.request_ctx;
 
         var retry_ns: u64 = linearizable_metadata_read_retry_ns;
         var next_request_ns: u64 = 0;
-        while (platform_time.monotonicNs() < deadline_ns) {
+        while (tracker.nowNs() < deadline_ns) {
             try request.ensureActive();
             if (barriers.takeCompletedIndex(registration.token) != null) return;
-            const now_ns = platform_time.monotonicNs();
+            const now_ns = tracker.nowNs();
             if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
                 self.lockRuntime();
                 {
@@ -7808,7 +7815,7 @@ pub const MetadataService = struct {
             }
             if (barriers.takeCompletedIndex(registration.token) != null) return;
             try request.ensureActive();
-            platform_clock.Clock.real().sleepMs(1);
+            try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
         try request.ensureActive();
         return error.MetadataLinearizableReadTimeout;
@@ -13913,9 +13920,10 @@ pub const MetadataHttpService = struct {
         request: api_operation.RequestContext,
         passive: bool,
     ) !u64 {
-        const deadline_ns = try linearizableMetadataReadDeadline(request);
+        const tracker = self.linearizable_read_tracker;
+        const deadline_ns = try tracker.deadline(request);
         var request_ctx_buf: [96]u8 = undefined;
-        const barriers = &self.linearizable_read_tracker.barriers;
+        const barriers = &tracker.barriers;
         const registration = try barriers.register(self.metadata_group_id, &request_ctx_buf);
         defer barriers.cancel(registration.token);
         const request_ctx = registration.request_ctx;
@@ -13927,10 +13935,10 @@ pub const MetadataHttpService = struct {
         var raft_rounds: usize = 0;
         var slowest_round: raft_engine.runtime.multi_raft.HostRound = .{};
         var latest_raft_diagnostics_snapshot: MetadataRaftDiagnosticsSnapshot = .{};
-        while (platform_time.monotonicNs() < deadline_ns) {
+        while (tracker.nowNs() < deadline_ns) {
             try request.ensureActive();
             if (barriers.takeCompletedIndex(registration.token)) |index| return index;
-            const now_ns = platform_time.monotonicNs();
+            const now_ns = tracker.nowNs();
             if (now_ns >= next_request_ns and barriers.needsReadIndex(registration.token)) {
                 try self.lockRuntimeForRequest(request);
                 {
@@ -13973,7 +13981,7 @@ pub const MetadataHttpService = struct {
             }
             if (barriers.takeCompletedIndex(registration.token)) |index| return index;
             try request.ensureActive();
-            platform_clock.Clock.real().sleepMs(1);
+            try tracker.io.sleep(.fromMilliseconds(1), .awake);
         }
         if (barriers.takeCompletedIndex(registration.token)) |index| return index;
         try request.ensureActive();
@@ -24873,9 +24881,9 @@ test "metadata service committed metadata changes request lifecycle reconcile ho
 
 test "metadata service linearizable metadata read tracker completes only matching request across restart" {
     const alloc = std.testing.allocator;
-    var before: LinearizableMetadataReadTracker = .{ .metadata_group_id = 42, .barriers = .init(alloc, 1) };
+    var before: LinearizableMetadataReadTracker = .{ .io = std.testing.io, .metadata_group_id = 42, .barriers = .init(alloc, 1) };
     defer before.deinit();
-    var after: LinearizableMetadataReadTracker = .{ .metadata_group_id = 42, .barriers = .init(alloc, 2) };
+    var after: LinearizableMetadataReadTracker = .{ .io = std.testing.io, .metadata_group_id = 42, .barriers = .init(alloc, 2) };
     defer after.deinit();
     var old_buf: [96]u8 = undefined;
     var first_buf: [96]u8 = undefined;
