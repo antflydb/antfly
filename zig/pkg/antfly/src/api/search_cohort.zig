@@ -683,6 +683,9 @@ pub fn Participant(comptime Pin: type) type {
         end_key: ?[]const u8 = null,
         ctx: *anyopaque,
         admit: *const fn (*anyopaque) anyerror!void,
+        // Only local owners that check routing on capture and prove the
+        // frozen prefix again at validation can retry without re-admission.
+        recapturable: bool = false,
         capture: *const fn (*anyopaque, std.mem.Allocator) anyerror!?Fence,
         pin: *const fn (*anyopaque, std.mem.Allocator, Fence) anyerror!Reader(Pin),
     };
@@ -941,10 +944,13 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
     defer alloc.free(spans);
     const cursors = try alloc.alloc(usize, readers.len);
     defer alloc.free(cursors);
-    for (readers, 0..) |entry, i| {
+    var present: usize = 0;
+    for (readers) |entry| {
         try opts.check();
         const proof = entry.proof;
-        const window = proof.visibility_window orelse return error.CatalogGenerationChanged;
+        const window = proof.visibility_window orelse continue;
+        const i = present;
+        present += 1;
         const domain = proof.sequence_domain orelse return error.CatalogGenerationChanged;
         // An empty history still contributes its lineage and close proof.
         // Validate later owners even if this component rules out a cut.
@@ -961,7 +967,17 @@ fn commonInstant(alloc: std.mem.Allocator, readers: anytype, opts: Options) !?vi
             .history = if (usable) spans[i..][0..1] else &.{},
         };
     }
-    return visibility_clock.select(components, visibility_clock.Time.tick(0), cursors) catch return error.CatalogGenerationChanged;
+    // Validate every supplied component even during installation. A bad
+    // lineage or close proof takes precedence over transient unavailability.
+    const selected = visibility_clock.select(components[0..present], visibility_clock.Time.tick(0), cursors[0..present]) catch return error.CatalogGenerationChanged;
+    if (present != readers.len) {
+        // A legacy route may overlap the initial installation. Never serve
+        // a subset or fall back to a physical witness. Once the catalog
+        // binds the lineage, a missing window is a broken proof.
+        if (opts.required_lineage != null) return error.CatalogGenerationChanged;
+        return error.GenerationTransitionActive;
+    }
+    return selected;
 }
 
 fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []const Participant(Pin), opts: Options) !Cohort(Pin) {
@@ -998,11 +1014,35 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
         var batch = FenceBatch{ .slots = slots };
         defer batch.release();
         const fences = slots[0..participants.len];
-        for (participants, fences) |part, *fence| {
-            try opts.check();
-            if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
-            fence.* = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
-            batch.held += 1;
+        // Repeating N successful ReadIndex calls on every try-lock miss
+        // starves wide local reads during startup. Retain only the original
+        // admission within this request. A retry starts with no fences,
+        // pins, remote preparations, or previously observed proofs.
+        const recapture = opts.replay_budget != null and opts.companion == null and
+            for (participants) |part| {
+                if (!part.recapturable) break false;
+            } else true;
+        var retries: u8 = 0;
+        capture: while (true) {
+            for (participants) |part| {
+                try opts.check();
+                if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
+                const acquired = part.capture(part.ctx, alloc) catch |err| switch (err) {
+                    error.ReadUnavailable => if (recapture) null else return err,
+                    else => return err,
+                };
+                if (acquired) |fence| {
+                    batch.append(fence);
+                    continue;
+                }
+                if (!recapture or retries == 8) return error.Backpressured;
+                batch.release();
+                try opts.check();
+                try opts.replay_budget.?.sleepNs(std.time.ns_per_ms);
+                retries += 1;
+                continue :capture;
+            }
+            break;
         }
         for (participants, fences, readers) |part, fence, *entry| {
             try opts.check();
@@ -1045,15 +1085,6 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
     const versioned = for (readers) |entry| {
         if (entry.proof.visibility_window != null) break true;
     } else false;
-    // Legacy routes acquire overlapping fences. While the install is
-    // rolling across ranges, only a subset can report logical windows.
-    // Neither a physical witness nor a partial intersection is valid.
-    // Drop the whole cohort before waiting. Once metadata binds a lineage,
-    // Proof.check rejects a missing window as a broken proof instead.
-    if (versioned and opts.required_lineage == null) {
-        for (readers) |entry| if (entry.proof.visibility_window == null)
-            return error.GenerationTransitionActive;
-    }
     var selected = if (versioned) try commonInstant(alloc, readers, opts) else null;
     const domain = sequenceDomain(opts, readers);
     if (opts.minimums.len != 0 and (domain == null or !std.meta.eql(domain, opts.floor_domain)))
@@ -1313,6 +1344,7 @@ const Fixture = struct {
     next_idle: ?visibility_clock.Window = null,
     displaced: usize = 0,
     busy_pin: bool = false,
+    miss_one_fence: bool = false,
     signal: std.atomic.Value(bool) = .init(false),
     alignment: enum { none, recover, overtake, replace, cancel, lost } = .none,
     fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
@@ -1359,6 +1391,10 @@ const Fixture = struct {
             if (state.independent) {
                 try std.testing.expectEqual(0, state.held);
                 try std.testing.expectEqual(state.validated, state.pinned);
+            }
+            if (state.miss_one_fence and state.held == 1) {
+                state.miss_one_fence = false;
+                return null;
             }
             if (state.fault == .busy and state.held == 1) return null;
             state.held += 1;
@@ -1475,6 +1511,27 @@ const Fixture = struct {
         try std.testing.expectError(error.CatalogGenerationChanged, cohort.reader(999));
     }
 };
+
+test "retained read client search cohort retries only a fully local fence pass before pinning" {
+    var state = Fixture{ .miss_one_fence = true };
+    var left = Fixture.Owner{ .state = &state, .id = 10 };
+    var right = Fixture.Owner{ .state = &state, .id = 4 };
+    var parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
+    var opts = Fixture.options;
+    opts.replay_budget = .init(null);
+    parts[0].recapturable = true;
+    try std.testing.expectError(error.Backpressured, acquire(Fixture.Pin, std.testing.allocator, &parts, opts));
+    try std.testing.expectEqual(0, state.held);
+    try std.testing.expectEqual(0, state.pinned);
+    state = .{ .miss_one_fence = true };
+    parts[1].recapturable = true;
+    var cohort = try acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+    defer cohort.deinit();
+    try std.testing.expectEqual(2, state.admitted);
+    try std.testing.expectEqual(2, state.validated);
+    try std.testing.expectEqual(0, state.held);
+    try std.testing.expectEqual(2, state.pinned);
+}
 
 test "retained read client search cohort releases a busy pin fence before readmission" {
     const T = visibility_clock.Time;
@@ -1614,6 +1671,10 @@ test "retained read client search cohort selects a cold logical cut across unrel
     opts.floor_domain = null;
     state = .{ .windows = original, .changed = .missing };
     try std.testing.expectError(error.CatalogGenerationChanged, acquire(Fixture.Pin, a, &parts, opts));
+    try std.testing.expectEqual(0, state.pinned);
+    try std.testing.expectEqual(0, state.held);
+    state = .{ .windows = original, .omit_window = 1, .changed = .missing };
+    try std.testing.expectError(error.CatalogGenerationChanged, state.run(a));
     try std.testing.expectEqual(0, state.pinned);
     try std.testing.expectEqual(0, state.held);
     // Both pins are at their physical targets. That cannot establish a

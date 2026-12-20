@@ -498,6 +498,17 @@ test "retained read client search cohort intersects native primary pins after co
         try std.testing.expectEqualDeep(ack, try database.applyOrderedTimelineBaseline(entry, instant, route.bounds));
         try database.applyOrderedTimelineClose(.{ .term = 1, .index = index + 1 }, owner, T.tick(if (i == 0) 7 else 9));
         try std.testing.expectError(error.InvalidTimelineBaseline, database.applyOrderedTimelineBaseline(entry, instant, route.bounds));
+        var unbound = opts;
+        unbound.required_lineage = null;
+        if (i == 0) {
+            try std.testing.expectError(error.GenerationTransitionActive, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, unbound));
+        } else {
+            var installed = try sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, unbound);
+            defer installed.deinit();
+            try std.testing.expectEqual(T.tick(7), installed.read_time orelse return error.MissingVisibility);
+            try std.testing.expect(!installed.catalog_timeline);
+        }
+        try std.testing.expect(l.held == null and r.held == null);
     }
     opts.required_lineage = @as([16]u8, @splat(12));
     try std.testing.expectError(error.CatalogGenerationChanged, sc.acquireRouted(db_mod.DB.RankedStatement, a, &parts, &ids, opts));
