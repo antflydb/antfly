@@ -109,7 +109,7 @@ pub fn build(b: *std.Build) void {
         concurrent.dependOn(&child.step);
     }
     if (native_link) linked.finalizeNativeLinks(b);
-    strip_policy.apply(b, optimize, strip);
+    strip_policy.apply(b, strip);
 }
 
 fn buildArguments(b: *std.Build) ?[]const []const u8 {

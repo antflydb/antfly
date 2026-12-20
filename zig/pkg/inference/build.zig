@@ -133,7 +133,7 @@ pub fn build(b: *std.Build) void {
     const strip_policy = @import("antfly_platform").strip_policy;
     const strip_override = strip_policy.option(b);
     const strip = strip_policy.resolve(optimize, strip_override);
-    defer strip_policy.apply(b, optimize, strip);
+    defer strip_policy.apply(b, strip);
     const shared_lib_root = resolveSharedLibRoot(b);
 
     // Backend options

@@ -23,7 +23,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     const strip_policy = @import("antfly_platform").strip_policy;
     const strip = strip_policy.resolve(optimize, strip_policy.option(b));
     addConfigured(b, target, optimize, releaseVersion(b), strip);
-    strip_policy.apply(b, optimize, strip);
+    strip_policy.apply(b, strip);
 }
 
 pub fn addConfigured(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, release_version: []const u8, strip: bool) void {

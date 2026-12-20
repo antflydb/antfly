@@ -68,9 +68,10 @@ test "stripped ARM64 Linux Debug settings apply only to the GNU Debug target" {
 /// Shared imports must use the same debug-information profile as every
 /// consumer. LLVM can crash when an unstripped test references declarations
 /// from a module stripped by a production archive in the same build graph.
-pub fn apply(b: *std.Build, optimize: std.lang.Optimize, strip: bool) void {
-    // Zig defaults to stripping Small when a module leaves strip unset.
-    if (!strip and optimize != .small) return;
+pub fn apply(b: *std.Build, strip: bool) void {
+    // Keep the default Debug path cheap. An explicit opt-out must also
+    // reach modules whose optimization differs from the product mode.
+    if (!strip and !b.user_input_options.contains("strip")) return;
     var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
     defer steps.deinit();
     var modules = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
@@ -95,7 +96,8 @@ fn stripStep(step: *std.Build.Step, strip: bool, steps: *std.AutoHashMap(*std.Bu
         // returns. Follow the authored links now so their roots receive the
         // same profile as the consumer rather than retaining debug tracing.
         for (artifact.root_module.getGraph().modules) |module| {
-            if (!strip and module.strip == null) module.strip = false;
+            // Only Small implicitly strips when this setting is unset.
+            if (!strip and module.optimize == .small and module.strip == null) module.strip = false;
             for (module.link_objects.items) |link| if (link == .other_step)
                 stripStep(&link.other_step.step, strip, steps, modules);
         }

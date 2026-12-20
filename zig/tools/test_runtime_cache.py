@@ -1509,6 +1509,28 @@ class RuntimeCacheTest(unittest.TestCase):
         )
         self.assertIn("VOPR command build includes unrelated unit tests", failure)
 
+    def test_strip_override_reaches_independently_optimized_modules(self):
+        # Keep the real PDF benchmark graph with a tiny compile-time probe.
+        shutil.copyfile(
+            self.build_directory / "project_build.zig",
+            self.build_directory / "build.zig",
+        )
+        self.own("zig/lib/pdf/src/pdf_bench.zig").write_text(
+            'comptime { if (@import("builtin").strip_debug_info) '
+            '@compileError("PDF benchmark ignored -Dstrip=false"); }\n'
+            "pub fn main() void {}\n"
+        )
+        for mode in ("fast", "debug"):
+            with self.subTest(mode=mode):
+                self.build(
+                    "lib-pdf-bench",
+                    settings=(
+                        f"-Doptimize={mode}",
+                        "-Dpdf-optimize=small",
+                        "-Dstrip=false",
+                    ),
+                )
+
     def test_wasm_debug_options_survive_native_stripping(self):
         for flags, expected in (
             ((), "embedded=true serverless=true"),
