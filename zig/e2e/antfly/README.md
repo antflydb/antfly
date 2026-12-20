@@ -285,15 +285,19 @@ separate fault, SQL semantics and durability suites.
 
 For release qualification, set `ANTFLY_WASMTIME_LIB` to the Wasmtime shared
 library and add `--include-recovery` to the same command. This also runs
-[26 paired workflows](replication_recovery_matrix.txt) covering PDF region
+[additional paired workflows](replication_recovery_matrix.txt) covering PDF region
 recovery after a cold restart, grouped sources, foreign keys, row policies,
 schema publication with a lost reply or coordinator crash, SQL extension
 loading, catalog lifecycle, enrichment worker handoff, rolling restarts and
 tenant isolation. The tenant scenarios use authenticated data gateways on
-both engines. They cover native SQL, document transforms and restores,
-transaction admission across nine tables by default, and receipt replay after
-losing the grant shard owner. The separate Raft metadata ingress cases
-retain their original coverage.
+both engines. They cover native and gateway SQL, PostgreSQL wire sessions
+and transactions, document transforms and restores, and transaction admission
+across nine tables by default. The fault cases replay receipts after losing
+the grant shard owner, withdraw access during a simultaneous catalog and
+shard outage, and recover delegated jobs after restarting the submitting
+process. PostgreSQL wire assertions run through psycopg. The route report
+counts only the HTTP requests in those scenarios. The separate Raft metadata
+ingress cases retain their original coverage.
 The same binary and paired-operation checks
 apply to every added case. Check
 `matrix.include_recovery` in the report to distinguish the two runs.

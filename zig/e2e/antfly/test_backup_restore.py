@@ -2359,18 +2359,44 @@ class ThreeByThreeBackupCluster:
             ready_when=lambda value: value is not None,
         )
 
+    def wait_for_metadata_work_owner(self, *, timeout_s: float = 30.0) -> int:
+        """Return the zero-based catalog worker index, including on a live majority."""
+        if self.backend == "quepaxa":
+            index = wait_until(
+                self.quepaxa_metadata_work_owner_once,
+                timeout_s=timeout_s,
+                ready_when=lambda value: value is not None,
+            )
+            assert index is not None, self.debug_logs()
+            return index
+        leader = self.metadata_stable_leader_id(timeout_s=timeout_s)
+        assert leader, self.debug_logs()
+        return leader - 1
+
     def wait_for_group_work_owner(
-        self, session, table, group, *, snapshot=None, excluded=None
+        self,
+        session,
+        table,
+        group,
+        *,
+        snapshot=None,
+        excluded=None,
+        catalog=None,
+        timeout_s=30.0,
     ):
-        """Return the voter index holding authority, acquiring it on QuePaxa if vacant."""
-        if self.backend == "quepaxa" and snapshot is None:
-            snapshot = self.metadata_snapshot(0, request_timeout_s=10)
+        """Return a data voter index. A specified catalog may be the surviving voter."""
+        if self.data_backend == "raft":
+            report = self.wait_for_group_leader(
+                group, timeout_s=timeout_s, catalog=catalog, excluded=excluded
+            )
+            return self.data_node_ids.index(int(report["leader_store_id"]))
+
+        if snapshot is None:
+            snapshot = self.metadata_snapshot(
+                0 if catalog is None else catalog, request_timeout_s=10
+            )
 
         def owner():
-            if self.backend == "raft":
-                report = self.wait_for_group_leader(group, timeout_s=10)
-                voter = self.data_node_ids.index(int(report["leader_store_id"]))
-                return voter if voter != excluded else None
             for voter in range(len(self.data_procs)):
                 if voter != excluded and self.acquire_quepaxa_work(
                     session, table, snapshot, group, voter
@@ -2380,7 +2406,7 @@ class ThreeByThreeBackupCluster:
 
         found = wait_until(
             owner,
-            timeout_s=30,
+            timeout_s=timeout_s,
             ready_when=lambda v: v is not None,
         )
         assert found is not None, self.debug_logs()
@@ -2418,21 +2444,39 @@ class ThreeByThreeBackupCluster:
         assert len(token) == 104
         return token
 
-    def wait_for_group_leader(self, group_id: int, *, timeout_s: float = 30.0) -> dict:
+    def wait_for_group_leader(
+        self,
+        group_id: int,
+        *,
+        timeout_s: float = 30.0,
+        catalog: int | None = None,
+        excluded: int | None = None,
+    ) -> dict:
         """Wait for the data group's asynchronous report within one deadline."""
         deadline = time.monotonic() + timeout_s
         last = None
         while time.monotonic() < deadline:
-            self.assert_processes_alive()
+            # During an intentional outage the caller supplies a surviving
+            # voter. Do not require the killed processes to be up as well.
+            if catalog is None:
+                self.assert_processes_alive()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            leader = self.metadata_leader_id_once(request_timeout_s=min(1.0, remaining))
+            observer = catalog
+            if observer is None:
+                if self.backend == "quepaxa":
+                    observer = self.quepaxa_metadata_work_owner_once()
+                else:
+                    leader = self.metadata_leader_id_once(
+                        request_timeout_s=min(1.0, remaining)
+                    )
+                    observer = None if leader is None else leader - 1
             remaining = deadline - time.monotonic()
-            if leader is not None and remaining > 0:
+            if observer is not None and remaining > 0:
                 try:
                     snapshot = self.metadata_snapshot(
-                        leader - 1, request_timeout_s=min(3.0, remaining)
+                        observer, request_timeout_s=min(3.0, remaining)
                     )
                 except (requests.RequestException, AssertionError) as exc:
                     last = repr(exc)
@@ -2447,7 +2491,12 @@ class ThreeByThreeBackupCluster:
                     )
                     if last is not None and last["leader_known"]:
                         assert int(last["leader_store_id"]) > 0, last
-                        return last
+                        if (
+                            excluded is None
+                            or int(last["leader_store_id"])
+                            != self.data_node_ids[excluded]
+                        ):
+                            return last
             remaining = deadline - time.monotonic()
             if remaining > 0:
                 time.sleep(min(0.1, remaining))
@@ -2549,6 +2598,38 @@ class ThreeByThreeBackupCluster:
                 handle.close()
         if not maybe_preserve_tempdir(self.tempdir, failed=test_failed):
             self.tempdir.cleanup()
+
+
+def test_work_owner_follows_data_backend_and_ignores_stale_leader_report():
+    from types import SimpleNamespace
+
+    # A QuePaxa catalog can place a Raft shard. After losing its owner, the
+    # first report can still name that voter. Index zero is a valid successor.
+    reports = iter([5, 4])
+
+    def snapshot(index, *, request_timeout_s):
+        assert index == 2
+        return {
+            "merged_group_statuses": [
+                {"group_id": 9, "leader_known": True, "leader_store_id": next(reports)}
+            ]
+        }
+
+    cluster = SimpleNamespace(
+        backend="quepaxa",
+        data_backend="raft",
+        data_node_ids=range(4, 7),
+        metadata_snapshot=snapshot,
+    )
+    cluster.wait_for_group_leader = (
+        ThreeByThreeBackupCluster.wait_for_group_leader.__get__(cluster)
+    )
+    assert (
+        ThreeByThreeBackupCluster.wait_for_group_work_owner(
+            cluster, None, "example", 9, catalog=2, excluded=1, timeout_s=3
+        )
+        == 0
+    )
 
 
 def test_quepaxa_metadata_worker_discovery_ignores_stale_assignments(tmp_path):

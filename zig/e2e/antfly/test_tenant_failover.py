@@ -134,9 +134,10 @@ def _tenant_cluster(request, monkeypatch):
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
     mode = getattr(request, "param", None)
-    if mode in ("pgwire", "pgwire-rw"):
-        cluster = PgwireBackupCluster(binary, {})
-        cluster.writable = mode == "pgwire-rw"
+    if isinstance(mode, dict) and "pgwire" in mode:
+        cluster = PgwireBackupCluster(binary, {}, backend=mode["backend"])
+        cluster.writable = mode["pgwire"] == "pgwire-rw"
+        cluster.tenant_data_gateway = mode.get("data_gateway", True)
     elif mode in ("metadata-partition", "data-partition"):
         stack = ExitStack()
         request.addfinalizer(stack.close)
@@ -594,7 +595,21 @@ def _activate_tenant_tables(
     return [url + ANTFLY_PUBLIC_API_ROOT for url in c.metadata_admin_urls]
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+def _tenant_pgwire_backends(mode):
+    return pytest.mark.parametrize(
+        "tenant_cluster",
+        [
+            pytest.param(
+                {"backend": "raft", "pgwire": mode, "data_gateway": False}, id=mode
+            ),
+            pytest.param({"backend": "raft", "pgwire": mode}, id="raft"),
+            _quepaxa_backend(pgwire=mode),
+        ],
+        indirect=True,
+    )
+
+
+@_tenant_pgwire_backends("pgwire")
 def test_tenant_pgwire_delivery(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -657,6 +672,18 @@ def test_tenant_pgwire_delivery(tenant_cluster):
     c.assert_processes_alive()
 
 
+tenant_replication_backends = pytest.mark.parametrize(
+    "tenant_cluster",
+    [
+        pytest.param(None, id="raft-metadata"),
+        pytest.param({"backend": "raft"}, id="raft"),
+        _quepaxa_backend(),
+    ],
+    indirect=True,
+)
+
+
+@tenant_replication_backends
 @pytest.mark.parametrize("delegated", [False, True])
 def test_tenant_document_write_delivery(tenant_cluster, delegated):
     c = tenant_cluster
@@ -664,13 +691,14 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
         c, 3, documents=True, indexed_writes=True, delegated=delegated
     )
     base = endpoints[0]
+    ingress = c.data_urls[0] if c.tenant_data_gateway else c.metadata_admin_urls[0]
     password = secrets.token_urlsafe(24)
     with requests.Session() as admin:
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
 
         def provision(name, replicate):
             response = admin.post(
-                c.metadata_admin_urls[0] + "/auth/v1/users/" + name,
+                ingress + "/auth/v1/users/" + name,
                 json={
                     "password": password,
                     "metadata": {"tenant_id": "t0", "auth_revision": 1},
@@ -960,9 +988,10 @@ def test_tenant_document_write_delivery(tenant_cluster, delegated):
     follow = replica_job("replicate")
     if delegated:
         # No status call or client resubmission after losing the submitting process.
-        _stop(c, True, 0)
-        c.restart_crashed_node(metadata=True, index=0)
-        assert c.metadata_stable_leader_id(timeout_s=30)
+        metadata = not c.tenant_data_gateway
+        _stop(c, metadata, 0)
+        c.restart_crashed_node(metadata=metadata, index=0)
+        c.wait_for_metadata_work_owner(timeout_s=45)
         assert wait_until(c.all_data_nodes_registered, timeout_s=45)
         assert wait_until(lambda: copied([["A"], ["B"], ["T0"]]), timeout_s=45)
 
@@ -1042,7 +1071,7 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
         )
         if isinstance(c, PgwireBackupCluster) or getattr(c, "tools", False):
             ingresses.append(c.data_urls[0])
-        for ingress in ingresses:
+        for ingress in dict.fromkeys(ingresses):
             response = admin.post(
                 ingress + "/auth/v1/users/" + username,
                 json={
@@ -1214,7 +1243,7 @@ def test_tenant_tools(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire-rw"], indirect=True)
+@_tenant_pgwire_backends("pgwire-rw")
 def test_tenant_pgwire_transactions(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -1315,7 +1344,7 @@ def test_tenant_pgwire_transactions(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+@_tenant_pgwire_backends("pgwire")
 def test_tenant_pgwire_writes(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -1377,7 +1406,7 @@ def test_tenant_pgwire_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire-rw"], indirect=True)
+@_tenant_pgwire_backends("pgwire-rw")
 def test_tenant_gateway_sql_writes(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -1517,17 +1546,6 @@ def _revoke_returning_portal(conn, grant):
             wire.sendall(frame(b"E", b"page\0" + struct.pack("!I", 0)) + frame(b"S"))
             tags = responses(reader, b"Z")
             assert b"E" in tags and b"D" not in tags and b"C" not in tags
-
-
-tenant_replication_backends = pytest.mark.parametrize(
-    "tenant_cluster",
-    [
-        pytest.param(None, id="raft-metadata"),
-        pytest.param({"backend": "raft"}, id="raft"),
-        _quepaxa_backend(),
-    ],
-    indirect=True,
-)
 
 
 @tenant_replication_backends
@@ -1724,6 +1742,28 @@ def test_tenant_raft_partition(tenant_cluster):
     c.assert_processes_alive()
 
 
+def _tenant_shard_assignment(c, catalog, table):
+    snapshot = c.metadata_snapshot(catalog, request_timeout_s=10)
+    group = next(
+        int(r["group_id"])
+        for r in snapshot["ranges"]
+        if int(r["table_id"]) == c.table_ids[table]
+    )
+    owner = c.wait_for_group_work_owner(requests, table, group, snapshot=snapshot)
+    return group, owner
+
+
+def _grant_successor(c, catalog, group, previous):
+    return c.wait_for_group_work_owner(
+        requests,
+        "tenant_grants",
+        group,
+        catalog=catalog,
+        excluded=previous,
+        timeout_s=60,
+    )
+
+
 @tenant_replication_backends
 def test_tenant_transaction(tenant_cluster):
     c = tenant_cluster
@@ -1731,20 +1771,8 @@ def test_tenant_transaction(tenant_cluster):
         c, 3, documents=True, delivery=True, recovery=True
     )
     base = endpoints[0]
-    catalog = 0
-    if c.backend == "raft":
-        leader = c.metadata_stable_leader_id(timeout_s=30)
-        assert leader
-        catalog = leader - 1
-    snapshot = c.metadata_snapshot(catalog, request_timeout_s=10)
-    group = next(
-        int(r["group_id"])
-        for r in snapshot["ranges"]
-        if int(r["table_id"]) == c.table_ids["tenant_grants"]
-    )
-    owner = c.wait_for_group_work_owner(
-        requests, "tenant_grants", group, snapshot=snapshot
-    )
+    catalog = c.wait_for_metadata_work_owner(timeout_s=45)
+    group, owner = _tenant_shard_assignment(c, catalog, "tenant_grants")
     if c.tenant_data_gateway:
         # Local accounts belong to the ingress. Keep that process alive
         # while the grant shard loses the voter holding its work assignment.
@@ -1813,19 +1841,7 @@ def test_tenant_transaction(tenant_cluster):
     assert sql("SELECT label FROM tenant_restore")["rows"] == [["copied"]]
     assert c.wait_for_group_work_owner(requests, "tenant_grants", group) == owner
     _stop(c, False, owner)
-    if c.backend == "quepaxa":
-        c.wait_for_group_work_owner(requests, "tenant_grants", group, excluded=owner)
-    else:
-
-        def successor():
-            return any(
-                int(s["group_id"]) == group
-                and s["leader_known"]
-                and int(s["leader_store_id"]) not in (0, c.data_node_ids[owner])
-                for s in c.metadata_snapshot(catalog)["merged_group_statuses"]
-            )
-
-        assert wait_until(successor, timeout_s=60)
+    _grant_successor(c, catalog, group, owner)
     assert command(commit, payload)["status"] == "recorded"
     for name in tables:
         assert command(log, {}, table=name)["head"] == 1
@@ -2739,6 +2755,7 @@ def test_tenant_wasm_jobs(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_document_grant_withdrawal(tenant_cluster):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 3, documents=True)
@@ -2827,37 +2844,17 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
         job = {**poll, "parameters": [{"job": 3, "images": True}, "tenant_docs"]}
         assert json.loads(read(base, "/sql", job, 200)["rows"][0][0])["events"] == []
 
-    # Model losing a colocated metadata voter and grant-shard voter. Keep
-    # both down until the surviving quorum has committed a revocation.
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == c.table_ids["tenant_grants"]
-    )
-    old = int(c.wait_for_group_leader(group)["leader_store_id"])
-    _stop(c, True, leader - 1)
-    _stop(c, False, old - 4)
-    successor = c.metadata_leader_id(timeout_s=45)
-    assert successor and successor != leader
-
-    def owner():
-        return next(
-            (
-                int(s["leader_store_id"])
-                for s in c.metadata_snapshot(successor - 1)["merged_group_statuses"]
-                if int(s["group_id"]) == group
-                and s["leader_known"]
-                and int(s["leader_store_id"]) not in (0, old)
-            ),
-            None,
-        )
-
-    serving = wait_until(owner, timeout_s=60)
-    assert serving
+    # Lose both owners and keep them down through committed withdrawal.
+    catalog = c.wait_for_metadata_work_owner(timeout_s=45)
+    group, old = _tenant_shard_assignment(c, catalog, "tenant_grants")
+    _stop(c, True, catalog)
+    _stop(c, False, old)
+    successor = c.wait_for_metadata_work_owner(timeout_s=45)
+    assert successor != catalog
+    serving = _grant_successor(c, successor, group, old)
+    live = endpoints[serving if c.tenant_data_gateway else successor]
     assert read(
-        endpoints[successor - 1],
+        live,
         "/sql",
         {"statement": "SELECT label FROM tenant_docs"},
         200,
@@ -2866,7 +2863,7 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         grant = f"v1/{_encode(b't0')}/{_encode(b'trusted:tenant-e2e:reader')}"
         result = admin.post(
-            c.data_api_urls[serving - 4] + "/tables/tenant_grants/batch",
+            c.data_api_urls[serving] + "/tables/tenant_grants/batch",
             json={
                 "sync_level": "write",
                 "inserts": {
@@ -2879,10 +2876,10 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
             result.status_code,
             result.text[:180],
         )
-    read(endpoints[successor - 1], "/sql", job, 403)
-    c.restart_crashed_node(metadata=False, index=old - 4)
-    c.restart_crashed_node(metadata=True, index=leader - 1)
-    assert c.metadata_stable_leader_id(timeout_s=45)
+    read(live, "/sql", job, 403)
+    c.restart_crashed_node(metadata=False, index=old)
+    c.restart_crashed_node(metadata=True, index=catalog)
+    c.wait_for_metadata_work_owner(timeout_s=45)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     for base in endpoints:
         read(base, path + "/query", cursor, 403)
@@ -2895,29 +2892,25 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
     c.assert_processes_alive()
 
 
+@tenant_replication_backends
 def test_tenant_outage_observation(tenant_cluster):
     c = tenant_cluster
     endpoints = _install_document_cluster(c, 3)
-    leader = c.metadata_stable_leader_id(timeout_s=30)
-    assert leader
-    group = next(
-        int(row["group_id"])
-        for row in c.metadata_snapshot(leader - 1)["ranges"]
-        if int(row["table_id"]) == c.table_ids["tenant_docs"]
-    )
-    owner = int(c.wait_for_group_leader(group)["leader_store_id"]) - 4
+    catalog = c.wait_for_metadata_work_owner()
+    _, owner = _tenant_shard_assignment(c, catalog, "tenant_docs")
+    offline = owner if c.tenant_data_gateway else catalog
 
     def lose():
-        _stop(c, True, leader - 1)
+        _stop(c, True, catalog)
         _stop(c, False, owner)
 
     def rejoin():
         c.restart_crashed_node(metadata=False, index=owner)
-        c.restart_crashed_node(metadata=True, index=leader - 1)
+        c.restart_crashed_node(metadata=True, index=catalog)
 
     report = observe_outage(
         endpoints,
-        leader - 1,
+        offline,
         lambda tenant: _headers(tenant, "tenant_docs"),
         minimum=5,
         timeout=100,
@@ -2927,9 +2920,9 @@ def test_tenant_outage_observation(tenant_cluster):
     )
     assert report["observed_offline_s"] >= 5
     assert all(
-        count >= 2 for i, count in enumerate(report["during_checks"]) if i != leader - 1
+        count >= 2 for i, count in enumerate(report["during_checks"]) if i != offline
     )
-    assert c.metadata_stable_leader_id(timeout_s=30)
+    c.wait_for_metadata_work_owner()
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     c.assert_processes_alive()
 
