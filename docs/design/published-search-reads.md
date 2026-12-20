@@ -47,7 +47,7 @@ and the actual leader path. Keep the gate open until both pass.
 |---|---|---|
 | Activation and recovery | Durable freeze roster, participant recovery, ordered backup controls and automatic catalog selection implemented on main. | Cursor wrap, owner replacement and restore passed focused checks. Legacy discovery passed restart tests. Independent follower redispatch passed the acknowledgment suite. Verify automatic migration, delayed backup rejection and replacement before default activation. |
 | Query coverage | Routed graph and ranked readers share the owner fence. Ordered primary membership, Boolean complements, vote thresholds and multi-text hybrid backgrounds await qualification. Per-list scopes and named bindings are implemented. Owner checks for seeds, intermediate vertices and edge producers passed traversal tests. See the separate join criteria below. | Compile and test owner RPC, mixed local and remote traversal, revocation, stale graph coverage, hybrid backgrounds and Lake replacement. |
-| Native joins | Main worktree captures ranked and document inputs under overlapping owner fences. Nested edges reuse table readers. Forced equality shuffle carries statement rows to transient workers. | Open. Require self and distinct table reads through concurrent batches, correct projections, filtered outer and nested results, no fallback to fresh lookups, and cleanup on rejection. Initial ranked trials both returned 503. |
+| Native joins | Main captures ranked and document inputs under overlapping owner fences. Nested edges reuse table readers. Forced equality shuffle carries statement rows to transient workers. | Both replicated workloads and all three existing join tests passed before and after #2191. Failed capture cleanup passed the owner cohort suite. Signed policy changes during execution still need a separate test. |
 | Availability | Preserve acknowledged pre-execution Backpressured and stale ranked acquisition fences across RPC. Release the failed pin before bounded reacquisition. | Repeat all split cases with zero failed post-publication reads. Never replay a delivered page or a mutation. |
 | Lifetime | Repository deadlines and lock cancellation implemented. Renewal uses request-local deadlines and sticky loss. Page and retired-file pressure now feed admission. Verify physical accounting. | Prove reclamation, stable budgets, and progress under slow and canceled requests. |
 | Public semantics | Logical minimum and retained-reader paths exist. Audit remaining engine coverage and expiration. | Cross-table token rejection, current authorization and accurate coverage and freshness at delivery. |
@@ -56,8 +56,7 @@ and the actual leader path. Keep the gate open until both pass.
 #### Join acceptance on main
 
 A table-local logical time cannot order two independent tables. For a
-native join, reserve all inputs before ranking. Acquire primary copies of
-the reader handles for each distinct right table during the overlap of
+native join, reserve all inputs before ranking. Fork native primary readers for each distinct right table during the overlap of
 the driving owners' fences. A self edge forks those same fences. Require
 the driving text readers to cover their fenced primary revisions and
 validate the owners before releasing the fences. A lagging publication
@@ -73,6 +72,31 @@ every post-commit read to return the replacement. Check that filters
 apply before the right limit, hidden keys stay hidden, an empty right
 partition never triggers a new lookup and failed acquisition releases
 all pins. External provider reads are outside the native transaction.
+
+At `36435b4f17` the self and distinct workloads each passed eight
+write races and eight post-commit reads on three shards. The same test
+checks a hidden join key, a numeric key on an unranked primary page,
+filtered outer shuffle, a nested left edge and a nested inner edge that
+must remove one row. The original shuffle, unmatched-right and restart
+suite passed on that binary. A separate check returned 200 on all 12
+combinations of three gateways, two nested targets and filter on/off.
+Before sequential renewal the two remote gateways returned 503 for the
+nested return to the driving table. Joined clients share request memory,
+so renewal now uses one deadline and no concurrent arena access.
+
+After merging main at `5d93b40b7c`, the five end-to-end tests passed
+together in 82.43 seconds on a fresh cluster. The owner cohort suite
+passed all 60 tests including the overlap and failure cleanup cases.
+The synchronous build settings were `-Dstatement-timeline=migrate
+-Dstrip=true -j1`. The runtime error suite verified transport of the
+local-worker signal used by shuffle after restart.
+
+Track write admission separately. The first merged trial returned a 503
+during initial customer row preparation and `202 committed_pending`
+on the first concurrent seller replacement. The commit was durable but
+its visibility barrier reported `LeaderUnavailable`. Another fixture
+seed before the merge returned 409 with uncertain delivery. A successful
+rerun does not close these transaction recovery failures.
 
 The next main change treats the authenticated owner predicate as
 independent of graph membership. Owners resolve seeds, producers and

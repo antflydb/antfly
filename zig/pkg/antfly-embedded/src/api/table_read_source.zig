@@ -295,8 +295,9 @@ pub const TableReadSource = struct {
     /// Provider guarantees read_index never downgrades to a stale read. Only
     /// such a successful lookup may certify absence to another replica.
     strict_read_index_absence: bool = false,
-    // Local diagnostics only. Routed sources forward the same observer.
+    // The driving page must share the owner cut with its secondary inputs.
     joined_statement: bool = false,
+    // Local diagnostics only. Routed sources forward the same observer.
     opening_observer: ?struct {
         ptr: *anyopaque,
         sample: *const fn (*anyopaque, []const u8, u64) runtime_status.OpeningGroups,

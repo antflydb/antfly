@@ -36027,7 +36027,7 @@ pub const RaftApplyStore = struct {
         var table = try decodeTableRecord(a, try txn.get(table_key));
         if (table.statement_timeline != null) return;
         table.statement_timeline = timeline;
-        var prepared = (try self.prepareTableRecordWithNativePublicationTxnModeWithActivation(txn, group, table_key, table, false, .{}, &.{}, null, null, true)) orelse return;
+        var prepared = (try self.prepareTableRecordWithNativePublicationTxnModeWithActivation(txn, group, table_key, table, false, .{}, &.{}, null, null, .catalog, true)) orelse return;
         defer prepared.deinit(self.alloc);
         try self.writePreparedTableRecordTxn(txn, group, table_key, prepared);
         try self.updateTableTransitionFenceTxn(txn, group, intent.table, true, false);
@@ -51694,6 +51694,8 @@ pub const RaftApplyStore = struct {
         return self.prepareTableRecordWithNativePublicationTxnMode(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, null, null, .catalog);
     }
 
+    const TableRecordOrigin = enum { catalog, resolver_authority };
+
     fn prepareTableRecordWithNativePublicationTxnMode(
         self: *RaftApplyStore,
         txn: *docstore.DocStore.Txn,
@@ -51705,9 +51707,9 @@ pub const RaftApplyStore = struct {
         explicit_renames: []const object_annotations.Rename,
         native_publication: ?@import("../sql/relation_lifecycle/attestation.zig").CreationScope,
         policy_publication: ?sql_policies.Publication,
-        origin: enum { catalog, resolver_authority },
+        origin: TableRecordOrigin,
     ) !?PreparedTableRecordWrite {
-        return self.prepareTableRecordWithNativePublicationTxnModeWithActivation(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, native_publication, policy_publication, false);
+        return self.prepareTableRecordWithNativePublicationTxnModeWithActivation(txn, group_id, key, input_record, published_fk_generation, sequence_overlay, explicit_renames, native_publication, policy_publication, origin, false);
     }
 
     fn prepareTableRecordWithNativePublicationTxnModeWithActivation(
@@ -51721,6 +51723,7 @@ pub const RaftApplyStore = struct {
         explicit_renames: []const object_annotations.Rename,
         native_publication: ?@import("../sql/relation_lifecycle/attestation.zig").CreationScope,
         policy_publication: ?sql_policies.Publication,
+        origin: TableRecordOrigin,
         activating: bool,
     ) !?PreparedTableRecordWrite {
         if (!activating and try statementPreparing(txn, group_id, input_record.table_id)) return null;
