@@ -40,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import Mock, call
+from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -2203,6 +2204,57 @@ def test_native_point_write_after_leader_replacement(managed_enrollment_cluster)
     assert wait_until(read, timeout_s=45) == successor, cluster.debug_logs()
 
 
+def _check_sdk_restore_replay(cluster, name, request, completed):
+    """The source ref is gone. Only replay of the same durable admission can succeed."""
+    root = Path(__file__).resolve().parents[3]
+    leader = cluster.metadata_leader_id_once(request_timeout_s=2)
+    assert leader is not None
+    # SDKs send Basic auth separately. Fetch rejects URLs with userinfo.
+    endpoint = urlsplit(cluster.metadata_public_urls[leader - 1])
+    base_url = endpoint._replace(netloc=endpoint.netloc.rsplit("@", 1)[-1]).geturl()
+    payload = json.dumps(
+        {
+            "url": base_url,
+            "password": AUTH_BOOTSTRAP_PASSWORD,
+            "table": name,
+            "request": request,
+            "key": "encrypted-document-restore",
+        }
+    )
+    python = """
+import json, sys
+from antfly import AntflyClient, RestoreRequest
+p = json.load(sys.stdin)
+with AntflyClient(base_url=p["url"], username="admin", password=p["password"]) as client:
+    job = client.restore_table(p["table"], RestoreRequest.from_dict(p["request"]), idempotency_key=p["key"])
+    print(json.dumps(job.to_dict()))
+"""
+    typescript = """
+import { AntflyClient } from "./dist/index.js";
+import { readFileSync } from "node:fs";
+const p = JSON.parse(readFileSync(0, "utf8"));
+const client = new AntflyClient({baseUrl:p.url, auth:{username:"admin", password:p.password}});
+console.log(JSON.stringify(await client.tables.restore(p.table,p.request,{idempotencyKey:p.key})));
+"""
+    for cwd, command in (
+        ("go/pkg/sdk", ["go", "run", "./testdata/restore-replay"]),
+        ("py/packages/sdk", [".venv/bin/python", "-c", python]),
+        ("ts/packages/sdk", ["node", "--input-type=module", "-e", typescript]),
+    ):
+        result = subprocess.run(
+            command,
+            cwd=root / cwd,
+            input=payload,
+            text=True,
+            stdout=subprocess.PIPE,
+            check=True,
+            timeout=120,
+        )
+        replay = json.loads(result.stdout)
+        for field in ("job_id", "phase", "destination_primary_key_policy_id"):
+            assert replay[field] == completed[field], (cwd, field, replay[field])
+
+
 @pytest.mark.parametrize(
     "signed_manifest",
     [
@@ -2983,6 +3035,24 @@ def test_native_encrypted_document_lifecycle(
             assert retried_job is not None, cluster.debug_logs()
             assert retried_job["job_id"] == accepted_job["job_id"]
             assert retried_job["phase"] == "succeeded"
+            assert retried_job["destination_primary_key_policy_id"] == public_policy
+            # Resolve the conflict from the durable admission while the source
+            # ref is still absent. A different policy must never reuse this job.
+            conflict = wait_until(
+                lambda: admit_public_restore(
+                    restore_request={
+                        **public_request,
+                        "destination_primary_key_policy_id": secrets.token_hex(16),
+                    },
+                    expected_status=409,
+                ),
+                timeout_s=20,
+            )
+            assert "idempotency key reused" in json.dumps(conflict), conflict
+            if os.environ.get("ANTFLY_RESTORE_SDK_REPLAY") == "1":
+                _check_sdk_restore_replay(
+                    cluster, public_restore_name, public_request, completed_job
+                )
         finally:
             displaced_ref.rename(backup_ref)
 

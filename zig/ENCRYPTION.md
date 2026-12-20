@@ -2823,6 +2823,24 @@ ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly --extra lake \
   e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle
 ```
 
+To check SDK restore admission, build the TypeScript SDK and install the
+Python SDK in its project environment. With the same OpenSSL settings and
+Go and Node on PATH, run the signed case from `zig/`:
+
+```sh
+(cd ../ts && node scripts/run-pinned-toolchain.mjs pnpm --filter @antfly/sdk build)
+uv sync --project ../py/packages/sdk
+ANTFLY_RESTORE_SDK_REPLAY=1 ANTFLY_BIN="$PWD/zig-out/bin/antfly" \
+  uv run --project e2e/antfly --extra lake pytest -q -rs \
+  'e2e/antfly/test_managed_enrollment.py::test_native_encrypted_document_lifecycle[signed-cold-worker]'
+```
+
+Require a pass without skips. With the mutable repository reference removed,
+the Go, Python and TypeScript clients must all recover the same completed
+job and destination policy using the original idempotency key. The same key
+with a different policy must return HTTP 409. This exercises the local SDK
+builds against the native server. Released packages need separate qualification.
+
 The stripped macOS arm64 Debug CLI `1e69d79bbc33` passed both coordinator
 cases with [single-generation staging](../docs/reference/backup-preflight.md#stage-a-signed-native-restore)
 and fresh clusters of three metadata and three data voters. In the data

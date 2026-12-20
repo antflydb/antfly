@@ -135,17 +135,32 @@ const projected = await client.tables.lookup('records', 'row-1', {
   decrypt: true,
 });
 
-// Backup and restore
+// Back up an encrypted document table using its configured archive writer.
+const archive = { backup_id: 'backup-001', location: 'gs://bucket/backups/products' };
 await client.tables.backup('products', {
-  backup_id: 'backup-001',
-  location: 's3://bucket/backups/products'
+  ...archive,
+  connection: 'archive-writer',
+  format: 'native',
 });
 
-await client.tables.restore('products', {
-  backup_id: 'backup-001',
-  location: 's3://bucket/backups/products'
-});
+// Restore to a new table. Supply the configured policy ID, never the key.
+const job = await client.tables.restore('recovered_products', {
+  ...archive,
+  connection: 'archive-reader',
+  destination_primary_key_policy_id: '0123456789abcdef0123456789abcdef',
+}, { idempotencyKey: 'restore-products-001' });
+console.log((await client.restoreJobs.get(job.job_id)).phase);
 ```
+
+If the restore response is lost, resubmit the same request with the same
+idempotency key. For a table backup conflict, inspect `AntflyHTTPError.body`
+for `backup_id` and `artifact_backup_id` before retrying. A
+`backup_decoder_unavailable` response requires checking voter health and versions.
+
+Use `client.clusterBackup({ ...archive, connection: 'archive-writer', format: 'native' })`
+with a fresh backup ID for a cluster archive. Inspect `status` and `tables`
+even on HTTP 200. A partial, failed or ambiguous attempt cannot be treated
+as a completed backup.
 
 ### Index Operations
 

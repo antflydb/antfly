@@ -33,6 +33,7 @@ package sdk
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -443,16 +444,44 @@ func (c *AntflyClient) CancelDocumentArtifactReprocessJob(ctx context.Context, t
 	return &result, nil
 }
 
-// Backup backs up a table
+// BackupFormat selects the archive encoding. The zero value leaves the
+// selection to the server (currently portable).
+type BackupFormat = oapi.BackupRequestFormat
+
+const (
+	BackupFormatNative   = oapi.BackupRequestFormatNative
+	BackupFormatPortable = oapi.BackupRequestFormatPortable
+)
+
+// TableBackupOptions configures a single table archive.
+type TableBackupOptions struct {
+	BackupID   string
+	Location   string
+	Connection string
+	Format     BackupFormat
+}
+
+// Backup backs up a table using the server's default format.
 func (c *AntflyClient) Backup(ctx context.Context, tableName, backupID, location, connection string) error {
+	return c.BackupWithOptions(ctx, tableName, TableBackupOptions{
+		BackupID: backupID, Location: location, Connection: connection,
+	})
+}
+
+// BackupWithOptions submits one table backup. Inspect BackupOutcomeAmbiguousError
+// for the retained generation before attempting another backup.
+func (c *AntflyClient) BackupWithOptions(ctx context.Context, tableName string, options TableBackupOptions) error {
 	if tableName == "" {
 		return fmt.Errorf("empty table name")
 	}
-
+	if options.Format != "" && !options.Format.Valid() {
+		return fmt.Errorf("invalid backup format %q", options.Format)
+	}
 	req := oapi.BackupRequest{
-		BackupId:   backupID,
-		Location:   location,
-		Connection: connection,
+		BackupId:   options.BackupID,
+		Location:   options.Location,
+		Connection: options.Connection,
+		Format:     options.Format,
 	}
 
 	resp, err := c.client.BackupTable(ctx, tableName, req)
@@ -496,6 +525,16 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 		return nil, fmt.Errorf("empty external I/O connection")
 	}
 
+	if policy := options.DestinationPrimaryKeyPolicyID; policy != "" {
+		var id [16]byte
+		if len(policy) != 2*len(id) {
+			return nil, fmt.Errorf("invalid destination primary key policy ID")
+		}
+		if _, err := hex.Decode(id[:], []byte(policy)); err != nil || id == [16]byte{} || hex.EncodeToString(id[:]) != policy {
+			return nil, fmt.Errorf("invalid destination primary key policy ID")
+		}
+	}
+
 	req := oapi.RestoreRequest{
 		BackupId:                      options.BackupID,
 		Location:                      options.Location,
@@ -518,7 +557,11 @@ func (c *AntflyClient) Restore(ctx context.Context, tableName string, options Ta
 		return nil, fmt.Errorf("restore failed: %w", readErrorResponse(resp))
 	}
 
-	return decodeRestoreJob(resp)
+	job, err := decodeRestoreJob(resp)
+	if err == nil && options.DestinationPrimaryKeyPolicyID != "" && job.DestinationPrimaryKeyPolicyId != options.DestinationPrimaryKeyPolicyID {
+		return nil, fmt.Errorf("restore job destination key policy mismatch. Reconcile the original restore before retrying")
+	}
+	return job, err
 }
 
 // RestoreJob is the durable asynchronous restore state returned by the API.
@@ -577,11 +620,34 @@ type TableBackupStatus struct {
 
 // ClusterBackup backs up multiple tables or all tables in the cluster
 func (c *AntflyClient) ClusterBackup(ctx context.Context, backupID, location, connection string, tableNames []string) (*ClusterBackupResult, error) {
+	return c.ClusterBackupWithOptions(ctx, ClusterBackupOptions{
+		BackupID: backupID, Location: location, Connection: connection, TableNames: tableNames,
+	})
+}
+
+// ClusterBackupOptions selects the archive format and tables to back up.
+// An empty TableNames selects all tables.
+type ClusterBackupOptions struct {
+	BackupID   string
+	Location   string
+	Connection string
+	TableNames []string
+	Format     BackupFormat
+}
+
+// ClusterBackupWithOptions submits one cluster backup. Check the result status
+// and individual table outcomes even when the request succeeds.
+func (c *AntflyClient) ClusterBackupWithOptions(ctx context.Context, options ClusterBackupOptions) (*ClusterBackupResult, error) {
+	format := oapi.ClusterBackupRequestFormat(options.Format)
+	if format != "" && !format.Valid() {
+		return nil, fmt.Errorf("invalid cluster backup format %q", format)
+	}
 	req := oapi.ClusterBackupRequest{
-		BackupId:   backupID,
-		Location:   location,
-		Connection: connection,
-		TableNames: tableNames,
+		BackupId:   options.BackupID,
+		Location:   options.Location,
+		Connection: options.Connection,
+		TableNames: options.TableNames,
+		Format:     format,
 	}
 
 	resp, err := c.client.Backup(ctx, req)

@@ -194,6 +194,37 @@ Use `LookupKeyWithOptions` if you do not need the version. An empty
 `Fields` string requests every field your roles permit. A projected document
 can omit values required for a full replacement.
 
+## Native backups and encrypted document restore
+
+Use separate configured connections for archive writes and recovery. For an
+encrypted document table, supply the destination policy ID to restore into
+a new table. Keep the key material on the server.
+
+```go
+err := client.BackupWithOptions(ctx, "docs", sdk.TableBackupOptions{
+    BackupID: "nightly", Location: "gs://bucket/docs", Connection: "writer",
+    Format: sdk.BackupFormatNative,
+})
+if err != nil {
+    // Inspect *sdk.BackupOutcomeAmbiguousError before retrying.
+    return err
+}
+job, err := client.Restore(ctx, "recovered_docs", sdk.TableRestoreOptions{
+    BackupID: "nightly", Location: "gs://bucket/docs", Connection: "reader",
+    IdempotencyKey: "recover-nightly",
+    DestinationPrimaryKeyPolicyID: "0123456789abcdef0123456789abcdef",
+})
+if err != nil {
+    return err
+}
+fmt.Println(job.JobId, job.Phase)
+```
+
+Reuse the same idempotency key and request after a lost restore response.
+For cluster backups use `ClusterBackupWithOptions` and inspect the overall
+status and each table result, including any retained artifact IDs. A successful
+HTTP response can report a partial, failed or ambiguous attempt.
+
 ## Internal cluster administration
 
 Use `NewInternalClientWithAdmission` for explicit limits or to share an existing

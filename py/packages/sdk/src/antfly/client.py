@@ -18,6 +18,8 @@ from antfly.client_generated.client import AuthenticatedClient
 from antfly.client_generated.models import (
     AntflyEmbedderConfig,
     AntflyEmbedderConfigProvider,
+    BackupRequest,
+    BackupTableResponse201,
     BatchRequest,
     BatchRequestInserts,
     BatchResponse,
@@ -25,6 +27,9 @@ from antfly.client_generated.models import (
     ChunkEmbeddingContext,
     ChunkEmbeddingObject,
     ChunkEmbeddingResponse,
+    ClusterBackupRequest,
+    ClusterBackupResponse,
+    ClusterRestoreRequest,
     CommitRequires,
     CreateAlgebraicIndexRequest,
     CreatedAlgebraicIndex,
@@ -62,6 +67,8 @@ from antfly.client_generated.models import (
     OllamaEmbedderConfig,
     OpenAIEmbedderConfig,
     QueryResponses,
+    RestoreJob,
+    RestoreRequest,
     SchemaValidationState,
     SchemaValidationStatus,
     SQLCatalogOperationReceipt,
@@ -90,6 +97,7 @@ from .exceptions import (
     AntflyHTTPError,
     AntflyNotFoundError,
     AntflyResponseError,
+    BackupError,
     ClientCapacityError,
     IndexMutationTemporarilyUnavailableError,
     InferenceAPIError,
@@ -1052,6 +1060,7 @@ class AntflyClient:
         *,
         _max_response_bytes: int | None = None,
         _expected_status: int | None = None,
+        _backup: bool = False,
         _response_headers: dict[str, str] | None = None,
         **kwargs: Any,
     ) -> Any:
@@ -1092,6 +1101,11 @@ class AntflyClient:
                         msg = text
                     if not msg:
                         msg = response.reason_phrase or f"HTTP {response.status_code}"
+                    if _backup and error_body is not None:
+                        detail = error_body.get("message")
+                        raise BackupError(
+                            response.status_code, detail if isinstance(detail, str) and detail else msg, error_body
+                        )
                     if (path == "/db/v1/sql" or path.startswith("/db/v1/sql/")) and error_body is not None:
                         receipt_body = error_body.get("catalog_receipt")
                         if isinstance(receipt_body, dict):
@@ -1482,6 +1496,67 @@ class AntflyClient:
             yield _iter_chunk_embeddings(response, body.get("continuation"), body["embedding"].get("model_identity"))
 
     # Table operations
+
+    def backup_table(self, table: str, request: BackupRequest) -> BackupTableResponse201:
+        """Submit once. On an ambiguous BackupError, reconcile the retained artifact before retrying."""
+        body = self._request(
+            "POST",
+            f"/db/v1/tables/{quote(table, safe='')}/backup",
+            json=request.to_dict(),
+            _expected_status=201,
+            _backup=True,
+        )
+        if not isinstance(body, dict):
+            raise AntflyResponseError("invalid table backup response", 201)
+        return BackupTableResponse201.from_dict(body)
+
+    def backup_cluster(self, request: ClusterBackupRequest) -> ClusterBackupResponse:
+        """Inspect the overall status and each table outcome even on HTTP 200."""
+        body = self._request("POST", "/db/v1/backup", json=request.to_dict(), _expected_status=200, _backup=True)
+        try:
+            return ClusterBackupResponse.from_dict(body)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise AntflyResponseError("invalid cluster backup response", 200) from exc
+
+    def restore_table(self, table: str, request: RestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:
+        """For encrypted document restores, supply the destination policy ID in the request."""
+        policy = request.destination_primary_key_policy_id
+        if not isinstance(policy, Unset) and (
+            not isinstance(policy, str)
+            or len(policy) != 32
+            or policy == "0" * 32
+            or any(c not in "0123456789abcdef" for c in policy)
+        ):
+            raise ValueError("invalid destination primary key policy ID")
+        job = self._start_restore(f"/db/v1/tables/{quote(table, safe='')}/restore", request, idempotency_key)
+        if not isinstance(policy, Unset) and job.destination_primary_key_policy_id != policy:
+            raise AntflyResponseError(
+                "restore job destination key policy mismatch. Reconcile the original restore before retrying", 202
+            )
+        return job
+
+    def restore_cluster(self, request: ClusterRestoreRequest, *, idempotency_key: str | None = None) -> RestoreJob:
+        """Submit a restore job once. Reuse the same key after a lost response."""
+        return self._start_restore("/db/v1/restore", request, idempotency_key)
+
+    def _start_restore(self, path: str, request: RestoreRequest | ClusterRestoreRequest, key: str | None) -> RestoreJob:
+        headers = {"Idempotency-Key": key} if key is not None else {}
+        body = self._request("POST", path, json=request.to_dict(), headers=headers, _expected_status=202)
+        return self._restore_job(body, 202)
+
+    def get_restore_job(self, job_id: str) -> RestoreJob:
+        """Observe a durable restore job without resubmitting the restore."""
+        body = self._request("GET", f"/db/v1/restore/jobs/{quote(job_id, safe='')}", _expected_status=200)
+        return self._restore_job(body, 200)
+
+    @staticmethod
+    def _restore_job(body: object, status: int) -> RestoreJob:
+        if not isinstance(body, dict):
+            raise AntflyResponseError("invalid restore job response", status)
+        try:
+            return RestoreJob.from_dict(body)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise AntflyResponseError("invalid restore job response", status) from exc
 
     def create_table(
         self,

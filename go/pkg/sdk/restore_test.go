@@ -36,6 +36,7 @@ import (
 	stdjson "encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/antflydb/antfly/go/pkg/sdk/oapi"
@@ -95,7 +96,7 @@ func TestClusterRestoreCarriesConnectionAndExposesDurableJobLifecycle(t *testing
 
 func TestTableRestoreOmitsEmptyIdempotencyHeader(t *testing.T) {
 	const policyID = "1234567890abcdef1234567890abcdef"
-	const job = `{"job_id":"42","attempt_id":0,"scope":"table","table_name":"docs","backup_id":"daily","phase":"queued","cancel_requested":false,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1}`
+	const job = `{"destination_primary_key_policy_id":"1234567890abcdef1234567890abcdef","job_id":"42","attempt_id":0,"scope":"table","table_name":"docs","backup_id":"daily","phase":"queued","cancel_requested":false,"published_table_count":0,"completed_table_count":0,"created_at_ms":1,"updated_at_ms":1}`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, present := r.Header[http.CanonicalHeaderKey("Idempotency-Key")]; present {
 			t.Errorf("Idempotency-Key must be absent when not configured")
@@ -192,5 +193,35 @@ func TestListBackupsPreservesAllResultsAcrossPages(t *testing.T) {
 	}
 	if len(backups) != 2 || backups[0].BackupID != "a" || backups[1].BackupID != "b" {
 		t.Fatalf("backups = %#v, want a and b", backups)
+	}
+}
+
+func TestEncryptedRestorePolicyBinding(t *testing.T) {
+	const requested = "abcdef1234567890abcdef1234567890"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Policy string `json:"destination_primary_key_policy_id"`
+		}
+		if err := stdjson.NewDecoder(r.Body).Decode(&request); err != nil || request.Policy != requested {
+			t.Errorf("unexpected request for policy %q (%v)", request.Policy, err)
+		}
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"job_id":"42","destination_primary_key_policy_id":"1234567890abcdef1234567890abcdef"}`))
+	}))
+	defer server.Close()
+	client, err := NewAntflyClient(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"bad", "00000000000000000000000000000000", "1234567890ABCDEF1234567890ABCDEF", requested} {
+		job, err := client.Restore(context.Background(), "docs", TableRestoreOptions{
+			BackupID: "day", Location: "file:///archives", Connection: "archive", DestinationPrimaryKeyPolicyID: id,
+		})
+		if id == requested && (err == nil || !strings.Contains(err.Error(), "policy mismatch")) {
+			t.Errorf("expected policy mismatch, got %v", err)
+		}
+		if err == nil || job != nil {
+			t.Errorf("accepted mismatched or invalid policy %q", id)
+		}
 	}
 }
