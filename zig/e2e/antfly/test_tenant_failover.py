@@ -2717,13 +2717,19 @@ def test_tenant_document_grant_withdrawal(tenant_cluster):
 
 @e2e_resource("antfly_process")
 def test_encrypted_tenant_document_grant_withdrawal(request, monkeypatch):
+    _check_encrypted_tenant(
+        request, monkeypatch, "tenant-withdrawal", _check_document_grant_withdrawal
+    )
+
+
+def _check_encrypted_tenant(request, monkeypatch, name, check):
     from encrypted_volumes import encrypted_image
 
-    with encrypted_image("tenant-withdrawal") as work:
+    with encrypted_image(name) as work:
         monkeypatch.setenv("TMPDIR", str(work))
         with _tenant_cluster(request, monkeypatch, encrypted_root=work) as cluster:
             assert work.is_mount() and cluster.root.stat().st_dev == work.stat().st_dev
-            _check_document_grant_withdrawal(cluster)
+            check(cluster)
     record_volume_evidence(request)
 
 
@@ -3340,7 +3346,17 @@ def test_tenant_cluster_capacity(tenant_cluster):
 
 def test_tenant_gateway_sdk(tenant_cluster):
     """Exercise the Go issuer, operator grant CAS and Zig verifier together."""
-    c = tenant_cluster
+    _check_tenant_gateway_sdk(tenant_cluster)
+
+
+@e2e_resource("antfly_process")
+def test_encrypted_tenant_gateway_sdk(request, monkeypatch):
+    _check_encrypted_tenant(
+        request, monkeypatch, "tenant-gateway", _check_tenant_gateway_sdk
+    )
+
+
+def _check_tenant_gateway_sdk(c):
     bases = _install_document_cluster(c, 2, documents=True)
     leader = c.metadata_stable_leader_id(timeout_s=30)
     assert leader

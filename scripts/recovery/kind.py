@@ -28,7 +28,7 @@ from pathlib import Path
 from recovery.archives import PLAIN_AFE_PAYLOADS, valid_lite_recovery
 from recovery.evidence import string_set, timestamp
 from recovery.key_dependency import EnvelopeDependency, valid_source_pin
-from recovery.kind_receipts import verify_receipts
+from recovery.kind_receipts import data_groups, verify_receipts
 from verify_retained_backup_keys import archive_ciphers, audit_timestamp, unique_fields
 
 
@@ -303,7 +303,7 @@ def _verify_volumes(report, claims):
         "restored_envelopes",
         len(report["rotations"]) + len(report["catalog_rotations"]),
     )
-    _count(report, "post_restore_writes", 1)
+    _count(report, "post_restore_writes", len(data_groups(report)))
 
 
 def _verify_fleet(report, audit):
@@ -315,7 +315,9 @@ def _verify_fleet(report, audit):
     cold = report["cold_catalog"]
     if cold["pvc_uids"] != [claims[n] for n in (1, 2, 3)]:
         raise ValueError("cold catalog PVC inventory changed")
-    _count(report, "offline_writes", 3)
+    groups = () if catalog else data_groups(report)
+    width = 1 if catalog else len(groups)
+    _count(report, "offline_writes", 3 * width)
     # The fixture commits once before rotation and twice per data voter
     # (catalog voter for the catalog-only drill), then once after recovery.
     for index, (check, voter) in enumerate(
@@ -325,8 +327,9 @@ def _verify_fleet(report, audit):
         committed = 1 + 2 * min(index + 1, 3)
         _count(check, "tables", committed if catalog else 1)
         if not catalog:
-            _count(check, "group", report["group"])
-            _count(check, "local_rows_per_voter", committed)
+            if data_groups(check) != groups:
+                raise ValueError("unexpected kind group order")
+            _count(check, "local_rows_per_voter", committed * width)
     _count(cold, "tables", 7 if catalog else 1)
     if catalog:
         if report["backend"] != "quepaxa-catalog":
@@ -335,11 +338,11 @@ def _verify_fleet(report, audit):
         return
     for row, voter in zip(report["isolated_reopens"], (4, 5, 6), strict=True):
         _count(row, "voter", voter)
-        _count(row, "local_rows", 7)
+        _count(row, "local_rows", 7 * width)
         if row["pvc_uid"] != claims[voter]:
             raise ValueError("isolated recovery PVC changed")
-    _count(report, "post_recovery_writes", 1)
-    _count(report, "writes", 9 if volumes else 8)
+    _count(report, "post_recovery_writes", width)
+    _count(report, "writes", (9 if volumes else 8) * width)
     if volumes:
         _verify_volumes(report, claims)
     elif any(
@@ -349,7 +352,7 @@ def _verify_fleet(report, audit):
         raise ValueError("unexpected volume recovery evidence")
 
 
-def qualify_report(report, expected):
+def qualify_report(report, expected, *, shards=None):
     """Validate the observed build and reconcile each stage of the local drill."""
     if not isinstance(report, dict) or report.get("status") != "verified":
         raise ValueError("incomplete kind recovery drill")
@@ -358,6 +361,11 @@ def qualify_report(report, expected):
         raise ValueError("kind recovery ran against a different Antfly binary")
     audit = report.get("audit")
     try:
+        if shards is not None and (
+            audit not in ("kind-data-rotation", "kind-volume-recovery")
+            or len(data_groups(report)) != shards
+        ):
+            raise ValueError("unexpected kind shard count")
         if audit == "kind-lite-recovery":
             _verify_lite(report)
         elif audit in (
@@ -372,10 +380,12 @@ def qualify_report(report, expected):
         raise ValueError("malformed kind recovery report") from exc
 
 
-def main(drill):
+def main(drill, *, data=False):
     parser = argparse.ArgumentParser(description=drill.__doc__)
     parser.add_argument("--cluster", required=True)
     parser.add_argument("--image", required=True)
+    if data:
+        parser.add_argument("--shards", type=int, choices=(1, 3), default=1)
     parser.add_argument(
         "--binary-sha256",
         type=binary_digest,
@@ -392,8 +402,9 @@ def main(drill):
                 timeout=30,
             )
         started = audit_timestamp()
-        report = drill(config, args.cluster, args.image)
-        qualify_report(report, args.binary_sha256)
+        options = {"shards": args.shards} if data else {}
+        report = drill(config, args.cluster, args.image, **options)
+        qualify_report(report, args.binary_sha256, **options)
         report.update(
             started_at=started, completed_at=audit_timestamp(), environment="kind"
         )
@@ -407,11 +418,12 @@ def replay(argv=None):
     parser.add_argument("report", type=Path)
     parser.add_argument("--binary-sha256", required=True, type=binary_digest)
     parser.add_argument("--audit", required=True)
+    parser.add_argument("--shards", type=int, choices=(1, 3))
     args = parser.parse_args(argv)
     try:
         with args.report.open() as source:
             report = json.load(source, object_pairs_hook=unique_fields)
-        qualify_report(report, args.binary_sha256)
+        qualify_report(report, args.binary_sha256, shards=args.shards)
         if (
             report["audit"] != args.audit
             or report.get("environment") != "kind"

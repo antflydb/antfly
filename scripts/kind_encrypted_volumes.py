@@ -370,7 +370,7 @@ class VolumeDrill(DataDrill):
             self.connect(node)
             verified += self.verify_envelopes(node, self.catalog_stores(node))
         self.check()
-        if self.placement() != self.group:
+        if self.placement() != self.groups:
             raise RuntimeError("restored catalog placement mismatch")
         for node in DATA:
             self.launch(node, 2)
@@ -382,23 +382,25 @@ class VolumeDrill(DataDrill):
         self.write(DATA[0])
         for node in DATA:
             self.check_rows(node, local=True)
-        if self.placement() != self.group:
+        if self.placement() != self.groups:
             raise RuntimeError("placement changed after volume restore")
         self.check_bindings(volumes, "restored")
         report.update(
             audit="kind-volume-recovery",
             volumes=volumes,
             restored_envelopes=verified,
-            post_restore_writes=1,
+            post_restore_writes=self.shards,
             writes=len(self.docs),
         )
         return report
 
 
-def drill(kubeconfig, cluster, image):
+def drill(kubeconfig, cluster, image, *, shards=1):
     """Replace all six synthetic PVCs from authenticated offline archives."""
-    return VolumeDrill(kubeconfig, cluster, image).execute()
+    scenario = VolumeDrill(kubeconfig, cluster, image)
+    scenario.shards = shards
+    return scenario.execute()
 
 
 if __name__ == "__main__":
-    main(drill)
+    main(drill, data=True)

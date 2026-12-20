@@ -301,7 +301,7 @@ def test_data_rotation_binds_session_store_to_each_replica(monkeypatch):
     import kind_encrypted_data as data
 
     drill = data.DataDrill("unused", "fixture", "fixture")
-    drill.group = 12
+    drill.groups = (12,)
 
     def read(command):
         if command[-1].endswith("root_identity.checkpoint"):
@@ -370,7 +370,7 @@ def test_isolated_read_requires_shard_local_result(monkeypatch):
     import kind_encrypted_data as data
 
     drill = data.DataDrill("unused", "fixture", "fixture")
-    drill.group = 12
+    drill.groups = (12,)
     drill.physical = "db/table"
     drill.docs = {"row0": "expected"}
     paths = []
@@ -482,7 +482,7 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
     import kind_encrypted_data as data
 
     drill = data.DataDrill("unused", "fixture", "fixture")
-    drill.group = 9
+    drill.groups = (9,)
     drill.docs = {"row0": "before", "row1": "during"}
     drill.receipts = {"docs": 41}
     drill.claims = {n: f"claim-{n}" for n in drill.diagnostic_nodes}
@@ -505,7 +505,9 @@ def test_rolling_check_requires_whole_fleet(monkeypatch, rotated, fault):
 
     monkeypatch.setattr(drill, "check_rows", read)
     monkeypatch.setattr(drill, "pvc_uid", observed.__getitem__)
-    monkeypatch.setattr(drill, "placement", lambda: 10 if fault == "placement" else 9)
+    monkeypatch.setattr(
+        drill, "placement", lambda: (10,) if fault == "placement" else (9,)
+    )
     monkeypatch.setattr(drill, "snapshot", lambda node: {"docs": 41})
     receipts = [{"store_id": "original" if fault == "reused" else "other"}]
     if fault:
@@ -544,7 +546,12 @@ def test_reopened_envelopes_match_rotation_inventory(monkeypatch):
         drill.verify_envelopes(3, [("primary", "wal", "journal")])
     with pytest.raises(RuntimeError, match="inventory"):
         drill.verify_envelopes(3, targets + [("data", "other", "apply")])
-    for output in [f"{'1' * 64}  {path}", f"{digest}  {path}.old", ""]:
+    for output in [
+        f"{digest}  {path}\n{digest}  /disk/replicas/extra/directory.key",
+        f"{'1' * 64}  {path}",
+        f"{digest}  {path}.old",
+        "",
+    ]:
         monkeypatch.setattr(voters, "run", lambda cmd: output)
         with pytest.raises(RuntimeError, match="mismatch"):
             drill.verify_envelopes(3, targets)
@@ -1083,3 +1090,152 @@ def test_replay_requires_expected_build_drill_and_kind_context(tmp_path, capsys)
     path.write_text('{"status":"failed",' + json.dumps(report)[1:])
     with pytest.raises(SystemExit, match="2"):
         replay(args)
+
+
+def multi_volume_report():
+    report = fleet_report()
+    for check in [report, *report["rolling_checks"]]:
+        del check["group"]
+        check["groups"] = [13, 9, 25]
+    for check in report["rolling_checks"]:
+        check["local_rows_per_voter"] *= 3
+    for item in report["isolated_reopens"]:
+        item["local_rows"] *= 3
+    for key in (
+        "writes",
+        "offline_writes",
+        "post_recovery_writes",
+        "post_restore_writes",
+    ):
+        report[key] *= 3
+    report["restored_envelopes"] = 48
+    return add_receipts(report)
+
+
+def test_multi_shard_kind_recovery_requires_owners_and_exact_range_order():
+    report = multi_volume_report()
+    qualify_report(report, report["binary_sha256"], shards=3)
+    for voter in (4, 5, 6):
+        paths = [r["store"] for r in report["rotations"] if r["voter"] == voter]
+        assert (
+            paths.count("data-apply-store")
+            == paths.count("api-transaction-sessions")
+            == 1
+        )
+        assert len(set(paths)) == len(paths) == 14
+        for group in report["groups"]:
+            assert f"group-{group}/node-{voter}/wal" in paths
+            assert f"data-apply-groups/group-{group}" in paths
+            assert f"group-{group}/table-db" in paths
+            assert f"group-{group}/table-db/change_journal" in paths
+    for i in range(len(report["rotations"])):
+        with pytest.raises(ValueError):
+            qualify_report(
+                dict(
+                    report,
+                    rotations=report["rotations"][:i] + report["rotations"][i + 1 :],
+                ),
+                None,
+            )
+    with pytest.raises(ValueError):
+        qualify_report(report, None, shards=1)
+    with pytest.raises(ValueError):
+        qualify_report(fleet_report(), None, shards=3)
+    for groups in (
+        [9, 13, 25],
+        [13, 13, 25],
+        [13, 9, True],
+        [13, 9, 2**63],
+        [13, 9],
+        None,
+    ):
+        with pytest.raises(ValueError):
+            qualify_report(dict(report, groups=groups), None)
+    with pytest.raises(ValueError):
+        qualify_report(dict(report, group=13), None)
+    report["rolling_checks"][-1]["groups"].reverse()
+    with pytest.raises(ValueError):
+        qualify_report(report, None)
+
+
+def test_kind_drill_checks_every_range_on_every_voter(monkeypatch):
+    import kind_encrypted_data as data
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.shards = 3
+    drill.table_id = 41
+    drill.docs = {}
+    snapshot = dict(
+        tables=[dict(table_id=41, name="docs")],
+        ranges=[
+            dict(table_id=41, group_id=group, start_key=start, end_key=end)
+            for group, start, end in [(9, "6", "c"), (13, "", "6"), (25, "c", None)]
+        ],
+        placement_intents=[
+            dict(record=dict(group_id=g, local_node_id=n))
+            for n in data.DATA
+            for g in (13, 9, 25)
+        ],
+    )
+    paths = []
+
+    def request(api, node, method, path, *args):
+        if method == "POST":
+            return 200, json.dumps(snapshot)
+        paths.append((node, path))
+        key = path.split("/documents/")[1].split("?")[0]
+        return 200, json.dumps({"body": drill.docs[key]})
+
+    monkeypatch.setattr(data, "request", request)
+    drill.groups = drill.placement()
+    assert drill.groups == (13, 9, 25)
+    monkeypatch.setattr(drill, "call", lambda *args: (201, b""))
+    drill.write(4)
+    for node in data.DATA:
+        drill.check_rows(node, local=True)
+    assert len(paths) == 9
+    for node in data.DATA:
+        for group, key in ((13, "0:row0"), (9, "8:row0"), (25, "z:row0")):
+            assert (
+                node,
+                f"/internal/v1/groups/{group}/tables/docs/documents/{key}?read_consistency=stale",
+            ) in paths
+    snapshot["placement_intents"].pop()
+    assert drill.placement() is None
+    snapshot["ranges"][0]["end_key"] = "f"
+    with pytest.raises(RuntimeError, match="ranges"):
+        drill.placement()
+
+
+def test_kind_loopback_retry_is_limited_to_address_exhaustion(monkeypatch):
+    import errno
+    import subprocess
+    import kind_encrypted_data as data
+    import kind_encrypted_voters as voters
+
+    drill = data.DataDrill("unused", "fixture", "fixture")
+    drill.docs = {"row0": "expected"}
+    pauses = []
+    monkeypatch.setattr(data.time, "sleep", pauses.append)
+    calls = iter([errno.EADDRNOTAVAIL, errno.ECONNREFUSED])
+
+    def unavailable(*args):
+        raise data.URLError(OSError(next(calls), "loopback"))
+
+    monkeypatch.setattr(drill, "call", unavailable)
+    with pytest.raises(data.URLError) as exc:
+        drill.check_rows(4)
+    assert exc.value.reason.errno == errno.ECONNREFUSED
+    assert pauses == [1]
+
+    errors = iter(["connect: can't assign requested address", "forbidden"])
+
+    def get_pod(cmd):
+        assert "get" in cmd
+        raise subprocess.CalledProcessError(1, cmd, stderr=next(errors))
+
+    monkeypatch.setattr(voters, "run", get_pod)
+    with pytest.raises(subprocess.CalledProcessError) as exc:
+        drill.connect(4)
+    assert exc.value.stderr == "forbidden"
+    assert pauses == [1, 1]

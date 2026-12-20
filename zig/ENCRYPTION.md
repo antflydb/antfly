@@ -8166,6 +8166,12 @@ It cannot request settlement. A successful probe describes the connection's
 capabilities. Each subsequent operation still needs authorization. Revocation
 can prevent an open transaction from committing, and restoring a grant at a
 new revision requires a fresh assertion.
+
+The encrypted gateway test runs the Go issuer and grant client against
+six native processes on a disposable encrypted volume, with primary,
+Raft WAL and transfer protection enabled. It checks probe rejection,
+cross-tenant denial, conflicting revisions, revocation and regrant.
+The local APFS run passed with macOS CLI SHA-256 prefix `ecfe85c883ab`.
 [Gateway integration tests](e2e/antfly/test_tenant_failover.py)
 · [Go issuer and grant lifecycle tests](../go/pkg/sdk/tenant_gateway_test.go)
 
@@ -13492,9 +13498,9 @@ uv run --no-project --python 3.12 python scripts/kind_encrypted_recovery.py --cl
 uv run --no-project --python 3.12 python scripts/kind_encrypted_voters.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 uv run --no-project --python 3.12 python scripts/kind_encrypted_data.py --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256"
 uv run --no-project --python 3.12 --with cryptography python scripts/kind_encrypted_volumes.py \
-  --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" >kind-volumes.json
+  --cluster "$CLUSTER" --image "$image" --binary-sha256 "$binary_sha256" --shards 3 >kind-volumes.json
 PYTHONPATH=scripts uv run --no-project --python 3.12 python -m recovery.kind \
-  kind-volumes.json --audit kind-volume-recovery --binary-sha256 "$binary_sha256"
+  kind-volumes.json --audit kind-volume-recovery --binary-sha256 "$binary_sha256" --shards 3
 ```
 
 Save stdout separately from progress messages on stderr. The last command
@@ -13590,12 +13596,20 @@ with strict version 1 descriptors. The [shared verifier](../scripts/recovery/kin
 matches each key and store owner and checks that rewrapping preserves
 the store ID, index enrollment and required WAL cipher.
 
-The [data drill](../scripts/kind_encrypted_data.py) places one shard on
-three QuePaxa data voters alongside three catalog voters. Each data voter
-stops in turn while the surviving pair accepts a write. Two successive
-pods rewrap the WAL, root and group apply stores, session store, table
-primary and change journal on the original PVC. The replacement voter
-starts with the new keys.
+The [data drill](../scripts/kind_encrypted_data.py) and volume drill default
+to one shard. Pass `--shards 3` to exercise three ranges on three QuePaxa
+data voters alongside three catalog voters. Supply the same count to
+offline replay to reject evidence from a different topology. Each batch
+writes one document per range, including when a data voter is offline.
+The drill checks contiguous range boundaries, placement and group order.
+
+Two successive pods rewrap the root apply store and transaction session
+store once per data voter. Each shard adds a WAL, group apply store,
+table primary and change journal. The three-shard drill checks 42 data
+envelopes and six catalog envelopes. The replacement voter starts with
+the new keys. Volume recovery enumerates directory envelopes on disk
+and compares the complete set of paths and hashes with rotation receipts.
+
 Public reads can route to a different replica. Before the first rotation,
 after each of the three data and three catalog rotations, and after cold
 recovery, the drill also reads every expected row locally on each data
@@ -13710,6 +13724,16 @@ The streaming drill passed on three local kind nodes using the existing
 stripped Linux arm64 Debug package `9dfb7c70c826`. Six sealed copies
 totaled 1,616,032 bytes. All 24 envelopes verified on fresh PVCs and
 the ninth write succeeded after recovery. Offline replay also passed.
+
+A separate three-shard run used the earlier Linux arm64 development
+binary with SHA-256 prefix `368cb966c08d`. Each isolated data voter
+read 21 rows. The six sealed copies totaled 5,140,708 bytes. All 48
+directory envelopes matched after restore. The drill wrote 27 rows
+in total, including nine while a voter was offline and three after
+volume replacement. Replay accepted the three-shard report and rejected
+it for a one-shard target. This run predates the latest QuePaxa split
+proof decoder and does not qualify that change.
+
 The larger measurements below use synthetic data outside the cluster.
 
 The [volume helper](../scripts/kind_encrypted_volumes.py) streams capture

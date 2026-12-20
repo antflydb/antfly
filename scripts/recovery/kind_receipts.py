@@ -35,7 +35,43 @@ def catalog_targets(node, incarnation):
     ]
 
 
-def data_targets(node, incarnation, application, group, root):
+def data_groups(report):
+    """Preserve range order so a restored catalog cannot exchange two shards."""
+    if "groups" in report:
+        groups = report["groups"]
+        if "group" in report or not isinstance(groups, list) or len(groups) != 3:
+            raise ValueError("invalid kind shard roster")
+    else:
+        groups = [report.get("group")]
+    return checked_groups(groups)
+
+
+def checked_groups(groups):
+    if len(groups) not in (1, 3):
+        raise ValueError("invalid kind shard roster")
+    if any(type(g) is not int or not 0 < g < 2**63 for g in groups):
+        raise ValueError("invalid kind data group")
+    if len(set(groups)) != len(groups):
+        raise ValueError("duplicate kind data group")
+    return tuple(groups)
+
+
+def data_store_count(groups):
+    return 2 + 4 * len(groups)
+
+
+def data_targets(node, incarnation, applications, root):
+    # Root projection and transaction sessions are shared across every shard.
+    targets = [
+        ("data", "data-apply-store", f"antfly/data-raft/apply/v1/{root}/root"),
+        ("primary", "api-transaction-sessions", f"antfly/data-sessions/v1/{root}"),
+    ]
+    for group, application in applications.items():
+        targets.extend(_shard_targets(node, incarnation, application, group, root))
+    return targets
+
+
+def _shard_targets(node, incarnation, application, group, root):
     table = f"group-{group}/table-db"
     primary = hashlib.sha256(
         b"antfly/embedded/directory-table-owner/v1\0"
@@ -52,9 +88,7 @@ def data_targets(node, incarnation, application, group, root):
             f"group-{group}/node-{node}/wal",
             f"quepaxa-wal/{incarnation}/{application}/{group}/1/{node}",
         ),
-        ("data", "data-apply-store", f"{apply}/root"),
         ("data", f"data-apply-groups/group-{group}", f"{apply}/group-{group}"),
-        ("primary", "api-transaction-sessions", f"antfly/data-sessions/v1/{root}"),
         ("primary", table, primary),
         ("primary", table + "/change_journal", journal),
     ]
@@ -102,12 +136,12 @@ def _verify_targets(index, node, targets):
         if (
             not row
             or row.get("wrapping_key_id") != f"{node}-{role}-2"
-            or row.get("envelope_cipher", "aes256-gcm") != "aes256-gcm"
+            or row.get("envelope_cipher") != "aes256-gcm"
         ):
             raise ValueError("missing store or wrong successor key")
         # The kind fixtures provision the default directory envelope suite.
         EnvelopeDependency.read(
-            dict(row, envelope_cipher="aes256-gcm"),
+            row,
             "directory_key",
             owner=owner,
             required=True,
@@ -142,20 +176,27 @@ def verify_receipts(report):
         _verify_targets(catalog, node, catalog_targets(node, incarnation))
     if not data:
         return
-    group = report.get("group")
-    if type(group) is not int or not 0 < group < 2**64 or group == CATALOG_GROUP:
-        raise ValueError("invalid kind data group")
-    index = _index(report.get("rotations"), range(4, 7), 6, stores, envelopes)
-    application = int(
-        _identity(
-            index,
-            4,
-            f"group-{group}/node-4/wal",
-            r"quepaxa-wal/[^/]+/([1-9][0-9]{0,19})/.*",
-        )
+    groups = data_groups(report)
+    index = _index(
+        report.get("rotations"),
+        range(4, 7),
+        data_store_count(groups),
+        stores,
+        envelopes,
     )
-    if application >= 2**64:
-        raise ValueError("invalid kind data application")
+    applications = {}
+    for group in groups:
+        application = int(
+            _identity(
+                index,
+                4,
+                f"group-{group}/node-4/wal",
+                r"quepaxa-wal/[^/]+/([1-9][0-9]{0,19})/.*",
+            )
+        )
+        if application >= 2**64:
+            raise ValueError("invalid kind data application")
+        applications[group] = application
     roots = set()
     for node in range(4, 7):
         root = _identity(
@@ -168,5 +209,5 @@ def verify_receipts(report):
             raise ValueError("invalid or duplicate kind data root")
         roots.add(root)
         _verify_targets(
-            index, node, data_targets(node, incarnation, application, group, root)
+            index, node, data_targets(node, incarnation, applications, root)
         )

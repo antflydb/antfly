@@ -35,6 +35,7 @@ def add_receipts(report):
                         store=path,
                         store_id=f"{sequence:032x}",
                         envelope_sha256=f"{sequence:064x}",
+                        envelope_cipher="aes256-gcm",
                         wrapping_key_id=key,
                         old_key_rejected=True,
                         key_dependency=dict(
@@ -56,10 +57,16 @@ def add_receipts(report):
     if report["audit"] == "kind-catalog-rotation":
         report["rotations"] = catalog
     else:
+        groups = report["groups"] if "groups" in report else [report["group"]]
         report["catalog_rotations"] = catalog
         report["rotations"] = receipts(
             range(4, 7),
-            lambda n: data_targets(n, incarnation, 17, report["group"], f"{n:032x}"),
+            lambda n: data_targets(
+                n,
+                incarnation,
+                {group: 17 + i for i, group in enumerate(groups)},
+                f"{n:032x}",
+            ),
         )
     return report
 
@@ -136,5 +143,21 @@ def test_wrong_successor_dependency(field, value):
 def test_unrelated_receipt_group(field, value):
     report = add_receipts(dict(audit="kind-data-rotation", group=91))
     report[field] = value
+    with pytest.raises(ValueError):
+        verify_receipts(report)
+
+
+def test_each_shard_requires_a_matching_application_and_explicit_cipher():
+    report = add_receipts(dict(audit="kind-volume-recovery", groups=[91, 92, 93]))
+    receipt = next(
+        row for row in report["rotations"] if row["store"] == "group-92/node-6/wal"
+    )
+    cipher = receipt.pop("envelope_cipher")
+    with pytest.raises(ValueError):
+        verify_receipts(report)
+    receipt["envelope_cipher"] = cipher
+    verify_receipts(report)
+    dep = receipt["key_dependency"]
+    dep["member"] = dep["member"].replace("/18/", "/17/")
     with pytest.raises(ValueError):
         verify_receipts(report)

@@ -17,6 +17,7 @@
 """Exercise encrypted data recovery and rolling rewrap on a local kind cluster."""
 
 import base64
+import errno
 import json
 import secrets
 import sys
@@ -26,7 +27,7 @@ from urllib.parse import quote
 
 from kind_encrypted_voters import CLI, NODES, Drill, keyring, request, run
 from recovery.kind import main, rotation_scripts
-from recovery.kind_receipts import data_targets
+from recovery.kind_receipts import checked_groups, data_store_count, data_targets
 
 DATA = (4, 5, 6)
 ROLES = ("wal", "primary", "data")
@@ -34,6 +35,16 @@ ROLES = ("wal", "primary", "data")
 
 class DataDrill(Drill):
     diagnostic_nodes = (*NODES, *DATA)
+    shards = 1
+
+    @property
+    def prefixes(self):
+        return ("",) if self.shards == 1 else ("0:", "8:", "z:")
+
+    def group_fields(self):
+        if self.shards == 1:
+            return {"group": self.groups[0]}
+        return {"groups": list(self.groups)}
 
     def create(self, kind, name, **fields):
         # Use the same PVC, init container and port forwarding as catalog voters.
@@ -211,13 +222,25 @@ class DataDrill(Drill):
         if status != 200:
             return None
         snap = json.loads(body)
-        groups = [
-            int(r["group_id"])
-            for r in snap["ranges"]
-            if int(r["table_id"]) == self.table_id
-        ]
-        if len(groups) != 1:
+        ranges = sorted(
+            (r for r in snap["ranges"] if int(r["table_id"]) == self.table_id),
+            key=lambda r: r["start_key"],
+        )
+        if len(ranges) != self.shards:
             return None
+        groups = checked_groups([int(r["group_id"]) for r in ranges])
+        bounds = tuple((r["start_key"], r["end_key"]) for r in ranges)
+        if (
+            bounds[0][0] != ""
+            or bounds[-1][1] is not None
+            or any(left[1] != right[0] for left, right in zip(bounds, bounds[1:]))
+            or getattr(self, "bounds", bounds) != bounds
+        ):
+            raise RuntimeError("invalid or changed shard ranges")
+        for prefix, (start, end) in zip(self.prefixes, bounds, strict=True):
+            if start > prefix + "row0" or (end is not None and end <= prefix + "row8"):
+                raise RuntimeError("probe keys outside their shard")
+        self.bounds = bounds
         (physical,) = [
             row["name"]
             for row in snap["tables"]
@@ -226,26 +249,44 @@ class DataDrill(Drill):
         if getattr(self, "physical", physical) != physical:
             raise RuntimeError("physical table changed during rotation")
         self.physical = physical
-        group = groups[0]
-        voters = {
-            int(p["record"]["local_node_id"])
-            for p in snap.get("placement_intents", [])
-            if int(p["record"]["group_id"]) == group
-        }
-        return group if voters == set(DATA) else None
+        for group in groups:
+            voters = [
+                int(p["record"]["local_node_id"])
+                for p in snap.get("placement_intents", [])
+                if int(p["record"]["group_id"]) == group
+            ]
+            if sorted(voters) != list(DATA):
+                return None
+        return groups
 
     def check_rows(self, node, *, local=False):
         for key, expected in self.docs.items():
             deadline = time.monotonic() + 45
             while True:
-                if local:
-                    path = (
-                        f"/internal/v1/groups/{self.group}/tables/"
-                        f"{quote(self.physical, safe='')}/documents/{key}?read_consistency=stale"
-                    )
-                    status, raw = request(self.api, node, "GET", path)
-                else:
-                    status, raw = self.call(node, "/documents/" + key)
+                try:
+                    if local:
+                        (group,) = [
+                            group
+                            for prefix, group in zip(
+                                self.prefixes, self.groups, strict=True
+                            )
+                            if key.startswith(prefix)
+                        ]
+                        path = (
+                            f"/internal/v1/groups/{group}/tables/"
+                            f"{quote(self.physical, safe='')}/documents/{key}?read_consistency=stale"
+                        )
+                        status, raw = request(self.api, node, "GET", path)
+                    else:
+                        status, raw = self.call(node, "/documents/" + key)
+                except URLError as exc:
+                    if (
+                        getattr(exc.reason, "errno", None) != errno.EADDRNOTAVAIL
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    time.sleep(1)
+                    continue
                 if status == 200 and json.loads(raw).get("body") == expected:
                     break
                 if status not in (404, 409, 503) or time.monotonic() > deadline:
@@ -255,14 +296,17 @@ class DataDrill(Drill):
                 time.sleep(0.35)
 
     def write(self, node):
-        key = "row" + str(len(self.docs))
-        marker = "private" + secrets.token_hex(18)
+        suffix = "row" + str(len(self.docs) // self.shards)
+        inserts = {
+            prefix + suffix: {"body": "private" + secrets.token_hex(18)}
+            for prefix in self.prefixes
+        }
         deadline = time.monotonic() + 45
         while True:
             status, raw = self.call(
                 node,
                 "/batch",
-                {"inserts": {key: {"body": marker}}, "sync_level": "write"},
+                {"inserts": inserts, "sync_level": "write"},
             )
             if status in (200, 201):
                 break
@@ -272,7 +316,7 @@ class DataDrill(Drill):
             ]:
                 raise RuntimeError((node, status, "write failed"))
             time.sleep(0.4)
-        self.docs[key] = marker
+        self.docs.update((key, row["body"]) for key, row in inserts.items())
         for current in DATA:
             if current in self.forwards:
                 self.check_rows(current)
@@ -287,23 +331,31 @@ class DataDrill(Drill):
             return base64.b64decode(out)
 
         identity = read("root_identity.checkpoint")
-        group = self.group
-        wal = f"group-{group}/node-{node}"
-        cursor = read(wal + "/quepaxa-applied.v1")
         if (
             len(identity) != 32
             or identity[:8] != b"AFROOTI1"
-            or len(cursor) != 92
-            or cursor[:4] != b"QPC2"
-            or int.from_bytes(cursor[4:12], "little") != group
+            or not any(identity[12:28])
         ):
-            raise RuntimeError("invalid voter identity or group")
-        app = int.from_bytes(cursor[12:20], "little")
-        if not app or app != getattr(self, "application", app):
+            raise RuntimeError("invalid voter identity")
+        applications = {}
+        for group in self.groups:
+            cursor = read(f"group-{group}/node-{node}/quepaxa-applied.v1")
+            if (
+                len(cursor) != 92
+                or cursor[:4] != b"QPC2"
+                or int.from_bytes(cursor[4:12], "little") != group
+            ):
+                raise RuntimeError("invalid voter group")
+            app = int.from_bytes(cursor[12:20], "little")
+            if not app:
+                raise RuntimeError("invalid WAL application")
+            applications[group] = app
+        if applications != getattr(self, "applications", applications):
             raise RuntimeError("inconsistent WAL application")
-        self.application = app
-        local = identity[12:28].hex()
-        return data_targets(node, self.incarnation.encode().hex(), app, group, local)
+        self.applications = applications
+        return data_targets(
+            node, self.incarnation.encode().hex(), applications, identity[12:28].hex()
+        )
 
     def rotation(self, node):
         if node in NODES:
@@ -312,13 +364,15 @@ class DataDrill(Drill):
 
     def verify_fleet(self):
         verified = super().verify_fleet()
-        if self.placement() != self.group:
+        if self.placement() != self.groups:
             raise RuntimeError("unexpected shard placement")
         for voter in DATA:
             if voter not in self.forwards:
                 raise RuntimeError(f"data voter {voter} unavailable")
             self.check_rows(voter, local=True)
-        return dict(verified, group=self.group, local_rows_per_voter=len(self.docs))
+        return dict(
+            verified, **self.group_fields(), local_rows_per_voter=len(self.docs)
+        )
 
     def rotate(self, node):
         print(f"Rotating data voter {node}", file=sys.stderr, flush=True)
@@ -365,14 +419,14 @@ class DataDrill(Drill):
         self.start()
         self.docs = {}
         self.table = "recovery_" + secrets.token_hex(5)
-        status, body = self.call(4, "", {"num_shards": 1})
+        status, body = self.call(4, "", {"num_shards": self.shards})
         if status not in (200, 201):
             raise RuntimeError((status, body[:300]))
         self.table_id = int(json.loads(body)["table_id"])
         deadline = time.monotonic() + 90
         while True:
-            self.group = self.placement()
-            if self.group:
+            self.groups = self.placement()
+            if self.groups:
                 break
             if time.monotonic() > deadline:
                 raise TimeoutError("data voter placement")
@@ -386,12 +440,12 @@ class DataDrill(Drill):
         self.verify_fleet()
         for node in DATA:
             self.rotate(node)
-        if len(self.evidence) != len(DATA) * 6:
+        if len(self.evidence) != len(DATA) * data_store_count(self.groups):
             raise RuntimeError("incomplete data rotation")
         self.rotate_catalog(write_during_rotation=False)
         isolated = self.cold_reopen()
         recovery = self.recover_catalog(self.claims)
-        if self.placement() != self.group:
+        if self.placement() != self.groups:
             raise RuntimeError("placement changed before data startup")
         # Restore quorum with only generation two mounted. Require a fresh
         # commit and local convergence after independent recovery.
@@ -406,23 +460,25 @@ class DataDrill(Drill):
             "audit": "kind-data-rotation",
             "status": "verified",
             "binary_sha256": self.binary,
-            "group": self.group,
+            **self.group_fields(),
             "writes": len(self.docs),
             "rolling_checks": self.checkpoints,
             "rotation_restarts": self.restarts,
-            "offline_writes": len(DATA),
+            "offline_writes": len(DATA) * self.shards,
             "rotations": [e for e in self.evidence if e["voter"] in DATA],
             "catalog_rotations": [e for e in self.evidence if e["voter"] in NODES],
             "cold_catalog": recovery,
             "isolated_reopens": isolated,
-            "post_recovery_writes": 1,
+            "post_recovery_writes": self.shards,
         }
 
 
-def drill(kubeconfig, cluster, image):
-    """Rotate an encrypted QuePaxa shard on three Kubernetes nodes."""
-    return DataDrill(kubeconfig, cluster, image).execute()
+def drill(kubeconfig, cluster, image, *, shards=1):
+    """Rotate encrypted QuePaxa shards on three Kubernetes nodes."""
+    scenario = DataDrill(kubeconfig, cluster, image)
+    scenario.shards = shards
+    return scenario.execute()
 
 
 if __name__ == "__main__":
-    main(drill)
+    main(drill, data=True)

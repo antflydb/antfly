@@ -296,9 +296,20 @@ class Drill:
         name = f"voter-{node}"
         deadline = time.monotonic() + 75
         while True:
-            status = json.loads(run(self.kube + ["get", "pod", name, "-o", "json"]))[
-                "status"
-            ]
+            try:
+                status = json.loads(
+                    run(self.kube + ["get", "pod", name, "-o", "json"])
+                )["status"]
+            except subprocess.CalledProcessError as exc:
+                # A busy local port-forward workload can exhaust loopback sockets.
+                # Only retry this read, within the existing readiness deadline.
+                if (
+                    "can't assign requested address" not in (exc.stderr or "")
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(1)
+                continue
             if any(c.get("ready") for c in status.get("containerStatuses", [])):
                 break
             if (
@@ -406,9 +417,24 @@ class Drill:
             raise RuntimeError("incomplete envelope inventory")
         verify_reopened(rows, node, targets)
         output = run(
-            self.kube + ["exec", f"voter-{node}", "--", "sha256sum", *sorted(expected)]
+            self.kube
+            + [
+                "exec",
+                f"voter-{node}",
+                "--",
+                "find",
+                "/disk/replicas",
+                "-name",
+                "directory.key",
+                "-exec",
+                "sha256sum",
+                "{}",
+                "+",
+            ]
         )
-        if output.splitlines() != [f"{digests[p]}  {p}" for p in sorted(expected)]:
+        if sorted(output.splitlines()) != sorted(
+            f"{digest}  {path}" for path, digest in digests.items()
+        ):
             raise RuntimeError(f"reopened envelope mismatch on voter {node}")
         return len(rows)
 
