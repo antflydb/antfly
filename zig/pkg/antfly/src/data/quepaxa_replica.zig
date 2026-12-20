@@ -153,7 +153,7 @@ pub fn Replica(comptime voters: usize) type {
                 .alloc = a,
                 .applied_sink = state_machine.noopAppliedIndexSink(),
                 .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(projection, .retain),
-                .delegate = apply.stateMachine(),
+                .delegate = apply.quepaxaStateMachine(),
             };
             var checkpoint = try genesis.openRaftImport(&log, machine.stateMachine(), results.observer(), .{
                 .plan = bundle.plan,
@@ -436,7 +436,7 @@ pub fn Replica(comptime voters: usize) type {
                 // Recovery checks the latest projection against the QuePaxa
                 // WAL even when a snapshot was prepared on the source.
                 .snapshot_builder = managed_host.dataApplySnapshotBuilderWithHistory(options.projection, .retain),
-                .delegate = options.apply.stateMachine(),
+                .delegate = options.apply.quepaxaStateMachine(),
             };
             if (successor) |input| if (input.retained_root) |path| {
                 if (!admitted and !try Checkpoint.exists(io, self.genesis.dir)) {

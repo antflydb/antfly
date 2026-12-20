@@ -46,6 +46,9 @@ pub const RuntimeConfig = struct {
     // This exceeds the production HTTP transport's five-minute per-transfer
     // deadline while still bounding a wedged queue/worker independently.
     snapshot_transport_completion_timeout_ms: u64 = 10 * 60_000,
+    // Reserve progress for other groups when one state machine is busy.
+    max_group_apply_tasks: usize = std.math.maxInt(usize),
+    max_group_apply_bytes: usize = std.math.maxInt(usize),
     max_pending_apply_tasks: usize = std.math.maxInt(usize),
     max_pending_apply_bytes: usize = std.math.maxInt(usize),
     max_pending_persistence_tasks: usize = 4,
@@ -718,6 +721,7 @@ pub const MultiRaft = struct {
     /// must never rewrite that record: decoder-first releases may legitimately
     /// read a format that their predecessor-compatible writer cannot emit.
     pub fn restoreReplica(self: *MultiRaft, desc: replica_mod.ReplicaDescriptor) !replica_mod.EnsureReplicaResult {
+        if (self.applyBusy(desc.group.group_id)) return error.ApplyInFlight;
         return try self.installDurableReplica(desc);
     }
 
@@ -747,7 +751,9 @@ pub const MultiRaft = struct {
                 if (snapshot.metadata.index == 0 or snapshot.metadata.index <= desc.group.raft_config.applied)
                     return error.InvalidRecoverySnapshot;
                 if (snapshot.data.len > self.cfg.max_single_apply_ready_bytes or
-                    !self.hasApplyCapacity(1, snapshot.data.len)) return error.SnapshotAdmissionBackpressure;
+                    (!self.hasApplyCapacity(desc.group.group_id, 1, snapshot.data.len) and
+                        !(self.pending_apply.items.len == 0 and self.cfg.max_pending_apply_tasks > 0 and
+                            self.cfg.max_group_apply_tasks > 0))) return error.SnapshotAdmissionBackpressure;
                 const snapshot_bytes = snapshot.data.len;
                 try self.reserveSnapshotBytes(snapshot_bytes);
                 var admission_owned = true;
@@ -782,7 +788,13 @@ pub const MultiRaft = struct {
         return result;
     }
 
+    pub fn applyBusy(self: *const MultiRaft, group_id: core.types.GroupId) bool {
+        const machine = self.hooks.state_machine orelse return false;
+        return machine.applyProgress(group_id) != .idle;
+    }
+
     pub fn removeReplica(self: *MultiRaft, group_id: core.types.GroupId) !void {
+        if (self.applyBusy(group_id)) return error.ApplyInFlight;
         if (!self.groups.contains(group_id)) return error.UnknownGroup;
         // The catalog is the durable admission record. Remove it before local
         // teardown so a catalog I/O failure leaves the hosted replica intact and
@@ -797,6 +809,7 @@ pub const MultiRaft = struct {
     /// durable unlink. Stop this replica without changing that catalog proof.
     /// A canceled snapshot worker must finish before its root can be renamed.
     pub fn retireReplicaPreservingCatalog(self: *MultiRaft, group_id: core.types.GroupId) !void {
+        if (self.applyBusy(group_id)) return error.ApplyInFlight;
         const incarnation = self.group_incarnations.get(group_id) orelse return;
         if (self.snapshot_worker) |worker| {
             worker.retireGroup(group_id, incarnation);
@@ -829,6 +842,7 @@ pub const MultiRaft = struct {
     }
 
     pub fn removeGroup(self: *MultiRaft, group_id: core.types.GroupId) bool {
+        if (self.applyBusy(group_id)) return false;
         const incarnation = self.group_incarnations.get(group_id) orelse return false;
         const removed = self.groups.fetchRemove(group_id) orelse return false;
         if (self.pending_persistence.fetchRemove(group_id)) |entry| {
@@ -1566,7 +1580,7 @@ pub const MultiRaft = struct {
                 const apply_bytes = pressure.snapshot_bytes +| pressure.committed_entry_bytes +| approxReadStatesSize(pending.ready.read_states);
                 const outbound_admitted = self.hasOutboundCapacity(outbox.len() +| pressure.message_count, outbox.approxBytes() +| pressure.message_bytes) or
                     (self.pending_outbox.isEmpty() and outbox.isEmpty() and pressure.message_count <= self.cfg.max_pending_outbound_messages);
-                const apply_admitted = self.hasApplyCapacity(apply_tasks, apply_bytes) or
+                const apply_admitted = self.hasApplyCapacity(group_id, apply_tasks, apply_bytes) or
                     (self.pending_apply.items.len == 0 and apply_tasks <= self.cfg.max_pending_apply_tasks);
                 if (outbound_admitted and apply_admitted) {
                     pending.operation.complete() catch |err| {
@@ -1607,7 +1621,7 @@ pub const MultiRaft = struct {
             try outbox.appendMessages(self.alloc, group_id, pending.incarnation, heartbeats);
             var reads_progressed = false;
             if (grp.raw_node.raft.read_states.items.len != 0 and
-                self.hasApplyCapacity(1, approxReadStatesSize(grp.raw_node.raft.read_states.items)))
+                self.hasApplyCapacity(group_id, 1, approxReadStatesSize(grp.raw_node.raft.read_states.items)))
             {
                 const reads = try pending.takeReads(self.alloc, grp, self.group_incarnations.get(group_id));
                 defer {
@@ -1763,6 +1777,7 @@ pub const MultiRaft = struct {
         }
         const new_apply_tasks: usize = if (ready.snapshot != null or ready.committed_entries.len > 0 or ready.read_states.len > 0) 1 else 0;
         const apply_capacity_available = self.hasApplyCapacity(
+            group_id,
             new_apply_tasks,
             apply_ready_bytes,
         );
@@ -2172,6 +2187,9 @@ pub const MultiRaft = struct {
             // A retained earlier task fences every later entry, snapshot, and
             // ReadState from the same group, even across a cursor wrap.
             if (self.apply_group_heads.get(task.group_id) != index) continue;
+            if (self.hooks.state_machine) |machine| {
+                if (machine.applyProgress(task.group_id) == .running) continue;
+            }
             attempts += 1;
             next_cursor = (index + 1) % tasks.len;
             self.applyPendingTask(task.*) catch |err| {
@@ -2363,6 +2381,7 @@ pub const MultiRaft = struct {
             while (candidates.next()) |candidate| {
                 if (candidate.value_ptr.retry_after_ns > now_ns) continue;
                 if (self.scheduler.isQuiesced(candidate.key_ptr.*)) continue;
+                if (self.applyBusy(candidate.key_ptr.*)) continue;
                 if (selected_group_id == null or candidate.value_ptr.enqueue_sequence < selected.enqueue_sequence) {
                     selected_group_id = candidate.key_ptr.*;
                     selected = candidate.value_ptr.*;
@@ -2642,9 +2661,21 @@ pub const MultiRaft = struct {
             self.pending_outbox.approxBytes() +| total_bytes <= self.cfg.max_pending_outbound_bytes;
     }
 
-    fn hasApplyCapacity(self: *const MultiRaft, new_tasks: usize, new_bytes: usize) bool {
+    fn hasApplyCapacity(self: *const MultiRaft, group_id: core.types.GroupId, new_tasks: usize, new_bytes: usize) bool {
+        if (new_tasks == 0 and new_bytes == 0) return true;
         var pending_bytes: usize = 0;
-        for (self.pending_apply.items) |task| pending_bytes +|= task.approx_bytes;
+        var group_tasks: usize = 0;
+        var group_bytes: usize = 0;
+        for (self.pending_apply.items) |task| {
+            pending_bytes +|= task.approx_bytes;
+            if (task.group_id != group_id) continue;
+            group_tasks += 1;
+            group_bytes +|= task.approx_bytes;
+        }
+        // Allow one large first task within the host budget. Otherwise an
+        // idle group can be starved indefinitely by a busy neighbour.
+        if (group_tasks +| new_tasks > self.cfg.max_group_apply_tasks) return false;
+        if (group_tasks > 0 and group_bytes +| new_bytes > self.cfg.max_group_apply_bytes) return false;
         return self.pending_apply.items.len +| new_tasks <= self.cfg.max_pending_apply_tasks and
             pending_bytes +| new_bytes <= self.cfg.max_pending_apply_bytes;
     }
@@ -3913,6 +3944,13 @@ test "multi raft recovered snapshot admission failure leaves no live replica" {
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_apply.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.pending_snapshot_bytes.load(.acquire));
     runtime.cfg.max_pending_snapshot_bytes = 1024;
+    // A recovered snapshot may exceed the ordinary backlog. Keep the hard
+    // per-Ready limit and the independent snapshot reservation authoritative.
+    runtime.cfg.max_pending_apply_bytes = 1;
+    runtime.cfg.max_single_apply_ready_bytes = 1;
+    try std.testing.expectError(error.SnapshotAdmissionBackpressure, runtime.ensureReplica(descriptor));
+    try std.testing.expect(runtime.group(7) == null);
+    runtime.cfg.max_single_apply_ready_bytes = 1024;
     try std.testing.expect((try runtime.ensureReplica(descriptor)).created);
     try std.testing.expectEqual(@as(usize, 1), runtime.pending_apply.items.len);
     try std.testing.expect(runtime.removeGroup(7));

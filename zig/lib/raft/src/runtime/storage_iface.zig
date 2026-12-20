@@ -320,6 +320,8 @@ pub const SnapshotSource = struct {
     }
 };
 
+pub const ApplyProgress = enum { idle, running, ready };
+
 // StateMachine owns apply-side effects for one hosted group.
 // Implementations must consume the slices synchronously and must not retain them.
 pub const StateMachine = struct {
@@ -356,6 +358,9 @@ pub const StateMachine = struct {
         /// True only for failures whose retained task can be safely replayed.
         /// Deferral must not publish apply/read completion. Other groups and
         /// persisted transport may continue while this group's task is held.
+        /// Pending work fences physical retirement until the same ordered
+        /// head has collected its completion on the driver.
+        apply_progress: ?*const fn (*anyopaque, core.types.GroupId) ApplyProgress = null,
         is_apply_retryable: ?*const fn (ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool = null,
         retire_group: ?*const fn (
             ptr: *anyopaque,
@@ -385,6 +390,11 @@ pub const StateMachine = struct {
         read_states: []const core.ReadState,
     ) !void {
         return try self.vtable.apply_ready(self.ptr, group_id, snapshot, committed_entries, read_states);
+    }
+
+    pub fn applyProgress(self: StateMachine, group_id: core.types.GroupId) ApplyProgress {
+        const progress = self.vtable.apply_progress orelse return .idle;
+        return progress(self.ptr, group_id);
     }
 
     pub fn isApplyRetryable(self: StateMachine, group_id: core.types.GroupId, err: anyerror) bool {

@@ -31,6 +31,7 @@ pub const DataStateMachine = struct {
                 .prepare_snapshot = prepareSnapshot,
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
+                .apply_progress = applyProgress,
                 .is_apply_retryable = isApplyRetryable,
                 .retire_group = retireGroup,
             },
@@ -90,7 +91,11 @@ pub const DataStateMachine = struct {
                 }
             }
         }
-        if (!apply_owned_projection and committed_entries.len > 0) {
+        // The ordered head cannot change until collection. A ready native
+        // job proves that its raw projection already succeeded. In particular
+        // do not re-encode or re-apply an entire multi-entry batch per job.
+        const resuming = if (self.delegate) |delegate| delegate.applyProgress(group_id) == .ready else false;
+        if (!resuming and !apply_owned_projection and committed_entries.len > 0) {
             if (self.snapshot_builder) |snapshot_builder| {
                 const payload = try mod.encodeCommittedEntries(self.alloc, committed_entries);
                 defer self.alloc.free(payload);
@@ -115,6 +120,12 @@ pub const DataStateMachine = struct {
         else
             0;
         if (applied_index > 0) try self.applied_sink.setAppliedIndex(group_id, applied_index);
+    }
+
+    fn applyProgress(ptr: *anyopaque, group_id: u64) raft_engine.runtime.storage_iface.ApplyProgress {
+        const self: *DataStateMachine = @ptrCast(@alignCast(ptr));
+        const delegate = self.delegate orelse return .idle;
+        return delegate.applyProgress(group_id);
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {

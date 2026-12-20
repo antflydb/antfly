@@ -520,6 +520,12 @@ pub fn dataRaftConfig(group: u64, node: u64, peers: []const u64) raft_engine.cor
     };
 }
 
+// Opt in only on a local qualification build. File-image replicas and
+// synchronous state machines keep their existing execution contract.
+fn qualifyOrderedApply() bool {
+    return DataServer.trace_statement_rounds and @import("antfly_platform").env.getenvBool("ANTFLY_TEST_ORDERED_APPLY");
+}
+
 pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     var cfg: raft_engine.runtime.RuntimeConfig = .{};
     // The empty-queue liveness grant must remain large enough for one accepted
@@ -527,6 +533,12 @@ pub fn dataRaftRuntimeConfig() raft_engine.runtime.RuntimeConfig {
     // accidental unbounded clone can exhaust the process.
     cfg.max_single_outbound_ready_bytes = data_raft_max_single_ready_bytes;
     cfg.max_single_apply_ready_bytes = data_raft_max_single_ready_bytes;
+    if (qualifyOrderedApply()) {
+        cfg.max_group_apply_tasks = 4;
+        cfg.max_group_apply_bytes = data_raft_max_regular_ready_bytes;
+        cfg.max_pending_apply_tasks = 128;
+        cfg.max_pending_apply_bytes = 4 * data_raft_max_regular_ready_bytes;
+    }
     // WAL persistence accounts for the unstable batch, its owned storage
     // messages, responses and committed entries. As on metadata, permit
     // one bounded Ready when the normal shared queue is empty.
@@ -1237,6 +1249,46 @@ threadlocal var slowest_apply: ApplyTiming = .{};
 threadlocal var current_apply: ApplyTiming = .{};
 
 pub const RaftTableApplyStateMachine = struct {
+    // Only the storage call can leave the Raft driver. Neither the callback
+    // nor the result owns a Ready, borrowed registration or Raft host pointer.
+    const StatementJob = struct {
+        alloc: std.mem.Allocator,
+        owner: *antfly.public_api.ProvisionedKernelOwnerSource,
+        record: std.json.Parsed(@import("statement_route.zig").Record),
+        decoded: @import("statement_entry.zig").Owned,
+        group: u64,
+        term: u64,
+        index: u64,
+        elapsed_ns: u64 = 0,
+
+        pub fn run(job: *@This()) !void {
+            const start = platform_time.monotonicNs();
+            defer job.elapsed_ns = platform_time.monotonicNs() -| start;
+            try job.owner.applyDecodedStatementAtRaftEntry(job.alloc, job.group, job.record.value.target(), .{ .term = job.term, .index = job.index }, &job.decoded, terminalFailure);
+        }
+
+        pub fn deinit(job: *@This()) void {
+            job.decoded.deinit(job.alloc);
+            job.record.deinit();
+        }
+    };
+    const Workers = raft_engine.runtime.apply_worker.OrderedStorage(StatementJob, 4);
+
+    fn terminalFailure(err: anyerror, batch: antfly.db.types.BatchRequest) bool {
+        return ExpectedApplyFailure.forRequest(err, batch) != null;
+    }
+
+    fn applyProgress(ptr: *anyopaque, group_id: u64) raft_engine.runtime.storage_iface.ApplyProgress {
+        const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
+        if (self.workers) |*workers| return workers.progress(group_id);
+        return .idle;
+    }
+
+    fn drainStorage(self: *RaftTableApplyStateMachine) void {
+        if (self.workers) |*workers| workers.deinit();
+        self.workers = null;
+    }
+
     const RetryApplyCheckpoint = struct {
         native_snapshot_installed: u64 = 0,
         completed_index: u64 = 0,
@@ -1703,6 +1755,11 @@ pub const RaftTableApplyStateMachine = struct {
     /// Borrowed from the managed host, which applies the raw projection first.
     /// Its exact-index arbitration receipt also survives a delegate retry.
     topology_apply_store: ?*DataRaftApplyStore = null,
+    workers: ?Workers = null,
+    // Driver-owned. The retirement slice is borrowed until reconcile.finish
+    // or rollback. No new apply may race a durable removal in this window.
+    retiring_storage: []const u64 = &.{},
+    storage_closing: bool = false,
     statement_server: ?*DataServer = null,
     // Borrowed only for one synchronous leader append under data_raft_mutex.
     statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8, target: ?[32]u8 = null, successor: ?@import("merge_membership_admission.zig").Successor = null } = null,
@@ -1776,6 +1833,7 @@ pub const RaftTableApplyStateMachine = struct {
     }
 
     pub fn deinit(self: *RaftTableApplyStateMachine) void {
+        self.drainStorage();
         self.write_source.quiesce();
         self.write_source.deinit();
         self.applied_indexes.deinit(self.alloc);
@@ -2213,12 +2271,34 @@ pub const RaftTableApplyStateMachine = struct {
 
     /// Raw apply has already validated the ordered entry and durably
     /// recorded its identity. Reopen only that binding, never a live route.
-    fn applyStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry) !void {
+    fn applyStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, can_dispatch: bool) !void {
         if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
         const projection = self.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        if (can_dispatch) if (self.workers) |*workers| {
+            if (workers.progress(group_id) != .idle) {
+                var job = workers.take(group_id, entry.term, entry.index) catch |err| switch (err) {
+                    error.ApplyWorkersBusy => return error.RaftApplyWriterUnavailable,
+                    error.IntentConflict => {
+                        self.recordApplyFailure(group_id, entry.index, entry.term, .intent_conflict);
+                        return;
+                    },
+                    else => return err,
+                } orelse unreachable;
+                defer job.deinit();
+                if (DataServer.trace_statement_rounds and job.elapsed_ns >= 100 * std.time.ns_per_ms)
+                    std.log.warn("ordered storage completion group={d} elapsed_ms={d}", .{ group_id, job.elapsed_ns / std.time.ns_per_ms });
+                return self.finishStatementEntry(group_id, entry, job.record.value.table, &job.decoded);
+            }
+        };
+        if (can_dispatch and !self.storage_closing) {
+            if (self.workers) |*workers| {
+                if (!workers.hasCapacity()) return error.RaftApplyWriterUnavailable;
+            }
+        }
         var record = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
-        defer record.deinit();
+        var owns_record = true;
+        defer if (owns_record) record.deinit();
         const control = @import("statement_route.zig");
         if (control.changesRoute(entry.data)) {
             const install = try control.decodeInstall(self.alloc, group_id, record.value.installed, entry.data);
@@ -2234,30 +2314,49 @@ pub const RaftTableApplyStateMachine = struct {
         }
         const target = record.value.target();
         const owner_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
-        var decoded = owner.applyReturningStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, entry.data, struct {
-            fn isTerminal(err: anyerror, batch: antfly.db.types.BatchRequest) bool {
-                return ExpectedApplyFailure.forRequest(err, batch) != null;
+        var decoded = try @import("statement_entry.zig").decode(self.alloc, target, entry.data);
+        defer if (owns_record) decoded.deinit(self.alloc);
+        if (can_dispatch and !self.storage_closing and decoded.participant_body != null) {
+            if (self.workers) |*workers| {
+                workers.submit(group_id, entry.term, entry.index, .{
+                    .alloc = self.alloc,
+                    .owner = owner,
+                    .record = record,
+                    .decoded = decoded,
+                    .group = group_id,
+                    .term = entry.term,
+                    .index = entry.index,
+                }) catch |err| switch (err) {
+                    error.ApplyWorkersBusy => return error.RaftApplyWriterUnavailable,
+                    else => return err,
+                };
+                owns_record = false;
+                return error.RaftApplyWriterUnavailable;
             }
-        }.isTerminal) catch |err| {
+        }
+        owner.applyDecodedStatementAtRaftEntry(self.alloc, group_id, target, .{ .term = entry.term, .index = entry.index }, &decoded, terminalFailure) catch |err| {
             if (err != error.IntentConflict) return err;
             self.recordApplyFailure(group_id, entry.index, entry.term, .intent_conflict);
             return;
         };
-        defer decoded.deinit(self.alloc);
+        if (DataServer.trace_statement_rounds) current_apply.owner = platform_time.monotonicNs() -| owner_start;
+        return self.finishStatementEntry(group_id, entry, target.table, &decoded);
+    }
+
+    fn finishStatementEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry, table: []const u8, decoded: *const @import("statement_entry.zig").Owned) !void {
         if (decoded.backup_rejection) |err| {
             self.recordApplyFailure(group_id, entry.index, entry.term, ExpectedApplyFailure.fromError(err) orelse return err);
             return;
         }
         const invalidation_start = if (DataServer.trace_statement_rounds) platform_time.monotonicNs() else 0;
-        if (DataServer.trace_statement_rounds) current_apply.owner = invalidation_start -| owner_start;
-        if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(target.table, rows.req);
-        if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(target.table, .{});
+        if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(table, rows.req);
+        if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(table, .{});
         if (DataServer.trace_statement_rounds) current_apply.invalidation = platform_time.monotonicNs() -| invalidation_start;
         if (DataServer.trace_statement_rounds) {
             // The storage owner runs in a separately compiled module.
             // Observe its successful return before any enrichment barrier
             // or response failure can hide a committed entry.
-            if (decoded.coordinator_event) |event| event.trace(target.table);
+            if (decoded.coordinator_event) |event| event.trace(table);
             current_apply.phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
         }
     }
@@ -2878,11 +2977,27 @@ pub const RaftTableApplyStateMachine = struct {
     };
 
     pub fn stateMachine(self: *RaftTableApplyStateMachine) raft_engine.runtime.storage_iface.StateMachine {
+        return self.bindApply(.raft);
+    }
+
+    // Queue slots and retirement fences are protected by the data Raft
+    // driver. QuePaxa drives this same table owner from its own checkpoint
+    // cursor, including during import. Never inspect or resume a Raft job
+    // through that cursor, even if the numeric group id matches.
+    pub fn quepaxaStateMachine(self: *RaftTableApplyStateMachine) raft_engine.runtime.storage_iface.StateMachine {
+        return self.bindApply(.quepaxa);
+    }
+
+    const ApplyDriver = enum { raft, quepaxa };
+
+    fn bindApply(self: *RaftTableApplyStateMachine, comptime driver: ApplyDriver) raft_engine.runtime.storage_iface.StateMachine {
         return .{
             .ptr = self,
-            .vtable = &.{
-                .apply_ready = applyReady,
-                .apply_ready_with_projection = applyReadyWithProjection,
+            // The delegate outlives this binding frame.
+            .vtable = comptime &.{
+                .apply_ready = applyCallback(driver, false),
+                .apply_ready_with_projection = applyCallback(driver, true),
+                .apply_progress = if (driver == .raft) applyProgress else null,
                 .is_apply_retryable = isApplyRetryable,
                 .retire_group = retireGroup,
             },
@@ -2893,26 +3008,19 @@ pub const RaftTableApplyStateMachine = struct {
         return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
     }
 
-    fn applyReady(
-        ptr: *anyopaque,
-        group_id: raft_engine.core.types.GroupId,
-        snapshot: ?raft_engine.core.types.Snapshot,
-        committed_entries: []const raft_engine.core.Entry,
-        read_states: []const raft_engine.core.ReadState,
-    ) !void {
-        const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
-        try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, false);
-    }
-
-    fn applyReadyWithProjection(
-        ptr: *anyopaque,
-        group_id: u64,
-        snapshot: ?raft_engine.core.types.Snapshot,
-        committed_entries: []const raft_engine.core.Entry,
-        read_states: []const raft_engine.core.ReadState,
-    ) !void {
-        const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
-        try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, true);
+    fn applyCallback(comptime driver: ApplyDriver, comptime own_projection: bool) @FieldType(raft_engine.runtime.storage_iface.StateMachine.VTable, "apply_ready") {
+        return struct {
+            fn run(
+                ptr: *anyopaque,
+                group_id: u64,
+                snapshot: ?raft_engine.core.types.Snapshot,
+                committed_entries: []const raft_engine.core.Entry,
+                read_states: []const raft_engine.core.ReadState,
+            ) anyerror!void {
+                const self: *RaftTableApplyStateMachine = @ptrCast(@alignCast(ptr));
+                try self.applyReadyInternal(group_id, snapshot, committed_entries, read_states, own_projection, driver);
+            }
+        }.run;
     }
 
     fn projectOrdinaryEntry(self: *RaftTableApplyStateMachine, group_id: u64, entry: raft_engine.core.Entry) !void {
@@ -2960,7 +3068,9 @@ pub const RaftTableApplyStateMachine = struct {
         committed_entries: []const raft_engine.core.Entry,
         read_states: []const raft_engine.core.ReadState,
         own_projection: bool,
+        driver: ApplyDriver,
     ) !void {
+        if (driver == .raft and std.mem.indexOfScalar(u64, self.retiring_storage, group_id) != null) return error.RaftApplyWriterUnavailable;
         // Publish only the quorum observation before apply. Ordinary strong
         // readers still require noteApplied; frozen readers can now reject a
         // target beyond their snapshot without waiting on their own apply lock.
@@ -3051,7 +3161,7 @@ pub const RaftTableApplyStateMachine = struct {
                 defer if (trace) {
                     statement_ns = platform_time.monotonicNs() -| projected;
                 };
-                self.applyStatementEntry(group_id, entry) catch |err| switch (@as(anyerror, err)) {
+                self.applyStatementEntry(group_id, entry, driver == .raft and snapshot == null and !own_projection) catch |err| switch (@as(anyerror, err)) {
                     error.ArtifactCatalogDrift, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending => return error.RaftApplyWriterUnavailable,
                     error.SplitSourceProjectionNotReady,
                     error.StorageBusy,
@@ -13843,7 +13953,26 @@ pub const DataServer = struct {
         self: *DataServer,
         deadline: antfly.common.runtime_lifecycle.ShutdownDeadline,
     ) void {
+        self.finishStorageWork(deadline) catch return;
         self.quiesceBackgroundTracked(deadline, null);
+    }
+
+    // Stop dispatch before maintenance or kernel owners stop. Keep normal
+    // ordered completion on the driver, including any preceding checkpoints.
+    // A timed-out shutdown keeps the pool and owners alive for another pass.
+    fn finishStorageWork(self: *DataServer, deadline: antfly.common.runtime_lifecycle.ShutdownDeadline) !void {
+        if (!DataServer.trace_statement_rounds) return;
+        const sm = self.data_raft_apply orelse return;
+        while (true) {
+            if (self.data_raft_mutex.tryLock()) {
+                sm.storage_closing = true;
+                const drained = if (sm.workers) |*pool| pool.empty() else true;
+                self.data_raft_mutex.unlock();
+                if (drained) return;
+            }
+            if (deadline.expired()) return error.Timeout;
+            try self.sleepDataRaftRetry(std.time.ns_per_ms);
+        }
     }
 
     fn quiesceBackgroundTracked(
@@ -13910,6 +14039,7 @@ pub const DataServer = struct {
         if (self.external_provider_users_quiesced) return;
         var native_shutdown_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer native_shutdown_arena.deinit();
+        try self.finishStorageWork(deadline);
         self.quiesceBackgroundTracked(deadline, supervisor);
         if (supervisor) |owner| owner.enterShutdownStage(.provider_relations);
         if (self.quepaxa_shards) |host| {
@@ -32565,6 +32695,29 @@ pub const DataServer = struct {
             return err;
         };
 
+        // Fence removal before any provider or durable catalog changes.
+        // Do not examine driver-owned slots during unlocked catalog I/O.
+        var retiring: ?*RaftTableApplyStateMachine = null;
+        if (reconcile.removals.len != 0) {
+            lockAtomic(&self.data_raft_mutex);
+            defer self.data_raft_mutex.unlock();
+            if (self.data_raft_apply) |sm| if (sm.workers) |*pool| {
+                for (reconcile.removals) |group| {
+                    if (pool.progress(group) != .idle or sm.retiring_storage.len != 0) {
+                        reconcile.abortDurable() catch {};
+                        return error.ApplyInFlight;
+                    }
+                }
+                sm.retiring_storage = reconcile.removals;
+                retiring = sm;
+            };
+        }
+        defer if (retiring) |sm| {
+            lockAtomic(&self.data_raft_mutex);
+            sm.retiring_storage = &.{};
+            self.data_raft_mutex.unlock();
+        };
+
         var ordinary_retirement_count: usize = 0;
         for (reconcile.removals) |group_id| {
             if (!groupIdInSlice(fenced_hidden_removals.items, group_id)) ordinary_retirement_count += 1;
@@ -37409,6 +37562,9 @@ pub const DataServer = struct {
                         remote_metadata.catalogSource(),
                         raft_backend_runtime,
                     );
+                    if (comptime linked_storage) {
+                        if (cfg.data_raft_state_backend == .wal and qualifyOrderedApply()) apply_sm.workers = RaftTableApplyStateMachine.Workers.init(alloc);
+                    }
                     break :blk apply_sm;
                 };
 

@@ -231,3 +231,107 @@ test "queued apply worker consumes successful prefix when a later task fails" {
     try std.testing.expectEqual(@as(usize, 1), recorder.second_applies);
     try std.testing.expectEqual(@as(usize, 0), worker.tasks.items.len);
 }
+
+/// Bounded native storage work for a single Raft driver. Only the driver
+/// touches the slots, except that a worker owns its Job until done is set.
+/// Jobs own their inputs. No thread borrows a group, Ready or queue address.
+/// The driver must collect each result before advancing its applied frontier.
+pub fn OrderedStorage(comptime Job: type, comptime width: usize) type {
+    return struct {
+        const Self = @This();
+        const Slot = struct {
+            group: u64,
+            term: u64,
+            index: u64,
+            job: Job,
+            future: std.Io.Future(void) = undefined,
+            done: std.atomic.Value(bool) = .init(false),
+            failure: ?anyerror = null,
+
+            fn run(slot: *Slot) void {
+                slot.job.run() catch |err| {
+                    slot.failure = err;
+                };
+                slot.done.store(true, .release);
+            }
+        };
+
+        io_impl: std.Io.Threaded,
+        slots: [width]?*Slot = @splat(null),
+        alloc: std.mem.Allocator,
+
+        pub fn init(alloc: std.mem.Allocator) Self {
+            return .{ .alloc = alloc, .io_impl = std.Io.Threaded.init(alloc, .{
+                .async_limit = .nothing,
+                .concurrent_limit = .limited(width),
+            }) };
+        }
+
+        pub fn hasCapacity(self: *const Self) bool {
+            for (self.slots) |slot| if (slot == null) return true;
+            return false;
+        }
+
+        pub fn empty(self: *const Self) bool {
+            for (self.slots) |slot| if (slot != null) return false;
+            return true;
+        }
+
+        pub fn progress(self: *const Self, group: u64) storage_iface.ApplyProgress {
+            for (self.slots) |item| {
+                const slot = item orelse continue;
+                if (slot.group == group) return if (slot.done.load(.acquire)) .ready else .running;
+            }
+            return .idle;
+        }
+
+        /// Consumes the job only on success. No admission wait and no
+        /// unbounded overflow queue behind a saturated worker pool.
+        pub fn submit(self: *Self, group: u64, term: u64, index: u64, job: Job) !void {
+            if (self.progress(group) != .idle) return error.ApplyAlreadyPending;
+            for (&self.slots) |*item| {
+                if (item.* != null) continue;
+                const slot = try self.alloc.create(Slot);
+                errdefer self.alloc.destroy(slot);
+                slot.* = .{ .group = group, .term = term, .index = index, .job = job };
+                slot.future = self.io_impl.io().concurrent(Slot.run, .{slot}) catch return error.ApplyWorkersBusy;
+                item.* = slot;
+                return;
+            }
+            return error.ApplyWorkersBusy;
+        }
+
+        /// A completed job is still a retirement fence until collected.
+        /// The same group id cannot be reused during that interval.
+        pub fn take(self: *Self, group: u64, term: u64, index: u64) !?Job {
+            for (&self.slots) |*item| {
+                const slot = item.* orelse continue;
+                if (slot.group != group) continue;
+                if (slot.term != term or slot.index != index) return error.ApplyIdentityMismatch;
+                if (!slot.done.load(.acquire)) return error.ApplyWorkersBusy;
+                slot.future.await(self.io_impl.io());
+                item.* = null;
+                defer self.alloc.destroy(slot);
+                if (slot.failure) |err| {
+                    slot.job.deinit();
+                    return err;
+                }
+                return slot.job;
+            }
+            return null;
+        }
+
+        /// Stop the driver before shutdown. Never join outstanding storage
+        /// operations under the driver lock or after releasing the owners.
+        pub fn deinit(self: *Self) void {
+            for (self.slots) |item| {
+                const slot = item orelse continue;
+                slot.future.await(self.io_impl.io());
+                slot.job.deinit();
+                self.alloc.destroy(slot);
+            }
+            self.io_impl.deinit();
+            self.* = undefined;
+        }
+    };
+}

@@ -3934,6 +3934,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
         var decoded = try @import("../data/statement_entry.zig").decode(alloc, target, bytes);
         errdefer decoded.deinit(alloc);
+        try self.applyDecodedStatementAtRaftEntry(alloc, group_id, target, position, &decoded, terminal_failure);
+        return decoded;
+    }
+
+    pub fn applyDecodedStatementAtRaftEntry(
+        self: *ProvisionedKernelOwnerSource,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        target: @import("../data/statement_entry.zig").Target,
+        position: db_types.OrderedApplyReceipt,
+        decoded: *@import("../data/statement_entry.zig").Owned,
+        terminal_failure: *const fn (anyerror, db_types.BatchRequest) bool,
+    ) !void {
+        if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
         const fence = try std.json.Stringify.valueAlloc(alloc, target.fence.*, .{});
         defer alloc.free(fence);
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
@@ -3945,7 +3959,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
                     decoded.backup_rejection = rejection;
                     lease.entry.apply_handoff_until_ns.store(0, .release);
-                    return decoded;
+                    return;
                 },
                 else => {},
             };
@@ -3956,7 +3970,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             return err;
         };
         lease.entry.apply_handoff_until_ns.store(0, .release);
-        return decoded;
+        return;
     }
 
     /// Apply one exact committed Raft entry. The provider persists the log

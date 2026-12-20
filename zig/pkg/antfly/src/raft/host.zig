@@ -898,6 +898,7 @@ pub const Host = struct {
     }
 
     pub fn removeReplica(self: *Host, group_id: u64) !void {
+        if (self.runtime_host.applyBusy(group_id)) return error.ApplyInFlight;
         if (self.runtime_host.group(group_id) == null) return error.UnknownGroup;
         // Persist removal intent before tearing down the live owner. A catalog
         // failure therefore remains retryable through normal reconciliation.

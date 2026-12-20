@@ -30,6 +30,7 @@ pub const RoutedStateMachine = struct {
                 .prepare_snapshot = prepareSnapshot,
                 .build_snapshot = buildSnapshot,
                 .apply_ready = applyReady,
+                .apply_progress = applyProgress,
                 .is_apply_retryable = isApplyRetryable,
                 .retire_group = retireGroup,
             },
@@ -76,6 +77,12 @@ pub const RoutedStateMachine = struct {
                 try observer.onReadStates(group_id, read_states);
             }
         }
+    }
+
+    fn applyProgress(ptr: *anyopaque, group_id: u64) raft_engine.runtime.storage_iface.ApplyProgress {
+        const self: *RoutedStateMachine = @ptrCast(@alignCast(ptr));
+        const target = if (self.metadata_group_id != null and group_id == self.metadata_group_id.?) self.metadata_state_machine else self.data_state_machine;
+        return target.applyProgress(group_id);
     }
 
     fn isApplyRetryable(ptr: *anyopaque, group_id: u64, err: anyerror) bool {

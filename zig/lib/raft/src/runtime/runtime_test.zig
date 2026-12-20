@@ -3836,3 +3836,142 @@ test "multi raft completed incoming snapshot still requires apply admission" {
     try std.testing.expectEqual(@as(usize, 1), apply.apply_calls);
     try std.testing.expectEqual(@as(u64, 5), store.snapshot_state.metadata.index);
 }
+
+test "multi raft blocked storage head isolates healthy reads writes and ticks for ten seconds" {
+    const Fixture = struct {
+        const Job = struct {
+            blocked: bool,
+            gate: *std.atomic.Value(bool),
+
+            pub fn run(job: *@This()) !void {
+                const start = clock.monotonicNs();
+                while (job.blocked and !job.gate.load(.acquire)) {
+                    if (clock.elapsedSinceNs(start) > 20 * std.time.ns_per_s) return error.TestDeadline;
+                    sleepOneMillisecond();
+                }
+            }
+            pub fn deinit(_: *@This()) void {}
+        };
+        const Pool = runtime.apply_worker.OrderedStorage(Job, 2);
+        pool: Pool,
+        gate: std.atomic.Value(bool) = .init(false),
+        reads: [2]usize = .{ 0, 0 },
+        writes: [2]usize = .{ 0, 0 },
+
+        fn progress(ptr: *anyopaque, group: u64) runtime.storage_iface.ApplyProgress {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.pool.progress(group);
+        }
+        fn retry(_: *anyopaque, _: u64, err: anyerror) bool {
+            return err == error.ApplyWorkersBusy;
+        }
+        fn apply(ptr: *anyopaque, group: u64, _: ?core.types.Snapshot, entries: []const core.Entry, reads: []const core.ReadState) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const i = group - 1;
+            if (entries.len > 0) {
+                const last = entries[entries.len - 1];
+                if (last.index > 1) {
+                    if (try self.pool.take(group, last.term, last.index)) |job| {
+                        var completed = job;
+                        completed.deinit();
+                        self.writes[i] += entries.len;
+                    } else {
+                        try self.pool.submit(group, last.term, last.index, .{ .blocked = group == 1, .gate = &self.gate });
+                        return error.ApplyWorkersBusy;
+                    }
+                }
+            }
+            self.reads[i] += reads.len;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var slow = core.MemoryStorage.init(alloc);
+    defer slow.deinit();
+    var healthy = core.MemoryStorage.init(alloc);
+    defer healthy.deinit();
+    var storage = StorageRecorder{ .alloc = alloc };
+    defer storage.deinit();
+    var fixture = Fixture{ .pool = Fixture.Pool.init(alloc) };
+    defer fixture.pool.deinit();
+    var host = runtime.MultiRaft.init(alloc, .{ .max_group_apply_tasks = 2, .max_pending_apply_tasks = 5 }, .{
+        .group_storage = storage.iface(),
+        .state_machine = .{ .ptr = &fixture, .vtable = &.{ .apply_ready = Fixture.apply, .apply_progress = Fixture.progress, .is_apply_retryable = Fixture.retry } },
+    });
+    defer host.deinit();
+    defer fixture.gate.store(true, .release);
+    for ([_]*core.MemoryStorage{ &slow, &healthy }, 1..) |store, id| {
+        try storage.registerStore(id, store);
+        try addSingleNodeGroup(&host, id, store, true);
+        try host.campaignGroup(id);
+        _ = try drainGroup(&host, id);
+    }
+    try host.propose(1, "blocked");
+    _ = try host.drainReady(8);
+    try std.testing.expect(host.applyBusy(1));
+    try std.testing.expectError(error.ApplyInFlight, host.removeReplica(1));
+    try std.testing.expect(!host.removeGroup(1));
+    try host.readIndex(1, "must-wait");
+    try host.propose(1, "next");
+    const start = clock.monotonicNs();
+    for (0..10) |second| {
+        try host.tickGroup(2);
+        try host.propose(2, "healthy");
+        try host.readIndex(2, "independent");
+        while (clock.elapsedSinceNs(start) < (second + 1) * std.time.ns_per_s) {
+            _ = try host.drainReady(8);
+            sleepOneMillisecond();
+        }
+        try std.testing.expectEqual(second + 1, fixture.reads[1]);
+        try std.testing.expectEqual(second + 1, fixture.writes[1]);
+        try std.testing.expectEqual(second + 2, host.group(2).?.status().applied_index);
+        try std.testing.expectEqual(@as(u64, 1), host.group(1).?.status().applied_index);
+        try std.testing.expectEqual(@as(usize, 0), fixture.reads[0]);
+        try std.testing.expectEqual(@as(usize, 0), fixture.writes[0]);
+    }
+    fixture.gate.store(true, .release);
+    for (0..2000) |_| {
+        _ = try host.drainReady(8);
+        if (fixture.reads[0] == 1 and fixture.writes[0] == 2) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.reads[0]);
+    try std.testing.expectEqual(@as(usize, 2), fixture.writes[0]);
+    try std.testing.expectEqual(@as(u64, 3), host.group(1).?.status().applied_index);
+    try std.testing.expectEqual(@as(usize, 0), host.pending_apply.items.len);
+}
+
+test "ordered storage saturation and failed completion do not release a newer head" {
+    const Job = struct {
+        released: *usize,
+        fail: bool,
+        pub fn run(self: *@This()) !void {
+            if (self.fail) return error.SyntheticApplyFailure;
+        }
+        pub fn deinit(self: *@This()) void {
+            self.released.* += 1;
+        }
+    };
+    var releases: usize = 0;
+    var pool = runtime.apply_worker.OrderedStorage(Job, 2).init(std.testing.allocator);
+    defer pool.deinit();
+    const job = Job{ .released = &releases, .fail = false };
+    try pool.submit(1, 2, 1, .{ .released = &releases, .fail = true });
+    try pool.submit(2, 3, 1, job);
+    try std.testing.expectError(error.ApplyWorkersBusy, pool.submit(3, 1, 1, job));
+    try std.testing.expectError(error.ApplyAlreadyPending, pool.submit(1, 2, 2, job));
+    try std.testing.expectError(error.ApplyIdentityMismatch, pool.take(1, 3, 1));
+    try std.testing.expectError(error.ApplyIdentityMismatch, pool.take(1, 2, 2));
+    try std.testing.expect(!pool.hasCapacity());
+    for (0..2000) |_| {
+        if (pool.progress(1) == .ready and pool.progress(2) == .ready) break;
+        sleepOneMillisecond();
+    }
+    try std.testing.expectError(error.SyntheticApplyFailure, pool.take(1, 2, 1));
+    try std.testing.expectEqual(@as(usize, 1), releases);
+    try std.testing.expect(pool.hasCapacity());
+    try std.testing.expect((try pool.take(1, 2, 1)) == null);
+    var completed = (try pool.take(2, 3, 1)).?;
+    completed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), releases);
+    try std.testing.expect(pool.empty());
+}
