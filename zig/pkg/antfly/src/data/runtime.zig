@@ -2243,6 +2243,10 @@ pub const RaftTableApplyStateMachine = struct {
         }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(target.table, rows.req);
         if (DataServer.trace_statement_rounds) {
+            // The storage owner runs in a separately compiled module.
+            // Observe its successful return before any enrichment barrier
+            // or response failure can hide a committed entry.
+            if (decoded.coordinator_event) |event| event.trace(target.table);
             timing_phase = if (decoded.committed_participant) "commit" else decoded.operation_tag;
         }
         if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(target.table, .{});

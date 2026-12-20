@@ -315,28 +315,31 @@ pub const Participant = struct {
                 });
             },
         }
-        // Observe successful application on the coordinator shard even
-        // when a later enrichment barrier or lost reply prevents an ACK.
-        // This diagnostic never participates in visibility decisions.
-        if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace) {
-            if (ordinal == 0 and self.groups.len > 1) self.traceApplied(table);
-        }
     }
 
-    fn traceApplied(self: Participant, table: []const u8) void {
+    fn coordinatorEvent(self: Participant, group: u64) ?CoordinatorEvent {
+        if (self.groups.len < 2 or self.groups[0] != group) return null;
+        return .{ .id = self.id, .event = switch (self.operation) {
+            .begin, .purge => return null,
+            .prepare => .prepare,
+            .decision => |decision| if (decision.commit != null) .commit else .abort,
+            .complete => |ack| if (ack.seal) .seal else .retire,
+        } };
+    }
+};
+
+const CoordinatorEvent = struct {
+    id: [16]u8,
+    event: enum { prepare, commit, abort, seal, retire },
+
+    pub fn trace(self: CoordinatorEvent, table: []const u8) void {
         if (std.c.getenv("ANTFLY_HOURLY_RETIREMENT\x00") == null) return;
-        const event: []const u8 = switch (self.operation) {
-            .begin, .purge => return,
-            .prepare => "prepare",
-            .decision => |decision| if (decision.commit != null) "commit" else "abort",
-            .complete => |ack| if (ack.seal) "seal" else "retire",
-        };
         var key = std.crypto.hash.Blake3.init(.{});
         key.update(table);
         key.update(&self.id);
         var tag: [16]u8 = undefined;
         key.final(&tag);
-        std.debug.print("statement_terminal id={s} event={s}\n", .{ std.fmt.bytesToHex(tag, .lower), event });
+        std.debug.print("statement_terminal id={s} event={s}\n", .{ std.fmt.bytesToHex(tag, .lower), @tagName(self.event) });
     }
 };
 
@@ -735,8 +738,11 @@ pub const Owned = struct {
     participant_body: ?[]u8 = null,
     operation_tag: []const u8 = "statement",
     committed_participant: bool = false,
+    coordinator_event: if (trace_enabled) ?CoordinatorEvent else void = if (trace_enabled) null else {},
     stamp: Stamp.Bytes,
     rows: ?batch.OwnedBatchRequest,
+
+    const trace_enabled = @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace;
 
     pub fn deinit(self: *Owned, a: std.mem.Allocator) void {
         if (self.source) |control| {
@@ -1303,7 +1309,14 @@ fn decodeCommand(a: std.mem.Allocator, target: Target, bytes: []const u8) !Owned
         defer phase.deinit();
         // Leave .rows empty. The split projector and changefeed must
         // never observe an intent as a committed row.
-        return .{ .stamp = wire.statement_v1, .rows = null, .participant_body = try a.dupe(u8, body), .operation_tag = @tagName(phase.value.operation), .committed_participant = phase.value.operation == .decision and phase.value.operation.decision.commit != null };
+        return .{
+            .stamp = wire.statement_v1,
+            .rows = null,
+            .participant_body = try a.dupe(u8, body),
+            .operation_tag = @tagName(phase.value.operation),
+            .committed_participant = phase.value.operation == .decision and phase.value.operation.decision.commit != null,
+            .coordinator_event = if (Owned.trace_enabled) phase.value.coordinatorEvent(target.fence.route.group_id) else {},
+        };
     }
     return .{ .stamp = wire.statement_v1, .operation_tag = @tagName(payload), .rows = try decodeRows(a, payload, wire.statement_rows) };
 }
