@@ -17,6 +17,7 @@
 
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 
@@ -350,3 +351,102 @@ def _population_and_lock_ownership(server, client, api_url, restore_url, restart
     for identifier in (connection, other):
         closed = client.delete(api_url + "/sql/connections/" + identifier, timeout=10)
         assert closed.status_code in (200, 204), closed.text
+
+
+@pytest.fixture
+def snapshot_preparation_authority(monkeypatch):
+    monkeypatch.setenv("ANTFLY_SQL_PREPARATION_SECRET", secrets.token_hex(32))
+    monkeypatch.setenv("ANTFLY_SQL_PREPARATION_ISSUER", "snapshot-renewal")
+
+
+@pytest.mark.usefixtures("snapshot_preparation_authority")
+@_replication_backends(
+    data_voters=4,
+    enroll_store_roots=True,
+    auth_enabled=True,
+    shared_bootstrap_admin=True,
+)
+def test_repeatable_read_renews_remote_snapshot(three_by_three_backup_cluster):
+    """An idle gateway must retain the original cut beyond the owner token TTL."""
+    from helpers import wait_until
+    from test_online_merge_recovery import wait_for_constraint_activation
+
+    cluster = three_by_three_backup_cluster
+    table = "snapshot_renewal"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        created = execute_distributed_sql(
+            cluster,
+            session,
+            cluster.data_api_urls[0],
+            f"CREATE TABLE {table}(id BIGINT PRIMARY KEY, status TEXT)",
+        )
+        cluster.table_ids[table] = int(created["ddl_receipt"]["table_id"])
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(
+                table, shard_count=1, replica_count=3
+            ),
+            timeout_s=90,
+        )
+        assert topology, cluster.debug_logs()
+        (group,) = topology[1]
+        if cluster.backend == "raft":
+            cluster.wait_for_group_leader(group)
+        wait_for_constraint_activation(cluster, session, table)
+        snapshot = cluster.metadata_snapshot(0, request_timeout_s=10)
+        members = {
+            int(record["local_node_id"])
+            for intent in snapshot["placement_intents"]
+            if int((record := intent["record"])["group_id"]) == group
+        }
+        assert len(members) == 3, members
+        (gateway_id,) = set(cluster.data_node_ids) - members
+        gateway = cluster.data_api_urls[cluster.data_node_ids.index(gateway_id)]
+        writer = cluster.data_api_urls[cluster.data_node_ids.index(min(members))]
+        execute_distributed_sql(
+            cluster, session, writer, f"INSERT INTO {table} VALUES (1,'original')"
+        )
+        opened = session.post(gateway + "/sql/connections", json={}, timeout=10)
+        assert opened.status_code == 200, opened.text
+        connection = opened.json()["connection_id"]
+
+        def statement(query):
+            response = session.post(
+                gateway + "/sql",
+                json={"statement": query, "connection_id": connection},
+                timeout=30,
+            )
+            assert response.status_code == 200, (response.text, cluster.debug_logs())
+            return response.json()
+
+        read = f"SELECT status FROM {table} WHERE id=1"
+        statement("BEGIN")
+        statement("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        assert statement(read)["rows"] == [["original"]]
+        execute_distributed_sql(
+            cluster, session, writer, f"UPDATE {table} SET status='later' WHERE id=1"
+        )
+        assert execute_distributed_sql(cluster, session, writer, read)["rows"] == [
+            ["later"]
+        ]
+        # retained_read_rpc.max_lease_ms is 30 seconds. No foreground request
+        # on this connection can extend the token during the idle interval.
+        time.sleep(32)
+        assert statement(read)["rows"] == [["original"]]
+        statement("ROLLBACK")
+        assert statement(read)["rows"] == [["later"]]
+        # A read-committed query needs no transaction-wide snapshot, but
+        # switching isolation after returning its rows must still fail.
+        statement("BEGIN ISOLATION LEVEL READ COMMITTED")
+        assert statement(read)["rows"] == [["later"]]
+        rejected = session.post(
+            gateway + "/sql",
+            json={
+                "statement": "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+                "connection_id": connection,
+            },
+            timeout=30,
+        )
+        assert rejected.status_code == 400, rejected.text
+        assert rejected.json()["code"] == "25001", rejected.text
+        statement("ROLLBACK")

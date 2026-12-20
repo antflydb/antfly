@@ -1539,6 +1539,15 @@ Earlier Raft restore runs hit the shutdown watchdog during metadata
 reads. HTTP-only servers now drain SQL maintenance on shutdown even
 when the PostgreSQL listener is disabled.
 
+The 109th scenario covers remote SQL snapshot renewal. The first Raft
+run lost the snapshot after 32 seconds without foreground requests.
+The renewal pass had required a transferable session lease even on
+gateways that own their sessions locally. Both engines passed in 114
+seconds on the stripped Debug server with SHA-256
+`02c0fe43b152a4038c9ab763894c370d72cf7d4e80985105c147765b65bcddc2`.
+The test also verifies that changing isolation after the first
+read-committed query returns SQLSTATE `25001`.
+
 The [tenant recovery suite](../../e2e/antfly/README.md#tenant-recovery-across-replication-backends)
 used a stripped Debug build of `66d392e69e` on macOS arm64. The Go SDK
 stream and log checks passed all six cases, including a fresh restore of

@@ -252,6 +252,14 @@ ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest -n0 \
   e2e/antfly/test_sql_population.py
 ```
 
+The repeatable-read case adds a fourth data node and opens a connection
+on the node outside the table's three voters. The fixture supplies a fresh
+SQL preparation issuer and secret to the cluster. A concurrent writer
+changes a row while the connection is idle for longer than a remote
+snapshot lease. The connection must see the old row until rollback and
+the new row afterward. The same test checks that a read-committed query
+prevents a subsequent isolation change in that transaction.
+
 ## Rolling restart and upgrade recovery
 
 The rolling test starts three metadata and three data voters. It kills one
