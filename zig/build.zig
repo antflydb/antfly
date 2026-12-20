@@ -1493,7 +1493,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     // release below must see their shared compiler/linker/runtime consumers.
     for ([_][]const u8{ "lib-test", "antfly-unit-test", "inference-test", "inference-finetune-test", "unit-test-inventory", "antfly-api-sql-extension-originals-test", "antfly-metadata-sql-extension-test", "sql-package-callable-test" }) |name|
         unit_gate.dependOn(&b.top_level_steps.get(name).?.step);
-    if (strip) @import("pkg/antfly/build/runtime.zig").stripBuildGraph(b);
+    @import("antfly_platform").strip_policy.apply(b, optimize, strip);
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
     @import("build_support/compile_memory.zig").applyMemoryOverrides(b);

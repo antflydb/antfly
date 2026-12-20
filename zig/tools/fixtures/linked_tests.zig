@@ -20,7 +20,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const native_link = b.option(bool, "native-link", "Use the native archive test linker") orelse false;
     const early_provider = b.option(bool, "early-provider", "Attach provider metadata before consumer splitting") orelse false;
-    const strip = b.option(bool, "strip", "Qualify the stripped native link profile") orelse false;
+    const strip = @import("antfly_platform").strip_policy.option(b, optimize);
     const filters = @import("build_test_filters.zig").select(b.allocator, buildArguments(b) orelse &.{}, &.{"fixture"});
     const error_logs = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/test_error_logs.zig"),
@@ -108,7 +108,7 @@ pub fn build(b: *std.Build) void {
         concurrent.dependOn(&child.step);
     }
     if (native_link) linked.finalizeNativeLinks(b);
-    if (strip) @import("build_support/embedded/shared_library.zig").stripBuildGraph(b);
+    @import("antfly_platform").strip_policy.apply(b, optimize, strip);
 }
 
 fn buildArguments(b: *std.Build) ?[]const []const u8 {

@@ -1,0 +1,102 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+
+pub fn option(b: *std.Build, optimize: std.lang.Optimize) bool {
+    const override = b.option(bool, "strip", "Omit debug information from binaries, benchmarks and tests (default on for all release modes)");
+    return resolve(optimize, override);
+}
+
+fn resolve(optimize: std.lang.Optimize, override: ?bool) bool {
+    return override orelse (optimize != .debug);
+}
+
+test "strip follows the build mode unless explicitly overridden" {
+    try std.testing.expect(!resolve(.debug, null));
+    try std.testing.expect(resolve(.safe, null));
+    try std.testing.expect(resolve(.fast, null));
+    try std.testing.expect(resolve(.small, null));
+    inline for (.{ .debug, .safe, .fast, .small }) |mode| {
+        try std.testing.expect(resolve(mode, true));
+        try std.testing.expect(!resolve(mode, false));
+    }
+}
+
+pub fn setStripRecursively(module: *std.Build.Module, visited: *std.AutoHashMap(*std.Build.Module, void)) void {
+    const result = visited.getOrPut(module) catch @panic("OOM");
+    if (result.found_existing) return;
+
+    module.strip = true;
+    // Zig test roots otherwise retain error tracing while stripped provider
+    // archives disable it. Io futures contain trace-dependent native state;
+    // make that ABI choice explicit for every participant in this profile.
+    module.error_tracing = false;
+    for (module.import_table.values()) |imported_module| {
+        setStripRecursively(imported_module, visited);
+    }
+}
+
+pub fn isStrippedArm64LinuxDebug(target: std.Target, optimize: ?std.lang.Optimize, strip: bool) bool {
+    return target.cpu.arch == .aarch64 and target.os.tag == .linux and target.abi == .gnu and optimize == .debug and strip;
+}
+
+test "stripped ARM64 Linux Debug settings apply only to the GNU Debug target" {
+    const arm = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    try std.testing.expect(isStrippedArm64LinuxDebug(arm, .debug, true));
+    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .fast, true));
+    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .debug, false));
+    var other = arm;
+    other.abi = .musl;
+    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
+    other = arm;
+    other.cpu.arch = .x86_64;
+    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
+}
+
+/// Shared imports must use the same debug-information profile as every
+/// consumer. LLVM can crash when an unstripped test references declarations
+/// from a module stripped by a production archive in the same build graph.
+pub fn apply(b: *std.Build, optimize: std.lang.Optimize, strip: bool) void {
+    // Zig defaults to stripping Small when a module leaves strip unset.
+    if (!strip and optimize != .small) return;
+    var steps = std.AutoHashMap(*std.Build.Step, void).init(b.allocator);
+    defer steps.deinit();
+    var modules = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
+    defer modules.deinit();
+    for (b.top_level_steps.values()) |root| stripStep(&root.step, strip, &steps, &modules);
+}
+
+fn stripStep(step: *std.Build.Step, strip: bool, steps: *std.AutoHashMap(*std.Build.Step, void), modules: *std.AutoHashMap(*std.Build.Module, void)) void {
+    if ((steps.getOrPut(step) catch @panic("OOM")).found_existing) return;
+    if (step.cast(std.Build.Step.Compile)) |artifact| {
+        if (strip) setStripRecursively(artifact.root_module, modules);
+        // Public API and CAPI test objects exceed AArch64 branch range in a
+        // single text section. The final ELF link can thunk between sections.
+        if (strip and artifact.kind == .test_obj) {
+            const target = (artifact.root_module.resolved_target orelse step.owner.graph.host).result;
+            if (isStrippedArm64LinuxDebug(target, artifact.root_module.optimize, true)) artifact.link_function_sections = true;
+        }
+        // Library dependencies are added by Build.Serialize after build()
+        // returns. Follow the authored links now so their roots receive the
+        // same profile as the consumer rather than retaining debug tracing.
+        for (artifact.root_module.getGraph().modules) |module| {
+            if (!strip and module.strip == null) module.strip = false;
+            for (module.link_objects.items) |link| if (link == .other_step)
+                stripStep(&link.other_step.step, strip, steps, modules);
+        }
+    }
+    for (step.dependencies.items) |dependency| stripStep(dependency, strip, steps, modules);
+}

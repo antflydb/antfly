@@ -20,9 +20,9 @@ pub fn releaseVersion(b: *std.Build) []const u8 {
 }
 
 pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
-    const strip = b.option(bool, "strip", "Omit debug information from grep builds") orelse false;
+    const strip = @import("antfly_platform").strip_policy.option(b, optimize);
     addConfigured(b, target, optimize, releaseVersion(b), strip);
-    if (strip) @import("../../build_support/embedded/shared_library.zig").stripBuildGraph(b);
+    @import("antfly_platform").strip_policy.apply(b, optimize, strip);
 }
 
 pub fn addConfigured(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, release_version: []const u8, strip: bool) void {

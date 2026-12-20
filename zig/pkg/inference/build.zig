@@ -130,7 +130,9 @@ pub fn build(b: *std.Build) void {
         .{};
     const target = b.standardTargetOptions(.{ .default_target = default_target });
     const optimize = b.standardOptimizeOption(.{});
-    const strip = b.option(bool, "strip", "Omit debug information from release artifacts") orelse false;
+    const strip_policy = @import("antfly_platform").strip_policy;
+    const strip = strip_policy.option(b, optimize);
+    defer strip_policy.apply(b, optimize, strip);
     const shared_lib_root = resolveSharedLibRoot(b);
 
     // Backend options

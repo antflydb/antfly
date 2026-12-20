@@ -15,6 +15,7 @@
 
 const std = @import("std");
 const platform_build = @import("build_support.zig");
+pub const strip_policy = @import("strip.zig");
 pub const ModuleOptions = platform_build.ModuleOptions;
 pub const createModule = platform_build.createModule;
 pub const addModule = platform_build.addModule;
