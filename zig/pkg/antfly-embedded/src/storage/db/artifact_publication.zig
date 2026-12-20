@@ -1426,15 +1426,17 @@ pub const Dispatcher = struct {
         return applied;
     }
 
+    fn enqueueOwned(self: Dispatcher, namespace: Namespace, command: []const u8, token: *const WorkToken) !DispatchReceipt {
+        const enqueue = self.enqueue_owned_status orelse return error.ArtifactPublicationPending;
+        var receipt: DispatchReceipt = .{};
+        errdefer receipt.release();
+        try @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len, token, &receipt));
+        return receipt;
+    }
+
     pub fn submitTracked(self: Dispatcher, namespace: Namespace, command: []const u8) !DispatchReceipt {
-        if (self.work_token) |*token| {
-            const enqueue = self.enqueue_owned_status orelse return error.ArtifactPublicationPending;
-            var receipt: DispatchReceipt = .{};
-            errdefer receipt.release();
-            @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len, token, &receipt)) catch |err|
-                return submissionError(err);
-            return receipt;
-        }
+        if (self.work_token) |*token|
+            return self.enqueueOwned(namespace, command, token) catch |err| return submissionError(err);
         const enqueue = self.enqueue_tracked_status orelse {
             try self.submit(namespace, command);
             return .{};
@@ -1447,6 +1449,12 @@ pub const Dispatcher = struct {
     }
 
     pub fn enqueueCommand(self: Dispatcher, namespace: Namespace, command: []const u8) !void {
+        // Forgoing receipt observation must never drop the producer fence.
+        if (self.work_token) |*token| {
+            var receipt = try self.enqueueOwned(namespace, command, token);
+            receipt.release();
+            return;
+        }
         if (self.enqueue_status) |enqueue|
             return @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len));
         const enqueue = self.enqueue orelse return error.ArtifactCatalogDrift;
@@ -1498,6 +1506,42 @@ test "ordered artifact inventory producer dispatch backpressure is not terminal 
     try std.testing.expectError(error.OutOfMemory, dispatcher.submit(@splat(1), "bounded command"));
     harness.failure = error.InvalidBatchRequest;
     try std.testing.expectError(error.InvalidBatchRequest, dispatcher.submit(@splat(1), "bounded command"));
+}
+
+test "ordered artifact inventory producer dispatch preserves authority without a receipt" {
+    const Harness = struct {
+        owner: WorkToken = @splat(1),
+        accepted: usize = 0,
+        released: usize = 0,
+        fn release(ctx: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.released += 1;
+        }
+        fn owned(ptr: *anyopaque, _: *const Namespace, _: [*]const u8, _: usize, token: *const WorkToken, receipt: *DispatchReceipt) callconv(.c) owner_abi.Status {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            receipt.* = .{ .ctx = ptr, .release_fn = release };
+            if (!std.mem.eql(u8, &self.owner, token)) return .not_leader;
+            self.accepted += 1;
+            return .ok;
+        }
+        fn unowned(_: *anyopaque, _: Namespace, _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var harness: Harness = .{};
+    var dispatcher: Dispatcher = .{ .ptr = &harness, .work_token = harness.owner, .enqueue = Harness.unowned };
+    try std.testing.expectError(error.ArtifactPublicationPending, dispatcher.submit(@splat(1), "missing callback"));
+    dispatcher.enqueue_owned_status = Harness.owned;
+    harness.owner = @splat(2);
+    try std.testing.expectError(error.NotLeader, dispatcher.enqueueCommand(@splat(1), "old"));
+    try std.testing.expectError(error.ArtifactPublicationPending, dispatcher.submit(@splat(1), "old"));
+    try std.testing.expectError(error.ArtifactPublicationPending, dispatcher.submitTracked(@splat(1), "old"));
+    try std.testing.expectEqual(0, harness.accepted);
+    try std.testing.expectEqual(3, harness.released);
+    dispatcher.work_token = harness.owner;
+    try dispatcher.submit(@splat(1), "fresh");
+    try std.testing.expectEqual(1, harness.accepted);
+    try std.testing.expectEqual(4, harness.released);
 }
 
 test "privacy publication callback carries stable backpressure statuses" {

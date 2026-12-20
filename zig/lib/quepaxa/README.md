@@ -727,9 +727,16 @@ must show no published artifact while the replacement response is held.
 After release, each gateway must return the replacement result. The source
 revision stays unchanged throughout the test on both engines.
 
-A second QuePaxa test returns ownership to the original voter before releasing
-the first response. It checks the same incarnation and node with a higher
-assignment generation. The in-memory output cache keys both pending attempts
+A second test returns ownership to the original voter before releasing
+the first response. It verifies a higher Raft term or a higher QuePaxa
+assignment generation on that voter. The QuePaxa check also verifies the
+same group incarnation and configuration. Both dispatch paths retain the
+producer's original token even when the caller discards the receipt.
+Replicated servers reject provider output without that token. Catalog
+updates, recovery hints and validated maintenance pages can acquire fresh
+authority because ordered apply checks their durable preconditions.
+
+The in-memory output cache keys both pending attempts
 and completed outputs by the rendered input and work token. This lets a retry
 reuse the response within one assignment and prevents a later assignment
 from resubmitting that response under fresh authority.

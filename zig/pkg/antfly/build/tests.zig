@@ -9193,6 +9193,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "ordered artifact inventory semantic",
         "producer dispatch preserves foreign named failures",
         "ordered artifact inventory producer dispatch backpressure is not terminal inference failure",
+        "ordered artifact inventory producer dispatch preserves authority without a receipt",
         "privacy publication callback carries stable backpressure statuses",
         "ordered artifact inventory resolver authored review",
         "DistributedCandidateSource",

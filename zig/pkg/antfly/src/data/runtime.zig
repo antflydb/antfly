@@ -11153,6 +11153,38 @@ pub const DataServer = struct {
         try enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt, wire_token);
     }
 
+    fn artifactPublicationClass(alloc: std.mem.Allocator, namespace: [24]u8, command: []const u8, require_control: bool) !artifact_publication_dispatch.Queue.Class {
+        const local = @import("antfly_local_sources");
+        const catalog_proposal = local.storage_db_artifact_catalog_proposal.isProposal(command);
+        if (catalog_proposal) {
+            var catalog = try local.storage_db_artifact_catalog_proposal.decode(alloc, command);
+            defer catalog.deinit();
+            if (!std.mem.eql(u8, &catalog.value.namespace, &namespace)) return error.IdentityNamespaceMismatch;
+        }
+        const recovery = try local.storage_db_artifact_publication_transport.RecoveryHint.decode(command);
+        if (recovery) |hint| {
+            if (!std.mem.eql(u8, &namespace, &hint.namespace)) return error.IdentityNamespaceMismatch;
+            return .control;
+        }
+        if (catalog_proposal or std.mem.startsWith(u8, command, "ACP1")) return .control;
+
+        const codec = local.storage_db_artifact_publication_transport_codec;
+        const control = codec.controlAdmissionHint(command);
+        if (!require_control) return if (control) .control else .producer;
+
+        // Both replicated routes can acquire fresh authority for receipt-guarded
+        // maintenance. Provider results must retain the pre-computation fence.
+        if (!control or command.len > codec.chunk_bytes) return error.ArtifactPublicationPending;
+        var decoded = try codec.decodeBorrowed(alloc, command);
+        defer decoded.deinit();
+        switch (decoded.command.mode) {
+            .activate, .baseline, .validate_inputs, .complete_streams, .reconcile_units => {},
+            else => return error.ArtifactPublicationPending,
+        }
+        if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;
+        return .control;
+    }
+
     fn enqueueArtifactPublicationObserved(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: ?*artifact_publication_dispatch.Receipt, authored_work: ?artifact_publication_dispatch.WorkToken) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
@@ -11184,45 +11216,9 @@ pub const DataServer = struct {
                 quepaxa_work = work;
             },
         }
-        const local = @import("antfly_local_sources");
-        const catalog_proposal = local.storage_db_artifact_catalog_proposal.isProposal(command);
-        if (catalog_proposal) {
-            var catalog = try local.storage_db_artifact_catalog_proposal.decode(self.alloc, command);
-            defer catalog.deinit();
-            if (!std.mem.eql(u8, &catalog.value.namespace, &namespace)) return error.IdentityNamespaceMismatch;
-        }
-        const recovery = try local.storage_db_artifact_publication_transport.RecoveryHint.decode(command);
-        const legacy_catalog = std.mem.startsWith(u8, command, "ACP1");
-        const class: artifact_publication_dispatch.Queue.Class = if (catalog_proposal or recovery != null or local.storage_db_artifact_publication_transport_codec.controlAdmissionHint(command) or (route == .mounted and legacy_catalog)) .control else .producer;
-        const acquire_work_token = switch (route) {
-            .raft => false,
-            .unavailable => unreachable,
-            .mounted => work: {
-                if (authored_work != null) break :work false;
-                if (recovery) |hint| {
-                    // Storage identifies the durable upload and the ordered
-                    // command revalidates that incarnation before consuming it.
-                    if (!std.mem.eql(u8, &namespace, &hint.namespace)) return error.IdentityNamespaceMismatch;
-                    break :work true;
-                }
-                // Catalog and receipt-guarded control pages can take a fresh
-                // assignment here. Inference results carry their own proof.
-                if (!catalog_proposal and !legacy_catalog) {
-                    if (class != .control or command.len > local.storage_db_artifact_publication_transport_codec.chunk_bytes)
-                        return error.ArtifactPublicationPending;
-                    var decoded = try local.storage_db_artifact_publication_transport_codec.decodeBorrowed(self.alloc, command);
-                    defer decoded.deinit();
-                    switch (decoded.command.mode) {
-                        // Unit reconciliation verifies child receipts at apply
-                        // and cannot publish any provider output.
-                        .activate, .baseline, .validate_inputs, .complete_streams, .reconcile_units => {},
-                        else => return error.ArtifactPublicationPending,
-                    }
-                    if (!std.mem.eql(u8, &namespace, &decoded.command.namespace)) return error.IdentityNamespaceMismatch;
-                }
-                break :work true;
-            },
-        };
+        const acquire_work_token = route == .mounted and authored_work == null;
+        const require_control = authored_work == null and (route == .mounted or raft_work != null);
+        const class = try artifactPublicationClass(self.alloc, namespace, command, require_control);
         const attempt_work = if (raft_work) |work| encodeRaftWork(group_id, work) else authored_work;
         const proposal = (try self.artifact_publication_queue.reserveForWork(io, self.alloc, group_id, namespace, command, class, attempt_work, receipt)) orelse return;
         errdefer self.artifact_publication_queue.release(io, proposal);
@@ -70314,6 +70310,10 @@ fn implementationTests() type {
             try std.testing.expectEqualStrings("items", successor.table_name.?);
             const recovery: @import("antfly_local_sources").storage_db_artifact_publication_transport.RecoveryHint = .{ .namespace = @splat(1), .publication_digest = @splat(3), .root = @splat(2), .created_index = 7 };
             const hint = recovery.encode();
+            try std.testing.expectError(error.ArtifactPublicationPending, DataServer.artifactPublicationClass(alloc, recovery.namespace, "provider output", true));
+            try std.testing.expectEqual(.producer, try DataServer.artifactPublicationClass(alloc, recovery.namespace, "provider output", false));
+            try std.testing.expectEqual(.control, try DataServer.artifactPublicationClass(alloc, recovery.namespace, &hint, true));
+            try std.testing.expectError(error.IdentityNamespaceMismatch, DataServer.artifactPublicationClass(alloc, @splat(2), &hint, true));
             // Scheduler refusal releases the control reservation without
             // disturbing the in-flight producer's ownership or cursor.
             try std.testing.expectError(error.ConcurrencyUnavailable, DataServer.enqueueArtifactPublication(&server, 17, recovery.namespace, &hint));

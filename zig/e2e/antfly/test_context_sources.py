@@ -198,9 +198,7 @@ def test_hosted_enrichment_rejects_late_result_after_worker_handoff(
     _check_late_result(three_by_three_backup_cluster, echo_generator, monkeypatch)
 
 
-@pytest.mark.parametrize(
-    "three_by_three_backup_cluster", [_quepaxa_backend()], indirect=True
-)
+@both_replication_backends
 def test_hosted_enrichment_rejects_prior_generation_on_same_node(
     three_by_three_backup_cluster, echo_generator, monkeypatch
 ):
@@ -257,13 +255,42 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
                 session, table, group, snapshot=snapshot, excluded=excluded
             )
 
-        def assignment(voter):
-            return cluster.quepaxa_work_token(session, table, snapshot, group, voter)
+        def assignment(voter, previous=0):
+            if cluster.data_backend == "quepaxa":
+                token = cluster.quepaxa_work_token(
+                    session, table, snapshot, group, voter
+                )
+                assert token is not None
+                # Group, application, incarnation, configuration and worker.
+                return token[:64], int.from_bytes(token[64:72], "big")
+
+            node = cluster.data_node_ids[voter]
+
+            def leader_term():
+                observer = cluster.metadata_leader_id_once(request_timeout_s=1)
+                if observer is None:
+                    return None
+                current = cluster.metadata_snapshot(observer - 1, request_timeout_s=3)
+                return next(
+                    (
+                        int(status["raft_term"])
+                        for store in current["stores"]
+                        if int(store["store_id"]) == node
+                        for status in store.get("group_statuses", [])
+                        if int(status["group_id"]) == group
+                        and status["local_leader"]
+                        and int(status["raft_term"]) > previous
+                    ),
+                    None,
+                )
+
+            term = wait_until(leader_term, timeout_s=10)
+            assert term, cluster.debug_logs()
+            return (group, node), term
 
         former = wait_owner()
         if return_to_author:
-            initial = assignment(former)
-            assert initial is not None
+            identity, initial = assignment(former)
         try:
             _batch_cluster_docs_when_writable(
                 cluster, session, table, inserts={"row": {"body": "same revision"}}
@@ -291,11 +318,9 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
                     if successor == former:
                         break
                 assert successor == former, cluster.debug_logs()
-                renewed = assignment(former)
-                assert renewed is not None
-                # Same group, application, incarnation, configuration and node.
-                assert initial[:64] == renewed[:64]
-                assert initial[64:72] < renewed[64:72]
+                current_identity, renewed = assignment(former, initial)
+                assert identity == current_identity
+                assert initial < renewed
                 assert not echo_generator.first_reply_sent.is_set()
             release_first.set()
             assert echo_generator.first_reply_sent.wait(5)

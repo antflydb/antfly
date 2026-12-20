@@ -38562,10 +38562,6 @@ fn submitProducerCommand(runtime: *EnrichmentRuntime, token: *@import("../artifa
         };
         runtime.publication_flights.submit(runtime, dispatcher, flight, bytes, resource_manager_mod.BudgetedAllocator.fromAllocator(transport)) catch |err|
             return FailureScope.assetPublicationFailure(failure_scope, err);
-    } else if (dispatcher.work_token != null) {
-        var receipt = dispatcher.submitTracked(token.namespace, bytes) catch |err|
-            return FailureScope.assetPublicationFailure(failure_scope, err);
-        receipt.release();
     } else {
         dispatcher.submit(token.namespace, bytes) catch |err|
             return FailureScope.assetPublicationFailure(failure_scope, err);
