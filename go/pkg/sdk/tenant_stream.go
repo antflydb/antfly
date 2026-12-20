@@ -35,14 +35,22 @@ const maxSnapshotPageRows = 128
 
 var errTenantPageSize = errors.New("tenant snapshot page exceeds 1 MiB")
 
-// Each input byte needs at most six JSON bytes (a Unicode escape).
-// Include the quoted key, colon and a comma. Use the actual encoding
-// whenever the upper bound alone cannot establish that the page fits.
+// Allow six JSON bytes per key byte plus quotes, colon and comma.
+// Valid RawMessage values are already JSON. Compacting them can only
+// increase their size for HTML escaping or U+2028/U+2029. Each HTML
+// escape expands one byte to six. Charge three extra bytes for every
+// possible UTF-8 line or paragraph separator (both start with 0xe2).
+// Small rows usually fit even at the conservative bound, without a scan.
 func tenantRowUpperBound(key string, doc json.RawMessage) int {
 	if len(key) > maxSnapshotPageBytes || len(doc) > maxSnapshotPageBytes {
 		return maxSnapshotPageBytes + 1
 	}
-	return 4 + 6*(len(key)+len(doc))
+	size := 4 + 6*len(key)
+	if len(doc) < 1024 {
+		return size + 6*len(doc)
+	}
+	html := bytes.Count(doc, []byte("<")) + bytes.Count(doc, []byte(">")) + bytes.Count(doc, []byte("&"))
+	return size + len(doc) + 5*html + 3*bytes.Count(doc, []byte{0xe2})
 }
 
 type tenantStreamInfo struct {

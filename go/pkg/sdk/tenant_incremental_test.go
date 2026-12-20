@@ -560,3 +560,58 @@ func TestTenantSnapshotRejectsInvalidWidePageBeforeWriting(t *testing.T) {
 		}
 	}
 }
+
+// A restore authenticates and validates each page twice. Measure one
+// complete pass using the row size of the encrypted-volume fixture.
+func BenchmarkTenantSnapshotVerification(b *testing.B) {
+	aead, err := tenantBackupCipher(bytes.Repeat([]byte{52}, 32))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var buf bytes.Buffer
+	writer, err := newTenantStreamWriter(&buf, aead, "docs")
+	if err != nil {
+		b.Fatal(err)
+	}
+	page := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "source", WholeTenant: true, Rows: make(map[string]json.RawMessage)}
+	doc := append([]byte(`{"owner":"t0","body":"`), bytes.Repeat([]byte("a"), 4096)...)
+	doc = append(doc, '"', '}')
+	for i := range 128 {
+		page.Next = fmt.Sprintf("t/dDA/k%03d", i)
+		page.Rows[page.Next] = doc
+	}
+	if err := writer.frame(page, 0); err != nil {
+		b.Fatal(err)
+	}
+	page.Rows = make(map[string]json.RawMessage)
+	page.Next = ""
+	if err := writer.frame(page, 1); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.SetBytes(int64(buf.Len()))
+	for b.Loop() {
+		s, err := readTenantSnapshot(b.Context(), bytes.NewReader(buf.Bytes()), aead, "t0", "docs", nil, nil)
+		if err != nil || s.rows != 128 {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestTenantRowUpperBound(t *testing.T) {
+	for _, n := range []int{0, 1000, 1024, 4096} {
+		for _, value := range []string{"plain", "<", ">", "&", "\u2028", "\u2029", "日本語", `\u003c`} {
+			doc := append([]byte(`{"owner":"t0", "body":"`), bytes.Repeat([]byte("a"), n)...)
+			doc = append(doc, bytes.Repeat([]byte(value), 64)...)
+			doc = append(doc, '"', '}')
+			const key = "t/dDA/test"
+			size, err := tenantRowEncodedSize(key, doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bound := tenantRowUpperBound(key, doc); bound < size+1 {
+				t.Fatalf("value %q length %d: bound %d below encoded bytes including separator %d", value, n, bound, size+1)
+			}
+		}
+	}
+}

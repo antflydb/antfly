@@ -11163,6 +11163,21 @@ the 1 MiB page limit. Each active frame reader and writer reuses at most
 2 MiB of scratch. The decoder clears its frame on return. Large log
 records still require temporary space up to the 32 MiB log frame limit.
 
+For validated documents of at least 1 KiB, the size bound counts possible
+HTML and Unicode separator escapes in the existing JSON. This avoids
+serializing a whole page to determine its length in the common case.
+The Go SDK benchmark `BenchmarkTenantSnapshotVerification` authenticates
+and validates a single encrypted page with 128 rows and a 4 KiB string
+per row. On the Apple M4 Max the median of three 100-iteration samples
+fell from 1.158 ms to 0.808 ms per pass. Median cumulative allocations
+fell from 3,072,198 to 1,198,952 bytes per pass. These figures exclude
+storage and network I/O. Run from the repository root with
+
+```sh
+(cd go/pkg/sdk && GOWORK=off GOEXPERIMENT=simd go test . -run '^$' \
+  -bench '^BenchmarkTenantSnapshotVerification$' -benchtime=100x -count=3)
+```
+
 The Go SDK benchmark `BenchmarkApplyTenantSnapshotSegment` processed a
 133.5 MiB encrypted base on the same Mac with `GOMEMLIMIT=32MiB`. Each
 run used three iterations and allocation profiling.
