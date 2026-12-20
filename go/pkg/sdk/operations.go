@@ -750,6 +750,11 @@ func readSQLResourceResponse(resp *http.Response) ([]byte, error) {
 	return readSQLBody(resp, false)
 }
 
+// ErrTenantOperationUnavailable identifies the tenant endpoint's HTTP 503.
+// The outcome of a write may be unknown. Check durable progress before
+// continuing a restore. Do not replay arbitrary SQL on this signal.
+var ErrTenantOperationUnavailable = errors.New("tenant operation unavailable")
+
 func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
@@ -793,6 +798,9 @@ func readSQLBody(resp *http.Response, acceptPending bool) ([]byte, error) {
 		}
 		if !truncated && json.Unmarshal(body, &diagnostic) == nil && len(diagnostic.Code) == 5 && diagnostic.Message != "" {
 			return nil, &SQLExecutionError{StatusCode: resp.StatusCode, Diagnostic: diagnostic}
+		}
+		if resp.StatusCode == http.StatusServiceUnavailable && !truncated && bytes.Equal(bytes.TrimSpace(body), []byte(`{"error":"tenant operation unavailable"}`)) {
+			return nil, fmt.Errorf("executing SQL: HTTP %d: %w", resp.StatusCode, ErrTenantOperationUnavailable)
 		}
 		return nil, fmt.Errorf("executing SQL: HTTP %d: %s", resp.StatusCode, body)
 	}

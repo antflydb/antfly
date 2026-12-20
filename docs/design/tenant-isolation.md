@@ -455,6 +455,15 @@ streamed restores. Each acknowledged event accounts for one to 128 rows.
 The reported last key must match the committed prefix of the archive.
 A malformed response cannot advance the count returned to the caller.
 
+The Go SDK exposes the tenant endpoint's 503 response through
+`errors.Is(err, sdk.ErrTenantOperationUnavailable)`. A write may have
+committed before this response. For a snapshot restore, use the same
+immutable file, source, destination and key to restart the operation
+with a bounded retry policy. The SDK verifies the input again and reads
+the durable checkpoint before submitting more pages. Do not blindly
+repeat the last SQL request. A denial or checkpoint conflict requires
+reconciliation.
+
 Pages become visible individually. Keep the destination inaccessible
 to consumers until verified. This protocol provides no atomic table
 swap. Provision schema and access controls separately. Physical files,

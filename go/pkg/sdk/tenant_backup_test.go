@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -641,5 +642,103 @@ func TestTenantRestoreRejectsUnconfirmedCheckpoint(t *testing.T) {
 		if n, err := c.RestoreTenantSnapshot(t.Context(), bytes.NewReader(stream.Bytes()), "t0", "docs", "dest", key); n != 0 || err != errTenantDelivery {
 			t.Fatal("stream checkpoint", resume, n, err)
 		}
+	}
+}
+
+func TestTenantRestoreUnavailableSignal(t *testing.T) {
+	const unavailable = `{"error":"tenant operation unavailable"}`
+	for _, tc := range []struct {
+		code  int
+		body  string
+		match bool
+	}{
+		{503, unavailable, true},
+		{403, unavailable, false},
+		{409, unavailable, false},
+		{503, `{"error":"tenant operation unavailable","code":"42501"}`, false},
+		{503, `{"error":"tenant operation unavailable"`, false},
+	} {
+		_, err := readSQLBody(&http.Response{StatusCode: tc.code, Body: io.NopCloser(strings.NewReader(tc.body))}, true)
+		if err == nil || errors.Is(err, ErrTenantOperationUnavailable) != tc.match {
+			t.Fatal(tc, err)
+		}
+	}
+}
+
+// A 503 after commit leaves the caller uncertain. The next invocation
+// must probe the durable cursor and send only the uncommitted suffix.
+func TestTenantRestoreLostPageResponse(t *testing.T) {
+	key := bytes.Repeat([]byte{27}, 32)
+	aead, err := tenantBackupCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot bytes.Buffer
+	writer, err := newTenantStreamWriter(&snapshot, aead, "docs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, k := range []string{"t/dDA/a", "t/dDA/b", ""} {
+		page := TenantExportPage{TenantID: "t0", TenantColumn: "owner", Scope: "source", WholeTenant: true, Rows: make(map[string]json.RawMessage), Next: k}
+		if k != "" {
+			page.Rows[k] = json.RawMessage(`{"owner":"t0"}`)
+		}
+		if err := writer.frame(page, uint64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var progress tenantRestoreProgress
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		var sql SQLRequest
+		var req tenantRestoreRequest
+		if json.NewDecoder(r.Body).Decode(&sql) != nil || len(sql.Parameters) != 2 || json.Unmarshal(sql.Parameters[0], &req) != nil || req.Total != 2 || req.Archive == "" {
+			t.Error("invalid restore request")
+			w.WriteHeader(400)
+			return
+		}
+		if requests == 1 {
+			progress = tenantRestoreProgress{Total: 2, Scope: "destination", Archive: req.Archive}
+		}
+		if req.Archive != progress.Archive || (req.After == nil) != (requests == 1 || requests == 3) || requests > 4 {
+			t.Error("expected probe before resume", requests)
+			w.WriteHeader(409)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if req.After != nil {
+			want := []string{"t/dDA/a", "t/dDA/b"}[progress.Rows]
+			if req.Scope != progress.Scope || *req.After != progress.Rows || len(req.Inserts) != 1 || req.Inserts[want] == nil {
+				t.Error("replayed or skipped committed row")
+				w.WriteHeader(409)
+				return
+			}
+			progress.Rows++
+			progress.Head++
+			progress.Last = want
+			if requests == 2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"error":"tenant operation unavailable"}`)
+				return
+			}
+		}
+		data, _ := json.Marshal(progress)
+		_ = json.NewEncoder(w).Encode(map[string]any{"columns": []any{map[string]any{"name": "restore", "type": "string"}}, "rows": [][]string{{string(data)}}})
+	}))
+	defer server.Close()
+	c, err := NewAntflyClient(server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	restore := func() (int, error) {
+		return c.RestoreTenantSnapshot(t.Context(), bytes.NewReader(snapshot.Bytes()), "t0", "docs", "dest", key)
+	}
+	if n, err := restore(); n != 0 || !errors.Is(err, ErrTenantOperationUnavailable) {
+		t.Fatal("unconfirmed page", n, err)
+	}
+	if n, err := restore(); n != 2 || err != nil {
+		t.Fatal("resume", n, err)
 	}
 }
