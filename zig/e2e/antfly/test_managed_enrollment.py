@@ -64,6 +64,25 @@ from test_post_quantum_ingress import (
 )
 
 
+def _connect_after_publication(connect, *args):
+    # libpq reports startup DETAIL in the connection error string before a
+    # session exists. Only retry that specific rejection, never a statement.
+    psycopg = pytest.importorskip("psycopg")
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return connect(*args)
+        except psycopg.OperationalError as exc:
+            if (
+                "A consistent SQL statement read is temporarily unavailable"
+                not in str(exc)
+                or '{"retryable":true}' not in str(exc)
+                or time.monotonic() >= deadline
+            ):
+                raise
+            time.sleep(0.25)
+
+
 def _binary_hex(value: str | list[int]) -> str:
     return (value.encode() if isinstance(value, str) else bytes(value)).hex()
 
@@ -4486,7 +4505,9 @@ def test_managed_enrollment_publishes_after_pgwire_client_disconnect(
                             if key == "checkpoint-compaction-0" or key.startswith(
                                 "checkpoint-after-"
                             ):
-                                with connect(origin, writer, password) as conn:
+                                with _connect_after_publication(
+                                    connect, origin, writer, password
+                                ) as conn:
                                     _verified_managed_write(
                                         conn,
                                         pg_insert,
@@ -8051,23 +8072,8 @@ def test_clustered_managed_relational_range_reads(managed_enrollment_cluster):
                     (None, load_key(i, other)) for i in range(load_rows)
                 )
 
-            # Setup can outlast the Pgwire idle timeout. Startup can also
-            # race the last publication. libpq reports startup DETAIL in
-            # the connection error string before a session exists.
-            def open_reader():
-                try:
-                    return connect(reader)
-                except psycopg.OperationalError as exc:
-                    if (
-                        "A consistent SQL statement read is temporarily unavailable"
-                        not in str(exc)
-                        or '{"retryable":true}' not in str(exc)
-                    ):
-                        raise
-                    return None
-
-            fresh = wait_until(open_reader, timeout_s=30)
-            assert fresh is not None, cluster.debug_logs()
+            # Setup can outlast the Pgwire idle timeout.
+            fresh = _connect_after_publication(connect, reader)
             reads = refreshed.enter_context(fresh)
             load_query = "SELECT _id, visits, notes FROM range_records WHERE visits < 0"
             with reads.cursor(binary=True) as cursor:
