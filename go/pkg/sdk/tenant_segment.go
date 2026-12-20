@@ -220,7 +220,8 @@ func readTenantFrame(r io.Reader, aead cipher.AEAD, header []byte, position uint
 		return err
 	}
 
-	b, err := aead.Open(nil, nil, frame, binary.BigEndian.AppendUint64(header, position))
+	// This frame is private to the decoder and is never read again.
+	b, err := aead.Open(frame[:0], nil, frame, binary.BigEndian.AppendUint64(header, position))
 	if err != nil {
 		return errTenantBackup
 	}

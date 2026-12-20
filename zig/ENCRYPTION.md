@@ -11068,6 +11068,43 @@ activation tests verified that both backup endpoints returned
 No backup was published. When the voter returned, the cluster accepted
 another write and completed the backup under the original ID.
 
+#### Go SDK tenant snapshot recovery
+
+The [tenant snapshot probe](../go/pkg/sdk/tenant_backup_test.go) streams
+the encrypted base, log segment and merged snapshot through separate
+files. The [encrypted cluster test](e2e/antfly/test_tenant_failover.py)
+remounts the volume between export and restore and checks the files for
+known row markers. The destination writer has no source read grant.
+Truncation must fail before any row is written. A second-pass interruption
+after 128 rows must allow the same input to resume to 138 rows and repeat
+without duplicates. This is a single-tenant data transfer. Full policy
+recovery still requires the grants and dependent tables together.
+Both the encrypted APFS and ordinary stream fixtures passed with the
+file-backed Go SDK probe and stripped Debug CLI `2c01887d55de`.
+
+Run from the repository root with a built CLI on an encrypted-volume test host.
+
+```sh
+(cd go/pkg/sdk && GOWORK=off GOEXPERIMENT=simd go test -c -o ../../../zig/zig-out/bin/tenant-stream.test .)
+ANTFLY_BIN="$PWD/zig/zig-out/bin/antfly" \
+ANTFLY_TENANT_SDK_PROBE="$PWD/zig/zig-out/bin/tenant-stream.test" \
+ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 \
+zig/e2e/antfly/.venv/bin/python -m pytest -q \
+  zig/e2e/antfly/test_tenant_failover.py::test_encrypted_tenant_streamed_snapshot
+```
+
+The [incremental merge](../go/pkg/sdk/tenant_delta.go) buffers ciphertext
+in 32 KiB blocks on the active output and each of its two inputs. A run
+must flush successfully before it can be read. Idle runs retain no I/O
+buffer. On an Apple M4 Max, the median of three three-iteration samples
+of `BenchmarkTenantEncryptedDeltaMerge` for 16,384 rows fell from 200.4
+to 52.3 ms. Allocated bytes per operation fell from 34.0 to 30.5 MB.
+In a separate single iteration of `BenchmarkApplyTenantSnapshotSegment`
+with `GOMEMLIMIT=32MiB`, a 133.5 MiB encrypted base reached 99.86 MB/s
+with a process peak RSS of 31,850,496 bytes. The benchmark discards the
+output and includes no cluster writes. Total allocations over the
+iteration were 3.29 GB. These measurements cover the Go SDK alone.
+
 ### Managed directory primaries
 
 An embedded directory database can enroll a fresh primary under a wrapping

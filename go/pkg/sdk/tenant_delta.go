@@ -21,6 +21,7 @@ package sdk
 // including tombstones. No tenant data or keys are written in plaintext.
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -35,16 +36,33 @@ type tenantDelta struct {
 	Doc json.RawMessage `json:"doc,omitempty"` // missing for a tombstone
 }
 
+// Only the current output and the two inputs of a merge need buffers.
+// Idle runs retain the file and authenticated frame state alone.
+const tenantRunBuffer = 32 << 10
+
 type tenantRun struct {
+	reader        *bufio.Reader
 	file          *os.File
 	writer        tenantSegmentWriter
 	count, offset uint64
 	row           tenantDelta
 }
 
+func (r *tenantRun) seal() error {
+	output, ok := r.writer.w.(*bufio.Writer)
+	if !ok {
+		return errTenantBackup
+	}
+	if err := output.Flush(); err != nil {
+		return err
+	}
+	r.writer.w = nil
+	return nil
+}
+
 func (r *tenantRun) put(row tenantDelta) error {
 	// A scratch run has its own random-nonce AEAD key.
-	if r.count >= (1<<32)-1 {
+	if r.writer.w == nil || r.count >= (1<<32)-1 {
 		return errTenantBackup
 	}
 	if err := r.writer.frame(row, r.count); err != nil {
@@ -62,11 +80,15 @@ func (r *tenantRun) next() error {
 		return nil
 	}
 	if r.offset == 0 {
+		if r.writer.w != nil {
+			return errTenantBackup
+		}
 		if _, err := r.file.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
+		r.reader = bufio.NewReaderSize(r.file, tenantRunBuffer)
 	}
-	if err := readTenantFrame(r.file, r.writer.aead, r.writer.header, r.offset, maxLogFrame, &r.row); err != nil {
+	if err := readTenantFrame(r.reader, r.writer.aead, r.writer.header, r.offset, maxLogFrame, &r.row); err != nil {
 		return err
 	}
 	r.offset++
@@ -92,7 +114,7 @@ func (d *tenantDeltas) create() (*tenantRun, error) {
 	if err != nil {
 		return nil, err
 	}
-	run := &tenantRun{file: f, writer: tenantSegmentWriter{w: f, aead: cipher, header: []byte("antfly/tenant/scratch/1")}}
+	run := &tenantRun{file: f, writer: tenantSegmentWriter{w: bufio.NewWriterSize(f, tenantRunBuffer), aead: cipher, header: []byte("antfly/tenant/scratch/1")}}
 	if d.open == nil {
 		d.open = make(map[*tenantRun]struct{})
 	}
@@ -152,6 +174,9 @@ func (d *tenantDeltas) merge(ctx context.Context, older, newer *tenantRun) (*ten
 			return nil, err
 		}
 	}
+	if err := out.seal(); err != nil {
+		return nil, err
+	}
 	if err := d.remove(older); err != nil {
 		return nil, err
 	}
@@ -194,6 +219,9 @@ func (d *tenantDeltas) flush(ctx context.Context) error {
 		if err := run.put(tenantDelta{k, d.pending[k]}); err != nil {
 			return err
 		}
+	}
+	if err := run.seal(); err != nil {
+		return err
 	}
 	clear(d.pending)
 	d.bytes = 0

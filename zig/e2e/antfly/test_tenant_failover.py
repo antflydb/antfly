@@ -2594,6 +2594,46 @@ def _check_tenant_policy_transfer(
     not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
 )
 def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
+    _check_tenant_streamed_snapshot(recovery_cluster, tmp_path)
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
+)
+def test_encrypted_tenant_streamed_snapshot(request, monkeypatch):
+    from encrypted_volumes import encrypted_disk
+    from recovery_files import assert_no_cleartext
+
+    with encrypted_disk("tenant-stream") as (work, offline):
+        archive = work / "archive"
+        archive.mkdir(mode=0o700)
+        markers = [b"added-128", b"t0/008", _native_key("t0", "a8").encode()]
+
+        @contextmanager
+        def cluster():
+            if (archive / "base").exists():
+                assert {p.name for p in archive.iterdir()} == {"base", "segment"}
+                assert_no_cleartext(archive, markers)
+                with offline():
+                    assert not archive.exists()
+            with monkeypatch.context() as env:
+                env.setenv("TMPDIR", str(work))
+                for role in ("PRIMARY", "DATA", "DATA_SNAPSHOT", "WAL"):
+                    env.delenv(f"ANTFLY_RAFT_{role}_KEYRING", raising=False)
+                with _tenant_cluster(request, env, encrypted_root=work) as c:
+                    assert (
+                        work.is_mount() and c.root.stat().st_dev == work.stat().st_dev
+                    )
+                    yield c
+
+        _check_tenant_streamed_snapshot(cluster, archive)
+        assert {p.name for p in archive.iterdir()} == {"base", "segment", "merged"}
+        assert_no_cleartext(archive, markers)
+    record_volume_evidence(request)
+
+
+def _check_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     key = base64.b64encode(secrets.token_bytes(32)).decode()
 
     def run(op, url, password):

@@ -221,7 +221,7 @@ func TestTenantSnapshotSegments(t *testing.T) {
 	// Simulate losing the base reader on pass two after staging the
 	// log. Even if the sink contains data it must lack the terminal frame.
 	var partial bytes.Buffer
-	lost := &interruptedTenantSnapshot{Reader: bytes.NewReader(raw), end: int64(len(raw) / 2)}
+	lost := &interruptedTenantSnapshot{SectionReader: io.NewSectionReader(bytes.NewReader(raw), 0, int64(len(raw))), end: int64(len(raw) / 2)}
 	if cursor, err := ApplyTenantSnapshotSegment(ctx, &partial, lost, bytes.NewReader(seg), "t0", "docs", key, dir); err == nil || cursor != (TenantLogCursor{}) || partial.Len() <= aead.Overhead() {
 		t.Fatal("lost base second pass", err)
 	}
@@ -271,6 +271,27 @@ func TestTenantSnapshotIncrementPageBytes(t *testing.T) {
 	info, err := readTenantSnapshot(t.Context(), &buf, aead, "t0", "docs", nil, nil)
 	if err != nil || info.rows != 2 || out.ordinal != 3 {
 		t.Fatal(info, err)
+	}
+}
+
+func TestTenantEncryptedDeltaFlushFailure(t *testing.T) {
+	d := tenantDeltas{dir: t.TempDir()}
+	defer d.close()
+	run, err := d.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := run.put(tenantDelta{Key: "private"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.seal(); err == nil {
+		t.Fatal("lost buffered write")
+	}
+	if err := run.next(); err != errTenantBackup {
+		t.Fatal("unsealed run was readable", err)
 	}
 }
 
@@ -366,4 +387,41 @@ func BenchmarkApplyTenantSnapshotSegment(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(size)/(1<<20), "MiB-base")
+}
+
+// Four sorted runs force two merge levels before the final read.
+func BenchmarkTenantEncryptedDeltaMerge(b *testing.B) {
+	dir := b.TempDir()
+	const rows = 4 * 4096
+	doc := json.RawMessage(`{"owner":"t0","label":"tenant delta payload"}`)
+	entries := make([]TenantLogEntry, 4)
+	for i := range entries {
+		entries[i].Inserts = make(map[string]json.RawMessage, rows/4)
+		for j := range rows / 4 {
+			entries[i].Inserts[fmt.Sprintf("t/dDA/k%08d", 4*j+i)] = doc
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		d := tenantDeltas{dir: dir}
+		for i := range entries {
+			if err := d.add(b.Context(), &entries[i]); err != nil {
+				b.Fatal(err)
+			}
+		}
+		r, err := d.finish(b.Context())
+		if err != nil {
+			b.Fatal(err)
+		}
+		count := 0
+		for r.row.Key != "" {
+			count++
+			if err := r.next(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := d.close(); err != nil || count != rows {
+			b.Fatal(count, err)
+		}
+	}
 }

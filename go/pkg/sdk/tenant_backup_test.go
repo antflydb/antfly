@@ -400,20 +400,33 @@ func TestTenantSnapshotFrames(t *testing.T) {
 // Return EOF after the first page of the second pass. This simulates
 // losing the local reader after the first insert and checkpoint commit.
 type interruptedTenantSnapshot struct {
-	*bytes.Reader
+	*io.SectionReader
 	passes int
 	end    int64
 }
 
 func (r *interruptedTenantSnapshot) Seek(n int64, whence int) (int64, error) {
 	r.passes++
-	return r.Reader.Seek(n, whence)
-}
-func (r *interruptedTenantSnapshot) Read(b []byte) (int, error) {
-	if r.passes == 2 && r.Reader.Size()-int64(r.Reader.Len()) >= r.end {
-		return 0, io.EOF
+	if r.passes == 2 {
+		// The verification pass saw the complete file. Lose the second
+		// page only after the first restore transaction can commit.
+		r.SectionReader = io.NewSectionReader(r.SectionReader, 0, r.end)
 	}
-	return r.Reader.Read(b)
+	return r.SectionReader.Seek(n, whence)
+}
+
+func createTenantStreamFile(t *testing.T, dir, name string) *os.File {
+	t.Helper()
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return f
 }
 
 func TestTenantNativeStream(t *testing.T) {
@@ -438,8 +451,8 @@ func TestTenantNativeStream(t *testing.T) {
 
 func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
 	ctx := t.Context()
-	var buf bytes.Buffer
-	if _, err := c.WriteTenantSnapshot(ctx, &buf, "tenant_docs", 3, key); err != nil {
+	base := createTenantStreamFile(t, dir, "base")
+	if _, err := c.WriteTenantSnapshot(ctx, base, "tenant_docs", 3, key); err != nil {
 		t.Fatal(err)
 	}
 	// One SDK transaction spans the old admission limit and two log
@@ -463,16 +476,13 @@ func exportTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) {
 	if err != nil || tx.RowsAffected != 129 {
 		t.Fatal(tx, err)
 	}
-	var segment bytes.Buffer
-	end, err := c.WriteTenantSnapshotSegment(ctx, &segment, bytes.NewReader(buf.Bytes()), "t0", "tenant_docs", key)
+	if _, err := base.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	segment := createTenantStreamFile(t, dir, "segment")
+	end, err := c.WriteTenantSnapshotSegment(ctx, segment, base, "t0", "tenant_docs", key)
 	if err != nil || end.After != 2 {
 		t.Fatal(end, err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "base"), buf.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "segment"), segment.Bytes(), 0600); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -488,29 +498,37 @@ func restoreTenantStream(t *testing.T, c *AntflyClient, dir string, key []byte) 
 		t.Fatal(err)
 	}
 	defer segment.Close()
-	var next bytes.Buffer
-	applied, err := ApplyTenantSnapshotSegment(ctx, &next, base, segment, "t0", "tenant_docs", key, dir)
+	next := createTenantStreamFile(t, dir, "merged")
+	applied, err := ApplyTenantSnapshotSegment(ctx, next, base, segment, "t0", "tenant_docs", key, dir)
 	if err != nil || applied.After != 2 {
 		t.Fatal(applied, err)
 	}
 	restore := func(r io.ReadSeeker) (int, error) {
 		return c.RestoreTenantSnapshot(ctx, r, "t0", "tenant_docs", "tenant_restore", key)
 	}
-	raw := next.Bytes()
-	if n, err := restore(bytes.NewReader(raw[:len(raw)-1])); err == nil || n != 0 {
+	info, err := next.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := info.Size()
+	if n, err := restore(io.NewSectionReader(next, 0, size-1)); err == nil || n != 0 {
 		t.Fatal("truncated file", n, err)
 	}
 	aead, err := tenantBackupCipher(key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := aead.Overhead()
-	reader := &interruptedTenantSnapshot{Reader: bytes.NewReader(raw), end: int64(first+4) + int64(binary.BigEndian.Uint32(raw[first:]))}
+	first := int64(aead.Overhead())
+	var length [4]byte
+	if _, err := next.ReadAt(length[:], first); err != nil {
+		t.Fatal(err)
+	}
+	reader := &interruptedTenantSnapshot{SectionReader: io.NewSectionReader(next, 0, size), end: first + 4 + int64(binary.BigEndian.Uint32(length[:]))}
 	if n, err := restore(reader); err == nil || n != 128 {
 		t.Fatal("interrupted page", n, err)
 	}
 	for range 2 {
-		if n, err := restore(bytes.NewReader(raw)); err != nil || n != 138 {
+		if n, err := restore(next); err != nil || n != 138 {
 			t.Fatal("resume", n, err)
 		}
 	}
