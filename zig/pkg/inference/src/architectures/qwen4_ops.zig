@@ -51,6 +51,11 @@ pub const top_k = 8;
 pub const expert_width = 512;
 const attention_heads = 16;
 const kv_heads = 2;
+/// The attention layers carry an indexer that keeps the 2048 highest-scoring
+/// keys (`qwen4exp.attention.indexer.top_k`, in pools of four). Up to that
+/// many keys it keeps all of them, so dense attention is the same function.
+/// This forward has no indexer and refuses a longer sequence.
+pub const dense_attention_limit = 2048;
 const attention_head_dim = 256;
 const rope_dim = 64;
 const rope_theta: f32 = 1.0e7;
@@ -303,6 +308,7 @@ pub const Sequence = struct {
     parity: usize = 0,
 
     pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, capacity: usize) !Sequence {
+        if (capacity > dense_attention_limit) return error.SequenceTooLong;
         var self: Sequence = .{ .allocator = allocator, .capacity = capacity, .k_cache = undefined, .v_cache = undefined, .conv = undefined, .recurrent = undefined, .ple_ring = undefined };
         const kv = try allocator.alloc(f32, capacity * kv_heads * attention_head_dim);
         defer allocator.free(kv);

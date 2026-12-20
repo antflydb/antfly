@@ -282,7 +282,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         return err;
     };
     defer constants.deinit(cb);
-    var seq = qwen4.Sequence.init(cb, allocator, @min(2048, prompt_ids.len + max_tokens + 1)) catch |err| {
+    var seq = qwen4.Sequence.init(cb, allocator, @min(qwen4.dense_attention_limit, prompt_ids.len + max_tokens + 1)) catch |err| {
         std.log.err("qwen4 ops: sequence state failed: {s}", .{@errorName(err)});
         return err;
     };
