@@ -6625,6 +6625,23 @@ pub const AntflyApiHandler = struct {
         const alloc = ctx.allocator;
         var public_status = try self.api_server.loadClusterStatus(alloc);
         defer public_status.deinit(alloc);
+        // The tenant ingress gate restricts status to a local operator. Report
+        // the running profile, independently of the desired config or release.
+        if (self.api_server.tenantProfile()) |profile| {
+            const capabilities = try std.json.Stringify.valueAlloc(alloc, .{
+                .version = 1,
+                .grants_table_id = profile.grants_table_id orelse 0,
+                .grant_epoch = profile.grant_epoch,
+                .gateway_sql_writes = profile.gateway_sql_writes,
+                .pgwire_reads = profile.pgwire_reads,
+                .pgwire_writes = profile.pgwire_writes,
+                .pgwire_sessions = profile.pgwire_sessions,
+                .pgwire_transactions = profile.pgwire_transactions,
+                .tenant_tools = profile.tenant_tools,
+            }, .{});
+            try ctx.setHeader("X-Antfly-Tenant-Gateway", capabilities);
+            try ctx.setHeader("Cache-Control", "no-store");
+        }
         return ctx.openApiJson(public_status);
     }
 

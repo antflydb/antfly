@@ -49,6 +49,9 @@ func (c *AntflyClient) publicationGrant(ctx context.Context, key string) (Tenant
 		return grant, 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return grant, 0, ErrTenantGrantNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return grant, 0, errors.New("credential grant unavailable")
 	}

@@ -3307,3 +3307,28 @@ def test_tenant_cluster_capacity(tenant_cluster):
         assert sum(run["per_endpoint"]) == run["reads"]
         assert len(run["per_endpoint_p99_ms"]) == len(endpoints)
     c.assert_processes_alive()
+
+
+def test_tenant_gateway_sdk(tenant_cluster):
+    """Exercise the Go issuer, operator grant CAS and Zig verifier together."""
+    c = tenant_cluster
+    bases = _install_document_cluster(c, 2, documents=True)
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    subprocess.run(
+        [
+            "go",
+            "test",
+            ".",
+            "-run",
+            "^TestTenantGatewayNative$",
+            "-count=1",
+            "-args",
+            "tenant-gateway",
+            bases[leader - 1],
+        ],
+        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
+        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
+        check=True,
+        timeout=180,
+    )
