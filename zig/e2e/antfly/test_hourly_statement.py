@@ -318,6 +318,37 @@ def require_retirement(api, expected):
             time.sleep(0.25)
 
 
+def print_admission_failure(logs):
+    admission = re.findall(
+        r"statement admission expired err=\w+ local=\w+ shards=\d+ "
+        r"attempts=\d+ busy_captures=\d+ (?:window_retries=\d+ )?"
+        r"projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+"
+        r"(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+"
+        r"(?:failed_by_phase=[{0-9, }]+installing=\d+)?"
+        r"(?: capture_failures=[{0-9, }]+alignment_repins=\d+)?"
+        r"(?: *waiting_group=\d+ lower=\d+ upper=\d+ lag=\d+)?)?",
+        logs,
+    )
+    if admission:
+        print(admission[-1], flush=True)
+
+
+def test_admission_diagnostic_preserves_only_known_fields(capsys):
+    for extra in (
+        "",
+        "failed_by_phase={ 0, 2 } installing=1 capture_failures={ 1, 4 } alignment_repins=3 ",
+    ):
+        line = (
+            "statement admission expired err=Timeout local=false shards=64 "
+            "attempts=2 busy_captures=0 window_retries=0 projection_retries=0 "
+            "elapsed_ms=5000 queued_polls=0 shared=false offers=0 phase=admit "
+            f"group=3 last_busy_group=0 busy_by_phase={{ 0, 0 }} {extra}"
+            "waiting_group=0 lower=0 upper=0 lag=0"
+        )
+        print_admission_failure("warning: " + line + " payload=excluded")
+        assert capsys.readouterr().out.strip() == line
+
+
 def allocated_kib(root):
     # Checkpoints unlink files during enumeration. A file removed before
     # stat no longer belongs in this sample. Surface all other I/O errors.
@@ -647,6 +678,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 },
                 timeout=10,
             )
+            if response.status_code >= 400:
+                print_admission_failure(api.debug_logs())
             state = activated_read(response, shards)
             probes[state] += 1
             if state in ("http_503", "query_503") and state not in first_unavailable:
@@ -840,13 +873,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
             # and query execution errors. This fixture uses synthetic data.
             # The server logs a physical table ID. Keep only error names
             # from the local fixture, never query payloads or storage keys.
-            admission = re.findall(
-                r"statement admission expired err=\w+ local=\w+ shards=\d+ "
-                r"attempts=\d+ busy_captures=\d+ (?:window_retries=\d+ )?projection_retries=\d+ elapsed_ms=\d+ queued_polls=\d+ shared=\w+ offers=\d+(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+(?:\s*waiting_group=\d+ lower=\d+ upper=\d+ lag=\d+)?)?",
-                api.debug_logs(),
-            )
-            if admission:
-                print(admission[-1])
+            print_admission_failure(api.debug_logs())
             diagnostics = re.findall(
                 r"\berr=(?:error\.)?([A-Za-z][A-Za-z0-9_]*)", api.debug_logs()
             )
@@ -1152,11 +1179,11 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                     return counts, routes
 
     measure = mode == "distributed" and os.getenv("ANTFLY_HOURLY_RESOURCES") == "1"
-    samples = []
+    resource_samples = []
     if measure:
         assert qualified and rounds >= 600 and n == 120000 and shards == 16
         assert os.getenv("ANTFLY_HOURLY_RETIREMENT") == "1" and force_scan
-        samples.append(hourly_resources(api._server, 0))
+        resource_samples.append(hourly_resources(api._server, 0))
     epoch = time.monotonic_ns()
     with ThreadPoolExecutor(4) as pool:
         jobs = [pool.submit(reader, index) for index in range(4)]
@@ -1172,7 +1199,7 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
                 elapsed_ms = (time.monotonic_ns() - started + 999_999) // 1_000_000
                 write_latency[elapsed_ms] += 1
                 if measure and (i + 1) % 10 == 0:
-                    samples.append(hourly_resources(api._server, i + 1))
+                    resource_samples.append(hourly_resources(api._server, i + 1))
                 if elapsed_ms >= 500:
                     print(
                         f"slow batch={i + 1} start_ms={(started - epoch) // 1_000_000} "
@@ -1311,8 +1338,8 @@ def test_hourly_statement_versions(stateful_api, mode, n, shards, rounds):
         require_retirement(api, (n + 4999) // 5000 + rounds)
 
     if measure:
-        samples.append(hourly_resources(api._server, "retired"))
-        check_hourly_resources(samples)
+        resource_samples.append(hourly_resources(api._server, "retired"))
+        check_hourly_resources(resource_samples)
 
     # Preserve every failed request, but collect retirement and high-water
     # evidence even when the workload missed its availability gate.

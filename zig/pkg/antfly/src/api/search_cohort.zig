@@ -392,6 +392,10 @@ pub const CaptureQueue = struct {
         waiting_upper: u128 align(@alignOf(std.DoublyLinkedList.Node)) = 0,
         waiting_lag: u64 = 0,
         window_retries: usize = 0,
+        // Repins requested by disjoint intervals are counted separately
+        // from failures while obtaining any one immutable reader.
+        capture_failures: [@typeInfo(Phase).@"enum".field_names.len]usize = @splat(0),
+        alignment_repins: usize = 0,
         last_busy_group: u64 = 0,
 
         pub fn enter(self: *Turn, phase: Phase, group: u64) void {
@@ -1151,7 +1155,10 @@ fn captureWindow(comptime Pin: type, alloc: std.mem.Allocator, part: Participant
         try opts.check();
         try budget.checkpoint();
         return repin(Pin, alloc, part, opts) catch |err| {
-            if (opts.capture_turn) |turn| turn.window_retries +|= 1;
+            if (opts.capture_turn) |turn| {
+                turn.window_retries +|= 1;
+                turn.capture_failures[@backingInt(turn.phase)] +|= 1;
+            }
             if (attempt == 11 or (err != error.ReadUnavailable and err != error.Backpressured)) return err;
             if (budget.deadline_ns) |end| if (end -| budget.nowNs() <= delay) return err;
             if (opts.deadline_ns) |end| if (end -| time.monotonicNs() <= delay) return err;
@@ -1204,6 +1211,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
             try budget.checkpoint();
             if (opts.capture_turn) |turn| {
                 turn.enter(.replay, part.group_id);
+                turn.alignment_repins +|= 1;
                 turn.window_retries +|= 1;
                 turn.waiting_group = part.group_id;
                 turn.waiting_lower = lower;
@@ -1564,6 +1572,8 @@ test "retained read client search cohort releases a busy pin fence before readmi
         try std.testing.expectEqual(0, state.held);
     }
     try std.testing.expectEqual(1, turn.window_retries);
+    try std.testing.expectEqual(0, turn.alignment_repins);
+    try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.pin)]);
     try std.testing.expectEqual(3, state.admitted);
     try std.testing.expectEqual(2, state.validated);
     try std.testing.expectEqual(0, state.pinned);
@@ -1597,6 +1607,8 @@ test "retained read client search cohort keeps a hot pin while an idle range clo
             }
             try std.testing.expectEqual(3, state.validated);
             try std.testing.expectEqual(2, turn.window_retries);
+            try std.testing.expectEqual(1, turn.alignment_repins);
+            try std.testing.expectEqual(1, turn.capture_failures[@backingInt(CaptureQueue.Turn.Phase.validate)]);
             try std.testing.expectEqual(1, state.displaced);
             try std.testing.expectEqual(@as(usize, if (local) 3 else 4), state.admitted);
             try std.testing.expectEqual(0, state.pinned);

@@ -14,7 +14,7 @@ Keep the existing statement transaction as the single owner of readers.
 | Required property | Latest main evidence | Still required |
 |---|---|---|
 | No mixed revisions | 28 combined cases passed on main. Two 600-rotation runs with exact 120k-row histograms, 197 tagged reads, five joins, Lake replacement and failover passed. | Repeat on the final candidate. Remote grant withdrawal passed during delivery. Verify provider revocation separately. |
-| No avoidable search failures | Zero cold-start failures or measured errors in the combined run after owner rediscovery. | Resolve the separate uncertain seed write, sustained replacement and release-branch timeout. |
+| No avoidable search failures | Three cold-start 503s in one 16-shard run. 32 and 64 shards also exposed deadline failures at admission. | Qualify enrollment and replacement under contention. Investigate the release-branch timeout. |
 | Bounded readers with writer progress | Seventeen commits during a single exact scan. All 624 decisions retired. Four metadata WAL drops after checkpointing. | Verify long-run page, compaction and disk bounds after cancellation and replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
@@ -49,6 +49,120 @@ Main split acceptance requires a preserved document namespace, independent
 child root, full physical routing epochs, and rejection of old seals after
 abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
+
+### December 20 admission and reader budgets on main
+
+- At `d2f0464742`, 66 cohort checks passed with local read admission
+  reused only inside a single request. Each replacement still needs a
+  fresh owner fence and proof. The migration build passed 86/86 steps.
+  Startup took 9.357 s at 16 shards and 6.485 s at 32. At 64 shards a
+  probe exhausted five seconds after 29 attempts. Eight failed fence
+  passes and a final ReadIndex timeout are confirmed. The previous log
+  did not classify the other failures. Keep activation disabled.
+- **Sustained admission still failed** on the same binary with no
+  concurrent build from this worktree. There were 1,299 correct accelerated
+  histograms, 88 correct forced scans, one correct stale-index fallback
+  and one 504. The admission trace recorded 214 retries across three
+  attempts, with no physical lag on the last observed owner. The combined
+  counter cannot distinguish capture failures from interval alignment.
+  In 547.508 s the run reached 2.54 reads/s. Materialized p99 was 3.966 s,
+  forced scan p99 10.045 s and batch p99 1.736 s. Nine commits overlapped
+  one scan. Replay converged and all 624 decisions retired.
+- A test variable collision discarded the sample list before the final
+  retirement sample. Rechecking 61 logged samples independently showed
+  peak combined RSS 2,375,008 KiB, disk 526,604 KiB and metadata WAL
+  32,804 KiB with four drops. Data apply WAL growth still needs a longer
+  run. Repeat with the fixed sample collector before accepting the gate.
+- Reproduce cold enrollment with a disposable local cluster from `zig/`.
+  Use a dedicated binary and unset external stateful endpoints.
+
+  ```sh
+  zig build antfly -Dstrip=true -j1 -Dstatement-timeline=migrate -Dstatement-terminal-trace=true
+  unset ANTFLY_STATEFUL_URL ANTFLY_STATEFUL_API_ROOT
+  export ANTFLY_BIN="$PWD/zig-out/bin/antfly" ANTFLY_E2E_STATEFUL_RAFT=1
+  export ANTFLY_E2E_DISABLE_PROCESS_REUSE=1 ANTFLY_HOURLY_ACTIVATION_SCAN=migrate
+  export ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation ANTFLY_STATEMENT_PHASES=1
+  python -m pytest -qs e2e/antfly/test_hourly_statement.py -k 'activation-0-'
+  ANTFLY_HOURLY_BATCHES=600 ANTFLY_HOURLY_FORCE_SCAN=1 \
+    ANTFLY_HOURLY_RESOURCES=1 ANTFLY_HOURLY_RETIREMENT=1 \
+    python -m pytest -qs 'e2e/antfly/test_hourly_statement.py::test_hourly_statement_versions[distributed-120000-16-20]'
+  ```
+
+- [ ] **Availability failed under contention.** At `8de22e0591`, all 600
+  rotations completed on 120k rows and 16 shards. The 1,956 reads included
+  1,847 correct materialized responses, 101 correct forced scans, one
+  correct stale-index fallback and seven HTTP 504 responses. The last
+  read and its exact control agreed. All seven timeouts occurred in
+  admission after 111–204 attempts to recapture or align individual
+  windows. The last sampled owners had no physical revision lag.
+  Do not extend the deadline or discard these failures on a passing rerun.
+- With concurrent compilation the measured interval was 1,009.396 s
+  (1.94 reads/s). Materialized p99 was 4.383 s, forced scan p99 was
+  17.431 s and batch p99 was 4.142 s. Nine commits overlapped one scan.
+  Compare a quiet control separately. All 624 decisions retired in the
+  terminal trace. The 61 samples through batch 600 peaked at 361,728
+  and 1,989,792 KiB RSS for metadata and data, and 35,124 and 537,636 KiB
+  on disk. Metadata WAL peaked at 32,804 KiB with five drops. The failed
+  availability assertion preceded the final resource check. The harness
+  now emits that evidence before asserting availability.
+- [x] `9787c6f977` passed 66 ranked cohort checks. Two real databases
+  progressed through legacy, partial installation, complete unbound
+  coverage and bound logical reads. A malformed supplied proof remains
+  terminal even when another range is still installing. Local owners
+  can repeat an unsuccessful fence pass before pinning, releasing every
+  earlier fence first and validating every new proof. The 16 and 32
+  shard probes passed. The 64-shard case still reached HTTP 504 after
+  25 attempts and nine exhausted fence passes.
+
+### December 19 admission and reader budgets on main
+
+- [x] Before the final owner check changed, the migration binary from
+  `806ba140ec` passed 12 independent runs of
+  `test_pinned_joins.py::test_hourly_pinned_ranked_join[distinct]`.
+  Use a fresh replicated cluster per process. The earlier unknown seed
+  outcome logged a topology error without identifying the stage.
+  These passes establish repeatability on this host only.
+- [x] `8c9ef6fecb` passed 208 checks in
+  `zig build antfly-api-transactions-test -Dstrip=true -j1`.
+  A stale BEGIN at fence lookup or final preproposal admission is a
+  certified refusal. Keep unknown outcomes after possible dispatch.
+  Only fresh IDs qualify for a retry after a certified refusal.
+- [x] `efc8fdc0ee` passed 37 checks with
+  `zig build lite-native-test -Dtest-filter="lite reclamation counts" -Dtest-filter="lite raw value leases" -Dstrip=true -j1`.
+  Count growth in checkpoint pages since the oldest local pin once per
+  active Lite file. Advance the charge with that pin and transfer to
+  whole-file accounting on replacement. This conservative pressure
+  measurement includes new live data. It cannot identify every obsolete
+  page in a reused extent or attribute storage to another process.
+- [ ] The 29-case run at `efc8fdc0ee` passed 28 cases. The 120k-row case
+  failed before seeding. Three HTTP 503 responses on the empty table
+  corresponded to three server-side `CatalogGenerationChanged` errors.
+  Eight independent 16-shard activation-only starts on the same binary
+  passed. Keep this incident open pending identification of the failing
+  stage. A subsequent successful probe cannot erase an earlier failure.
+- [x] `8de22e0591` passed 65 checks with
+  `zig build antfly-api-ranked-cohort-test -Dstrip=true -j1`.
+  A partial installation on a legacy route releases all pins before
+  bounded reacquisition. Missing logical proof under an authoritative
+  lineage still fails closed. This covers a cause of the observed error
+  without establishing which call site failed in the combined run.
+- [ ] Run `test_hourly_statement_versions[activation-0-16-0]` and the 32
+  and 64 variants with the same isolated migration settings. At
+  `efc8fdc0ee` the 32-shard case hit a 504 on its second start after
+  42 attempts and 14 fence conflicts. The first 64-shard start hit a
+  504 after 38 attempts and 11 conflicts. Both exhausted the five-second
+  admission budget. Require every probe to succeed without replaying a
+  delivered response or extending the deadline.
+- [ ] Repeat the combined migration suite on this candidate. For the
+  120k-row case set `ANTFLY_HOURLY_BATCHES=600`,
+  `ANTFLY_HOURLY_FORCE_SCAN=1`, `ANTFLY_HOURLY_RETIREMENT=1` and
+  `ANTFLY_HOURLY_RESOURCES=1`. Sample both processes and both replica
+  directories before writes, every ten commits and after retirement.
+  Require summed process RSS peaks within 3 GiB, summed allocated file
+  peaks within 1 GiB, metadata WAL within 64 MiB and a WAL drop during
+  the run. These are local test budgets. Samples exclude open unlinked
+  files and may miss short spikes. Compare latency separately on an
+  unsampled control.
 
 ### Main implementation and verification status
 
@@ -497,19 +611,34 @@ Set `ANTFLY_HOURLY_ACTIVATION_SCAN=1` and run
 `test_hourly_failover.py -k catalog_activation`. Keep this selector
 out of ordinary builds.
 
-- [ ] Prove the scanner wraps after insertion behind its cursor. Only
-  published default-namespace bindings in scope may activate. A sibling
+- [x] Main combined run verified scanner wrap after insertion behind its
+  cursor. Only
+  published default-namespace bindings in scope may activate in prefix mode. A sibling
   must reject another table's minimum revision. Recheck identity before
   enrollment and prioritize recovery of pending preparations.
-- [ ] Run `test_hourly_participant_loss.py` with the activated settings.
+- [x] The main frontier storage suite at `d95d95e4c2` scanned same-name
+  siblings in different databases and schemas, skipped a temporary
+  namespace and wrapped. The separate replicated catalog case at
+  `efc8fdc0ee` required immediate reads on three serving tables after
+  enrollment and a rejected foreign token. It exercised default.public.
+- [ ] Exercise those namespace boundaries through real owner installation.
+- [x] `efc8fdc0ee` passed `test_hourly_owner_replacement` with a separate
+  `-Dstatement-timeline=recover` binary at `ANTFLY_HOURLY_RECOVER_BIN`.
+  Restart the lost data and metadata leaders on that build. Require
+  preserved floors, an advancing batch and exact counts on every node.
+  This exercises two policies on one decoder version. Mixed protocol
+  rolling upgrades still require a separate check.
+- [x] Main combined run passed `test_hourly_participant_loss.py` with activated settings.
   After COMMIT, remove the participant leader during resolution. Require
   retirement of that decision on the surviving quorum without resubmission
   and exact histograms after restart. Check coordinator-only delivery debt.
-- [ ] Run `test_lake_sql.py -k 'native_remote_incremental and replacement'`
+- [x] Main at `efc8fdc0ee` passed both variants of
+  `test_lake_sql.py::test_native_remote_incremental_generations_keep_public_identity_and_file_artifacts`
   with PyArrow. For a same-key Parquet replacement the one-row hybrid
   page must reduce to 2 before replacement and 4 after. Unavailable
   external objects must produce no results. Replay the new pinned token.
-- [ ] During concurrent SQL snapshot renewal, a late success must observe
+- [x] Main at `efc8fdc0ee` passed all five SQL cases. During concurrent
+  snapshot renewal, a late success must observe
   an overlapping loss. Verify a single retirement and no subsequent
   renewals with `zig build antfly-api-sql-transaction-characteristics-unit-test -Dstrip=true -j1`.
 
