@@ -1429,7 +1429,17 @@ The report covers all 249 public operations with 241 paired successes
 and eight expected paired rejections. It predates the restore dispatcher
 fix and tenant gateway merge. A separate run on `66d392e69e` passed the
 eight new cases for the gateway SDK, tools, data-only outage and snapshot
-log. The expanded 94-scenario inventory still needs a single-build run.
+log.
+
+The [94-scenario stripped Debug run](../../bench/consensus/results/hosted-public-matrix-2026-12-20-94-debug-macos-arm64.json)
+on December 20, 2026 passed all 188 cases on macOS arm64 in 1 hour
+29 minutes 24 seconds. All three roles used the same executable built
+at `66d392e69e` with SHA-256
+`0b1c6f981bb52df89062f82b01db3e9ee4f3e39f6d73f1d227636a3b7f14a6f5`.
+The fixtures at `527e9b5837` recorded 241 paired successes and eight
+expected paired rejections across 249 routes. This run includes tenant
+policy enforcement and the gateway contract. It predates the shared admin
+bootstrap and the SQL population and lock recovery scenario.
 
 The [tenant recovery suite](../../e2e/antfly/README.md#tenant-recovery-across-replication-backends)
 used a stripped Debug build of `66d392e69e` on macOS arm64. The Go SDK
