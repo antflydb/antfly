@@ -148201,6 +148201,63 @@ test "db full_text sync does not require draining scheduled text merges" {
     try std.testing.expect(after.pending_segments <= before.pending_segments);
 }
 
+test "db structured lexical filters retain physical document numbers across merge publication" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"doc","document_schemas":{"doc":{"schema":{"type":"object","properties":{"body":{"type":"string","x-antfly-field":{"type":"text"}},"tenant":{"type":"string","x-antfly-field":{"type":"keyword"}},"years":{"type":"integer","x-antfly-field":{"type":"number","sortable":true}}}}}}}
+    );
+    try db.addIndex(.{ .name = "ft", .kind = .full_text, .config_json = "{}" });
+    for (0..16) |i| {
+        var buf: [32]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "doc:{d:0>2}", .{i});
+        const value = switch (i % 3) {
+            1 => "{\"body\":\"harbor\",\"tenant\":\"archive\",\"years\":7}",
+            2 => "{\"body\":\"harbor\",\"tenant\":\"audit\",\"years\":7}",
+            else => "{\"body\":\"harbor\",\"tenant\":\"archive\",\"years\":8}",
+        };
+        try db.batch(.{ .writes = &.{.{ .key = key, .value = value }}, .sync_level = .full_index });
+    }
+    // Replacing the first row leaves a hole in the text index without
+    // introducing a primary tombstone that disables physical filtering.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:00", .value = "{\"body\":\"harbor buoy\",\"tenant\":\"archive\",\"years\":8}" }}, .sync_level = .full_index });
+    const text: types.TextQuery = .{ .match = .{ .field = "body", .text = "harbor" } };
+    var req: types.SearchRequest = .{
+        .index_name = "ft",
+        .limit = 32,
+        .full_text = text,
+        .filter_query_json =
+        \\{"conjuncts":[{"numeric_range":{"field":"years","min":7,"max":7,"inclusive_min":true,"inclusive_max":true}},{"term":{"tenant":"archive"}}]}
+        ,
+        .exclusion_query_json = "{\"term\":{\"tenant\":\"audit\"}}",
+    };
+    var prepared = (try DB.resolveStructuredTextDocFilterForComposedCallback(&db, a, req)) orelse return error.ExpectedNativeTextFilter;
+    defer prepared.deinit(a);
+    const before = (prepared.source orelse return error.ExpectedNativeTextFilter).snapshot;
+    // Stop between the filter and scoring phases. A merge can publish here
+    // without changing the logical contents or the primary read generation.
+    try db.forceCompactTextIndexes();
+    const after = db.core.index_manager.textIndex("ft").?.acquireSnapshot();
+    defer after.release();
+    try std.testing.expect(before != after);
+    req.resolved_text_doc_filter = &prepared;
+    req.filter_query_json = "";
+    req.exclusion_query_json = "";
+    var hits = try db.searchTextQuery(a, req, text);
+    defer hits.deinit();
+    try std.testing.expectEqual(@as(usize, 5), hits.hits.len);
+    var found: u16 = 0;
+    for (hits.hits) |hit| {
+        const n = try std.fmt.parseInt(usize, hit.id["doc:".len..], 10);
+        try std.testing.expectEqual(@as(usize, 1), n % 3);
+        found |= @as(u16, 1) << @intCast(n);
+    }
+    try std.testing.expectEqual(@as(u16, 0b0010_0100_1001_0010), found);
+}
+
 test "db force compacts text index to searchable merge tier" {
     const alloc = std.testing.allocator;
 
