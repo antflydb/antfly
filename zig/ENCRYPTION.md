@@ -12350,8 +12350,8 @@ Decoder 350 adds ML-DSA-87 to [schema validation receipts](pkg/antfly/src/metada
 Upgrade data owners before activating the policy. Preparation, native
 observation, Raft observation, snapshot parent and bootstrap use separate
 signature contexts. Bootstrap authenticates the enclosed preparation and
-the outer certificate. Fresh evidence from a PQ-enrolled root requires
-both signatures. Rechecking an accepted classical observation at install
+the outer certificate. Every new receipt requires both signatures and an
+enrolled ML-DSA-87 verifier. Rechecking an accepted classical observation at install
 or publish still checks live owner authority. A retained countersignature
 must verify if present. A snapshot carrying hybrid evidence requires
 decoder 350 or later, and a retained fenced plan requires 351.
@@ -12509,9 +12509,9 @@ capacity, outbox, terminal and abort fence. Each countersignature binds
 the specific Ed25519 proof and its logical evidence. The issuer reads
 the enrolled fingerprint at the activated catalog version and checks
 its local signing identity. Admission checks placement and the enrolled
-verifier in the same transaction. An enrolled root cannot fall back to
-a classical proof after activation. A root without PQ enrollment still
-uses the historical wire shape.
+verifier in the same transaction. An inactive decoder or a missing enrolled
+key prevents the owner from issuing fresh evidence. An older coordinator
+returning a null fingerprint also stops issuance.
 
 Both publication installation and prepared transaction commands carry
 the detached signature during admission. A replication vote may carry
@@ -12533,17 +12533,18 @@ receipts](pkg/antfly/src/api/logical_replication_publisher_attestation.zig).
 Upgrade Raft data owners before activating that decoder. A data owner
 checks that the cleanup request is still authorized, then obtains the
 enrolled key fingerprint for the exact root that observed the operation.
+It loads and checks the local signer before proposing the purge or marker
+clearance. After apply it checks the physical identity again and signs the
+completed observation with the pinned key. A retry can sign an existing
+observation without repeating the Raft write.
 The countersignature binds the Ed25519 proof, the cleanup permission,
 the purge or marker clearance observation and the completed Raft prefix.
 The catalog rechecks activation and enrollment before accepting either
-action. An enrolled owner that still emits a classical receipt after
-activation leaves the cleanup pending.
+action. A classical-only acknowledgment leaves cleanup pending.
 
-Classical receipts omit the new property. The cleanup journal retains
-the observation, so historical entries need no rewritten signatures.
-Enrollment of the replacement verifier and activation of the decoder
-are separate steps. A root without an enrolled verifier continues to
-use Ed25519. The QuePaxa catalog remains at decoder 347 and does not
+The cleanup journal retains the observation, so historical entries need
+no rewritten signatures. Enroll the replacement verifier and activate
+the decoder before handing collection work to a new owner. The QuePaxa catalog remains at decoder 347 and does not
 admit this command.
 
 Raft voters keep distinct physical root identities for the same capture.

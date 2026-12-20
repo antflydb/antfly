@@ -22409,10 +22409,14 @@ pub const DataServer = struct {
     }
 
     fn loadIndexPqSigner(self: *DataServer, alloc: std.mem.Allocator, io: std.Io, incarnation: u128, expected: [32]u8) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {
+        return self.loadPinnedPqSigner(alloc, io, incarnation, expected, error.IndexOwnerReceiptChanged);
+    }
+
+    fn loadPinnedPqSigner(self: *DataServer, alloc: std.mem.Allocator, io: std.Io, incarnation: u128, expected: [32]u8, comptime denied: anyerror) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {
         const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-        var pq = (try signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, incarnation)) orelse return error.IndexOwnerReceiptChanged;
+        var pq = (try signing.loadPqIdentity(alloc, io, self.write_source.replica_root_dir, incarnation)) orelse return denied;
         errdefer std.crypto.secureZero(u8, &pq.seed);
-        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.IndexOwnerReceiptChanged;
+        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return denied;
         return pq;
     }
 
@@ -34532,15 +34536,20 @@ pub const DataServer = struct {
         const group = ref.group_id;
         const source = try self.ensureKernelOwnerSource();
         const observed = try source.observePublicationCollectionAtRoot(a, group, table, permission, context);
+        var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
+        defer std.crypto.secureZero(u8, &signer.root.seed);
+        // Resolve the exact outstanding debt and pin its physical signer
+        // before proposing a purge or clearing a collection marker.
+        const identity = signer.proof.identity;
+        var pq = try self.ownerReceiptSigner(a, identity, .{ .collection = .{ .signing = .{ .permission = permission, .identity = identity } } }, context);
+        defer std.crypto.secureZero(u8, &pq.seed);
         const value = observed.value orelse blk: {
-            var initial = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
-            defer std.crypto.secureZero(u8, &initial.root.seed);
             const now = platform_time.monotonicNs();
             const remaining = (context.deadline_ns orelse (now +| 5 * std.time.ns_per_s)) -| now;
             if (remaining == 0) return error.DeadlineExceeded;
             try self.proposeRaftBatchGroupWithLeaderWait(a, group, table, .{ .logical_publication_gc = permission }, .{
                 .admission_deadline_ns = self.dataRaftMonotonicNs() +| remaining,
-                .required_local_term = initial.scope.leader_term,
+                .required_local_term = signer.scope.leader_term,
                 .allow_remote_forward = false,
                 .discovery = .cached,
                 .visibility_cancellation = context.cancellation,
@@ -34548,13 +34557,16 @@ pub const DataServer = struct {
             }, remaining);
             const applied = try source.observePublicationCollectionAtRoot(a, group, table, permission, context);
             if (applied.root_generation != observed.root_generation) return error.LogicalCaptureControlChanged;
-            break :blk applied.value orelse return error.LogicalCaptureReceiptPending;
+            const result = applied.value orelse return error.LogicalCaptureReceiptPending;
+            std.crypto.secureZero(u8, &signer.root.seed);
+            signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
+            if (!std.meta.eql(identity, signer.proof.identity)) return error.StoreRootEnrollmentChanged;
+            break :blk result;
         };
-        var signer = try self.publicationCaptureProof(CaptureWorker.Proofs.CollectionProof, a, group, ref.namespace, observed.root_generation, permission.realm.incarnation, context);
-        defer std.crypto.secureZero(u8, &signer.root.seed);
         try self.refreshPublicationReceiptStatus(a, group, table, context);
         var receipt = try (CaptureWorker.Proofs.CollectionReceipt{ .permission = permission, .value = value, .completed = signer.completed, .proof = signer.proof }).sign(signer.root, a);
-        try self.countersignPublicationReceipt(a, &receipt, context);
+        try receipt.countersign(a, &pq);
+        try context.ensureActive();
         return receipt;
     }
 
@@ -34571,47 +34583,30 @@ pub const DataServer = struct {
         try self.countersignOwnerReceipt(a, receipt, context, null);
     }
 
-    // Negotiate once per owner receipt, never per captured row. Remote
-    // catalogs before activation may not recognize the lookup. A standalone
-    // native owner uses the in-process catalog, which checks activation in
-    // the same read as enrollment. Admission rechecks both at the CAS.
     fn countersignOwnerReceipt(self: *DataServer, a: std.mem.Allocator, receipt: anytype, context: antfly.public_api.operation.RequestContext, schema_root: anytype) !void {
         const schema = @TypeOf(schema_root) != @TypeOf(null);
-        try context.ensureActive();
-        const policy = @TypeOf(receipt.proof).hybrid_policy.?;
-        if (self.remote_metadata) |remote| {
-            var cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(context.cancellation);
-            const version = try remote.storeRootActivatedVersionWithBudget(.{
-                .deadline_ns = try RemoteMetadataSource.requestDeadlineOnClock(context, remote.awakeNs(), 5 * std.time.ns_per_s),
-                .io = remote.io,
-                .cancellation = &cancellation,
-            });
-            try context.ensureActive();
-            if (!policy.active(version)) return;
-        } else if (self.data_raft != null or self.api_server_cfg.deployment_mode != .standalone) {
-            return error.MissingMetadataApi;
-        }
         const identity = receipt.proof.identity;
-        const payload = try self.status_source.systemCatalog(a, context, .{ .sql_publication_capture_work = if (schema)
-            .{ .schema_signing = identity }
-        else if (comptime @TypeOf(receipt.*) == CaptureWorker.Proofs.CollectionReceipt)
-            .{ .collection = .{ .signing = .{ .permission = receipt.permission, .identity = identity } } }
-        else
-            .{ .signing = identity } });
+        var pq = try self.ownerReceiptSigner(a, identity, if (schema) .{ .schema_signing = identity } else .{ .signing = identity }, context);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        if (comptime schema) try receipt.countersign(schema_root, &pq) else try receipt.countersign(a, &pq);
+        try context.ensureActive();
+    }
+
+    // The catalog checks activation and enrollment in one read. A null
+    // response from an older peer cannot authorize a fresh receipt.
+    fn ownerReceiptSigner(self: *DataServer, a: std.mem.Allocator, identity: @import("../metadata/store_root_enrollment.zig").Identity, query: @import("../system_catalog/replication/installation.zig").WorkRequest, context: antfly.public_api.operation.RequestContext) !@import("antfly_local_sources").storage_db_root_signing_identity.PqIdentity {
+        try context.ensureActive();
+        if (self.remote_metadata == null and (self.data_raft != null or self.api_server_cfg.deployment_mode != .standalone))
+            return error.MissingMetadataApi;
+        const payload = try self.status_source.systemCatalog(a, context, .{ .sql_publication_capture_work = query });
         defer a.free(payload);
         const parsed = try std.json.parseFromSlice(?[32]u8, a, payload, .{});
         defer parsed.deinit();
+        const expected = parsed.value orelse return error.StoreRootEnrollmentChanged;
         try context.ensureActive();
-        const expected = parsed.value orelse return;
         const runtime = try self.ensureBackendRuntime();
         const io = runtime.apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
-        var pq = (try signing.loadPqIdentity(a, io, self.write_source.replica_root_dir, identity.root_incarnation)) orelse
-            return error.StoreRootEnrollmentChanged;
-        defer std.crypto.secureZero(u8, &pq.seed);
-        if (!std.crypto.timing_safe.eql([32]u8, expected, pq.key_id)) return error.StoreRootEnrollmentChanged;
-        if (comptime schema) try receipt.countersign(schema_root, &pq) else try receipt.countersign(a, &pq);
-        try context.ensureActive();
+        return self.loadPinnedPqSigner(a, io, identity.root_incarnation, expected, error.StoreRootEnrollmentChanged);
     }
 
     fn requirePublicationCollectionPermission(self: *DataServer, a: std.mem.Allocator, permission: PublicationPublisher.GcPermission, context: antfly.public_api.operation.RequestContext) !void {
@@ -58642,7 +58637,7 @@ fn consumerTests() type {
                 receipt.proof.identity = Provider.identity;
                 receipt.schema_validation_mldsa87 = null;
                 try std.testing.expectError(error.Forbidden, server.countersignSchemaReceipt(a, &receipt, std.mem.zeroes(@import("antfly_local_sources").storage_db_root_signing_identity.State), .{ .setting_admin = true }));
-                try server.countersignSchemaReceipt(a, &receipt, std.mem.zeroes(@import("antfly_local_sources").storage_db_root_signing_identity.State), .{ .schema_validation_authority = true });
+                try std.testing.expectError(error.StoreRootEnrollmentChanged, server.countersignSchemaReceipt(a, &receipt, std.mem.zeroes(@import("antfly_local_sources").storage_db_root_signing_identity.State), .{ .schema_validation_authority = true }));
                 try std.testing.expect(receipt.schema_validation_mldsa87 == null);
             }
             try std.testing.expectEqual(@as(usize, 5), provider.calls);

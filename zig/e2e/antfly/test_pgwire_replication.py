@@ -71,13 +71,17 @@ def _journal_client(server, psql, port):
             timeout=20,
         )
 
-    def eventually(statement):
+    def eventually(statement, *, expect_unenrolled=False):
         last_error = None
 
         def ready():
             nonlocal last_error
             result = sql(statement)
             if result.returncode == 0:
+                assert not expect_unenrolled, "owner admitted without its signer"
+                return True
+            if expect_unenrolled and "ERROR:  55000:" in result.stderr:
+                assert "physical store root is not enrolled" in result.stderr, result
                 return True
             last_error = result.stderr
             # Roster activation changes the write's catalog cut. Only a
@@ -118,8 +122,7 @@ def _enroll_native_owner(binary, server, command):
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("hybrid", [False, True], ids=["classical", "hybrid"])
-def test_schema_validation_enrolled_owner_recovery(hybrid):
+def test_schema_validation_enrolled_owner_recovery():
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -140,33 +143,24 @@ def test_schema_validation_enrolled_owner_recovery(hybrid):
         eventually("INSERT INTO schema_probe VALUES (1, 'preserved')")
 
         _enroll_native_owner(binary, server, "proof")
-        if hybrid:
-            # A separate table keeps the accepted classical validation alive
-            # when a later DDL on schema_probe activates the hybrid policy.
-            eventually(
-                "CREATE TABLE historical_probe (id BIGINT PRIMARY KEY, label TEXT, detail TEXT)"
-            )
-            eventually(
-                "INSERT INTO historical_probe VALUES (1, 'historical', 'original')"
-            )
-            eventually("ALTER TABLE historical_probe ALTER COLUMN label SET NOT NULL")
-
-            _enroll_native_owner(binary, server, "prepare-pq-enrollment")
         ddl = "ALTER TABLE schema_probe ALTER COLUMN label SET NOT NULL"
-        if hybrid:
-            with _withhold_publication_signer(server.replica_root):
-                rejected = sql(ddl)
-                assert rejected.returncode != 0, rejected.stdout
-                assert "ERROR:  55000:" in rejected.stderr, rejected.stderr
-                assert "physical store root is not enrolled" in rejected.stderr, (
-                    rejected.stderr
-                )
-            eventually("INSERT INTO schema_probe VALUES (2, NULL)")
-            eventually("UPDATE schema_probe SET label = 'fixed' WHERE id = 2")
+        # Classical enrollment alone cannot authorize the first validation.
+        eventually(ddl, expect_unenrolled=True)
+        _enroll_native_owner(binary, server, "prepare-pq-enrollment")
+        eventually(
+            "CREATE TABLE historical_probe (id BIGINT PRIMARY KEY, label TEXT, detail TEXT)"
+        )
+        eventually("INSERT INTO historical_probe VALUES (1, 'historical', 'original')")
+        eventually("ALTER TABLE historical_probe ALTER COLUMN label SET NOT NULL")
+
+        with _withhold_publication_signer(server.replica_root):
+            eventually(ddl, expect_unenrolled=True)
+        eventually("INSERT INTO schema_probe VALUES (2, NULL)")
+        eventually("UPDATE schema_probe SET label = 'fixed' WHERE id = 2")
         eventually(ddl)
         server.pause(crash=True)
         server.resume()
-        expected = "preserved" + ("\nfixed" if hybrid else "")
+        expected = "preserved\nfixed"
 
         def recovered():
             rows = sql("SELECT label FROM schema_probe ORDER BY id")
@@ -175,36 +169,27 @@ def test_schema_validation_enrolled_owner_recovery(hybrid):
         assert wait_until(recovered, timeout_s=45), server.debug_logs()
         violation = sql("INSERT INTO schema_probe VALUES (3, NULL)")
         assert violation.returncode != 0 and "23502" in violation.stderr, violation
-        if hybrid:
-            legacy = sql("SELECT label FROM historical_probe WHERE id = 1")
-            assert legacy.returncode == 0 and legacy.stdout.strip() == "historical", (
-                legacy
-            )
-            rejected = sql("INSERT INTO historical_probe VALUES (2, NULL, 'detail')")
-            assert rejected.returncode != 0 and "23502" in rejected.stderr, rejected
+        legacy = sql("SELECT label FROM historical_probe WHERE id = 1")
+        assert legacy.returncode == 0 and legacy.stdout.strip() == "historical", legacy
+        rejected = sql("INSERT INTO historical_probe VALUES (2, NULL, 'detail')")
+        assert rejected.returncode != 0 and "23502" in rejected.stderr, rejected
 
-            # The older constraint survives, but a fresh validation on that
-            # same table must use the newly enrolled signer after recovery.
-            new_ddl = "ALTER TABLE historical_probe ALTER COLUMN detail SET NOT NULL"
-            with _withhold_publication_signer(server.replica_root):
-                blocked = sql(new_ddl)
-                assert blocked.returncode != 0, blocked.stdout
-                assert "ERROR:  55000:" in blocked.stderr, blocked.stderr
-                assert "physical store root is not enrolled" in blocked.stderr, (
-                    blocked.stderr
-                )
-            eventually("INSERT INTO historical_probe VALUES (3, 'later', NULL)")
-            eventually("UPDATE historical_probe SET detail = 'updated' WHERE id = 3")
-            eventually(new_ddl)
-            violation = sql("INSERT INTO historical_probe VALUES (4, 'later', NULL)")
-            assert violation.returncode != 0 and "23502" in violation.stderr, violation
+        # The older constraint survives, but a fresh validation on that
+        # same table must use the newly enrolled signer after recovery.
+        new_ddl = "ALTER TABLE historical_probe ALTER COLUMN detail SET NOT NULL"
+        with _withhold_publication_signer(server.replica_root):
+            eventually(new_ddl, expect_unenrolled=True)
+        eventually("INSERT INTO historical_probe VALUES (3, 'later', NULL)")
+        eventually("UPDATE historical_probe SET detail = 'updated' WHERE id = 3")
+        eventually(new_ddl)
+        violation = sql("INSERT INTO historical_probe VALUES (4, 'later', NULL)")
+        assert violation.returncode != 0 and "23502" in violation.stderr, violation
     finally:
         server.stop()
 
 
 @pytest.mark.e2e_resource("antfly_process")
-@pytest.mark.parametrize("hybrid", [False, True], ids=["classical", "hybrid"])
-def test_journal_publication_requires_enrolled_root(hybrid):
+def test_journal_publication_requires_enrolled_root():
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
@@ -231,37 +216,31 @@ def test_journal_publication_requires_enrolled_root(hybrid):
         eventually("INSERT INTO publication_probe VALUES (2)")
 
         _enroll_native_owner(binary, server, "proof")
-        if hybrid:
-            _enroll_native_owner(binary, server, "prepare-pq-enrollment")
-            # The catalog can create the draft without owner evidence. An
-            # enrolled owner with no signing seed must leave it unbound.
-            with _withhold_publication_signer(server.replica_root):
-                admitted = sql(ddl)
-                assert admitted.returncode != 0, admitted.stdout
-                assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
-                draft = _publication_catalog_read(
-                    server.metadata_admin_url,
-                    {"sql_publication_capture_work": {"after": None}},
-                )
-                assert draft["revision"] == 0 and draft["action"]["observe"], draft
-        else:
+        _enroll_native_owner(binary, server, "prepare-pq-enrollment")
+        # The catalog can create the draft without owner evidence. An
+        # enrolled owner with no signing seed must leave it unbound.
+        with _withhold_publication_signer(server.replica_root):
             admitted = sql(ddl)
-            if admitted.returncode != 0:
-                assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
-        if hybrid:
-
-            def restart():
-                server.pause(crash=True)
-                server.resume()
-
-            _check_collection_signer_recovery(
-                server,
-                sql,
+            assert admitted.returncode != 0, admitted.stdout
+            assert "ERROR:  40003:" in admitted.stderr, admitted.stderr
+            draft = _publication_catalog_read(
                 server.metadata_admin_url,
-                [server.replica_root],
-                "INSERT INTO publication_probe VALUES (73)",
-                restart,
+                {"sql_publication_capture_work": {"after": None}},
             )
+            assert draft["revision"] == 0 and draft["action"]["observe"], draft
+
+        def restart():
+            server.pause(crash=True)
+            server.resume()
+
+        _check_collection_signer_recovery(
+            server,
+            sql,
+            server.metadata_admin_url,
+            [server.replica_root],
+            "INSERT INTO publication_probe VALUES (73)",
+            restart,
+        )
         eventually("INSERT INTO publication_probe VALUES (3)")
         duplicate = sql(ddl)
         assert duplicate.returncode != 0 and "ERROR:  42710:" in duplicate.stderr

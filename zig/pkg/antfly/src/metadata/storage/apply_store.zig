@@ -5897,7 +5897,7 @@ test "store root PQ migration pins authority across snapshot restore and refuses
     try std.testing.expectError(error.InvalidMetadataSnapshot, source.snapshotBuilder().buildSnapshot(a, group));
 }
 
-test "CDC initialization metadata requires enrolled ML-DSA after the proof floor and retains it during recovery" {
+test "CDC initialization metadata requires enrolled ML-DSA from first use and retains it during recovery" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -6008,9 +6008,8 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         try std.testing.expectError(error.ExternalTransactionDecisionChanged, target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, false));
         const verifier = try target.subscriptionProofVerifierTxn(&txn, group, .replication_receipts, identity, true);
         try std.testing.expectEqualSlices(u8, &public, verifier);
-        // Neither enrollment nor the subscription floor is enough to
-        // require a countersignature from a publisher collecting its debt.
-        try std.testing.expect(try target.publicationCollectionVerifierTxn(&txn, group, identity) == null);
+        // Enrollment alone cannot enable publication collection before its decoder.
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, target.publicationCollectionVerifierTxn(&txn, group, identity));
     }
     upgraded.version = ProofPolicy.logical_collection.version();
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
@@ -6020,12 +6019,12 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
         const verifier = try store.publicationCollectionVerifierTxn(&txn, group, identity);
-        try std.testing.expectEqualSlices(u8, &public, verifier.?);
+        try std.testing.expectEqualSlices(u8, &public, verifier);
         try std.testing.expect(try store.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture) == null);
     }
     const signing_query: ApplyStore.publication_installation.WorkRequest = .{ .signing = identity };
     try std.testing.expectError(error.Forbidden, source.sqlPublicationCaptureWork(a, group, signing_query, .{}));
-    try std.testing.expectEqualStrings("null", try source.sqlPublicationCaptureWork(a, group, signing_query, .{ .setting_admin = true }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.sqlPublicationCaptureWork(a, group, signing_query, .{ .setting_admin = true }));
     try std.testing.expectError(error.InvalidLogicalCaptureControl, source.sqlPublicationCaptureWork(a, group, .{ .signing = identity, .subscription = .{} }, .{ .setting_admin = true }));
     upgraded.version = ProofPolicy.logical_capture.version();
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
@@ -6044,7 +6043,7 @@ test "CDC initialization metadata requires enrolled ML-DSA after the proof floor
     const schema_query: ApplyStore.publication_installation.WorkRequest = .{ .schema_signing = identity };
     try std.testing.expectError(error.Forbidden, source.sqlPublicationCaptureWork(a, group, schema_query, .{}));
     try std.testing.expectError(error.InvalidLogicalCaptureControl, source.sqlPublicationCaptureWork(a, group, .{ .signing = identity, .schema_signing = identity }, .{ .setting_admin = true }));
-    try std.testing.expectEqualStrings("null", try source.sqlPublicationCaptureWork(a, group, schema_query, .{ .setting_admin = true }));
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, source.sqlPublicationCaptureWork(a, group, schema_query, .{ .setting_admin = true }));
     upgraded.version = ProofPolicy.schema_validation.version();
     try source.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(a, upgraded, .{}) });
     const after_schema_activation = try source.snapshotBuilder().buildSnapshot(a, group);
@@ -25979,14 +25978,22 @@ pub const ApplyStore = struct {
         return decision.verifier(try enrolledKeyRowTxn(txn, group, enrolled));
     }
 
+    /// A live issuer must never interpret a missing verifier as permission
+    /// to emit a classical proof. Fetch the borrowed key after all other reads.
+    fn requiredOwnerVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, comptime policy: ProofPolicy) !*const StoreRootSigning.PqPublicKey {
+        _ = try self.requireTopologyActivationTxn(txn, group, policy.version());
+        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
+        return (try enrolledKeyRowTxn(txn, group, enrolled)) orelse return error.StoreRootEnrollmentChanged;
+    }
+
     // Fresh receipts must meet their proof family's negotiated policy
     // in the same metadata cut that authenticated the physical owner.
     fn requireRootCountersignatureTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, receipt: anytype) !void {
-        const public = self.negotiatedRootVerifierTxn(txn, group, receipt.proof.identity, @TypeOf(receipt.proof).hybrid_policy.?) catch |err| switch (err) {
+        const public = self.requiredOwnerVerifierTxn(txn, group, receipt.proof.identity, @TypeOf(receipt.proof).hybrid_policy.?) catch |err| switch (err) {
             error.InvalidStoreRootEnrollment, error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
-        receipt.verifyCountersignature(a, public orelse return error.IndexOwnerReceiptChanged) catch |err| switch (err) {
+        receipt.verifyCountersignature(a, public) catch |err| switch (err) {
             error.Forbidden => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
@@ -38742,8 +38749,8 @@ pub const ApplyStore = struct {
                 }
                 _ = try self.standbyRelationActivationTxn(&txn, group, if (schema) topology_protocol.schema_validation_publication_version else topology_protocol.sql_publication_capture_version);
                 if (!std.mem.eql(u8, &identity.metadata_incarnation, &incarnation)) return error.StoreRootEnrollmentChanged;
-                const public = try self.negotiatedRootVerifierTxn(&txn, group, identity, if (schema) .schema_validation else .logical_capture);
-                const id: ?[32]u8 = if (public) |key| StoreRootSigning.pqKeyId(key) else null;
+                const public = try self.requiredOwnerVerifierTxn(&txn, group, identity, if (schema) .schema_validation else .logical_capture);
+                const id = StoreRootSigning.pqKeyId(public);
                 return std.json.Stringify.valueAlloc(backing, id, .{});
             }
         }
@@ -38951,7 +38958,7 @@ pub const ApplyStore = struct {
                     _ = (try journal.authorizeCollection(scratch, &txn, group, incarnation, request_signing.permission)) orelse
                         return error.LogicalCaptureControlChanged;
                     const public = try self.publicationCollectionVerifierTxn(&txn, group, request_signing.identity);
-                    const id: ?[32]u8 = if (public) |key| StoreRootSigning.pqKeyId(key) else null;
+                    const id = StoreRootSigning.pqKeyId(public);
                     break :blk std.json.Stringify.valueAlloc(backing, id, .{});
                 },
             };
@@ -39347,9 +39354,9 @@ pub const ApplyStore = struct {
         try plan.apply(txn);
     }
 
-    fn publicationCollectionVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+    fn publicationCollectionVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !*const StoreRootSigning.PqPublicKey {
         const proof = @import("../../api/logical_replication_publisher_attestation.zig").CollectionProof;
-        return self.negotiatedRootVerifierTxn(txn, group, identity, proof.hybrid_policy.?);
+        return self.requiredOwnerVerifierTxn(txn, group, identity, proof.hybrid_policy.?);
     }
 
     fn applyPublicationCollectionAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, ack: @import("../../api/logical_replication_publisher_attestation.zig").CollectionReceipt) !void {

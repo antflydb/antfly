@@ -711,6 +711,36 @@ class HybridProofPolicy(unittest.TestCase):
         for action in ("worker.process(", "worker.recover(", "worker.collectTrash("):
             self.assertLess(auth, runtime.index(action))
 
+    def test_publication_cleanup_pins_enrolled_signer_before_raft_write(self):
+        root = ROOT / "antfly/src"
+        runtime = (root / "data/runtime.zig").read_text()
+        collection = function_flow(runtime, "signedPublicationCollection")
+        pin = collection.index("ownerReceiptSigner(")
+        write = collection.index("proposeRaftBatchGroupWithLeaderWait(")
+        self.assertLess(pin, write)
+        self.assertIn(
+            ".permission=permission,.identity=identity", collection[pin:write]
+        )
+        self.assertIn("deferstd.crypto.secureZero(u8,&pq.seed)", collection[pin:write])
+        self.assertLess(
+            collection.index("std.meta.eql(identity,signer.proof.identity)", write),
+            collection.index("receipt.countersign(a,&pq)"),
+        )
+        signer = function_flow(runtime, "ownerReceiptSigner")
+        self.assertIn(
+            "parsed.valueorelsereturnerror.StoreRootEnrollmentChanged", signer
+        )
+        store = (root / "metadata/storage/apply_store.zig").read_text()
+        for name in (
+            "publicationCollectionVerifierTxn",
+            "requireRootCountersignatureTxn",
+        ):
+            self.assertIn("requiredOwnerVerifierTxn(", function_flow(store, name))
+        ack = function_flow(store, "applyPublicationCollectionAckTxn")
+        self.assertLess(
+            ack.index("ack.verifyCountersignature("), ack.index("journal.accept")
+        )
+
     def test_fresh_replication_proofs_require_enrolled_countersignatures(self):
         root = ROOT / "antfly/src"
         runtime = (root / "data/runtime.zig").read_text()

@@ -1540,7 +1540,7 @@ pub const MetadataHttpClient = struct {
                 error.CatalogAlreadyExists
             else if ((input == .native_primary_restore_route or input == .native_primary_preparation_cut or input == .native_primary_writer_cut or input == .native_primary_writer_resume_cut) and std.mem.eql(u8, response.body, "RestoreJobFenced"))
                 error.RestoreJobFenced
-            else if ((input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .native_primary_canceled_restore_reclaim_cut or input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+            else if ((input == .native_primary_drain_scope or input == .native_primary_reclaim_cut or input == .native_primary_canceled_restore_reclaim_cut or input == .store_root_enrollment_status or input == .store_root_pq_pins or input == .sql_publication_capture_work or input == .managed_checkpoint_authority or input == .fk_initial_retirement_signed_page or input == .managed_file_work_page or input == .managed_file_provision_ticket or input == .managed_raft_bootstrap_ticket or input == .managed_cohort_attestation_scope or input == .managed_file_offer_assignment) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else if (input == .managed_checkpoint_authority and std.mem.eql(u8, response.body, "CheckpointActivationChanged"))
                 error.CheckpointActivationChanged
@@ -5573,6 +5573,13 @@ test "store-root enrollment status is a body-bound admin read and preserves abse
         .public_key = @splat(1),
     };
     try std.testing.expectError(error.StoreRootEnrollmentChanged, client.readSystemCatalog("http://metadata.invalid", .{ .store_root_enrollment_status = identity }, 25, null));
+    // A missing issuer is an enrollment failure. Retrying the same DDL
+    // against a newer catalog revision cannot repair a missing verifier.
+    inline for (.{ "signing", "schema_signing" }) |field| {
+        var work: @import("../system_catalog/replication/installation.zig").WorkRequest = .{};
+        @field(work, field) = identity;
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, client.readSystemCatalog("http://metadata.invalid", .{ .sql_publication_capture_work = work }, 25, null));
+    }
 }
 
 test "metadata http client bounds graph publication readiness and requires a versioned identity" {
