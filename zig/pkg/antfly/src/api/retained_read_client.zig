@@ -45,7 +45,7 @@ pub const Client = struct {
     token: registry.Token,
     connection: u128,
     sequence: u64 = 0,
-    poisoned: bool = false,
+    poisoned: std.atomic.Value(bool) = .init(false),
     native_descriptor: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = null,
     owner_minter: ?@import("antfly_local_sources").common_relation_owner_authority.Minter = null,
     table_id: u64 = 0,
@@ -61,14 +61,19 @@ pub const Client = struct {
         errdefer alloc.free(uri);
         const encoded_route = try std.json.Stringify.valueAlloc(alloc, route, .{});
         errdefer alloc.free(encoded_route);
+        const connection = try newConnection(executor);
+        self.* = .{ .alloc = alloc, .executor = executor, .uri = uri, .route = encoded_route, .schema_version = schema_version, .deadline_ns = deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s, .token = undefined, .connection = connection, .native_descriptor = if (route.route.execution == .native_local) route.route.execution.native_local else null, .owner_minter = route.admission_relation_minter, .table_id = route.table_id, .group_id = route.route.group_id };
+        return self;
+    }
+
+    fn newConnection(executor: http.RequestExecutor) !u128 {
         const clock = executor.clock_io orelse return error.ReadUnavailable;
         var receiver = try clock.receive();
         var nonce: [16]u8 = undefined;
         try receiver.io().randomSecure(&nonce);
         const connection = std.mem.readInt(u128, &nonce, .little);
         if (connection == 0) return error.ReadUnavailable;
-        self.* = .{ .alloc = alloc, .executor = executor, .uri = uri, .route = encoded_route, .schema_version = schema_version, .deadline_ns = deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s, .token = undefined, .connection = connection, .native_descriptor = if (route.route.execution == .native_local) route.route.execution.native_local else null, .owner_minter = route.admission_relation_minter, .table_id = route.table_id, .group_id = route.route.group_id };
-        return self;
+        return connection;
     }
 
     fn destroy(self: *Client) void {
@@ -139,21 +144,23 @@ pub const Client = struct {
         return .{ .graph_finalizes_validation = true, .ptr = self, .vtable = &.{ .validate = validate, .open = open, .capture_snapshot = captureSnapshot, .capture_snapshot_with_graphs = captureSnapshotWithGraphs, .capture_graph = captureGraph, .release = close } };
     }
     fn call(self: *Client, request: rpc.Request) !http.HttpResponse {
-        return self.callAllocWithCancellation(self.alloc, request, null);
+        return self.callUntil(self.alloc, request, null, self.deadline_ns);
     }
     fn callWithCancellation(self: *Client, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken) !http.HttpResponse {
-        return self.callAllocWithCancellation(self.alloc, request, token);
+        return self.callUntil(self.alloc, request, token, self.deadline_ns);
     }
     fn callAlloc(self: *Client, a: std.mem.Allocator, request: rpc.Request) !http.HttpResponse {
-        return self.callAllocWithCancellation(a, request, null);
+        return self.callUntil(a, request, null, self.deadline_ns);
     }
-    fn callAllocWithCancellation(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken) !http.HttpResponse {
+    // Imported snapshots can serve multiple transactions while the session
+    // worker renews the same token. Each RPC owns its deadline.
+    fn callUntil(self: *Client, a: std.mem.Allocator, request: rpc.Request, token: ?@import("antfly_cancellation").CancellationToken, deadline_ns: u64) !http.HttpResponse {
         var cancellation: ?http.RequestCancellation = if (token) |value| http.RequestCancellation.fromToken(value) else null;
         const cleanup = request.operation == .close or request.operation == .cancel;
-        if (self.poisoned and !cleanup) return error.RetainedReadRestartRequired;
+        if (self.poisoned.load(.acquire) and !cleanup) return error.RetainedReadRestartRequired;
         const now = time.monotonicNs();
-        if (now >= self.deadline_ns and !cleanup) return error.DeadlineExceeded;
-        const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (self.deadline_ns -| now) / std.time.ns_per_ms)));
+        if (now >= deadline_ns and !cleanup) return error.DeadlineExceeded;
+        const timeout: u32 = if (cleanup) 100 else @intCast(@max(1, @min(5000, (deadline_ns -| now) / std.time.ns_per_ms)));
         const body = try std.json.Stringify.valueAlloc(a, request, .{});
         defer a.free(body);
         if (body.len > rpc.max_request_bytes) return error.InvalidRetainedReadQuery;
@@ -186,7 +193,7 @@ pub const Client = struct {
         // NEVER retry: capture/open may have allocated a capability; next may
         // already have advanced. Unknown handles are bounded by owner expiry.
         var response = self.executor.execute(a, .{ .method = .POST, .uri = self.uri, .headers = header_storage[0..header_count], .content_type = "application/json", .body = body, .timeout_ms = timeout, .cancellation = if (cancellation) |*value| value else null, .max_response_bytes = rpc.max_response_bytes }) catch |err| {
-            self.poisoned = true;
+            self.poisoned.store(true, .release);
             return err;
         };
         errdefer response.deinit(a);
@@ -194,7 +201,7 @@ pub const Client = struct {
         // success acknowledgement. It authorizes no cursor/page reuse: the
         // caller must release captures and explicitly activate via Raft.
         if (response.status == 409 and std.mem.eql(u8, response.body, "SqlRangeTrackingRequired")) {
-            self.poisoned = true;
+            self.poisoned.store(true, .release);
             return error.SqlRangeTrackingRequired;
         }
         // Normalization and retained graph reads do not advance a row cursor
@@ -207,13 +214,13 @@ pub const Client = struct {
         {
             if (@import("antfly_runtime_abi").error_abi.errorFromStableName(response.body)) |err| {
                 if (rpc.normalizationFailureHttpStatus(err) == response.status) {
-                    self.poisoned = true;
+                    self.poisoned.store(true, .release);
                     return err;
                 }
             }
         }
         if (request.operation == .next and response.status == 409 and std.mem.eql(u8, response.body, "VersionConflict")) {
-            self.poisoned = true;
+            self.poisoned.store(true, .release);
             return error.VersionConflict;
         }
         // These canonical failures never authorize cursor reuse. Preserve the
@@ -221,15 +228,15 @@ pub const Client = struct {
         // requiring a success acknowledgement on a rejected operation.
         if (request.operation == .graph_invoke or request.operation == .graph_snapshot or request.operation == .graph_open or request.operation == .admit_graph) {
             if (response.status == 503 and std.mem.eql(u8, response.body, "NotLeader")) {
-                self.poisoned = true;
+                self.poisoned.store(true, .release);
                 return error.NotLeader;
             }
             if (response.status == 503 and std.mem.eql(u8, response.body, "ReadUnavailable")) {
-                self.poisoned = true;
+                self.poisoned.store(true, .release);
                 return error.ReadUnavailable;
             }
             if (response.status != 200) if (rpc.graph_errors.get(response.body)) |err| {
-                self.poisoned = true;
+                self.poisoned.store(true, .release);
                 return err;
             };
         }
@@ -239,13 +246,13 @@ pub const Client = struct {
                 break :known_error response.body;
             } else "unclassified";
             std.log.warn("retained read rejected operation={s} status={} catalog_ack={} reason={s}", .{ @tagName(request.operation), response.status, std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value), reason });
-            self.poisoned = true;
+            self.poisoned.store(true, .release);
             if (unpublishedAdmissionBusy(request.operation, response.status, std.mem.eql(u8, response.header(metadata.catalog_route_fence_ack_header) orelse "", metadata.catalog_route_fence_ack_value), response.body)) return error.ReadUnavailable;
             return error.RetainedReadRestartRequired;
         }
         if (request.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) {
             if (!std.mem.eql(u8, response.header("X-Antfly-Privacy-Fence") orelse "", &version)) {
-                self.poisoned = true;
+                self.poisoned.store(true, .release);
                 return error.RetainedReadRestartRequired;
             }
         };
@@ -262,8 +269,12 @@ pub const Client = struct {
     /// a replacement cut. As with other retained operations, ambiguous delivery
     /// poisons the client; recovery must not silently recapture newer data.
     pub fn renewSnapshot(self: *Client, lease_ms: u32) !void {
+        return self.renewSnapshotUntil(lease_ms, self.deadline_ns);
+    }
+
+    fn renewSnapshotUntil(self: *Client, lease_ms: u32, deadline_ns: u64) !void {
         if (lease_ms == 0 or lease_ms > rpc.max_lease_ms) return error.InvalidRetainedReadLease;
-        var response = try self.call(.{ .operation = .renew_snapshot, .schema_version = self.schema_version, .token = self.token, .connection = self.connection, .lease_ms = lease_ms });
+        var response = try self.callUntil(self.alloc, .{ .operation = .renew_snapshot, .schema_version = self.schema_version, .token = self.token, .connection = self.connection, .lease_ms = lease_ms }, null, deadline_ns);
         defer response.deinit(self.alloc);
         // Resource retention is not execution admission. Heartbeats must never
         // extend the caller's statement deadline or bypass its cancellation.
@@ -334,22 +345,21 @@ pub const Client = struct {
 
     fn renewRetainedSnapshot(ptr: *anyopaque, deadline_ns: ?u64) !void {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        self.deadline_ns = deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s;
-        try self.renewSnapshot(rpc.max_lease_ms);
+        try self.renewSnapshotUntil(rpc.max_lease_ms, deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s);
     }
 
     fn graphPage(ptr: *anyopaque, alloc: std.mem.Allocator, request: @import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Request) !@import("antfly_local_sources").storage_statement_read_fence.RetainedGraphRead.Page {
         const self: *Client = @ptrCast(@alignCast(ptr));
         try request.check();
-        self.deadline_ns = request.execution_deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s;
-        var response = try self.callWithCancellation(.{ .operation = .graph_page, .schema_version = self.schema_version, .token = self.token, .graph_page_request = .{
+        const deadline_ns = request.execution_deadline_ns orelse time.monotonicNs() +| 5 * std.time.ns_per_s;
+        var response = try self.callUntil(self.alloc, .{ .operation = .graph_page, .schema_version = self.schema_version, .token = self.token, .graph_page_request = .{
             .index = request.index,
             .key = request.key,
             .edge_types = request.edge_types,
             .direction = request.direction,
             .cursor = request.cursor,
             .limits = request.limits,
-        } }, request.cancellation);
+        } }, request.cancellation, deadline_ns);
         defer response.deinit(self.alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
@@ -360,8 +370,6 @@ pub const Client = struct {
     fn openSnapshot(ptr: *anyopaque, alloc: std.mem.Allocator, from: []const u8, to: []const u8, opts: types.ScanOptions) !reads.RelationalReadView {
         const self: *Client = @ptrCast(@alignCast(ptr));
         if (opts.cancellation) |token| try token.check();
-        // Forks use the current statement budget, never a stale capture budget.
-        self.deadline_ns = opts.execution_deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s;
         return self.openKind(alloc, from, to, opts, .open_snapshot, "");
     }
 
@@ -380,8 +388,15 @@ pub const Client = struct {
         errdefer alloc.free(uri);
         const route = try alloc.dupe(u8, self.route);
         errdefer alloc.free(route);
-        errdefer self.cancelUnknown();
-        var response = try self.call(.{ .operation = kind, .graph_table = table, .schema_version = self.schema_version, .token = self.token, .connection = self.connection, .lease_ms = rpc.max_lease_ms, .from = from, .to = to, .query = query, .required_sql_indexes = opts.required_sql_indexes, .filter_query_json = opts.filter_query_json, .inclusive_from = opts.inclusive_from, .exclusive_to = opts.exclusive_to, .sql_document_preimage = opts.sql_document_preimage, .include_content_hashes = opts.include_content_hashes, .include_range_proofs = opts.include_range_proofs, .row_policy_principal_proof = opts.row_policy_principal_proof, .row_policy_database = opts.row_policy_database, .privacy_policy_version = opts.privacy_policy_version });
+        // An unknown cursor must be cancellable without disconnecting the
+        // shared snapshot, its importer, or other active scans.
+        const connection = if (kind == .open_snapshot) try newConnection(self.executor) else self.connection;
+        errdefer self.cancelConnection(connection);
+        const deadline_ns = if (kind == .open_snapshot)
+            opts.execution_deadline_ns orelse time.monotonicNs() +| 30 * std.time.ns_per_s
+        else
+            self.deadline_ns;
+        var response = try self.callUntil(self.alloc, .{ .operation = kind, .graph_table = table, .schema_version = self.schema_version, .token = self.token, .connection = connection, .lease_ms = rpc.max_lease_ms, .from = from, .to = to, .query = query, .required_sql_indexes = opts.required_sql_indexes, .filter_query_json = opts.filter_query_json, .inclusive_from = opts.inclusive_from, .exclusive_to = opts.exclusive_to, .sql_document_preimage = opts.sql_document_preimage, .include_content_hashes = opts.include_content_hashes, .include_range_proofs = opts.include_range_proofs, .row_policy_principal_proof = opts.row_policy_principal_proof, .row_policy_database = opts.row_policy_database, .privacy_policy_version = opts.privacy_policy_version }, opts.cancellation, deadline_ns);
         defer response.deinit(self.alloc);
         var parsed = try std.json.parseFromSlice(rpc.Response, alloc, response.body, .{});
         defer parsed.deinit();
@@ -391,13 +406,13 @@ pub const Client = struct {
             if (parsed.value.text_filter_digest == null or !std.mem.eql(u8, &expected, &parsed.value.text_filter_digest.?)) return error.UnsupportedSqlExecution;
         } else if (parsed.value.text_filter_digest != null) return error.InvalidRetainedReadResponse;
         try types.sql_view_index_requirements.requireDigest(opts.required_sql_indexes, parsed.value.required_indexes_digest);
-        cursor.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = self.deadline_ns, .token = parsed.value.token orelse return error.InvalidRetainedReadResponse, .connection = self.connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
+        cursor.* = .{ .alloc = alloc, .executor = self.executor, .uri = uri, .route = route, .schema_version = self.schema_version, .deadline_ns = deadline_ns, .token = parsed.value.token orelse return error.InvalidRetainedReadResponse, .connection = connection, .native_descriptor = self.native_descriptor, .owner_minter = self.owner_minter, .table_id = self.table_id, .group_id = self.group_id };
         return .{ .text_filter_digest = parsed.value.text_filter_digest, .required_indexes_digest = parsed.value.required_indexes_digest, .ptr = cursor, .vtable = &.{ .next = next, .close = close, .normalize = normalize, .range_proofs = rangeProofs } };
     }
 
     fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !reads.RelationalReadView.Page {
         const self: *Client = @ptrCast(@alignCast(ptr));
-        errdefer self.poisoned = true;
+        errdefer self.poisoned.store(true, .release);
         var response = try self.call(.{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit });
         defer response.deinit(self.alloc);
         const page = try rpc.decodePage(alloc, response.body, self.sequence, self.schema_version, limit);
@@ -461,7 +476,11 @@ pub const Client = struct {
     }
 
     fn cancelUnknown(self: *Client) void {
-        if (self.call(.{ .operation = .cancel, .schema_version = self.schema_version, .connection = self.connection })) |value| {
+        self.cancelConnection(self.connection);
+    }
+
+    fn cancelConnection(self: *Client, connection: u128) void {
+        if (self.call(.{ .operation = .cancel, .schema_version = self.schema_version, .connection = connection })) |value| {
             var response = value;
             response.deinit(self.alloc);
         } else |_| {}
@@ -551,7 +570,10 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidRetainedReadLease, client.renewSnapshot(0));
             try std.testing.expectError(error.InvalidRetainedReadLease, client.renewSnapshot(rpc.max_lease_ms + 1));
             try std.testing.expectEqual(0, fixture.calls);
-            try client.renewSnapshot(rpc.max_lease_ms);
+            try std.testing.expectError(error.DeadlineExceeded, Client.renewRetainedSnapshot(client, 0));
+            try std.testing.expectEqual(request_deadline, client.deadline_ns);
+            try std.testing.expectEqual(0, fixture.calls);
+            try Client.renewRetainedSnapshot(client, now + 5 * std.time.ns_per_s);
             try std.testing.expectEqual(request_deadline, client.deadline_ns);
             try std.testing.expectEqual(original, client.token);
             try client.renewSnapshot(1000);
@@ -565,7 +587,7 @@ fn consumerTests() type {
             client.deadline_ns = request_deadline;
             fixture.lose_renewal = true;
             try std.testing.expectError(error.ConnectionResetByPeer, client.renewSnapshot(rpc.max_lease_ms));
-            try std.testing.expect(client.poisoned);
+            try std.testing.expect(client.poisoned.load(.acquire));
             const calls = fixture.calls;
             try std.testing.expectError(error.RetainedReadRestartRequired, client.renewSnapshot(rpc.max_lease_ms));
             try std.testing.expectEqual(calls, fixture.calls);
@@ -643,7 +665,7 @@ fn consumerTests() type {
                 client.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
                 const request: rpc.Request = .{ .operation = case.operation, .schema_version = 5, .token = client.token };
                 try std.testing.expectError(case.expected, client.call(request));
-                try std.testing.expect(client.poisoned);
+                try std.testing.expect(client.poisoned.load(.acquire));
                 try std.testing.expectError(error.RetainedReadRestartRequired, client.call(request));
                 try std.testing.expectEqual(@as(usize, 1), fixture.calls);
             }
@@ -655,12 +677,18 @@ fn consumerTests() type {
                 opens: usize = 0,
                 pages: usize = 0,
                 cancels: usize = 0,
+                cursor_connection: u128 = 0,
+                canceled_connection: u128 = 0,
                 fn execute(raw: *anyopaque, a: std.mem.Allocator, request: http.HttpRequest) !http.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     var parsed = try std.json.parseFromSlice(rpc.Request, a, request.body, .{});
                     defer parsed.deinit();
                     var reply: rpc.Response = .{ .token = .{ .incarnation = 1, .sequence = 2, .slot = 0 } };
                     switch (parsed.value.operation) {
+                        .open_snapshot => {
+                            self.cursor_connection = parsed.value.connection;
+                            return error.ConnectionResetByPeer;
+                        },
                         .open => {
                             self.opens += 1;
                             if (self.mode != 0) {
@@ -670,7 +698,10 @@ fn consumerTests() type {
                             }
                         },
                         .next => self.pages += 1,
-                        .cancel => self.cancels += 1,
+                        .cancel => {
+                            self.cancels += 1;
+                            self.canceled_connection = parsed.value.connection;
+                        },
                         .close => {},
                         else => return error.TestUnexpectedResult,
                     }
@@ -700,6 +731,16 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(usize, 0), source.pages);
                 try std.testing.expectEqual(@as(usize, if (mode == 2) 0 else 1), source.cancels);
             }
+            var lost: Fixture = .{ .mode = 0 };
+            const shared = try Client.create(a, .{ .ptr = &lost, .clock_io = @import("antfly_runtime_abi").io_abi.Borrow.init(&std.testing.io), .vtable = &.{ .execute = Fixture.execute } }, "http://peer", "rows", .{ .metadata_group_id = 1, .catalog_revision = 1, .table_id = 2, .topology_epoch = 4, .route = .{ .group_id = 3, .range_id = 3, .identity_namespace = .{ .table_id = 2, .shard_id = 3, .range_id = 3 } } }, 5, null);
+            defer shared.destroy();
+            shared.token = .{ .incarnation = 1, .sequence = 1, .slot = 0 };
+            const original_deadline = shared.deadline_ns;
+            try std.testing.expectError(error.ConnectionResetByPeer, Client.openSnapshot(shared, a, "", "", .{ .relational_query = .{ .fields = &.{} }, .execution_deadline_ns = time.monotonicNs() + std.time.ns_per_s }));
+            try std.testing.expectEqual(original_deadline, shared.deadline_ns);
+            try std.testing.expectEqual(1, lost.cancels);
+            try std.testing.expect(lost.cursor_connection != 0 and lost.cursor_connection != shared.connection);
+            try std.testing.expectEqual(lost.cursor_connection, lost.canceled_connection);
         }
 
         test "retained read client preserves graph owner diagnostics and retry failures" {
@@ -760,7 +801,7 @@ fn consumerTests() type {
             fixture.fail = true;
             try std.testing.expectError(error.ConnectionResetByPeer, Client.invokeGraph(client, a, "{}"));
             try std.testing.expect(client.alloc.ptr == std.testing.allocator.ptr);
-            try std.testing.expect(client.poisoned);
+            try std.testing.expect(client.poisoned.load(.acquire));
         }
 
         test "retained read client round trips owned snapshots and exact typed pages" {
