@@ -246,10 +246,29 @@ def test_tenant_quota_process_loss(tenant_cluster):
         ]
     )
 
-    observed_version = None
+    def read_ledger(index):
+        deadline = time.monotonic() + 30
+        while True:
+            ledger = requests.get(
+                urls[index]
+                + "/tables/tenant_grants/documents/q1%2F"
+                + _encode(b"alpha"),
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=10,
+            )
+            if ledger.status_code == 200:
+                return int(ledger.headers["X-Antfly-Version"]), ledger.json()
+            assert ledger.status_code == 503 and time.monotonic() < deadline, (
+                ledger.status_code,
+                ledger.text[:150],
+            )
+            time.sleep(0.2)
 
-    def verify(index):
-        nonlocal observed_version
+    def verify(index, previous=None):
+        # Check the prior committed release before a new reservation could
+        # recreate a missing ledger or hide a lost update after failover.
+        if previous is not None:
+            assert read_ledger(index) == previous
 
         # No tables are classified for tenant reads. A constant SELECT
         # exercises admission and result release without exposing the ledger.
@@ -261,6 +280,7 @@ def test_tenant_quota_process_loss(tenant_cluster):
                 timeout=15,
             )
 
+        start_minute = int(time.time() // 60)
         before = time.monotonic()
         while True:
             response = probe("alpha")
@@ -279,34 +299,30 @@ def test_tenant_quota_process_loss(tenant_cluster):
 
         # Verify the reservation actually committed, and its slot was
         # released through the replicated group, independently of the SQL result.
-        ledger = requests.get(
-            urls[index] + "/tables/tenant_grants/documents/q1%2F" + _encode(b"alpha"),
-            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
-            timeout=10,
-        )
-        assert ledger.status_code == 200, (ledger.status_code, ledger.text[:150])
-        value = ledger.json()
-        version = int(ledger.headers["X-Antfly-Version"])
-        assert (
-            version > 0
-            and version != observed_version
-            and value["requests"] >= 1
-            and value["slots"] == []
-        )
-        observed_version = version
+        version, value = read_ledger(index)
+        assert version > (previous[0] if previous is not None else 0)
+        assert value["slots"] == []
+        # Release can advance the minute and reset its count.
+        assert value["requests"] >= 1 or value["minute"] > start_minute
+        if previous is not None:
+            prior = previous[1]
+            assert value["minute"] >= prior["minute"]
+            if value["minute"] == prior["minute"]:
+                assert value["requests"] > prior["requests"]
+        return version, value
 
     catalog = c.wait_for_metadata_work_owner()
     group, old = _tenant_shard_assignment(c, catalog, "tenant_grants")
-    verify(old if c.tenant_data_gateway else catalog)
+    first = verify(old if c.tenant_data_gateway else catalog)
     _stop(c, False, old)
     new = _grant_successor(c, catalog, group, old)
-    verify(new if c.tenant_data_gateway else catalog)
+    second = verify(new if c.tenant_data_gateway else catalog, first)
     c.restart_crashed_node(metadata=False, index=old)
     assert wait_until(c.all_data_nodes_registered, timeout_s=45)
     _stop(c, True, catalog)
     successor = c.wait_for_metadata_work_owner(timeout_s=45)
     assert successor != catalog
-    verify(new if c.tenant_data_gateway else successor)
+    verify(new if c.tenant_data_gateway else successor, second)
     c.restart_crashed_node(metadata=True, index=catalog)
     c.wait_for_metadata_work_owner(timeout_s=45)
     c.assert_processes_alive()

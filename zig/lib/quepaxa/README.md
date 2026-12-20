@@ -611,6 +611,15 @@ answer a local or forwarded ReadIndex request. This covers writes that
 the previous leader acknowledged before it could advertise the new commit
 position to its successor.
 
+Both Raft metadata services bind each read to the group and service
+incarnation. The receiving replica waits for its own state machine to
+install the snapshot or apply entries through the returned index. A proof
+that arrives first stops further ReadIndex requests while local application
+continues under the original deadline. On restart the service seeds this
+check from the replica's completed installation marker.
+[Metadata service](../../pkg/antfly/src/metadata/service.zig) ·
+[Apply observer](../../pkg/antfly/src/raft/state_machine/router.zig)
+
 A quorum read can finish before a local index catches up. For graph-only
 queries the [hosted reader](../../pkg/antfly/src/api/table_reads.zig) can
 route the initial generation lookup and traversal to the assigned projection
@@ -1520,6 +1529,13 @@ Wasmtime cases passed. The three-shard portable QuePaxa restore also
 passed 12 consecutive repetitions. If admission explicitly reports an
 unknown outcome, the client repeats the same request with the same key
 and checks that the returned job ID is unchanged.
+
+The quota handoff case also passed through Raft metadata ingress and
+through both engines' data gateways on the stripped Debug build of
+`8b5eb89c6b`. Before another tenant request can change the ledger, the
+test reads the last released version and its full contents after losing
+the grant shard owner and again after losing the catalog owner. The
+recovery matrix now includes the two data gateway cases.
 
 The [source knowledge suite](../../e2e/antfly/README.md#source-knowledge-on-distributed-owners)
 passed all six cases in 336 seconds on December 20, 2026. Both engines
