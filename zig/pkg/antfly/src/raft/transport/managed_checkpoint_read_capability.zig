@@ -31,6 +31,9 @@ pub const Scope = struct {
     policy_revision: u64,
     leader_term: u64,
     cohort: [32]u8,
+    /// Ordinary transfers use a live catalog and membership binding in
+    /// place of an activated cohort. Distinguish them in both MAC and proof.
+    ordinary_route: ?[32]u8 = null,
     donor: Root,
     recipient: Root,
     generation: [32]u8,
@@ -58,6 +61,10 @@ pub const Scope = struct {
     }
 
     fn update(self: Scope, h: anytype) void {
+        if (self.ordinary_route) |binding| {
+            h.update("antfly/raft/ordinary-snapshot/v1");
+            h.update(&binding);
+        }
         h.update(&self.metadata_incarnation);
         updateNumber(h, u64, self.data_group);
         updateNumber(h, u64, self.policy_revision);

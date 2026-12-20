@@ -1343,15 +1343,14 @@ pub const HttpSnapshotTransport = struct {
         const generation = try snapshot_transfer.generationFromEncodedManifest(encoded_manifest);
         const encoded_generation = snapshot_transfer.encodeGeneration(generation);
 
-        var grant: ?[128]u8 = null;
+        var grant: ?managed_peer.UploadGrant = null;
         if (try managed_peer.requiresGrant(req.snapshot.data)) {
             const authority = self.cfg.managed_peer_authority orelse return error.SnapshotTransferProtocolUpgradeRequired;
             const base = try baseUriFromLegacySnapshotUri(self.alloc, uri, routes.Routes.snapshot_upload_v2, snapshot_id) orelse return error.InvalidSnapshotTransferOperation;
             defer self.alloc.free(base);
             const probe_uri = try routes.Routes.join(self.alloc, base, managed_peer.path);
             defer self.alloc.free(probe_uri);
-            const signature = try authority.negotiate(self.alloc, self.executor, probe_uri, .{ .group = req.group_id, .from = req.from, .to = req.to, .generation = generation }, .{ .metadata = req.snapshot.metadata, .leader_term = req.term }, try self.requestTimeoutUntil(deadline_ns), cancellation);
-            grant = std.fmt.bytesToHex(signature, .lower);
+            grant = try authority.negotiate(self.alloc, self.executor, probe_uri, .{ .group = req.group_id, .from = req.from, .to = req.to, .generation = generation }, .{ .metadata = req.snapshot.metadata, .leader_term = req.term }, try self.requestTimeoutUntil(deadline_ns), cancellation);
         }
         var begin_headers: [8]common.RequestHeader = undefined;
         var begin_count = appendTransferHeaders(&begin_headers, identity_headers, &encoded_generation, "begin", null, null);

@@ -3504,7 +3504,6 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const TestAuthority = struct {
         metadata: *MetadataOwner,
         paths: [2][]const u8,
-        pins: [2]enrollment.PqPin = undefined,
         roots: [2]signing.State,
         keys: []const u8,
         wrong_keys: []const u8,
@@ -3605,8 +3604,11 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             };
             if (role == .source and mode == .new_leader_term) status.hard.current_term += 1;
             if (fresh and mode == .dirty_receiver) status.last_index = 1;
+            const bytes = try self.metadata.storeRootControlJson(alloc, metadata_group, .{ .pq_pins = .{ source_identity, target_identity } });
+            defer alloc.free(bytes);
+            const pins = try peer.CheckpointCredentials.enrolledPins(alloc, bytes);
             return .{
-                .checkpoint = if (t.cohort != null) try peer.CheckpointCredentials.fromPins(t, .{ source_identity, target_identity }, 1, self.pins, @splat(19), self.paths[if (role == .source) @as(usize, 0) else 1]) else null,
+                .checkpoint = try peer.CheckpointCredentials.fromPins(t, .{ source_identity, target_identity }, if (t.cohort != null) 1 else 0, pins, @splat(19), self.paths[if (role == .source) @as(usize, 0) else 1]),
                 .source = source_identity,
                 .recipient = target_identity,
                 .membership = try peer.localMembership(t, role, .{ source_voters, destination_voters }, status, if (fresh) 0 else if (mode == .old_donor and role == .source) 78 else 79, fresh),
@@ -3708,6 +3710,24 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
             try std.testing.expectError(error.MetadataMutationOutcomeUnknown, sender.publishSnapshotAndWait(request));
             try std.testing.expectEqual(@as(u32, 0), authority.installs.load(.acquire));
             try authority.enroll(1);
+            try std.testing.expectError(error.InvalidCheckpointVerifier, sender.publishSnapshotAndWait(request));
+            const topology = @import("../metadata/topology_protocol.zig");
+            const floor = try std.json.Stringify.valueAlloc(a, topology.Activation{ .version = topology.pq_store_root_version, .incarnation = authority.voterIdentity(0).metadata_incarnation, .member_count = 1, .membership_fingerprint = @splat(7) }, .{});
+            defer a.free(floor);
+            try metadata_owner.applyStandaloneCommand(metadata_group, .{ .activate_topology_protocol = floor });
+            for (authority.paths, 0..) |root_path, index| {
+                var pq_identity = try signing.preparePqIdentity(a, io, root_path);
+                defer std.crypto.secureZero(u8, &pq_identity.seed);
+                const enrollment_http = @import("../api/store_root_enrollment_http.zig");
+                const wire = try enrollment_http.encodePqEnrollmentAlloc(a, authority.voterIdentity(index), authority.roots[index], pq_identity);
+                defer a.free(wire);
+                const parsed = try std.json.parseFromSlice(enrollment_http.Request, a, wire, .{});
+                defer parsed.deinit();
+                const encoded = try std.json.Stringify.valueAlloc(a, try parsed.value.toDomain(), .{});
+                defer a.free(encoded);
+                try metadata_owner.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = encoded });
+                if (index == 0) try std.testing.expectError(error.InvalidCheckpointVerifier, sender.publishSnapshotAndWait(request));
+            }
             try authority.reopenMetadata(metadata_root, &metadata_open);
             try std.testing.expectError(error.SnapshotTransferProtocolUpgradeRequired, sender.publishSnapshotAndWait(request));
             // Dropping the key registry keeps the catalog's format requirement.
@@ -3787,13 +3807,6 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     const pull_path = try std.fs.path.join(a, &.{ dir2, "bootstrap-projection" });
     defer a.free(pull_path);
     authority.destination.root_dir = pull_path;
-    for (authority.paths, &authority.pins) |root_path, *pin| {
-        var pq_identity = try signing.preparePqIdentity(a, io, root_path);
-        defer std.crypto.secureZero(u8, &pq_identity.seed);
-        var pair = try signing.MLDSA87.KeyPair.generateDeterministic(pq_identity.seed);
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
-        pin.* = .{ .key_id = pq_identity.key_id, .public_key = pair.public_key.toBytes() };
-    }
     var issuer = try @import("transport/managed_checkpoint_read_capability.zig").Issuer.init(io);
     defer issuer.deinit();
     var donor_auth = configured;
@@ -3938,7 +3951,7 @@ test "http host negotiates managed snapshots with enrolled peer roots before liv
     }, 1000, &cancellation);
     const ordinary_prefix = peer.ReadGrant.proofOffset(ordinary_grant.transfer);
     const commitment_hex = std.fmt.bytesToHex(commitment, .lower);
-    const substituted = try std.mem.concat(a, u8, &.{ ordinary_grant.header()[0..ordinary_prefix], &commitment_hex, ordinary_grant.proof() });
+    const substituted = try std.mem.concat(a, u8, &.{ ordinary_grant.header()[0..ordinary_prefix], &commitment_hex, ordinary_grant.header()[ordinary_prefix..] });
     defer a.free(substituted);
     var wrong_grant = try recipient.request_executor.execute(a, .{ .method = .GET, .uri = cohort_uri, .headers = &.{
         .{ .name = "x-antfly-raft-snapshot-protocol", .value = "2" },

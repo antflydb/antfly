@@ -201,10 +201,21 @@ pub const CheckpointCredentials = struct {
     recipient_public: pq.PublicKey,
     root_path: []const u8,
 
+    /// Decode the single linearizable response for the two selected roots.
+    pub fn enrolledPins(a: A, bytes: []const u8) ![2]enrollment.PqPin {
+        if (bytes.len == 0 or bytes.len > 16 * 1024) return error.InvalidCheckpointVerifier;
+        const wire = try std.json.parseFromSlice([2]?enrollment.PqPinWire, a, bytes, .{});
+        defer wire.deinit();
+        var result: [2]enrollment.PqPin = undefined;
+        for (wire.value, &result) |item, *pin|
+            pin.* = try (item orelse return error.InvalidCheckpointVerifier).toDomain();
+        return result;
+    }
+
     /// The peer order is always donor then recipient, on both sides.
     pub fn fromPins(transfer: Transfer, peers: [2]enrollment.Identity, revision: u64, pins: [2]enrollment.PqPin, key_scope: [16]u8, root_path: []const u8) !CheckpointCredentials {
         try transfer.validate();
-        if (revision == 0 or transfer.from != peers[0].node_id or transfer.to != peers[1].node_id or
+        if ((transfer.cohort != null) != (revision != 0) or transfer.from != peers[0].node_id or transfer.to != peers[1].node_id or
             !std.meta.eql(peers[0].metadata_incarnation, peers[1].metadata_incarnation)) return error.InvalidCheckpointVerifier;
         for (&pins) |*pin| {
             if (!std.crypto.timing_safe.eql([32]u8, pin.key_id, signing.pqKeyId(&pin.public_key))) return error.InvalidCheckpointVerifier;
@@ -215,7 +226,7 @@ pub const CheckpointCredentials = struct {
                 .data_group = transfer.group,
                 .policy_revision = revision,
                 .leader_term = transfer.bootstrap_term,
-                .cohort = transfer.cohort orelse return error.ManagedSnapshotPeerRejected,
+                .cohort = transfer.cohort orelse @splat(0),
                 .donor = .{ .node = peers[0].node_id, .store = peers[0].store_id, .physical_root = peers[0].root_incarnation, .key_id = pins[0].key_id },
                 .recipient = .{ .node = peers[1].node_id, .store = peers[1].store_id, .physical_root = peers[1].root_incarnation, .key_id = pins[1].key_id },
                 .generation = transfer.generation,
@@ -239,7 +250,7 @@ pub const Access = struct {
     keyring: local.common_config.primary_key_policy.SnapshotRegistry.ResolvedSnapshot,
     root: signing.State,
     io: std.Io,
-    checkpoint: ?CheckpointCredentials = null,
+    checkpoint: CheckpointCredentials,
     // Directory grants share a configured transfer key across groups. Bind
     // each proof to the exact table namespace and a separate protocol domain.
     directory_namespace: ?[24]u8 = null,
@@ -253,7 +264,7 @@ pub const Access = struct {
         self.keyring.deinit(a);
     }
     fn signCheckpoint(self: *const Access, a: A, transcript: pq.Transcript, output: *[pq.hybrid_size]u8) !void {
-        const credentials = if (self.checkpoint) |*scope| scope else return error.InvalidCheckpointVerifier;
+        const credentials = &self.checkpoint;
         const owner: checkpoint_signer.Owner = .{ .incarnation = self.root.root_incarnation, .classical_public_key = self.root.public_key };
         const signature = try owner.sign(a, self.io, credentials.root_path, transcript.sender_key_id, &transcript.digest(), transcript.purpose.context());
         pq.encodeHybrid(&signature, output);
@@ -276,7 +287,7 @@ pub const Access = struct {
             std.mem.allEqual(u8, &self.keyring.scope, 0)) return error.InvalidPrimaryKeyPolicyBinding;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         if (self.directory_namespace) |namespace| {
-            if (t.bootstrap_read or t.cohort != null or self.checkpoint != null) return error.ManagedSnapshotPeerRejected;
+            if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
             hash.update("antfly/raft/directory-snapshot-peer/v1");
             hash.update(&namespace);
         } else hash.update("antfly/raft/managed-snapshot-peer/nrsp4/v1");
@@ -324,7 +335,14 @@ pub const Authority = struct {
         const get = (if (transfer.cohort == null) self.resolve else self.resolve_cohort) orelse return error.SnapshotTransferProtocolUpgradeRequired;
         var access = try get(self.ptr, a, transfer, role);
         errdefer access.deinit(a);
-        if (transfer.cohort != null and access.checkpoint == null) return error.CheckpointProofDowngrade;
+        const scope = &access.checkpoint.scope;
+        if (transfer.cohort) |cohort| {
+            if (scope.policy_revision == 0 or scope.ordinary_route != null or !std.meta.eql(cohort, scope.cohort))
+                return error.CheckpointProofDowngrade;
+        } else {
+            if (scope.policy_revision != 0 or !std.mem.allEqual(u8, &scope.cohort, 0)) return error.ManagedSnapshotPeerRejected;
+            scope.ordinary_route = try access.identity(transfer, role);
+        }
         return access;
     }
 
@@ -348,24 +366,24 @@ pub const Authority = struct {
         if (offer.value.version != access.protocolVersion()) return error.SnapshotTransferProtocolUpgradeRequired;
         const scope = try access.identity(t, t.responder());
         try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "offer", scope, offer.value.capsule, offer.value.signature);
-        if (access.checkpoint) |*credentials| {
-            if (t.cohort == null) return error.ManagedSnapshotPeerRejected;
+        {
+            const credentials = &access.checkpoint;
             const extension = try enrollment.decodeHex(pq.hybrid_size, offer.value.pq_offer orelse return error.CheckpointProofDowngrade);
             const context = credentials.context();
             if (t.bootstrap_read) {
                 try context.verifyRequest(offer.value.capsule, offer.value.signature, &extension);
             } else {
-                if (!t.isCohortProbe()) return error.ManagedSnapshotPeerRejected;
                 try context.verifyProbe(context.probeRequest(offer.value.capsule, offer.value.signature), &extension);
             }
-        } else if (offer.value.pq_offer != null) return error.ManagedSnapshotPeerRejected;
+        }
         var ring = local.common_secret_keyring.Keyring{ .alloc = a, .io = access.io, .path = access.keyring.keyring_path };
         const name = std.fmt.bytesToHex(scope, .lower);
         var challenge = try record.open(a, ring.provider(), capsuleIdentity(&name), offer.value.capsule);
         defer challenge.deinit(a);
         if (challenge.bytes.len != 32) return error.InvalidSnapshotRetention;
         const accepted = try access.root.sign(&digest("accept", scope, challenge.bytes));
-        if (access.checkpoint) |*credentials| {
+        {
+            const credentials = &access.checkpoint;
             const context = credentials.context();
             var accept_pq: [pq.hybrid_size]u8 = undefined;
             const nonce = challenge.bytes[0..32];
@@ -381,17 +399,14 @@ pub const Authority = struct {
             try access.signCheckpoint(a, context.probeResponse(nonce, accepted), &accept_pq);
             return .{ .body = try std.mem.concat(a, u8, &.{ &accepted, &accept_pq }) };
         }
-        if (t.bootstrap_read) {
-            // Only an enrolled reader that supplied a valid transfer-key capsule
-            // can obtain the donor's countersignature for this generation.
-            return .{ .body = try a.dupe(u8, &(accepted ++ try access.root.sign(&digest("serve", scope, "")))), .read = t };
-        }
-        return .{ .body = try a.dupe(u8, &accepted) };
     }
 
-    pub fn negotiate(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Signature {
+    pub fn negotiate(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !UploadGrant {
         if (t.bootstrap_read or t.isCohortProbe()) return error.ManagedSnapshotPeerRejected;
-        return (try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation)).signature;
+        const proof = try self.negotiateProof(a, executor, uri, t, cut, timeout_ms, cancellation);
+        var grant: UploadGrant = undefined;
+        _ = upload_codec.Encoder.encode(&grant, &(proof.signature ++ proof.publication));
+        return grant;
     }
 
     /// Prove that this exact voter can decode the cohort snapshot protocol and
@@ -408,14 +423,15 @@ pub const Authority = struct {
         strict: ?struct {
             token: capability.Header,
             receipt: [pq.hybrid_size]u8,
-            publication: [pq.hybrid_size]u8,
         } = null,
+        publication: [pq.hybrid_size]u8 = undefined,
     };
     pub fn negotiateRead(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, timeout_ms: u32, cancellation: *const http.RequestCancellation) !ReadGrant {
         if (!t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
         const proof = try self.negotiateProof(a, executor, uri, t, null, timeout_ms, cancellation);
         var grant = ReadGrant.init(t, proof.signature, proof.receipt.?);
-        if (proof.strict) |*strict| try grant.addStrict(&strict.token, &strict.receipt, &strict.publication);
+        const strict = proof.strict orelse return error.CheckpointProofDowngrade;
+        grant.addStrict(&strict.token, &strict.receipt, &proof.publication);
         return grant;
     }
     fn negotiateProof(self: Authority, a: A, executor: http.RequestExecutor, uri: []const u8, t: Transfer, cut: ?CheckpointCut, timeout_ms: u32, cancellation: *const http.RequestCancellation) !Proof {
@@ -433,7 +449,8 @@ pub const Authority = struct {
         defer a.free(capsule);
         var offer: Offer = .{ .transfer = t, .version = access.protocolVersion(), .capsule = capsule, .signature = try access.root.sign(&digest("offer", scope, capsule)) };
         var encoded: [2 * pq.hybrid_size]u8 = undefined;
-        if (access.checkpoint) |*credentials| {
+        {
+            const credentials = &access.checkpoint;
             const context = credentials.context();
             var extension: [pq.hybrid_size]u8 = undefined;
             const transcript = if (t.bootstrap_read) context.request(capsule, offer.signature) else context.probeRequest(capsule, offer.signature);
@@ -448,11 +465,7 @@ pub const Authority = struct {
         defer response.deinit(a);
         if (response.status == 404 or response.status == 405 or response.status == 501) return error.SnapshotTransferProtocolUpgradeRequired;
         if (response.status == 503 or response.status == 429) return error.SnapshotAdmissionBackpressure;
-        const strict = access.checkpoint != null;
-        const expected: usize = if (t.bootstrap_read)
-            128 + @as(usize, if (strict) @sizeOf(capability.Header) + 2 * pq.hybrid_size else 0)
-        else
-            64 + @as(usize, if (strict) pq.hybrid_size else 0);
+        const expected: usize = if (t.bootstrap_read) 128 + @sizeOf(capability.Header) + 2 * pq.hybrid_size else 64 + pq.hybrid_size;
         if (response.status != 200 or response.body.len != expected) return error.ManagedSnapshotPeerRejected;
         try verify(if (t.bootstrap_read) access.source.public_key else access.recipient.public_key, "accept", scope, &challenge, response.body[0..64].*);
         var current = try self.resolveAccess(a, t, t.initiator());
@@ -460,10 +473,10 @@ pub const Authority = struct {
         if (!std.mem.eql(u8, &scope, &try current.identity(t, t.initiator()))) return error.StoreRootEnrollmentChanged;
         const receipt: ?Signature = if (t.bootstrap_read) response.body[64..128].* else null;
         if (receipt) |sig| try verify(current.source.public_key, "serve", scope, "", sig);
-        if ((current.checkpoint != null) != strict) return error.CheckpointProofDowngrade;
+        if (!std.meta.eql(current.checkpoint.scope, access.checkpoint.scope)) return error.StoreRootEnrollmentChanged;
         var result: Proof = .{ .signature = try current.root.sign(&digest("publish", scope, "")), .receipt = receipt };
-        if (current.checkpoint) |*credentials| {
-            const context = credentials.context();
+        {
+            const context = current.checkpoint.context();
             if (t.bootstrap_read) {
                 const token_start = 128;
                 const grant_start = token_start + @sizeOf(capability.Header);
@@ -472,26 +485,25 @@ pub const Authority = struct {
                 try context.verifyGrant(&challenge, token, response.body[0..64].*, response.body[grant_start..receipt_start]);
                 try context.verifyReceipt(receipt.?, response.body[receipt_start..]);
                 const donor_extension = response.body[receipt_start..][0..pq.hybrid_size];
-                result.strict = .{ .token = token.*, .receipt = donor_extension.*, .publication = undefined };
-                try current.signCheckpoint(a, context.publication(result.signature, &receipt.?, donor_extension), &result.strict.?.publication);
+                result.strict = .{ .token = token.*, .receipt = donor_extension.* };
+                try current.signCheckpoint(a, context.publication(result.signature, &receipt.?, donor_extension), &result.publication);
             } else {
                 try context.verifyProbe(context.probeResponse(&challenge, response.body[0..64].*), response.body[64..]);
+                if (!t.isCohortProbe()) try current.signCheckpoint(a, context.upload(result.signature), &result.publication);
             }
         }
         return result;
     }
 
     pub fn admit(self: Authority, a: A, t: Transfer, encoded: []const u8) !void {
-        if (t.bootstrap_read and t.cohort != null and encoded.len != ReadGrant.legacy_proof_len) {
-            if (encoded.len != @sizeOf(capability.Header)) return error.ManagedSnapshotPeerRejected;
-            var access = try self.resolveAccess(a, t, t.responder());
-            defer access.deinit(a);
-            _ = try access.identity(t, t.responder());
-            const credentials = access.checkpoint orelse return error.ManagedSnapshotPeerRejected;
-            const issuer = self.issuer orelse return error.InvalidCheckpointCapability;
-            return issuer.verify(encoded, credentials.scope, try capabilityNow());
-        }
-        return self.verifyGrant(a, t, encoded, t.responder());
+        if (!t.bootstrap_read) return error.ManagedSnapshotPeerRejected;
+        if (encoded.len == ReadGrant.classical_len) return error.CheckpointProofDowngrade;
+        if (encoded.len != @sizeOf(capability.Header)) return error.ManagedSnapshotPeerRejected;
+        var access = try self.resolveAccess(a, t, t.responder());
+        defer access.deinit(a);
+        _ = try access.identity(t, t.responder());
+        const issuer = self.issuer orelse return error.InvalidCheckpointCapability;
+        return issuer.verify(encoded, access.checkpoint.scope, try capabilityNow());
     }
 
     /// Verify on the reader again immediately before delivering the recovered cut.
@@ -501,48 +513,52 @@ pub const Authority = struct {
 
     pub fn verifyGrantAndCheckpoint(self: Authority, a: A, t: Transfer, encoded: []const u8, local_role: Role, cut: ?CheckpointCut) !void {
         if (t.isCohortProbe()) return error.ManagedSnapshotPeerRejected;
-        const expected: usize = if (t.bootstrap_read) ReadGrant.legacy_proof_len else 128;
-        if (encoded.len != expected and (t.cohort == null or !t.bootstrap_read or encoded.len != ReadGrant.max_proof_len))
-            return error.ManagedSnapshotPeerRejected;
-        var sig: Signature = undefined;
-        _ = std.fmt.hexToBytes(&sig, encoded[0..128]) catch return error.ManagedSnapshotPeerRejected;
+        if (encoded.len == (if (t.bootstrap_read) @as(usize, ReadGrant.classical_len) else 128)) return error.CheckpointProofDowngrade;
+        if (encoded.len != (if (t.bootstrap_read) @as(usize, ReadGrant.max_proof_len) else @sizeOf(UploadGrant))) return error.ManagedSnapshotPeerRejected;
         var access = try self.resolveAccess(a, t, local_role);
         defer access.deinit(a);
         const scope = try access.identity(t, local_role);
         if (cut) |checkpoint| try access.requireCheckpoint(checkpoint);
-        try verify(if (t.bootstrap_read) access.recipient.public_key else access.source.public_key, "publish", scope, "", sig);
-        if (t.bootstrap_read) {
-            var receipt: Signature = undefined;
-            _ = std.fmt.hexToBytes(&receipt, encoded[128..expected]) catch return error.ManagedSnapshotPeerRejected;
-            try verify(access.source.public_key, "serve", scope, "", receipt);
-            if (access.checkpoint) |*credentials| {
-                if (encoded.len != ReadGrant.max_proof_len) return error.CheckpointProofDowngrade;
-                const context = credentials.context();
-                const donor_extension = encoded[expected..][0..pq.hybrid_size];
-                try context.verifyReceipt(receipt, donor_extension);
-                try context.verifyPublication(sig, &receipt, donor_extension, encoded[expected + pq.hybrid_size ..]);
-            } else if (encoded.len != expected) return error.ManagedSnapshotPeerRejected;
+        const context = access.checkpoint.context();
+        if (!t.bootstrap_read) {
+            var raw: [upload_bytes]u8 = undefined;
+            upload_codec.Decoder.decode(&raw, encoded) catch return error.ManagedSnapshotPeerRejected;
+            try verify(access.source.public_key, "publish", scope, "", raw[0..64].*);
+            return context.verifyUpload(raw[0..64].*, raw[64..]);
         }
+        var sig: Signature = undefined;
+        _ = std.fmt.hexToBytes(&sig, encoded[0..128]) catch return error.ManagedSnapshotPeerRejected;
+        try verify(access.recipient.public_key, "publish", scope, "", sig);
+        var receipt: Signature = undefined;
+        _ = std.fmt.hexToBytes(&receipt, encoded[128..ReadGrant.classical_len]) catch return error.ManagedSnapshotPeerRejected;
+        try verify(access.source.public_key, "serve", scope, "", receipt);
+        const donor_extension = encoded[ReadGrant.classical_len..][0..pq.hybrid_size];
+        try context.verifyReceipt(receipt, donor_extension);
+        try context.verifyPublication(sig, &receipt, donor_extension, encoded[ReadGrant.classical_len + pq.hybrid_size ..]);
     }
 };
+
+const upload_codec = std.base64.url_safe_no_pad;
+const upload_bytes = @sizeOf(Signature) + pq.hybrid_size;
+pub const UploadGrant = [upload_codec.Encoder.calcSize(upload_bytes)]u8;
 
 pub const ReadGrant = struct {
     transfer: Transfer,
     value: [cohort_prefix_len + max_proof_len]u8,
-    pq_read: ?[cohort_prefix_len + @sizeOf(capability.Header)]u8 = null,
-    const legacy_prefix_len = 48;
-    const cohort_prefix_len = legacy_prefix_len + 64;
-    pub const legacy_proof_len = 256;
+    pq_read: [cohort_prefix_len + @sizeOf(capability.Header)]u8 = undefined,
+    const prefix_len = 48;
+    const cohort_prefix_len = prefix_len + 64;
+    pub const classical_len = 256;
     // The two countersignatures are carried through local staging and
     // cutover only. Chunk reads still send the bounded capability token.
-    pub const max_proof_len = legacy_proof_len + 2 * pq.hybrid_size;
+    pub const max_proof_len = classical_len + 2 * pq.hybrid_size;
 
     pub const Evidence = struct {
         bytes: [max_proof_len]u8,
         len: usize,
 
         pub fn copy(source: []const u8) !Evidence {
-            if (source.len != legacy_proof_len and source.len != max_proof_len) return error.ManagedSnapshotPeerRejected;
+            if (source.len != max_proof_len) return error.ManagedSnapshotPeerRejected;
             var evidence: Evidence = .{ .bytes = undefined, .len = source.len };
             @memcpy(evidence.bytes[0..source.len], source);
             return evidence;
@@ -554,52 +570,53 @@ pub const ReadGrant = struct {
     };
 
     pub fn header(self: *const ReadGrant) []const u8 {
-        return if (self.pq_read) |*read| read else self.authorization();
+        return self.pq_read[0 .. proofOffset(self.transfer) + @sizeOf(capability.Header)];
     }
 
     pub fn authorization(self: *const ReadGrant) []const u8 {
-        return self.value[0 .. proofOffset(self.transfer) + @as(usize, if (self.pq_read == null) legacy_proof_len else max_proof_len)];
+        return self.value[0 .. proofOffset(self.transfer) + max_proof_len];
     }
 
     pub fn proof(self: *const ReadGrant) []const u8 {
         return self.authorization()[proofOffset(self.transfer)..];
     }
 
-    fn addStrict(self: *ReadGrant, token: *const capability.Header, receipt: *const [pq.hybrid_size]u8, publication: *const [pq.hybrid_size]u8) !void {
-        if (self.transfer.cohort == null) return error.ManagedSnapshotPeerRejected;
-        self.pq_read = self.value[0..cohort_prefix_len].* ++ token.*;
-        const extensions = self.value[cohort_prefix_len + legacy_proof_len ..];
+    fn addStrict(self: *ReadGrant, token: *const capability.Header, receipt: *const [pq.hybrid_size]u8, publication: *const [pq.hybrid_size]u8) void {
+        const start = proofOffset(self.transfer);
+        @memcpy(self.pq_read[0..start], self.value[0..start]);
+        self.pq_read[start..][0..@sizeOf(capability.Header)].* = token.*;
+        const extensions = self.value[start + classical_len ..];
         extensions[0..pq.hybrid_size].* = receipt.*;
-        extensions[pq.hybrid_size..].* = publication.*;
+        extensions[pq.hybrid_size..][0..pq.hybrid_size].* = publication.*;
     }
 
     pub fn proofOffset(t: Transfer) usize {
-        return if (t.cohort == null) legacy_prefix_len else cohort_prefix_len;
+        return if (t.cohort == null) prefix_len else cohort_prefix_len;
     }
 
-    pub fn init(t: Transfer, signature: Signature, receipt: Signature) ReadGrant {
+    fn init(t: Transfer, signature: Signature, receipt: Signature) ReadGrant {
         var binding: [24]u8 = undefined;
         std.mem.writeInt(u64, binding[0..8], t.group, .big);
         std.mem.writeInt(u64, binding[8..16], t.to, .big);
         std.mem.writeInt(u64, binding[16..24], t.bootstrap_term, .big);
         var result: ReadGrant = .{ .transfer = t, .value = undefined };
-        result.value[0..legacy_prefix_len].* = std.fmt.bytesToHex(binding, .lower);
-        if (t.cohort) |commitment| result.value[legacy_prefix_len..cohort_prefix_len].* = std.fmt.bytesToHex(commitment, .lower);
-        result.value[proofOffset(t)..][0..legacy_proof_len].* = std.fmt.bytesToHex(signature, .lower) ++ std.fmt.bytesToHex(receipt, .lower);
+        result.value[0..prefix_len].* = std.fmt.bytesToHex(binding, .lower);
+        if (t.cohort) |commitment| result.value[prefix_len..cohort_prefix_len].* = std.fmt.bytesToHex(commitment, .lower);
+        result.value[proofOffset(t)..][0..classical_len].* = std.fmt.bytesToHex(signature, .lower) ++ std.fmt.bytesToHex(receipt, .lower);
         return result;
     }
 
     pub fn transferFromHeader(bytes: []const u8, donor: u64, id: generation.Generation) !Transfer {
         const cohort_read = switch (bytes.len) {
-            legacy_prefix_len + legacy_proof_len => false,
-            cohort_prefix_len + legacy_proof_len, cohort_prefix_len + @sizeOf(capability.Header), cohort_prefix_len + max_proof_len => true,
+            prefix_len + @sizeOf(capability.Header), prefix_len + max_proof_len => false,
+            cohort_prefix_len + @sizeOf(capability.Header), cohort_prefix_len + max_proof_len => true,
             else => return error.ManagedSnapshotPeerRejected,
         };
         var binding: [24]u8 = undefined;
-        _ = std.fmt.hexToBytes(&binding, bytes[0..legacy_prefix_len]) catch return error.ManagedSnapshotPeerRejected;
+        _ = std.fmt.hexToBytes(&binding, bytes[0..prefix_len]) catch return error.ManagedSnapshotPeerRejected;
         var commitment: [32]u8 = undefined;
         if (cohort_read)
-            _ = std.fmt.hexToBytes(&commitment, bytes[legacy_prefix_len..cohort_prefix_len]) catch return error.ManagedSnapshotPeerRejected;
+            _ = std.fmt.hexToBytes(&commitment, bytes[prefix_len..cohort_prefix_len]) catch return error.ManagedSnapshotPeerRejected;
         const transfer: Transfer = .{ .group = std.mem.readInt(u64, binding[0..8], .big), .from = donor, .to = std.mem.readInt(u64, binding[8..16], .big), .generation = id, .bootstrap_read = true, .bootstrap_term = std.mem.readInt(u64, binding[16..24], .big), .cohort = if (cohort_read) commitment else null };
         transfer.validate() catch return error.ManagedSnapshotPeerRejected;
         return transfer;
@@ -773,6 +790,7 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
         keyring_path: []const u8,
         issuer: capability.Issuer,
         strict: bool = true,
+        directory: bool = false,
 
         fn resolve(raw: *anyopaque, allocator: A, tx: Transfer, role: Role) !Access {
             const fixture: *@This() = @ptrCast(@alignCast(raw));
@@ -783,13 +801,14 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
                 .{ .metadata_incarnation = cluster, .node_id = 2, .store_id = 22, .root_incarnation = fixture.roots[1].root_incarnation, .public_key = fixture.roots[1].public_key },
             };
             const key_scope: [16]u8 = @splat(19);
-            const credentials: ?CheckpointCredentials = if (fixture.strict) .{
+            if (!fixture.strict) return error.CheckpointProofDowngrade;
+            const credentials: CheckpointCredentials = .{
                 .scope = .{
                     .metadata_incarnation = cluster,
                     .data_group = tx.group,
                     .leader_term = tx.bootstrap_term,
-                    .policy_revision = 73,
-                    .cohort = tx.cohort orelse return error.ManagedSnapshotPeerRejected,
+                    .policy_revision = if (tx.cohort != null) 73 else 0,
+                    .cohort = tx.cohort orelse @splat(0),
                     .generation = tx.generation,
                     .key_scope = key_scope,
                     .donor = .{ .node = 1, .store = 11, .physical_root = owner[0].root_incarnation, .key_id = fixture.pins[0] },
@@ -798,11 +817,12 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
                 .donor_public = fixture.public[0],
                 .recipient_public = fixture.public[1],
                 .root_path = fixture.paths[local_index],
-            } else null;
+            };
             return .{
                 .source = owner[0],
                 .recipient = owner[1],
-                .membership = try membershipDigest(&.{ 1, 2 }, tx.bootstrap_term),
+                .directory_namespace = if (fixture.directory) @splat(9) else null,
+                .membership = try membershipDigest(&.{ 1, 2 }, if (tx.bootstrap_read or tx.cohort != null) tx.bootstrap_term else 3),
                 .keyring = .{ .scope = key_scope, .keyring_path = try allocator.dupe(u8, fixture.keyring_path) },
                 .root = fixture.roots[local_index],
                 .io = t.io,
@@ -815,7 +835,7 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
         }
 
         fn authority(fixture: *@This()) Authority {
-            return .{ .ptr = fixture, .requires_protection = protectedGroup, .resolve_cohort = resolve, .issuer = &fixture.issuer };
+            return .{ .ptr = fixture, .requires_protection = protectedGroup, .resolve = resolve, .resolve_cohort = resolve, .issuer = &fixture.issuer };
         }
 
         fn execute(raw: *anyopaque, allocator: A, req: http.HttpRequest) !http.HttpResponse {
@@ -867,7 +887,7 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     try authority.admit(a, transfer, grant.header()[offset..]);
     var evidence = try ReadGrant.Evidence.copy(grant.proof());
     try authority.verifyGrant(a, transfer, evidence.slice(), .recipient);
-    const publish_start = ReadGrant.legacy_proof_len + pq.hybrid_size;
+    const publish_start = ReadGrant.classical_len + pq.hybrid_size;
     try t.expectError(error.ManagedSnapshotPeerRejected, authority.verifyGrant(a, transfer, evidence.slice()[0..publish_start], .recipient));
     evidence.bytes[publish_start + 1] ^= 1;
     try t.expectError(error.SignatureVerificationFailed, authority.verifyGrant(a, transfer, evidence.slice(), .recipient));
@@ -877,7 +897,7 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     fixture.public[1] = recipient_public;
     try t.expectError(error.ManagedSnapshotPeerRejected, authority.admit(a, transfer, grant.proof()));
     try t.expectError(error.ManagedSnapshotPeerRejected, authority.verifyGrant(a, transfer, grant.header()[offset..], .recipient));
-    try t.expectError(error.CheckpointProofDowngrade, authority.admit(a, transfer, grant.proof()[0..ReadGrant.legacy_proof_len]));
+    try t.expectError(error.CheckpointProofDowngrade, authority.admit(a, transfer, grant.proof()[0..ReadGrant.classical_len]));
     var probe = transfer;
     probe.bootstrap_read = false;
     var voters = [_]u64{ 1, 2 };
@@ -887,12 +907,35 @@ test "managed checkpoint snapshot routes negotiate a hybrid read without placing
     };
     try authority.probeCohort(a, executor, "https://checkpoint.invalid", probe, cut, 1000, &cancellation);
     try authority.verifyGrantAndCheckpoint(a, transfer, grant.proof(), .recipient, cut);
+    var ordinary = transfer;
+    ordinary.cohort = null;
+    const ordinary_read = try authority.negotiateRead(a, executor, "https://checkpoint.invalid", ordinary, 1000, &cancellation);
+    const token = ordinary_read.header()[ReadGrant.proofOffset(ordinary)..];
+    try t.expectEqual(@sizeOf(capability.Header), token.len);
+    try authority.admit(a, ordinary, token);
+    try t.expectError(error.InvalidCheckpointCapability, authority.admit(a, transfer, token));
+    try authority.verifyGrantAndCheckpoint(a, ordinary, ordinary_read.proof(), .recipient, cut);
+    try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, ordinary, ordinary_read.proof()[0..ReadGrant.classical_len], .recipient));
+    var upload = ordinary;
+    upload.bootstrap_read = false;
+    upload.bootstrap_term = 0;
+    const grant_bytes = try authority.negotiate(a, executor, "https://checkpoint.invalid", upload, cut, 1000, &cancellation);
+    try authority.verifyGrantAndCheckpoint(a, upload, &grant_bytes, .recipient, cut);
+    try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, upload, grant_bytes[0..128], .recipient));
+    var corrupt = grant_bytes;
+    corrupt[200] = if (corrupt[200] == 'A') 'B' else 'A';
+    try t.expectError(error.SignatureVerificationFailed, authority.verifyGrant(a, upload, &corrupt, .recipient));
+    fixture.directory = true;
+    try t.expectError(error.ManagedSnapshotPeerRejected, authority.verifyGrant(a, upload, &grant_bytes, .recipient));
+    const directory_grant = try authority.negotiate(a, executor, "https://checkpoint.invalid", upload, cut, 1000, &cancellation);
+    try authority.verifyGrantAndCheckpoint(a, upload, &directory_grant, .recipient, cut);
+    fixture.directory = false;
     fixture.strict = false;
     try t.expectError(error.CheckpointProofDowngrade, authority.admit(a, transfer, grant.header()[offset..]));
     try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, transfer, grant.proof(), .recipient));
     try t.expectError(error.CheckpointProofDowngrade, authority.negotiateRead(a, executor, "https://checkpoint.invalid", transfer, 1000, &cancellation));
     fixture.strict = true;
-    try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, transfer, grant.proof()[0..ReadGrant.legacy_proof_len], .recipient));
+    try t.expectError(error.CheckpointProofDowngrade, authority.verifyGrant(a, transfer, grant.proof()[0..ReadGrant.classical_len], .recipient));
 }
 
 test "Raft directory grant admits a lagging voter only under a current donor" {

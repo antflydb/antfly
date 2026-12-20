@@ -42,6 +42,7 @@ pub const Purpose = enum {
     cohort_accept,
     cohort_batch,
     snapshot_publication,
+    snapshot_upload,
 
     pub fn context(self: Purpose) []const u8 {
         return switch (self) {
@@ -54,6 +55,7 @@ pub const Purpose = enum {
             .rotation_readiness_response => "antfly/raft/rotation-readiness-response/v1/ml-dsa-87",
             .snapshot_request => "antfly/raft/snapshot-request/v2/ml-dsa-87",
             .snapshot_grant => "antfly/raft/snapshot-grant/v2/ml-dsa-87",
+            .snapshot_upload => "antfly/raft/snapshot-upload/v1/ml-dsa-87",
             .snapshot_publication => "antfly/raft/snapshot-publication/v2/ml-dsa-87",
             .snapshot_receipt => "antfly/raft/snapshot-receipt/v2/ml-dsa-87",
             .capability_request => "antfly/raft/checkpoint-capability-request/v2/ml-dsa-87",

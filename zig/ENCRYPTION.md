@@ -3996,8 +3996,8 @@ For a deployment that requires post-quantum Raft authentication, use
 enrolled ML-DSA-87 root identity for managed cohort checkpoint authorization. Record the two results separately. A strict
 TLS connection provides evidence about the TLS server certificate and key
 exchange. It does not establish that a checkpoint is authorized by a
-post-quantum cohort identity. The current Ed25519-only application protocols
-remain a migration gate even when a strict TLS proxy is in place.
+post-quantum cohort identity. Managed snapshot peers verify both enrolled ML-DSA-87
+keys independently of TLS, including on ordinary table transfers.
 
 The checkpoint proof format carries a fixed-size ML-DSA-87
 countersignature alongside the original Ed25519 route proof. It binds
@@ -4044,8 +4044,11 @@ receipt with its enrolled ML-DSA-87 key. This adds 4,628 bytes to local
 staging evidence. Cutover verifies both signatures against the current
 enrolled roots. The focused tests reject a missing or altered recipient
 proof, a changed verifier and a classical grant under strict policy.
-A live managed cohort cannot negotiate a classical grant. Non-cohort
-transfers without verifier pins still use Ed25519.
+Both cohort and ordinary managed transfers require hybrid grants.
+The resolver reads both current store-root pins together. Ordinary transfers
+bind the capability to the membership and directory route with no cohort
+or policy revision. A cohort grant requires its active policy revision.
+Neither route accepts the other route’s capability.
 [Checkpoint read capability](pkg/antfly/src/raft/transport/managed_checkpoint_read_capability.zig)
 
 To exercise both managed document and relational checkpoint recovery on
@@ -11401,7 +11404,9 @@ holds the decoded payload in memory up to its 1 GiB limit.
 The v2 live upload authenticates both enrolled store roots and challenges the
 recipient to decrypt a nonce with the group’s transfer key. The signed grant
 binds the encrypted manifest generation, the stable voter set and current
-leader term. The receiver rechecks the grant at upload start and commit.
+leader term. The donor countersigns the upload authorization with ML-DSA-87
+under a purpose distinct from a bootstrap read. The receiver rechecks the
+hybrid grant at upload start and commit.
 A macOS ARM64 loopback test used the real Raft HTTP listener, the linked
 metadata owner and two file-backed Raft apply stores. Registering a physical
 store root alone failed. Both roots signed enrollment requests that went

@@ -734,7 +734,16 @@ class HybridProofPolicy(unittest.TestCase):
             (root / "raft/transport/managed_snapshot_peer.zig").read_text(),
             "resolveAccess",
         )
-        self.assertIn("transfer.cohort!=nullandaccess.checkpoint==null", access)
+        self.assertIn("scope.policy_revision==0", access)
+        self.assertIn("scope.ordinary_route=tryaccess.identity(transfer,role)", access)
+        ordinary = function_flow(runtime, "resolveManagedPeer")
+        self.assertIn(".store_root_pq_pins=peers", ordinary)
+        self.assertEqual(ordinary.count("CheckpointCredentials.fromPins("), 2)
+        snapshot = (root / "raft/transport/managed_snapshot_peer.zig").read_text()
+        self.assertIn("checkpoint: CheckpointCredentials,", snapshot)
+        verify = function_flow(snapshot, "verifyGrantAndCheckpoint")
+        for name in ("verifyUpload", "verifyReceipt", "verifyPublication"):
+            self.assertIn(f"context.{name}(", verify)
 
     def test_native_and_managed_raft_channels_require_enrolled_voters(self):
         root = ROOT / "antfly/src"

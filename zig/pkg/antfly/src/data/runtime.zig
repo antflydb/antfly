@@ -17960,7 +17960,7 @@ pub const DataServer = struct {
         if (self.data_raft) |raft| {
             if (self.store_registration) |registration| {
                 const has_keys = self.snapshot_key_registry.directory != null or self.primary_key_registry.directory != null;
-                if (self.managed_range_keys != null and self.snapshot_key_registry.directory != null and self.checkpoint_read_issuer == null) {
+                if (has_keys and self.checkpoint_read_issuer == null) {
                     const runtime = self.backend_runtime orelse return error.BackendRuntimeUnavailable;
                     self.checkpoint_read_issuer = try CheckpointReadCapability.Issuer.init(runtime.apiIo() orelse return error.BackendRuntimeUnavailable);
                 }
@@ -19775,10 +19775,10 @@ pub const DataServer = struct {
                 try ManagedPeer.directoryVoters(catalog.placement_intents, transfer, peer.*)
             else
                 try ManagedPeer.catalogVoters(catalog.placement_intents, transfer, peer.*);
-            const enrollment_status = try self.status_source.systemCatalog(a, context, .{ .store_root_enrollment_status = peer.* });
-            defer a.free(enrollment_status);
-            try peer.requireEnrolled(a, enrollment_status);
         }
+        const pin_bytes = try self.status_source.systemCatalog(a, context, .{ .store_root_pq_pins = peers });
+        defer a.free(pin_bytes);
+        const pins = try ManagedPeer.CheckpointCredentials.enrolledPins(a, pin_bytes);
         const own = if (role == .source) peers[0] else peers[1];
         if (registration.store_id != own.store_id) return error.StoreRootEnrollmentChanged;
         var root = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
@@ -19799,6 +19799,7 @@ pub const DataServer = struct {
                 const state = host.raftStatus(transfer.group) orelse return error.UnknownGroup;
                 break :stable try ManagedPeer.directoryMembership(transfer, role, placements, state, durable_version);
             };
+            const credentials = try ManagedPeer.CheckpointCredentials.fromPins(transfer, peers, 0, pins, directory.scope, self.write_source.replica_root_dir);
             return .{
                 .source = peers[0],
                 .recipient = peers[1],
@@ -19807,6 +19808,7 @@ pub const DataServer = struct {
                 .root = root,
                 .io = io,
                 .directory_namespace = directory_namespace,
+                .checkpoint = credentials,
             };
         };
         const bind: Retention.ManagedBinding = .{ .enrollment = own, .policy_id = policy_id.bytes, .metadata_group_id = catalog.status.metadata_group_id, .namespace = @import("antfly_local_sources").storage_db_online_source_contract.namespaceBytes(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id }) };
@@ -19830,8 +19832,10 @@ pub const DataServer = struct {
                 return error.UnknownGroup;
             break :stable try ManagedPeer.localMembership(transfer, role, placements, state, durable_version, pristine);
         };
-        const ring = try self.snapshot_key_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = incarnation, .metadata_group_id = bind.metadata_group_id, .group_id = transfer.group, .namespace = ns });
-        return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io };
+        var ring = try self.snapshot_key_registry.resolve(a, io, policy_id, .{ .metadata_incarnation = incarnation, .metadata_group_id = bind.metadata_group_id, .group_id = transfer.group, .namespace = ns });
+        errdefer ring.deinit(a);
+        const credentials = try ManagedPeer.CheckpointCredentials.fromPins(transfer, peers, 0, pins, ring.scope, self.write_source.replica_root_dir);
+        return .{ .source = peers[0], .recipient = peers[1], .membership = membership, .keyring = ring, .root = root, .io = io, .checkpoint = credentials };
     }
 
     /// The node selects both directories. Rejoin the full catalog placement

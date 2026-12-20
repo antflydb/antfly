@@ -51,6 +51,14 @@ pub const Context = struct {
         });
     }
 
+    pub fn upload(self: Context, classical: proof.ClassicalSignature) proof.Transcript {
+        return self.transcript(.snapshot_upload, &.{}, classical);
+    }
+
+    pub fn verifyUpload(self: Context, classical: proof.ClassicalSignature, extension: []const u8) !void {
+        try proof.verifyExtension(extension, .{ .transcript = self.upload(classical), .public = self.donor_public });
+    }
+
     pub fn probeRequest(self: Context, capsule: []const u8, classical: proof.ClassicalSignature) proof.Transcript {
         return self.transcript(.capability_request, &.{capsule}, classical);
     }
