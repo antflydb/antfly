@@ -1214,6 +1214,8 @@ pub const MutationExtraBatch = struct {
     /// route. Ordinary ACKs must never authorize timeline retirement.
     timeline_completion: ?struct { decision: TimelineDecision, version: u64 } = null,
     timeline_vote: ?TimelinePrepare = null,
+    /// The applying Raft owner can redeliver BEGIN on writer contention.
+    ordered_begin: bool = false,
     /// A replicated coordinator ACK may race with an external ABORT that
     /// arrived before BEGIN and already resolved its only local participant.
     ordered_coordinator_ack: bool = false,
@@ -1982,9 +1984,9 @@ pub const TxnManager = struct {
                     defer writes.deinit(self.alloc);
                     try writes.append(self.alloc, .{ .key = &key, .value = upgraded_value });
                     try writes.appendSlice(self.alloc, extra_batch.writes);
-                    return try self.applyBatchStaged(writes.items, extra_batch.deletes, null, null, null);
+                    return try self.stageBegin(extra_batch, writes.items, extra_batch.deletes);
                 }
-                return try self.applyMutationExtraBatchStaged(extra_batch);
+                return try self.stageBegin(extra_batch, extra_batch.writes, extra_batch.deletes);
             }
         }
         var reservation_header: ?[document_revision_reservation.Header.encoded_len]u8 = null;
@@ -2054,7 +2056,7 @@ pub const TxnManager = struct {
             try deletes.appendSlice(self.alloc, &.{ &participant_key, &resolved_key });
         }
         try deletes.appendSlice(self.alloc, extra_batch.deletes);
-        const ticket = try self.applyBatchStaged(writes.items, deletes.items, null, null, null);
+        const ticket = try self.stageBegin(extra_batch, writes.items, deletes.items);
         if (self.trace_writer) |tw| {
             tw.traceEvent(&.{
                 .name = "InitTransaction",
@@ -4614,6 +4616,8 @@ pub const TxnManager = struct {
         if (extra_batch.replication_ack) |ack| {
             const ticket = try self.applyBatchStaged(writes.items, deletes.items, null, .{ .previous = 0, .next = 0, .source_ack = ack }, null);
             try ticket.wait();
+        } else if (extra_batch.timeline_completion != null) {
+            try self.applyOrderedMetadata(writes.items, deletes.items);
         } else try self.applyBatch(writes.items, deletes.items, null);
     }
 
@@ -5689,7 +5693,7 @@ pub const TxnManager = struct {
             if (saved == full) return error.InvalidTimelineRecord;
             break :blk saved;
         };
-        if (compact) return self.applyBatch(markers, &.{&makeSidecarKey(retirement_prefix, id)}, null);
+        if (compact) return self.applyOrderedMetadata(markers, &.{&makeSidecarKey(retirement_prefix, id)});
         const record = try self.loadTransactionRecord(id);
         if (record.status == .pending or record.finalized_at >= retry_cut or try self.hasAnyIntents(id) or
             try self.hasReplicationOutbox(id)) return error.IncompleteDelivery;
@@ -6121,6 +6125,7 @@ pub const TxnManager = struct {
             std.mem.writeInt(u64, &floor_value, owner.expires_at_unix_ns, .little);
             try writes.append(self.alloc, .{ .key = external_expiry_floor_key, .value = &floor_value });
         };
+        if (purge) return self.applyOrderedMetadata(writes.items, deletes.items);
         try self.applyBatch(writes.items, deletes.items, null);
     }
 
@@ -6188,9 +6193,10 @@ pub const TxnManager = struct {
         try self.applyBatch(extra_batch.writes, extra_batch.deletes, null);
     }
 
-    fn applyMutationExtraBatchStaged(self: *TxnManager, extra_batch: MutationExtraBatch) !backend_erased.Ticket {
-        if (extra_batch.writes.len == 0 and extra_batch.deletes.len == 0) return backend_erased.Ticket.alreadyDurable();
-        return try self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, null, null);
+    fn stageBegin(self: *TxnManager, extra: MutationExtraBatch, writes: []const docstore.KVPair, deletes: []const []const u8) !backend_erased.Ticket {
+        if (writes.len == 0 and deletes.len == 0) return backend_erased.Ticket.alreadyDurable();
+        if (extra.ordered_begin) return self.stageOrderedMetadata(writes, deletes);
+        return self.applyBatchStaged(writes, deletes, null, null, null);
     }
 
     fn applyBatch(self: *TxnManager, writes: []const docstore.KVPair, deletes: []const []const u8, replay: ?ReplayAppend) !void {
@@ -6264,16 +6270,39 @@ pub const TxnManager = struct {
     fn applyBatchStagedWithHistory(self: *TxnManager, writes: []const docstore.KVPair, deletes: []const []const u8, replay: ?ReplayAppend, reservation: ?ReservationChange, participant: ?@import("commit_participant.zig").Participant, scope_cut: ?source_scope.Cut, source_retirement: ?SourceRetirement, legacy_terminal: ?LegacyTerminalResolution) !backend_erased.Ticket {
         if (reservation) |change| if (change.capture) |capture| {
             if (replay != null or participant != null) return error.InvalidCommitMetadata;
-            return self.applyBatchStagedWithCapture(true, writes, deletes, replay, reservation, participant, capture, scope_cut, source_retirement, legacy_terminal);
+            return self.applyBatchStagedWithCapture(true, .normal, writes, deletes, replay, reservation, participant, capture, scope_cut, source_retirement, legacy_terminal);
         };
-        return self.applyBatchStagedWithCapture(false, writes, deletes, replay, reservation, participant, undefined, scope_cut, source_retirement, legacy_terminal);
+        // Timeline votes and decisions, including replay confirmations,
+        // run under the same Raft driver as ordered metadata.
+        const writer_admission: WriterAdmission = if (reservation != null and reservation.?.timeline != null) .ordered else .normal;
+        return self.applyBatchStagedWithCapture(false, writer_admission, writes, deletes, replay, reservation, participant, undefined, scope_cut, source_retirement, legacy_terminal);
     }
 
-    fn applyBatchStagedWithCapture(self: *TxnManager, comptime recording: bool, writes: []const docstore.KVPair, deletes: []const []const u8, replay: ?ReplayAppend, reservation: ?ReservationChange, participant: ?@import("commit_participant.zig").Participant, capture: Capture, scope_cut: ?source_scope.Cut, source_retirement: ?SourceRetirement, legacy_terminal: ?LegacyTerminalResolution) !backend_erased.Ticket {
+    /// Retirement and purge advance the ordered receipt atomically with
+    /// their sidecars. Defer only a failed writer open, never a staged
+    /// commit or its durability wait.
+    fn applyOrderedMetadata(self: *TxnManager, writes: []const docstore.KVPair, deletes: []const []const u8) !void {
+        var ticket = try self.stageOrderedMetadata(writes, deletes);
+        try ticket.wait();
+    }
+
+    fn stageOrderedMetadata(self: *TxnManager, writes: []const docstore.KVPair, deletes: []const []const u8) !backend_erased.Ticket {
+        return self.applyBatchStagedWithCapture(false, .ordered, writes, deletes, null, null, null, undefined, null, null, null);
+    }
+
+    const WriterAdmission = enum { normal, ordered };
+
+    fn applyBatchStagedWithCapture(self: *TxnManager, comptime recording: bool, writer_admission: WriterAdmission, writes: []const docstore.KVPair, deletes: []const []const u8, replay: ?ReplayAppend, reservation: ?ReservationChange, participant: ?@import("commit_participant.zig").Participant, capture: Capture, scope_cut: ?source_scope.Cut, source_retirement: ?SourceRetirement, legacy_terminal: ?LegacyTerminalResolution) !backend_erased.Ticket {
         // Transaction extras are not a directory initialization/repair API.
         for (writes) |kv| if (std.mem.startsWith(u8, kv.key, topology_debt.family_prefix)) return error.InvalidCommitMetadata;
         for (deletes) |key| if (std.mem.startsWith(u8, key, topology_debt.family_prefix)) return error.InvalidCommitMetadata;
-        var raw_batch = try self.store.beginBatch();
+        var raw_batch = switch (writer_admission) {
+            .normal => try self.store.beginBatch(),
+            .ordered => self.store.beginBatchWithOptions(.{ .try_write_gate = true }) catch |err| switch (err) {
+                error.WriterLocked => return error.RaftApplyWriterUnavailable,
+                else => return err,
+            },
+        };
         errdefer raw_batch.abort();
         var arena = if (recording) std.heap.ArenaAllocator.init(self.alloc) else {};
         defer if (recording) arena.deinit();
@@ -9913,9 +9942,20 @@ test "docstore statement timeline cold coordinator rejects a partial batch and r
         try std.testing.expectError(error.IncompletePrepare, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
             .timeline_decision = .{ .entry = Harness.entry(0, 4), .commit = chosen, .votes = votes[0..1] },
         }));
-        _ = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+        const commit_batch = ResolutionExtraBatch{
             .timeline_decision = .{ .entry = Harness.entry(0, 4), .commit = chosen, .votes = &votes },
-        });
+        };
+        {
+            var gate: std.atomic.Mutex = .unlocked;
+            const original = mgr.store.write_gate;
+            mgr.store.write_gate = &gate;
+            defer mgr.store.write_gate = original;
+            try std.testing.expect(gate.tryLock());
+            defer gate.unlock();
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, mgr.resolveIntentsWithExtraBatch(id, .committed, 200, commit_batch));
+        }
+        try std.testing.expectEqual(TxnStatus.pending, (try mgr.loadTransactionRecord(id)).status);
+        _ = try mgr.resolveIntentsWithExtraBatch(id, .committed, 200, commit_batch);
     }
     var first = try DocStore.open(a, left, .{});
     defer first.close();
@@ -10105,10 +10145,21 @@ test "docstore statement timeline lost follower release survives GC and restart 
         }
         var release = abort;
         release.entry = entry(3);
-        try mgr.markParticipantsResolvedExtraBatch(id, &roster, .{
+        const release_batch = MutationExtraBatch{
             .timeline_completion = .{ .decision = release, .version = 200 },
             .writes = (try metadata.prepare(&store, .{ .term = 7, .index = 3 })).?,
-        });
+        };
+        {
+            var gate: std.atomic.Mutex = .unlocked;
+            const original = mgr.store.write_gate;
+            mgr.store.write_gate = &gate;
+            defer mgr.store.write_gate = original;
+            try std.testing.expect(gate.tryLock());
+            defer gate.unlock();
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, mgr.markParticipantsResolvedExtraBatch(id, &roster, release_batch));
+        }
+        try std.testing.expect((try metadata.prepare(&store, .{ .term = 7, .index = 3 })) != null);
+        try mgr.markParticipantsResolvedExtraBatch(id, &roster, release_batch);
         // The retained full journal and compact retry receipt represent
         // the same completed work. A split must not wait for local GC.
         try checkOwner(&store, follower, changed);

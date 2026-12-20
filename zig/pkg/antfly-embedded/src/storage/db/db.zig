@@ -33308,7 +33308,7 @@ pub const DB = struct {
             participants,
             coordinator,
             retain_terminal,
-            .{ .ordinary_producer = producer == .ordinary, .legacy_producer = producer == .legacy_cdc, .writes = markers },
+            .{ .ordered_begin = true, .ordinary_producer = producer == .ordinary, .legacy_producer = producer == .legacy_cdc, .writes = markers },
         );
     }
 
@@ -185178,6 +185178,7 @@ test "storage.db snapshot admission orders row changes with closes without movin
             const gate = db.core.store.runtime_store.write_gate orelse return error.MissingWriteGate;
             try std.testing.expect(gate.tryLock());
             defer gate.unlock();
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.beginReplicatedTransactionAtOrderedReceipt(@splat(7), 1, 1, &.{"coordinator"}, true, false, next));
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20)));
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.recordTimelineConflict(next, owner.lineage));
         }
