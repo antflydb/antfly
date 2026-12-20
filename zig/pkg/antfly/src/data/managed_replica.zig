@@ -373,7 +373,6 @@ pub const Node = struct {
 
     fn submitRotationProof(self: Node, comptime phase: enum { cutover, selected, cancellation }, a: std.mem.Allocator, io: std.Io, authorized: managed_file.Ticket, rotation: managed_file.Rotation, catalog: ManagedFileCatalog, context: RequestContext) !void {
         try context.ensureActive();
-        const signing = local.storage_db_root_signing_identity;
         var root = try self.matchingRoot(a, io, authorized);
         defer std.crypto.secureZero(u8, &root.seed);
         const intent: managed_file.RotationCommand = .{ .plan = authorized.entry.plan, .rotation = rotation };
@@ -382,13 +381,10 @@ pub const Node = struct {
             .selected => managed_file.RotationSelection,
             .cancellation => managed_file.RotationCancellation,
         };
-        const proof = if (authorized.rotation_pq_key_id) |id| proof: {
-            var pq = (try signing.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
-            const installed = authorized.entry.installed orelse return error.StoreRootEnrollmentChanged;
-            break :proof try Proof.signHybrid(a, intent, authorized.reporter, installed.root.root_generation, root, &pq);
-        } else try Proof.sign(a, intent, authorized.reporter, root);
+        var pq = try self.enrolledSigner(a, io, root.root_incarnation, authorized.rotation_pq_key_id);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        const installed = authorized.entry.installed orelse return error.StoreRootEnrollmentChanged;
+        const proof = try Proof.signHybrid(a, intent, authorized.reporter, installed.root.root_generation, root, &pq);
         try context.ensureActive();
         const command: managed_file.Command = switch (phase) {
             .cutover => .{ .commit_rotation = .{ .intent = intent, .proof = proof } },
@@ -401,6 +397,14 @@ pub const Node = struct {
 
     pub fn managedRaftBootstrapRequest(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, group: u64, reporter: u64) !managed_file.TicketRequest {
         return self.ticketRequest(a, io, authority, group, reporter, .bootstrap, null);
+    }
+
+    fn enrolledSigner(self: Node, a: std.mem.Allocator, io: std.Io, incarnation: u128, expected: ?[32]u8) !local.storage_db_root_signing_identity.PqIdentity {
+        const id = expected orelse return error.StoreRootEnrollmentChanged;
+        var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io, self.replica_root_dir, incarnation)) orelse return error.StoreRootEnrollmentChanged;
+        errdefer std.crypto.secureZero(u8, &pq.seed);
+        if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
+        return pq;
     }
 
     pub fn attestManagedCohort(self: Node, a: std.mem.Allocator, io: std.Io, authority: Authority, reporter: u64, expected: @import("../metadata/managed_replica_cohort.zig").Scope, catalog: ManagedFileCatalog, context: RequestContext) !@import("../metadata/managed_replica_cohort.zig").Replica {
@@ -419,13 +423,10 @@ pub const Node = struct {
         scope.attestation_pq_key_id = null;
         if (!std.meta.eql(expected, scope)) return error.StoreRootEnrollmentChanged;
         try context.ensureActive();
+        var pq = try self.enrolledSigner(a, io, request.identity.root_incarnation, key_id);
+        defer std.crypto.secureZero(u8, &pq.seed);
         var result = try cohort.Replica.attest(a, io, self.registry, self.replica_root_dir, scope, request.identity, reporter);
-        if (key_id) |id| {
-            var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io, self.replica_root_dir, request.identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
-            try result.countersign(scope, &pq);
-        }
+        try result.countersign(scope, &pq);
         return result;
     }
 
@@ -446,12 +447,9 @@ pub const Node = struct {
         try context.ensureActive();
         var root = try local.storage_db_root_signing_identity.load(a, io, self.replica_root_dir);
         defer std.crypto.secureZero(u8, &root.seed);
-        if (parsed.value.pq_key_id != null) {
-            var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            return parsed.value.offer(a, secret, root, &pq);
-        }
-        return parsed.value.offer(a, secret, root, null);
+        var pq = try self.enrolledSigner(a, io, root.root_incarnation, parsed.value.pq_key_id);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        return parsed.value.offer(a, secret, root, &pq);
     }
 
     const RotationTicketLookup = struct { sequence: u64, recovery: bool = false };
@@ -569,6 +567,9 @@ pub const Node = struct {
             open.enrolled_file_id = file_id;
             open.enrollment = .{ .confirmed = policy.ManagedFileProof.tagFor(.installed, config.operator_secret, binding, file_id) };
         } else {
+            // Check the assigned signer before creating any local state.
+            var pq = try self.enrolledSigner(a, io, identity.root_incarnation, ticket.installation_pq_key_id);
+            std.crypto.secureZero(u8, &pq.seed);
             try fs_paths.createDirPathPortable(io, directory);
             try fs_paths.syncDirPortable(io, parent);
             try fs_paths.syncDirPortable(io, self.replica_root_dir);
@@ -598,13 +599,10 @@ pub const Node = struct {
             .reporter_incarnation = ticket.reporter,
             .root_generation = generation,
         };
+        var pq = try self.enrolledSigner(a, io, root.root_incarnation, ticket.installation_pq_key_id);
+        defer std.crypto.secureZero(u8, &pq.seed);
         var ack = try managed_file.Acknowledgment.fromOwner(a, owner, secret, current, registration, plan.policy_id, plan.policy_digest, plan.expected, root);
-        if (ticket.installation_pq_key_id) |id| {
-            var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io, self.replica_root_dir, root.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
-            defer std.crypto.secureZero(u8, &pq.seed);
-            if (!std.crypto.timing_safe.eql([32]u8, pq.key_id, id)) return error.StoreRootEnrollmentChanged;
-            try ack.countersign(&pq);
-        }
+        try ack.countersign(&pq);
         return ack;
     }
 };
@@ -680,44 +678,31 @@ pub const ManagedFileProvisioning = struct {
 const CatalogCall = @import("../system_catalog/server_call.zig").Call;
 const RequestContext = local.api_operation.RequestContext;
 
-/// A store can stage its verifier before metadata enrolls it. Negotiate
-/// only on reads, then keep issuing hybrid requests. A failed countersignature
-/// or missing signer must never trigger a downgrade.
-pub const ManagedReadAuth = struct {
-    hybrid: std.atomic.Value(bool) = .init(false),
-
-    pub fn call(self: *@This(), a: std.mem.Allocator, io: ?std.Io, root_dir: []const u8, source: anytype, context: RequestContext, input: CatalogCall) ![]u8 {
-        const root = switch (input) {
-            .managed_file_work_page => |work| work.identity.root_incarnation,
-            inline .managed_file_provision_ticket, .managed_raft_bootstrap_ticket, .managed_cohort_attestation_scope, .managed_file_offer_assignment => |ticket| ticket.identity.root_incarnation,
-            .managed_checkpoint_authority => |query| query.ticket.identity.root_incarnation,
-            else => return source.systemCatalog(a, context, input),
-        };
-        if (!self.hybrid.load(.acquire)) {
-            if (source.systemCatalog(a, context, input)) |bytes| return bytes else |err| {
-                if (err != error.Forbidden) return err;
-            }
-        }
-        try context.ensureActive();
-        var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io orelse return error.BackendRuntimeUnavailable, root_dir, root)) orelse return error.Forbidden;
-        defer std.crypto.secureZero(u8, &pq.seed);
-        var signed = input;
-        switch (signed) {
-            .managed_file_work_page => |*work| try work.countersign(&pq),
-            .managed_file_provision_ticket => |*ticket| try ticket.countersign(.provision, &pq),
-            .managed_raft_bootstrap_ticket => |*ticket| try ticket.countersign(.bootstrap, &pq),
-            .managed_cohort_attestation_scope => |*ticket| try ticket.countersign(.attest_cohort, &pq),
-            .managed_file_offer_assignment => |*ticket| try ticket.countersign(.offer_file, &pq),
-            .managed_checkpoint_authority => |*query| try query.ticket.countersign(.bootstrap, &pq),
-            else => unreachable,
-        }
-        const response = try source.systemCatalog(a, context, signed);
-        self.hybrid.store(true, .release);
-        return response;
+/// Sign every managed read before contacting the catalog, including the first.
+pub fn authenticatedManagedRead(a: std.mem.Allocator, io: ?std.Io, root_dir: []const u8, source: anytype, context: RequestContext, input: CatalogCall) ![]u8 {
+    const root = switch (input) {
+        .managed_file_work_page => |work| work.identity.root_incarnation,
+        inline .managed_file_provision_ticket, .managed_raft_bootstrap_ticket, .managed_cohort_attestation_scope, .managed_file_offer_assignment => |ticket| ticket.identity.root_incarnation,
+        .managed_checkpoint_authority => |query| query.ticket.identity.root_incarnation,
+        else => return source.systemCatalog(a, context, input),
+    };
+    try context.ensureActive();
+    var pq = (try local.storage_db_root_signing_identity.loadPqIdentity(a, io orelse return error.BackendRuntimeUnavailable, root_dir, root)) orelse return error.Forbidden;
+    defer std.crypto.secureZero(u8, &pq.seed);
+    var signed = input;
+    switch (signed) {
+        .managed_file_work_page => |*work| try work.countersign(&pq),
+        .managed_file_provision_ticket => |*ticket| try ticket.countersign(.provision, &pq),
+        .managed_raft_bootstrap_ticket => |*ticket| try ticket.countersign(.bootstrap, &pq),
+        .managed_cohort_attestation_scope => |*ticket| try ticket.countersign(.attest_cohort, &pq),
+        .managed_file_offer_assignment => |*ticket| try ticket.countersign(.offer_file, &pq),
+        .managed_checkpoint_authority => |*query| try query.ticket.countersign(.bootstrap, &pq),
+        else => unreachable,
     }
-};
+    return source.systemCatalog(a, context, signed);
+}
 
-test "managed table file authenticated reads negotiate once and bind purpose and page" {
+test "managed table file authenticated reads always countersign and bind purpose and page" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -758,21 +743,21 @@ test "managed table file authenticated reads negotiate once and bind purpose and
         }
     };
     var source: Fixture = .{};
-    var auth: ManagedReadAuth = .{};
     const page = try (managed_file.WorkRequest{ .metadata_group = 21, .identity = identity, .reporter = 13 }).sign(root);
     const request: CatalogCall = .{ .managed_file_work_page = page };
-    // A prepared but unenrolled key must not change the old catalog wire.
-    a.free(try auth.call(a, io, path, &source, .{}, request));
+    try std.testing.expectError(error.BackendRuntimeUnavailable, authenticatedManagedRead(a, null, path, &source, .{}, request));
+    try std.testing.expectEqual(0, source.calls);
+    try std.testing.expectError(error.Forbidden, authenticatedManagedRead(a, io, path, &source, .{}, request));
     try std.testing.expectEqual(1, source.calls);
     source.public_key = &public;
-    a.free(try auth.call(a, io, path, &source, .{}, request));
-    try std.testing.expectEqual(3, source.calls);
+    a.free(try authenticatedManagedRead(a, io, path, &source, .{}, request));
+    try std.testing.expectEqual(2, source.calls);
     var ticket = try (managed_file.TicketRequest{ .metadata_group = 21, .identity = identity, .range_group = 401, .reporter = 13 }).sign(root, .bootstrap);
-    a.free(try auth.call(a, io, path, &source, .{}, .{ .managed_raft_bootstrap_ticket = ticket }));
-    try std.testing.expectEqual(4, source.calls);
+    a.free(try authenticatedManagedRead(a, io, path, &source, .{}, .{ .managed_raft_bootstrap_ticket = ticket }));
+    try std.testing.expectEqual(3, source.calls);
     source.public_key = null;
-    try std.testing.expectError(error.Forbidden, auth.call(a, io, path, &source, .{}, request));
-    try std.testing.expectEqual(5, source.calls);
+    try std.testing.expectError(error.Forbidden, authenticatedManagedRead(a, io, path, &source, .{}, request));
+    try std.testing.expectEqual(4, source.calls);
     var signed_page = page;
     try signed_page.countersign(&pq);
     signed_page.limit -= 1;

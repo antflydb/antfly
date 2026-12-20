@@ -252,12 +252,12 @@ pub fn reserveFiles(a: A, context: Context, transport: ReplicaTransport, work: f
     for (work.missing) |destination| {
         try context.ensureActive();
         const url = destination.api_url orelse continue;
-        const verifier = if (destination.verifier) |*key| key else null;
+        const verifier = if (destination.verifier) |*key| key else return error.StoreRootEnrollmentChanged;
         const request: files.OfferRequest = .{
             .scope = work.scope,
             .cohort_digest = work.cohort_digest,
             .slot = destination.slot,
-            .pq_key_id = if (verifier) |key| @import("antfly_local_sources").storage_db_root_signing_identity.pqKeyId(key) else null,
+            .pq_key_id = @import("antfly_local_sources").storage_db_root_signing_identity.pqKeyId(verifier),
         };
         const offer = transport.post(a, context, url, routes.managed_file_offer, request, files.ReservationOffer, files.max_offer_bytes, 1100) catch |err| switch (err) {
             error.ReadUnavailable, error.StoreRootEnrollmentChanged => continue,

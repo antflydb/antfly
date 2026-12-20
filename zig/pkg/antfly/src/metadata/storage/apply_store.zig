@@ -6548,7 +6548,23 @@ test "relational index publication standalone projection revision rejects corrup
 /// dispatch; enrollment, observed cuts, fault rejection and reopen verification
 /// remain identical to the storage contract. No production authority bypass.
 pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
-    fn testSchemaRootAdoption(store: *ApplyStore, txn: *docstore.DocStore.Txn, head: @import("../schema_validation/publication.zig").Head, owner: @import("../schema_validation/publication.zig").Owner, current: metadata.StoreRecord, source_parent: @import("../schema_validation/attestation.zig").SignedSnapshotParent, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+    fn resignSchemaReceipt(receipt: anytype, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity) !void {
+        receipt.schema_validation_mldsa87 = null;
+        receipt.proof = try receipt.proof.sign(root, try receipt.evidenceDigest());
+        try receipt.countersign(root, pq);
+    }
+
+    fn activateSchemaSigner(store: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, request: store_root_enrollment.Request) !void {
+        var arena = std.heap.ArenaAllocator.init(store.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const activation: topology_protocol.Activation = .{ .version = ProofPolicy.schema_validation.version(), .incarnation = request.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
+        var key_buf: [160]u8 = undefined;
+        try txn.put(try ApplyStore.topologyActivationKeyForGroup(&key_buf, group), try std.json.Stringify.valueAlloc(a, activation, .{}));
+        try store.applyStoreRootEnrollmentTxn(txn, group, try std.json.Stringify.valueAlloc(a, request, .{}));
+    }
+
+    fn testSchemaRootAdoption(store: *ApplyStore, txn: *docstore.DocStore.Txn, head: @import("../schema_validation/publication.zig").Head, owner: @import("../schema_validation/publication.zig").Owner, current: metadata.StoreRecord, source_parent: @import("../schema_validation/attestation.zig").SignedSnapshotParent, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, pq: StoreRootSigning.PqIdentity) !void {
         // Real metadata enrollment/report/CAS qualification, NOT a native
         // physical-image audit. Native capture has its independent gate.
         const local = @import("antfly_local_sources");
@@ -6559,7 +6575,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const directory: Directory = .{ .scope = try @FieldType(Directory, "scope").fromBinding(owner.binding), .phase = .ready };
         const header: contract.Header = .{ .binding = owner.binding, .phase = .ready, .admitted = .{ .raft = .{ .term = 2, .index = 5 } }, .frozen = .{ .raft = .{ .term = 2, .index = 6 } }, .updated = .{ .raft = .{ .term = 2, .index = 7 } }, .revision = 3, .cursor_digest = contract.hash(""), .chain = @splat(14), .last_effect = @splat(15) };
         var source_observation: attestation.SignedRaftObservation = .{ .rooted = .{ .root_generation = source_parent.proof.root_generation, .observation = .{ .binding = owner.binding, .physical_root_incarnation = owner.physical_root_incarnation, .applied = header.updated.raft, .header = header } }, .proof = .{ .identity = source_parent.proof.identity, .reporter_incarnation = source_parent.proof.reporter_incarnation, .authority = source_parent.proof.authority, .root_generation = source_parent.proof.root_generation, .signature = undefined } };
-        source_observation.proof = try source_observation.proof.sign(root, try source_observation.evidenceDigest());
+        try resignSchemaReceipt(&source_observation, root, &pq);
         const update = try barriers.acknowledge(head, owner, head.revision, try schema_validation.verified(.{ .raft = source_observation }, owner));
         var key: schema_validation.Key = .{ .group = head.metadata_group_id, .table = head.table_id, .id = head.id, .kind = .head };
         var key_buf: [192]u8 = undefined;
@@ -6580,7 +6596,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         defer store.alloc.free(header_bytes);
         source.value.origin.schema_header = contract.hash(header_bytes);
         source.value.origin.transaction_directory = contract.hash(&try directory.encode());
-        source.proof = try source.proof.sign(root, try source.evidenceDigest());
+        try resignSchemaReceipt(&source, root, &pq);
         const parent_request: schema_validation.parent.Request = .{ .lookup = .fromHead(update.head), .ordinal = owner.ordinal, .revision = update.head.revision, .owner_digest = try schema_validation.parent.ownerDigest(update.owner, update.head), .source_header = header, .signed = source };
         const context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = head.metadata_group_id };
         // The caller deliberately removed source authority. Neither the old
@@ -6604,7 +6620,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             // nonempty native cut and the explicitly certified empty cut.
             for ([_]bool{ false, true }) |empty| {
                 const prepared = try attestation.SignedPreparation.sign(.{ .binding = owner.binding, .physical_root_incarnation = 97, .position = if (empty) null else .{ .raft = .{ .term = source_parent.value.origin.applied.?.term, .index = source_parent.value.origin.applied.?.index } } }, scope.identity, scope.reporter_incarnation, .{ .raft = scope.replica_id }, scope.root_generation, null, root);
-                const boot = try @import("../schema_validation/bootstrap.zig").CertifiedPreparation.sign(prepared, source_parent.value.completed, scope, root);
+                var boot = try @import("../schema_validation/bootstrap.zig").CertifiedPreparation.sign(prepared, source_parent.value.completed, scope, root);
+                try boot.countersign(root, &pq);
                 try context.verifyBootstrap(txn, head, owner, boot);
                 var behind = current;
                 var behind_statuses = [_]metadata.GroupStatusReport{current.group_statuses[0]};
@@ -6638,7 +6655,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var destination = source_observation;
         destination.rooted.observation.physical_root_incarnation = 99;
         destination.rooted.completed = source.value.completed;
-        destination.proof = try destination.proof.sign(root, try destination.evidenceDigest());
+        try resignSchemaReceipt(&destination, root, &pq);
         const request: schema_validation.roots.Request = .{ .lookup = .fromHead(update.head), .ordinal = owner.ordinal, .revision = update.head.revision, .owner_digest = try schema_validation.parent.ownerDigest(update.owner, update.head), .expected_epoch = 0, .lineage = .{ .retained_parent = try parent_request.id() }, .proposal = .{ .audited = .{ .destination = image, .observation = destination } } };
         const adopted = try schema_validation.adoptRoot(txn, request, context);
         const adopted_owner = try schema_validation.readOwner(txn, adopted, owner.ordinal);
@@ -6663,7 +6680,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.IndexOwnerReceiptChanged, authority.authorize(txn, adopted, adopted_owner, .install));
         var fresh = destination;
         fresh.proof.reporter_incarnation = restarted.reporter_incarnation;
-        fresh.proof = try fresh.proof.sign(root, try fresh.evidenceDigest());
+        try resignSchemaReceipt(&fresh, root, &pq);
         var resumed: ApplyStore.SchemaValidationOwnerReadContext = .{ .store = store, .group = head.metadata_group_id, .witness = .{ .observation = .{ .raft = fresh } } };
         try resumed.authorize(txn, adopted, adopted_owner, .install);
         var corrupt_epoch = adopted_owner;
@@ -6671,7 +6688,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.InvalidCatalogRecord, resumed.authorize(txn, adopted, corrupt_epoch, .install));
         var wrong_root = fresh;
         wrong_root.rooted.observation.physical_root_incarnation += 1;
-        wrong_root.proof = try wrong_root.proof.sign(root, try wrong_root.evidenceDigest());
+        try resignSchemaReceipt(&wrong_root, root, &pq);
         resumed.witness = .{ .observation = .{ .raft = wrong_root } };
         try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, resumed.authorize(txn, adopted, adopted_owner, .install));
         resumed.witness = .{ .observation = .{ .raft = destination } };
@@ -6700,7 +6717,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         replay.proposal.audited.destination.value.qualification.installation = null;
         replay.proposal.audited.destination.signature = try root.sign(&try replay.proposal.audited.destination.signatureDigest());
         replay.proposal.audited.observation.rooted.observation.physical_root_incarnation = 101;
-        replay.proposal.audited.observation.proof = try replay.proposal.audited.observation.proof.sign(root, try replay.proposal.audited.observation.evidenceDigest());
+        try resignSchemaReceipt(&replay.proposal.audited.observation, root, &pq);
         const replayed = try schema_validation.adoptRoot(txn, replay, context);
         const replayed_owner = try schema_validation.readOwner(txn, replayed, owner.ordinal);
         try std.testing.expectEqual(@as(u64, 2), replayed_owner.root_epoch);
@@ -6715,7 +6732,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         cleanup.proposal.audited.destination.value.qualification.origin.physical_root_incarnation = 103;
         cleanup.proposal.audited.destination.signature = try root.sign(&try cleanup.proposal.audited.destination.signatureDigest());
         cleanup.proposal.audited.observation.rooted.observation.physical_root_incarnation = 103;
-        cleanup.proposal.audited.observation.proof = try cleanup.proposal.audited.observation.proof.sign(root, try cleanup.proposal.audited.observation.evidenceDigest());
+        try resignSchemaReceipt(&cleanup.proposal.audited.observation, root, &pq);
         _ = try store.updateListingStoreTxn(txn, head.metadata_group_id, current.store_id, lost_capability);
         try std.testing.expectError(error.IndexOwnerReceiptChanged, schema_validation.prepareRootAdoption(txn, cleanup, context));
         const canceling = try schema_validation.cancel(txn, request.lookup, replayed.revision, .requested);
@@ -6731,7 +6748,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         _ = try store.updateListingStoreTxn(txn, head.metadata_group_id, current.store_id, current);
     }
 
-    fn testSchemaValidationProof(store: *ApplyStore, group: u64, owner: index_progress.Owner, current: metadata.StoreRecord, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof) !void {
+    fn testSchemaValidationProof(store: *ApplyStore, group: u64, owner: index_progress.Owner, current: metadata.StoreRecord, root: @import("antfly_local_sources").storage_db_root_signing_identity.State, proof: index_publication.RootProof, pq: StoreRootSigning.PqIdentity, pq_request: store_root_enrollment.Request) !void {
         const local = @import("antfly_local_sources");
         const contract = local.storage_db_relational_schema_owner_contract;
         const attestation = @import("../schema_validation/attestation.zig");
@@ -6758,7 +6775,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         else
             .{ .raft = .{ .term = 2, .index = 5 } };
         const header: contract.Header = .{ .binding = binding, .phase = .fencing, .admitted = cut, .updated = cut, .cursor_digest = contract.hash(""), .chain = @splat(14), .last_effect = @splat(15) };
-        const signed: attestation.SignedObservation = if (binding.authority == .native) blk: {
+        const historical_observation: attestation.SignedObservation = if (binding.authority == .native) blk: {
             var value: attestation.SignedNativeObservation = .{ .rooted = .{ .root_generation = proof.root_generation, .observation = .{ .binding = binding, .physical_root_incarnation = 17, .sequence = cut.native.sequence, .header = header, .replication_pending = false } }, .proof = .{ .identity = proof.identity, .reporter_incarnation = proof.reporter_incarnation, .authority = proof.authority, .root_generation = proof.root_generation, .signature = undefined } };
             value.proof = try value.proof.sign(root, try value.evidenceDigest());
             break :blk .{ .native = value };
@@ -6768,8 +6785,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             break :blk .{ .raft = value };
         };
         const Fault = enum { none, signature, binding, reporter, root_generation, reader_role, reader_unknown, source_namespace, source_mode, source_unknown, future_cut };
-        const preparation = try attestation.SignedPreparation.sign(.{ .binding = binding, .physical_root_incarnation = 17, .position = cut }, proof.identity, proof.reporter_incarnation, proof.authority, proof.root_generation, null, root);
-        const parent: ?attestation.SignedSnapshotParent = if (binding.authority == .raft) try attestation.SignedSnapshotParent.sign(.{
+        var preparation = try attestation.SignedPreparation.sign(.{ .binding = binding, .physical_root_incarnation = 17, .position = cut }, proof.identity, proof.reporter_incarnation, proof.authority, proof.root_generation, null, root);
+        const historical_parent: ?attestation.SignedSnapshotParent = if (binding.authority == .raft) try attestation.SignedSnapshotParent.sign(.{
             .binding = binding,
             .origin = .{ .physical_root_incarnation = 17, .namespace = owner.namespace, .authority = current.runtime_statuses[0].source_authority, .applied = .{ .term = cut.raft.term, .index = cut.raft.index }, .schema_header = null, .transaction_directory = null, .schema_outcomes = null },
             // The source image may precede today's actual completion proof.
@@ -6778,12 +6795,20 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             .stream_digest = @splat(21),
             .completed = .{ .incarnation = 77, .term = current.group_statuses[0].raft_term, .applied_index = current.group_statuses[0].raft_applied_index },
         }, proof.identity, proof.reporter_incarnation, proof.authority.raft, proof.root_generation, root) else null;
+        var signed = historical_observation;
+        switch (signed) {
+            inline else => |*value| try value.countersign(root, &pq),
+        }
+        try preparation.countersign(root, &pq);
+        var parent = historical_parent;
+        if (parent) |*value| try value.countersign(root, &pq);
         // Contract/authority fixture only, not a physical validation campaign.
         // Every fault is read in the accepting transaction and aborted: proof
         // checking must neither mutate a catalog nor manufacture an owner ACK.
         inline for (std.meta.tags(Fault)) |fault| {
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
+            try activateSchemaSigner(store, &txn, group, pq_request);
             var changed = signed;
             var expected = binding;
             var reporter = current;
@@ -6805,7 +6830,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     inline else => |*value| {
                         if (fault == .signature) value.proof.signature[0] ^= 1 else {
                             if (comptime @hasField(@TypeOf(value.rooted.observation), "sequence")) value.rooted.observation.sequence = 11 else value.rooted.observation.applied.?.index = 11;
-                            value.proof = try value.proof.sign(root, try value.evidenceDigest());
+                            try resignSchemaReceipt(value, root, &pq);
                         }
                     },
                 },
@@ -6835,7 +6860,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 .signature => preparation_changed.proof.signature[0] ^= 1,
                 .future_cut => {
                     if (binding.authority == .native) preparation_changed.value.position.?.native.sequence = 11 else preparation_changed.value.position.?.raft.index = 11;
-                    preparation_changed.proof = try preparation_changed.proof.sign(root, try preparation_changed.evidenceDigest());
+                    try resignSchemaReceipt(&preparation_changed, root, &pq);
                 },
                 else => {},
             }
@@ -6853,7 +6878,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     .future_cut => {
                         changed_parent.value.through_index = current.group_statuses[0].raft_applied_index + 1;
                         changed_parent.value.completed.applied_index = changed_parent.value.through_index;
-                        changed_parent.proof = try changed_parent.proof.sign(root, try changed_parent.evidenceDigest());
+                        try resignSchemaReceipt(&changed_parent, root, &pq);
                     },
                     else => {},
                 }
@@ -6872,14 +6897,15 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var completed = signed.raft;
             const status = current.group_statuses[0];
             completed.rooted.completed = .{ .incarnation = 77, .term = status.raft_term, .applied_index = status.raft_applied_index };
-            completed.proof = try completed.proof.sign(root, try completed.evidenceDigest());
+            try resignSchemaReceipt(&completed, root, &pq);
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
+            try activateSchemaSigner(store, &txn, group, pq_request);
             _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = completed }, null);
             inline for (.{ "term", "applied_index" }) |field| {
                 var future = completed;
                 @field(future.rooted.completed.?, field) += 1;
-                future.proof = try future.proof.sign(root, try future.evidenceDigest());
+                try resignSchemaReceipt(&future, root, &pq);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = future }, null));
             }
             var stripped = completed;
@@ -6887,12 +6913,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expectError(error.InvalidGenerationPublication, store.verifySchemaValidationObservationTxn(&txn, group, binding, .{ .raft = stripped }, null));
             var empty_parent = parent.?;
             empty_parent.value.origin.applied = null;
-            empty_parent.proof = try empty_parent.proof.sign(root, try empty_parent.evidenceDigest());
+            try resignSchemaReceipt(&empty_parent, root, &pq);
             try store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, empty_parent, null);
             try std.testing.expectError(error.SchemaValidationRuntimeRecoveryRequired, store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 18, parent.?, null));
             var future_parent = parent.?;
             future_parent.value.completed.term += 1;
-            future_parent.proof = try future_parent.proof.sign(root, try future_parent.evidenceDigest());
+            try resignSchemaReceipt(&future_parent, root, &pq);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationSnapshotParentTxn(&txn, group, binding, 17, future_parent, null));
         }
         {
@@ -6901,6 +6927,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             // This fixture supplies no physical scan/publication qualification.
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
+            try activateSchemaSigner(store, &txn, group, pq_request);
             var key_buf: [192]u8 = undefined;
             var table = try decodeTableRecord(store.alloc, try txn.get(try tableKeyForGroup(&key_buf, group, owner.namespace.table_id)));
             defer metadata_table_manager.freeTable(store.alloc, table);
@@ -6931,7 +6958,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 restarted.reporter_incarnation += 1;
                 _ = try store.updateListingStoreTxn(&txn, group, current.store_id, restarted);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, authority.authorize(&txn, head, permission_owner, .begin));
-                const fresh = try attestation.SignedPreparation.sign(retained.value, proof.identity, restarted.reporter_incarnation, proof.authority, proof.root_generation, null, root);
+                var fresh = try attestation.SignedPreparation.sign(retained.value, proof.identity, restarted.reporter_incarnation, proof.authority, proof.root_generation, null, root);
+                try fresh.countersign(root, &pq);
                 var resumed: ApplyStore.SchemaValidationOwnerReadContext = .{ .store = store, .group = group, .witness = .{ .preparation = fresh } };
                 try resumed.authorize(&txn, head, permission_owner, .begin);
                 var bad = fresh;
@@ -6940,7 +6968,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectError(error.InvalidGenerationPublication, resumed.authorize(&txn, head, permission_owner, .begin));
                 bad = fresh;
                 bad.value.physical_root_incarnation += 1;
-                bad.proof = try bad.proof.sign(root, try bad.evidenceDigest());
+                try resignSchemaReceipt(&bad, root, &pq);
                 resumed.witness = .{ .preparation = bad };
                 try std.testing.expectError(error.SchemaValidationJobChanged, resumed.authorize(&txn, head, permission_owner, .begin));
                 _ = try store.updateListingStoreTxn(&txn, group, current.store_id, current);
@@ -6961,7 +6989,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try txn.put(try key.encode(&key_buf), &head.id);
                 var signed_parent = parent.?;
                 signed_parent.value.binding = permission_binding;
-                signed_parent.proof = try signed_parent.proof.sign(root, try signed_parent.evidenceDigest());
+                try resignSchemaReceipt(&signed_parent, root, &pq);
                 const request: schema_validation.parent.Request = .{
                     .lookup = schema_validation.Lookup.fromHead(head),
                     .ordinal = 0,
@@ -6990,12 +7018,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 _ = try store.updateListingStoreTxn(&txn, group, current.store_id, reporter);
                 var different = request;
                 different.signed.value.stream_digest[0] ^= 1;
-                different.signed.proof = try different.signed.proof.sign(root, try different.signed.evidenceDigest());
+                try resignSchemaReceipt(&different.signed, root, &pq);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, schema_validation.prepareParentAuthorization(&txn, different, writer_context));
                 const repeated = try schema_validation.prepareParentAuthorization(&txn, request, writer_context);
                 try std.testing.expect(repeated.record == null);
                 try std.testing.expect(try (try schema_validation.observeReceipt(&txn, receipt)).isAcknowledged(receipt));
-                try testSchemaRootAdoption(store, &txn, head, permission_owner, current, signed_parent, root);
+                try testSchemaRootAdoption(store, &txn, head, permission_owner, current, signed_parent, root, pq);
             } else {
                 // Join native recovery to the real metadata enrollment,
                 // standalone binding, report and owner-read adapters. Physical
@@ -7021,7 +7049,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 const writer_context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = group };
                 var destination = retained;
                 destination.value.physical_root_incarnation = 97;
-                destination.proof = try destination.proof.sign(root, try destination.evidenceDigest());
+                try resignSchemaReceipt(&destination, root, &pq);
                 const request: schema_validation.roots.Request = .{
                     .lookup = .fromHead(head),
                     .ordinal = permission_owner.ordinal,
@@ -7045,7 +7073,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, authority.authorize(&txn, adopted, accepted_owner, .begin));
                 var fresh = destination;
                 fresh.proof.reporter_incarnation = reporter.reporter_incarnation;
-                fresh.proof = try fresh.proof.sign(root, try fresh.evidenceDigest());
+                try resignSchemaReceipt(&fresh, root, &pq);
                 var resumed: ApplyStore.SchemaValidationOwnerReadContext = .{ .store = store, .group = group, .witness = .{ .preparation = fresh } };
                 try resumed.authorize(&txn, adopted, accepted_owner, .begin);
                 reporter.role = "metadata";
@@ -7061,7 +7089,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 // report, not the unrelated Raft applied index in this record.
                 var empty = destination;
                 empty.value.position = null;
-                empty.proof = try empty.proof.sign(root, try empty.evidenceDigest());
+                try resignSchemaReceipt(&empty, root, &pq);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, writer_context.verifyNativeBootstrap(&txn, head, permission_owner, empty));
                 var runtimes = [_]metadata.RuntimeGroupStatusReport{current.runtime_statuses[0]};
                 runtimes[0].source_authority.?.sequence = 0;
@@ -7075,7 +7103,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 rollback.owner_digest = try schema_validation.parent.ownerDigest(accepted_owner, adopted);
                 rollback.proposal.native_bootstrap = empty;
                 rollback.proposal.native_bootstrap.value.physical_root_incarnation = 99;
-                rollback.proposal.native_bootstrap.proof = try empty.proof.sign(root, try rollback.proposal.native_bootstrap.evidenceDigest());
+                try resignSchemaReceipt(&rollback.proposal.native_bootstrap, root, &pq);
                 // Current empty authority does not erase the original durable
                 // preparation cut. Adoption must still reject this rollback.
                 try std.testing.expectError(error.InvalidControlReceiptPosition, schema_validation.prepareRootAdoption(&txn, rollback, writer_context));
@@ -7093,7 +7121,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 canceled.rooted.observation.header.?.phase = .canceled;
                 canceled.rooted.observation.header.?.updated.native.sequence = 6;
                 canceled.rooted.observation.header.?.revision = 2;
-                canceled.proof = try canceled.proof.sign(root, try canceled.evidenceDigest());
+                try resignSchemaReceipt(&canceled, root, &pq);
                 reporter = current;
                 reporter.role = "metadata";
                 _ = try store.updateListingStoreTxn(&txn, group, current.store_id, reporter);
@@ -7118,14 +7146,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
                 defer arena.deinit();
                 const a = arena.allocator();
-                const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
-                const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
-                const http = @import("../../api/store_root_enrollment_http.zig");
-                const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, proof.identity, root, pq), .{});
+                const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq.seed)).public_key.toBytes();
                 var activation: topology_protocol.Activation = .{ .version = ProofPolicy.schema_validation.version() - 1, .incarnation = proof.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
                 const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
                 try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-                try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
                 var hybrid = retained;
                 try hybrid.countersign(root, &pq);
                 var fresh = authority;
@@ -7141,14 +7165,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, fresh.authorize(&txn, head, permission_owner, .begin));
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationPreparationTxn(&txn, group, permission_binding, 17, retained, null));
                 try store.verifySchemaValidationPreparationTxn(&txn, group, permission_binding, 17, hybrid, null);
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, signed, null));
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationObservationTxn(&txn, group, binding, historical_observation, null));
                 var observation = signed;
-                switch (observation) {
-                    inline else => |*value| try value.countersign(root, &pq),
-                }
                 _ = try store.verifySchemaValidationObservationTxn(&txn, group, binding, observation, null);
                 const context: ApplyStore.SchemaValidationContext = .{ .store = store, .group = group };
-                _ = try context.recheckStage(&txn, binding, signed, null);
+                _ = try context.recheckStage(&txn, binding, historical_observation, null);
                 _ = try context.recheckStage(&txn, binding, observation, null);
                 const Archive = struct {
                     const Reader = struct {
@@ -7202,7 +7223,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 damaged.enrollment = try std.json.Stringify.valueAlloc(a, successor, .{});
                 try Archive.check(a, &damaged, group, .preparation, hybrid, false);
                 try Archive.check(a, &damaged, group, .preparation, retained, false);
-                try Archive.check(a, &damaged, group, .proof, signed, false);
+                try Archive.check(a, &damaged, group, .proof, historical_observation, false);
                 damaged.missing = true;
                 try Archive.check(a, &damaged, group, .preparation, retained, false);
                 try Archive.check(a, &damaged, group, .proof, observation, false);
@@ -7229,7 +7250,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 replacement.proof = try replacement.proof.sign(root, try replacement.evidenceDigest());
                 try replacement.countersign(root, &pq);
                 try Archive.check(a, &txn, group, .preparation, replacement, true);
-                try Archive.check(a, &txn, group, .proof, signed, true);
+                try Archive.check(a, &txn, group, .proof, historical_observation, true);
                 try Archive.check(a, &txn, group, .proof, observation, true);
                 var history: schema_validation.roots.HistoricalProof = .{ .epoch = 0, .first_saved_epoch = 1, .signed = observation };
                 try Archive.check(a, &txn, group, .proof_history, history, true);
@@ -7240,7 +7261,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try Archive.check(a, &txn, group, .proof, observation, false);
                 try Archive.check(a, &txn, group, .proof_history, history, false);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, context.recheckStage(&txn, binding, observation, null));
-                if (parent) |source| {
+                if (historical_parent) |source| {
                     // Both the ready ACK and its replacement root predate
                     // activation. The live reporter is still mandatory.
                     const recorded = try schema_validation.readHead(&txn, .fromHead(head));
@@ -7323,9 +7344,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             // never turns zero into a native receipt or synthetic Raft entry.
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
+            try activateSchemaSigner(store, &txn, group, pq_request);
             var empty = preparation;
             empty.value.position = null;
-            empty.proof = try empty.proof.sign(root, try empty.evidenceDigest());
+            try resignSchemaReceipt(&empty, root, &pq);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, empty, null));
             if (binding.authority == .raft) {
                 // A real completed no-op does not create a data marker. Admit
@@ -7333,12 +7355,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 // the current reporter's bounds in this accepting transaction.
                 var certified = empty;
                 certified.completed = .{ .incarnation = 91, .term = current.group_statuses[0].raft_term, .applied_index = current.group_statuses[0].raft_applied_index };
-                certified.proof = try certified.proof.sign(root, try certified.evidenceDigest());
+                try resignSchemaReceipt(&certified, root, &pq);
                 try store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, certified, null);
                 var forged = certified;
                 forged.completed.?.applied_index += 1;
                 try std.testing.expectError(error.InvalidGenerationPublication, store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, forged, null));
-                forged.proof = try forged.proof.sign(root, try forged.evidenceDigest());
+                try resignSchemaReceipt(&forged, root, &pq);
                 try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifySchemaValidationPreparationTxn(&txn, group, binding, 17, forged, null));
             }
             var reporter = current;
@@ -7589,30 +7611,28 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
-    fn testIndexAckActivation(store: *ApplyStore, group: u64, root: StoreRootSigning.State, ack: *const index_publication.Ack, bytes: []const u8) !void {
+    fn testIndexAckActivation(store: *ApplyStore, group: u64, pq: StoreRootSigning.PqIdentity, upgrade: store_root_enrollment.Request, ack: *const index_publication.Ack, bytes: []const u8) !void {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var txn = try store.store.beginWriteTxn();
         defer txn.abort();
         const identity = ack.signed.proof.identity;
-        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
-        const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
-        const http = @import("../../api/store_root_enrollment_http.zig");
-        const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, identity, root, pq), .{});
+        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq.seed)).public_key.toBytes();
         var activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version - 1, .incarnation = identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
         var key_buf: [160]u8 = undefined;
         const activation_key = try ApplyStore.topologyActivationKeyForGroup(&key_buf, group);
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-        try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, try upgrade.toDomain(), .{}));
+        try store.applyStoreRootEnrollmentTxn(&txn, group, try std.json.Stringify.valueAlloc(a, upgrade, .{}));
         // This one enrollment negotiates three independent protocol cuts.
         // A newer decoder on the caller cannot advance a durable grant.
         for ([_]u16{ ProofPolicy.managed_file.version() - 1, ProofPolicy.managed_file.version(), ProofPolicy.initial_fk_retirement.version(), activation.version }) |version| {
             activation.version = version;
             try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-            const managed = try store.managedReadVerifierTxn(&txn, group, identity, activation);
-            try std.testing.expectEqual(version >= topology_protocol.managed_file_installation_pq_version, managed != null);
-            if (managed) |key| try std.testing.expectEqualSlices(u8, &public, key);
+            if (ProofPolicy.managed_file.active(version)) {
+                const managed = try store.managedReadVerifierTxn(&txn, group, identity, activation);
+                try std.testing.expectEqualSlices(u8, &public, managed);
+            } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedReadVerifierTxn(&txn, group, identity, activation));
             const retirement = try store.initialFkRetirementAckVerifierTxn(&txn, group, identity);
             try std.testing.expectEqual(version >= topology_protocol.initial_fk_retirement_pq_version, retirement != null);
             if (retirement) |key| try std.testing.expectEqualSlices(u8, &public, key);
@@ -7728,13 +7748,13 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         consumed.proof.signature[0] ^= 1;
         try std.testing.expectError(error.InvalidPrivateIndexClaimReceipt, index_delivery.prepareCompletion(store.alloc, &txn, group, .{ .query = query, .consumed = consumed }, ApplyStore.SourceDeliveryAuthority{ .store = store }));
         consumed.proof.signature[0] ^= 1;
+        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+        const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
         if (activate_pq) {
             // Activate between accepting a classical closure and consuming it.
             var region = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer region.deinit();
             const a = region.allocator();
-            const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
-            const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
             const http = @import("../../api/store_root_enrollment_http.zig");
             const upgrade = try std.json.parseFromSliceLeaky(http.Request, a, try http.encodePqEnrollmentAlloc(a, proof.identity, root, pq), .{});
             const activation: topology_protocol.Activation = .{ .version = topology_protocol.index_ack_pq_version, .incarnation = proof.identity.metadata_incarnation, .member_count = 3, .membership_fingerprint = @splat(7) };
@@ -7787,10 +7807,16 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         permission.raft_signing = try store.raftIndexSigningViewTxn(&txn, group, proof.identity.metadata_incarnation, owner.owner, reporter, finished.reader_requirements);
         const lookup: index_publication.OwnerRequest = .{ .table_id = head.table_id, .group_id = owner.owner.group_id, .id = head.plan_id, .operation = .validate, .raft_reporter = reporter };
         var scope: index_publication.RaftLocalScope = .{ .group_id = owner.owner.group_id, .namespace = owner.owner.namespace, .reporter = reporter, .reporter_incarnation = proof.reporter_incarnation, .replica_id = proof.authority.raft, .replica_catalog_revision = 1, .root_generation = proof.root_generation, .leader_term = 2, .completed_index = 10 };
+        if (!activate_pq) {
+            try std.testing.expect(permission.raft_signing == null);
+            try std.testing.expectError(error.IndexOwnerReceiptChanged, permission.signRaftAudit(lookup, audit, 9, scope, root));
+            return;
+        }
+        var ack_arena = std.heap.ArenaAllocator.init(store.alloc);
+        defer ack_arena.deinit();
+        const scratch = ack_arena.allocator();
         const signed_audit = try permission.signRaftAudit(lookup, audit, 9, scope, root);
-        if (activate_pq) {
-            const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
-            const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+        {
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.verifyRelationalIndexAuditTxn(&txn, group, signed_audit, audit));
             var decorated = signed_audit;
             try decorated.countersign(store.alloc, &pq);
@@ -7798,9 +7824,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expectEqual(try decorated.commitment(audit), try store.verifyRelationalIndexAuditTxn(&txn, group, decorated, audit));
             @constCast(decorated.audit_mldsa87.?)[3000] ^= 1;
             try std.testing.expectError(error.InvalidIndexOwnerReceipt, store.verifyRelationalIndexAuditTxn(&txn, group, decorated, audit));
-            return;
         }
-        try std.testing.expectEqual(try signed_audit.commitment(audit), try store.verifyRelationalIndexAuditTxn(&txn, group, signed_audit, audit));
         try std.testing.expectError(error.IndexOwnerReceiptChanged, permission.signRaftAudit(lookup, audit, 8, scope, root));
         scope.completed_index = 9;
         try std.testing.expectError(error.IndexOwnerReceiptChanged, permission.signRaftAudit(lookup, audit, 9, scope, root));
@@ -7813,7 +7837,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.PrivateIndexAuditScopeChanged, permission.requireRaftValidationProposal(dispatch.value.table_name, lookup, proposal, wrong_audit));
         try permission.requireRaftValidationProposal(dispatch.value.table_name, lookup, proposal, logical);
         scope.completed_index = 11;
-        const ack = try permission.signRaftValidation(lookup, audited, 9, scope, root);
+        var ack = try permission.signRaftValidation(lookup, audited, 9, scope, root);
+        try ack.countersign(scratch, &pq);
         const execution = @import("../../api/relational_index/owner_execution.zig");
         const control_request: execution.Request = .{ .table_id = head.table_id, .group_id = owner.owner.group_id, .id = head.plan_id, .operation = .validate };
         const response: execution.ControlResponse = .{ .raft_validation = .{ .root_generation = proof.root_generation, .state = .{ .audit = audited }, .signed_ack = ack } };
@@ -7868,7 +7893,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const installed: local.storage_db_relational_index_validation.Installed = .{ .command = install_command, .position = .{ .raft = .{ .term = 2, .index = 12 } } };
         try std.testing.expectError(error.IndexOwnerReceiptChanged, installing.signRaftInstallation(install_request, installed, audit, 9, scope, root));
         scope.completed_index = 12;
-        const installed_ack = try installing.signRaftInstallation(install_request, installed, audit, 9, scope, root);
+        var installed_ack = try installing.signRaftInstallation(install_request, installed, audit, 9, scope, root);
+        try installed_ack.countersign(scratch, &pq);
         try installed_ack.validate();
         var bare_installed = installed_ack;
         bare_installed.installation = null;
@@ -7896,7 +7922,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             fresh_audit.audit.checkpoint_digest[0] ^= 1;
             const retained_seal = if (case.ack.validation != null) audited.seal else null;
             const retained_install = if (case.ack.installation != null) installed else null;
-            const fresh = try grant.signPhysical(case.head.revision, fresh_audit, retained_seal, retained_install, fresh_audit.audit.physical_root_incarnation, fresh_scope, root);
+            var fresh = try grant.signPhysical(case.head.revision, fresh_audit, retained_seal, retained_install, fresh_audit.audit.physical_root_incarnation, fresh_scope, root);
+            try fresh.countersign(scratch, &pq);
             try std.testing.expectEqualDeep(case.ack.signed.receipt, fresh.signed.receipt);
             try std.testing.expectEqual(new_view.root_generation, fresh.signed.proof.root_generation);
             try std.testing.expect(!std.mem.eql(u8, &try fresh.signed.commitment(), &try case.ack.signed.commitment()));
@@ -7938,7 +7965,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.GenerationRetirementPending, releasing.signRaftRelease(release_request, pending_release, scope, root));
         try std.testing.expectError(error.IndexOwnerReceiptChanged, releasing.signRaftRelease(release_request, release_progress, scope, root));
         scope.completed_index = 13;
-        const released_ack = try releasing.signRaftRelease(release_request, release_progress, scope, root);
+        var released_ack = try releasing.signRaftRelease(release_request, release_progress, scope, root);
+        try released_ack.countersign(scratch, &pq);
         const release_control: execution.Request = .{ .table_id = head.table_id, .group_id = owner.owner.group_id, .id = head.plan_id, .operation = .release };
         const lifecycle_release: execution.ControlResponse = .{ .raft_lifecycle = .{ .root_generation = proof.root_generation, .input = .{ .release = release_intent }, .progress = .{ .release = release_progress }, .signed_ack = released_ack } };
         try std.testing.expectEqualDeep(released_ack, (try lifecycle_release.releaseAck(release_control)).?);
@@ -7947,11 +7975,11 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.GenerationRetirementPending, premature_release.releaseAck(release_control));
         const snapshot = try store.buildMetadataSnapshotTxn(store.alloc, &txn, group, null);
         defer store.alloc.free(snapshot);
-        try testRaftValidationRootRecovery(store.alloc, group, snapshot, lookup, audited, scope, root);
-        try testRaftCancellationRootRecovery(store.alloc, group, snapshot, lookup, audit, scope, root);
+        try testRaftValidationRootRecovery(store.alloc, scratch, pq, group, snapshot, lookup, audited, scope, root);
+        try testRaftCancellationRootRecovery(store.alloc, scratch, pq, group, snapshot, lookup, audit, scope, root);
     }
 
-    fn testRaftCancellationRootRecovery(alloc: std.mem.Allocator, group: u64, snapshot: []const u8, lookup: index_publication.OwnerRequest, audit: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome, scope: index_publication.RaftLocalScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+    fn testRaftCancellationRootRecovery(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, group: u64, snapshot: []const u8, lookup: index_publication.OwnerRequest, audit: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome, scope: index_publication.RaftLocalScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
         const local = @import("antfly_local_sources");
         const execution = @import("../../api/relational_index/owner_execution.zig");
         var tmp = std.testing.tmpDir(.{});
@@ -7988,18 +8016,21 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expectError(error.GenerationPublicationChanged, store.relationalIndexOwnerDecisionJson(alloc, group, ordinary));
             const admission = try permission.value.raftCancellationIntent();
             const record: local.storage_db_relational_index_owner_job.Canceled = .{ .binding = audit.binding, .intent_position = .{ .raft = .{ .term = 2, .index = 12 } }, .position = .{ .raft = .{ .term = 2, .index = 14 } }, .cleanup = .{ .intent = admission, .position = .{ .raft = .{ .term = 2, .index = 13 } }, .claim_allocation = permission.value.dispatch.?.native_claim_allocation } };
-            const ack = try permission.value.signRaftCancellation(request, record, actual, root);
+            var ack = try permission.value.signRaftCancellation(request, record, actual, root);
+            try ack.countersign(scratch, &pq);
             try std.testing.expectEqualDeep(try index_publication.cancellationPredecessorCommitment(before.value.owner), ack.cancellation.?.predecessor_commitment);
             const valid_bytes = try std.json.Stringify.valueAlloc(alloc, ack, .{});
             defer alloc.free(valid_bytes);
             try store.validateRelationalIndexOwnerAck(group, valid_bytes);
             var missing = ack;
             missing.cancellation.?.predecessor_commitment = null;
+            try resignOwnerAck(scratch, &missing, root, &pq);
             const missing_bytes = try std.json.Stringify.valueAlloc(alloc, missing, .{});
             defer alloc.free(missing_bytes);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, missing_bytes));
             var forged = ack;
             forged.cancellation.?.predecessor_commitment.?[0] ^= 1;
+            try resignOwnerAck(scratch, &forged, root, &pq);
             const forged_bytes = try std.json.Stringify.valueAlloc(alloc, forged, .{});
             defer alloc.free(forged_bytes);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, forged_bytes));
@@ -8020,6 +8051,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             try std.testing.expectError(error.PrivateIndexRootRecoveryRequired, recovery.value.raftExecutionIdentity(request));
             const state: local.storage_db_relational_index_owner_job.RaftCancellationState = .{ .source = .{ .kind = .raft, .namespace = local.storage_db_online_source_contract.namespaceBytes(audit.binding.fence.namespace) }, .applied = .{ .raft = .{ .term = 2, .index = 14 } }, .intent = .{ .intent = admission, .position = record.intent_position }, .binding = record.binding, .admitted = .{ .raft = .{ .term = 2, .index = 4 } }, .fenced = .{ .raft = .{ .term = 2, .index = 5 } }, .reserved = .{ .raft = .{ .term = 2, .index = 6 } }, .cleanup = record.cleanup.position, .claim_allocation = record.cleanup.claim_allocation, .artifacts_retired = true, .claims_retired = true, .completed = record };
             expected = try grant.signCanceled(recovery.value.head.revision, state, actual, root);
+            try expected.countersign(scratch, &pq);
             try std.testing.expectEqualDeep(ack.signed.receipt, expected.signed.receipt);
             try std.testing.expectEqualDeep(ack.cancellation, expected.cancellation);
             var incomplete = state;
@@ -8055,9 +8087,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectEqual(index_progress.Phase.cancel_releasing, status.value.head.phase);
         var forged = expected;
         forged.cancellation.?.predecessor_commitment.?[0] ^= 1;
+        try resignOwnerAck(scratch, &forged, root, &pq);
         try std.testing.expect(!try status.value.isAcknowledged(forged));
         {
-            const proof = try index_publication.StoredProof.encode(forged.signed, null, null, forged.cancellation, null);
+            const proof = try forged.storedProof();
             var txn = try reopened.store.beginWriteTxn();
             defer txn.abort();
             var key_buf: [192]u8 = undefined;
@@ -8092,7 +8125,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try txn.commit();
     }
 
-    fn testRaftValidationRootRecovery(alloc: std.mem.Allocator, group: u64, snapshot: []const u8, lookup: index_publication.OwnerRequest, audited: @import("antfly_local_sources").storage_db_relational_index_raft_contract.AuditProgress, scope: index_publication.RaftLocalScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+    fn testRaftValidationRootRecovery(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, group: u64, snapshot: []const u8, lookup: index_publication.OwnerRequest, audited: @import("antfly_local_sources").storage_db_relational_index_raft_contract.AuditProgress, scope: index_publication.RaftLocalScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         for ([_]bool{ false, true }) |after_decision| {
@@ -8137,6 +8170,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 physical.audit.physical_root_incarnation += 1;
                 physical.audit.checkpoint_digest[0] ^= 1;
                 expected = try grant.signPhysical(decision.value.head.revision, physical, audited.seal, null, physical.audit.physical_root_incarnation, current, root);
+                try expected.countersign(scratch, &pq);
                 const encoded = try std.json.Stringify.valueAlloc(alloc, expected, .{});
                 defer alloc.free(encoded);
                 try clone.validateRelationalIndexOwnerAck(group, encoded);
@@ -8150,7 +8184,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectEqual(decision.value.head.revision + 1, status.value.head.revision);
                 try std.testing.expectEqual(decision.value.head.phase, status.value.head.phase);
                 try std.testing.expectEqualDeep(decision.value.head.counts, status.value.head.counts);
-                if (after_decision) expected = try testRaftTerminalRootRecovery(alloc, &clone, group, lookup, physical, current, root);
+                if (after_decision) expected = try testRaftTerminalRootRecovery(alloc, scratch, pq, &clone, group, lookup, physical, current, root);
             }
             var reopened = try ApplyStore.init(alloc, .{ .root_dir = path });
             defer reopened.deinit();
@@ -8163,7 +8197,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
-    fn testRaftTerminalRootRecovery(alloc: std.mem.Allocator, store: *ApplyStore, group: u64, lookup: index_publication.OwnerRequest, audit: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome, scope: index_publication.RaftLocalScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !index_publication.Ack {
+    fn testRaftTerminalRootRecovery(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, store: *ApplyStore, group: u64, lookup: index_publication.OwnerRequest, audit: @import("antfly_local_sources").storage_db_relational_index_owner_control.AuditOutcome, scope: index_publication.RaftLocalScope, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !index_publication.Ack {
         const local = @import("antfly_local_sources");
         var request = lookup;
         request.operation = .install;
@@ -8175,7 +8209,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const installed: local.storage_db_relational_index_validation.Installed = .{ .command = .{ .validation = install.validation, .metadata_decision = install.decision_digest, .schema_digest = @splat(3), .activation_digest = @splat(4) }, .position = .{ .raft = .{ .term = 2, .index = 12 } } };
         var actual = scope;
         actual.completed_index = 13;
-        const installed_ack = try permission.value.signRaftInstallation(request, installed, audit, audit.audit.physical_root_incarnation, actual, root);
+        var installed_ack = try permission.value.signRaftInstallation(request, installed, audit, audit.audit.physical_root_incarnation, actual, root);
+        try installed_ack.countersign(scratch, &pq);
         // Synthetic physical facts qualify metadata, not storage execution.
         // Report the same completed prefix before attempting acceptance.
         try setIndexTestRaftObservation(alloc, store, group, actual, false);
@@ -8195,7 +8230,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const terminal = try grant.terminalIntent();
         const record: index_publication.TerminalRecord = .{ .release = .{ .intent = terminal.release, .position = .{ .raft = .{ .term = 2, .index = 13 } } } };
         try std.testing.expectError(error.GenerationRetirementPending, grant.signTerminal(recovery.value.head.revision, record, false, actual, root));
-        const ack = try grant.signTerminal(recovery.value.head.revision, record, true, actual, root);
+        var ack = try grant.signTerminal(recovery.value.head.revision, record, true, actual, root);
+        try ack.countersign(scratch, &pq);
         const execution = @import("../../api/relational_index/owner_execution.zig");
         const control_request: execution.Request = .{ .table_id = request.table_id, .group_id = request.group_id, .id = request.id, .operation = .release };
         var response: execution.ControlResponse = .{ .raft_recovery = .{ .root_generation = actual.root_generation, .accepted = installed_ack.signed, .terminal = record, .terminal_retired = true, .signed_ack = ack } };
@@ -8209,6 +8245,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expectError(error.IndexOwnerReceiptChanged, grant.signTerminal(recovery.value.head.revision, changed, true, actual, root));
         var missing = ack;
         missing.terminal = null;
+        try resignOwnerAck(scratch, &missing, root, &pq);
         const missing_bytes = try std.json.Stringify.valueAlloc(alloc, missing, .{});
         defer alloc.free(missing_bytes);
         try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, missing_bytes));
@@ -8224,12 +8261,13 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expect(try status.value.isAcknowledged(ack));
         var corrupt = ack;
         corrupt.terminal.?.record_digest[0] ^= 1;
+        try resignOwnerAck(scratch, &corrupt, root, &pq);
         try std.testing.expect(!try status.value.isAcknowledged(corrupt));
         {
             // The logical signature/owner commitment is unchanged. Recovery
             // must independently join the fixed witness to the exact accepted
             // predecessor and decision, not trust its outer framing.
-            const proof = try index_publication.StoredProof.encode(corrupt.signed, null, null, null, corrupt.terminal);
+            const proof = try corrupt.storedProof();
             var txn = try store.store.beginWriteTxn();
             defer txn.abort();
             var key_buf: [192]u8 = undefined;
@@ -8636,7 +8674,21 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             incomplete.completion_revision = 0;
             try std.testing.expectError(error.GenerationPublicationChanged, index_delivery.targetExpectation(alloc, &txn, group, incomplete, owner, request.consumed.metadata_incarnation));
         }
-        const accepted = try testNativeValidationAck(alloc, &reopened, group, validation_witness.?, signing_root);
+        // Continue with a live enrolled signer once the retained source has
+        // completed. Its historical delivery records remain unchanged.
+        var ack_arena = std.heap.ArenaAllocator.init(alloc);
+        defer ack_arena.deinit();
+        const scratch = ack_arena.allocator();
+        const identity = validation_witness.?.signed.proof.identity;
+        const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+        const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = signing_root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+        const http = @import("../../api/store_root_enrollment_http.zig");
+        const upgrade = try std.json.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, signing_root, pq), .{});
+        var activation = (try reopened.topologyActivation(group)).?;
+        activation.version = ProofPolicy.index_publication.version();
+        try reopened.applyStandaloneCommand(group, .{ .activate_topology_protocol = try std.json.Stringify.valueAlloc(scratch, activation, .{}) });
+        try reopened.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try upgrade.toDomain(), .{}) });
+        const accepted = try testNativeValidationAck(alloc, scratch, pq, &reopened, group, validation_witness.?, signing_root);
         reopened_active = false;
         reopened.deinit();
         reopened = try ApplyStore.init(alloc, .{ .root_dir = path });
@@ -8647,10 +8699,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var recovered = try std.json.parseFromSlice(index_publication.AckStatus, alloc, accepted_status, .{});
         defer recovered.deinit();
         try std.testing.expect(try recovered.value.isAcknowledged(accepted));
-        try testNativePublicationDecision(alloc, &reopened, group, recovered.value.head, signing_root);
+        try testNativePublicationDecision(alloc, scratch, pq, &reopened, group, recovered.value.head, signing_root);
     }
 
-    fn testNativeCancellationDecision(alloc: std.mem.Allocator, source: *ApplyStore, group: u64, head: index_progress.Head, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+    fn testNativeCancellationDecision(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, source: *ApplyStore, group: u64, head: index_progress.Head, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
         const snapshot = try source.snapshotBuilder().buildSnapshot(alloc, group);
         defer alloc.free(snapshot);
         var tmp = std.testing.tmpDir(.{});
@@ -8782,7 +8834,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             const lock = (try @import("../table_lifecycle_lock.zig").read(&read, group, head.table_id)).?;
             try std.testing.expectEqualDeep(head.plan_id, lock.id);
         }
-        try testNativeCancellationWitness(alloc, &clone, group, status.value.head, root);
+        try testNativeCancellationWitness(alloc, scratch, pq, &clone, group, status.value.head, root);
         try clone.store.put(ApplyStore.metadata_hot_standby.outbox_key, "pending-cancel-decision");
         defer clone.store.delete(ApplyStore.metadata_hot_standby.outbox_key) catch unreachable;
         try std.testing.expectError(error.MetadataReplicationPending, clone.validateRelationalIndexCancellation(group, request));
@@ -8793,7 +8845,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try std.testing.expect(!try pending_status.value.isCanceled(request));
     }
 
-    fn testNativeCancellationWitness(alloc: std.mem.Allocator, store: *ApplyStore, group: u64, head: index_progress.Head, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+    fn testNativeCancellationWitness(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, store: *ApplyStore, group: u64, head: index_progress.Head, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
         const local = @import("antfly_local_sources");
         var buf: [192]u8 = undefined;
         const accepted = blk: {
@@ -8821,11 +8873,14 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         // abort/outbox/reopen and signing use the native owner fixtures.
         const record: local.storage_db_relational_index_owner_job.Canceled = .{ .binding = binding, .intent_position = .{ .native = intent_position }, .position = .{ .native = position }, .cleanup = .{ .intent = local.storage_db_relational_index_owner_control.Admission.fromBinding(binding), .position = .{ .native = cleanup_position }, .claim_allocation = allocation.allocation } };
         const receipt = try record.receipt();
-        const ack: index_publication.Ack = .{ .table_id = head.table_id, .expected_revision = head.revision, .signed = .{ .receipt = receipt, .proof = try accepted.signed.proof.sign(root, try receipt.digest()) }, .cancellation = .{ .record = record } };
+        var ack: index_publication.Ack = .{ .table_id = head.table_id, .expected_revision = head.revision, .signed = .{ .receipt = receipt, .proof = try accepted.signed.proof.sign(root, try receipt.digest()) }, .cancellation = .{ .record = record } };
+        try ack.countersign(scratch, &pq);
         try ack.validate();
         const proof = try ack.storedProof();
         try std.testing.expectEqualDeep(ack.cancellation, (try index_publication.StoredProof.decode(alloc, proof.slice())).cancellation);
-        const bare = try ack.signed.encode();
+        var stripped = ack.signed;
+        stripped.mldsa87 = null;
+        const bare = try stripped.encode();
         try std.testing.expectError(error.InvalidCatalogRecord, index_publication.StoredProof.decode(alloc, &bare));
         var old_format = proof;
         old_format.bytes[4] = 2;
@@ -8858,7 +8913,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var forged = ack;
             @field(forged.cancellation.?.record.binding, field)[0] ^= 1;
             forged.signed.receipt = try forged.cancellation.?.record.receipt();
-            forged.signed.proof = try forged.signed.proof.sign(root, try forged.signed.receipt.digest());
+            try resignOwnerAck(scratch, &forged, root, &pq);
             try forged.validate();
             const rejected = try std.json.Stringify.valueAlloc(alloc, forged, .{});
             defer alloc.free(rejected);
@@ -8953,9 +9008,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var forged = ack;
             forged.cancellation.?.record.cleanup.claim_allocation += 1;
             forged.signed.receipt = try forged.cancellation.?.record.receipt();
-            forged.signed.proof = try forged.signed.proof.sign(root, try forged.signed.receipt.digest());
+            try resignOwnerAck(scratch, &forged, root, &pq);
             try forged.validate();
-            const forged_proof = try index_publication.StoredProof.encode(forged.signed, null, null, forged.cancellation, null);
+            const forged_proof = try forged.storedProof();
             const original = blk: {
                 var txn = try store.store.beginWriteTxn();
                 errdefer txn.abort();
@@ -9007,8 +9062,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try txn.commit();
     }
 
-    fn testNativePublicationDecision(alloc: std.mem.Allocator, source: *ApplyStore, group: u64, head: index_progress.Head, signing_root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
-        try testNativeCancellationDecision(alloc, source, group, head, signing_root);
+    fn testNativePublicationDecision(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, source: *ApplyStore, group: u64, head: index_progress.Head, signing_root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+        try testNativeCancellationDecision(alloc, scratch, pq, source, group, head, signing_root);
         const snapshot = try source.snapshotBuilder().buildSnapshot(alloc, group);
         defer alloc.free(snapshot);
         var tmp = std.testing.tmpDir(.{});
@@ -9048,7 +9103,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var activation_key_buf: [192]u8 = undefined;
         try clone.store.put(try ApplyStore.topologyActivationKeyForGroup(&activation_key_buf, group), lowered_floor);
         try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, clone.validateRelationalIndexPublicationDecision(group, decision));
-        activation.version = topology_protocol.index_publication_decision_version;
+        activation.version = ProofPolicy.index_publication.version();
         const floor = try std.json.Stringify.valueAlloc(alloc, activation, .{});
         defer alloc.free(floor);
         try clone.applyStandaloneCommand(group, .{ .activate_topology_protocol = floor });
@@ -9212,7 +9267,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             changed = permission.value;
             changed.head.revision += 1;
             try changed.requireRequest(lookup); // ACK revisions do not change the immutable decision identity.
-            try testNativeInstallationAck(alloc, &clone, group, lookup, signing_root);
+            try testNativeInstallationAck(alloc, scratch, pq, &clone, group, lookup, signing_root);
         }
         {
             var txn = try clone.store.beginWriteTxn();
@@ -9242,7 +9297,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         const downgrade = try std.json.Stringify.valueAlloc(alloc, activation, .{});
         defer alloc.free(downgrade);
         try clone.applyStandaloneCommand(group, .{ .activate_topology_protocol = downgrade });
-        try std.testing.expectEqual(topology_protocol.index_publication_decision_version, (try clone.topologyActivation(group)).?.version);
+        try std.testing.expectEqual(ProofPolicy.index_publication.version(), (try clone.topologyActivation(group)).?.version);
         {
             var txn = try clone.store.beginWriteTxn();
             defer txn.abort();
@@ -9253,7 +9308,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
-    fn testNativeInstallationAck(alloc: std.mem.Allocator, source: *ApplyStore, group: u64, lookup: index_publication.OwnerRequest, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
+    fn testNativeInstallationAck(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, source: *ApplyStore, group: u64, lookup: index_publication.OwnerRequest, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !void {
         const snapshot = try source.snapshotBuilder().buildSnapshot(alloc, group);
         defer alloc.free(snapshot);
         var tmp = std.testing.tmpDir(.{});
@@ -9281,7 +9336,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var position = grant.validation.position.native;
         position.sequence += 1;
         const receipt = try command.receipt(position);
-        const ack: index_publication.Ack = .{ .table_id = lookup.table_id, .expected_revision = permission.value.head.revision, .signed = .{ .receipt = receipt, .proof = try physical.signed.proof.sign(root, try receipt.digest()) }, .installation = .{ .outcome = physical.outcome, .command = command, .signed = physical.signed } };
+        var ack: index_publication.Ack = .{ .table_id = lookup.table_id, .expected_revision = permission.value.head.revision, .signed = .{ .receipt = receipt, .proof = try physical.signed.proof.sign(root, try receipt.digest()) }, .installation = .{ .outcome = physical.outcome, .command = command, .signed = physical.signed } };
+        try ack.countersign(scratch, &pq);
         try ack.validate();
         const bytes = try std.json.Stringify.valueAlloc(alloc, ack, .{});
         defer alloc.free(bytes);
@@ -9311,7 +9367,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var forged = ack;
             forged.installation.?.command.metadata_decision[0] ^= 1;
             forged.signed.receipt = try forged.installation.?.command.receipt(position);
-            forged.signed.proof = try forged.signed.proof.sign(root, try forged.signed.receipt.digest());
+            try resignOwnerAck(scratch, &forged, root, &pq);
             try forged.validate();
             const rejected = try std.json.Stringify.valueAlloc(alloc, forged, .{});
             defer alloc.free(rejected);
@@ -9394,7 +9450,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 defer store.store.put(activation_key, original_json) catch unreachable;
                 try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.relationalIndexOwnerDecisionJson(alloc, group, release_request));
             }
-            activation.version = topology_protocol.index_publication_release_version;
+            activation.version = ProofPolicy.index_publication.version();
             const activation_json = try std.json.Stringify.valueAlloc(alloc, activation, .{});
             defer alloc.free(activation_json);
             try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation_json });
@@ -9462,7 +9518,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             var release_position = position;
             release_position.sequence += 1;
             const release_receipt = try release_intent.receipt(release_position);
-            const release_ack: index_publication.Ack = .{ .table_id = lookup.table_id, .expected_revision = permission_release.value.head.revision, .signed = .{ .receipt = release_receipt, .proof = try ack.signed.proof.sign(root, try release_receipt.digest()) } };
+            var release_ack: index_publication.Ack = .{ .table_id = lookup.table_id, .expected_revision = permission_release.value.head.revision, .signed = .{ .receipt = release_receipt, .proof = try ack.signed.proof.sign(root, try release_receipt.digest()) } };
+            try release_ack.countersign(scratch, &pq);
             const release_bytes = try std.json.Stringify.valueAlloc(alloc, release_ack, .{});
             defer alloc.free(release_bytes);
             try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, release_bytes));
@@ -9489,7 +9546,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             forged_intent.metadata_decision[0] ^= 1;
             var forged = release_ack;
             forged.signed.receipt = try forged_intent.receipt(release_position);
-            forged.signed.proof = try forged.signed.proof.sign(root, try forged.signed.receipt.digest());
+            try resignOwnerAck(scratch, &forged, root, &pq);
             try forged.validate();
             const rejected = try std.json.Stringify.valueAlloc(alloc, forged, .{});
             defer alloc.free(rejected);
@@ -9536,7 +9593,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 changed_owner.receipts[@backingInt(index_progress.Action.released)] = try forged.signed.receipt.digest();
                 changed_owner.attestations[@backingInt(index_progress.Action.released)] = try forged.signed.commitment();
                 try txn.put(try index_publication.ownerKey(&buf, group, lookup.table_id, ordinal), &try changed_owner.encode());
-                const changed_proof = try index_publication.StoredProof.encode(forged.signed, null, null, null, null);
+                const changed_proof = try forged.storedProof();
                 try txn.put(try index_publication.proofKey(&buf, group, lookup.table_id, ordinal, .released), changed_proof.slice());
                 try std.testing.expectError(error.InvalidCatalogRecord, index_publication.verifyJob(alloc, &txn, group, lookup.table_id));
             }
@@ -9553,7 +9610,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
-    fn testNativeValidationAck(alloc: std.mem.Allocator, store: *ApplyStore, group: u64, witness: index_publication.ValidationWitness, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !index_publication.Ack {
+    fn testNativeValidationAck(alloc: std.mem.Allocator, scratch: std.mem.Allocator, pq: StoreRootSigning.PqIdentity, store: *ApplyStore, group: u64, witness: index_publication.ValidationWitness, root: @import("antfly_local_sources").storage_db_root_signing_identity.State) !index_publication.Ack {
         const table = witness.outcome.binding.fence.namespace.table_id;
         const ordinal = witness.outcome.binding.ordinal;
         var buf: [192]u8 = undefined;
@@ -9565,7 +9622,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         var position = witness.outcome.audit.canonical_position.?;
         position.native.sequence += 1;
         const receipt = try (try witness.outcome.logicalCommand()).receiptAt(position);
-        const ack: index_publication.Ack = .{ .table_id = table, .expected_revision = revision, .signed = .{ .receipt = receipt, .proof = try witness.signed.proof.sign(root, try receipt.digest()) }, .validation = witness };
+        var ack: index_publication.Ack = .{ .table_id = table, .expected_revision = revision, .signed = .{ .receipt = receipt, .proof = try witness.signed.proof.sign(root, try receipt.digest()) }, .validation = witness };
+        try ack.countersign(scratch, &pq);
         const bytes = try std.json.Stringify.valueAlloc(alloc, ack, .{});
         defer alloc.free(bytes);
         var bare = ack;
@@ -9620,7 +9678,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             forged.validation.?.signed.outcome_digest = try changed.readyDigest();
             forged.validation.?.signed.proof = try forged.validation.?.signed.proof.sign(root, forged.validation.?.signed.outcome_digest);
             forged.signed.receipt = try (try changed.logicalCommand()).receiptAt(position);
-            forged.signed.proof = try forged.signed.proof.sign(root, try forged.signed.receipt.digest());
+            try resignOwnerAck(scratch, &forged, root, &pq);
             try forged.validate();
             const forged_bytes = try std.json.Stringify.valueAlloc(alloc, forged, .{});
             defer alloc.free(forged_bytes);
@@ -9675,6 +9733,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         swapped.validation.?.outcome.audit.physical_root_incarnation += 1;
         swapped.validation.?.signed.outcome_digest = try swapped.validation.?.outcome.readyDigest();
         swapped.validation.?.signed.proof = try swapped.validation.?.signed.proof.sign(root, swapped.validation.?.signed.outcome_digest);
+        try resignOwnerAck(scratch, &swapped, root, &pq);
         try swapped.validate();
         const swapped_bytes = try std.json.Stringify.valueAlloc(alloc, swapped, .{});
         defer alloc.free(swapped_bytes);
@@ -9686,7 +9745,9 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer txn.abort();
             const key = try index_publication.proofKey(&buf, group, table, ordinal, .validated);
             if (bare_proof) {
-                try txn.put(key, &try ack.signed.encode());
+                var stripped = ack.signed;
+                stripped.mldsa87 = null;
+                try txn.put(key, &try stripped.encode());
             } else {
                 const corrupt = try alloc.dupe(u8, try txn.get(key));
                 defer alloc.free(corrupt);
@@ -9850,6 +9911,13 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         }
     }
 
+    fn resignOwnerAck(a: std.mem.Allocator, ack: *index_publication.Ack, root: StoreRootSigning.State, pq: *const StoreRootSigning.PqIdentity) !void {
+        ack.owner_mldsa87 = null;
+        ack.signed.mldsa87 = null;
+        ack.signed.proof = try ack.signed.proof.sign(root, try ack.signed.receipt.digest());
+        try ack.countersign(a, pq);
+    }
+
     fn runOwnerAcks(comptime Driver: type, claims: *[2]?ClaimScenario) !void {
         const a = std.testing.allocator;
         const group = group_ids.main_metadata_group_id;
@@ -9869,7 +9937,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
             defer a.free(path);
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            var plan = try index_publication.testing.plan(arena.allocator());
+            const scratch = arena.allocator();
+            const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(14))).public_key.toBytes();
+            const pq: StoreRootSigning.PqIdentity = .{ .seed = @splat(14), .root_incarnation = root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+            var plan = try index_publication.testing.plan(scratch);
             var owners = [_]index_publication.Owner{plan.owners[0]};
             plan.after.schema_reader_requirements = try @import("antfly_local_sources").schema_mod.readerRequirementsForDefinitions(a, plan.after.schema_json, plan.after.read_schema_json);
             owners[0].receipt_authority = authority;
@@ -9972,10 +10043,10 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     .evidence_digest = @splat(8),
                 };
                 ack = .{ .table_id = plan.before.table_id, .expected_revision = 1, .signed = .{ .receipt = receipt, .proof = try (index_publication.RootProof{ .identity = identity, .reporter_incarnation = 4, .authority = if (authority == .native) .{ .native = try native_binding.digest() } else .{ .raft = 5 }, .root_generation = 6, .signature = undefined }).sign(root, try receipt.digest()) } };
-                const bytes = try std.json.Stringify.valueAlloc(a, ack, .{});
-                defer a.free(bytes);
-                try std.testing.expect(bytes.len <= index_publication.max_ack_bytes);
-                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, bytes));
+                const classical = try std.json.Stringify.valueAlloc(a, ack, .{});
+                defer a.free(classical);
+                try std.testing.expect(classical.len <= index_publication.max_ack_bytes);
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, classical));
                 const enrollment_request = try store_root_enrollment.Request.sign(identity, seed);
                 const enrollment = try std.json.Stringify.valueAlloc(a, enrollment_request, .{});
                 defer a.free(enrollment);
@@ -9987,10 +10058,22 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 const after_enrollment = try store.standaloneRevisionState();
                 try std.testing.expectEqual(before_enrollment.revision + 1, after_enrollment.revision);
                 try std.testing.expectEqual(before_enrollment.projection_revision, after_enrollment.projection_revision);
-                try store.validateRelationalIndexOwnerAck(group, bytes);
-                try testSchemaValidationProof(&store, group, prepared.owners[0].owner, current, root, ack.signed.proof);
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, classical));
+                const http = @import("../../api/store_root_enrollment_http.zig");
+                const upgrade = try std.json.parseFromSliceLeaky(http.Request, scratch, try http.encodePqEnrollmentAlloc(scratch, identity, root, pq), .{});
+                const pq_request = try upgrade.toDomain();
+                try testSchemaValidationProof(&store, group, prepared.owners[0].owner, current, root, ack.signed.proof, pq, pq_request);
                 scenario.* = try ClaimScenario.capture(a, &store, group, prepared.head, prepared.owners[0], current, root, ack.signed.proof);
-                try testIndexAckActivation(&store, group, root, &ack, bytes);
+                try testIndexAckActivation(&store, group, pq, pq_request, &ack, classical);
+                const activated = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{ .version = ProofPolicy.index_publication.version(), .incarnation = incarnation, .member_count = 3, .membership_fingerprint = @splat(7) }, .{});
+                try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activated });
+                try std.testing.expectError(error.IndexOwnerReceiptChanged, store.validateRelationalIndexOwnerAck(group, classical));
+                try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, pq_request, .{}) });
+                const after_upgrade = try store.standaloneRevisionState();
+                try ack.countersign(scratch, &pq);
+                const bytes = try std.json.Stringify.valueAlloc(scratch, ack, .{});
+                try std.testing.expect(bytes.len <= index_publication.max_ack_bytes);
+                try store.validateRelationalIndexOwnerAck(group, bytes);
                 {
                     const reply = try store.relationalIndexOwnerDecisionJson(a, group, owner_request);
                     defer a.free(reply);
@@ -10025,7 +10108,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 if (authority == .native) {
                     var foreign_binding_ack = ack;
                     foreign_binding_ack.signed.proof.authority.native[0] ^= 1;
-                    foreign_binding_ack.signed.proof = try foreign_binding_ack.signed.proof.sign(root, try receipt.digest());
+                    try resignOwnerAck(scratch, &foreign_binding_ack, root, &pq);
                     const foreign_bytes = try std.json.Stringify.valueAlloc(a, foreign_binding_ack, .{});
                     defer a.free(foreign_bytes);
                     // Even a genuinely signed receipt cannot choose a
@@ -10202,7 +10285,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                             try std.testing.expectError(error.IndexOwnerReceiptChanged, permission.signRaftCancellation(request_, ahead, scope, root));
                         }
                     }
-                    cleanup.signed.proof = try cleanup.signed.proof.sign(root, try cleanup.signed.receipt.digest());
+                    try resignOwnerAck(scratch, &cleanup, root, &pq);
                     var bare_cleanup = cleanup;
                     bare_cleanup.cancellation = null;
                     try std.testing.expectError(error.InvalidIndexOwnerReceipt, bare_cleanup.validate());
@@ -10244,12 +10327,12 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         }
                         var forged = cleanup;
                         forged.signed.receipt.evidence_digest[0] ^= 1;
-                        forged.signed.proof = try forged.signed.proof.sign(root, try forged.signed.receipt.digest());
+                        try resignOwnerAck(scratch, &forged, root, &pq);
                         const forged_bytes = try std.json.Stringify.valueAlloc(a, forged, .{});
                         defer a.free(forged_bytes);
                         try std.testing.expectError(error.IndexOwnerReceiptChanged, store.prepareRelationalIndexOwnerAckTxn(&txn, group, forged_bytes));
                     }
-                    cleanup.signed.proof = try cleanup.signed.proof.sign(root, try cleanup.signed.receipt.digest());
+                    try resignOwnerAck(scratch, &cleanup, root, &pq);
                     const release_bytes = try std.json.Stringify.valueAlloc(a, cleanup, .{});
                     defer a.free(release_bytes);
                     const terminal = try store.prepareRelationalIndexOwnerAckTxn(&txn, group, release_bytes);
@@ -10316,14 +10399,14 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     try std.testing.expectEqualDeep(plan.table_guard.owner, (try live.getClaim(.{ .namespace_id = plan.namespace_id, .name = plan.before.name })).?);
                     try verifyRelationCheckpointTxn(a, &txn);
                     if (authority == .native) {
-                        var forged = cleanup.signed;
-                        forged.receipt.evidence_digest[0] ^= 1;
-                        forged.proof = try forged.proof.sign(root, try forged.receipt.digest());
+                        var forged = cleanup;
+                        forged.signed.receipt.evidence_digest[0] ^= 1;
+                        try resignOwnerAck(scratch, &forged, root, &pq);
                         var owner = try index_progress.OwnerState.decode(try txn.get(try index_publication.ownerKey(&buf, group, ack.table_id, 0)));
-                        owner.receipts[@backingInt(index_progress.Action.cancel_released)] = try forged.receipt.digest();
-                        owner.attestations[@backingInt(index_progress.Action.cancel_released)] = try forged.commitment();
+                        owner.receipts[@backingInt(index_progress.Action.cancel_released)] = try forged.signed.receipt.digest();
+                        owner.attestations[@backingInt(index_progress.Action.cancel_released)] = try forged.signed.commitment();
                         try txn.put(try index_publication.ownerKey(&buf, group, ack.table_id, 0), &try owner.encode());
-                        try txn.put(try index_publication.proofKey(&buf, group, ack.table_id, 0, .cancel_released), &try forged.encode());
+                        try txn.put(try index_publication.proofKey(&buf, group, ack.table_id, 0, .cancel_released), (try forged.storedProof()).slice());
                         // Consistent signatures and owner hashes cannot waive
                         // the accepted all-owner cleanup/release decision.
                         try std.testing.expectError(error.InvalidCatalogRecord, index_publication.verifyOwned(a, &txn, group, ack.table_id));
@@ -10384,8 +10467,8 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 try std.testing.expectEqualSlices(u8, bytes, decoded.ack_relational_index_publication);
                 try Driver.apply(&store, ack, decoded);
                 const after_ack = try store.standaloneRevisionState();
-                try std.testing.expectEqual(after_enrollment.revision + 1, after_ack.revision);
-                try std.testing.expectEqual(after_enrollment.projection_revision, after_ack.projection_revision);
+                try std.testing.expectEqual(after_upgrade.revision + 1, after_ack.revision);
+                try std.testing.expectEqual(after_upgrade.projection_revision, after_ack.projection_revision);
                 // Original revision lost: committed replay is a no-op, not a log
                 // poison. Preflight still reports the conflict to its caller.
                 try std.testing.expectError(error.GenerationPublicationChanged, store.validateRelationalIndexOwnerAck(group, bytes));
@@ -10444,15 +10527,17 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         .missing => try txn.delete(proof_key),
                         .malformed => try txn.put(proof_key, "broken"),
                         .signature, .signed_substitution => {
-                            var changed = ack.signed;
+                            var changed = ack;
                             if (fault == .signature) {
-                                changed.proof.signature[0] ^= 1;
+                                var damaged = try changed.storedProof();
+                                damaged.bytes[damaged.len - 1] ^= 1;
+                                try txn.put(proof_key, damaged.slice());
                             } else {
-                                changed.proof.root_generation += 1;
-                                changed.proof = try changed.proof.sign(root, try changed.receipt.digest());
-                                try changed.verifySignature();
+                                changed.signed.proof.root_generation += 1;
+                                try resignOwnerAck(scratch, &changed, root, &pq);
+                                try changed.validate();
+                                try txn.put(proof_key, (try changed.storedProof()).slice());
                             }
-                            try txn.put(proof_key, &try changed.encode());
                         },
                         .commitment => {
                             var buf: [160]u8 = undefined;
@@ -10462,7 +10547,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                             try txn.put(key, &try owner.encode());
                         },
                         .orphan => {
-                            try txn.put(try index_publication.proofKey(&proof_buf, group, ack.table_id, 1, .fenced), &try ack.signed.encode());
+                            try txn.put(try index_publication.proofKey(&proof_buf, group, ack.table_id, 1, .fenced), (try ack.storedProof()).slice());
                         },
                         .unenrolled => {
                             var buf: [160]u8 = undefined;
@@ -10482,7 +10567,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                         .raft => |*position| position.index += 1,
                         .native => |*position| position.sequence += 1,
                     }
-                    reserved.signed.proof = try reserved.signed.proof.sign(root, try reserved.signed.receipt.digest());
+                    try resignOwnerAck(scratch, &reserved, root, &pq);
                     const reserve_bytes = try std.json.Stringify.valueAlloc(a, reserved, .{});
                     defer a.free(reserve_bytes);
                     try store.ackRelationalIndexPublicationTxn(&txn, group, reserve_bytes);
@@ -10494,13 +10579,13 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                     var historical = ack;
                     historical.expected_revision = 3;
                     historical.signed.proof.root_generation = try @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(root_status[0].lsm_root_generation);
-                    historical.signed.proof = try historical.signed.proof.sign(root, try historical.signed.receipt.digest());
+                    try resignOwnerAck(scratch, &historical, root, &pq);
                     const historical_bytes = try std.json.Stringify.valueAlloc(a, historical, .{});
                     defer a.free(historical_bytes);
                     try std.testing.expectError(error.GenerationPublicationChanged, store.prepareRelationalIndexOwnerAckTxn(&txn, group, historical_bytes));
                     reserved.expected_revision = 3;
                     reserved.signed.proof.root_generation = try @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(root_status[0].lsm_root_generation);
-                    reserved.signed.proof = try reserved.signed.proof.sign(root, try reserved.signed.receipt.digest());
+                    try resignOwnerAck(scratch, &reserved, root, &pq);
                     const latest_bytes = try std.json.Stringify.valueAlloc(a, reserved, .{});
                     defer a.free(latest_bytes);
                     try store.ackRelationalIndexPublicationTxn(&txn, group, latest_bytes);
@@ -10561,7 +10646,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 }
                 var refreshed = ack;
                 refreshed.signed.proof.root_generation = try @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(new_runtimes[0].lsm_root_generation);
-                refreshed.signed.proof = try refreshed.signed.proof.sign(root, try refreshed.signed.receipt.digest());
+                try resignOwnerAck(scratch, &refreshed, root, &pq);
                 {
                     const reply = try store.relationalIndexOwnerAckStatusJson(a, group, refreshed);
                     defer a.free(reply);
@@ -27889,7 +27974,7 @@ pub const ApplyStore = struct {
         const verifier = try self.managedReadVerifierTxn(&txn, group, request.identity, activation);
         try request.verifyPq(.attest_cohort, verifier);
         var response = scope;
-        if (verifier) |public| response.attestation_pq_key_id = StoreRootSigning.pqKeyId(public);
+        response.attestation_pq_key_id = StoreRootSigning.pqKeyId(verifier);
         return response;
     }
 
@@ -27935,7 +28020,7 @@ pub const ApplyStore = struct {
         if (query.after_store != null) if (row) |current| {
             if (std.mem.eql(u8, current.key, seek)) row = try cursor.next();
         };
-        const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_table_range_reservation_version);
+        _ = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, ProofPolicy.managed_file.version());
         const candidates = try a.alloc(managed_cohort.Candidate, managed_cohort.AssemblyPage.store_page_size);
         var count: usize = 0;
         var visited: usize = 0;
@@ -27962,12 +28047,12 @@ pub const ApplyStore = struct {
                 .public_key = store.replica_root_public_key,
             };
             const enrolled = (try self.storeRootEnrollmentTxn(&txn, group, identity)) orelse continue;
-            const verifier = try self.storeRootPqKeyTxn(&txn, group, enrolled);
+            const verifier = (try self.storeRootPqKeyTxn(&txn, group, enrolled)) orelse continue;
             candidates[count] = .{
                 .identity = identity,
                 .reporter = store.reporter_incarnation,
                 .api_url = try a.dupe(u8, store.api_url),
-                .verifier = if (ProofPolicy.managed_file.active(activation.version) and verifier != null) verifier.?.* else null,
+                .verifier = verifier.*,
             };
             count += 1;
         }
@@ -30430,20 +30515,16 @@ pub const ApplyStore = struct {
             const activated = try requireTopologyActivationWithAllocatorTxn(a, txn, group_id, topology_protocol.managed_cohort_file_version);
             const authority = (try self.managedRangeAuthorityTxn(a, txn, group_id, range_group)) orelse return error.StoreRootEnrollmentChanged;
             const cohort_bytes = try self.requireCohortManagedFilePlacementTxn(a, txn, group_id, authority, plan, store, activated.version >= topology_protocol.managed_file_provision_ticket_version);
-            if (command == .reserve_offer or (command == .reserve and !observe and ProofPolicy.managed_file.active(activated.version))) {
-                // Re-read the registration in the committing transaction. An
-                // offer collected before enrollment cannot reserve a new slot
-                // after the store's verifier has been pinned.
-                const pin = try self.resolveStoreRootPqPinTxn(txn, group_id, activated.incarnation, plan.identity);
-                if (command == .reserve_offer) {
-                    const enrolled = pin orelse return error.StoreRootEnrollmentChanged;
-                    try command.reserve_offer.verify(a, .{
-                        .slot = .{ .identity = plan.identity, .replica_id = plan.replica_id },
-                        .scope = try managed_cohort.Scope.fromAuthority(a, authority),
-                        .cohort_digest = managed_cohort.durableDigest(cohort_bytes),
-                        .pq_key_id = enrolled.key_id,
-                    }, &enrolled.public_key);
-                } else if (pin != null) return error.StoreRootEnrollmentChanged;
+            if (command == .reserve and !observe) return error.StoreRootEnrollmentChanged;
+            if (command == .reserve_offer) {
+                // Re-read the enrollment in the transaction that commits the slot.
+                const enrolled = (try self.resolveStoreRootPqPinTxn(txn, group_id, activated.incarnation, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
+                try command.reserve_offer.verify(a, .{
+                    .slot = .{ .identity = plan.identity, .replica_id = plan.replica_id },
+                    .scope = try managed_cohort.Scope.fromAuthority(a, authority),
+                    .cohort_digest = managed_cohort.durableDigest(cohort_bytes),
+                    .pq_key_id = enrolled.key_id,
+                }, &enrolled.public_key);
             }
             if (command == .authorize_rotation and activated.version >= topology_protocol.managed_file_live_rotation_version)
                 try requireManagedRotationSlot(a, txn, plan, cohort_bytes, command.authorize_rotation.rotation.live);
@@ -30464,7 +30545,10 @@ pub const ApplyStore = struct {
             const runtime = try managedFileReportTxn(a, txn, plan, store);
             current.root_generation = @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(runtime.lsm_root_generation) catch return error.StoreRootEnrollmentChanged;
         }
-        if (command == .acknowledge and ProofPolicy.managed_file.active(activation.version)) {
+        if (!observe and (command == .acknowledge or command == .commit_rotation or
+            command == .confirm_rotation_selection or command == .confirm_rotation_cancel_recovery))
+            _ = try ProofPolicy.managed_file.negotiate(activation.version, true, .hybrid);
+        if (command == .acknowledge) {
             const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
             const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
             // Observation below also requires exact equality with durable evidence.
@@ -30483,7 +30567,7 @@ pub const ApplyStore = struct {
             if (commit.proof.hybrid != null) {
                 const reporter = if (observe and commit.intent.rotation.resume_cutover) commit.proof.reporter else current.reporter_incarnation;
                 try commit.proof.verifyHybrid(a, commit.intent, reporter, current.root_generation, verifier orelse return error.Forbidden);
-            } else if (!observe and verifier != null) return error.Forbidden;
+            } else if (!observe) return error.Forbidden;
         }
         switch (command) {
             inline .confirm_rotation_selection, .confirm_rotation_cancel_recovery => |ack| {
@@ -30495,7 +30579,7 @@ pub const ApplyStore = struct {
                 if (ack.proof.hybrid != null) {
                     const reporter = if (observe) ack.proof.reporter else current.reporter_incarnation;
                     try ack.proof.verifyHybrid(a, ack.intent, reporter, installed.root.root_generation, verifier orelse return error.Forbidden);
-                } else if (!observe and verifier != null) return error.Forbidden;
+                } else if (!observe) return error.Forbidden;
             },
             else => {},
         }
@@ -30539,10 +30623,10 @@ pub const ApplyStore = struct {
         return runtime;
     }
 
-    fn managedReadVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, activation: topology_protocol.Activation) !?*const StoreRootSigning.PqPublicKey {
+    fn managedReadVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, activation: topology_protocol.Activation) !*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-        const decision = try ProofPolicy.managed_file.negotiate(activation.version, true, .classical);
-        return decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled));
+        const decision = try ProofPolicy.managed_file.negotiate(activation.version, true, .hybrid);
+        return (try decision.verifier(try self.storeRootPqKeyTxn(txn, group, enrolled))) orelse error.StoreRootEnrollmentChanged;
     }
 
     pub fn managedFileWorkPageJson(self: *ApplyStore, alloc: std.mem.Allocator, group: u64, request: managed_file.WorkRequest) ![]u8 {
@@ -30593,7 +30677,7 @@ pub const ApplyStore = struct {
         const activation = try requireTopologyActivationWithAllocatorTxn(a, &txn, group, topology_protocol.managed_file_work_page_version);
         const verifier = try self.managedReadVerifierTxn(&txn, group, input.identity, activation);
         try input.verifyPq(.offer_file, verifier);
-        const key_id = if (verifier) |public| StoreRootSigning.pqKeyId(public) else null;
+        const key_id = StoreRootSigning.pqKeyId(verifier);
         const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, input.range_group)) orelse return error.StoreRootEnrollmentChanged;
         try self.requireManagedCohortCandidateTxn(&txn, group, authority.pending.placement.?.role, input.identity, input.reporter);
         var key: [128]u8 = undefined;
@@ -30641,10 +30725,10 @@ pub const ApplyStore = struct {
                 continue;
             }
             const url = try self.managedDataUrlTxn(a, &txn, group, replica.identity);
-            const pin = if (url != null and ProofPolicy.managed_file.active(activation.version))
-                try self.resolveStoreRootPqPinTxn(&txn, group, activation.incarnation, replica.identity)
-            else
-                null;
+            const pin = if (url != null) blk: {
+                _ = try ProofPolicy.managed_file.negotiate(activation.version, true, .hybrid);
+                break :blk (try self.resolveStoreRootPqPinTxn(&txn, group, activation.incarnation, replica.identity)) orelse return error.StoreRootEnrollmentChanged;
+            } else null;
             missing[count] = .{
                 .slot = .{ .identity = replica.identity, .replica_id = slot },
                 .api_url = url,
@@ -30687,13 +30771,11 @@ pub const ApplyStore = struct {
         const store = try self.requireManagedFileStoreTxn(txn, group, request.identity);
         defer metadata_table_manager.freeStore(self.alloc, store);
         if (store.reporter_incarnation != request.reporter) return error.StoreRootEnrollmentChanged;
-        const enrolled = (try self.storeRootEnrollmentTxn(txn, group, request.identity)) orelse return error.StoreRootEnrollmentChanged;
-        // Rotation and installation checks below outlive later catalog reads.
-        const pinned = if (try self.storeRootPqKeyTxn(txn, group, enrolled)) |public| public.* else null;
-        const verifier = if (pinned) |*public| public else null;
-        const installation_policy = try ProofPolicy.managed_file.negotiate(activation.version, true, .classical);
-        const active = installation_policy != .classical;
-        try request.verifyPq(purpose, try installation_policy.verifier(verifier));
+        // Rotation and installation checks outlive the transaction's borrowed read buffer.
+        const pinned = (try self.managedReadVerifierTxn(txn, group, request.identity, activation)).*;
+        const verifier = &pinned;
+        try request.verifyPq(purpose, verifier);
+        const installation_pq_key_id = StoreRootSigning.pqKeyId(verifier);
         const authority = (try self.managedRangeAuthorityTxn(a, txn, group, request.range_group)) orelse return error.StoreRootEnrollmentChanged;
         var key: [256]u8 = undefined;
         const address = try managed_file.keyFor(&key, group, authority.range.table_id, request.range_group, request.identity.store_id);
@@ -30714,7 +30796,7 @@ pub const ApplyStore = struct {
                     decision.committed.confirm_selection and !entry.hasRotationSelection()) or
                 (decision == .cancelled and entry.pendingCancellationRecovery() != null)))
             {
-                rotation_pq_key_id = enrolled.pq_key_id;
+                rotation_pq_key_id = installation_pq_key_id;
             } else if (decision == .pending) {
                 if (decision.pending.previous_selected_sequence == null and decision.pending.wrapping_key_refs == null) {
                     const report = try managedFileReportTxn(a, txn, entry.plan, store);
@@ -30741,13 +30823,11 @@ pub const ApplyStore = struct {
                 }
             }
         }
-        const installation_pq_key_id = if (active) enrolled.pq_key_id else null;
         if (entry.hasHybridInstallation()) {
-            if (!active) return error.InvalidCatalogRecord;
             try entry.installed.?.verifyEnrollment(verifier, .retained);
         }
         if (ticket_entry.rotation != null and entry.hasHybridRotationProofs())
-            try entry.verifyHybridRotationProofs(a, verifier orelse return error.StoreRootEnrollmentChanged);
+            try entry.verifyHybridRotationProofs(a, verifier);
         return .{
             .file = .{ .authority = authority, .entry = ticket_entry, .reporter = request.reporter, .rotation_pq_key_id = rotation_pq_key_id, .installation_pq_key_id = installation_pq_key_id },
             .cohort_json = cohort_bytes,
@@ -70836,7 +70916,10 @@ fn requireSnapshotRetainsEnrollments(alloc: std.mem.Allocator, group: u64, exist
             }
             if (!std.mem.startsWith(u8, row.key, file_prefix)) return error.InvalidMetadataSnapshot;
             const old = try managed_file.validateStored(alloc, group, row.key, prior.value);
-            const next = try managed_file.validateStored(alloc, group, row.key, row.value);
+            const next = managed_file.validateStored(alloc, group, row.key, row.value) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidMetadataSnapshot,
+            };
             // The incoming snapshot validation has checked each hybrid proof
             // against the retained enrollment before we compare floors.
             try next.requireSnapshotRetainsRotation(old);
@@ -79807,6 +79890,13 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     ack.root = try ack.root.sign(root, file.installedDigest());
     const confirm: managed_file.Command = .{ .acknowledge = .{ .plan = plan, .installed = ack } };
     const acknowledgment = try std.json.Stringify.valueAlloc(scratch, confirm, .{});
+    const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
+    const pq_seed: [32]u8 = @splat(211);
+    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
+    const pq: StoreRootSigning.PqIdentity = .{ .seed = pq_seed, .root_incarnation = identity.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
+    var hybrid = confirm;
+    try hybrid.acknowledge.installed.countersign(&pq);
+    const hybrid_bytes = try std.json.Stringify.valueAlloc(scratch, hybrid, .{});
     {
         var store = try ApplyStore.init(a, .{ .root_dir = path });
         defer store.deinit();
@@ -79839,7 +79929,20 @@ test "managed table file journal fences metadata voters, encrypted placements, s
         try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = reserve }));
         try store.applyStandaloneCommand(group, decoded);
         _ = try store.managedTableFileControlJson(scratch, group, .{ .observe = reserve });
-        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = confirm }));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
+        const pq_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
+            .version = topology_protocol.managed_file_installation_pq_version,
+            .incarnation = identity.metadata_incarnation,
+            .member_count = 1,
+            .membership_fingerprint = @splat(7),
+        }, .{});
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = pq_activation });
+        try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
+        const wire = try enrollment_http.encodePqEnrollmentAlloc(scratch, identity, root, pq);
+        const enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, wire, .{});
+        try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try enrollment.toDomain(), .{}) });
+        try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = confirm }));
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = hybrid }));
     }
     {
         var store = try ApplyStore.init(a, .{ .root_dir = path });
@@ -79847,20 +79950,21 @@ test "managed table file journal fences metadata voters, encrypted placements, s
         var stale = ack;
         stale.root.reporter_incarnation += 1;
         stale.root = try stale.root.sign(root, file.installedDigest());
+        try stale.countersign(&pq);
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(a, group, .{ .preflight = .{ .acknowledge = .{ .plan = plan, .installed = stale } } }));
-        _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = confirm });
-        try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
-        try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
+        _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid });
+        try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = hybrid_bytes });
+        try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = hybrid_bytes });
     }
     var restored = try ApplyStore.init(a, .{ .root_dir = path });
     defer restored.deinit();
-    const outcome = try restored.managedTableFileControlJson(scratch, group, .{ .observe = confirm });
+    const outcome = try restored.managedTableFileControlJson(scratch, group, .{ .observe = hybrid });
     const status = try std.json.parseFromSliceLeaky(managed_file.Status, scratch, outcome, .{});
     try std.testing.expectEqual(.installed, status.phase);
     try std.testing.expectEqual(plan.expected.file_id, status.file_id);
-    var keys_buf: [4][192]u8 = undefined;
-    const addrs = [_][]const u8{ try metadataIncarnationKeyForGroup(&keys_buf[0], group), try ApplyStore.topologyActivationKeyForGroup(&keys_buf[1], group), try store_root_enrollment.key(&keys_buf[2], group, identity.store_id, identity.root_incarnation), try plan.key(&keys_buf[3]) };
-    var rows: [4]docstore.OwnedKVPair = undefined;
+    var keys_buf: [5][192]u8 = undefined;
+    const addrs = [_][]const u8{ try metadataIncarnationKeyForGroup(&keys_buf[0], group), try ApplyStore.topologyActivationKeyForGroup(&keys_buf[1], group), try store_root_enrollment.key(&keys_buf[2], group, identity.store_id, identity.root_incarnation), try plan.key(&keys_buf[3]), try store_root_enrollment.pqKey(&keys_buf[4], group, identity.store_id, identity.root_incarnation) };
+    var rows: [5]docstore.OwnedKVPair = undefined;
     var values: std.StringHashMapUnmanaged([]const u8) = .empty;
     {
         var txn = try restored.store.beginReadTxn();
@@ -79882,42 +79986,15 @@ test "managed table file journal fences metadata voters, encrypted placements, s
     _ = values.remove(addrs[2]);
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
     try values.put(scratch, addrs[2], rows[2].value);
-    var forged = ack;
+    _ = values.remove(addrs[4]);
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
+    try values.put(scratch, addrs[4], rows[4].value);
+    var forged = hybrid.acknowledge.installed;
     forged.root.signature[0] ^= 1;
     rows[3].value = try std.json.Stringify.valueAlloc(scratch, managed_file.Entry{ .plan = plan, .installed = forged }, .{});
     try values.put(scratch, addrs[3], rows[3].value);
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateSchemaReaderSnapshotCut(a, group, &rows, &values, null));
 
-    // Activate the new decoder over the cold classical journal. An exact
-    // observation remains legal, while fresh proposals use the enrolled key.
-    const pq_seed: [32]u8 = @splat(211);
-    const public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
-    const pq: StoreRootSigning.PqIdentity = .{ .seed = pq_seed, .root_incarnation = identity.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&public) };
-    var hybrid = confirm;
-    try hybrid.acknowledge.installed.countersign(&pq);
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, restored.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
-    const pq_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_installation_pq_version,
-        .incarnation = identity.metadata_incarnation,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try restored.applyStandaloneCommand(group, .{ .activate_topology_protocol = pq_activation });
-    try std.testing.expectError(error.Forbidden, restored.managedTableFileControlJson(a, group, .{ .preflight = hybrid }));
-    const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
-    const wire = try enrollment_http.encodePqEnrollmentAlloc(scratch, identity, root, pq);
-    const enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, wire, .{});
-    try restored.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try enrollment.toDomain(), .{}) });
-    _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = confirm });
-    try std.testing.expectError(error.Forbidden, restored.managedTableFileControlJson(a, group, .{ .preflight = confirm }));
-    // Enrollment does not invalidate the previously installed classical receipt.
-    {
-        var txn = try restored.store.beginReadTxn();
-        defer txn.abort();
-        try verifyRelationCheckpointTxn(a, &txn);
-    }
-    _ = try restored.managedTableFileControlJson(scratch, group, .{ .preflight = hybrid });
-    try restored.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, hybrid, .{}) });
     // The apply lane must also ignore a stale proposal that raced enrollment.
     try restored.applyStandaloneCommand(group, .{ .apply_managed_table_file = acknowledgment });
     _ = try restored.managedTableFileControlJson(scratch, group, .{ .observe = hybrid });
@@ -100961,7 +101038,7 @@ fn runManagedHiddenTableRecovery() !void {
     try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = cluster });
     _ = try adoptLiveRelationWriterForTest(&store, a, group);
     const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_work_page_version,
+        .version = ProofPolicy.managed_file.version(),
         .incarnation = cluster,
         .member_count = 1,
         .membership_fingerprint = @splat(7),
@@ -101052,21 +101129,32 @@ fn runManagedHiddenTableRecovery() !void {
     var candidate_nodes: [3]@import("../../data/managed_replica.zig").Node = undefined;
     const attesting = @import("../../data/managed_replica.zig");
     const catalog_authority: attesting.Authority = .{ .metadata_group_id = group, .metadata_incarnation = cluster };
+    var signers: [3]StoreRootSigning.PqIdentity = undefined;
+    defer {
+        for (&signers) |*signer| std.crypto.secureZero(u8, &signer.seed);
+    }
     const ScopeCatalog = struct {
+        signers: *const [3]StoreRootSigning.PqIdentity,
         store: *ApplyStore,
         group: u64,
 
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: local.api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
-            return switch (input) {
+            var signed = input;
+            switch (signed) {
+                .managed_cohort_attestation_scope => |*req| try req.countersign(.attest_cohort, &self.signers[req.identity.store_id - 31]),
+                .managed_file_offer_assignment => |*req| try req.countersign(.offer_file, &self.signers[req.identity.store_id - 31]),
+                else => return error.TestUnexpectedResult,
+            }
+            return switch (signed) {
                 .managed_cohort_attestation_scope => |signed_scope| std.json.Stringify.valueAlloc(alloc, try self.store.managedCohortAttestationScope(self.group, signed_scope), .{}),
                 .managed_file_offer_assignment => |signed_offer| std.json.Stringify.valueAlloc(alloc, try self.store.managedFileOfferAssignment(self.group, signed_offer), .{}),
                 else => error.TestUnexpectedResult,
             };
         }
     };
-    var scope_catalog: ScopeCatalog = .{ .store = &store, .group = group };
+    var scope_catalog: ScopeCatalog = .{ .signers = &signers, .store = &store, .group = group };
     const scope_source: attesting.ManagedFileCatalog = .{ .ptr = &scope_catalog, .call = ScopeCatalog.call };
     for (&replicas, 0..) |*replica, index| {
         const node: u64 = 8 + index;
@@ -101087,20 +101175,24 @@ fn runManagedHiddenTableRecovery() !void {
         try tmp.dir.writeFile(io, .{ .sub_path = relative, .data =
             \\{"active":"test","keys":[{"id":"test","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
         });
+        signers[index] = try StoreRootSigning.preparePqIdentity(a, io, replica_root);
         replica.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, scope, identity, 11);
+        try replica.countersign(scope, &signers[index]);
         if (index == 0) {
             var multi_scope = scope;
             multi_scope.multiple_document_fields = true;
-            const candidate: managed_cohort.Candidate = .{ .identity = identity, .reporter = 11, .api_url = "https://store.example.test" };
+            const candidate: managed_cohort.Candidate = .{ .verifier = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(signers[index].seed)).public_key.toBytes(), .identity = identity, .reporter = 11, .api_url = "https://store.example.test" };
             try std.testing.expectError(error.StoreRootEnrollmentChanged, replica.requireCandidate(multi_scope, candidate));
-            const multi_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, multi_scope, identity, 11);
+            var multi_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, multi_scope, identity, 11);
+            try multi_replica.countersign(multi_scope, &signers[index]);
             try multi_replica.requireCandidate(multi_scope, candidate);
             try std.testing.expectError(error.StoreRootEnrollmentChanged, multi_replica.requireCandidate(scope, candidate));
             var separate = multi_scope;
             separate.independent_field_roles = true;
             try std.testing.expectEqual(topology_protocol.managed_field_roles_version, separate.requiredVersion());
             try std.testing.expectError(error.StoreRootEnrollmentChanged, multi_replica.requireCandidate(separate, candidate));
-            const scoped_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, separate, identity, 11);
+            var scoped_replica = try managed_cohort.Replica.attest(scratch, io, .{ .directory = replica_root }, replica_root, separate, identity, 11);
+            try scoped_replica.countersign(separate, &signers[index]);
             try scoped_replica.requireCandidate(separate, candidate);
             try std.testing.expectError(error.StoreRootEnrollmentChanged, scoped_replica.requireCandidate(multi_scope, candidate));
         }
@@ -101116,7 +101208,12 @@ fn runManagedHiddenTableRecovery() !void {
             .api_url = try std.fmt.allocPrint(scratch, "https://store-{d}.example.test", .{store_id}),
         };
         try store.applyStandaloneCommand(group, .{ .register_store = report });
-        const enrollment = try std.json.Stringify.valueAlloc(scratch, try store_root_enrollment.Request.sign(identity, signer.seed), .{});
+        const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
+        const initial_enrollment = try store_root_enrollment.Request.sign(identity, signer.seed);
+        try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, initial_enrollment, .{}) });
+        const encoded_enrollment = try enrollment_http.encodePqEnrollmentAlloc(scratch, identity, signer, signers[index]);
+        const parsed_enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, encoded_enrollment, .{});
+        const enrollment = try std.json.Stringify.valueAlloc(scratch, try parsed_enrollment.toDomain(), .{});
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = enrollment });
         const candidate: attesting.Node = .{ .node_id = node, .store_id = store_id, .replica_root_dir = replica_root, .registry = .{ .directory = replica_root } };
         candidate_nodes[index] = candidate;
@@ -101126,7 +101223,8 @@ fn runManagedHiddenTableRecovery() !void {
             var altered_scope = scope;
             altered_scope.primary_policy[0] ^= 1;
             try std.testing.expectError(error.StoreRootEnrollmentChanged, candidate.attestManagedCohort(a, io, catalog_authority, 12, altered_scope, scope_source, .{}));
-            const wrong_purpose = try candidate.managedRaftBootstrapRequest(a, io, catalog_authority, data_group, 12);
+            var wrong_purpose = try candidate.managedRaftBootstrapRequest(a, io, catalog_authority, data_group, 12);
+            try wrong_purpose.countersign(.bootstrap, &signers[index]);
             try std.testing.expectError(error.Forbidden, store.managedCohortAttestationScope(group, wrong_purpose));
         }
         replica.* = try candidate.attestManagedCohort(a, io, catalog_authority, report.reporter_incarnation, scope, scope_source, .{});
@@ -101271,25 +101369,28 @@ fn runManagedHiddenTableRecovery() !void {
     const protected = local.storage_lite_protected_documents;
     const definition = authority.pending.definition;
     const secret = "0123456789abcdef0123456789abcdef";
+    const offer_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(signers[0].seed)).public_key.toBytes();
     const offered_slot: managed_file.OfferRequest = .{
+        .pq_key_id = signers[0].key_id,
         .scope = scope,
         .cohort_digest = managed_cohort.durableDigest(cohort_bytes),
         .slot = .{ .identity = first.identity, .replica_id = 1 },
     };
     const node = candidate_nodes[0];
     const offer = try node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, offered_slot, secret, scope_source, .{});
-    try offer.verify(a, offered_slot, null);
+    try offer.verify(a, offered_slot, &offer_public);
     const retry_offer = try node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, offered_slot, secret, scope_source, .{});
     try std.testing.expectEqualDeep(offer, retry_offer);
     var forged_offer = offer;
     forged_offer.plan.expected.installed_digest[0] ^= 1;
-    try std.testing.expectError(error.Forbidden, forged_offer.verify(a, offered_slot, null));
+    try std.testing.expectError(error.Forbidden, forged_offer.verify(a, offered_slot, &offer_public));
     var changed_slot = offered_slot;
     changed_slot.slot.replica_id = 2;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, node.offerManagedFile(a, io, catalog_authority, first.reporter_incarnation, changed_slot, secret, scope_source, .{}));
     try std.testing.expectError(error.StoreRootEnrollmentChanged, node.offerManagedFile(a, io, catalog_authority, 11, offered_slot, secret, scope_source, .{}));
     const file_plan = offer.plan;
-    const request_ticket = try node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, first.reporter_incarnation);
+    var request_ticket = try node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, first.reporter_incarnation);
+    try request_ticket.countersign(.provision, &signers[0]);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedFileProvisionTicketJson(scratch, group, request_ticket));
     var wrong = file_plan;
     wrong.replica_id = 2;
@@ -101297,9 +101398,10 @@ fn runManagedHiddenTableRecovery() !void {
     wrong = file_plan;
     wrong.cohort_digest.?[0] ^= 1;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .reserve = wrong } }));
-    _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .reserve = file_plan } });
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .reserve = file_plan } }));
+    _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = offer.command() });
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(scratch, group, .{ .observe = .{ .reserve = file_plan } }));
-    const file_command: managed_file.Command = .{ .reserve = file_plan };
+    const file_command = offer.command();
     const file_work = try std.json.parseFromSliceLeaky(managed_file.ReservationWork, scratch, try store.managedCohortFileWorkJson(scratch, group, assembly_request), .{});
     const coordinator_mod = @import("../managed_cohort_coordinator.zig");
     const reservation_progress = try coordinator_mod.reserveFiles(a, try coordinator_mod.setupDeadline(.{}), cohort_coordinator.transport, file_work, .{ .ptr = &assembly, .reserve = Assembly.reserve });
@@ -101319,14 +101421,17 @@ fn runManagedHiddenTableRecovery() !void {
         .replica_root_dir = try std.fs.path.join(scratch, &.{ root_parent, "replica-1" }),
         .registry = .{},
     };
-    const other_request = try other_node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, other.reporter_incarnation);
+    var other_request = try other_node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, other.reporter_incarnation);
+    try other_request.countersign(.provision, &signers[1]);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedFileProvisionTicketJson(scratch, group, other_request));
     const ticket_bytes = try store.managedFileProvisionTicketJson(scratch, group, request_ticket);
     const ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, ticket_bytes, .{});
-    const bootstrap_request = try node.managedRaftBootstrapRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, first.reporter_incarnation);
+    var bootstrap_request = try node.managedRaftBootstrapRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, first.reporter_incarnation);
+    try bootstrap_request.countersign(.bootstrap, &signers[0]);
     try std.testing.expectError(error.Forbidden, store.managedRaftBootstrapTicketJson(scratch, group, request_ticket));
     try std.testing.expectError(error.Forbidden, store.managedFileProvisionTicketJson(scratch, group, bootstrap_request));
-    const other_boot = try other_node.managedRaftBootstrapRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, other.reporter_incarnation);
+    var other_boot = try other_node.managedRaftBootstrapRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, other.reporter_incarnation);
+    try other_boot.countersign(.bootstrap, &signers[1]);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedRaftBootstrapTicketJson(scratch, group, other_boot));
     const bootstrap_json = try store.managedRaftBootstrapTicketJson(scratch, group, bootstrap_request);
     const bootstrap = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, bootstrap_json, .{});
@@ -101349,6 +101454,11 @@ fn runManagedHiddenTableRecovery() !void {
     };
     var wrong_secret = config;
     wrong_secret.operator_secret = "11111111111111111111111111111111";
+    var unpinned = ticket;
+    unpinned.installation_pq_key_id = null;
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, node.provisionManagedFile(a, io, unpinned, config));
+    unpinned.installation_pq_key_id = @splat(0);
+    try std.testing.expectError(error.StoreRootEnrollmentChanged, node.provisionManagedFile(a, io, unpinned, config));
     try std.testing.expectError(error.Forbidden, node.provisionManagedFile(a, io, ticket, wrong_secret));
     const relative_file = try std.fmt.allocPrint(scratch, "replica-0/managed-tables/group-{d}/primary.aflite", .{data_group});
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, relative_file, .{}));
@@ -101356,6 +101466,7 @@ fn runManagedHiddenTableRecovery() !void {
     const WorkerFixture = struct {
         store: *ApplyStore,
         group: u64,
+        signer: *const StoreRootSigning.PqIdentity,
         ready: ?u64 = null,
         voters: [3]u64,
         ticket_reads: usize = 0,
@@ -101374,7 +101485,13 @@ fn runManagedHiddenTableRecovery() !void {
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) anyerror![]u8 {
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
-            return switch (input) {
+            var signed = input;
+            switch (signed) {
+                .managed_file_work_page => |*page| try page.countersign(fixture.signer),
+                .managed_raft_bootstrap_ticket => |*req| try req.countersign(.bootstrap, fixture.signer),
+                else => {},
+            }
+            return switch (signed) {
                 .managed_file_work_page => |work| fixture.store.managedFileWorkPageJson(alloc, fixture.group, work),
                 .managed_raft_bootstrap_ticket => |work| blk: {
                     fixture.ticket_reads += 1;
@@ -101393,7 +101510,7 @@ fn runManagedHiddenTableRecovery() !void {
             };
         }
     };
-    var worker_fixture: WorkerFixture = .{ .store = &store, .group = group, .voters = voter_ids };
+    var worker_fixture: WorkerFixture = .{ .signer = &signers[0], .store = &store, .group = group, .voters = voter_ids };
     var sweep: provisioner.ManagedFileSweep = .{};
     const provisioning: provisioner.ManagedFileProvisioning = .{
         .operator_secret = secret,
@@ -101464,7 +101581,8 @@ fn runManagedHiddenTableRecovery() !void {
     } });
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedFileProvisionTicketJson(scratch, group, request_ticket));
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedRaftBootstrapTicketJson(scratch, group, bootstrap_request));
-    const resumed_request = try node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, resumed_config.reporter);
+    var resumed_request = try node.managedFileTicketRequest(scratch, io, .{ .metadata_group_id = group, .metadata_incarnation = cluster }, data_group, resumed_config.reporter);
+    try resumed_request.countersign(.provision, &signers[0]);
     const resumed_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_request);
     const resumed_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_bytes, .{});
     const resumed_ack = try node.provisionManagedFile(a, io, resumed_ticket, resumed_config);
@@ -101476,7 +101594,8 @@ fn runManagedHiddenTableRecovery() !void {
     const latest_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_request);
     const latest_ticket = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, latest_bytes, .{});
     try std.testing.expect(std.meta.eql(resumed_ack, latest_ticket.entry.installed.?));
-    const resumed_boot = try node.managedRaftBootstrapRequest(scratch, io, file_authority, data_group, resumed_config.reporter);
+    var resumed_boot = try node.managedRaftBootstrapRequest(scratch, io, file_authority, data_group, resumed_config.reporter);
+    try resumed_boot.countersign(.bootstrap, &signers[0]);
     const resumed_boot_json = try store.managedRaftBootstrapTicketJson(scratch, group, resumed_boot);
     const boot_after_restart = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, resumed_boot_json, .{});
     try std.testing.expectEqualSlices(u64, &voter_ids, try boot_after_restart.voterIds(scratch, resumed_boot));
@@ -101592,47 +101711,31 @@ fn runManagedHiddenTableRecovery() !void {
         const directory = try std.fs.path.join(scratch, &.{ root_parent, name });
         const reporter = if (index == 0) resumed_config.reporter else prior.reporter_incarnation;
         prospective.* = try managed_cohort.Replica.attest(scratch, io, .{ .directory = directory }, directory, second_scope, prior.identity, reporter);
+        try prospective.countersign(second_scope, &signers[index]);
     }
     const second_cohort: managed_cohort.Cohort = .{ .scope = second_scope, .replicas = &second_replicas };
     const second_cohort_bytes = try std.json.Stringify.valueAlloc(scratch, second_cohort, .{});
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedReplicaCohortControl(group, second_cohort_bytes, false));
-    const bounded_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_cohort_row_bounds_version,
-        .incarnation = cluster,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = bounded_activation });
     try store.applyStandaloneCommand(group, .{ .apply_managed_replica_cohort = second_cohort_bytes });
     var widened = second_cohort;
     widened.scope.range_count = 3;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, widened.validate(scratch));
-    const second_binding: @import("antfly_local_sources").common_config.primary_key_policy.ManagedTableReplica = .{
-        .group = second_authority.binding(),
-        .store_enrollment = try first.identity.digest(),
-    };
-    const second = managed_file.Plan{
-        .identity = first.identity,
-        .group = second_authority.binding(),
-        .replica_id = 1,
-        .primary_policy = second_scope.primary_policy,
-        .policy_id = second_scope.field_policy,
-        .policy_digest = second_scope.definition_digest,
-        .expected = try @import("antfly_local_sources").common_config.primary_key_policy.ManagedFileExpectation.init(
-            secret,
-            try second_binding.bindFile(second_table.table_id, second_scope.field_policy, second_scope.definition_digest),
-            @splat(8),
-        ),
+    const second_offer = try node.offerManagedFile(a, io, file_authority, resumed_config.reporter, .{
+        .scope = second_scope,
         .cohort_digest = managed_cohort.durableDigest(second_cohort_bytes),
-    };
-    const second_file_bytes = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .reserve = second }, .{});
+        .slot = offered_slot.slot,
+        .pq_key_id = signers[0].key_id,
+    }, secret, scope_source, .{});
+    const second = second_offer.plan;
+    const second_file_bytes = try std.json.Stringify.valueAlloc(scratch, second_offer.command(), .{});
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = second_file_bytes });
     const work_scope: @import("../../data/managed_replica.zig").Authority = .{ .metadata_group_id = group, .metadata_incarnation = cluster };
-    const page_request = try node.managedFileWorkRequest(scratch, io, work_scope, resumed_config.reporter, null, 1);
+    var page_request = try node.managedFileWorkRequest(scratch, io, work_scope, resumed_config.reporter, null, 1);
+    try page_request.countersign(&signers[0]);
     var altered_page = page_request;
     altered_page.limit = 2;
     try std.testing.expectError(error.Forbidden, store.managedFileWorkPageJson(scratch, group, altered_page));
-    const foreign_page = try other_node.managedFileWorkRequest(scratch, io, work_scope, other.reporter_incarnation, null, 1);
+    var foreign_page = try other_node.managedFileWorkRequest(scratch, io, work_scope, other.reporter_incarnation, null, 1);
+    try foreign_page.countersign(&signers[1]);
     const foreign_bytes = try store.managedFileWorkPageJson(scratch, group, foreign_page);
     const foreign = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, foreign_bytes, .{});
     try std.testing.expectEqual(@as(usize, 0), foreign.items.len);
@@ -101640,7 +101743,8 @@ fn runManagedHiddenTableRecovery() !void {
     const page = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, page_bytes, .{});
     try std.testing.expectEqual(@min(data_group, second_group), page.items[0].range_group);
     try std.testing.expectEqual(page.items[0].range_group, page.next_after.?);
-    const tail_request = try node.managedFileWorkRequest(scratch, io, work_scope, resumed_config.reporter, page.next_after, 1);
+    var tail_request = try node.managedFileWorkRequest(scratch, io, work_scope, resumed_config.reporter, page.next_after, 1);
+    try tail_request.countersign(&signers[0]);
     const tail_bytes = try store.managedFileWorkPageJson(scratch, group, tail_request);
     const tail = try std.json.parseFromSliceLeaky(managed_file.WorkPage, scratch, tail_bytes, .{});
     try std.testing.expectEqual(@max(data_group, second_group), tail.items[0].range_group);
@@ -101974,16 +102078,13 @@ fn runManagedHiddenTableRecovery() !void {
         const identity = member.identity;
         const directory = try std.fmt.allocPrint(scratch, "{s}/replica-{d}", .{ root_parent, i });
         if (i != 0) {
-            var reservation = second;
-            reservation.identity = identity;
-            reservation.replica_id = i + 1;
-            const physical_owner: @import("antfly_local_sources").common_config.primary_key_policy.ManagedTableReplica = .{
-                .group = second.group,
-                .store_enrollment = try identity.digest(),
-            };
-            const bound = try physical_owner.bindFile(second_table.table_id, reservation.policy_id, reservation.policy_digest);
-            reservation.expected = try @import("antfly_local_sources").common_config.primary_key_policy.ManagedFileExpectation.init(secret, bound, @splat(@intCast(9 + i)));
-            const enrollment = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .reserve = reservation }, .{});
+            const peer_offer = try candidate_nodes[i].offerManagedFile(a, io, file_authority, member.reporter_incarnation, .{
+                .scope = second_scope,
+                .cohort_digest = second.cohort_digest.?,
+                .slot = .{ .identity = identity, .replica_id = i + 1 },
+                .pq_key_id = signers[i].key_id,
+            }, secret, scope_source, .{});
+            const enrollment = try std.json.Stringify.valueAlloc(scratch, peer_offer.command(), .{});
             try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = enrollment });
         }
         const peer_node: provisioner.Node = .{
@@ -101993,6 +102094,7 @@ fn runManagedHiddenTableRecovery() !void {
             .registry = .{ .directory = directory },
         };
         boot_request.* = try peer_node.managedRaftBootstrapRequest(scratch, io, file_authority, second_group, member.reporter_incarnation);
+        try boot_request.countersign(.bootstrap, &signers[i]);
         const own_ticket = try store.managedRaftBootstrapTicketJson(scratch, group, boot_request.*);
         boot_ticket.* = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, own_ticket, .{});
         cfg.* = .{
@@ -102328,16 +102430,13 @@ fn runManagedHiddenTableRecovery() !void {
 
     // A second authenticated group can share the same node listener even
     // while the first group still owns its open Raft host.
-    var other_file = file_plan;
-    other_file.identity = other.identity;
-    other_file.replica_id = 2;
-    const other_owner: local.common_config.primary_key_policy.ManagedTableReplica = .{
-        .group = file_plan.group,
-        .store_enrollment = try other.identity.digest(),
-    };
-    const other_binding = try other_owner.bindFile(provisional.table_id, other_file.policy_id, other_file.policy_digest);
-    other_file.expected = try local.common_config.primary_key_policy.ManagedFileExpectation.init(secret, other_binding, @splat(13));
-    const other_reservation = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .reserve = other_file }, .{});
+    const other_offer = try candidate_nodes[1].offerManagedFile(a, io, file_authority, other.reporter_incarnation, .{
+        .scope = scope,
+        .cohort_digest = offered_slot.cohort_digest,
+        .slot = .{ .identity = other.identity, .replica_id = 2 },
+        .pq_key_id = signers[1].key_id,
+    }, secret, scope_source, .{});
+    const other_reservation = try std.json.Stringify.valueAlloc(scratch, other_offer.command(), .{});
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = other_reservation });
     const other_boot_json = try store.managedRaftBootstrapTicketJson(scratch, group, other_boot);
     const other_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, other_boot_json, .{});
@@ -102416,7 +102515,7 @@ fn runManagedHiddenTableRecovery() !void {
     const proof_json = try store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = proof_query });
     const proof_authority = try std.json.parseFromSliceLeaky(checkpoint_policy.Authority, scratch, proof_json, .{});
     try std.testing.expectEqual(proof_query.cohort, proof_authority.cohort);
-    try std.testing.expect(proof_authority.policy_revision == null and proof_authority.local == null and proof_authority.remote == null);
+    try std.testing.expect(proof_authority.policy_revision == null and proof_authority.local != null and proof_authority.remote != null);
     var bad_proof_query = proof_query;
     bad_proof_query.cohort[0] ^= 1;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.storeRootControlJson(scratch, group, .{ .managed_checkpoint_authority = bad_proof_query }));
@@ -102720,7 +102819,14 @@ fn runManagedHiddenTableRecovery() !void {
 
                 fn loadBootstrapTicket(ptr: *anyopaque, alloc: std.mem.Allocator, _: local.api_operation.RequestContext, catalog_request: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    return self.metadata_store.managedRaftBootstrapTicketJson(alloc, self.metadata_group, catalog_request.managed_raft_bootstrap_ticket);
+                    var peer_ticket = catalog_request.managed_raft_bootstrap_ticket;
+                    const directory = for (self.identities, self.nodes) |identity, peer_node| {
+                        if (std.meta.eql(identity, peer_ticket.identity)) break peer_node.replica_root_dir;
+                    } else return error.StoreRootEnrollmentChanged;
+                    var signer = (try StoreRootSigning.loadPqIdentity(alloc, self.io, directory, peer_ticket.identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+                    defer std.crypto.secureZero(u8, &signer.seed);
+                    try peer_ticket.countersign(.bootstrap, &signer);
+                    return self.metadata_store.managedRaftBootstrapTicketJson(alloc, self.metadata_group, peer_ticket);
                 }
             };
             const donor_status = first_host.raft.host.raftStatus(second_group).?;
@@ -103116,29 +103222,24 @@ fn runManagedHiddenTableRecovery() !void {
     var sibling_replicas: [3]managed_cohort.Replica = undefined;
     for (&sibling_replicas, second_replicas, native_nodes) |*signed_replica, member, peer| {
         signed_replica.* = try managed_cohort.Replica.attest(scratch, io, peer.registry, peer.replica_root_dir, sibling_scope, member.identity, member.reporter_incarnation);
+        try signed_replica.countersign(sibling_scope, &signers[member.identity.store_id - 31]);
     }
     const sibling_bytes = try std.json.Stringify.valueAlloc(scratch, managed_cohort.Cohort{ .scope = sibling_scope, .replicas = &sibling_replicas }, .{});
     try store.applyStandaloneCommand(group, .{ .apply_managed_replica_cohort = sibling_bytes });
     var last_reports: [2]metadata.RuntimeGroupStatusReport = undefined;
     var last_registration: metadata.StoreRecord = undefined;
     for (&mounted_ranges, sibling_replicas, native_nodes, cfgs, tickets, 0..) |*ranges, member, peer, cfg, mounted_ticket, i| {
-        const owner_binding: local.common_config.primary_key_policy.ManagedTableReplica = .{
-            .group = sibling_scope.range,
-            .store_enrollment = try member.identity.digest(),
-        };
-        const sibling_plan: managed_file.Plan = .{
-            .identity = member.identity,
-            .group = sibling_scope.range,
-            .replica_id = i + 1,
-            .primary_policy = sibling_scope.primary_policy,
-            .policy_id = sibling_scope.field_policy,
-            .policy_digest = sibling_scope.definition_digest,
+        const sibling_offer = try peer.offerManagedFile(a, io, file_authority, member.reporter_incarnation, .{
+            .scope = sibling_scope,
             .cohort_digest = managed_cohort.durableDigest(sibling_bytes),
-            .expected = try local.common_config.primary_key_policy.ManagedFileExpectation.init(secret, try owner_binding.bindFile(second_table.table_id, sibling_scope.field_policy, sibling_scope.definition_digest), @splat(@intCast(51 + i))),
-        };
-        const reservation = try std.json.Stringify.valueAlloc(scratch, managed_file.Command{ .reserve = sibling_plan }, .{});
+            .slot = .{ .identity = member.identity, .replica_id = i + 1 },
+            .pq_key_id = signers[i].key_id,
+        }, secret, scope_source, .{});
+        const sibling_plan = sibling_offer.plan;
+        const reservation = try std.json.Stringify.valueAlloc(scratch, sibling_offer.command(), .{});
         try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = reservation });
-        const sibling_request = try peer.managedRaftBootstrapRequest(scratch, io, file_authority, sibling_group, member.reporter_incarnation);
+        var sibling_request = try peer.managedRaftBootstrapRequest(scratch, io, file_authority, sibling_group, member.reporter_incarnation);
+        try sibling_request.countersign(.bootstrap, &signers[i]);
         const sibling_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, try store.managedRaftBootstrapTicketJson(scratch, group, sibling_request), .{});
         const owner = try provisioner.ManagedFileOwnerRef.open(a, io, peer, sibling_ticket.file, secret, fields.path, grant_secret);
         _ = ranges.ensureMounted(cfg, sibling_ticket, sibling_request, &route_catalog, tap.executor(), 1024 * 1024, owner) catch |err| {
@@ -103177,14 +103278,6 @@ fn runManagedHiddenTableRecovery() !void {
     const point: managed_birth.PointRouteRequest = .{ .target = .{ .table = second_request.logical_name }, .key_hex = &route_key };
     try std.testing.expect((try store.managedTablePointRouteJson(scratch, group, point)) == null);
 
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableSealControl(group, ready, false));
-    const seal_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_table_seal_version,
-        .incarnation = cluster,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = seal_activation });
     const seal: TransitionCommand = .{ .seal_managed_table = ready };
     const wire = try encodeTransitionCommand(scratch, seal);
     const decoded = try decodeTransitionCommand(scratch, wire);
@@ -103219,7 +103312,7 @@ fn runManagedHiddenTableRecovery() !void {
     last_registration.runtime_statuses = &last_reports;
     try store.applyStandaloneCommand(group, .{ .register_store = last_registration });
     try std.testing.expectEqualDeep(ready, (try store.managedTableReadiness(group, readiness)).?);
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, advance_port.advance(.{}, advancement));
+    try store.applyStandaloneCommand(group, seal);
     try store.managedTableSealControl(group, ready, true);
     expected_enrollment.state = .sealed;
     expected_enrollment.installation = ready.installation;
@@ -103309,7 +103402,13 @@ fn runManagedHiddenTableRecovery() !void {
     };
     const RaftProgress = struct {
         fn run(state: *Tap, ranges: *[3]DataRuntime.ManagedRaftRanges) void {
-            for (0..240) |_| state.tick(ranges) catch return;
+            // Keep draining proposals until the caller cancels. Advancing
+            // election time on every poll can depose the elected leader
+            // while another thread verifies a checkpoint or a signed grant.
+            while (true) {
+                for (ranges) |*owned| owned.runRound(false) catch return;
+                state.io.sleep(.fromMilliseconds(2), .awake) catch return;
+            }
         }
     };
     var point_catalog: PointCatalog = .{ .store = &store, .group_id = group };
@@ -103415,14 +103514,6 @@ fn runManagedHiddenTableRecovery() !void {
         .installation = ready.installation,
         .expected_revision = 1,
     };
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableGrantControl(group, revision_update, false));
-    const grant_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_table_grant_revision_version,
-        .incarnation = cluster,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = grant_activation });
     try store.managedTableGrantControl(group, revision_update, false);
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableGrantControl(group, revision_update, true));
     try std.testing.expectEqualStrings(point_json, (try store.managedTablePointRouteJson(scratch, group, point)).?);
@@ -103496,14 +103587,6 @@ fn runManagedHiddenTableRecovery() !void {
         .sql_principal = .{ .kind = .user, .instance = @splat(4) },
     };
     try std.testing.expect((try store.managedTableRangePlanJson(scratch, group, range_request)) == null);
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTablePublishControl(group, publish, false));
-    const publish_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_table_publish_version,
-        .incarnation = cluster,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = publish_activation });
     {
         var unsealed = publish;
         unsealed.table_id = pending.value.definition.policy.table_id;
@@ -103663,14 +103746,6 @@ fn runManagedHiddenTableRecovery() !void {
     } };
     const reserve_rotation: managed_file.Command = .{ .authorize_rotation = rotation };
     const cancel_rotation: managed_file.Command = .{ .cancel_rotation = rotation };
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(scratch, group, .{ .preflight = reserve_rotation }));
-    const rotation_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_rotation_version,
-        .incarnation = cluster,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = rotation_activation });
     var stale_rotation = rotation;
     stale_rotation.rotation.predecessor_sha256[0] ^= 1;
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = .{ .authorize_rotation = stale_rotation } }));
@@ -103688,7 +103763,8 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectError(error.Forbidden, rotation.rotation.requireWrappingKeys("next-disk", "previous-field"));
 
     const rotation_reader = native_nodes[0];
-    const rotation_request = try rotation_reader.managedFileRotationRequest(scratch, io, file_authority, second_group, rotation_ticket.file.reporter, rotation.rotation.sequence);
+    var rotation_request = try rotation_reader.managedFileRotationRequest(scratch, io, file_authority, second_group, rotation_ticket.file.reporter, rotation.rotation.sequence);
+    try rotation_request.countersign(.provision, &signers[0]);
     var forged_request = rotation_request;
     forged_request.rotation_sequence = rotation.rotation.sequence + 1;
     try std.testing.expectError(error.Forbidden, store.managedFileProvisionTicketJson(scratch, group, forged_request));
@@ -103698,11 +103774,18 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedRaftBootstrapTicketJson(scratch, group, rotation_request));
 
     const RotationCatalog = struct {
+        store: *ApplyStore,
+        signer: *const StoreRootSigning.PqIdentity,
+
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, ctx: local.api_operation.RequestContext, cmd: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
             try ctx.ensureActive();
-            const metadata_store: *ApplyStore = @ptrCast(@alignCast(ptr));
-            return switch (cmd) {
-                .managed_file_provision_ticket => |signed| metadata_store.managedFileProvisionTicketJson(alloc, signed.metadata_group, signed),
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            var signed = cmd;
+            return switch (signed) {
+                .managed_file_provision_ticket => |*req| blk: {
+                    try req.countersign(.provision, self.signer);
+                    break :blk self.store.managedFileProvisionTicketJson(alloc, req.metadata_group, req.*);
+                },
                 else => error.InvalidCatalogMutation,
             };
         }
@@ -103729,7 +103812,8 @@ fn runManagedHiddenTableRecovery() !void {
         .file_key_id = "next-disk",
         .field_key_id = "next-field",
     };
-    const rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &store, .call = RotationCatalog.call };
+    var rotation_source: RotationCatalog = .{ .store = &store, .signer = &signers[0] };
+    const rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &rotation_source, .call = RotationCatalog.call };
     const plain_ticket = try std.json.Stringify.valueAlloc(scratch, rotation_ticket.file, .{});
     try std.testing.expectError(error.StoreRootEnrollmentChanged, rotation_owner.stageRotation(secret, plain_ticket, stage_input));
     var wrong_stage = stage_input;
@@ -103866,7 +103950,8 @@ fn runManagedHiddenTableRecovery() !void {
     defer a.free(serving_snapshot);
     var cutover_root = try local.storage_db_root_signing_identity.load(a, io, rotation_reader.replica_root_dir);
     defer std.crypto.secureZero(u8, &cutover_root.seed);
-    const cutover_proof = try managed_file.RotationCutover.sign(a, rotation, rotation_ticket.file.reporter, cutover_root);
+    const cutover_generation = rotation_ticket.file.entry.installed.?.root.root_generation;
+    const cutover_proof = try managed_file.RotationCutover.signHybrid(a, rotation, rotation_ticket.file.reporter, cutover_generation, cutover_root, &signers[0]);
     const commit_cutover: managed_file.Command = .{ .commit_rotation = .{ .intent = rotation, .proof = cutover_proof } };
     const commit_bytes = try std.json.Stringify.valueAlloc(scratch, commit_cutover, .{});
     const cancellation = try std.json.Stringify.valueAlloc(scratch, cancel_rotation, .{});
@@ -103880,16 +103965,10 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expect((try receiver.getTable(a, group, second_table.table_id)) == null);
         try std.testing.expectEqualStrings(rotation_status, try receiver.managedTableFileControlJson(scratch, group, .{ .observe = reserve_rotation }));
         try receiver.applyStandaloneCommand(group, .{ .apply_managed_table_file = cancellation });
-        const cutover_floor = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-            .version = topology_protocol.managed_file_rotation_cutover_version,
-            .incarnation = cluster,
-            .member_count = 1,
-            .membership_fingerprint = @splat(7),
-        }, .{});
-        try receiver.applyStandaloneCommand(group, .{ .activate_topology_protocol = cutover_floor });
         try std.testing.expectError(error.StoreRootEnrollmentChanged, receiver.managedTableFileControlJson(a, group, .{ .preflight = commit_cutover }));
         try receiver.applyStandaloneCommand(group, .{ .apply_managed_table_file = commit_bytes });
-        const recovered_rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &receiver, .call = RotationCatalog.call };
+        var recovered_rotation_source: RotationCatalog = .{ .store = &receiver, .signer = &signers[0] };
+        const recovered_rotation_catalog: provisioner.ManagedFileCatalog = .{ .ptr = &recovered_rotation_source, .call = RotationCatalog.call };
         try std.testing.expectError(error.StoreRootEnrollmentChanged, rotation_reader.stageManagedFileRotation(a, io, rotation_owner, rotation_ticket.file, secret, recovered_rotation_catalog, .{}, stage_input));
         var cancelled_publication = rotation_publication;
         cancelled_publication.catalog = recovered_rotation_catalog;
@@ -103911,22 +103990,14 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqual(rotation_selection, restored_selection);
         try rotation_reader.fenceCohortRotation(a, io, rotation.plan, verified_rotation_selection, rotation_hard_state);
     }
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(a, group, .{ .preflight = commit_cutover }));
-    const cutover_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_rotation_cutover_version,
-        .incarnation = cluster,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = cutover_activation });
     var bad_commit = commit_cutover;
-    bad_commit.commit_rotation.proof.signature.?[0] ^= 1;
+    bad_commit.commit_rotation.proof.hybrid.?.signature[0] ^= 1;
     try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
     bad_commit = commit_cutover;
     bad_commit.commit_rotation.intent.rotation.wrapping_sha256[0] ^= 1;
     try std.testing.expectError(error.Forbidden, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
     bad_commit = commit_cutover;
-    bad_commit.commit_rotation.proof = try managed_file.RotationCutover.sign(a, rotation, rotation_ticket.file.reporter + 1, cutover_root);
+    bad_commit.commit_rotation.proof = try managed_file.RotationCutover.signHybrid(a, rotation, rotation_ticket.file.reporter + 1, cutover_generation, cutover_root, &signers[0]);
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(a, group, .{ .preflight = bad_commit }));
     _ = try store.managedTableFileControlJson(scratch, group, .{ .preflight = commit_cutover });
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, store.managedTableFileControlJson(a, group, .{ .observe = commit_cutover }));
@@ -103953,12 +104024,13 @@ fn runManagedHiddenTableRecovery() !void {
     const committed_bootstrap_bytes = try recovered_cutover.managedRaftBootstrapTicketJson(scratch, group, requests[0]);
     const committed_bootstrap = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, committed_bootstrap_bytes, .{});
     try std.testing.expectEqual(rotation.rotation, committed_bootstrap.file.entry.committedRotation().?);
+    var cutover_source: RotationCatalog = .{ .store = &recovered_cutover, .signer = &signers[0] };
     try testResumeManagedRotationFence(a, scratch, io, .{
         .node = rotation_reader,
         .ticket = &committed_bootstrap,
         .request = &requests[0],
         .keys = .{ .operator_secret = secret, .field_keyring_path = fields.path, .grant_secret = grant_secret },
-        .catalog = .{ .ptr = &recovered_cutover, .call = RotationCatalog.call },
+        .catalog = .{ .ptr = &cutover_source, .call = RotationCatalog.call },
         .selection = verified_rotation_selection,
         .stage = stage_input,
         .rotation_root = rotation_root,
@@ -103972,9 +104044,7 @@ fn runManagedHiddenTableRecovery() !void {
     try testManagedHybridRotationCutover(a, scratch, .{
         .root = root,
         .serving_snapshot = serving_snapshot,
-        .cutover_activation = cutover_activation,
-        .legacy_cutover = &commit_cutover,
-        .ticket = &rotation_ticket.file,
+        .commit = &commit_cutover,
         .rotation_request = rotation_request,
         .signing_root = &cutover_root,
     });
@@ -104091,6 +104161,7 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     const replica = @import("../../data/managed_replica.zig");
     const Catalog = struct {
         store: *ApplyStore,
+        signer: *const StoreRootSigning.PqIdentity,
         submissions: usize = 0,
         committed_snapshot: ?[]u8 = null,
         observed_work: ?u64 = null,
@@ -104107,7 +104178,14 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
         fn call(ptr: *anyopaque, alloc: std.mem.Allocator, context: @import("antfly_local_sources").api_operation.RequestContext, input: @import("../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
-            switch (input) {
+            var signed = input;
+            switch (signed) {
+                .managed_file_provision_ticket => |*ticket| try ticket.countersign(.provision, self.signer),
+                .managed_file_work_page => |*page| try page.countersign(self.signer),
+                .managed_raft_bootstrap_ticket => |*ticket| try ticket.countersign(.bootstrap, self.signer),
+                else => {},
+            }
+            switch (signed) {
                 .managed_file_provision_ticket => |request| return self.store.managedFileProvisionTicketJson(alloc, request.metadata_group, request),
                 .managed_file_work_page => |request| return self.store.managedFileWorkPageJson(alloc, request.metadata_group, request),
                 .managed_raft_bootstrap_ticket => |request| return self.store.managedRaftBootstrapTicketJson(alloc, request.metadata_group, request),
@@ -104133,16 +104211,11 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     var store = try ApplyStore.init(a, .{ .root_dir = path });
     defer store.deinit();
     try std.testing.expect(try store.snapshotBuilder().installSnapshot(a, group, 31, fixture.snapshot));
-    var backend: Catalog = .{ .store = &store };
+    var pq = (try StoreRootSigning.loadPqIdentity(a, io, fixture.node.replica_root_dir, plan.identity.root_incarnation)) orelse return error.StoreRootEnrollmentChanged;
+    defer std.crypto.secureZero(u8, &pq.seed);
+    var backend: Catalog = .{ .store = &store, .signer = &pq };
     defer if (backend.committed_snapshot) |snapshot| a.free(snapshot);
     const catalog: replica.ManagedFileCatalog = .{ .ptr = &backend, .call = Catalog.call };
-    const activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_rotation_selection_version,
-        .incarnation = plan.group.metadata_incarnation,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = activation });
     const cancel: managed_file.Command = .{ .cancel_rotation = fixture.prior };
     try store.applyStandaloneCommand(group, .{ .apply_managed_table_file = try std.json.Stringify.valueAlloc(scratch, cancel, .{}) });
     var next = fixture.prior;
@@ -104155,22 +104228,6 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     next.rotation.cut_index = fixture.input.cut.index;
     next.rotation.manifest_sha256 = fixture.manifest_sha256;
     const authorize: managed_file.Command = .{ .authorize_rotation = next };
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(scratch, group, .{ .preflight = authorize }));
-    const live_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_live_rotation_version,
-        .incarnation = plan.group.metadata_incarnation,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = live_activation });
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.managedTableFileControlJson(scratch, group, .{ .preflight = authorize }));
-    const received_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_received_rotation_version,
-        .incarnation = plan.group.metadata_incarnation,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = received_activation });
     var missing_wrapping = authorize;
     missing_wrapping.authorize_rotation.rotation.wrapping_key_refs.?.file = @splat(0);
     try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedTableFileControlJson(scratch, group, .{ .preflight = missing_wrapping }));
@@ -104186,7 +104243,8 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
         .generation_fn = Catalog.generation,
     }, catalog, .{});
     try std.testing.expectEqual(next.rotation.sequence, backend.observed_work.?);
-    const mounted_request = try fixture.node.managedRaftBootstrapRequest(a, io, authority, plan.group.group_id, work_reporter);
+    var mounted_request = try fixture.node.managedRaftBootstrapRequest(a, io, authority, plan.group.group_id, work_reporter);
+    try mounted_request.countersign(.bootstrap, &pq);
     const mounted_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, mounted_request);
     const mounted_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, mounted_bytes, .{});
     const voters = try mounted_boot.voterIds(a, mounted_request);
@@ -104234,22 +104292,16 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     const previous_marker = try dir.readFileAlloc(io, marker, scratch, .limited(16 * 1024));
     try fixture.node.fenceCohortRotation(a, io, plan, selection, stage.hard_state);
 
-    var signing_root = try StoreRootSigning.load(a, io, fixture.node.replica_root_dir);
-    defer std.crypto.secureZero(u8, &signing_root.seed);
-    var pq = try StoreRootSigning.preparePqIdentity(a, io, fixture.node.replica_root_dir);
-    defer std.crypto.secureZero(u8, &pq.seed);
-    const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
-    const enrollment_bytes = try enrollment_http.encodePqEnrollmentAlloc(scratch, plan.identity, signing_root, pq);
-    const enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, enrollment_bytes, .{});
-    try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try enrollment.toDomain(), .{}) });
     var header = (try store.readStore(scratch, group, plan.identity.store_id, false)).?;
     header.reporter_incarnation += 1;
     try store.applyStandaloneCommand(group, .{ .register_store = header });
-    const request = try fixture.node.managedRaftBootstrapRequest(a, io, .{
+    var request = try fixture.node.managedRaftBootstrapRequest(a, io, .{
         .metadata_group_id = group,
         .metadata_incarnation = plan.group.metadata_incarnation,
     }, plan.group.group_id, header.reporter_incarnation);
-    const resumed_stage_request = try fixture.node.managedFileRotationRequest(a, io, authority, plan.group.group_id, header.reporter_incarnation, next.rotation.sequence);
+    try request.countersign(.bootstrap, &pq);
+    var resumed_stage_request = try fixture.node.managedFileRotationRequest(a, io, authority, plan.group.group_id, header.reporter_incarnation, next.rotation.sequence);
+    try resumed_stage_request.countersign(.provision, &pq);
     const resumed_stage_bytes = try store.managedFileProvisionTicketJson(scratch, group, resumed_stage_request);
     const resumed_stage = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, resumed_stage_bytes, .{});
     try std.testing.expectEqual(next.rotation, try resumed_stage.entry.pendingRotation(a, next.rotation.sequence));
@@ -104262,10 +104314,11 @@ fn testSubmitManagedFencedRotation(a: std.mem.Allocator, scratch: std.mem.Alloca
     try std.testing.expectEqual(selection, (try fixture.node.readCohortSelection(a, io, plan)).?);
     try replica.Replica.resumeFencedRotation(a, io, fixture.node, boot, request, keys.operator_secret, keys.field_keyring_path, keys.grant_secret, catalog, .{});
     try std.testing.expectEqual(@as(usize, 2), backend.submissions);
-    const committed_request = try fixture.node.managedFileRotationRequest(a, io, .{
+    var committed_request = try fixture.node.managedFileRotationRequest(a, io, .{
         .metadata_group_id = group,
         .metadata_incarnation = plan.group.metadata_incarnation,
     }, plan.group.group_id, header.reporter_incarnation, selection.rotation.?.sequence);
+    try committed_request.countersign(.provision, &pq);
     const committed_bytes = try store.managedFileProvisionTicketJson(scratch, group, committed_request);
     const committed = try std.json.parseFromSliceLeaky(managed_file.Ticket, scratch, committed_bytes, .{});
     try std.testing.expect(committed.entry.hasHybridRotationCutover());
@@ -104391,14 +104444,6 @@ fn testCancelManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, i
     const request = fixture.request;
     const cancelled_sequence = fixture.intent.rotation.sequence;
     const cancel_command: managed_file.Command = .{ .request_rotation_cancel_recovery = fixture.intent };
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, fixture.store.managedTableFileControlJson(scratch, group, .{ .preflight = cancel_command }));
-    const cancellation_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_rotation_cancel_recovery_version,
-        .incarnation = plan.group.metadata_incarnation,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try fixture.store.applyStandaloneCommand(group, .{ .activate_topology_protocol = cancellation_activation });
 
     const cancellation_boot_bytes = try fixture.store.managedRaftBootstrapTicketJson(scratch, group, request);
     const cancellation_boot = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, cancellation_boot_bytes, .{});
@@ -104477,41 +104522,21 @@ fn testCaptureManagedRotation(a: std.mem.Allocator, scratch: std.mem.Allocator, 
 fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Allocator, fixture: struct {
     root: []const u8,
     serving_snapshot: []const u8,
-    cutover_activation: []const u8,
-    legacy_cutover: *const managed_file.Command,
-    ticket: *const managed_file.Ticket,
+    commit: *const managed_file.Command,
     rotation_request: managed_file.TicketRequest,
     signing_root: *const StoreRootSigning.State,
 }) !void {
-    const rotation = fixture.legacy_cutover.commit_rotation.intent;
+    const rotation = fixture.commit.commit_rotation.intent;
     const group = rotation.plan.group.metadata_group_id;
     const cutover_root = fixture.signing_root.*;
     const hybrid_root = try std.fmt.allocPrint(scratch, "{s}-hybrid-cutover", .{fixture.root});
     var hybrid_store = try ApplyStore.init(a, .{ .root_dir = hybrid_root });
     defer hybrid_store.deinit();
     try std.testing.expect(try hybrid_store.snapshotBuilder().installSnapshot(a, group, 31, fixture.serving_snapshot));
-    try hybrid_store.applyStandaloneCommand(group, .{ .activate_topology_protocol = fixture.cutover_activation });
-    var pq_seed: [32]u8 = @splat(211);
-    defer std.crypto.secureZero(u8, &pq_seed);
-    const pq_public = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
-    var pq_signer: StoreRootSigning.PqIdentity = .{ .seed = pq_seed, .root_incarnation = cutover_root.root_incarnation, .key_id = StoreRootSigning.pqKeyId(&pq_public) };
-    defer std.crypto.secureZero(u8, &pq_signer.seed);
-    const enrollment_http = @import("../../api/store_root_enrollment_http.zig");
-    const pq_enrollment_wire = try enrollment_http.encodePqEnrollmentAlloc(scratch, rotation.plan.identity, cutover_root, pq_signer);
-    const pq_enrollment = try std.json.parseFromSliceLeaky(enrollment_http.Request, scratch, pq_enrollment_wire, .{});
-    try hybrid_store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = try std.json.Stringify.valueAlloc(scratch, try pq_enrollment.toDomain(), .{}) });
-    const root_generation = fixture.ticket.entry.installed.?.root.root_generation;
-    const hybrid_proof = try managed_file.RotationCutover.signHybrid(a, rotation, fixture.ticket.reporter, root_generation, cutover_root, &pq_signer);
-    const hybrid_commit: managed_file.Command = .{ .commit_rotation = .{ .intent = rotation, .proof = hybrid_proof } };
-    try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = fixture.legacy_cutover.* }));
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = hybrid_commit }));
-    const hybrid_activation = try std.json.Stringify.valueAlloc(scratch, topology_protocol.Activation{
-        .version = topology_protocol.managed_file_rotation_cutover_pq_version,
-        .incarnation = rotation.plan.group.metadata_incarnation,
-        .member_count = 1,
-        .membership_fingerprint = @splat(7),
-    }, .{});
-    try hybrid_store.applyStandaloneCommand(group, .{ .activate_topology_protocol = hybrid_activation });
+    const hybrid_commit = fixture.commit.*;
+    var unsigned_commit = hybrid_commit;
+    unsigned_commit.commit_rotation.proof = try managed_file.RotationCutover.sign(a, rotation, hybrid_commit.commit_rotation.proof.reporter, cutover_root);
+    try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = unsigned_commit }));
     var tampered_hybrid = hybrid_commit;
     tampered_hybrid.commit_rotation.proof.hybrid.?.mldsa87 = null;
     try std.testing.expectError(error.Forbidden, hybrid_store.managedTableFileControlJson(a, group, .{ .preflight = tampered_hybrid }));
@@ -104545,8 +104570,10 @@ fn testManagedHybridRotationCutover(a: std.mem.Allocator, scratch: std.mem.Alloc
     modified_entry.rotation.?.cutover.?.hybrid.?.mldsa87.?[0] ^= 1;
     modified_row.value = try std.json.Stringify.valueAlloc(scratch, modified_entry, .{});
     try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, modified_rows));
-    modified_entry.rotation.?.cutover = fixture.legacy_cutover.commit_rotation.proof;
+    modified_entry.rotation.?.cutover = unsigned_commit.commit_rotation.proof;
     modified_row.value = try std.json.Stringify.valueAlloc(scratch, modified_entry, .{});
+    try std.testing.expectError(error.Forbidden, managed_file.validateStored(a, group, cutover_address, modified_row.value));
+    try std.testing.expectError(error.InvalidMetadataSnapshot, validateMetadataSnapshotRows(a, group, modified_rows));
     try std.testing.expectError(error.InvalidMetadataSnapshot, requireSnapshotRetainsEnrollments(a, group, hybrid_rows, modified_rows));
 }
 

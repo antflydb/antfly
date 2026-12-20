@@ -9585,7 +9585,6 @@ pub const DataServer = struct {
     checkpoint_read_issuer: ?CheckpointReadCapability.Issuer = null,
     managed_file_running: std.atomic.Value(bool) = .init(false),
     managed_file_sweep: @import("managed_replica.zig").ManagedFileSweep = .{},
-    managed_read_auth: @import("managed_replica.zig").ManagedReadAuth = .{},
     managed_file_next_at_ns: u64 = 0,
     graph_cleanup_running: std.atomic.Value(bool) = .init(false),
     graph_cleanup_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
@@ -13886,7 +13885,7 @@ pub const DataServer = struct {
 
     fn callManagedFileCatalog(ptr: *anyopaque, a: std.mem.Allocator, context: antfly.public_api.operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.managed_read_auth.call(a, self.dataRaftIo(), self.write_source.replica_root_dir, self.status_source, context, input);
+        return @import("managed_replica.zig").authenticatedManagedRead(a, self.dataRaftIo(), self.write_source.replica_root_dir, self.status_source, context, input);
     }
 
     fn runManagedFileRound(self: *DataServer) !void {

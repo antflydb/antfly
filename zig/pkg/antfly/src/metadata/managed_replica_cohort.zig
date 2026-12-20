@@ -223,7 +223,7 @@ pub const Replica = struct {
         if (!std.meta.eql(self.identity, candidate.identity) or self.reporter_incarnation != candidate.reporter)
             return error.StoreRootEnrollmentChanged;
         try self.verify(try scope.digest(), scope.range.metadata_incarnation);
-        try self.verifyPq(scope, if (candidate.verifier) |*public| public else null);
+        try self.verifyPq(scope, if (candidate.verifier) |*public| public else return error.StoreRootEnrollmentChanged);
     }
 
     fn verify(self: Replica, scoped: [32]u8, cluster: [32]u8) !void {

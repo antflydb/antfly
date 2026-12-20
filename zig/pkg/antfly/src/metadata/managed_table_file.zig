@@ -212,13 +212,11 @@ pub const OfferRequest = struct {
         return result;
     }
 
-    pub fn offer(self: OfferRequest, a: std.mem.Allocator, secret: []const u8, root: signing.State, pq: ?*const signing.PqIdentity) !ReservationOffer {
+    pub fn offer(self: OfferRequest, a: std.mem.Allocator, secret: []const u8, root: signing.State, signer: *const signing.PqIdentity) !ReservationOffer {
         const identity = self.slot.identity;
-        if (self.pq_key_id) |id| {
-            const signer = pq orelse return error.StoreRootEnrollmentChanged;
-            if (signer.root_incarnation != identity.root_incarnation or !std.crypto.timing_safe.eql([32]u8, signer.key_id, id))
-                return error.StoreRootEnrollmentChanged;
-        } else if (pq != null) return error.StoreRootEnrollmentChanged;
+        const id = self.pq_key_id orelse return error.StoreRootEnrollmentChanged;
+        if (signer.root_incarnation != identity.root_incarnation or !std.crypto.timing_safe.eql([32]u8, signer.key_id, id))
+            return error.StoreRootEnrollmentChanged;
         if (root.root_incarnation != identity.root_incarnation or !std.mem.eql(u8, &root.public_key, &identity.public_key))
             return error.StoreRootEnrollmentChanged;
         const replica: keys.ManagedTableReplica = .{ .group = self.scope.range, .store_enrollment = try identity.digest() };
@@ -236,10 +234,8 @@ pub const OfferRequest = struct {
         try plan.validate();
         const digest = try ReservationOffer.digest(a, plan);
         var result: ReservationOffer = .{ .plan = plan, .signature = try root.sign(&digest) };
-        if (pq) |signer| {
-            const message = countersignatureMessage(digest, result.signature, signer.key_id);
-            result.mldsa87 = try proofs.Family.offer.sign(signer, &message);
-        }
+        const message = countersignatureMessage(digest, result.signature, signer.key_id);
+        result.mldsa87 = try proofs.Family.offer.sign(signer, &message);
         return result;
     }
 };
@@ -258,7 +254,7 @@ pub const ReservationOffer = struct {
     }
 
     pub fn command(self: ReservationOffer) Command {
-        return if (self.mldsa87 != null) .{ .reserve_offer = self } else .{ .reserve = self.plan };
+        return .{ .reserve_offer = self };
     }
 
     pub fn verifyEnrollment(self: *const ReservationOffer, a: std.mem.Allocator, public: ?*const signing.PqPublicKey) !void {
@@ -281,7 +277,7 @@ pub const ReservationOffer = struct {
 
     pub fn verify(self: ReservationOffer, a: std.mem.Allocator, expected: OfferRequest, public: ?*const signing.PqPublicKey) !void {
         const plan = self.plan;
-        const expected_key: ?[32]u8 = if (public) |key| signing.pqKeyId(key) else null;
+        const expected_key: ?[32]u8 = signing.pqKeyId(public orelse return error.StoreRootEnrollmentChanged);
         if (!std.meta.eql(expected.pq_key_id, expected_key)) return error.StoreRootEnrollmentChanged;
         try plan.validate();
         if (!std.meta.eql(plan.group, expected.scope.range) or !std.meta.eql(plan.identity, expected.slot.identity) or
@@ -1492,7 +1488,7 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         const pq_seed: [32]u8 = @splat(19);
         const public = (try signing.MLDSA87.KeyPair.generateDeterministic(pq_seed)).public_key.toBytes();
         const pq: signing.PqIdentity = .{ .root_incarnation = identity.root_incarnation, .seed = pq_seed, .key_id = signing.pqKeyId(&public) };
-        try ack.verifyEnrollment(null, .fresh);
+        try std.testing.expectError(error.Forbidden, ack.verifyEnrollment(null, .fresh));
         try ack.verifyEnrollment(&public, .retained);
         try std.testing.expectError(error.Forbidden, ack.verifyEnrollment(&public, .fresh));
         const legacy = try std.json.Stringify.valueAlloc(scratch, ack, .{});
@@ -1522,7 +1518,6 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         const decoded = try std.json.parseFromSliceLeaky(ReservationOffer, scratch, wire, .{});
         try decoded.verify(a, assignment, &public);
         try validateCommand(a, try std.json.Stringify.valueAlloc(scratch, decoded.command(), .{}));
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, assignment.offer(a, secret, owner_root, null));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, decoded.verify(a, assignment, &other));
         var changed_registration = assignment;
         changed_registration.slot.identity.root_incarnation += 1;
@@ -1532,9 +1527,9 @@ test "managed table file acknowledgment authenticates the physical owner and cur
         try std.testing.expectError(error.Forbidden, unsigned.verify(a, assignment, &public));
         changed_registration = assignment;
         changed_registration.pq_key_id = null;
-        const old_response = try changed_registration.offer(a, secret, owner_root, null);
-        try std.testing.expectEqualDeep(old_response.plan, decoded.plan);
-        try std.testing.expectError(error.Forbidden, old_response.verify(a, assignment, &public));
+        try std.testing.expect(unsigned.command() == .reserve_offer);
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, unsigned.verify(a, changed_registration, null));
+        try std.testing.expectError(error.StoreRootEnrollmentChanged, changed_registration.offer(a, secret, owner_root, &pq));
 
         const command: Command = .{ .acknowledge = .{ .plan = plan, .installed = hybrid } };
         try std.testing.expectEqual(@import("topology_protocol.zig").managed_file_installation_pq_version, command.proofProtocolVersion().?);
