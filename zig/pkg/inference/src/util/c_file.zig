@@ -704,6 +704,32 @@ pub fn prefetchFile(
     return prefetchFileContents(io, allocator, fd, file_size, workers);
 }
 
+/// Read a file once, in order, so the page cache holds it before a loader
+/// that consumes every byte touches the mapping. A cold mapping is otherwise
+/// read through page faults: one readahead window per fault where access is
+/// sequential and one page per fault where the tensor region is advised
+/// random, both several times slower than a plain read stream. Returns the
+/// bytes read; zero where the platform has no file advice.
+pub fn readAheadFile(allocator: std.mem.Allocator, path: []const u8) !u64 {
+    if (comptime !supports_posix_file_advice) return 0;
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    const fd = try openReadOnlyZ(path_z);
+    defer closeFd(fd);
+    const file_size = try fileSizeFromFd(fd);
+    if (file_size == 0) return 0;
+    _ = c.posix_fadvise(fd, 0, @intCast(file_size), c.POSIX_FADV_SEQUENTIAL);
+    const buffer = try std.heap.page_allocator.alloc(u8, 8 * 1024 * 1024);
+    defer std.heap.page_allocator.free(buffer);
+    var offset: u64 = 0;
+    while (offset < file_size) {
+        const n = try readAt(fd, buffer[0..@intCast(@min(file_size - offset, buffer.len))], offset);
+        if (n == 0) return error.IncompleteRead;
+        offset += n;
+    }
+    return offset;
+}
+
 fn prefetchFileContents(io: std.Io, allocator: std.mem.Allocator, fd: std.posix.fd_t, file_size: u64, workers: usize) !FilePrefetchResult {
     const Worker = struct {
         fd: std.posix.fd_t,
@@ -1104,6 +1130,8 @@ test "prefetchFile reads every byte with bounded workers" {
     var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{ .truncate = true });
     try file.writeStreamingAll(std.testing.io, payload);
     file.close(std.testing.io);
+
+    if (comptime supports_posix_file_advice) try std.testing.expectEqual(@as(u64, payload.len), try readAheadFile(allocator, path));
 
     var inline_io = std.Io.Threaded.init(allocator, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
     defer inline_io.deinit();
