@@ -1,0 +1,82 @@
+# Tenant gateway contract v1
+
+A hosted service and a self-managed application use the same database
+contract. The gateway authenticates the credential, selects one authorized
+application tenant and intersects its current table rights with the issued
+grant. Route selection and the billing account remain separate from this
+tenant. The gateway strips inbound principal and service headers. Keep the
+assertion signing authority private to the intended deployment.
+
+## Rollout
+
+1. Bootstrap the local operator on a private listener. Create the private
+   grants table and publish mandatory and permissive policies before serving.
+   Pin physical IDs and publication generations in the
+   [tenant profile](../reference/auth.md#tenant-policies). Configure each
+   owner and ingress, including enforced service authentication for RPC.
+2. A local operator calls GET /db/v1/status on **each** participating API
+   server. The optional X-Antfly-Tenant-Gateway header contains JSON for the
+   running profile. Use the Go SDK method TenantGatewayCapabilities or
+   ParseTenantGatewayCapabilities. Version 1 reports grants_table_id (zero
+   means no live grants), grant_epoch, gateway_sql_writes, pgwire_reads,
+   pgwire_writes, pgwire_sessions, pgwire_transactions and tenant_tools.
+   Match the intended configuration hash and physical IDs separately.
+   This header describes deployment support. It grants no table privileges.
+3. Keep routing closed during incomplete upgrades, stale acknowledgements,
+   unknown versions or incompatible capabilities. Require live grants for
+   managed tenants. Rotate the grant epoch on recovery and reconcile from
+   the current issuer before opening traffic. Never retry a failed tenant
+   request with broader credentials.
+
+## Issuance and withdrawal
+
+Use TenantGatewayIdentity with the configured issuer, a stable subject per
+credential and one selected TenantID. Principal returns the grant identity.
+The SDK restricts issuers to a single component without a colon. Use a
+different signing secret per deployment. Do not send operator credentials
+through the customer gateway.
+
+The issuer serializes intent per identity. Use SetTenantGatewayGrant with
+expected version zero to create, then GetTenantGatewayGrant for the document
+version to supply on replacement or withdrawal. Versions protect concurrent
+writes. Positive revision numbers bind assertions to decisions and must
+increase, even across reactivation. Each new base grant starts without
+publication privileges. Issue any evidence ACL separately using the staged
+knowledge APIs. Keep raw source material private.
+
+Use TenantGatewayAssertion.Validate with the intended lifetime before
+queuing a grant. It checks the same scope and 4 KiB transport bound as
+Sign without needing a signing key. A definite version conflict returns
+ErrTenantGrantConflict. Re-read after an uncertain commit.
+
+TenantGatewayAssertion.Sign accepts exact readable tables, a positive
+revision and a lifetime of one second to five minutes. It signs a user
+assertion for the antfly:tenant audience. The returned value goes in
+X-Antfly-Trusted-Principal. A single optional SQL mutation target needs its
+readable name and trusted physical ID, profile approval and grant permission.
+The server applies each relation's policy and checks the grant before
+releasing results. See [gateway SQL writes](../reference/auth.md#gateway-sql-writes)
+for the supported statements. Reject any extra restrictions the gateway
+cannot faithfully represent.
+
+Stop issuing tokens when withdrawal is requested. RevokeTenantGatewayGrant
+writes a disabled tombstone with a newer revision. Keep it to fence stale
+workers. A timeout can mean the write committed. Re-read and compare before
+acknowledging or retrying. Never overwrite a newer decision. A grant change
+visible at the final authorization check blocks release. Bytes already
+released cannot be recalled. The gateway must also revalidate long-lived
+sessions and close them when the selected identity or its rights change.
+
+The local six-process test test_tenant_gateway_sdk in
+zig/e2e/antfly/test_tenant_failover.py exercises the Go issuer against the
+native verifier, conditional updates, withdrawal and reactivation.
+
+For small evidence exclusions, pass the complete Withdrawn list with every
+base grant replacement. The private document still has a 2 KiB limit. Use
+the staged contribution APIs for larger, expiring visibility sets.
+
+An authenticated gateway with a live grant may qualify its SQL connection
+by sending an empty POST to /db/v1/sql with X-Antfly-SQL-Probe set to 12 and
+X-Antfly-SQL-Fence set to capability-probe-v12. Check the capability and
+empty completion receipt on that socket before dispatch. Private settlement
+and acknowledgement still require a separate operator credential.

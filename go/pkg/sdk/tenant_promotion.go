@@ -49,6 +49,9 @@ func (c *AntflyClient) publicationGrant(ctx context.Context, key string) (Tenant
 		return grant, 0, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return grant, 0, ErrTenantGrantNotFound
+	}
 	if resp.StatusCode != http.StatusOK {
 		return grant, 0, errors.New("credential grant unavailable")
 	}
@@ -152,6 +155,9 @@ func (c *AntflyClient) replaceTenantGrant(ctx context.Context, key string, versi
 	result, err := tx.Commit(ctx, map[string]BatchRequest{"tenant_grants": {Inserts: map[string]any{key: doc}, SyncLevel: SyncLevelWrite}})
 	if err != nil {
 		return 0, err
+	}
+	if result != nil && result.Status == "aborted" && result.Conflict != nil && result.Conflict.Kind == TransactionConflictVersionConflict {
+		return 0, ErrTenantGrantConflict
 	}
 	if result == nil || result.Status != "committed" || result.Conflict != nil {
 		return 0, errors.New("grant rotation not confirmed")
