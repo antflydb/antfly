@@ -61,12 +61,17 @@ pub const Projection = struct {
     repaired: bool,
     conflict: bool,
     unchanged_prefix: usize,
+    review_crop: bool = false,
 
     pub fn quality(self: Projection, a: Allocator, base: []const u8, original: []const u8) ![]u8 {
         // Keep the original reader response out of literal text and chunks.
         // Bound repeated provenance for very large or malformed responses.
         if (base.len < 2 or base[0] != '{' or base[base.len - 1] != '}') return error.InvalidDocumentExtractionManifest;
-        const detail = try std.json.Stringify.valueAlloc(a, .{
+        const detail = if (self.review_crop) try std.json.Stringify.valueAlloc(a, .{
+            .review_crop = true,
+            .reader_output = original,
+            .reader_bytes = original.len,
+        }, .{}) else try std.json.Stringify.valueAlloc(a, .{
             .generated_figure = self.figure,
             .native_stamp_restored = self.repaired,
             .native_stamp_conflict = self.conflict,

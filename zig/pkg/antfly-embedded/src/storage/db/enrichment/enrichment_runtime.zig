@@ -24899,8 +24899,8 @@ fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extracti
     if ((config.max_ocr_recovery_regions orelse 0) == 0 or unit.ocr_recovery != null) return null;
     if (std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) {
         if (!extraction_completion.permitsRegionRecovery(unit.extraction_warning orelse "")) return null;
-        // One footer cannot corroborate multiple bands. Use one full-page
-        // alternate read under the same admission and invocation limits.
+        // One footer cannot corroborate multiple bands. Use one alternate
+        // read, narrowed to a detail only on a qualifying photograph.
         if (config.ocr_recovery_model.len != 0 and
             (!@hasField(document_extraction_mod.Config, "ocr_recovery_generator_json") or config.ocr_recovery_generator_json.len == 0) and
             unit.page_number != null and unit.tables_json == null and document_extraction_mod.footerIdentifier(unit.text)) return .quality_retry;
@@ -24911,7 +24911,7 @@ fn recoveryRoute(config: document_extraction_mod.Config, unit: document_extracti
     const quality = document_extraction_mod.pageQuality(unit);
     if (quality.status != .needs_review or quality.partial_review) return null;
     // A crop must not discard the only copy of a quarantined description.
-    if (std.mem.indexOf(u8, unit.ocr_output_quality orelse "", "\"generated_figure\":true") != null) return null;
+    if (document_extraction_mod.hasReviewCrop(unit) or std.mem.indexOf(u8, unit.ocr_output_quality orelse "", "\"generated_figure\":true") != null) return null;
     if (quality.retryReason(unit) == .uncovered_text_regions and document_extraction_mod.hasMissingContactLabels(unit) and unit.page_number != null and std.mem.eql(u8, unit.extraction_status orelse "", "completed") and unit.text_regions.len == 0 and unit.text_blocks.len == 0) return .contact_sheet;
     if (quality.retryReason(unit) == .identifier_disagreement) return null;
     if (document_extraction_mod.footerIdentifier(unit.text) or quality.retryReason(unit) == .identifier_unverified) return .photo;
@@ -24956,6 +24956,8 @@ const RegionRecoveryOutcome = union(enum) {
     reader_warning,
     prompt_echo,
     reference_mismatch,
+    footer_echo,
+    generated_description,
     review_only,
     failed: anyerror,
 };
@@ -25176,7 +25178,7 @@ fn recoverTruncatedPdfPage(
         if (output.warning != null) return .reader_warning;
         if (document_extraction_mod.isOcrPromptEcho(line, document_extraction_mod.effectiveOcrPrompt(config))) return .prompt_echo;
         if (full_page and std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr")) {
-            return try retainAlternateEvidence(alloc, unit, line, config.ocr_quality);
+            return try retainAlternateEvidence(alloc, unit, .page, line, config.ocr_quality);
         }
         if (!inspect_photo and pdf_evidence.hasFigure(line)) return .reference_mismatch;
         if (plan.require_text_per_band and !document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
@@ -25215,20 +25217,22 @@ fn recoverTruncatedPdfPage(
     if (!full_page and !inspect_photo and !corroboration.complete()) return .reference_mismatch;
     try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
     if (inspect_photo) {
-        // Retain the existing ID verbatim. Region text is model evidence,
-        // not a verified transcription. Reject echoes and conflicting IDs.
-        const footer = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
-        if (text.items.len < 8 or !document_extraction_mod.hasMeaningfulOcrContent(text.items)) return .empty_band_result;
-        var tokens = std.mem.tokenizeAny(u8, text.items, " \t\r\n:|,;[](){}<>.!?");
-        while (tokens.next()) |token| if (document_extraction_mod.footerIdentifier(token) and std.mem.startsWith(u8, token, footer[0..2])) return .reference_mismatch;
         // Never inject a decoded barcode into the searchable transcript.
         const evidence_json = try std.json.Stringify.valueAlloc(work, .{ .bbox = plan.boxes[0].rasterBbox(), .width = page.width, .height = page.height, .crop_quad = quad, .code128 = if (barcode) |*id| id.slice() else null }, .{});
         defer work.free(evidence_json);
         const mismatch = if (barcode) |*id| !recovery.containsCode(text.items, id.slice()) else false;
         const warning = try std.fmt.allocPrint(alloc, "{s};uncovered_text_regions;region_calls={d};rotation_ccw={d};photo_evidence={s}{s}", .{ unit.extraction_warning orelse "", calls.*, if (photo.?.sideways) @as(u16, 90) else 0, evidence_json, if (mismatch) ";barcode_disagreement" else "" });
+        // Publish coordinates and review evidence together. Allocation failure
+        // or rejection must leave the prior page diagnostics intact.
+        errdefer alloc.free(warning);
+        const outcome = try retainAlternateEvidence(alloc, unit, .crop, text.items, config.ocr_quality);
+        if (outcome != .review_only) {
+            alloc.free(warning);
+            return outcome;
+        }
         if (unit.extraction_warning) |v| alloc.free(v);
         unit.extraction_warning = warning;
-        return try retainAlternateEvidence(alloc, unit, text.items, config.ocr_quality);
+        return outcome;
     }
     var replacement = try cloneDocumentExtractionUnit(alloc, unit.*);
     errdefer replacement.deinit(alloc);
@@ -25250,12 +25254,28 @@ fn recoverTruncatedPdfPage(
 
 // A matching footer establishes page identity only. It cannot corroborate
 // a model's claims about a photograph or any additional text on that page.
-fn retainAlternateEvidence(a: Allocator, unit: *document_extraction_mod.Unit, line: []const u8, config: document_extraction_mod.TextQualityConfig) !RegionRecoveryOutcome {
+fn retainAlternateEvidence(a: Allocator, unit: *document_extraction_mod.Unit, scope: enum { page, crop }, line: []const u8, config: document_extraction_mod.TextQualityConfig) !RegionRecoveryOutcome {
     if (!document_extraction_mod.hasMeaningfulOcrContent(line)) return .empty_band_result;
-    if (std.mem.eql(u8, unit.extraction_status orelse "", "failed_ocr") and document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
+    // A full page must corroborate its stamp. A detail deliberately
+    // excludes the footer, so only compare identifiers actually observed.
+    if (scope == .crop) {
+        const stamp = std.mem.trim(u8, unit.text, &std.ascii.whitespace);
+        if (!document_extraction_mod.footerIdentifier(stamp)) return .missing_reference;
+        var echo = false;
+        var tokens = std.mem.tokenizeAny(u8, line, " \t\r\n:|,;[](){}<>.!?\"'");
+        while (tokens.next()) |token| {
+            if (!document_extraction_mod.footerIdentifier(token) or !std.mem.startsWith(u8, token, stamp[0..2])) continue;
+            if (!std.mem.eql(u8, stamp, token)) return .reference_mismatch;
+            echo = true;
+        }
+        if (echo) return .footer_echo;
+        if (pdf_evidence.hasFigure(line)) return .generated_description;
+        if (line.len < 4) return .empty_band_result;
+        if (line.len > 8192) return .output_limit;
+    } else if (document_extraction_mod.identifiersConflict(unit.text, line)) return .reference_mismatch;
     const base = try document_extraction_mod.pdfOutputQualityAlloc(a, document_extraction_mod.assessTextQuality(unit.text, config), unit.text);
     defer a.free(base);
-    const detail = pdf_evidence.Projection{ .literal = unit.text, .figure = true, .conflict = false, .repaired = false, .unchanged_prefix = unit.text.len };
+    const detail = pdf_evidence.Projection{ .literal = unit.text, .figure = scope == .page, .review_crop = scope == .crop, .conflict = false, .repaired = false, .unchanged_prefix = unit.text.len };
     const quality = try detail.quality(a, base, line);
     if (unit.ocr_output_quality) |previous| a.free(previous);
     unit.ocr_output_quality = quality;
@@ -29703,7 +29723,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         }
         // Do not replace quarantined prose with a fresh reader guess when
         // the native layer cannot establish the remaining literal evidence.
-        if (std.mem.eql(u8, old.method, "ocr_photo_candidate") or std.mem.indexOf(u8, old.ocr_output_quality orelse "", "\"generated_figure\":true") != null) return self.acceptUnit(old, null);
+        if (document_extraction_mod.hasReviewCrop(old.*) or std.mem.eql(u8, old.method, "ocr_photo_candidate") or std.mem.indexOf(u8, old.ocr_output_quality orelse "", "\"generated_figure\":true") != null) return self.acceptUnit(old, null);
         const alternate = try document_extraction_mod.recoveryReaderConfigAlloc(a, self.config);
         defer if (alternate) |v| a.free(v);
         var config = self.config;
@@ -58997,7 +59017,18 @@ test "PDF evidence uncorroborated alternate text cannot clear a failed page" {
     const a = std.testing.allocator;
     var unit = try cloneDocumentExtractionUnit(a, .{ .unit_id = @constCast("page:1"), .unit_type = @constCast("page"), .text = @constCast("AB00000012"), .method = @constCast("pdf_text"), .extraction_status = @constCast("failed_ocr"), .extraction_warning = @constCast("ReadOutputTruncated"), .ocr_attempted = true });
     defer unit.deinit(a);
-    try std.testing.expect(try retainAlternateEvidence(a, &unit, "Invented details AB00000012", .{}) == .review_only);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .page, "DIPLOMA", .{}) == .reference_mismatch);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .crop, "<figure>plates</figure>", .{}) == .generated_description);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .crop, "AB00000012", .{}) == .footer_echo);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .crop, "AB00000012 AB00000013", .{}) == .reference_mismatch);
+    try std.testing.expect(unit.ocr_output_quality == null);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .crop, "DIPLOMA", .{}) == .review_only);
+    try std.testing.expect(std.mem.indexOf(u8, unit.ocr_output_quality.?, "DIPLOMA") != null);
+    try std.testing.expect(document_extraction_mod.hasReviewCrop(unit));
+    try std.testing.expect(std.mem.indexOf(u8, unit.ocr_output_quality.?, "generated_figure") == null);
+    try std.testing.expectEqualStrings("AB00000012", unit.text);
+    try std.testing.expect(document_extraction_mod.pageQuality(unit).status == .unresolved);
+    try std.testing.expect(try retainAlternateEvidence(a, &unit, .page, "Invented details AB00000012", .{}) == .review_only);
     try std.testing.expectEqualStrings("AB00000012", unit.text);
     try std.testing.expect(document_extraction_mod.pageQuality(unit).status == .unresolved);
     try std.testing.expect(std.mem.indexOf(u8, unit.ocr_output_quality.?, "Invented details") != null);

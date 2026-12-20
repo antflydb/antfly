@@ -293,6 +293,59 @@ test "ruled reader context preserves each band and never includes neighboring te
 /// Require several tiles with short strokes across multiple scanlines, off
 /// the footer. A flat image or isolated grid rules cannot meet that test.
 pub const Photo = struct { box: Box, sideways: bool };
+
+/// Prefer a short printed heading inside a dark frame over texture elsewhere
+/// in a photograph. Sample an uninterrupted light margin, dark surround and
+/// several rows of separated strokes below it. Bound candidate work even on
+/// adversarial stripes. Coordinates are in the admitted raster.
+fn framedHeading(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Box {
+    var remaining: usize = 64;
+    var y: u32 = 8;
+    while (y < h * 9 / 10) : (y += 4) {
+        try owner.check();
+        const row = rgba[y * stride ..];
+        var x: u32 = 0;
+        while (x < w) {
+            if (row[x * 4 + 1] < 144) {
+                x += 1;
+                continue;
+            }
+            const left = x;
+            while (x < w and row[x * 4 + 1] >= 144) x += 1;
+            const width = x - left;
+            if (width < 96 or width > @min(768, w / 2)) continue;
+            const pad = width / 14;
+            const depth = width / 8;
+            if (left < pad or x + pad > w or y < pad or y + depth >= h * 9 / 10) continue;
+            if (row[(left - pad / 2) * 4 + 1] > 72 or row[(x + pad / 2) * 4 + 1] > 72) continue;
+            const above = rgba[(y - pad) * stride ..];
+            var dark: u32 = 0;
+            for (0..10) |i| if (above[(left + width * i / 10) * 4 + 1] < 72) {
+                dark += 1;
+            };
+            if (dark < 8) continue;
+            if (remaining == 0) return null;
+            remaining -= 1;
+            var marked: usize = 0;
+            for (y + 1..y + depth) |line| {
+                const band = rgba[line * stride ..];
+                var prev: usize = left;
+                var strokes: usize = 0;
+                for (left + pad..x - pad) |col| {
+                    const at = col * 4 + 1;
+                    const v: u16 = band[at];
+                    if (col - prev < 4 or v >= 152 or band[at - 12] < v + 32 or band[at + 12] < v + 32) continue;
+                    prev = col;
+                    strokes += 1;
+                }
+                if (strokes >= 3) marked += 1;
+            }
+            if (marked >= 3 and marked * 2 < depth) return .{ .left = left - pad, .right = x + pad, .top = y - pad, .bottom = y + depth };
+        }
+    }
+    return null;
+}
+
 /// A failed full-page read with a native stamp is a poor reason to send
 /// another entire photograph. Sample the background before narrowing the
 /// alternate read. White scans, grids and ambiguous layouts keep their route.
@@ -316,6 +369,7 @@ pub fn photoDetail(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anyty
         }
     }
     if (mid * 2 < samples or @popCount(tones) < 7) return null;
+    if (try framedHeading(rgba, w, h, stride, owner)) |box| return .{ .box = box, .sideways = false };
     // A rolling 3x3 tile score bounds scratch independently of page height.
     // Prefer clusters of short, dark strokes to long edges or one busy tile.
     const edge = 48;
@@ -371,6 +425,16 @@ test "PDF evidence photo detail requires texture and clustered strokes" {
     };
     const detail = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?;
     try std.testing.expect(detail.box.left < 160 and detail.box.right > 160 and detail.box.bottom < 400);
+    // A blank framed rectangle must not win over the busy tile above.
+    for (260..380) |r| for (240..480) |c| {
+        pixels[(r * 512 + c) * 4 + 1] = if (r >= 280 and c >= 260 and c < 460) 184 else 16;
+    };
+    try std.testing.expect(try framedHeading(pixels, 512, 512, 2048, Owner{}) == null);
+    for (290..296) |r| for (310..410) |c| {
+        if (c % 8 == 0) pixels[(r * 512 + c) * 4 + 1] = 40;
+    };
+    const title = (try photoDetail(pixels, 512, 512, 2048, Owner{})).?.box;
+    try std.testing.expect(title.left <= 260 and title.right >= 460 and title.top < 290 and title.bottom >= 296 and title.bottom < 320);
 }
 
 pub fn photo(rgba: []const u8, w: u32, h: u32, stride: usize, owner: anytype) !?Photo {

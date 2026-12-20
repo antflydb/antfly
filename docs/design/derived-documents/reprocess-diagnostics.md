@@ -146,6 +146,11 @@ clusters of narrow strokes outside the footer, then uses at most one crop,
 rotating it a quarter turn when the stroke evidence favors sideways text.
 The bounding box is in original page points. A recovered photo fragment
 remains flagged for review. Color and contrast can fool the detector.
+On a stamped photograph a narrow heading may take priority over busy
+texture. A repeated footer (footer_echo), a different stamp with the same
+prefix (reference_mismatch) and a figure description (generated_description)
+require different follow-up. Compare the crop with the source. A review_crop
+in the PDF evidence is an unverified suggestion, excluded from search.
 A bright interior label with four consistent corners can be rectified
 before rotation. The extraction warning records the crop-local pixel
 quadrilateral and optional Code 128 B/C value. The decoder checks the

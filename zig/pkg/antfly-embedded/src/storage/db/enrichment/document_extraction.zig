@@ -1608,6 +1608,10 @@ test "PDF evidence tasks preserve independent literal and generated coverage" {
     try std.testing.expect(pageTasks(unit).?.captioning == .not_applicable);
 }
 
+pub fn hasReviewCrop(u: Unit) bool {
+    return std.mem.indexOf(u8, u.ocr_output_quality orelse return false, "\"review_crop\":true") != null;
+}
+
 pub fn pageQuality(u: Unit) PageQuality {
     const status = u.extraction_status orelse "";
     if (@hasField(Unit, "page_review")) {
@@ -1630,7 +1634,7 @@ pub fn pageQuality(u: Unit) PageQuality {
     const prior = beforeRetry(warning);
     if (std.mem.endsWith(u8, prior, ";barcode_disagreement")) return .{ .status = .needs_review, .reasons = &.{"identifier_disagreement"} };
     if (std.mem.indexOf(u8, u.ocr_output_quality.?, "\"generated_figure\":true") != null) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "generated_figure" } };
-    if (std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
+    if (hasReviewCrop(u) or std.mem.eql(u8, u.method, "ocr_photo_candidate")) return .{ .status = .needs_review, .reasons = &.{"uncovered_text_regions"} };
     if (hasMissingContactLabels(u)) return .{ .status = .needs_review, .reasons = &.{ "uncovered_text_regions", "missing_contact_labels" } };
     const visual = if (u.native_text_diagnostics) |d| d.has_nontext_visual else std.mem.eql(u8, u.unit_type, "image");
     if (visual and u.tables_json == null and footerIdentifier(u.text)) return .{ .status = .needs_review, .reasons = &.{"footer_only"} };
