@@ -970,6 +970,35 @@ Recovery includes creating the destination. AFB restores to plaintext
 Lite, while AFE imports into a new Lite file with an independent key.
 The OS file cache can stay warm across trials.
 
+The macOS arm64 stripped ReleaseFast library `17c440554f19` completed
+two rounds at each size. Each row contained one MiB of hex text. The
+table gives median archive throughput and median peak process RSS.
+Both AFB export methods use the same streaming file restore. All AFB
+digests matched within each fixture and all 16 reopens verified every row.
+
+| Payload MiB | Export method | Export MiB/s | Export RSS MiB | Restore MiB/s | Restore RSS MiB |
+|---:|---|---:|---:|---:|---:|
+| 128 | AFB streaming | 373.1 | 111.8 | 188.5 | 189.9 |
+| 128 | AFB buffered | 355.3 | 240.6 | 187.4 | 189.1 |
+| 128 | AFE AES-256-GCM | 311.1 | 111.9 | 86.2 | 212.6 |
+| 128 | AFE XChaCha20-Poly1305 | 227.1 | 112.3 | 78.1 | 211.3 |
+| 512 | AFB streaming | 362.9 | 112.4 | 195.5 | 463.6 |
+| 512 | AFB buffered | 350.4 | 625.4 | 188.1 | 461.9 |
+| 512 | AFE AES-256-GCM | 316.7 | 113.0 | 75.8 | 464.6 |
+| 512 | AFE XChaCha20-Poly1305 | 235.0 | 113.1 | 65.9 | 464.9 |
+
+Streaming export used similar memory at both sizes. Restore RSS grew
+with the payload even with bounded input buffering. These runs cover
+unindexed local files and do not set a process memory bound.
+
+A second 512 MiB run set `ANTFLY_LITE_RESTORE_LOW_MEMORY=1` and
+`ANTFLY_LITE_RESTORE_PROFILE=1`. All eight recovered databases passed
+the same checks. Across the four encrypted imports, peak RSS was about
+49 MiB after generation preparation and 433–436 MiB after primary
+staging, before index activation. Median peak RSS for the full imports
+was 440 MiB for AES and 438 MiB for XChaCha. Primary staging remains
+the main memory cost for this fixture.
+
 The Go and Python import and restore bindings borrow the input for the
 synchronous call. In a local
 CPython 3.12 check, creating a borrowed slice of an existing 64 MiB
