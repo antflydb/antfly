@@ -901,8 +901,13 @@ pub fn step(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *con
     const embedded = try state.need(try cb.indexedRowRms(&.{ .table = model.embed, .gamma = model.embed_norm, .ids = &.{token}, .table_rows = text.vocab_size, .width = text.hidden_size, .epsilon = text.rms_norm_eps }));
     try state.copyRows(seq.stack, 0, embedded, 0, 1);
     for (model.schedule, 0..) |visit, ordinal| {
-        try state.advance(visit);
-        try state.visitLayer(visit, ordinal);
+        // One compute encoder per visit rather than one per kernel.
+        const scoped = framed and try cb.decoderRuntimeBeginPlannedComputeScope();
+        {
+            defer if (scoped) cb.decoderRuntimeEndPlannedComputeScope();
+            try state.advance(visit);
+            try state.visitLayer(visit, ordinal);
+        }
         if (framed) cb.decoderRuntimeStreamFrame();
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;

@@ -1704,9 +1704,10 @@ What changed to get here:
   of allocating about 1,400 buffers per token (21.9). Mixing each whole
   bank query table once per loop pass, as the session does, instead of
   once per visit removes 43 of 160 depth-mix kernels per token (22.3).
-  Frame timelines show the host is not the limit: it encodes a step in
-  3.6 ms and then waits on the device, and the step period is 44.5 ms
-  against the session's 43.2.
+  Opening one compute encoder per visit instead of one per kernel (about
+  1,375 per token; the session uses 3) gives 22.8. Frame timelines show
+  the host is not the limit: it encodes a step in about 4 ms and then
+  waits on the device.
   Submitting the frame after every visit is the best interval measured
   (wider intervals were up to 2% slower, one submit per token 10%
   slower), and sampling costs 0.16 ms per token.
