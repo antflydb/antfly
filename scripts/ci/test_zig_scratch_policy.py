@@ -759,6 +759,11 @@ class HybridProofPolicy(unittest.TestCase):
     def test_directory_compaction_checks_enrolled_peers_before_granting_transfer(self):
         runtime = (ROOT / "antfly/src/data/runtime.zig").read_text()
         readiness = function_flow(runtime, "requireDirectorySnapshotPins")
+        self.assertIn("ManagedPeer.directoryRoster(", readiness)
+        peer = (
+            ROOT / "antfly/src/raft/transport/managed_snapshot_peer.zig"
+        ).read_text()
+        self.assertIn("directoryRoster(", function_flow(peer, "directoryVoters"))
         self.assertIn("for(plan.peers)", readiness)
         self.assertIn(".store_root_pq_pins=.{donor,recipient}", readiness)
         self.assertIn("CheckpointCredentials.enrolledPins(", readiness)

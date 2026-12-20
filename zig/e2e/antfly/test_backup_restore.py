@@ -213,6 +213,62 @@ def test_routed_document_reads_preserve_budget_on_every_gateway(
             assert actual == expected, cluster.debug_logs()
 
 
+def _store_root_proof(binary, volume, node_id, incarnation, *, prepare_pq):
+    proof = subprocess.run(
+        [
+            binary,
+            "internal",
+            "store-root",
+            "prepare-pq-enrollment" if prepare_pq else "proof",
+            "--replica-root-dir",
+            str(volume / f"data-{node_id}-replicas"),
+            "--metadata-incarnation",
+            incarnation,
+            "--node-id",
+            str(node_id),
+            "--store-id",
+            str(node_id),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=REPO_ROOT,
+    )
+    return json.loads(proof.stdout)
+
+
+def _enroll_scaling_roots(cluster):
+    incarnation = cluster.metadata_snapshot()["status"]["metadata_incarnation"]
+
+    def current_url(remaining):
+        observations = []
+        for url in cluster.metadata_urls:
+            response = requests.get(
+                f"{url}/metadata/v1/status",
+                timeout=min(1, remaining / len(cluster.metadata_urls)),
+            )
+            response.raise_for_status()
+            observations.append(response.json())
+        leader = _metadata_quorum_leader_id(
+            observations, cluster_size=len(cluster.metadata_urls)
+        )
+        if leader is not None:
+            return antfly_public_api_url(
+                cluster.metadata_urls[leader - 1], root=ANTFLY_PUBLIC_API_ROOT
+            )
+
+    for prepare_pq in (False, True):
+        for node in cluster.data_nodes:
+            proof = _store_root_proof(
+                cluster.binary,
+                cluster.root,
+                node["id"],
+                incarnation,
+                prepare_pq=prepare_pq,
+            )
+            _enroll_store_root_once(requests, None, proof, resolve_api_url=current_url)
+
+
 def _enroll_store_root_once(
     client, api_url, proof, *, timeout_s=30.0, resolve_api_url=None
 ):
@@ -1837,27 +1893,13 @@ class ThreeByThreeBackupCluster:
             return None if current is None else self.metadata_public_urls[current - 1]
 
         for node_id in self.data_node_ids if nodes is None else nodes:
-            proof = subprocess.run(
-                [
-                    self.cli_binary,
-                    "internal",
-                    "store-root",
-                    "prepare-pq-enrollment" if prepare_pq else "proof",
-                    "--replica-root-dir",
-                    str(self.data_volumes[node_id - 4] / f"data-{node_id}-replicas"),
-                    "--metadata-incarnation",
-                    incarnation,
-                    "--node-id",
-                    str(node_id),
-                    "--store-id",
-                    str(node_id),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                cwd=REPO_ROOT,
+            proof = _store_root_proof(
+                self.cli_binary,
+                self.data_volumes[node_id - 4],
+                node_id,
+                incarnation,
+                prepare_pq=prepare_pq,
             )
-            proof = json.loads(proof.stdout)
             if self.backend == "quepaxa":
                 self._enroll_quepaxa_root(proof)
             else:
@@ -4706,6 +4748,9 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
     with encrypted_image("raft-drain") as work:
         monkeypatch.setenv("TMPDIR", str(work))
         monkeypatch.setenv("ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE", secrets.token_hex(16))
+        transfer = outage and shards == 1
+        if transfer:
+            monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
         rotate = outage and shards == 2
         rings = {}
         ids = {}
@@ -4723,10 +4768,16 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             )
             monkeypatch.setenv(f"ANTFLY_RAFT_{role}_KEYRING", str(ring))
             rings[role] = ring
+        monkeypatch.setenv("ANTFLY_BOOTSTRAP_ADMIN_PASSWORD", AUTH_BOOTSTRAP_PASSWORD)
         cluster = MultiNodeScalingCluster(
-            binary, initial_data_node_count=4, replication_factor=3, root_parent=work
+            binary,
+            initial_data_node_count=4,
+            replication_factor=3,
+            root_parent=work,
+            metadata_auth=True,
         )
         try:
+            _enroll_scaling_roots(cluster)
             table = f"encrypted_drain_{time.time_ns()}"
             cluster.create_table(table, num_shards=shards)
             groups = _wait_for_group_count(cluster, table, min_count=shards)
@@ -4835,6 +4886,60 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
             _assert_docs_readable(
                 cluster, table, initial | fresh | tail, consistency="read_index"
             )
+            if transfer:
+                # Cold voters must renegotiate transfer on the new roster.
+                # Keep the removed voter down throughout the new admission.
+                (recipient,) = after - majority
+                cluster._start_data_node(nodes[recipient])
+                check_local(after, initial | fresh | tail)
+
+                (group,) = groups
+                (incoming,) = after - before
+
+                def snapshots_for(node):
+                    directory = (
+                        cluster.root
+                        / f"data-{node}-replicas"
+                        / f"group-{group}"
+                        / f"node-{node}"
+                        / "snapshots"
+                    )
+                    return set(directory.glob("state-*.snap"))
+
+                def published():
+                    return {
+                        (node, path.name)
+                        for node in majority
+                        for path in snapshots_for(node)
+                    }
+
+                before_admission = published()
+                for i in range(30):
+                    batch = documents(f"admit-{i}")
+                    _insert_docs(cluster, table, batch)
+                    tail.update(batch)
+                    if published() - before_admission:
+                        break
+                publications = published() - before_admission
+                assert publications, cluster.debug_logs()
+                check_local(after, initial | fresh | tail)
+                # Always exercise the replacement as donor or recipient.
+                # A transfer between the two original voters misses the
+                # relocation history carried by the incoming placement.
+                if all(node != incoming for node, _ in publications):
+                    recipient = incoming
+                    majority = after - {recipient}
+                cluster.stop_data_node(recipient)
+                previous_payloads = snapshots_for(recipient)
+                missed_cut = published()
+                for i in range(28):
+                    batch = documents(f"missed-{i}")
+                    _insert_docs(cluster, table, batch)
+                    tail.update(batch)
+                check_local(majority, initial | fresh | tail)
+                assert wait_until(lambda: published() - missed_cut, timeout_s=30), (
+                    cluster.debug_logs()
+                )
             markers = [v["body"].encode() for v in (initial | fresh | tail).values()]
             markers += [base64.b64encode(marker) for marker in markers]
             stores = set()
@@ -4882,6 +4987,29 @@ def test_encrypted_raft_replacement_voter(monkeypatch, outage, shards):
                 for node in after - majority:
                     cluster._start_data_node(nodes[node])
                 check_local(after, initial | fresh | tail)
+                if transfer:
+                    (recipient,) = after - majority
+                    cluster.stop_data_node(recipient)
+                    replica = cluster.root / f"data-{recipient}-replicas"
+                    identity = (replica / "root_identity.checkpoint").read_bytes()
+                    ((wal, owner),) = _raft_wal_directories(
+                        replica, recipient, groups, identity
+                    )
+                    payloads = snapshots_for(recipient) - previous_payloads
+                    assert payloads, cluster.debug_logs()
+                    for payload in payloads:
+                        _raft_snapshot_command(
+                            binary,
+                            payload,
+                            owner,
+                            rings["WAL"],
+                            transfer=rings["DATA_SNAPSHOT"],
+                            scope=cluster.process_env[
+                                "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"
+                            ],
+                        )
+                    cluster._start_data_node(nodes[recipient])
+                    check_local(after, initial | fresh | tail)
                 if rotate:
                     # Keep the old disk offline throughout rollover and audit.
                     monkeypatch.syspath_prepend(str(REPO_ROOT / "bench" / "consensus"))

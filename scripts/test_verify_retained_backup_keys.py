@@ -336,6 +336,8 @@ PROTECTED_STORES = (
     "metadata/metadata-apply-store",
     "data-apply-groups/group-1",
     "group-1/node-4/wal",
+    "group-1/other/indexes/full_text_index_v0/wal",
+    "group-1/table-db/indexes/full_text_index_v0/nested/wal",
     "wal.restore-stage-f-1",
     "group-1/table-db.restore-stage-1-f",
     "group-1/table-db.restore-stage-2-a/change_journal",
@@ -349,6 +351,7 @@ PROTECTED_STORES = (
         ("historical", 1, None),
         ("omitted", 2, "incomplete_directory_envelopes"),
         ("missing_enrolled", 2, "incomplete_directory_envelopes"),
+        ("missing_index_owner", 2, "incomplete_directory_envelopes"),
         ("missing_archive", 2, "incomplete_directory_envelopes"),
         ("missing_raft_wal", 2, "incomplete_directory_envelopes"),
         *((store, 2, "incomplete_directory_envelopes") for store in PROTECTED_STORES),
@@ -390,8 +393,12 @@ def test_directory_envelope_coverage(
     if scenario == "omitted":
         entries.pop()
     # Index WALs inherit protection from the primary.
-    (primary / "index").mkdir()
-    (primary / "index" / "wal.protection").touch()
+    index_owner = primary
+    if scenario == "missing_index_owner":
+        index_owner = group / "table-db.restore-stage-f-1"
+    index_wal = index_owner / "indexes" / "full_text_index_v0" / "wal"
+    index_wal.mkdir(parents=True)
+    (index_wal / "wal.protection").touch()
     if scenario in PROTECTED_STORES:
         store = root / scenario
         store.mkdir(parents=True)
@@ -489,6 +496,10 @@ def test_directory_envelope_coverage(
     if scenario == "omitted":
         assert coverage["unlisted_envelopes"] == [
             "group-1/table-db/change_journal/directory.key"
+        ]
+    if scenario == "missing_index_owner":
+        assert coverage["missing_enrollment_envelopes"] == [
+            "group-1/table-db.restore-stage-f-1/directory.key"
         ]
     if scenario == "missing_raft_wal":
         assert coverage["missing_enrollment_envelopes"] == [

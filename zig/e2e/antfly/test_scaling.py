@@ -874,6 +874,7 @@ class MultiNodeScalingCluster:
         tick_ms: int | None = 25,
         backend: str = "raft",
         replication_factor: int = 1,
+        metadata_auth: bool = False,
         root_parent: Path | None = None,
         metadata_binary: str | None = None,
         data_binary: str | None = None,
@@ -881,6 +882,7 @@ class MultiNodeScalingCluster:
         self.binary = binary
         self.backend = backend
         self.replication_factor = replication_factor
+        self.metadata_auth = metadata_auth
         self.metadata_command_prefix = (
             (metadata_binary,) if metadata_binary else (binary, "metadata")
         )
@@ -1039,6 +1041,10 @@ class MultiNodeScalingCluster:
             "--snapshot-root-dir",
             str(self.root / f"metadata-{node_id}-snapshots"),
         ]
+        if self.metadata_auth:
+            command.extend(
+                ["--auth", "true", "--data-dir", str(self.root / f"metadata-{node_id}")]
+            )
         if self.backend == "quepaxa":
             profile = self.root / f"metadata-{node_id}-quepaxa.json"
             profile.write_text(

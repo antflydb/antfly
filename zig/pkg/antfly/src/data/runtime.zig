@@ -26860,7 +26860,7 @@ pub const DataServer = struct {
     /// Protocol support alone cannot establish that the returning voters
     /// can authenticate a snapshot. Check each donor/recipient pair using the
     /// same pinned catalog read as delivery. Actual transfers recheck the pins.
-    fn requireDirectorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
+    fn requireDirectorySnapshotPins(self: *DataServer, a: std.mem.Allocator, node: u64, group: u64, voters: []const u64, plan: DataRaftProtocolProbePlan, deadline: u64, cancellation: ?*const antfly.raft.transport.http_common.RequestCancellation) !void {
         if (plan.peers.len == 0) return;
         const registration = self.store_registration orelse return error.StoreRegistrationRequired;
         const context: antfly.public_api.operation.RequestContext = .{
@@ -26872,6 +26872,9 @@ pub const DataServer = struct {
         var catalog = (try self.status_source.linearizableSnapshot(context)) orelse return error.ReadUnavailable;
         defer self.status_source.freeAdminSnapshot(&catalog);
         const incarnation = catalog.status.metadata_incarnation orelse return error.StoreRootEnrollmentChanged;
+        if (catalog.peer_view or catalog.planning_view or catalog.status.metadata_epoch == 0 or catalog.reallocation_request != null) return error.InvalidPrimaryKeyPolicyBinding;
+        const roster = try ManagedPeer.directoryRoster(catalog.placement_intents, group);
+        if (!std.mem.eql(u8, &try ManagedPeer.membershipDigest(roster, 1), &try ManagedPeer.membershipDigest(voters, 1))) return error.InvalidPrimaryKeyPolicyBinding;
         const donor = try snapshotVoterIdentity(catalog.stores, incarnation, node);
         if (registration.node_id != node or registration.store_id != donor.store_id) return error.StoreRootEnrollmentChanged;
         var donor_key: ?[32]u8 = null;
@@ -26918,7 +26921,7 @@ pub const DataServer = struct {
         defer plan.deinit(a);
         const required = @import("../common/data_raft_protocol.zig").raft_portable_native_snapshot_protocol_version;
         if (self.dataRaftBatchProtocolPreflight(a, plan, required, deadline, cancellation).activatable_version < required) return;
-        self.requireDirectorySnapshotPins(a, host.cfg.local_node_id, plan, deadline, cancellation) catch |err| {
+        self.requireDirectorySnapshotPins(a, host.cfg.local_node_id, group_id, conf.voters, plan, deadline, cancellation) catch |err| {
             std.log.warn("Raft directory compaction deferred group_id={} err={s}", .{ group_id, @errorName(err) });
             return;
         };

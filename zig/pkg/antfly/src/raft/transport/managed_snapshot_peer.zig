@@ -649,8 +649,43 @@ pub fn catalogVoters(intents: []const @import("../reconciler.zig").PlacementInte
     return checkedVoters(intents, t, identity, false);
 }
 
+/// A completed relocation retains its generation and source in metadata.
+/// Accept that history only after every placement advertises the same
+/// contracted, serving voter set. Validate local IDs as a set as well so a
+/// duplicate intent cannot stand in for a missing voter.
+pub fn directoryRoster(intents: []const @import("../reconciler.zig").PlacementIntent, group: u64) ![]const u64 {
+    var nodes: [@import("../storage/snapshot_metadata.zig").max_members_per_set]u64 = undefined;
+    var count: usize = 0;
+    var voters: []const u64 = &.{};
+    for (intents) |intent| {
+        const rec = intent.record;
+        if (rec.group_id != group) continue;
+        if (count == nodes.len or intent.serving_state != .serving or intent.learner_node_ids.len != 0 or
+            rec.replica_id == 0 or rec.initial_fk_root_generation != 0 or rec.backup_restore_bootstrap != null or
+            rec.bootstrap_mode == .fetch_snapshot or rec.snapshot_bootstrap != null or intent.store_id == 0)
+            return error.InvalidPrimaryKeyPolicyBinding;
+        if (intent.relocation_generation != 0) {
+            if (intent.relocation_source_node_id == 0 or intent.relocation_source_store_id == 0 or
+                intent.relocation_source_node_id == rec.local_node_id or intent.relocation_source_store_id == intent.store_id)
+                return error.InvalidPrimaryKeyPolicyBinding;
+        } else if (intent.relocation_source_node_id != 0 or intent.relocation_source_store_id != 0 or intent.relocation_applied_sequence != 0)
+            return error.InvalidPrimaryKeyPolicyBinding;
+        if (count == 0) voters = intent.peer_node_ids;
+        nodes[count] = rec.local_node_id;
+        count += 1;
+    }
+    // A constant term compares sets only. The actual grant binds the live term.
+    const expected = try membershipDigest(nodes[0..count], 1);
+    for (intents) |intent| {
+        if (intent.record.group_id != group) continue;
+        if (!std.mem.eql(u8, &expected, &try membershipDigest(intent.peer_node_ids, 1))) return error.InvalidPrimaryKeyPolicyBinding;
+    }
+    return voters;
+}
+
 pub fn directoryVoters(intents: []const @import("../reconciler.zig").PlacementIntent, t: Transfer, identity: enrollment.Identity) ![]const u64 {
     if (t.bootstrap_read or t.cohort != null) return error.ManagedSnapshotPeerRejected;
+    _ = try directoryRoster(intents, t.group);
     return checkedVoters(intents, t, identity, true);
 }
 
@@ -667,8 +702,8 @@ fn checkedVoters(intents: []const @import("../reconciler.zig").PlacementIntent, 
         } else if (intent.relocation_target_sequence != 0 or intent.relocation_doc_count_watermark != 0 or intent.relocation_disk_bytes_watermark != 0)
             return error.InvalidPrimaryKeyPolicyBinding;
         if (assigned != null or intent.store_id != identity.store_id or rec.replica_id == 0 or rec.initial_fk_root_generation != 0 or rec.backup_restore_bootstrap != null or
-            intent.learner_node_ids.len != 0 or intent.relocation_generation != 0 or intent.relocation_source_node_id != 0 or intent.relocation_source_store_id != 0 or
-            intent.relocation_applied_sequence != 0 or
+            intent.learner_node_ids.len != 0 or (!live_directory and (intent.relocation_generation != 0 or intent.relocation_source_node_id != 0 or intent.relocation_source_store_id != 0 or
+            intent.relocation_applied_sequence != 0)) or
             intent.serving_state == .retiring or intent.serving_state == .draining) return error.InvalidPrimaryKeyPolicyBinding;
         if (t.bootstrap_read and identity.node_id == t.to) {
             const locator = rec.snapshot_bootstrap orelse return error.InvalidPrimaryKeyPolicyBinding;
@@ -974,7 +1009,7 @@ test "directory transfer distinguishes serving watermarks from relocation" {
         .public_key = @splat(2),
     };
     const voters = [_]u64{ 6, 5, 4 };
-    var placement: @import("../reconciler.zig").PlacementIntent = .{
+    const placement: @import("../reconciler.zig").PlacementIntent = .{
         .record = .{ .group_id = 31, .replica_id = 3, .local_node_id = 4 },
         .store_id = 4,
         .peer_node_ids = &voters,
@@ -982,14 +1017,27 @@ test "directory transfer distinguishes serving watermarks from relocation" {
         .relocation_disk_bytes_watermark = 119868,
         .relocation_target_sequence = 4,
     };
-    try t.expectEqualSlices(u64, &voters, try directoryVoters(&.{placement}, transfer, identity));
-    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, catalogVoters(&.{placement}, transfer, identity));
-    placement.relocation_generation = 1;
-    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&.{placement}, transfer, identity));
-    placement.relocation_generation = 0;
-    placement.learner_node_ids = &.{7};
-    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&.{placement}, transfer, identity));
-    placement.learner_node_ids = &.{};
-    placement.serving_state = .draining;
-    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&.{placement}, transfer, identity));
+    var roster: [3]@TypeOf(placement) = @splat(placement);
+    for (&roster, 4..) |*item, id| {
+        item.store_id = id;
+        item.record.local_node_id = id;
+        item.record.replica_id = id;
+    }
+    try t.expectEqualSlices(u64, &voters, try directoryVoters(&roster, transfer, identity));
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, catalogVoters(&roster, transfer, identity));
+    roster[0].relocation_generation = 1;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
+    roster[0].relocation_source_node_id = 7;
+    roster[0].relocation_source_store_id = 7;
+    try t.expectEqualSlices(u64, &voters, try directoryVoters(&roster, transfer, identity));
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, catalogVoters(&roster, transfer, identity));
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(roster[0..2], transfer, identity));
+    roster[2].peer_node_ids = &.{ 4, 5, 7 };
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
+    roster[2].peer_node_ids = &voters;
+    roster[2].learner_node_ids = &.{7};
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
+    roster[2].learner_node_ids = &.{};
+    roster[2].serving_state = .draining;
+    try t.expectError(error.InvalidPrimaryKeyPolicyBinding, directoryVoters(&roster, transfer, identity));
 }

@@ -61,6 +61,15 @@ def enrollment_envelopes(marker):
     # <live-name>.restore-stage-<hex>-<hex>. Require the key at the
     # physical path, never substitute the current generation's envelope.
     name = re.sub(r"\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+\Z", "", directory.name)
+    # A table index uses the physical generation's primary key. Require
+    # that exact envelope even when the table enrollment marker is missing.
+    # Other directories named wal (including archived journals) own keys.
+    if name == "wal" and directory.parent.parent.name == "indexes":
+        table = directory.parent.parent.parent
+        if re.fullmatch(
+            r"table-db(?:\.restore-stage-[a-fA-F0-9]+-[a-fA-F0-9]+)?", table.name
+        ):
+            return (table / "directory.key",)
     independent = {
         "api-transaction-sessions",
         "data-apply-store",

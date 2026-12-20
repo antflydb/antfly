@@ -9870,8 +9870,12 @@ checks the enrolled pair again. A voter that missed activation can receive an
 authenticated checkpoint from a current leader. The signed grant binds
 both enrolled roots, membership, the table namespace and checkpoint.
 Serving replicas may have document counts, byte counts and a target
-index recorded for future relocation. An active relocation, learner or
-draining voter still blocks the directory grant. Catalog-pinned bootstrap
+index recorded for future relocation. A replacement voter also retains its
+relocation generation and source after cutover. Directory compaction and
+transfer accept that history when every placement is serving and each
+placement lists exactly the current voter set. An incomplete source
+identity, duplicate placement, learner, draining voter or mismatched roster
+blocks the grant. Catalog-pinned bootstrap
 requires the managed WAL path.
 
 With all four settings configured, `ANTFLY_RAFT_CHECKPOINT_ENTRIES`
@@ -10018,13 +10022,25 @@ nine and repeating the inventory and cold recovery cleared the directory
 dependencies across all four disks. A retained `raft-log/state-wal`
 with a protection marker but no envelope fails the local retirement audit.
 
+Stripped Debug CLI `425931173afa` passed all four replacement cases and
+both three- and five-voter checkpoint catch-up cases on encrypted APFS.
+The one-shard outage drill keeps the outgoing disk offline, starts a cold
+majority including the replacement, then rejoins the remaining voter to
+negotiate checkpoint transfer. The replacement sends or receives the next
+transfer. The drill verifies the new snapshot with both the WAL and
+transfer keys, reopens the recipient and checks its rows before allowing
+the outgoing node to reconcile.
+
 Local inventory and mounted snapshot verification share the enrollment
 rules in [recovery evidence](../scripts/recovery/evidence.py). A
 `wal.protection` marker in an independently wrapped session, projection,
 table, journal or consensus WAL store requires a physical `directory.key`
 in that store. A retained or staged generation needs its own envelope,
 even when the current generation has already been rewrapped. Secondary
-indexes that inherit a primary key need no separate envelope. A scan
+indexes that inherit a primary key need no separate envelope. For example,
+`table-db/indexes/<name>/wal/wal.protection` requires the owning
+`table-db/directory.key`. A staged index must resolve to its own staged
+table key. Other stores named `wal` still require their local envelope. A scan
 cannot prove a whole directory was never removed. Reconcile it with the
 planned voter inventory before retirement.
 
