@@ -42,11 +42,23 @@ three_by_three_backup_cluster = replicated_cluster_fixture
 def _wait_validation(client, path, token, logs, *, failure=False):
     deadline = time.monotonic() + 45
     while True:
-        observed = client.get(
-            path + "/schema/publication",
-            headers={"X-Antfly-Schema-Validation-Token": token},
-            timeout=10,
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(
+                ("Schema publication polling timed out", token, logs())
+            )
+        # Re-read only the original receipt. Never repeat the ALTER on timeout.
+        try:
+            observed = client.get(
+                path + "/schema/publication",
+                headers={"X-Antfly-Schema-Validation-Token": token},
+                timeout=min(10, remaining),
+            )
+        except (requests.ConnectionError, requests.Timeout):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+            continue
         if observed.status_code in (503, 504) and time.monotonic() < deadline:
             time.sleep(0.1)
             continue
