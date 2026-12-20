@@ -4868,10 +4868,9 @@ pub const ProvisionedTableReadSource = struct {
         // so removing that cycle does not serialize distributed reads.
         if (consistency == .stale or group_ids.len == 0) return;
         const strict_relational = request == .scan and request.scan.opts.isRelational();
-        const allow_stale_fallback = !strict_relational and (consistency != .read_index or
-            // Older point-read providers may return a non-authoritative lookup.
-            // Scan and search responses do not carry that distinction.
-            (request == .lookup and !self.source().strict_read_index_absence and request.lookup.opts.relational_topology_json.len == 0));
+        // A legacy provider may lack an absence proof. That does not
+        // authorize returning a stale positive result (such as a grant).
+        const allow_stale_fallback = !strict_relational and consistency == .leader_lease;
         const plan = planFanout(.query, self.io_impl, group_ids.len);
         if (!plan.parallel) {
             for (group_ids) |group_id| {
@@ -8097,7 +8096,28 @@ pub const HostedProvisionedTableReadSource = struct {
         for (nodes) |node_id| {
             if (node_id == local_node_id) {
                 if (tried_local or self.router.localStatus(group_id) != .active) continue;
-                if (try (try self.groupLocalSourceForGroup(alloc, group_id, table_name, .{ .deadline_ns = opts.execution_deadline_ns, .io = opts.execution_io }, opts.cancellation)).lookupGroupLocal(alloc, group_id, table_name, key, opts, consistency)) |result| return result;
+                // A remote leader failure can leave the ingress voter next
+                // in placement order. Its failed barrier must not prevent
+                // checking the remaining voter under the same fence.
+                const retryable = opts.retry_remote_read_index and consistency == .read_index;
+                var attempt = opts;
+                if (retryable) {
+                    try checkLookupOptionsActive(opts);
+                    const deadline = opts.executionNowNs() +| @as(u64, metadata_api.catalog_route_default_deadline_ms) * std.time.ns_per_ms;
+                    attempt.execution_deadline_ns = @min(opts.execution_deadline_ns orelse deadline, deadline);
+                }
+                const local = lookupViaRoute(self, alloc, .local, group_id, table_name, key, attempt, consistency) catch |err| switch (err) {
+                    // The compiled owner maps ReadIndexTimeout to Timeout.
+                    // Check the parent budget before starting another attempt.
+                    error.Timeout, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.ReadIndexTimeout => {
+                        if (!retryable) return err;
+                        try checkLookupOptionsActive(opts);
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (local) |result| return result;
+                if (retryable and self.source().strict_read_index_absence) return null;
                 continue;
             }
             if (node_id == tried_remote_node_id) continue;
@@ -13561,7 +13581,7 @@ fn lookupHostedLocal(
     consistency: raft_mod.ReadConsistency,
 ) !?LookupResponse {
     return lookupLocal(replica_root_dir, read_safety_barrier, alloc, group_id, key, opts, consistency) catch |err| switch (err) {
-        error.NotLeader => if (consistency == .stale) err else try lookupLocal(replica_root_dir, read_safety_barrier, alloc, group_id, key, opts, .stale),
+        error.NotLeader => if (consistency != .leader_lease) err else try lookupLocal(replica_root_dir, read_safety_barrier, alloc, group_id, key, opts, .stale),
         else => err,
     };
 }
@@ -13672,7 +13692,7 @@ fn documentArtifactManifestProvisionedHostedLocalControlled(
     opts: db_mod.types.LookupOptions,
 ) !?db_mod.types.DocumentArtifactManifest {
     return documentArtifactManifestProvisionedLocalControlled(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, artifact_name, consistency, read_activity_held, expected_identity_namespace, opts) catch |err| switch (err) {
-        error.NotLeader => if (consistency == .stale) err else try documentArtifactManifestProvisionedLocalControlled(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, artifact_name, .stale, read_activity_held, expected_identity_namespace, opts),
+        error.NotLeader => if (consistency != .leader_lease) err else try documentArtifactManifestProvisionedLocalControlled(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, artifact_name, .stale, read_activity_held, expected_identity_namespace, opts),
         else => err,
     };
 }
@@ -13716,7 +13736,7 @@ fn documentArtifactManifestsProvisionedHostedLocal(
     expected_identity_namespace: ?db_mod.DocIdentityNamespace,
 ) !?db_mod.types.DocumentArtifactManifestList {
     return documentArtifactManifestsProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, consistency, read_activity_held, expected_identity_namespace) catch |err| switch (err) {
-        error.NotLeader => if (consistency == .stale) err else try documentArtifactManifestsProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, .stale, read_activity_held, expected_identity_namespace),
+        error.NotLeader => if (consistency != .leader_lease) err else try documentArtifactManifestsProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, doc_key, .stale, read_activity_held, expected_identity_namespace),
         else => err,
     };
 }
@@ -13800,7 +13820,7 @@ fn scanHostedLocal(
     consistency: raft_mod.ReadConsistency,
 ) !?ScanResponse {
     return scanLocal(replica_root_dir, read_safety_barrier, alloc, group_id, from_key, to_key, opts, consistency) catch |err| switch (err) {
-        error.NotLeader => if (consistency == .stale) err else try scanLocal(replica_root_dir, read_safety_barrier, alloc, group_id, from_key, to_key, opts, .stale),
+        error.NotLeader => if (consistency != .leader_lease) err else try scanLocal(replica_root_dir, read_safety_barrier, alloc, group_id, from_key, to_key, opts, .stale),
         else => err,
     };
 }
@@ -13824,7 +13844,7 @@ fn scanProvisionedHostedLocal(
     expected_identity_namespace: ?db_mod.DocIdentityNamespace,
 ) !?ScanResponse {
     return scanProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, from_key, to_key, opts, consistency, read_activity_held, expected_identity_namespace) catch |err| switch (err) {
-        error.NotLeader => if (consistency == .stale) err else try scanProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, from_key, to_key, opts, .stale, read_activity_held, expected_identity_namespace),
+        error.NotLeader => if (consistency != .leader_lease) err else try scanProvisionedLocal(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, from_key, to_key, opts, .stale, read_activity_held, expected_identity_namespace),
         else => err,
     };
 }
@@ -13849,7 +13869,7 @@ fn scanProvisionedHostedLocalToSink(
     sink: ScanStreamSink,
 ) !void {
     return scanProvisionedLocalToSink(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, from_key, to_key, opts, consistency, read_activity_held, expected_identity_namespace, sink) catch |err| switch (err) {
-        error.NotLeader => if (consistency == .stale) err else try scanProvisionedLocalToSink(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, from_key, to_key, opts, .stale, read_activity_held, expected_identity_namespace, sink),
+        error.NotLeader => if (consistency != .leader_lease) err else try scanProvisionedLocalToSink(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, backend_runtime, table_name, from_key, to_key, opts, .stale, read_activity_held, expected_identity_namespace, sink),
         else => err,
     };
 }
@@ -14201,7 +14221,7 @@ fn queryHostedLocalDetailed(
     read_activity_held: bool,
 ) !LocalQueryExecution {
     return queryLocalDetailed(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, runtime_cfg, table_name, req, consistency, read_activity_held) catch |err| switch (err) {
-        error.NotLeader => if (consistency == .stale) err else try queryLocalDetailed(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, runtime_cfg, table_name, req, .stale, read_activity_held),
+        error.NotLeader => if (consistency != .leader_lease) err else try queryLocalDetailed(resident_db, cache, replica_root_dir, catalog, read_safety_barrier, alloc, group_id, lsm_root_generation, runtime_cfg, table_name, req, .stale, read_activity_held),
         else => err,
     };
 }
@@ -20284,6 +20304,9 @@ fn consumerTests() type {
                     if (!self.remote) return error.UnexpectedReplicaRead;
                     return try alloc.dupe(u8, "http://worker");
                 }
+                fn groupWithIngress(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
+                    return try alloc.dupe(u64, &.{ 2, 1, 3 });
+                }
                 fn groupNodeIds(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
                     return try alloc.dupe(u64, &.{ 2, 3 });
                 }
@@ -20455,6 +20478,23 @@ fn consumerTests() type {
             bounded_retry.execution_deadline_ns = 0;
             try std.testing.expectError(error.Timeout, hosted.source().lookup(std.testing.allocator, "rows", "absent", bounded_retry, .read_index));
             try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            bounded_vtable.group_node_ids = Fixture.groupWithIngress;
+            hosted.local_read_source.?.strict_read_index_absence = true;
+            fixture.timeouts = 1;
+            for ([_]anyerror{ error.ReadIndexTimeout, error.Timeout, error.ReadUnavailable }) |failure| {
+                fixture.failure = failure;
+                fixture.reads = 0;
+                try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+                try std.testing.expectEqual(@as(usize, 3), fixture.reads);
+            }
+            fixture.failure = error.Cancelled;
+            fixture.reads = 0;
+            try std.testing.expectError(error.Cancelled, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            fixture.failure = null;
+            fixture.reads = 0;
+            try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
             fixture.timeouts = 0;
             hosted.router = router;
 
@@ -20492,6 +20532,7 @@ fn consumerTests() type {
             var legacy = hosted.local_read_source.?;
             legacy.strict_read_index_absence = false;
             _ = provisioned.withLocalReadSource(legacy);
+            try std.testing.expectError(error.NotLeader, provisioned.prepareGroupsForReadAdmission(std.testing.allocator, &.{7}, .{ .lookup = .{ .key = "grant", .opts = .{} } }, .read_index));
             const alias_control: db_mod.types.LookupOptions = .{ .relational_topology_json = "{\"mode\":\"alias_index_status\"}" };
             try std.testing.expectError(error.NotLeader, provisioned.prepareGroupsForReadAdmission(std.testing.allocator, &.{7}, .{ .lookup = .{ .key = "m", .opts = alias_control } }, .read_index));
             _ = provisioned.withLocalReadSource(hosted.local_read_source.?);
@@ -33130,6 +33171,25 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 3), barrier.count);
             try std.testing.expectEqual(@as(usize, 2), reads.begins);
             try std.testing.expectEqual(@as(usize, 2), reads.ends);
+
+            // Direct hosted reads can bypass provisioned admission. A lost
+            // ReadIndex must propagate even when the physical DB has rows.
+            const NoOutput = struct {
+                fn start(_: ?*anyopaque) !void {
+                    return error.UnexpectedScanStart;
+                }
+                fn write(_: ?*anyopaque, _: []const u8) !void {
+                    return error.UnexpectedScanWrite;
+                }
+            };
+            const gate = barrier.barrier();
+            const catalog = FakeCatalog.iface();
+            try std.testing.expectError(error.NotLeader, scanProvisionedHostedLocal(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "", "", .{}, .read_index, false, null));
+            try std.testing.expectError(error.NotLeader, scanProvisionedHostedLocalToSink(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "", "", .{}, .read_index, false, null, .{ .context = null, .start_fn = NoOutput.start, .write_fn = NoOutput.write }));
+            try std.testing.expectError(error.NotLeader, queryHostedLocalDetailed(null, null, path, catalog, gate, alloc, 7001, 0, .{}, "docs", query, .read_index, false));
+            try std.testing.expectError(error.NotLeader, documentArtifactManifestProvisionedHostedLocalControlled(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "doc:a", "summary", .read_index, false, null, .{}));
+            try std.testing.expectError(error.NotLeader, documentArtifactManifestsProvisionedHostedLocal(null, null, path, catalog, gate, alloc, 7001, 0, null, "docs", "doc:a", .read_index, false, null));
+            try std.testing.expectEqual(@as(usize, 8), barrier.count);
         }
 
         test "explicit text stats requests carry resolved doc filters and apply exact projection" {

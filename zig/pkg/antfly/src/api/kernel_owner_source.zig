@@ -1522,6 +1522,12 @@ test "distributed txn native lookup read-index rejects leader loss before storag
     try std.testing.expectEqual(@as(usize, 1), barrier.calls);
     try source.prepareLookupRead(7, "missing", .{}, .stale);
     try std.testing.expectEqual(@as(usize, 1), barrier.calls);
+    try std.testing.expectError(error.NotLeader, source.prepareQueryRead(7, .{}, .read_index));
+    try std.testing.expectError(error.NotLeader, source.prepareScanRead(7, "", "", .{}, .read_index));
+    try std.testing.expectEqual(@as(usize, 3), barrier.calls);
+    try source.prepareQueryRead(7, .{}, .stale);
+    try source.prepareScanRead(7, "", "", .{}, .stale);
+    try std.testing.expectEqual(@as(usize, 3), barrier.calls);
 }
 
 test "SQL retained native scan rejects leader loss without stale retry" {
@@ -11943,7 +11949,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !void {
         const reads = feature_reads.FeatureReads.init(self.read_safety_barrier);
         reads.prepareSearchWithConsistency(group_id, req, consistency) catch |err| switch (err) {
-            error.NotLeader => if (consistency == .stale)
+            error.NotLeader => if (consistency != .leader_lease)
                 return err
             else
                 return try reads.prepareSearchWithConsistency(group_id, req, .stale),
@@ -11980,7 +11986,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !void {
         const reads = feature_reads.FeatureReads.init(self.read_safety_barrier);
         reads.prepareScanWithConsistency(group_id, from_key, to_key, opts, consistency) catch |err| switch (err) {
-            error.NotLeader => if (consistency == .stale)
+            error.NotLeader => if (consistency != .leader_lease)
                 return err
             else
                 return try reads.prepareScanWithConsistency(group_id, from_key, to_key, opts, .stale),
