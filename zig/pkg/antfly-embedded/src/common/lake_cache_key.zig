@@ -67,7 +67,7 @@ fn forOwner(ring: *Keyring, owner: *const [64]u8) Envelope {
 }
 
 fn publish(dir: std.Io.Dir, io: std.Io, encoded: []const u8, replace: bool) !void {
-    var marker = try dir.createFileAtomic(io, basename, .{ .permissions = @fromBackingInt(@intCast(0o600)) });
+    var marker = try dir.createFileAtomic(io, basename, .{ .permissions = @fromBackingInt(@intCast(0o600)), .replace = replace });
     defer marker.deinit(io);
     try marker.file.writeStreamingAll(io, encoded);
     try marker.file.sync(io);
