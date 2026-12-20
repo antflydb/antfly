@@ -36,11 +36,9 @@ pub const checkpoint_path = "/raft/v2/managed-cohort/checkpoint";
 pub const checkpoint_activation_path = "/raft/v2/managed-cohort/checkpoint-activation";
 pub const rotation_readiness_path = "/raft/v2/managed-cohort/rotation-readiness";
 pub const row_activation_path = "/raft/v2/managed-cohort/conditional-row-activation";
-pub const row_reaffirmation_path = "/raft/v2/managed-cohort/conditional-row-reaffirmation";
 pub const row_operation_path = "/raft/v2/managed-cohort/conditional-row-operation-receipts";
 pub const row_no_match_path = "/raft/v2/managed-cohort/conditional-row-zero-result";
 const row_activation_request_domain = "antfly/raft/cohort/conditional-request/v2";
-const row_reaffirmation_request_domain = "antfly/raft/cohort/conditional-request/v3";
 const row_operation_request_domain = "antfly/raft/cohort/conditional-request/v4";
 const row_no_match_request_domain = "antfly/raft/cohort/conditional-request/v5";
 const media_type = "application/octet-stream";
@@ -297,7 +295,6 @@ pub const Router = struct {
 
 pub fn rowActivationProtocol(path: []const u8) ?RowActivation.Protocol {
     if (std.mem.eql(u8, path, row_activation_path)) return .protected_wal;
-    if (std.mem.eql(u8, path, row_reaffirmation_path)) return .reaffirmed_wal;
     if (std.mem.eql(u8, path, row_operation_path)) return .operation_wal;
     if (std.mem.eql(u8, path, row_no_match_path)) return .no_match_wal;
     return null;
@@ -306,10 +303,8 @@ pub fn rowActivationProtocol(path: []const u8) ?RowActivation.Protocol {
 fn rowActivationDomain(protocol: RowActivation.Protocol) !*const [row_activation_request_domain.len]u8 {
     return switch (protocol) {
         .protected_wal => row_activation_request_domain,
-        .reaffirmed_wal => row_reaffirmation_request_domain,
         .operation_wal => row_operation_request_domain,
         .no_match_wal => row_no_match_request_domain,
-        .legacy => error.TableTopologyProtocolUpgradeRequired,
     };
 }
 
@@ -948,10 +943,8 @@ pub const Link = struct {
         const domain = try rowActivationDomain(protocol);
         const path = switch (protocol) {
             .protected_wal => row_activation_path,
-            .reaffirmed_wal => row_reaffirmation_path,
             .operation_wal => row_operation_path,
             .no_match_wal => row_no_match_path,
-            .legacy => return error.TableTopologyProtocolUpgradeRequired,
         };
         var nonce: Token = undefined;
         try self.io.randomSecure(&nonce);
@@ -1812,7 +1805,6 @@ test "managed cohort activation requires a valid response from every voter" {
     const Fixture = struct {
         router: *Router,
         supports_activation: bool = true,
-        supports_reaffirmation: bool = false,
         supports_operation_receipts: bool = false,
         supports_no_match_receipts: bool = false,
         corrupt_signature: bool = false,
@@ -1827,9 +1819,6 @@ test "managed cohort activation requires a valid response from every voter" {
             } else if (std.mem.eql(u8, request.uri, "https://voter.invalid" ++ row_operation_path)) {
                 if (!self.supports_operation_receipts) return response(alloc, 404, "");
                 incoming.uri = row_operation_path;
-            } else if (std.mem.eql(u8, request.uri, "https://voter.invalid" ++ row_reaffirmation_path)) {
-                if (!self.supports_reaffirmation) return response(alloc, 404, "");
-                incoming.uri = row_reaffirmation_path;
             } else {
                 try std.testing.expectEqualStrings("https://voter.invalid" ++ row_activation_path, request.uri);
                 incoming.uri = row_activation_path;
@@ -1841,7 +1830,7 @@ test "managed cohort activation requires a valid response from every voter" {
     };
     const Ed25519 = std.crypto.sign.Ed25519;
     const pq = [_]RowActivation.Signer{ try testChannelSigner(3, 44), try testChannelSigner(5, 45) };
-    const pins = [_]?[32]u8{ pq[0].root.key_id, pq[1].root.key_id };
+    const pins = [_][32]u8{ pq[0].root.key_id, pq[1].root.key_id };
     var peers: [2]Link.Peer = undefined;
     var signers: [2]signing.State = undefined;
     var voter_ids = [_]u64{ 3, 5 };
@@ -1881,13 +1870,6 @@ test "managed cohort activation requires a valid response from every voter" {
     const proof = try leader.collectRowActivation(a, 7, deadline, .protected_wal);
     defer a.free(proof);
     try (try RowActivation.decode(proof)).verifyPinned(leader.commitment, 7, &.{ signers[0].public_key, signers[1].public_key }, &pins);
-    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline, .reaffirmed_wal));
-    fixture.supports_reaffirmation = true;
-    const renewed = try leader.collectRowActivation(a, 8, deadline, .reaffirmed_wal);
-    defer a.free(renewed);
-    const decoded = try RowActivation.decode(renewed);
-    try std.testing.expectEqual(RowActivation.Protocol.reaffirmed_wal, decoded.challenge.protocol);
-    try decoded.verifyPinned(leader.commitment, 8, &.{ signers[0].public_key, signers[1].public_key }, &pins);
     try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, leader.collectRowActivation(a, 8, deadline, .operation_wal));
     fixture.supports_operation_receipts = true;
     const enabled = try leader.collectRowActivation(a, 8, deadline, .operation_wal);
@@ -1915,7 +1897,7 @@ test "managed cohort activation requires a valid response from every voter" {
         defer a.free(bytes);
         const activation = try RowActivation.decode(bytes);
         try activation.verifyPinned(leader.commitment, 10, &keys, &pins);
-        try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verify(leader.commitment, 10, &keys));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verifyPinned(leader.commitment, 10, &keys, &.{}));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verifyPinned(leader.commitment, 11, &keys, &pins));
         try std.testing.expectError(error.InvalidManagedApplyIdentity, RowActivation.decode(bytes[0 .. bytes.len - 1]));
         var stripped = activation;
@@ -1924,7 +1906,7 @@ test "managed cohort activation requires a valid response from every voter" {
         bytes[bytes.len - 1] ^= 1;
         try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.verifyPinned(leader.commitment, 10, &keys, &pins));
     }
-    for ([_]RowActivation.Protocol{ .reaffirmed_wal, .operation_wal, .no_match_wal }) |protocol| {
+    for ([_]RowActivation.Protocol{ .operation_wal, .no_match_wal }) |protocol| {
         const bytes = try leader.collectRowActivation(a, 11, deadline, protocol);
         defer a.free(bytes);
         const activation = try RowActivation.decode(bytes);

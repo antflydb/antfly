@@ -125,23 +125,20 @@ pub const CohortActivation = struct {
 /// committed positions so a recipient can check them after WAL compaction.
 pub const CohortDecoderState = struct {
     initial: ?CohortActivation = null,
-    reaffirmed: ?CohortActivation = null,
     operation: ?CohortActivation = null,
     no_match: ?CohortActivation = null,
 
     fn validate(self: CohortDecoderState, cut: CohortCut) !void {
         const initial = self.initial orelse {
-            if (self.reaffirmed != null or self.operation != null or self.no_match != null)
+            if (self.operation != null or self.no_match != null)
                 return error.InvalidSnapshot;
             return;
         };
-        if (initial.protocol != .legacy and initial.protocol != .protected_wal) return error.InvalidSnapshot;
-        if (self.reaffirmed != null and initial.protocol != .legacy) return error.InvalidSnapshot;
-        if (self.operation != null and initial.protocol == .legacy and self.reaffirmed == null) return error.InvalidSnapshot;
+        if (initial.protocol != .protected_wal) return error.InvalidSnapshot;
         if (self.no_match != null and self.operation == null) return error.InvalidSnapshot;
         var index: u64 = 0;
         var term: u64 = 1;
-        for ([_]?CohortActivation{ initial, self.reaffirmed, self.operation, self.no_match }, [_]row_log.Activation.Protocol{ initial.protocol, .reaffirmed_wal, .operation_wal, .no_match_wal }) |activation, expected| {
+        for ([_]?CohortActivation{ initial, self.operation, self.no_match }, [_]row_log.Activation.Protocol{ initial.protocol, .operation_wal, .no_match_wal }) |activation, expected| {
             const proof = activation orelse continue;
             if (proof.protocol != expected or proof.index <= index or proof.index > cut.index or
                 proof.term < term or proof.term > cut.term or (proof.index == cut.index and proof.term != cut.term))

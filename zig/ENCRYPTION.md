@@ -8141,7 +8141,7 @@ carry the command digest and terminal outcome without row values. Before
 enabling conditional writes, require every eligible voter to support this
 encoding. The leader collects signatures from the enrolled roots over one
 challenge for its election term and commits the proof to the encrypted
-Raft projection. For hybrid cohorts the [detached proof codec](pkg/antfly/src/metadata/detached_proof.zig)
+Raft projection. The [detached proof codec](pkg/antfly/src/metadata/detached_proof.zig)
 uses different ML-DSA-87 contexts for the activation request and approval.
 Each contribution binds the challenge, classical signature and enrolled
 key ID. [Managed row replay](pkg/antfly/src/data/managed_row_log.zig)
@@ -8149,13 +8149,10 @@ checks the included public key against that voter’s enrolled fingerprint.
 The encrypted WAL first records the activation using a
 version that older readers reject. Later checkpoints retain that version
 floor, including when an uncommitted activation is superseded by a new
-leader. Reopening a legacy WAL upgrades the format when its retained
-records contain a conditional entry, even if a later retained delta
-supersedes it. The original activation proof still governs replay of writes
-committed under it. Before admitting a new conditional write on a legacy
-cohort, the leader collects a fresh proof from every enrolled voter and
-commits it separately. The new authenticated WAL versions fence readers
-that support the first downgrade guard but lack reaffirmation support.
+leader. The activation record requires one classical signature and one
+ML-DSA-87 contribution per enrolled voter in canonical order. Readers
+reject truncated contributions, unknown protocols and signatures for a
+different term or decoder. There is no intermediate activation upgrade.
 A reader that cannot interpret the committed operation must reject
 the delta and checkpoint, leave the WAL unchanged and allow a current
 reader to reopen it.

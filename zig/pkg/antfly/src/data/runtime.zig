@@ -6832,7 +6832,7 @@ pub const ManagedRaftRanges = struct {
 
         fn pendingProtocol(stage: RowActivationStage, replica: *const @import("managed_replica.zig").Replica) ?@import("managed_row_log.zig").Activation.Protocol {
             return switch (stage) {
-                .conditional => if (replica.conditionalActivationIndex() != null) null else replica.conditionalActivationProtocol(),
+                .conditional => if (replica.conditionalActivationIndex() != null) null else .protected_wal,
                 .operation_receipts => if (replica.row_operation_activation != null) null else .operation_wal,
                 .no_match_receipts => if (replica.row_no_match_activation != null) null else .no_match_wal,
             };

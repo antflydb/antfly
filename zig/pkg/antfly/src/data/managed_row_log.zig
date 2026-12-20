@@ -38,13 +38,9 @@ pub const max_bytes = 16 * 1024 * 1024;
 /// order. Signatures are encoded in the immutable cohort's voter order.
 pub const Activation = struct {
     const magic_bytes = "AFMLACT2";
-    const legacy_magic_bytes = "AFMLACT1";
-    const reaffirmed_magic_bytes = "AFMLACT3";
     const operation_magic_bytes = "AFMLACT4";
     const no_match_magic_bytes = "AFMLACT5";
     const transcript_domain = "antfly/managed-conditional-row-decoder/v2";
-    const legacy_transcript_domain = "antfly/managed-conditional-row-decoder/v1";
-    const reaffirmed_transcript_domain = "antfly/managed-conditional-row-decoder/v3";
     const operation_transcript_domain = "antfly/managed-conditional-row-decoder/v4";
     const no_match_transcript_domain = "antfly/managed-conditional-row-decoder/v5";
     const transcript_len = transcript_domain.len + 32 + 8 + 32;
@@ -96,7 +92,7 @@ pub const Activation = struct {
         if (!std.crypto.timing_safe.eql([32]u8, signing.pqKeyId(public), pin)) return error.Forbidden;
         try family(purpose).verifyRaw(public, &message(transcript, classical, pin), proof[public_size..]);
     }
-    pub const Protocol = enum { legacy, protected_wal, reaffirmed_wal, operation_wal, no_match_wal };
+    pub const Protocol = enum { protected_wal, operation_wal, no_match_wal };
 
     pub const Challenge = struct {
         cohort_digest: [32]u8,
@@ -109,9 +105,7 @@ pub const Activation = struct {
                 return error.InvalidManagedApplyIdentity;
             var output: [transcript_len]u8 = undefined;
             output[0..transcript_domain.len].* = switch (self.protocol) {
-                .legacy => legacy_transcript_domain.*,
                 .protected_wal => transcript_domain.*,
-                .reaffirmed_wal => reaffirmed_transcript_domain.*,
                 .operation_wal => operation_transcript_domain.*,
                 .no_match_wal => no_match_transcript_domain.*,
             };
@@ -130,14 +124,10 @@ pub const Activation = struct {
     signatures: []const [signature_bytes]u8,
     /// One contribution per pinned voter in immutable membership order.
     /// No extension is emitted for historical, unpinned memberships.
-    contributions: []const Contribution = &.{},
+    contributions: []const Contribution,
 
     pub fn hasPrefix(bytes: []const u8) bool {
-        return std.mem.startsWith(u8, bytes, magic_bytes) or std.mem.startsWith(u8, bytes, legacy_magic_bytes) or isReaffirmation(bytes) or isOperationActivation(bytes) or isNoMatchActivation(bytes);
-    }
-
-    pub fn isReaffirmation(bytes: []const u8) bool {
-        return std.mem.startsWith(u8, bytes, reaffirmed_magic_bytes);
+        return std.mem.startsWith(u8, bytes, magic_bytes) or isOperationActivation(bytes) or isNoMatchActivation(bytes);
     }
 
     pub fn isOperationActivation(bytes: []const u8) bool {
@@ -151,25 +141,21 @@ pub const Activation = struct {
     pub fn encode(self: Activation, a: std.mem.Allocator) ![]u8 {
         _ = try self.challenge.transcript();
         if (self.signatures.len == 0 or self.signatures.len > max_voters) return error.InvalidManagedApplyIdentity;
-        if (self.contributions.len > self.signatures.len or (self.contributions.len != 0 and self.challenge.protocol == .legacy))
+        if (self.contributions.len != self.signatures.len)
             return error.InvalidManagedApplyIdentity;
         const classical_end = header_bytes + self.signatures.len * signature_bytes;
-        const tail = if (self.contributions.len == 0) 0 else hybrid_tag.len + self.contributions.len * @sizeOf(Contribution);
+        const tail = hybrid_tag.len + self.contributions.len * @sizeOf(Contribution);
         const output = try a.alloc(u8, classical_end + tail);
         output[0..magic_bytes.len].* = switch (self.challenge.protocol) {
-            .legacy => legacy_magic_bytes.*,
             .protected_wal => magic_bytes.*,
-            .reaffirmed_wal => reaffirmed_magic_bytes.*,
             .operation_wal => operation_magic_bytes.*,
             .no_match_wal => no_match_magic_bytes.*,
         };
         self.challenge.write(output[magic_bytes.len..][0..72]);
         output[header_bytes - 1] = @intCast(self.signatures.len);
         @memcpy(output[header_bytes..classical_end], std.mem.sliceAsBytes(self.signatures));
-        if (tail != 0) {
-            @memcpy(output[classical_end..][0..hybrid_tag.len], hybrid_tag);
-            @memcpy(output[classical_end + hybrid_tag.len ..], std.mem.sliceAsBytes(self.contributions));
-        }
+        @memcpy(output[classical_end..][0..hybrid_tag.len], hybrid_tag);
+        @memcpy(output[classical_end + hybrid_tag.len ..], std.mem.sliceAsBytes(self.contributions));
         return output;
     }
 
@@ -179,14 +165,9 @@ pub const Activation = struct {
         const classical_end = header_bytes + @as(usize, count) * signature_bytes;
         if (count == 0 or bytes.len < classical_end) return error.InvalidManagedApplyIdentity;
         const tail = bytes[classical_end..];
-        const contributions: []const Contribution = if (tail.len == 0) &.{} else proofs: {
-            if (std.mem.startsWith(u8, bytes, legacy_magic_bytes) or !std.mem.startsWith(u8, tail, hybrid_tag))
-                return error.InvalidManagedApplyIdentity;
-            const raw = tail[hybrid_tag.len..];
-            if (raw.len == 0 or raw.len % @sizeOf(Contribution) != 0 or raw.len / @sizeOf(Contribution) > count)
-                return error.InvalidManagedApplyIdentity;
-            break :proofs std.mem.bytesAsSlice(Contribution, raw);
-        };
+        if (tail.len != hybrid_tag.len + @as(usize, count) * @sizeOf(Contribution) or !std.mem.startsWith(u8, tail, hybrid_tag))
+            return error.InvalidManagedApplyIdentity;
+        const contributions = std.mem.bytesAsSlice(Contribution, tail[hybrid_tag.len..]);
         const body = bytes[magic_bytes.len..];
         const result: Activation = .{
             .challenge = .{
@@ -197,10 +178,6 @@ pub const Activation = struct {
                     .no_match_wal
                 else if (isOperationActivation(bytes))
                     .operation_wal
-                else if (isReaffirmation(bytes))
-                    .reaffirmed_wal
-                else if (std.mem.startsWith(u8, bytes, legacy_magic_bytes))
-                    .legacy
                 else
                     .protected_wal,
             },
@@ -211,27 +188,17 @@ pub const Activation = struct {
         return result;
     }
 
-    pub fn verify(self: Activation, cohort_digest: [32]u8, term: u64, voter_keys: []const [32]u8) !void {
-        return self.verifyPinned(cohort_digest, term, voter_keys, &.{});
-    }
-
-    pub fn verifyPinned(self: Activation, cohort_digest: [32]u8, term: u64, voter_keys: []const [32]u8, pins: []const ?[32]u8) !void {
-        if (pins.len != 0 and pins.len != voter_keys.len) return error.InvalidManagedApplyIdentity;
+    pub fn verifyPinned(self: Activation, cohort_digest: [32]u8, term: u64, voter_keys: []const [32]u8, pins: []const [32]u8) !void {
+        if (self.contributions.len != voter_keys.len or pins.len != voter_keys.len) return error.InvalidManagedApplyIdentity;
         if (self.challenge.term != term or self.signatures.len == 0 or self.signatures.len != voter_keys.len or
             !std.crypto.timing_safe.eql([32]u8, self.challenge.cohort_digest, cohort_digest)) return error.InvalidManagedApplyIdentity;
         const transcript = try self.challenge.transcript();
         const Ed25519 = std.crypto.sign.Ed25519;
-        var next: usize = 0;
-        for (self.signatures, voter_keys, 0..) |signature, key, index| {
+        for (self.signatures, voter_keys, pins, self.contributions) |signature, key, pin, *contribution| {
             const verifier = Ed25519.PublicKey.fromBytes(key) catch return error.InvalidManagedApplyIdentity;
             Ed25519.Signature.fromBytes(signature).verify(&transcript, verifier) catch return error.InvalidManagedApplyIdentity;
-            if (pins.len == 0) continue;
-            const id = pins[index] orelse continue;
-            if (next == self.contributions.len) return error.InvalidManagedApplyIdentity;
-            verifyContribution(&self.contributions[next], id, .approval, &transcript, signature) catch return error.InvalidManagedApplyIdentity;
-            next += 1;
+            verifyContribution(contribution, pin, .approval, &transcript, signature) catch return error.InvalidManagedApplyIdentity;
         }
-        if (next != self.contributions.len) return error.InvalidManagedApplyIdentity;
     }
 };
 
@@ -625,62 +592,43 @@ test "managed conditional decoder activation requires every enrolled voter in th
     const first = try Ed25519.KeyPair.generateDeterministic(@splat(1));
     const second = try Ed25519.KeyPair.generateDeterministic(@splat(2));
     const voters = [_][32]u8{ first.public_key.toBytes(), second.public_key.toBytes() };
-    const challenge: Activation.Challenge = .{ .cohort_digest = @splat(3), .term = 19, .nonce = @splat(4) };
-    const transcript = try challenge.transcript();
-    const signatures = [_][64]u8{ (try first.sign(&transcript, null)).toBytes(), (try second.sign(&transcript, null)).toBytes() };
-    const encoded = try (Activation{ .challenge = challenge, .signatures = &signatures }).encode(a);
-    defer a.free(encoded);
-    const decoded = try Activation.decode(encoded);
-    try decoded.verify(challenge.cohort_digest, challenge.term, &voters);
-    try std.testing.expectEqual(Activation.Protocol.protected_wal, decoded.challenge.protocol);
-    var legacy = challenge;
-    legacy.protocol = .legacy;
-    const legacy_transcript = try legacy.transcript();
-    const legacy_signatures = [_][64]u8{ (try first.sign(&legacy_transcript, null)).toBytes(), (try second.sign(&legacy_transcript, null)).toBytes() };
-    const old = try (Activation{ .challenge = legacy, .signatures = &legacy_signatures }).encode(a);
-    defer a.free(old);
-    const recovered = try Activation.decode(old);
-    try recovered.verify(challenge.cohort_digest, challenge.term, &voters);
-    try std.testing.expectEqual(Activation.Protocol.legacy, recovered.challenge.protocol);
-    @memcpy(old[0..Activation.magic_bytes.len], Activation.magic_bytes);
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(old)).verify(challenge.cohort_digest, challenge.term, &voters));
-    @memcpy(old[0..Activation.magic_bytes.len], Activation.reaffirmed_magic_bytes);
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(old)).verify(challenge.cohort_digest, challenge.term, &voters));
-    var upgrade = challenge;
-    upgrade.protocol = .reaffirmed_wal;
-    const upgrade_transcript = try upgrade.transcript();
-    const upgrade_signatures = [_][64]u8{ (try first.sign(&upgrade_transcript, null)).toBytes(), (try second.sign(&upgrade_transcript, null)).toBytes() };
-    const renewed = try (Activation{ .challenge = upgrade, .signatures = &upgrade_signatures }).encode(a);
-    defer a.free(renewed);
-    try std.testing.expect(Activation.isReaffirmation(renewed));
-    try (try Activation.decode(renewed)).verify(challenge.cohort_digest, challenge.term, &voters);
-    @memcpy(renewed[0..Activation.magic_bytes.len], Activation.magic_bytes);
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(renewed)).verify(challenge.cohort_digest, challenge.term, &voters));
-    upgrade.protocol = .operation_wal;
-    const operation_transcript = try upgrade.transcript();
-    const operation_signatures = [_][64]u8{ (try first.sign(&operation_transcript, null)).toBytes(), (try second.sign(&operation_transcript, null)).toBytes() };
-    const tracked = try (Activation{ .challenge = upgrade, .signatures = &operation_signatures }).encode(a);
-    defer a.free(tracked);
-    try std.testing.expect(Activation.isOperationActivation(tracked));
-    try (try Activation.decode(tracked)).verify(challenge.cohort_digest, challenge.term, &voters);
-    @memcpy(tracked[0..Activation.magic_bytes.len], Activation.reaffirmed_magic_bytes);
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(tracked)).verify(challenge.cohort_digest, challenge.term, &voters));
-    upgrade.protocol = .no_match_wal;
-    const zero_transcript = try upgrade.transcript();
-    const zero_signatures = [_][64]u8{ (try first.sign(&zero_transcript, null)).toBytes(), (try second.sign(&zero_transcript, null)).toBytes() };
-    const zero = try (Activation{ .challenge = upgrade, .signatures = &zero_signatures }).encode(a);
-    defer a.free(zero);
-    try std.testing.expect(Activation.isNoMatchActivation(zero));
-    try (try Activation.decode(zero)).verify(challenge.cohort_digest, challenge.term, &voters);
-    @memcpy(zero[0..Activation.magic_bytes.len], Activation.operation_magic_bytes);
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(zero)).verify(challenge.cohort_digest, challenge.term, &voters));
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, 20, &voters));
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(@splat(5), challenge.term, &voters));
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, challenge.term, voters[0..1]));
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verify(challenge.cohort_digest, challenge.term, &.{ voters[1], voters[0] }));
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, Activation.decode(encoded[0 .. encoded.len - 1]));
-    encoded[Activation.header_bytes - 2] ^= 1;
-    try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(encoded)).verify(challenge.cohort_digest, challenge.term, &voters));
+    const signing = Activation.signing;
+    var pins: [2][32]u8 = undefined;
+    var signers: [2]Activation.Signer = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&signers));
+    for (&signers, &pins, 0..) |*signer, *pin, i| {
+        const seed: [32]u8 = @splat(@intCast(51 + i));
+        var pair = try signing.MLDSA87.KeyPair.generateDeterministic(seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+        pin.* = signing.pqKeyId(&pair.public_key.toBytes());
+        signer.* = try Activation.Signer.init(&.{ .root_incarnation = i + 1, .seed = seed, .key_id = pin.* }, pin.*);
+    }
+    for ([_]Activation.Protocol{ .protected_wal, .operation_wal, .no_match_wal }) |protocol| {
+        const challenge: Activation.Challenge = .{ .cohort_digest = @splat(3), .term = 19, .nonce = @splat(4), .protocol = protocol };
+        const transcript = try challenge.transcript();
+        const signatures = [_][64]u8{ (try first.sign(&transcript, null)).toBytes(), (try second.sign(&transcript, null)).toBytes() };
+        var contributions: [2]Activation.Contribution = undefined;
+        for (&signers, signatures, &contributions) |*signer, signature, *proof| proof.* = try signer.countersign(.approval, &transcript, signature);
+        var activation: Activation = .{ .challenge = challenge, .signatures = &signatures, .contributions = &contributions };
+        const encoded = try activation.encode(a);
+        defer a.free(encoded);
+        const decoded = try Activation.decode(encoded);
+        try std.testing.expectEqual(protocol, decoded.challenge.protocol);
+        try decoded.verifyPinned(challenge.cohort_digest, challenge.term, &voters, &pins);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(challenge.cohort_digest, 20, &voters, &pins));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(@splat(5), challenge.term, &voters, &pins));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(challenge.cohort_digest, challenge.term, &voters, pins[0..1]));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, decoded.verifyPinned(challenge.cohort_digest, challenge.term, &.{ voters[1], voters[0] }, &pins));
+        for (0..2) |count| {
+            activation.contributions = contributions[0..count];
+            try std.testing.expectError(error.InvalidManagedApplyIdentity, activation.encode(a));
+            try std.testing.expectError(error.InvalidManagedApplyIdentity, Activation.decode(encoded[0 .. encoded.len - (2 - count) * @sizeOf(Activation.Contribution)]));
+        }
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, Activation.decode(encoded[0 .. Activation.header_bytes + 2 * Activation.signature_bytes]));
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, Activation.decode(encoded[0 .. encoded.len - 1]));
+        @memcpy(encoded[0..Activation.magic_bytes.len], if (protocol == .protected_wal) Activation.operation_magic_bytes else Activation.magic_bytes);
+        try std.testing.expectError(error.InvalidManagedApplyIdentity, (try Activation.decode(encoded)).verifyPinned(challenge.cohort_digest, challenge.term, &voters, &pins));
+    }
 }
 
 test "managed multi-column row command fences its decoder and preserves the expected version" {
