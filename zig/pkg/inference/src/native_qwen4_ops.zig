@@ -196,7 +196,7 @@ fn findProjectorGguf(allocator: std.mem.Allocator, io: std.Io, dir_path: []const
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     if (args.len < 2) {
-        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-load-warmup 1]\n", .{});
+        std.debug.print("usage: qwen4-ops <model dir> <prompt> [--backend native|metal|cuda] [--max-tokens N] [--no-load-warmup 1] [--prefill-chunk N] [--warm-prefill 1]\n", .{});
         return error.InvalidArguments;
     }
     const dir = args[0];
@@ -223,6 +223,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // exercise them too), while prefill is 3.6-4.4x faster; --prefill-chunk
     // 1 restores the old per-token path byte for byte.
     var prefill_chunk: usize = 64;
+    // `--warm-prefill 1`: the load warmup runs the whole prompt once on a
+    // throwaway sequence, so the timed prefill is the steady-state cost a
+    // resident server pays (every routed expert already touched) rather
+    // than a first prefill in a fresh process.
+    var warm_prefill = false;
     var image_path: ?[]const u8 = null;
     var i: usize = 2;
     while (i + 1 < args.len) : (i += 2) {
@@ -236,6 +241,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             load_warmup = (try std.fmt.parseInt(u8, args[i + 1], 10)) == 0;
         } else if (std.mem.eql(u8, args[i], "--prefill-chunk")) {
             prefill_chunk = try std.fmt.parseInt(usize, args[i + 1], 10);
+        } else if (std.mem.eql(u8, args[i], "--warm-prefill")) {
+            warm_prefill = (try std.fmt.parseInt(u8, args[i + 1], 10)) != 0;
         } else if (std.mem.eql(u8, args[i], "--image")) {
             image_path = args[i + 1];
         } else return error.InvalidArguments;
@@ -313,19 +320,31 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         // residency cost itself, it only labels it correctly as load/residency
         // time rather than prompt compute. Time to first token for a cold
         // model is unchanged.
-        var warm_seq = qwen4.Sequence.init(cb, allocator, 1) catch |err| {
+        const warm_rows: usize = if (warm_prefill and prefill_chunk > 1 and prepared_image == null) prompt_ids.len else 1;
+        var warm_seq = qwen4.Sequence.init(cb, allocator, warm_rows) catch |err| {
             std.log.err("qwen4 ops: load warmup sequence failed: {s}", .{@errorName(err)});
             return err;
         };
         defer warm_seq.deinit(cb);
         warm_seq.packed_experts = seq.packed_experts;
-        warm_seq.frames = false;
+        warm_seq.frames = warm_rows > 1 and seq.frames;
         warm_seq.device_routes = seq.device_routes;
-        const warm_logits = qwen4.step(cb, allocator, &constants, &warm_seq, prompt_ids[0]) catch |err| {
-            std.log.err("qwen4 ops: load warmup step failed: {s}", .{@errorName(err)});
-            return err;
-        };
-        cb.free(warm_logits);
+        if (warm_rows > 1) {
+            const wide_ids = try allocator.alloc(i64, prompt_ids.len);
+            defer allocator.free(wide_ids);
+            for (wide_ids, prompt_ids) |*wide, id| wide.* = id;
+            const warm_logits = qwen4.prefill(cb, allocator, &constants, &warm_seq, wide_ids, prefill_chunk) catch |err| {
+                std.log.err("qwen4 ops: warm prefill failed: {s}", .{@errorName(err)});
+                return err;
+            };
+            cb.free(warm_logits);
+        } else {
+            const warm_logits = qwen4.step(cb, allocator, &constants, &warm_seq, prompt_ids[0]) catch |err| {
+                std.log.err("qwen4 ops: load warmup step failed: {s}", .{@errorName(err)});
+                return err;
+            };
+            cb.free(warm_logits);
+        }
     }
     const load_ns = now() - load_started;
     // The CUDA lazy-weight path already separates host read (dequant, for a
