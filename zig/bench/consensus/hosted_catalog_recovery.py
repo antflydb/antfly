@@ -2566,6 +2566,11 @@ def assert_public_sql_recovery(
     read([])
 
 
+# One shard per voter in this drill. Sessions and the root projection belong
+# to the physical voter and must survive a shard epoch change.
+VOTER_ENVELOPE_COUNT = 6
+
+
 def voter_directory_owners(root, voter, group, epoch, application, incarnation):
     root = root / f"data-{voter}" / "data" / "replicas"
     identity = (root / "root_identity.checkpoint").read_bytes()
@@ -2587,6 +2592,11 @@ def voter_directory_owners(root, voter, group, epoch, application, incarnation):
     ).hexdigest()
     return (
         (journal, journal_owner, "WAL"),
+        (
+            root / "api-transaction-sessions",
+            f"antfly/data-sessions/v1/{root_id}",
+            "PRIMARY",
+        ),
         (root / "data-apply-store", projection_owner + "/root", "DATA"),
         (
             root / "data-apply-groups" / f"group-{group}",
@@ -3188,19 +3198,29 @@ def assert_initial_placement(
         return await_data_restarts(stores, survivors, read_path, expected_count)
 
     def await_data_restarts(stores, survivors, read_path=None, expected_count=1):
+        last_read = "waiting for voter registration"
+        pending = list(survivors)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
+            for voter in survivors:
+                code = processes[voter].poll()
+                if code is not None:
+                    raise AssertionError(
+                        f"Cold voter {voter} exited with status {code} before recovery"
+                    )
             status, body = request(cluster, node, "POST", admin_route, {})
             assert status == 200, (status, body)
             restarted = {
                 store["store_id"]: store for store in json.loads(body)["stores"]
             }
-            if all(
-                voter in restarted
-                and restarted[voter]["reporter_incarnation"]
-                != stores[voter]["reporter_incarnation"]
+            pending = [
+                voter
                 for voter in survivors
-            ):
+                if voter not in restarted
+                or restarted[voter]["reporter_incarnation"]
+                == stores[voter]["reporter_incarnation"]
+            ]
+            if not pending:
                 if read_path is None:
                     return restarted
                 try:
@@ -3212,10 +3232,14 @@ def assert_initial_placement(
                             assert json.loads(body)["count"] == expected_count, body
                         return restarted
                     assert status in (404, 503), (status, body)
-                except (urllib.error.URLError, TimeoutError, ConnectionError):
-                    pass
+                    last_read = f"HTTP {status} {body[:256]!r}"
+                except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+                    last_read = type(exc).__name__
             time.sleep(0.2)
-        raise AssertionError("Cold data quorum did not recover the committed row")
+        raise AssertionError(
+            f"Cold data quorum {survivors} did not recover the committed row. "
+            f"Pending registrations {pending}. Read from {survivors[0]} returned {last_read}"
+        )
 
     def assert_public_wal_disk_full(stores, group):
         full, writer, stopped = ids
@@ -4031,7 +4055,9 @@ def assert_initial_placement(
                     group, voter, restarted[voter]["api_url"], payload["inserts"]
                 )
             recovered_ids = {entry["store_id"] for entry in recovered.values()}
-            assert len(recovered_ids) == len(recovered) == 5 * len(cold)
+            assert (
+                len(recovered_ids) == len(recovered) == VOTER_ENVELOPE_COUNT * len(cold)
+            )
             assert recovered_ids.isdisjoint(
                 entry["store_id"] for entry in predecessor_envelopes.values()
             )
@@ -4145,11 +4171,11 @@ def assert_initial_placement(
             )
             assert processes[spare].poll() is not None
             caught_up = verify_successors(rotated, restarted)
-            assert len(caught_up) == 5 * len(rotated)
+            assert len(caught_up) == VOTER_ENVELOPE_COUNT * len(rotated)
             for path in recovered.keys() & caught_up.keys():
                 assert recovered[path] == caught_up[path]
             recovered.update(caught_up)
-            assert len(recovered) == 5 * len(successor)
+            assert len(recovered) == VOTER_ENVELOPE_COUNT * len(successor)
 
             # The predecessor receipt must still be idempotent on a laggard.
             # Replaying it cannot undo the replacement's newer indexed row.
@@ -4171,7 +4197,9 @@ def assert_initial_placement(
             reopened = verify_successors(successor, restarted)
             assert all(reopened[path] == record for path, record in recovered.items())
             store_ids = {entry["store_id"] for entry in reopened.values()}
-            assert len(store_ids) == len(reopened) == 5 * len(successor)
+            assert (
+                len(store_ids) == len(reopened) == VOTER_ENVELOPE_COUNT * len(successor)
+            )
             assert store_ids.isdisjoint(
                 entry["store_id"] for entry in predecessor_envelopes.values()
             )
@@ -4286,7 +4314,7 @@ def assert_initial_placement(
                     )["WAL"]
             assert len(retained) == len(archived)
             # Draining archives the WAL but leaves both projections,
-            # the primary and its change journal on the retired disk.
+            # the primary, its change journal and sessions on the retired disk.
             for path, owner, kind in voter_directory_owners(
                 cluster.root, retired, group, 1, application, incarnation
             ):
@@ -5489,7 +5517,7 @@ def assert_initial_placement(
             assert (
                 len(store_ids)
                 == len(recovered_envelopes)
-                == (5 if plaintext_predecessors else 10)
+                == VOTER_ENVELOPE_COUNT * (1 if plaintext_predecessors else 2)
             )
             assert store_ids.isdisjoint(
                 record["store_id"] for record in predecessor_envelopes.values()
@@ -6230,7 +6258,7 @@ def assert_initial_placement(
                 newest = verify_voter(second_replacement, 3)
                 inherited = verify_voter(witness, 3)
                 newest_ids = {record["store_id"] for record in newest.values()}
-                assert len(newest_ids) == 5
+                assert len(newest_ids) == VOTER_ENVELOPE_COUNT
                 assert newest_ids.isdisjoint(
                     record["store_id"]
                     for record in (recovered_envelopes | inherited).values()
@@ -6257,7 +6285,7 @@ def assert_initial_placement(
                 enrolled = cold_open_data_majority(warmed, enrolled_quorum, read_path)
                 assert all(processes[voter].poll() is not None for voter in ids)
                 for voter in enrolled_quorum:
-                    assert len(verify_voter(voter, 3)) == 5
+                    assert len(verify_voter(voter, 3)) == VOTER_ENVELOPE_COUNT
                     endpoint = enrolled[voter]["api_url"]
                     assert_original_receipt(endpoint)
                     status, body = json_request(
@@ -6354,7 +6382,10 @@ def assert_initial_placement(
                     )
                     envelopes.update(verify_voter(voter, 4))
                 assert all(processes[voter].poll() is not None for voter in ids)
-                assert len({record["store_id"] for record in envelopes.values()}) == 15
+                assert (
+                    len({record["store_id"] for record in envelopes.values()})
+                    == 3 * VOTER_ENVELOPE_COUNT
+                )
                 require_encrypted_contents(envelopes, marker, after["label"])
                 status, body = json_request(
                     final[final_voter]["api_url"] + batch_path,
@@ -6370,7 +6401,7 @@ def assert_initial_placement(
                         final[voter]["api_url"], "third", 5, indexed=False, cold=True
                     )
                 print(
-                    "All three enrolled voters cold-recovered and authenticated 15 storage envelopes",
+                    f"All three enrolled voters cold-recovered and authenticated {len(envelopes)} storage envelopes",
                     flush=True,
                 )
             return

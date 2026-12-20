@@ -10467,6 +10467,23 @@ predecessor history into local stores under its own wrapping keys. Keep
 the retained quorum's keys available until the new roster can reopen and
 serve from the committed successor cut.
 
+Include `api-transaction-sessions` in the primary keyring rotation on every
+data voter. This directory belongs to the physical root and survives shard
+replacement. Its owner is `antfly/data-sessions/v1/` followed by the root
+incarnation encoded as 16 little-endian bytes in lowercase hex. Rewrapping
+just the shard primary and change journal can leave the API unable to start
+after withdrawal of the previous primary key. Inventory the session store
+once per physical root, including offline copies.
+
+Local stripped Debug five-voter drills covered an indexed relational outage
+and a document voter drain. Each checked 30 live envelopes across the
+successor roster. Ten historical copies blocked retirement, including
+the retired session directory. After rewrapping retained copies and
+replaying the sealed archives (four for the outage and five for the drain),
+both inventories reported zero remaining dependencies on the previous
+wrapping keys. The counts below
+from earlier builds predate session-directory coverage.
+
 Stripped Debug CLI `50092dc24119` passed five-voter live-drain and
 outage replacement for document and indexed relational tables on
 encrypted APFS. After replacement, the drill stopped one successor
