@@ -266,7 +266,6 @@ pub fn replayCapturedSnapshotPage(
     context: @import("antfly_local_sources").api_operation.RequestContext,
     comptime allow_legacy_replay: bool,
 ) !bool {
-    const deadline_ns = context.deadline_ns;
     const store = service.projectedStore() orelse return error.MissingMetadataStore;
     const captured = (try store.observeNativeSnapshotCapture(a, service.metadata_group_id, record, record.snapshot_offset, true)) orelse return false;
     defer captured.deinit(a);
@@ -307,12 +306,12 @@ pub fn replayCapturedSnapshotPage(
     } else {
         applying.updated_at_ms = @max(record.updated_at_ms, @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
         applying.pending_snapshot_page = captured.page;
-        try service.publishNativeReplicationBootstrapDurable(table, applying, null, captured.rows, deadline_ns);
+        try service.publishNativeReplicationBootstrapDurable(table, applying, null, captured.rows, context);
     }
     if (scoped) {
         if (!try service.deliverNativeScopedSnapshotPage(a, table, applying, captured.rows, actor.value, context)) return true;
     } else if (comptime allow_legacy_replay) {
-        try @import("replication_backfill.zig").replayNativeSnapshotRows(service, a, table, applying, captured.rows, service.destination_authorizer, deadline_ns);
+        try @import("replication_backfill.zig").replayNativeSnapshotRows(service, a, table, applying, captured.rows, service.destination_authorizer, context);
     } else return error.SourceBindingConflict;
     var progressed = applying;
     if (captured.page.final) progressed.phase = control.native_bootstrap_prepared_phase;
@@ -320,7 +319,7 @@ pub fn replayCapturedSnapshotPage(
     progressed.checkpoint = captured.page.checkpoint;
     progressed.pending_snapshot_page = null;
     progressed.snapshot_page_attempt = 0;
-    try service.publishNativeReplicationBootstrapDurable(table, progressed, captured.page.payload_digest, "", deadline_ns);
+    try service.publishNativeReplicationBootstrapDurable(table, progressed, captured.page.payload_digest, "", context);
     return true;
 }
 

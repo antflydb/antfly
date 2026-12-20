@@ -595,6 +595,30 @@ fn exerciseRaftAgentAuthority(scenario: enum { worker_handoff, external_placemen
     try std.testing.expectError(error.NotLeader, authority.publishPrivacyCheckpoint(scheduled, "privacy/g", null, "cursor"));
     try std.testing.expectError(error.NotLeader, authority.publishPrivacyCheckpoint(restored.replicated, "privacy/g", null, "cursor"));
     try std.testing.expect(try authority.publishPrivacyCheckpoint(current, "privacy/g", null, "cursor"));
+    // A queued CDC pass can resume with a still-valid lease cache after
+    // election. The final proposal must reject the original assignment.
+    const cdc_status = @import("table_manager.zig").ReplicationSourceStatusRecord{
+        .table_id = 88,
+        .source_ordinal = 0,
+        .source_kind = "postgres",
+        .external_table = "users",
+        .phase = "cutover_preparing",
+        .slot_name = "new_slot",
+        .publication_name = "new_publication",
+        .cutover_mode = "exported_snapshot_pending",
+        .cutover_config_fingerprint = @splat(3),
+        .cutover_intent_id = 1,
+        .cutover_authority_id = 2,
+        .cutover_provider_identity = @splat(4),
+        .retired_cutover_authority_id = 1,
+        .retired_slot_name = "old",
+        .retired_publication_name = "old",
+    };
+    for ([_]@TypeOf(scheduled){ scheduled, restored.replicated }) |stale| {
+        try std.testing.expectError(error.NotLeader, first.upsertReplicationSourceStatusOwned(stale, cdc_status));
+        try std.testing.expectError(error.NotLeader, first.claimReplicationSourceCutoverDurableOwned(stale, "[]", 1, cdc_status));
+        try std.testing.expectError(error.NotLeader, first.completeReplicationSourceCutoverRetirementDurableOwned(stale, cdc_status));
+    }
     // A lock supervisor uses ordinary catalog mutations too. Its captured
     // term must reach admission even when the operation is not journal GC.
     var close = cleanup;

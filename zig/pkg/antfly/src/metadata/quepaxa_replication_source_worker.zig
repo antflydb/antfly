@@ -217,12 +217,12 @@ pub fn Worker(comptime Session: type) type {
                 current.retired_slot_name.len != 0 or current.retired_publication_name.len != 0) return error.ReplicationCutoverAuthorityLost;
         }
 
-        pub fn captureNativeReplicationSnapshotPage(self: *Self, table: Table, record: Status, rows: []const u8, limit: ?u64) !void {
-            try native.captureSnapshotPage(self, self.alloc, table, record, rows, self.boundedRequest(limit));
+        pub fn captureNativeReplicationSnapshotPage(self: *Self, table: Table, record: Status, rows: []const u8, work: Context) !void {
+            try native.captureSnapshotPage(self, self.alloc, table, record, rows, self.boundedRequest(work.deadline_ns));
         }
 
-        pub fn publishNativeReplicationBootstrapDurable(self: *Self, table: Table, record: Status, completed: ?control.Digest, rows: []const u8, limit: ?u64) !void {
-            const published = try native.publishBootstrap(self, self.alloc, table, record, completed, rows, self.boundedRequest(limit));
+        pub fn publishNativeReplicationBootstrapDurable(self: *Self, table: Table, record: Status, completed: ?control.Digest, rows: []const u8, work: Context) !void {
+            const published = try native.publishBootstrap(self, self.alloc, table, record, completed, rows, self.boundedRequest(work.deadline_ns));
             defer manager.freeReplicationSourceStatus(self.alloc, published);
             if (published.snapshot_cleanup_job.len != 0) return error.SourcePendingWork;
         }
@@ -244,10 +244,10 @@ pub fn Worker(comptime Session: type) type {
             try control.mutateOnServiceGuarded(self, a, write, request, guard);
         }
 
-        pub fn replayNativeReplicationSnapshotCapture(self: *Self, a: A, table: Table, record: Status, limit: ?u64) !bool {
+        pub fn replayNativeReplicationSnapshotCapture(self: *Self, a: A, table: Table, record: Status, work: Context) !bool {
             if (record.snapshot_cleanup_job.len != 0) return false;
             if (record.pending_snapshot_page) |page| if (page.recovery_job.len != 0) return false;
-            const request = self.boundedRequest(limit);
+            const request = self.boundedRequest(work.deadline_ns);
             try self.ensureLinearizableReadWithContext(request);
             try native.requireBootstrapStatus(a, self.projectedStore().?, self.metadata_group_id, table, record);
             return native.replayCapturedSnapshotPage(self, a, table, record, request, false);

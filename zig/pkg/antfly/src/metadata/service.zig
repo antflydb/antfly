@@ -8745,14 +8745,18 @@ pub const MetadataService = struct {
     }
 
     pub fn upsertReplicationSourceStatus(self: *MetadataService, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
+        return self.upsertReplicationSourceStatusOwned(null, record);
+    }
+
+    pub fn upsertReplicationSourceStatusOwned(self: *MetadataService, owner: ?api_operation.GroupWorkToken, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
         var command: metadata_storage.TransitionCommand = .{ .upsert_replication_source_status = record };
         if (record.accepted_stream_checkpoint != null) {
-            ensureCoordinatedDecoderWithContext(self, command, .{}) catch |err| switch (err) {
+            ensureCoordinatedDecoderWithContext(self, command, .{ .metadata_work = owner }) catch |err| switch (err) {
                 error.TableTopologyProtocolUpgradeRequired => command.upsert_replication_source_status.accepted_stream_checkpoint = null,
                 else => return err,
             };
         }
-        try self.proposeTransitionCommand(command);
+        try proposeCdcTransition(self, owner, command);
     }
 
     /// Atomically claims exact-cutover authority against both the current
@@ -8763,11 +8767,21 @@ pub const MetadataService = struct {
         expected_authority_id: u64,
         record: metadata_table_manager.ReplicationSourceStatusRecord,
     ) !void {
+        return self.claimReplicationSourceCutoverDurableOwned(null, expected_replication_sources_json, expected_authority_id, record);
+    }
+
+    pub fn claimReplicationSourceCutoverDurableOwned(
+        self: *MetadataService,
+        owner: ?api_operation.GroupWorkToken,
+        expected_replication_sources_json: []const u8,
+        expected_authority_id: u64,
+        record: metadata_table_manager.ReplicationSourceStatusRecord,
+    ) !void {
         if (record.cutover_intent_id == 0 or
             record.cutover_authority_id == 0 or
             std.mem.allEqual(u8, &record.cutover_provider_identity, 0))
             return error.InvalidReplicationCutoverIntent;
-        try self.proposeTransitionCommand(.{ .claim_replication_source_cutover = .{
+        try proposeCdcTransition(self, owner, .{ .claim_replication_source_cutover = .{
             .expected_replication_sources_json = expected_replication_sources_json,
             .expected_authority_id = expected_authority_id,
             .record = record,
@@ -8851,12 +8865,20 @@ pub const MetadataService = struct {
         self: *MetadataService,
         expected: metadata_table_manager.ReplicationSourceStatusRecord,
     ) !void {
+        return self.completeReplicationSourceCutoverRetirementDurableOwned(null, expected);
+    }
+
+    pub fn completeReplicationSourceCutoverRetirementDurableOwned(
+        self: *MetadataService,
+        owner: ?api_operation.GroupWorkToken,
+        expected: metadata_table_manager.ReplicationSourceStatusRecord,
+    ) !void {
         if (expected.cutover_authority_id == 0 or
             expected.retired_cutover_authority_id == 0 or
             expected.retired_slot_name.len == 0 or
             expected.retired_publication_name.len == 0)
             return error.InvalidReplicationCutoverIntent;
-        try self.proposeTransitionCommand(.{
+        try proposeCdcTransition(self, owner, .{
             .complete_replication_source_retirement = expected,
         });
         const deadline_ns = platform_time.monotonicNs() +|
@@ -9369,11 +9391,7 @@ pub const MetadataService = struct {
     }
 
     pub fn privacyAuthority(self: *MetadataService) !?metadata_table_manager.PrivacyAuthority {
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        const observation = serviceGroupRaftTopologyObservation(self, self.metadata_group_id);
-        if (!std.mem.eql(u8, observation.role, "leader")) return null;
-        return .{ .replicated = try raftCatalogTokenLocked(self, observation.local_node_id, observation.term) };
+        return .{ .replicated = (try captureCatalogAssignment(self)) orelse return null };
     }
     pub fn nextPrivacyWork(self: *MetadataService, a: std.mem.Allocator, now: i64) !?metadata_table_manager.PrivacyWork {
         const authority = (try self.privacyAuthority()) orelse return null;
@@ -10278,9 +10296,10 @@ pub const MetadataService = struct {
         try scheduleReplicationBackfillJob(self);
     }
 
-    fn runReplicationBackfillWorker(self: *MetadataService) !void {
+    fn runReplicationBackfillWorker(self: *MetadataService, owner: api_operation.GroupWorkToken) !void {
         const replica_root_dir = self.replica_root_dir orelse return;
-        try ensureCdcWorkPermit(self);
+        var pass = CdcPass(MetadataService){ .service = self, .owner = owner };
+        try pass.check();
 
         const runtime = try self.ensureBackendRuntime();
         var write_source = api_table_writes.ProvisionedTableWriteSource.init(
@@ -10299,7 +10318,7 @@ pub const MetadataService = struct {
             .registry = &self.cdc_backfill_registry,
             .write_source = write_source.source(),
             .secret_store = self.secret_store,
-            .work_permit = cdcWorkPermit(self),
+            .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
         }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.snapshot) catch |err| {
             if (!isExpectedCdcRoundError(err)) return err;
@@ -10325,7 +10344,7 @@ pub const MetadataService = struct {
             .registry = &self.cdc_backfill_registry,
             .write_source = write_source.source(),
             .secret_store = self.secret_store,
-            .work_permit = cdcWorkPermit(self),
+            .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
         }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.streaming) catch |err| {
             if (!isExpectedCdcRoundError(err)) return err;
@@ -10643,18 +10662,21 @@ pub const MetadataHttpService = struct {
     }
 
     fn resolveCdcLakeOwner(raw: *anyopaque, a: std.mem.Allocator, request: CdcLakeRequest) !@import("../serverless/configured_object_store_support.zig").BindingObjectStoreOpenOptions {
-        const self: *MetadataHttpService = @ptrCast(@alignCast(raw));
+        const pass: *CdcPass(MetadataHttpService) = @ptrCast(@alignCast(raw));
+        const self = pass.service;
+        try pass.check();
         const owner = self.cdc_lake_owner orelse return error.UnsupportedReplicationRoute;
         return owner.resolve(owner.ptr, a, request);
     }
 
     fn checkCdcLakeOwner(raw: *anyopaque, request: CdcLakeRequest) !void {
-        const self: *MetadataHttpService = @ptrCast(@alignCast(raw));
-        try ensureCdcWorkPermit(self);
+        const pass: *CdcPass(MetadataHttpService) = @ptrCast(@alignCast(raw));
+        const self = pass.service;
+        try pass.check();
         try self.ensureLinearizableReadWithContext(.{ .deadline_ns = request.deadline_ns });
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         try metadata_replication_backfill.requireLakeDestinationAuthority(self.alloc, store, self.metadata_group_id, request);
-        try ensureCdcWorkPermit(self);
+        try pass.check();
     }
 
     pub fn setCdcWriteSource(self: *MetadataHttpService, source: ?api_table_writes.TableWriteSource) void {
@@ -12096,14 +12118,18 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn upsertReplicationSourceStatus(self: *MetadataHttpService, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
+        return self.upsertReplicationSourceStatusOwned(null, record);
+    }
+
+    pub fn upsertReplicationSourceStatusOwned(self: *MetadataHttpService, owner: ?api_operation.GroupWorkToken, record: metadata_table_manager.ReplicationSourceStatusRecord) !void {
         var command: metadata_storage.TransitionCommand = .{ .upsert_replication_source_status = record };
         if (record.accepted_stream_checkpoint != null) {
-            ensureCoordinatedDecoderWithContext(self, command, .{}) catch |err| switch (err) {
+            ensureCoordinatedDecoderWithContext(self, command, .{ .metadata_work = owner }) catch |err| switch (err) {
                 error.TableTopologyProtocolUpgradeRequired => command.upsert_replication_source_status.accepted_stream_checkpoint = null,
                 else => return err,
             };
         }
-        try self.proposeTransitionCommand(command);
+        try proposeCdcTransition(self, owner, command);
     }
 
     const NativeSnapshotPageGuard = struct {
@@ -12114,7 +12140,7 @@ pub const MetadataHttpService = struct {
         fn check(raw: *anyopaque, context: api_operation.RequestContext) !void {
             const guard: *@This() = @ptrCast(@alignCast(raw));
             const service = guard.service;
-            try ensureCdcWorkPermit(service);
+            try service.ensureNativeSourceWork(context);
             try service.ensureLinearizableReadWithContext(context);
             const store = service.projectedStore() orelse return error.MissingMetadataStore;
             try @import("native_source_delivery.zig").requireBootstrapStatus(service.alloc, store, service.metadata_group_id, guard.table, guard.record);
@@ -12133,10 +12159,9 @@ pub const MetadataHttpService = struct {
         a: std.mem.Allocator,
         table: metadata_table_manager.TableRecord,
         record: metadata_table_manager.ReplicationSourceStatusRecord,
-        deadline_ns: ?u64,
+        context: api_operation.RequestContext,
     ) !void {
-        try ensureCdcWorkPermit(self);
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
+        try self.ensureNativeSourceWork(context);
         var job = try @import("antfly_local_sources").storage_history_recovery_wire.decode(a, record.snapshot_cleanup_job);
         defer job.deinit();
         const catalog = api_table_catalog.CatalogSource.fromMetadataHttpService(self);
@@ -12159,7 +12184,7 @@ pub const MetadataHttpService = struct {
             .record = cleared,
             .released_page = control.digest(record.snapshot_cleanup_job),
         } };
-        const receipt = try self.proposeTransitionCommandWithReceipt(command);
+        const receipt = try proposeCatalogWithContext(self, context, command);
         try self.waitForTransitionAppliedWithContext(receipt, context);
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const observed = (try store.getReplicationSourceStatus(a, self.metadata_group_id, record.table_id, record.source_ordinal)) orelse return error.ReplicationCutoverAuthorityLost;
@@ -12173,25 +12198,22 @@ pub const MetadataHttpService = struct {
         table: metadata_table_manager.TableRecord,
         record: metadata_table_manager.ReplicationSourceStatusRecord,
         rows: []const u8,
-        deadline_ns: ?u64,
+        context: api_operation.RequestContext,
     ) !void {
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
         try @import("native_source_delivery.zig").captureSnapshotPage(self, self.alloc, table, record, rows, context);
     }
 
     pub fn commitNativeBootstrapTransition(self: *MetadataHttpService, command: metadata_storage.TransitionCommand, context: api_operation.RequestContext) !void {
-        try ensureCdcWorkPermit(self);
-        try context.ensureActive();
+        try self.ensureNativeSourceWork(context);
         try ensureCoordinatedDecoderWithContext(self, command, context);
-        const receipt = try self.proposeTransitionCommandWithReceipt(command);
+        const receipt = try proposeCatalogWithContext(self, context, command);
         try self.waitForTransitionAppliedWithContext(receipt, context);
     }
 
-    pub fn replayNativeReplicationSnapshotCapture(self: *MetadataHttpService, a: std.mem.Allocator, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, deadline_ns: ?u64) !bool {
+    pub fn replayNativeReplicationSnapshotCapture(self: *MetadataHttpService, a: std.mem.Allocator, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, context: api_operation.RequestContext) !bool {
         if (record.snapshot_cleanup_job.len != 0) return false;
         if (record.pending_snapshot_page) |pending| if (pending.recovery_job.len != 0) return false;
-        try ensureCdcWorkPermit(self);
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
+        try self.ensureNativeSourceWork(context);
         var guard: NativeSnapshotPageGuard = .{ .service = self, .table = table, .record = record };
         try NativeSnapshotPageGuard.check(&guard, context);
         return @import("native_source_delivery.zig").replayCapturedSnapshotPage(self, a, table, record, context, true);
@@ -12218,12 +12240,11 @@ pub const MetadataHttpService = struct {
         a: std.mem.Allocator,
         table: metadata_table_manager.TableRecord,
         record: metadata_table_manager.ReplicationSourceStatusRecord,
-        deadline_ns: ?u64,
+        context: api_operation.RequestContext,
     ) !void {
-        try ensureCdcWorkPermit(self);
+        try self.ensureNativeSourceWork(context);
         const page = record.pending_snapshot_page orelse return;
         if (page.recovery_job.len == 0) return;
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
         var job = try @import("antfly_local_sources").storage_history_recovery_wire.decode(a, page.recovery_job);
         defer job.deinit();
         const catalog = api_table_catalog.CatalogSource.fromMetadataHttpService(self);
@@ -12242,7 +12263,7 @@ pub const MetadataHttpService = struct {
             const store = self.projectedStore() orelse return error.MissingMetadataStore;
             const rows = (try store.getNativeSnapshotRows(a, self.metadata_group_id, record.table_id, record.source_ordinal)) orelse return error.SourcePendingWork;
             defer a.free(rows);
-            try metadata_replication_backfill.replayNativeSnapshotRows(self, a, table, record, rows, self.destination_authorizer, deadline_ns);
+            try metadata_replication_backfill.replayNativeSnapshotRows(self, a, table, record, rows, self.destination_authorizer, context);
             outcome = .complete;
         }
         try NativeSnapshotPageGuard.check(&guard, context);
@@ -12273,7 +12294,7 @@ pub const MetadataHttpService = struct {
         progressed.pending_snapshot_page = null;
         progressed.updated_at_ms = @max(record.updated_at_ms, platform_time.realtimeNs() / std.time.ns_per_ms);
         const decision_proof = if (outcome == .aborted) control.digest(page.recovery_job) else page.payload_digest;
-        try self.publishNativeReplicationBootstrapDurable(table, progressed, decision_proof, "", deadline_ns);
+        try self.publishNativeReplicationBootstrapDurable(table, progressed, decision_proof, "", context);
     }
 
     pub fn admitFreshNativeReplicationBootstrap(self: *MetadataHttpService, deadline_ns: ?u64) !void {
@@ -12291,10 +12312,9 @@ pub const MetadataHttpService = struct {
         begin_ns: u64,
         requests: []const @import("../api/distributed_txn.zig").TableCommitRequest,
         sync: @import("antfly_local_sources").storage_db_selected_root.db.types.SyncLevel,
-        deadline_ns: ?u64,
+        context: api_operation.RequestContext,
     ) !void {
-        try ensureCdcWorkPermit(self);
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
+        try self.ensureNativeSourceWork(context);
         const catalog = api_table_catalog.CatalogSource.fromMetadataHttpService(self);
         var router = api_table_router.CatalogBackedGroupRouter.init(catalog, 0);
         var hosted: @import("../api/hosted_completion.zig").Hosted = .{
@@ -12325,8 +12345,8 @@ pub const MetadataHttpService = struct {
         if (retained_job.len != 0 and !std.mem.eql(u8, retained_job, encoded))
             return error.SourceTransactionIdentityConflict;
         armed.pending_snapshot_page.?.recovery_job = encoded;
-        try self.publishNativeReplicationBootstrapDurable(table, armed, null, "", deadline_ns);
-        try ensureCdcWorkPermit(self);
+        try self.publishNativeReplicationBootstrapDurable(table, armed, null, "", context);
+        try self.ensureNativeSourceWork(context);
         var guard: NativeSnapshotPageGuard = .{ .service = self, .table = table, .record = armed };
         try NativeSnapshotPageGuard.check(&guard, context);
         coordinator.recovery = guard.recovery(&hosted);
@@ -12334,12 +12354,11 @@ pub const MetadataHttpService = struct {
         if (outcome.propagation_pending or outcome.visibility_pending) return error.SourceOutcomeUnresolved;
     }
 
-    pub fn publishNativeReplicationBootstrapDurable(self: *MetadataHttpService, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, completed_page: ?[32]u8, captured_rows: []const u8, deadline_ns: ?u64) !void {
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
+    pub fn publishNativeReplicationBootstrapDurable(self: *MetadataHttpService, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, completed_page: ?[32]u8, captured_rows: []const u8, context: api_operation.RequestContext) !void {
         const published = try @import("native_source_delivery.zig").publishBootstrap(self, self.alloc, table, record, completed_page, captured_rows, context);
         defer metadata_table_manager.freeReplicationSourceStatus(self.alloc, published);
         if (completed_page != null and published.snapshot_cleanup_job.len != 0)
-            try self.releaseNativeReplicationSnapshotPage(self.alloc, table, published, deadline_ns);
+            try self.releaseNativeReplicationSnapshotPage(self.alloc, table, published, context);
         try context.ensureActive();
     }
 
@@ -12351,11 +12370,21 @@ pub const MetadataHttpService = struct {
         expected_authority_id: u64,
         record: metadata_table_manager.ReplicationSourceStatusRecord,
     ) !void {
+        return self.claimReplicationSourceCutoverDurableOwned(null, expected_replication_sources_json, expected_authority_id, record);
+    }
+
+    pub fn claimReplicationSourceCutoverDurableOwned(
+        self: *MetadataHttpService,
+        owner: ?api_operation.GroupWorkToken,
+        expected_replication_sources_json: []const u8,
+        expected_authority_id: u64,
+        record: metadata_table_manager.ReplicationSourceStatusRecord,
+    ) !void {
         if (record.cutover_intent_id == 0 or
             record.cutover_authority_id == 0 or
             std.mem.allEqual(u8, &record.cutover_provider_identity, 0))
             return error.InvalidReplicationCutoverIntent;
-        try self.proposeTransitionCommand(.{ .claim_replication_source_cutover = .{
+        try proposeCdcTransition(self, owner, .{ .claim_replication_source_cutover = .{
             .expected_replication_sources_json = expected_replication_sources_json,
             .expected_authority_id = expected_authority_id,
             .record = record,
@@ -12407,24 +12436,23 @@ pub const MetadataHttpService = struct {
         return store.legacyReplicationSourceIntakeAllowed(self.alloc, self.metadata_group_id, table_id, ordinal, definition);
     }
 
-    pub fn installNativeReplicationSnapshotActor(self: *MetadataHttpService, a: std.mem.Allocator, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, deadline_ns: ?u64) !void {
+    pub fn installNativeReplicationSnapshotActor(self: *MetadataHttpService, a: std.mem.Allocator, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, context: api_operation.RequestContext) !void {
         const control = @import("source_control.zig");
         if (!std.mem.eql(u8, record.phase, control.native_bootstrap_prepared_phase) or
             record.pending_snapshot_page != null or record.snapshot_cleanup_job.len != 0) return;
-        return self.advanceNativeReplicationSnapshotActor(a, table, record, .{ .deadline_ns = deadline_ns });
+        return self.advanceNativeReplicationSnapshotActor(a, table, record, context);
     }
 
     pub fn advanceNativeReplicationSnapshotActor(self: *MetadataHttpService, a: std.mem.Allocator, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, context: api_operation.RequestContext) !void {
         return self.advanceNativeReplicationActor(a, table, record, null, context);
     }
 
-    pub fn beginLegacyReplicationHandover(self: *MetadataHttpService, a: std.mem.Allocator, tables: []const metadata_table_manager.TableRecord, index_allocator: std.mem.Allocator, producer_counts: *?@import("source_control.zig").ProducerCounts, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, deadline_ns: ?u64) !bool {
+    pub fn beginLegacyReplicationHandover(self: *MetadataHttpService, a: std.mem.Allocator, tables: []const metadata_table_manager.TableRecord, index_allocator: std.mem.Allocator, producer_counts: *?@import("source_control.zig").ProducerCounts, table: metadata_table_manager.TableRecord, record: metadata_table_manager.ReplicationSourceStatusRecord, context: api_operation.RequestContext) !bool {
         // Keep the legacy writer eligible until its successor can retain a plan.
         if (self.cdc_payload_store == null) return false;
         if (!try metadata_replication_backfill.legacyHandoverEligible(a, table, record, self.destination_authorizer)) return false;
         const control = @import("source_control.zig");
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
-        try ensureCdcWorkPermit(self);
+        try self.ensureNativeSourceWork(context);
         if (producer_counts.* == null)
             producer_counts.* = try control.nativeProducerCounts(index_allocator, a, tables, context);
         if (producer_counts.*.?.get(table.name) != 1) return false;
@@ -12451,7 +12479,7 @@ pub const MetadataHttpService = struct {
         if (handover_checkpoint == null) {
             try NativeSnapshotPageGuard.check(&guard, context);
         } else {
-            try ensureCdcWorkPermit(self);
+            try self.ensureNativeSourceWork(context);
             try self.replicationSourceAuthorityCurrent(table.replication_sources_json, record);
         }
         try control.mutateOnService(self, a, write, context);
@@ -12470,7 +12498,7 @@ pub const MetadataHttpService = struct {
             .table_binding = owner.table_binding,
         } };
         try ensureCoordinatedDecoderWithContext(self, command, context);
-        const receipt = try self.proposeTransitionCommandWithReceipt(command);
+        const receipt = try proposeCatalogWithContext(self, context, command);
         try self.waitForTransitionAppliedWithContext(receipt, context);
         if (!try store.nativeRootProducerCohortSealed(self.metadata_group_id, table_name, owner.table_binding))
             return error.SourcePendingWork;
@@ -12481,14 +12509,26 @@ pub const MetadataHttpService = struct {
         return @import("native_source_stream.zig").awaitReseedRetirement(self, a, table, ordinal, context);
     }
 
+    pub fn commitSourceControlWithContext(self: *MetadataHttpService, command: []const u8, context: api_operation.RequestContext) !void {
+        const receipt = try proposeCatalogWithContext(self, context, .{ .apply_source_control = command });
+        self.waitForTransitionAppliedWithContext(receipt, context) catch return error.MetadataMutationOutcomeUnknown;
+    }
+
     pub fn ensureNativeSourceWork(self: *MetadataHttpService, context: api_operation.RequestContext) !void {
         try context.ensureActive();
         try ensureCdcWorkPermit(self);
+        if (context.metadata_work) |owner| {
+            const current = (try captureCatalogAssignment(self)) orelse return error.CdcWorkLeaseLost;
+            if (!std.meta.eql(current, owner)) return error.CdcWorkLeaseLost;
+        }
     }
 
     pub fn recoverNativeReplicationSource(self: *MetadataHttpService, a: std.mem.Allocator, runner: *metadata_replication_backfill.StreamingReplicationRunner, table: metadata_table_manager.TableRecord, ordinal: u32, deadline_ns: ?u64) !void {
-        try ensureCdcWorkPermit(self);
-        const context: api_operation.RequestContext = .{ .deadline_ns = deadline_ns };
+        const context: api_operation.RequestContext = .{
+            .deadline_ns = deadline_ns,
+            .metadata_work = if (runner.work_permit) |permit| permit.catalog_work else null,
+        };
+        try self.ensureNativeSourceWork(context);
         try self.ensureLinearizableReadWithContext(context);
         const store = self.projectedStore() orelse return error.MissingMetadataStore;
         const control = @import("source_control.zig");
@@ -12548,12 +12588,20 @@ pub const MetadataHttpService = struct {
         self: *MetadataHttpService,
         expected: metadata_table_manager.ReplicationSourceStatusRecord,
     ) !void {
+        return self.completeReplicationSourceCutoverRetirementDurableOwned(null, expected);
+    }
+
+    pub fn completeReplicationSourceCutoverRetirementDurableOwned(
+        self: *MetadataHttpService,
+        owner: ?api_operation.GroupWorkToken,
+        expected: metadata_table_manager.ReplicationSourceStatusRecord,
+    ) !void {
         if (expected.cutover_authority_id == 0 or
             expected.retired_cutover_authority_id == 0 or
             expected.retired_slot_name.len == 0 or
             expected.retired_publication_name.len == 0)
             return error.InvalidReplicationCutoverIntent;
-        try self.proposeTransitionCommand(.{
+        try proposeCdcTransition(self, owner, .{
             .complete_replication_source_retirement = expected,
         });
         const deadline_ns = platform_time.monotonicNs() +|
@@ -14104,11 +14152,7 @@ pub const MetadataHttpService = struct {
     }
 
     pub fn privacyAuthority(self: *MetadataHttpService) !?metadata_table_manager.PrivacyAuthority {
-        self.lockRuntime();
-        defer self.unlockRuntime();
-        const observation = serviceGroupRaftTopologyObservation(self, self.metadata_group_id);
-        if (!std.mem.eql(u8, observation.role, "leader")) return null;
-        return .{ .replicated = try raftCatalogTokenLocked(self, observation.local_node_id, observation.term) };
+        return .{ .replicated = (try captureCatalogAssignment(self)) orelse return null };
     }
     pub fn nextPrivacyWork(self: *MetadataHttpService, a: std.mem.Allocator, now: i64) !?metadata_table_manager.PrivacyWork {
         const authority = (try self.privacyAuthority()) orelse return null;
@@ -15718,9 +15762,10 @@ pub const MetadataHttpService = struct {
         try scheduleReplicationBackfillJob(self);
     }
 
-    fn runReplicationBackfillWorker(self: *MetadataHttpService) !void {
+    fn runReplicationBackfillWorker(self: *MetadataHttpService, owner: api_operation.GroupWorkToken) !void {
         const replica_root_dir = self.replica_root_dir orelse return;
-        try ensureCdcWorkPermit(self);
+        var pass = CdcPass(MetadataHttpService){ .service = self, .owner = owner };
+        try pass.check();
 
         const runtime = try self.ensureBackendRuntime();
         const catalog = api_table_catalog.CatalogSource.fromMetadataHttpService(self);
@@ -15736,10 +15781,10 @@ pub const MetadataHttpService = struct {
             cdc_group_router.router(),
             self.raft.host.http_host.request_executor,
         );
-        _ = hosted_write_source.withHistoryPolicyProvisioning(.{ .ptr = self, .check_fn = struct {
+        _ = hosted_write_source.withHistoryPolicyProvisioning(.{ .ptr = &pass, .check_fn = struct {
             fn check(ptr: *anyopaque, context: @import("antfly_local_sources").api_operation.RequestContext) !void {
                 try context.ensureActive();
-                try ensureCdcWorkPermit(@as(*MetadataHttpService, @ptrCast(@alignCast(ptr))));
+                try @as(*CdcPass(MetadataHttpService), @ptrCast(@alignCast(ptr))).check();
             }
         }.check });
         _ = hosted_write_source.withBackendRuntime(runtime);
@@ -15751,7 +15796,7 @@ pub const MetadataHttpService = struct {
         _ = hosted_write_source.withDestinationAuthorization(self.destination_authorizer);
         const write_source = self.cdc_write_source_override orelse hosted_write_source.source();
         var lake_owner: @import("../serverless/lake_ingestion.zig").StreamOwner = .{
-            .ptr = self,
+            .ptr = &pass,
             .resolve = resolveCdcLakeOwner,
             .check = checkCdcLakeOwner,
         };
@@ -15767,7 +15812,7 @@ pub const MetadataHttpService = struct {
             .external_destination = lake_destination,
             .native_bootstrap_admission = if (self.cdc_payload_store != null) .default_cutover else .explicit_cutover,
             .secret_store = self.secret_store,
-            .work_permit = cdcWorkPermit(self),
+            .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
         }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.snapshot) catch |err| {
             if (!isExpectedCdcRoundError(err)) return err;
@@ -15797,7 +15842,7 @@ pub const MetadataHttpService = struct {
             .write_source = write_source,
             .external_destination = lake_destination,
             .secret_store = self.secret_store,
-            .work_permit = cdcWorkPermit(self),
+            .work_permit = pass.permit(),
             .destination_authorizer = self.destination_authorizer,
         }, metadata_replication_backfill.default_runtime_quantum_ns, &cursors.streaming) catch |err| {
             if (!isExpectedCdcRoundError(err)) return err;
@@ -17658,29 +17703,58 @@ fn storeCdcCursors(service: anytype, cursors: CdcRoundCursors) void {
     service.cdc_streaming_cursor = cursors.streaming;
 }
 
-fn cdcWorkPermit(service: anytype) metadata_replication_backfill.WorkPermit {
-    const Service = @TypeOf(service.*);
-    const Callbacks = struct {
+fn proposeCdcTransition(service: anytype, owner: ?api_operation.GroupWorkToken, command: metadata_storage.TransitionCommand) !void {
+    const token = owner orelse return service.proposeTransitionCommand(command);
+    const context = api_operation.RequestContext{ .metadata_work = token };
+    const receipt = try proposeCatalogWithContext(service, context, command);
+    try service.waitForTransitionAppliedWithContext(receipt, context);
+}
+
+fn captureCatalogAssignment(service: anytype) !?api_operation.GroupWorkToken {
+    service.lockRuntime();
+    defer service.unlockRuntime();
+    const observed = serviceGroupRaftTopologyObservation(service, service.metadata_group_id);
+    if (!std.mem.eql(u8, observed.role, "leader")) return null;
+    return raftCatalogTokenLocked(service, observed.local_node_id, observed.term) catch |err| switch (err) {
+        error.NotLeader => null,
+        else => return err,
+    };
+}
+
+fn CdcPass(comptime Service: type) type {
+    return struct {
+        service: *Service,
+        owner: api_operation.GroupWorkToken,
+
+        fn check(self: *@This()) !void {
+            try ensureCdcWorkPermit(self.service);
+            // The lease cache only limits renewal work. It cannot upgrade a
+            // scheduled pass to a later term, even on the same node.
+            const current = (try captureCatalogAssignment(self.service)) orelse return error.CdcWorkLeaseLost;
+            if (!std.meta.eql(current, self.owner)) return error.CdcWorkLeaseLost;
+        }
+
         fn checkpoint(ptr: *anyopaque, _: metadata_replication_backfill.WorkKind) !void {
-            const typed: *Service = @ptrCast(@alignCast(ptr));
-            try ensureCdcWorkPermit(typed);
+            const pass: *@This() = @ptrCast(@alignCast(ptr));
+            try pass.check();
         }
 
         fn deadline(ptr: *anyopaque) !u64 {
-            const typed: *Service = @ptrCast(@alignCast(ptr));
-            return try cdcWorkDeadlineNs(typed);
+            const pass: *@This() = @ptrCast(@alignCast(ptr));
+            try pass.check();
+            return cdcWorkDeadlineNs(pass.service);
         }
-    };
-    return .{
-        .ptr = service,
-        .checkpoint_fn = Callbacks.checkpoint,
-        .deadline_fn = Callbacks.deadline,
+
+        fn permit(self: *@This()) metadata_replication_backfill.WorkPermit {
+            return .{ .ptr = self, .catalog_work = self.owner, .checkpoint_fn = checkpoint, .deadline_fn = deadline };
+        }
     };
 }
 
 fn scheduleReplicationBackfillJob(service: anytype) !void {
     const Service = @TypeOf(service.*);
-    if (service.replica_root_dir == null or !cdcLocalMetadataLeader(service)) return;
+    if (service.replica_root_dir == null or service.cdc_job_in_flight.load(.acquire)) return;
+    const owner = (try captureCatalogAssignment(service)) orelse return;
 
     service.cdc_runtime_mutex.lockUncancelable(std.Options.debug_io);
     defer service.cdc_runtime_mutex.unlock(std.Options.debug_io);
@@ -17697,10 +17771,11 @@ fn scheduleReplicationBackfillJob(service: anytype) !void {
     const JobContext = struct {
         alloc: std.mem.Allocator,
         service: *Service,
+        owner: api_operation.GroupWorkToken,
 
         fn run(ptr: *anyopaque) !void {
             const ctx: *@This() = @ptrCast(@alignCast(ptr));
-            ctx.service.runReplicationBackfillWorker() catch |err| {
+            ctx.service.runReplicationBackfillWorker(ctx.owner) catch |err| {
                 if (isExpectedCdcRoundError(err)) {
                     std.log.warn("metadata CDC maintenance job deferred: {s}", .{@errorName(err)});
                 } else {
@@ -17718,7 +17793,7 @@ fn scheduleReplicationBackfillJob(service: anytype) !void {
     };
 
     const ctx = try service.alloc.create(JobContext);
-    ctx.* = .{ .alloc = service.alloc, .service = service };
+    ctx.* = .{ .alloc = service.alloc, .service = service, .owner = owner };
     service.cdc_job_in_flight.store(true, .release);
     runtime.durable_jobs.submit(.{
         .owner_id = service.cdc_job_owner_id,

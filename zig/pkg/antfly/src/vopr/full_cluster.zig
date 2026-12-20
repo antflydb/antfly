@@ -1208,7 +1208,7 @@ pub const Scenario = struct {
                 (!topology_change_required or self.replication.topologyChangeRecoverySound()) and
                 cluster.replication_batch_attempts == expected_target_attempts and
                 cluster.replication_batch_successes == expected_target_successes and
-                (cluster.replication_last_status == 201 or cluster.replication_last_status == 202);
+                cluster.replication_last_participants > 0;
         }
 
         fn queryCacheSound(self: *State) bool {

@@ -412,7 +412,7 @@ pub const Fixture = struct {
     public_response_ready_count: u64 = 0,
     replication_batch_attempts: u64 = 0,
     replication_batch_successes: u64 = 0,
-    replication_last_status: u16 = 0,
+    replication_last_participants: usize = 0,
     replication_owner_restart_enabled: bool = false,
     replication_owner_restart_injected: bool = false,
     replication_owner_restart_target_index: usize = 0,
@@ -1052,46 +1052,39 @@ pub const Fixture = struct {
     /// as public batch JSON and deliberately crosses the ordinary HTTP router,
     /// DataServer leader forwarding, data-Raft apply, and index visibility
     /// path. It is not a direct DB test hook.
+    const ReplicationTxn = @import("antfly_local_sources").api_local_table_writes.distributed_txn;
+
     pub fn replicationWriteSource(self: *Fixture) api_table_write_source.TableWriteSource {
-        return .{ .ptr = self, .vtable = &.{ .batch = applyReplicationBatch } };
+        return .{ .ptr = self, .supports_transaction_producers = true, .vtable = &.{ .batch = rejectReplicationBatch, .commit_batch = commitReplicationBatch } };
     }
 
-    fn applyReplicationBatch(
-        ptr: *anyopaque,
-        allocator: std.mem.Allocator,
-        table_name: []const u8,
-        req: db_types.BatchRequest,
-    ) !?void {
-        const self: *Fixture = @ptrCast(@alignCast(ptr));
-        if (req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
-            req.predicates.len != 0 or
-            req.split_checkpoint != null or req.split_replication != null or
-            req.split_transition != null or req.merge_checkpoint != null or
-            req.merge_replication != null or req.merge_source_transition != null or
-            req.transaction != null)
-            return error.UnsupportedReplicationPublicBatchShape;
-        const body_slice = try api_batch.encodeBatchRequest(allocator, req);
-        defer allocator.free(body_slice);
+    fn rejectReplicationBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_types.BatchRequest) !?void {
+        return error.UnexpectedUncoordinatedReplicationWrite;
+    }
 
-        if (self.replication_owner_restart_enabled and
-            self.replication_batch_successes == 1 and
-            !self.replication_owner_restart_injected)
-        {
-            try self.injectReplicationOwnerRestart(allocator, table_name, body_slice);
+    fn commitReplicationBatch(ptr: *anyopaque, allocator: std.mem.Allocator, requests: []const ReplicationTxn.TableCommitRequest, sync: db_types.SyncLevel) !?ReplicationTxn.CommitOutcome {
+        const self: *Fixture = @ptrCast(@alignCast(ptr));
+        if (requests.len != 1 or requests[0].source_producer != .legacy_cdc) return error.UnsupportedReplicationRoute;
+        const table = requests[0];
+        if (self.replication_owner_restart_enabled and self.replication_batch_successes == 1 and !self.replication_owner_restart_injected) {
+            // Only the stopped-listener probe uses public batch JSON. A CDC
+            // commit must preserve producer identity through transaction prepare.
+            const body = try api_batch.encodeBatchRequest(allocator, .{ .writes = table.writes, .transforms = table.transforms, .deletes = table.deletes, .sync_level = sync });
+            defer allocator.free(body);
+            try self.injectReplicationOwnerRestart(allocator, table.table_name, body);
             unreachable;
         }
 
         const route_index: usize = @intCast(self.replication_batch_attempts % self.data_api_uri_count);
         self.replication_batch_attempts +|= 1;
-        var response = try self.client.fetchBatch(
-            self.data_api_uris[route_index],
-            table_name,
-            body_slice,
-        );
-        defer response.deinit(self.alloc);
-        self.replication_last_status = response.status;
+        const writer = self.data_servers[route_index].write_source.source();
+        const outcome = (try writer.commitBatch(allocator, requests, sync)) orelse return error.UnsupportedReplicationRoute;
+        if (outcome == .conflict) return outcome;
+        const result = outcome.committed;
+        if (result.propagation_pending or result.visibility_pending or result.visibility_retry_pending or result.visibility_repair_required) return outcome;
+        self.replication_last_participants = result.participant_count;
         self.replication_batch_successes +|= 1;
-        return {};
+        return outcome;
     }
 
     fn injectReplicationOwnerRestart(
@@ -1142,7 +1135,6 @@ pub const Fixture = struct {
         };
         defer unexpected_response.deinit(self.alloc);
         self.replication_batch_successes +|= 1;
-        self.replication_last_status = unexpected_response.status;
         self.reconstructReplicationOwner(target_index) catch |restart_err| {
             self.replication_owner_restart_failure = restart_err;
             return restart_err;
