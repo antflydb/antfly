@@ -9509,7 +9509,7 @@ pub const AntflyApiHandler = struct {
                 // after execute has copied any result into its own arena.
                 var setting_arena = std.heap.ArenaAllocator.init(self.prepared_response_budget.allocator());
                 defer setting_arena.deinit();
-                const parsed_setting = try @import("../pgwire/session_commands.zig").settingCommand(setting_arena.allocator(), self.statement);
+                const parsed_setting = try @import("../pgwire/session_commands.zig").httpSettingCommand(setting_arena.allocator(), self.statement);
                 const setting: ?@import("sql/transport/http_settings.zig").Command = if (parsed_setting) |value| switch (value) {
                     .catalog => |catalog_setting| .{ .catalog = catalog_setting },
                     .search_path => |path| .{ .search_path = path },

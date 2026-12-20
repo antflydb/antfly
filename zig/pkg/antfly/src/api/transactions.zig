@@ -5754,14 +5754,18 @@ pub const SessionRegistry = struct {
     /// Called under the SQL execution lease. The first query fixes snapshot
     /// characteristics durably; later queries take an allocation-free fast path.
     pub fn lockSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !void {
-        return self.markSqlFlag(alloc, txn_id, "characteristics_locked");
+        return self.markSqlFlag(alloc, txn_id, null, "characteristics_locked");
+    }
+
+    pub fn lockAdmittedSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation) !void {
+        return self.markSqlFlag(alloc, guard.id, guard, "characteristics_locked");
     }
 
     pub fn markSqlTemporaryAccess(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId) !void {
-        return self.markSqlFlag(alloc, txn_id, "temporary_relation_access");
+        return self.markSqlFlag(alloc, txn_id, null, "temporary_relation_access");
     }
 
-    fn markSqlFlag(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, comptime field: []const u8) !void {
+    fn markSqlFlag(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, guard: ?Mutation, comptime field: []const u8) !void {
         const stripe = self.sessionLock(txn_id);
         stripe.lock();
         defer stripe.unlock();
@@ -5771,10 +5775,11 @@ pub const SessionRegistry = struct {
         if (locked) return;
         var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return error.SqlTransactionNotActive;
         errdefer candidate.deinit(alloc);
-        const expected = DurableSessionStore.Version.of(candidate);
+        const expected = if (guard) |g| try g.version(candidate) else DurableSessionStore.Version.of(candidate);
+        if (guard) |g| try self.checkTenure(alloc, g);
         if (candidate.sql) |*metadata| @field(metadata, field) = true else return error.SqlTransactionNotActive;
         touchSession(&candidate);
-        try self.persistOwnedVersion(candidate, expected);
+        try self.persistMutation(candidate, expected, guard);
         self.mutex.lock();
         defer self.mutex.unlock();
         const target = self.sessions.getPtr(txn_id) orelse return error.SessionRemovedDuringMutation;
@@ -5847,13 +5852,15 @@ pub const SessionRegistry = struct {
 
     /// Omitted fields retain their values. No partially applied characteristic
     /// can escape failed persistence, a stale lease, or late snapshot admission.
-    pub fn setSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, txn_id: db_mod.types.TxnId, changes: @import("antfly_local_sources").sql_session.Characteristics) !void {
+    pub fn setSqlCharacteristics(self: *SessionRegistry, alloc: std.mem.Allocator, guard: Mutation, changes: @import("antfly_local_sources").sql_session.Characteristics) !void {
+        const txn_id = guard.id;
         const stripe = self.sessionLock(txn_id);
         stripe.lock();
         defer stripe.unlock();
         var candidate = (try self.loadSessionCloneAssumeStripe(alloc, txn_id)) orelse return error.SqlTransactionNotActive;
         errdefer candidate.deinit(alloc);
-        const expected = DurableSessionStore.Version.of(candidate);
+        const expected = try guard.version(candidate);
+        try self.checkTenure(alloc, guard);
         const metadata = if (candidate.sql) |*value| value else return error.SqlTransactionNotActive;
         if (metadata.failed) return error.SqlTransactionAborted;
         if (candidate.commit_body_digest != null or candidate.commit_execution_started or candidate.terminal_abort or candidate.terminal_commit != null) return error.TransactionCommitSealed;
@@ -5875,7 +5882,7 @@ pub const SessionRegistry = struct {
         }
         metadata.deferrable = deferrable;
         touchSession(&candidate);
-        try self.persistOwnedVersion(candidate, expected);
+        try self.persistMutation(candidate, expected, guard);
         self.mutex.lock();
         defer self.mutex.unlock();
         const target = self.sessions.getPtr(txn_id) orelse return error.SessionRemovedDuringMutation;
@@ -8669,19 +8676,18 @@ pub const SessionRegistry = struct {
         try self.renewLeaseLockedAt(txn_id, owner_node_id, now_ns);
     }
 
-    pub fn renewOwnedLeases(self: *SessionRegistry, owner_node_id: u64, now_ns: u64) !usize {
-        const durable = self.durable orelse return 0;
+    pub fn renewOwnedLeases(self: *SessionRegistry, alloc: std.mem.Allocator, owner_node_id: u64, now_ns: u64) !usize {
+        // Snapshot handles can expire even on coordinators without a durable
+        // session store or transferable leases. Only count actual lease renewals.
+        const leased = self.lease_store != null and self.owner_lease_ttl_ns != null;
         var ids = std.ArrayListUnmanaged(db_mod.types.TxnId).empty;
-        defer ids.deinit(durable.alloc);
+        defer ids.deinit(alloc);
         self.mutex.lock();
-        if (self.lease_store == null or self.owner_lease_ttl_ns == null) {
-            self.mutex.unlock();
-            return 0;
-        }
         var it = self.sessions.iterator();
         while (it.next()) |entry| {
             if (!shouldRenewLease(entry.value_ptr.*, owner_node_id)) continue;
-            ids.append(durable.alloc, entry.key_ptr.*) catch |err| {
+            if (!leased and entry.value_ptr.native_sql_cut == null) continue;
+            ids.append(alloc, entry.key_ptr.*) catch |err| {
                 self.mutex.unlock();
                 return err;
             };
@@ -8689,6 +8695,7 @@ pub const SessionRegistry = struct {
         self.mutex.unlock();
 
         var renewed: usize = 0;
+        var eligible: usize = 0;
         for (ids.items) |txn_id| {
             const session_lock = self.sessionLock(txn_id);
             session_lock.lock();
@@ -8697,12 +8704,19 @@ pub const SessionRegistry = struct {
             const still_owned = if (self.sessions.getPtr(txn_id)) |session| shouldRenewLease(session.*, owner_node_id) else false;
             self.mutex.unlock();
             if (!still_owned) continue;
-            self.renewLeaseLockedAt(txn_id, owner_node_id, now_ns) catch |err| switch (err) {
-                error.SessionLeaseLost => continue,
-                else => return err,
-            };
-            renewed += 1;
+            if (leased) {
+                self.renewLeaseLockedAt(txn_id, owner_node_id, now_ns) catch |err| switch (err) {
+                    error.SessionLeaseLost => continue,
+                    else => return err,
+                };
+                renewed += 1;
+            }
+            // Compact in place so losing a durable lease also excludes the
+            // old owner's snapshot from the second pass.
+            ids.items[eligible] = txn_id;
+            eligible += 1;
         }
+        ids.shrinkRetainingCapacity(eligible);
         // Renew durable coordinator leases first. Retained token maintenance
         // gets a separate bounded pass, with rotation for fairness under load.
         const deadline = @import("antfly_platform").time.monotonicNs() +| 5 * std.time.ns_per_s;
@@ -8714,8 +8728,13 @@ pub const SessionRegistry = struct {
             const txn_id = ids.items[index];
             const execution = self.tryAcquireCommitExecution(txn_id) orelse continue;
             defer execution.release();
-            const state = self.nativeSqlCut(durable.alloc, txn_id) catch continue;
-            if (state.cut) |cut| {
+            self.mutex.lock();
+            const retained = if (self.sessions.getPtr(txn_id)) |session| blk: {
+                if (!shouldRenewLease(session.*, owner_node_id) or session.sql == null or session.sql.?.failed) break :blk null;
+                break :blk if (session.native_sql_cut) |cut| cut.retain() else null;
+            } else null;
+            self.mutex.unlock();
+            if (retained) |cut| {
                 defer cut.release();
                 // Loss is local to this cut and never recaptures newer data.
                 cut.renew(deadline) catch {};
@@ -10886,6 +10905,12 @@ test "distributed txn SQL retained cut survives candidates and savepoints but ne
     const a = std.testing.allocator;
     const Fixture = struct {
         closed: usize = 0,
+        renewals: usize = 0,
+        fn renew(ptr: *anyopaque, deadline: ?u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(deadline != null);
+            self.renewals += 1;
+        }
         fn open(_: *anyopaque, _: std.mem.Allocator, _: @import("antfly_local_sources").api_table_read_source.RelationalStatementScan) !@import("antfly_local_sources").api_table_read_source.RelationalReadView {
             return error.TestUnexpectedResult;
         }
@@ -10904,7 +10929,7 @@ test "distributed txn SQL retained cut survives candidates and savepoints but ne
     var fixture: Fixture = .{};
     const info = try registry.beginForPrincipal(a, .{ .sql = .{ .database = "default", .namespace = "public", .isolation = .repeatable_read, .mode = .read_only } }, 7, "alice");
     const point = (try registry.createSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner))).?;
-    const cut = try @import("sql/execution/retained_snapshot.zig").Shared.create(a, .{ .ptr = &fixture, .vtable = &.{ .open = Fixture.open, .close = Fixture.close } }, &registry.snapshot_retirement);
+    const cut = try @import("sql/execution/retained_snapshot.zig").Shared.create(a, .{ .ptr = &fixture, .vtable = &.{ .renew = Fixture.renew, .open = Fixture.open, .close = Fixture.close } }, &registry.snapshot_retirement);
     defer cut.release();
     defer registry.snapshot_retirement.drain();
     durable.fail_writes_for_test = true;
@@ -10917,6 +10942,21 @@ test "distributed txn SQL retained cut survives candidates and savepoints but ne
     const pinned = try registry.nativeSqlCut(a, info.txn_id);
     try std.testing.expect(pinned.locked and pinned.cut.? == cut);
     pinned.cut.?.release();
+    try std.testing.expectEqual(0, try registry.renewOwnedLeases(a, 8, 0));
+    try std.testing.expectEqual(0, fixture.renewals);
+    try std.testing.expectEqual(0, try registry.renewOwnedLeases(a, 7, 0));
+    try std.testing.expectEqual(1, fixture.renewals);
+    // A different coordinator now holds the colocated lease, even though
+    // this registry still caches the first owner's live snapshot.
+    const leases = SessionLeaseStore.initFromDurable(&durable);
+    try std.testing.expect(try leases.renew(info.txn_id, 8, 100, 1000));
+    registry.lease_store = leases;
+    registry.owner_lease_ttl_ns = std.time.ns_per_s;
+    try std.testing.expectEqual(0, try registry.renewOwnedLeases(a, 7, 101 * std.time.ns_per_ms));
+    try std.testing.expectEqual(1, fixture.renewals);
+    registry.lease_store = null;
+    registry.owner_lease_ttl_ns = null;
+    try std.testing.expect(try leases.release(info.txn_id, 8));
     var recovered = (try durable.load(info.txn_id)).?;
     defer recovered.deinit(a);
     try std.testing.expect(recovered.sql.?.characteristics_locked);
@@ -10949,8 +10989,13 @@ test "distributed txn SQL characteristics survive faults reopen and savepoint ro
         .isolation = .read_committed,
         .mode = .read_write,
     } }, 7, "alice");
+    const guard = try registry.mutation(a, info.txn_id, info.version.owner);
+    var stale = guard;
+    stale.tenure = 42;
+    try std.testing.expectError(error.SessionLeaseLost, registry.lockAdmittedSqlCharacteristics(a, stale));
+    try std.testing.expectError(error.SessionLeaseLost, registry.setSqlCharacteristics(a, stale, .{ .mode = .read_only }));
     durable.fail_writes_for_test = true;
-    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.setSqlCharacteristics(a, info.txn_id, .{ .isolation = .repeatable_read, .mode = .read_only }));
+    try std.testing.expectError(error.InjectedSessionStoreFailure, registry.setSqlCharacteristics(a, guard, .{ .isolation = .repeatable_read, .mode = .read_only }));
     durable.fail_writes_for_test = false;
     {
         var state = (try registry.getSqlState(a, info.txn_id)).?;
@@ -10958,10 +11003,10 @@ test "distributed txn SQL characteristics survive faults reopen and savepoint ro
         try std.testing.expectEqual(sql.Isolation.read_committed, state.metadata.isolation);
         try std.testing.expectEqual(sql.ReadMode.read_write, state.metadata.mode);
     }
-    try registry.setSqlCharacteristics(a, info.txn_id, .{ .isolation = .repeatable_read });
+    try registry.setSqlCharacteristics(a, guard, .{ .isolation = .repeatable_read });
     const point = (try registry.createSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner))).?;
-    try registry.setSqlCharacteristics(a, info.txn_id, .{ .mode = .read_only });
-    try std.testing.expectError(error.SqlTransactionCharacteristicsLocked, registry.setSqlCharacteristics(a, info.txn_id, .{ .mode = .read_write }));
+    try registry.setSqlCharacteristics(a, guard, .{ .mode = .read_only });
+    try std.testing.expectError(error.SqlTransactionCharacteristicsLocked, registry.setSqlCharacteristics(a, guard, .{ .mode = .read_write }));
     {
         var restored = (try durable.load(info.txn_id)).?;
         defer restored.deinit(a);
@@ -10986,7 +11031,7 @@ test "distributed txn SQL characteristics survive faults reopen and savepoint ro
     durable.fail_writes_for_test = false;
     _ = try registry.rollbackToSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner), point.savepoint_id);
     _ = try registry.releaseSavepoint(a, try registry.mutation(a, info.txn_id, info.version.owner), point.savepoint_id);
-    try std.testing.expectError(error.SqlTransactionCharacteristicsLocked, registry.setSqlCharacteristics(a, info.txn_id, .{ .isolation = .serializable }));
+    try std.testing.expectError(error.SqlTransactionCharacteristicsLocked, registry.setSqlCharacteristics(a, guard, .{ .isolation = .serializable }));
     var restored = (try durable.load(info.txn_id)).?;
     defer restored.deinit(a);
     try std.testing.expect(restored.sql.?.characteristics_locked);
@@ -10999,9 +11044,9 @@ test "distributed txn SQL characteristics survive faults reopen and savepoint ro
         .deferrable = true,
     } }, 7, "alice");
     const point_with_deferrable = (try registry.createSavepoint(a, try registry.mutation(a, deferred.txn_id, deferred.version.owner))).?;
-    try registry.setSqlCharacteristics(a, deferred.txn_id, .{ .deferrable = false, .mode = .read_only });
+    try registry.setSqlCharacteristics(a, try registry.mutation(a, deferred.txn_id, deferred.version.owner), .{ .deferrable = false, .mode = .read_only });
     _ = try registry.rollbackToSavepoint(a, try registry.mutation(a, deferred.txn_id, deferred.version.owner), point_with_deferrable.savepoint_id);
-    try std.testing.expectError(error.UnsupportedSqlShape, registry.setSqlCharacteristics(a, deferred.txn_id, .{ .mode = .read_only }));
+    try std.testing.expectError(error.UnsupportedSqlShape, registry.setSqlCharacteristics(a, try registry.mutation(a, deferred.txn_id, deferred.version.owner), .{ .mode = .read_only }));
     var reopened_deferred = (try durable.load(deferred.txn_id)).?;
     defer reopened_deferred.deinit(a);
     try std.testing.expect(reopened_deferred.sql.?.deferrable);
@@ -11029,7 +11074,7 @@ test "distributed txn SQL recovery decodes into the registry allocator without a
     var reader = SessionRegistry.init(&durable);
     defer reader.deinit(a);
     try reader.lockSqlCharacteristics(a, id);
-    try reader.setSqlCharacteristics(a, id, .{ .mode = .read_only });
+    try reader.setSqlCharacteristics(a, try reader.mutation(a, id, 7), .{ .mode = .read_only });
     var state = (try reader.getSqlState(a, id)).?;
     defer state.deinit(a);
     try std.testing.expect(state.metadata.characteristics_locked);
@@ -13407,7 +13452,7 @@ test "distributed txn renewed same owner rejects stale seals and retirement" {
     var staged = (try registry.cloneOwnedCommitRequest(a, guard, &request)).?;
     defer staged.deinit(a);
     const version = staged.session_version.?;
-    _ = try registry.renewOwnedLeases(9, nextTxnTimestamp() + 2 * std.time.ns_per_s);
+    _ = try registry.renewOwnedLeases(std.testing.allocator, 9, nextTxnTimestamp() + 2 * std.time.ns_per_s);
     const current = try registry.mutation(a, info.txn_id, 9);
     try std.testing.expect(current.tenure != guard.tenure);
     try std.testing.expectError(error.SessionLeaseLost, registry.cloneOwnedCommitRequest(a, guard, &request));
@@ -13455,7 +13500,7 @@ test "distributed txn expired publisher cannot overwrite an adopted execution pl
     var chosen = try parseExecutionPlan(a, saved.execution_plan.?);
     defer chosen.deinit();
     try std.testing.expectEqualStrings("docs", chosen.value[0].table_name);
-    _ = try next.renewOwnedLeases(10, nextTxnTimestamp() + 4 * std.time.ns_per_s);
+    _ = try next.renewOwnedLeases(std.testing.allocator, 10, nextTxnTimestamp() + 4 * std.time.ns_per_s);
     try std.testing.expectError(error.SessionLeaseLost, next.recordAttemptAbort(a, id, winner.publication));
     try std.testing.expect(!(try next.readInfo(id)).?.terminal_abort);
     try std.testing.expect(try old.adoptIfLeaseExpired(a, id, 9, nextTxnTimestamp() + 7 * std.time.ns_per_s));
@@ -14955,7 +15000,7 @@ test "transaction session registry can renew owned leases opportunistically" {
 
     const initial = (try registry.getStatus(std.testing.allocator, session.txn_id)) orelse return error.TestExpectedEqual;
     const renewed_now = initial.lease_expires_at + 2 * std.time.ns_per_ms;
-    try std.testing.expectEqual(@as(usize, 1), try registry.renewOwnedLeases(21, renewed_now));
+    try std.testing.expectEqual(@as(usize, 1), try registry.renewOwnedLeases(std.testing.allocator, 21, renewed_now));
     const renewed = (try registry.getStatus(std.testing.allocator, session.txn_id)) orelse return error.TestExpectedEqual;
     try std.testing.expect(renewed.lease_expires_at > initial.lease_expires_at);
 }

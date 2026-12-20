@@ -1438,8 +1438,14 @@ pub const Adapter = struct {
             var active_backend = guarded_backend orelse self.backend();
             // Guarded backends can predate the execution lease. Chain
             // their bound-authority checks with this statement's cut.
-            var bound_guard: BoundExecutionGuard = .{ .root = self, .prior = active_backend.execution_binding_validator };
-            if (self.pending_transaction_cut != null)
+            var bound_guard: BoundExecutionGuard = .{
+                .root = self,
+                .prior = active_backend.execution_binding_validator,
+                // READ COMMITTED takes a fresh cut per statement, but the first
+                // admitted query still fixes the transaction's isolation.
+                .lock_characteristics = if (!implicit_guarded and transaction.isolation == .read_committed and !leased_settings.metadata.characteristics_locked) guard else null,
+            };
+            if (self.pending_transaction_cut != null or bound_guard.lock_characteristics != null)
                 active_backend.execution_binding_validator = .{ .ptr = &bound_guard, .validate = BoundExecutionGuard.validate };
             active_backend.statement_mutations = if (self.range_reads != null) .{ .ptr = self, .begin = beginCommand } else null;
             active_backend.write_version = transaction.write_version;
@@ -3170,6 +3176,7 @@ pub const Adapter = struct {
 
     const BoundExecutionGuard = struct {
         root: *Adapter,
+        lock_characteristics: ?@import("../../transactions.zig").Mutation,
         prior: @FieldType(catalog.Backend, "execution_binding_validator"),
         fn validate(raw: *anyopaque, alloc: std.mem.Allocator, binding: @import("antfly_local_sources").sql_describe.BoundStatement) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -3177,11 +3184,14 @@ pub const Adapter = struct {
                 const own: @FieldType(catalog.Backend, "execution_binding_validator") = .{ .ptr = self.root, .validate = validatePreparedExecution };
                 // The ordinary backend already carries this callback. A guard
                 // captured before session attachment may carry another one.
-                if (prior.ptr == own.?.ptr and prior.validate == own.?.validate)
-                    return validatePreparedExecution(self.root, alloc, binding);
-                try prior.validate(prior.ptr, alloc, binding);
+                if (prior.ptr != own.?.ptr or prior.validate != own.?.validate)
+                    try prior.validate(prior.ptr, alloc, binding);
             }
-            return validatePreparedExecution(self.root, alloc, binding);
+            try validatePreparedExecution(self.root, alloc, binding);
+            if (self.lock_characteristics) |guard| {
+                try self.root.server.txn_sessions.lockAdmittedSqlCharacteristics(self.root.server.alloc, guard);
+                self.lock_characteristics = null;
+            }
         }
     };
 

@@ -16632,7 +16632,7 @@ pub const ApiHttpServer = struct {
         // Lease expirations are durable and compared across processes, so they
         // must use the Unix realtime epoch. Monotonic time is only valid for
         // deciding when this process should run another renewal pass.
-        _ = self.txn_sessions.renewOwnedLeases(owner_node_id, platform_time.realtimeNs()) catch |err| switch (err) {
+        _ = self.txn_sessions.renewOwnedLeases(self.alloc, owner_node_id, platform_time.realtimeNs()) catch |err| switch (err) {
             error.SessionLeaseLost => return,
             else => return err,
         };
@@ -43630,7 +43630,14 @@ test "distributed txn public commit preparation signs physical participants and 
     var user = try auth.manager.createUser("writer", "secret", &.{grant});
     defer user.deinit(a);
     var permissions = [_]usermgr.Permission{grant};
-    const identity: ?AuthenticatedIdentity = .{ .username = @constCast("writer"), .credential_principal = @constCast("basic:writer"), .permissions = &permissions, .live_user_manager = &auth.manager };
+    var identity: ?AuthenticatedIdentity = .{
+        .username = user.username,
+        .user_instance_id = user.instance_id,
+        .metadata_json = user.metadata_json,
+        .credential_principal = @constCast("basic:writer"),
+        .permissions = &permissions,
+        .live_user_manager = &auth.manager,
+    };
     const context: api_operation.RequestContext = .{ .row_policy_credential = &identity };
     const tables = [_]distributed_txn.TableCommitRequest{
         .{ .table_name = "docs", .writes = &.{.{ .key = "row", .value = "{}" }} },
@@ -43643,6 +43650,9 @@ test "distributed txn public commit preparation signs physical participants and 
     var verified = try usermgr.row_policy_authority.verify(a, secret, issuer, .{ .access = .write, .table_id = 7, .table = "docs", .database = system_catalog.default_database_name, .policy_generation = 2, .catalog_epoch = 3 }, @intCast(signed.row_policy_admitted_at_seconds), signed.row_policy_principal_proof);
     defer verified.deinit();
     try std.testing.expectEqualStrings("writer", verified.value.principal);
+    identity.?.user_instance_id.?[0] ^= 1;
+    try std.testing.expectError(error.Forbidden, server.preparePublicCommitWithIntegrity(a, &tables, context));
+    identity.?.user_instance_id = user.instance_id;
     try auth.manager.removePermissionFromUser("writer", "docs", .table);
     try std.testing.expectError(error.Forbidden, server.preparePublicCommitWithIntegrity(a, &tables, context));
 }

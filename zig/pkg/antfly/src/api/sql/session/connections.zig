@@ -758,7 +758,7 @@ test "HTTP connection keeps a referenced durable transaction through session GC"
     _ = try mutate(&store, .{ .bind = .{ .id = id, .txn_id = txn_id } }, "alice", 7, 2);
     const original = try registry.mutation(alloc, txn_id, 7);
     const status = (try registry.getStatus(alloc, txn_id)).?;
-    _ = try registry.renewOwnedLeases(7, status.lease_expires_at + std.time.ns_per_ms);
+    _ = try registry.renewOwnedLeases(alloc, 7, status.lease_expires_at + std.time.ns_per_ms);
     try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(alloc, original, begun.version, true));
     try std.testing.expectError(error.SessionLeaseLost, registry.retireBeforeExecution(alloc, original, begun.version, false));
     try std.testing.expectError(error.SessionLeaseLost, mutate(&store, .{ .uncertain = .{ .id = id, .guard = original } }, "alice", 7, 2));
@@ -794,7 +794,7 @@ test "HTTP connection keeps a referenced durable transaction through session GC"
     defer sweeper.deinit(alloc);
     var race = Race{ .store = &store, .registry = &sweeper };
     try std.testing.expectError(error.SessionLeaseLost, registry.stageValidated(alloc, try registry.mutation(alloc, txn_id, 7), &.{}, .{ .ptr = &race, .validate = Race.expire }));
-    try std.testing.expectEqual(@as(usize, 0), try registry.renewOwnedLeases(7, std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(usize, 0), try registry.renewOwnedLeases(alloc, 7, std.math.maxInt(u64)));
     try std.testing.expect((try leases.load(alloc, txn_id)) == null);
     try std.testing.expectError(error.SqlTransactionNotActive, registry.cloneSqlStaged(alloc, txn_id));
     try std.testing.expectError(error.SqlConnectionNotFound, load(&store, alloc, id, "alice", 7, 2));

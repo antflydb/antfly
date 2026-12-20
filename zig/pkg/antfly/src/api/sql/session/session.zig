@@ -463,7 +463,7 @@ pub const Adapter = struct {
         var state = try self.check(scope, id);
         defer state.deinit(self.alloc);
         if ((changes.isolation orelse state.metadata.isolation) != .read_committed and !self.supports_range_guards) return error.SqlRangeTrackingRequired;
-        try self.registry.setSqlCharacteristics(self.alloc, id, changes);
+        try self.registry.setSqlCharacteristics(self.alloc, self.admitted.?, changes);
     }
 
     fn begin(ptr: *anyopaque, scope: sql.Scope, options: sql.Begin) !sql.Transaction {
