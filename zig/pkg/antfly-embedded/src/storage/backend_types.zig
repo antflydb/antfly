@@ -152,6 +152,9 @@ pub const CommitProgress = struct {
 pub threadlocal var commit_progress: ?*CommitProgress = null;
 
 pub const BatchOptions = struct {
+    /// A caller holding a shared progress driver can yield the entire
+    /// operation before opening a writer. Never skip serialization.
+    try_write_gate: bool = false,
     mode: BatchMode = .default,
     defer_commit_flush: bool = false,
     /// Topology copy materializes rows whose logical mutations were already

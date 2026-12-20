@@ -3370,6 +3370,15 @@ pub const DocStore = struct {
         return mask;
     }
 
+    /// Ordered metadata is redelivered by Raft. Do not run the foreground
+    /// WriterLocked sleep loop under the shared Raft driver.
+    pub fn tryPutOrderedMarkers(self: *DocStore, markers: []const KVPair) !void {
+        self.putBatchWithReplayOnceWithOptions(markers, &.{}, null, .{ .try_write_gate = true }) catch |err| switch (err) {
+            error.WriterLocked => return error.RaftApplyWriterUnavailable,
+            else => return err,
+        };
+    }
+
     fn putBatchWithReplayOnceWithOptions(
         self: *DocStore,
         writes: []const KVPair,

@@ -1658,14 +1658,18 @@ pub const Store = struct {
     }
 
     pub fn beginBatchWithOptions(self: *Store, options: backend_types.BatchOptions) !Batch {
-        if (self.vtable.begin_batch_with_options) |begin_batch_with_options| {
-            if (self.write_gate) |mutex| platform.sync.lockYielding(mutex);
-            errdefer if (self.write_gate) |mutex| mutex.unlock();
-            var batch = try BoundaryAbi.call("begin_batch_with_options", self.boundary_dispatch, begin_batch_with_options, .{ self.allocator, self.ptr, options });
-            batch.write_gate = self.write_gate;
-            return batch;
+        if (self.write_gate) |mutex| {
+            if (options.try_write_gate) {
+                if (!mutex.tryLock()) return error.WriterLocked;
+            } else platform.sync.lockYielding(mutex);
         }
-        return try self.beginBatch();
+        errdefer if (self.write_gate) |mutex| mutex.unlock();
+        var batch = if (self.vtable.begin_batch_with_options) |begin|
+            try BoundaryAbi.call("begin_batch_with_options", self.boundary_dispatch, begin, .{ self.allocator, self.ptr, options })
+        else
+            try BoundaryAbi.call("begin_batch", self.boundary_dispatch, self.vtable.begin_batch, .{ self.allocator, self.ptr });
+        batch.write_gate = self.write_gate;
+        return batch;
     }
 
     pub fn sync(self: *Store, force: bool) !void {

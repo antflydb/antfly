@@ -10472,7 +10472,7 @@ pub const DB = struct {
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         const markers = (try metadata.prepareAt(self.core.store, identity, .{ .close = .{ .owner = owner, .through = through } }, self.statementBinding())) orelse return;
         trace.sourcePhase("timeline_close_write");
-        try self.core.store.putBatch(markers, &.{});
+        try self.core.store.tryPutOrderedMarkers(markers);
     }
 
     /// Data Raft serializes apply. A conflicting PREPARE or ordinary row
@@ -10493,7 +10493,7 @@ pub const DB = struct {
         var bytes: [16]u8 = undefined;
         std.mem.writeInt(u64, bytes[0..8], identity.term, .big);
         std.mem.writeInt(u64, bytes[8..16], identity.index, .big);
-        try self.core.store.putBatch(&.{ markers[0], markers[1], .{ .key = &visibility.rejection_key, .value = &bytes } }, &.{});
+        try self.core.store.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &visibility.rejection_key, .value = &bytes } });
     }
 
     pub fn timelineConflict(self: *DB, identity: OrderedApplyReceipt, lineage: [16]u8) !bool {
@@ -40134,7 +40134,7 @@ pub const DB = struct {
             const key = visibility.decisionKey(id);
             var bytes: [29]u8 = undefined;
             const certificate = visibility.Outcome{ .commit = decision.commit, .ordinal = 0, .certified = true };
-            return self.core.store.putBatch(&.{ markers[0], markers[1], .{ .key = &key, .value = certificate.encode(id, &bytes) } }, &.{});
+            return self.core.store.tryPutOrderedMarkers(&.{ markers[0], markers[1], .{ .key = &key, .value = certificate.encode(id, &bytes) } });
         }
         try self.core.markTransactionParticipantsResolvedExtraBatch(id, route.roster, .{
             .writes = markers,
@@ -185170,6 +185170,16 @@ test "storage.db snapshot admission orders row changes with closes without movin
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.acknowledgeTimelineDecision(id, 1, true, decision));
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.purgeTimelineRetirement(id, 1, 1, decision));
             try std.testing.expectError(error.RaftApplyWriterUnavailable, db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20)));
+        }
+        try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
+        {
+            // A background primary writer may hold only the storage gate.
+            // A free apply lock alone does not prove writer admission.
+            const gate = db.core.store.runtime_store.write_gate orelse return error.MissingWriteGate;
+            try std.testing.expect(gate.tryLock());
+            defer gate.unlock();
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20)));
+            try std.testing.expectError(error.RaftApplyWriterUnavailable, db.recordTimelineConflict(next, owner.lineage));
         }
         try std.testing.expect(!try db.orderedMutationAlreadyApplied(next));
         for (0..2) |_| try db.applyOrderedTimelineClose(next, owner, tl.Time.tick(20));
