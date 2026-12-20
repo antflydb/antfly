@@ -17721,7 +17721,15 @@ fn lookupRemoteWithFence(
     var client = http_client.ApiHttpClient.init(alloc, executor);
     const fields = try encodeLookupFields(alloc, opts);
     defer if (fields) |value| alloc.free(value);
-    const timeout_ms = try lookupRemainingTimeoutMs(opts);
+    // A tenant grant can require more than one voter during failover.
+    // Limit each remote attempt to the ordinary route budget, preserving
+    // the original absolute caller deadline for every subsequent lookup.
+    const retryable = opts.retry_remote_read_index and consistency == .read_index;
+    const remaining = try lookupRemainingTimeoutMs(opts);
+    const timeout_ms = if (retryable)
+        @min(remaining orelse metadata_api.catalog_route_default_deadline_ms, metadata_api.catalog_route_default_deadline_ms)
+    else
+        remaining;
     var request_cancellation = if (opts.cancellation) |token| http_common.RequestCancellation.fromToken(token) else http_common.RequestCancellation{};
     const cancellation: ?*const http_common.RequestCancellation = if (opts.cancellation != null) &request_cancellation else null;
     const read_consistency = switch (consistency) {
@@ -17760,12 +17768,17 @@ fn lookupRemoteWithFence(
             .artifact_view_seed = opts.artifact_view == .seed,
             .seed_plan_json = opts.seed_plan_json,
         },
-    ) catch |err| return if (err == error.ConcurrencyUnavailable)
+    ) catch |err| {
+        if (retryable and err == error.Timeout) {
+            // An expired caller cannot authorize another read. An expired
+            // peer attempt carries neither a document nor proof of absence.
+            try checkLookupOptionsActive(opts);
+            return error.StorageReadTemporarilyUnavailable;
+        }
         // Keep proven local scheduling pressure distinct from unavailable
         // peers/consistency failures for admission-aware primary prefetch.
-        err
-    else
-        normalizeDistributedReadTransportError(err);
+        return if (err == error.ConcurrencyUnavailable) err else normalizeDistributedReadTransportError(err);
+    };
     defer result.deinit(alloc);
     try checkLookupOptionsActive(opts);
     return try controlledLookupResponseAlloc(
@@ -20217,6 +20230,8 @@ fn consumerTests() type {
                 reads: usize = 0,
                 failure: ?anyerror = null,
                 remote: bool = false,
+                timeouts: usize = 0,
+                attempt_ms: ?u32 = null,
                 unavailable: usize = 0,
                 acknowledge: bool = true,
                 absence: []const u8 = "1",
@@ -20281,10 +20296,12 @@ fn consumerTests() type {
                 fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {
                     unreachable;
                 }
-                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     if (!self.remote) return error.UnexpectedReplicaRead;
                     self.reads += 1;
+                    self.attempt_ms = req.timeout_ms;
+                    if (self.reads <= self.timeouts) return error.Timeout;
                     if (self.reads <= self.unavailable) return error.ConnectionRefused;
                     const headers = try alloc.alloc(http_common.Header, 2);
                     headers[0] = .{ .name = try alloc.dupe(u8, metadata_api.catalog_route_fence_ack_header), .value = try alloc.dupe(u8, if (self.acknowledge) "1" else "") };
@@ -20420,6 +20437,25 @@ fn consumerTests() type {
             fixture.reads = 0;
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index));
             fixture.unavailable = 0;
+            fixture.timeouts = 1;
+            fixture.reads = 0;
+            try std.testing.expectError(error.Timeout, hosted.source().lookup(std.testing.allocator, "rows", "absent", .{}, .read_index));
+            try std.testing.expectEqual(@as(usize, 1), fixture.reads);
+            fixture.reads = 0;
+            try std.testing.expect((try hosted.source().lookup(std.testing.allocator, "rows", "absent", retry, .read_index)) == null);
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            try std.testing.expectEqual(metadata_api.catalog_route_default_deadline_ms, fixture.attempt_ms.?);
+            var bounded_retry = retry;
+            bounded_retry.execution_deadline_ns = bounded_retry.executionNowNs() +| std.time.ns_per_s;
+            fixture.timeouts = 2;
+            fixture.reads = 0;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, hosted.source().lookup(std.testing.allocator, "rows", "absent", bounded_retry, .read_index));
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            try std.testing.expect(fixture.attempt_ms.? > 0 and fixture.attempt_ms.? <= 1000);
+            bounded_retry.execution_deadline_ns = 0;
+            try std.testing.expectError(error.Timeout, hosted.source().lookup(std.testing.allocator, "rows", "absent", bounded_retry, .read_index));
+            try std.testing.expectEqual(@as(usize, 2), fixture.reads);
+            fixture.timeouts = 0;
             hosted.router = router;
 
             // A raw client must not accept even valid headers for a stale
