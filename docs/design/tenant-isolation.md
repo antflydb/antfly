@@ -78,14 +78,42 @@ Every phase checks the admitted physical ID and both table permissions.
 Token expiry still bounds each proof's lifetime.
 
 `pgwire_sessions` additionally permits read-only READ COMMITTED blocks
-and buffered SELECT cursors. A bare BEGIN selects read-only mode. Reject
-explicit read-write requests, other isolation levels, deferrable transactions,
-advisory locks and sequences. The connection retains the native transaction
+and buffered SELECT cursors. A bare BEGIN selects read-only mode. Other
+isolation levels, deferrable transactions, advisory locks and sequences
+remain disabled. The connection retains the native transaction
 guard, grant version and digest and local authorization revision. Each command
 checks the session ID, principal and grant incarnation. A bound rollback can
 release resources after a withdrawal. Commit uses the ordinary completion
 receipt path for renewable credentials. Each SELECT still takes its own
 snapshot and rechecks policies at release.
+
+### Explicit tenant write transactions
+
+Enable `pgwire_transactions` on the restricted listener and `sql_transactions`
+on each write target and the live grant. `BEGIN READ WRITE` creates a
+connection-owned set of catalog observations. Each command must match
+the same native transaction guard and grant incarnation. Describe and
+Execute both use the restricted resolver. Only Execute records a write
+target and charges the statement budget. An execution failure invalidates
+the block. ROLLBACK and disconnect discard uncommitted state.
+
+The native SQL session stages rows and read predicates. A later statement
+on the same connection overlays staged rows on its snapshot. The profile
+requires scoped keys, immutable ownership and both read and write rights.
+It excludes global-key conflict opt-ins, triggers, and writes through a
+credential row filter. The configured `transaction_limits` cap DML
+statements and distinct write targets. The SQL mutation row limit covers
+the whole block, including repeated modifications.
+
+At COMMIT rebind each target by name and physical ID. Recheck its privileges,
+the pinned policy versions for every observed table and the grant. Include
+a version and digest predicate for the grant in the same durable decision
+as the SQL writes. A managed target also contributes its original stream
+head predicate, coalesced change events and posting updates. Intermediate
+images from the private overlay never appear on the stream. The private participant inherits the transaction's producer identity.
+The coordinator validates a single origin across all participants
+before sealing this complete list for recovery. A lost acknowledgement
+requires reconciliation using the returned transaction ID.
 
 Prepared plans cache syntax. Executing a bound statement reauthenticates its
 authority at execution time. A buffered portal retains its original grant
@@ -651,8 +679,8 @@ The server accepts no tenant-supplied executable or file path.
 | Uniform evidence | Use the protected audience projection. The caller cannot choose the audience. |
 | Published contributions | Bind an ordinal bitmap to a specific immutable publication, credential, revision and expiry. Skip denied directories and intersect postings with that bitmap before fetching vectors. |
 | Live contributions | Check current source and record permissions, deduplicate observations and validate the grant, records and catalog entries together with version and digest predicates in a distributed read-only prepare. |
-| [Reader-specific resolution](source-knowledge.md#reader-specific-resolution) | Version 6 builds semantic candidates only after the last ACL intersection. Both named contributions must survive for a curation decision to apply. |
-| External authority | Optional version 5 or 6 extension for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
+| [Reader-specific resolution](source-knowledge.md#reader-specific-resolution) | Versions 6 and 7 build semantic candidates only after the last ACL intersection. Version 7 also binds a bounded scoring expression to the publication. Both named contributions must survive for a curation decision to apply. |
+| External authority | Optional extension for versions 5 through 7 for unsynchronized upstream changes. Repeat upstream checks before the final local transaction so that local edits during that round trip participate in validation. No distributed transaction extends into an external service. |
 
 The document posting directory lives in the private control table under
 `c1/<table-id>/t/<tenant>/i1/`. Each document has a reverse directory
@@ -823,10 +851,23 @@ tenants with and without extra reads for one hot tenant. A longer run can
 repeat paired rounds for a minimum duration. Measure write contention, graph cost and
 replicated capacity independently before sizing a deployment.
 
-The tenant profile excludes unrestricted SQL sessions, cluster backups,
-physical WAL, general changefeeds, native host programs, agents and MCP.
-These paths can cross tenant boundaries or retain authority beyond an
-individual request. Keep administrative operations on private credentials and listeners.
+### Tenant tools and agents
+
+The [tenant tool endpoint](../reference/auth.md#tenant-mcp-tools) terminates
+dispatch before the general MCP handler. Each JSON-RPC request authenticates
+independently. Tool calls carry the exact live grant into document admission.
+The dispatcher checks that observation before execution, includes the
+grant predicate in a batch commit and revalidates before delivering results.
+Discovery conveys no durable authority. The server retains no agent state,
+model context, prompts or resumable tool sessions.
+
+The Worker adapter forwards the caller credential over a fixed service
+binding to a data or standalone listener. Metadata-only listeners omit
+the general protocol routes. The application fixes the table before exposing functions to a
+model. Unrestricted SQL, cluster backups, physical WAL, general changefeeds,
+native host programs, general MCP and memory agents remain operator-only.
+The example uses the native Antfly service for authorization and storage.
+The object-backed serverless engine remains outside this guarantee.
 
 ### Reproducing SQL write and resolver checks
 
@@ -837,13 +878,16 @@ plus three data processes. The SDK probe runs inside the mounted SQL tests.
 ```sh
 (cd go/pkg/sdk && GOEXPERIMENT=simd GOWORK=off go test -c -o ../../../zig/.zig-cache/tenant-sdk-test .)
 (cd zig && ANTFLY_TENANT_SDK_PROBE="$PWD/.zig-cache/tenant-sdk-test" zig build antfly-api-sql-join-read-test db-index-race-vopr-test)
-(cd zig && ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly pytest e2e/antfly/test_tenant_failover.py -k 'tenant_pgwire or tenant_gateway_sql_writes or tenant_native_sql_writes')
+(cd zig && ANTFLY_BIN="$PWD/zig-out/bin/antfly" uv run --project e2e/antfly pytest e2e/antfly/test_tenant_failover.py -k 'tenant_pgwire or tenant_gateway_sql_writes or tenant_native_sql_writes or tenant_tools')
 ```
 
-The local SDK run staged and granted 10,000 live mentions across 100
-records in 48.52 seconds. An exact read took 7.47 seconds. After the ACL
-and revision changes, a read took 7.99 seconds and 9,899 mentions were
-eligible. This case uses edit-distance matching. A separate version 6
+The local Debug SDK run staged and granted a version 7 publication of
+10,000 live mentions across 100 records in 47.95 seconds. An exact read
+took 3.32 seconds. After removing one mention and changing the revision
+on a different record, a read took 3.24 seconds and 9,899 mentions were
+eligible. This case pairs edit-distance matching with `cosine prefix min`
+at a threshold of 1000. The vectors are identical. The formula keeps
+distinct elected names separate. A separate version 6
 generation uses orthogonal vectors with fuzzy matching disabled. It verifies
 that a visible redirect merges the names and that withdrawing the source
 mention removes the alias and the relationship. The retrieval benchmark
@@ -1166,6 +1210,12 @@ deployment, revision, workload, maximum age and service objectives.
 Local tests use synthetic signed records for five hosts. The controller
 remains responsible for actual placement and fault telemetry, and the
 measurement host for the accuracy of its samples.
+
+A release reviewer can pin the exact expected `inventory` in the policy.
+If the inventory declares `zones`, the driver and verifier check each
+voting group against losing its most populated zone. This evaluates
+placement. The measurements still describe one host outage at a time.
+Loopback evidence is ineligible for a pinned deployment inventory.
 
 The controller helper signs a validated inventory, then checks a
 trusted lifecycle export against the challenge captured before the

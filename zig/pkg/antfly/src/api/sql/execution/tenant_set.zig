@@ -34,6 +34,7 @@ pub const State = struct {
     route: docs.Route,
     stream: ?docs.Stream,
     committed: ?docs.Response = null,
+    block: ?*@import("tenant_block.zig").Block = null,
     sources: std.AutoArrayHashMapUnmanaged(u64, docs.Stream) = .empty,
 
     // Prepared transports must check every resolved input against the
@@ -132,10 +133,26 @@ pub const State = struct {
         }
         return self.adapter.prepareTenantMutations(a, table, input);
     }
-    fn publish(ptr: *anyopaque, a: A, _: A, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
+    fn publish(ptr: *anyopaque, a: A, scratch: A, table: catalog.Table, input: []const catalog.Mutation) !catalog.MutationOutcome {
         const self = from(ptr);
         const x = self.access;
         if (self.committed != null or table.id != x.table.id or input.len > docs.sql_mutation_limit) return error.Forbidden;
+        if (self.block) |block| {
+            // The SQL session owns the overlay and native row predicates.
+            // Never fall through to the one-statement publication path.
+            if (self.adapter.active_transaction == null or block.rows + input.len > docs.sql_mutation_limit) return error.SqlProgramLimitExceeded;
+            for (input) |item| {
+                try x.key(item.key);
+                if (item.predicate_only or item.conflict_guard != null or item.trigger_suppressed) return error.Forbidden;
+                if (item.row) |row| {
+                    if (row != .object) return error.Forbidden;
+                    const owner = row.object.get(x.entry.tenant_column) orelse return error.Forbidden;
+                    if (owner != .string or !std.mem.eql(u8, x.tenant, owner.string)) return error.Forbidden;
+                }
+            }
+            block.rows += input.len;
+            return self.native.vtable.mutate_prepared.?(self.native.ptr, a, scratch, table, input);
+        }
         const predicates = try a.alloc(local.storage_db_types.TransactionVersionPredicate, input.len);
         var data: docs.Batch = .{};
         var deletes: std.ArrayList(S) = .empty;

@@ -192,9 +192,38 @@ The index is discarded after the read. It can miss neighbors. Exact
 retrieval scoring does not turn approximate entity resolution into an
 exhaustive comparison.
 
-Only deterministic built-in scoring runs in the reader. The reader
-stops with a program limit error after 268,435,456 candidate vector
-components. It rechecks the same authority observations before release.
+### Custom matching scores
+
+Version 7 accepts a bounded postfix expression in `KnowledgeDomain.ScoreProgram`.
+Upgrade readers and the publisher together. Set a positive `SimilarityMilli`,
+leave `NameWeightMilli` at zero, and use the same expression for every source
+in the group. The publisher includes its digest in the domain namespace and
+the expression in the immutable authority manifest. To change a formula,
+rebuild the projection and switch the grant to a fresh generation. Older
+publications retain their previous scoring rules.
+
+For example, `cosine 800 mul prefix 200 mul add` gives 80% weight to
+cosine and 20% to the normalized prefix. `support 500 ge cosine 0 choose`
+uses cosine only when the less frequent name has at least half the visible
+support of the other. A positive threshold keeps zero from matching.
+
+- `cosine` uses the elected vectors. `prefix` divides the common byte
+  prefix by the longer slug length. `length` and `support` divide the
+  smaller value by the larger for slug bytes and visible mention counts.
+- Integer tokens from `0` to `1000` represent thousandths. Separate tokens
+  with a single ASCII space and omit leading zeros.
+- `add`, `sub`, `mul`, `min`, `max` and `ge` consume two values in written
+  order. `ge` yields one for greater than or equal and zero otherwise.
+  `condition yes no choose` selects `yes` when the condition is positive.
+  Each instruction clamps its output to the interval from −1 to 1.
+- A program must leave one value and fit 256 bytes, 64 instructions and
+  16 stack slots. Validation runs at both publication and read time.
+  Programs have no loops, calls, I/O or access to raw documents. They
+  score the same bounded set of candidates described above.
+
+The reader charges one work unit per vector component and per executed
+instruction. It stops with a program limit error above 268,435,456 units
+and rechecks the same authority observations before release.
 Revoking a contribution can split a group or elect a new spelling on the
 next request without rebuilding a global entity index.
 
@@ -263,8 +292,9 @@ _, err = admin.RevokeTenantContributions(ctx, "alpha", "basic:alice", published.
 if err != nil { return err }
 ```
 
-`StageTenantKnowledge` produces version 5 when `MaxEdits` or `AuthorityID`
-is nonzero. With both unset it continues to produce version 4. Upgrade
+`StageTenantKnowledge` selects version 7 for custom scores and version 6
+for curation or built-in semantic scores. Otherwise it produces version 5
+when `MaxEdits` or `AuthorityID` is nonzero and version 4 with both unset. Upgrade
 every reader and the issuer first, then stage a new generation and switch each
 credential grant. An existing version 3 publication lacks source bindings
 and continues to require explicit withdrawals. Use the same Antfly

@@ -297,7 +297,8 @@ func testNativeLiveKnowledge(t *testing.T, ctx context.Context, admin, reader *A
 // each number twice to give distinct people a minimum edit distance of two.
 func testNativeLiveScale(t *testing.T, ctx context.Context, admin, reader *AntflyClient, scope TenantIndexScope, principal string, version, inputID, catalogID uint64, expiry int64) {
 	const count = 10000
-	provider := &projectionFixture{inputID: inputID, catalogID: catalogID, deadline: expiry, allow: map[string]uint64{}, keys: map[string]string{}}
+	// Identical vectors alone must not fuse different visible names.
+	provider := &projectionFixture{scoreProgram: "cosine prefix min", inputID: inputID, catalogID: catalogID, deadline: expiry, allow: map[string]uint64{}, keys: map[string]string{}}
 	rows := map[string]any{}
 	key := func(i int) string {
 		return fmt.Sprintf("source://job/%s/records/k1/%s/%064x", liveSource, liveDomain, i)

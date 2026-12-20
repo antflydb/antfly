@@ -48,6 +48,8 @@ type TenantGrant struct {
 	// Transforms restricts native jobs to named worker functions. With no
 	// list the server accepts only the original unnamed callback protocol.
 	Transforms       []string `json:"transforms,omitempty"`
+	TenantTools      bool     `json:"tenant_tools,omitempty"`
+	TenantToolWrites bool     `json:"tenant_tool_writes,omitempty"`
 	GatewaySQLWrites bool     `json:"gateway_sql_writes,omitempty"`
 	SQLTransactions  bool     `json:"sql_transactions,omitempty"`
 	// Both fields are required for a contribution-scoped publication.

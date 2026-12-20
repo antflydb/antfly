@@ -39,6 +39,7 @@ const event_keys = log.event_keys;
 pub const Operation = enum { lookup, scan, query, batch, search, changes, export_page, restore, native_job, transaction, raw_changes, insert, update, delete, reindex, transform, submit_job, job_status, cancel_job, sync_replica, cutover };
 pub const Route = struct {
     op: Operation,
+    tool_grant: ?grants.Cut = null,
     table: S,
     key: S = "",
     program: ?*const local.sql_compiler.Compiled = null,
@@ -186,6 +187,15 @@ pub fn execute(a: A, server: *Server, identity: *?http.AuthenticatedIdentity, co
     defer if (lease) |slot| slot.release();
     var active = try context.platformDeadline();
     const before = try grants.capture(a, server, caller.*, active);
+    if (req.tool_grant) |cut| {
+        try cut.recheck(before);
+        if (!config.tenant_tools or !before.tenant_tools) return error.Forbidden;
+        switch (req.op) {
+            .lookup, .query => {},
+            .batch => if (!before.tenant_tool_writes) return error.Forbidden,
+            else => return error.Forbidden,
+        }
+    }
     var held = try quota.Lease.acquire(a, server, caller.*, active);
     defer if (held) |q| q.release() catch {};
     if (held) |q| active.deadline_ns = @min(active.deadline_ns orelse q.deadline, q.deadline);

@@ -2037,3 +2037,94 @@ const TenantTransactionRace = struct {
 test "DB index request races VOPR exact replays tenant transactions under conflicting retries" {
     try replayFiveWithRecovery(TenantTransactionRace, "tenant-transaction-v1");
 }
+
+const TenantBlockRace = struct {
+    const Cut = @import("../api/sql/execution/tenant_grant.zig").Cut;
+    pub const name: []const u8 = "db-index-tenant-block";
+    pub const version: u32 = 1;
+    const safe = vopr.id.stable("property", name ++ ".atomic");
+    const finished = vopr.id.stable("property", name ++ ".finished");
+    pub const properties = &[_]vopr.property.Declaration{
+        .{ .id = safe, .name = name ++ ".atomic", .kind = .always },
+        .{ .id = finished, .name = name ++ ".finished", .kind = .reachable },
+    };
+    const labels = [_][]const u8{ name ++ ".commit", name ++ ".batch", name ++ ".replace", name ++ ".withdraw", name ++ ".stream", name ++ ".recover" };
+    const ids = blk: {
+        var arr: [labels.len]u64 = undefined;
+        for (labels, 0..) |label, i| arr[i] = vopr.id.stable("transition", label);
+        break :blk arr;
+    };
+    const original: Cut = .{ .version = 1, .revision = 7, .audience_id = "red", .grant_digest = @splat(1), .tenant_tools = true, .tenant_tool_writes = true, .sql_transactions = true };
+    pub const World = struct {
+        seen: [labels.len]bool = @splat(false),
+        steps: u8 = 0,
+        grant: Cut = original,
+        head: u8 = 0,
+        document: u8 = 0,
+        native: u8 = 0,
+        want: u8 = 0,
+        tool_ack: bool = false,
+        invalid_ack: bool = false,
+    };
+    pub fn init(_: std.mem.Allocator) !World {
+        return .{};
+    }
+    pub fn deinit(_: *World, _: std.mem.Allocator) void {}
+    pub fn enumerate(w: *World, list: *vopr.transition.List, a: std.mem.Allocator) !void {
+        for (ids, 0..) |id, i| if (!w.seen[i] and (i != 5 or w.steps == 5)) {
+            try list.append(a, .{ .id = id, .name = labels[i], .kind = if (i < 2) .workload else .maintenance });
+        };
+    }
+    pub fn execute(w: *World, t: vopr.transition.Transition, events: *vopr.event.Sink, a: std.mem.Allocator) !vopr.outcome.TransitionOutcome {
+        const i = std.mem.indexOfScalar(u64, &ids, t.id) orelse return error.UnknownTransition;
+        // Both requests observed the original grant and document head. Model
+        // the CAS decision separately from delivery after a lost response.
+        const valid = if (original.recheck(w.grant)) true else |_| false;
+        switch (i) {
+            0, 1 => {
+                if (!w.seen[2] and !w.seen[3] and !w.seen[4] and !w.seen[1 - i]) w.want = if (i == 0) 1 else 2;
+                if (valid and w.head == 0) {
+                    w.head += 1;
+                    if (i == 0) {
+                        w.document = 1;
+                        w.native = 1;
+                    } else {
+                        w.document = 2;
+                        w.tool_ack = true;
+                    }
+                }
+            },
+            2 => w.grant.version += 1,
+            3 => w.grant.tenant_tool_writes = false,
+            4 => w.head += 1,
+            5 => w.invalid_ack = valid,
+            else => unreachable,
+        }
+        w.seen[i] = true;
+        w.steps += 1;
+        try events.emitNamed(a, .state_change, t.name, w.steps);
+        return .applied();
+    }
+    pub fn evaluate(w: *World, sink: *vopr.property.Sink, a: std.mem.Allocator) !void {
+        try sink.check(a, safe, !w.invalid_ack and w.document == w.want and
+            (w.native == 1) == (w.want == 1) and w.tool_ack == (w.want == 2) and
+            w.head == @as(u8, @intFromBool(w.want != 0)) + @as(u8, @intFromBool(w.seen[4])));
+        try sink.check(a, finished, done(w));
+    }
+    pub fn observe(w: *World, b: *vopr.observation.Builder, a: std.mem.Allocator) !void {
+        try b.addNamed(a, name ++ ".head", w.head);
+        try b.addNamed(a, name ++ ".document", w.document);
+        try b.addNamed(a, name ++ ".native", w.native);
+        for (w.seen, labels) |seen, label| try b.addNamed(a, label, @intFromBool(seen));
+    }
+    pub fn healthSnapshot(w: *World) vopr.health.Snapshot {
+        return .{ .progress_expected = true, .progress_units = w.steps, .consistency_valid = w.document == w.want, .cleanup_complete = done(w) };
+    }
+    pub fn done(w: *World) bool {
+        return w.steps == ids.len;
+    }
+};
+
+test "DB index request races VOPR replays tenant block and tool grant changes" {
+    try replayFiveWithRecovery(TenantBlockRace, "tenant-block-v1");
+}

@@ -136,8 +136,9 @@ def _tenant_cluster(request, monkeypatch):
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_SECRET", secrets.token_hex(32))
     monkeypatch.setenv("ANTFLY_TRUSTED_PRINCIPAL_ISSUER", "tenant-e2e")
     mode = getattr(request, "param", None)
-    if mode == "pgwire":
+    if mode in ("pgwire", "pgwire-rw"):
         cluster = PgwireBackupCluster(binary, {})
+        cluster.writable = mode == "pgwire-rw"
     elif mode in ("metadata-partition", "data-partition"):
         stack = ExitStack()
         request.addfinalizer(stack.close)
@@ -557,6 +558,17 @@ def _activate_tenant_tables(
         "pgwire_writes": isinstance(c, PgwireBackupCluster)
         and any(t.get("native_sql_writes") or t.get("sql_set_writes") for t in tables),
     }
+    if getattr(c, "tools", False):
+        config["tenant_isolation"]["tenant_tools"] = True
+    if getattr(c, "writable", False):
+        config["tenant_isolation"]["pgwire_transactions"] = True
+        for table in tables:
+            if (
+                table.get("tenant_keys")
+                and not table.get("replica_source")
+                and (table.get("native_sql_writes") or table.get("sql_set_writes"))
+            ):
+                table["sql_transactions"] = True
     if transaction_limits:
         config["tenant_isolation"]["transaction_limits"] = transaction_limits
     c.config_path.write_text(json.dumps(config))
@@ -1015,7 +1027,7 @@ def _tenant_worker(c, base, tables, *, replication=False, password=None):
         admin.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         # Data and metadata listeners have independent local account stores.
         ingresses = [c.metadata_admin_urls[0]]
-        if isinstance(c, PgwireBackupCluster):
+        if isinstance(c, PgwireBackupCluster) or getattr(c, "tools", False):
             ingresses.append(c.data_urls[0])
         for ingress in ingresses:
             response = admin.post(
@@ -1082,6 +1094,214 @@ def _native_key(tenant, key):
     return f"t/{_encode(tenant.encode())}/{_encode(key.encode())}"
 
 
+def test_tenant_tools(tenant_cluster):
+    c = tenant_cluster
+    c.tools = True
+    base = _install_document_cluster(c, 2, documents=True)[0]
+    password = secrets.token_urlsafe(24)
+    grant, sql, _ = _tenant_worker(c, base, ["tenant_docs"], password=password)
+    url = c.data_urls[0] + "/mcp/v1/tenant"
+    auth = ("tenant-worker", password)
+    own = _native_key("t0", "a")
+    foreign = _native_key("t1", "a")
+
+    def rpc(method, params=None, expected=200):
+        data = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        if not method.startswith("notifications/"):
+            data["id"] = 7
+        response = requests.post(url, auth=auth, json=data, timeout=30)
+        assert response.status_code == expected, response.text[:150]
+        assert response.headers["cache-control"] == "no-store"
+        if expected == 200:
+            assert response.json()["id"] == 7
+            return response.json()
+
+    def call(tool, **args):
+        return rpc(
+            "tools/call", {"name": tool, "arguments": {"table": "tenant_docs", **args}}
+        )
+
+    grant()
+    rpc("tools/list", expected=403)
+    grant(tenant_tools=True)
+    assert (
+        rpc("initialize", {"protocolVersion": "2025-06-18"})["result"][
+            "protocolVersion"
+        ]
+        == "2025-06-18"
+    )
+    rpc("notifications/initialized", expected=202)
+    assert [tool["name"] for tool in rpc("tools/list")["result"]["tools"]] == [
+        "tenant_lookup",
+        "tenant_query",
+    ]
+    assert call("tenant_batch", data={"deletes": [own]})["error"]["code"] == -32602
+    assert call("tenant_lookup", key=own, tenant="t1")["error"]["code"] == -32602
+    assert call("tenant_lookup", key=foreign)["result"]["isError"]
+    assert call("tenant_lookup", key=own, table="tenant_grants")["result"]["isError"]
+    assert (
+        call("tenant_query", data={"fields": ["label"]})["result"]["isError"] is False
+    )
+    assert (
+        requests.post(
+            url.removesuffix("/tenant"), auth=auth, json={}, timeout=10
+        ).status_code
+        == 403
+    )
+
+    grant(tenant_tools=True, tenant_tool_writes=True)
+    assert call("tenant_batch", data={"deletes": [foreign]})["result"]["isError"]
+    new_key = _native_key("t0", "agent")
+    row = {"account": "t0", "label": "created", "embedding": "[1,0]"}
+    assert not call("tenant_batch", data={"inserts": {new_key: row}})["result"][
+        "isError"
+    ]
+    assert sql("SELECT label FROM tenant_docs WHERE _id=$1", [new_key])["rows"] == [
+        ["created"]
+    ]
+
+    # Exercise the worker and per-request agent adapter over real loopback
+    # HTTP. Supply the caller via stdin to keep it out of process arguments.
+    probe = """
+        import worker, {tenantAgentTools} from "./tenant-tools.mjs";
+        import {readFileSync} from "node:fs";
+        const {url, token, key, foreign} = JSON.parse(readFileSync(0, "utf8"));
+        const env = {ANTFLY: {fetch: r => fetch(new Request(url, r))}};
+        const agent = tenantAgentTools(new Request(url, {headers: {authorization:token}}),
+          {ANTFLY: {fetch: r => worker.fetch(r, env)}}, "tenant_docs");
+        const row = await agent.lookup(key);
+        await agent.lookup(foreign).then(() => {throw Error("foreign row")}, () => {});
+        console.log(row.label);
+    """
+    token = "Basic " + base64.b64encode(":".join(auth).encode()).decode()
+    worker_dir = (
+        Path(__file__).resolve().parents[3] / "examples" / "cloudflare-serverless"
+    )
+    output = subprocess.run(
+        ["node", "--input-type=module", "-e", probe],
+        input=json.dumps(
+            {"url": url, "token": token, "key": new_key, "foreign": foreign}
+        ),
+        check=False,
+        text=True,
+        capture_output=True,
+        cwd=worker_dir,
+        timeout=40,
+    )
+    assert output.returncode == 0, output.stderr[:300]
+    assert output.stdout.strip() == "created"
+    grant(tenant_tools=True)
+    assert call("tenant_batch", data={"deletes": [new_key]})["error"]["code"] == -32602
+    grant(enabled=False)
+    rpc(
+        "tools/call",
+        {"name": "tenant_lookup", "arguments": {"table": "tenant_docs", "key": own}},
+        403,
+    )
+    c.assert_processes_alive()
+
+
+@pytest.mark.parametrize("tenant_cluster", ["pgwire-rw"], indirect=True)
+def test_tenant_pgwire_transactions(tenant_cluster):
+    psycopg = pytest.importorskip("psycopg")
+    c = tenant_cluster
+    base = _install_document_cluster(
+        c, 2, documents=True, native=True, indexed_writes=True
+    )[0]
+    password = secrets.token_urlsafe(24)
+    tables = ("tenant_docs", "native_docs", "native_rows")
+    grant, sql, command = _tenant_worker(c, base, tables, password=password)
+    key = _native_key("t0", "block")
+
+    def committed(label):
+        for table in tables:
+            rows = sql(f"SELECT label FROM {table} WHERE _id=$1", [key])["rows"]
+            assert rows == ([] if label is None else [[label]])
+
+    grant()
+    with psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="tenant-worker",
+        password=password,
+        autocommit=True,
+        connect_timeout=10,
+    ) as conn:
+        with pytest.raises(psycopg.Error):
+            conn.execute("BEGIN READ WRITE")
+        grant(sql_transactions=True)
+        conn.execute("BEGIN READ WRITE")
+        conn.execute(
+            "UPDATE tenant_docs SET label='first' WHERE _id=%s",
+            (_native_key("t0", "a"),),
+        )
+        conn.execute("COMMIT")
+        assert sql(
+            "SELECT label FROM tenant_docs WHERE _id=$1", [_native_key("t0", "a")]
+        )["rows"] == [["first"]]
+        start = command("POLL TENANT CHANGES", {})["cursor"]
+        for end in ("ROLLBACK", "COMMIT"):
+            conn.execute("BEGIN READ WRITE")
+            for table in tables:
+                conn.execute(
+                    f"INSERT INTO {table} (_id,account,label,embedding) VALUES (%s,'t0','new','[1,0]')",
+                    (key,),
+                    prepare=True,
+                )
+                assert conn.execute(
+                    f"UPDATE {table} SET label='final' WHERE _id=%s RETURNING label",
+                    (key,),
+                    prepare=True,
+                ).fetchall() == [("final",)]
+                assert conn.execute(
+                    f"SELECT label FROM {table} WHERE _id=%s", (key,)
+                ).fetchall() == [("final",)]
+            committed(None)
+            conn.execute(end)
+            committed(None if end == "ROLLBACK" else "final")
+            events = command("POLL TENANT CHANGES", {"after": start})["events"]
+            # An insert followed by an update has only one final image.
+            assert [event["keys"] for event in events] == (
+                [] if end == "ROLLBACK" else [[key]]
+            )
+
+        conn.execute("BEGIN READ WRITE")
+        conn.execute("DELETE FROM tenant_docs WHERE _id=%s", (key,))
+        with pytest.raises(psycopg.Error):
+            conn.execute("UPDATE native_rows SET account='t1' WHERE _id=%s", (key,))
+        conn.execute("ROLLBACK")
+        committed("final")
+
+        conn.execute("BEGIN READ WRITE")
+        for table in tables:
+            conn.execute(f"DELETE FROM {table} WHERE _id=%s", (key,))
+        grant(sql_transactions=True, raw_changes=True)
+        with pytest.raises(psycopg.Error):
+            conn.execute("COMMIT")
+        conn.execute("ROLLBACK")
+        committed("final")
+
+        # Even a change to a different managed row advances the head used
+        # by this block. Its staged native writes must roll back with it.
+        conn.execute("BEGIN READ WRITE")
+        conn.execute("DELETE FROM tenant_docs WHERE _id=%s", (key,))
+        conn.execute("DELETE FROM native_rows WHERE _id=%s", (key,))
+        sql(
+            "UPDATE tenant_docs SET label='racing' WHERE _id=$1",
+            [_native_key("t0", "a")],
+        )
+        with pytest.raises(psycopg.Error):
+            conn.execute("COMMIT")
+        conn.execute("ROLLBACK")
+        committed("final")
+        conn.execute("BEGIN READ WRITE")
+        conn.execute("DELETE FROM native_rows WHERE _id=%s", (key,))
+        conn.close()
+    committed("final")
+    c.assert_processes_alive()
+
+
 @pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
 def test_tenant_pgwire_writes(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
@@ -1103,6 +1323,10 @@ def test_tenant_pgwire_writes(tenant_cluster):
         connect_timeout=10,
     ) as conn:
         own = _native_key("t0", "inserted")
+        grant(sql_transactions=True)
+        with pytest.raises(psycopg.Error):
+            conn.execute("BEGIN READ WRITE")
+        grant()
         for table in tables:
             insert = f"INSERT INTO {table} (_id,account,label,embedding) VALUES (%s,%s,%s,'[1,0]') RETURNING account,label"
             for key, owner in [(own, "t1"), (_native_key("t1", "other"), "t0")]:
@@ -1140,7 +1364,7 @@ def test_tenant_pgwire_writes(tenant_cluster):
     c.assert_processes_alive()
 
 
-@pytest.mark.parametrize("tenant_cluster", ["pgwire"], indirect=True)
+@pytest.mark.parametrize("tenant_cluster", ["pgwire-rw"], indirect=True)
 def test_tenant_gateway_sql_writes(tenant_cluster):
     psycopg = pytest.importorskip("psycopg")
     c = tenant_cluster
@@ -1164,6 +1388,7 @@ def test_tenant_gateway_sql_writes(tenant_cluster):
                         "revision": 1,
                         "audience_id": "red",
                         "gateway_sql_writes": enabled,
+                        "sql_transactions": True,
                     }
                 },
             )
@@ -1212,11 +1437,21 @@ def test_tenant_gateway_sql_writes(tenant_cluster):
         assert conn.execute(stmt, ("prepared", key), prepare=True).fetchall() == [
             ("prepared",)
         ]
+        conn.execute("BEGIN READ WRITE")
+        assert conn.execute(stmt, ("committed", key), prepare=True).fetchall() == [
+            ("committed",)
+        ]
+        conn.execute("COMMIT")
+        conn.execute("BEGIN READ WRITE")
+        conn.execute(stmt, ("discarded", key), prepare=True)
         grant(False)
+        with pytest.raises(psycopg.Error):
+            conn.execute("COMMIT")
+        conn.execute("ROLLBACK")
         with pytest.raises(psycopg.Error):
             conn.execute(stmt, ("revoked", key), prepare=True)
         assert conn.execute("SELECT label FROM tenant_docs").fetchall() == [
-            ("prepared",)
+            ("committed",)
         ]
         grant(True)
         conn.execute(

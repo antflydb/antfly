@@ -33,6 +33,8 @@ const Grant = struct {
     native_jobs: bool = false,
     transforms: []const []const u8 = &.{},
     gateway_sql_writes: bool = false,
+    tenant_tools: bool = false,
+    tenant_tool_writes: bool = false,
     sql_transactions: bool = false,
     restore_rows: bool = false,
     access_digest: []const u8 = "",
@@ -54,6 +56,8 @@ pub const Cut = struct {
     native_jobs: bool = false,
     transforms: []const []const u8 = &.{},
     gateway_sql_writes: bool = false,
+    tenant_tools: bool = false,
+    tenant_tool_writes: bool = false,
     sql_transactions: bool = false,
     restore_rows: bool = false,
     access_digest: []const u8 = "",
@@ -67,6 +71,7 @@ pub const Cut = struct {
         // Also detect disable + re-enable and revoke + restore at the
         // same application revision while a statement was in flight.
         if (!std.meta.eql(self.grant_digest, next.grant_digest)) return error.Forbidden;
+        if (self.tenant_tools != next.tenant_tools or self.tenant_tool_writes != next.tenant_tool_writes) return error.Forbidden;
         if (self.gateway_sql_writes != next.gateway_sql_writes or self.sql_transactions != next.sql_transactions or self.restore_rows != next.restore_rows or self.native_jobs != next.native_jobs or self.export_rows != next.export_rows or self.raw_changes != next.raw_changes or self.wasm_jobs != next.wasm_jobs or self.replicate != next.replicate or self.version != next.version or self.revision != next.revision or
             !std.mem.eql(u8, self.audience_id, next.audience_id) or
             self.access_expires != next.access_expires or
@@ -152,7 +157,7 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
             grant.access_expires <= @divFloor(server.internalAuthRealtimeNs(), std.time.ns_per_s)) return error.Forbidden;
         for (grant.access_digest) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.Forbidden;
     } else if (grant.access_expires != 0) return error.Forbidden;
-    return .{ .gateway_sql_writes = grant.gateway_sql_writes, .sql_transactions = grant.sql_transactions, .restore_rows = grant.restore_rows, .native_jobs = grant.native_jobs, .transforms = grant.transforms, .export_rows = grant.export_rows, .raw_changes = grant.raw_changes, .wasm_jobs = grant.wasm_jobs, .replicate = grant.replicate, .grant_key = key, .grant_digest = found.expected_content_digest, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
+    return .{ .tenant_tools = grant.tenant_tools, .tenant_tool_writes = grant.tenant_tool_writes, .gateway_sql_writes = grant.gateway_sql_writes, .sql_transactions = grant.sql_transactions, .restore_rows = grant.restore_rows, .native_jobs = grant.native_jobs, .transforms = grant.transforms, .export_rows = grant.export_rows, .raw_changes = grant.raw_changes, .wasm_jobs = grant.wasm_jobs, .replicate = grant.replicate, .grant_key = key, .grant_digest = found.expected_content_digest, .access_digest = grant.access_digest, .access_expires = grant.access_expires, .publication = grant.publication, .withdrawn = grant.withdrawn, .version = found.version, .audience_id = grant.audience_id, .revision = revision };
 }
 
 pub fn controlTable(a: Allocator, server: *http.ApiHttpServer, request: local.api_operation.RequestContext, id: u64) ![]const u8 {

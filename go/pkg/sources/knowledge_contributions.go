@@ -123,6 +123,7 @@ type KnowledgeProjection struct {
 	seen                             map[string]int
 	curated                          bool
 	similarityMilli, nameWeightMilli uint16
+	scoreProgram                     string
 	readers                          map[string]map[string][]int
 }
 
@@ -208,6 +209,7 @@ func (index *KnowledgeProjector) Open(ctx context.Context, group, tenant, audien
 	q.curated = first.domain.Curated
 	q.similarityMilli = first.domain.SimilarityMilli
 	q.nameWeightMilli = first.domain.NameWeightMilli
+	q.scoreProgram = first.domain.ScoreProgram
 	q.fuzzy = first.domain.Fuzzy
 	q.maxEdits = first.domain.MaxEdits
 	q.authorityID = first.domain.AuthorityID
@@ -479,6 +481,9 @@ func (q *KnowledgeProjection) TenantAuthority(ctx context.Context, tenant, audie
 	if q.similarityMilli != 0 {
 		policy["similarity_milli"] = q.similarityMilli
 		policy["name_weight_milli"] = q.nameWeightMilli
+		if q.scoreProgram != "" {
+			policy["score_program"] = q.scoreProgram
+		}
 	}
 	if q.maxEdits != 0 {
 		policy["max_edits"] = q.maxEdits

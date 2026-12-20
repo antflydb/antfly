@@ -672,7 +672,7 @@ pub const Adapter = struct {
         allocator: std.mem.Allocator,
         cuts: std.AutoHashMapUnmanaged(u64, Cut) = .empty,
 
-        fn record(self: *TenantPolicies, id: u64, observed: Cut) !void {
+        pub fn record(self: *TenantPolicies, id: u64, observed: Cut) !void {
             const entry = try self.cuts.getOrPut(self.allocator, id);
             if (entry.found_existing and !std.meta.eql(entry.value_ptr.*, observed)) return error.Forbidden;
             entry.value_ptr.* = observed;
@@ -699,6 +699,7 @@ pub const Adapter = struct {
     tenant_retrieval: bool = false,
     tenant_index_table: ?u64 = null,
     tenant_policies: ?*TenantPolicies = null,
+    tenant_commit: ?*@import("tenant_block.zig").Commit = null,
 
     sql_authority: ?@import("antfly_local_sources").system_catalog_privileges.Authority = null,
     /// Once a native read is retained, statistics attachment is cache-only.
@@ -993,7 +994,7 @@ pub const Adapter = struct {
                 return zig017_err;
             });
         }
-        var coordinator = session_api.Coordinator{ .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
+        var coordinator = session_api.Coordinator{ .tenant_commit = self.tenant_commit, .server = self.server, .identity = self.identity, .context = self.context, .sync_level = if (self.setting_overlay_source == .connection) try setting_catalog.mutationSyncLevel(self.setting_overlay) else null };
         var owner = session_api.Adapter{ .admitted = self.admitted_mutation, .command_fence = self.context.sql_command_fence, .begin_prepared_completion_only = self.durable_http_session and self.server.txn_sessions.durable != null, .alloc = self.server.alloc, .registry = &self.server.txn_sessions, .node_id = self.server.localSessionNodeId(), .commit_context = &coordinator, .commit_fn = session_api.Coordinator.commit, .rollback_fn = session_api.Coordinator.rollback, .savepoint_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.savepoint else null, .failed_fn = if (self.context.sql_command_fence != null) session_api.Coordinator.failed else null, .supports_range_guards = supportsRangeGuards(self.server), .connection_id = self.connection_id, .connection_revision = self.connection_revision, .connection_overlay = if (self.setting_overlay_source == .durable_session) self.setting_overlay else &.{}, .connection_search_path = if (self.connection_id != null and self.ddl_search_path != null) self.ddl_search_path.?.* else null };
         var session = sessions.Session{ .owner = owner.owner(), .scope = .{ .principal = http_server.transactionPrincipal(self.identity.*) orelse "", .database = self.database, .namespace = self.session_namespace orelse self.namespace } };
         if (inherited) |state| {

@@ -35,9 +35,13 @@ pub const Profile = struct {
     /// An independent issuer can rotate this after restoring a cold image.
     /// Zero preserves deployments that have never enrolled an epoch.
     grant_epoch: u64 = 0,
+    /// Stateless MCP tools require a matching live credential grant.
+    tenant_tools: bool = false,
     pgwire_reads: bool = false,
     /// Reuse guarded SQL set mutations for autocommit DML.
     pgwire_writes: bool = false,
+    /// Explicit READ WRITE blocks also need table and credential opt-in.
+    pgwire_transactions: bool = false,
     /// Require a signed table ID and a per-credential write grant.
     gateway_sql_writes: bool = false,
     /// Permit credential-bound read-only blocks and buffered SELECT cursors.
@@ -169,8 +173,9 @@ pub const Profile = struct {
 
     pub fn validate(self: Profile) !void {
         try self.transaction_limits.validate();
+        if (self.pgwire_transactions and (!self.pgwire_sessions or !self.pgwire_writes)) return error.InvalidConfig;
         if ((self.pgwire_sessions or self.pgwire_writes) and !self.pgwire_reads) return error.InvalidConfig;
-        if ((self.pgwire_reads or self.gateway_sql_writes or self.grant_epoch != 0) and self.grants_table_id == null) return error.InvalidConfig;
+        if ((self.tenant_tools or self.pgwire_reads or self.gateway_sql_writes or self.grant_epoch != 0) and self.grants_table_id == null) return error.InvalidConfig;
         if (self.max_concurrent_requests == 0 or self.tables.len > 4096 or self.grants_table_id == 0) return error.InvalidConfig;
         if (self.external_acl) |acl| {
             if (self.grants_table_id == null or acl.authority_id == 0 or acl.port == 0 or acl.timeout_ms == 0 or acl.timeout_ms > 30000)
@@ -186,7 +191,7 @@ pub const Profile = struct {
             for (entry.tenant_column, 0..) |c, j| if (c != '_' and !std.ascii.isLower(c) and !(j > 0 and std.ascii.isDigit(c))) return error.InvalidConfig;
             if (entry.shared_reference and (entry.follow_policy or entry.document_api)) return error.InvalidConfig;
             if (entry.document_api and (!entry.tenant_keys or entry.audience_scoped)) return error.InvalidConfig;
-            if (entry.sql_transactions and (!entry.sql_writes or !entry.durable_changes or entry.replica_source != null)) return error.InvalidConfig;
+            if (entry.sql_transactions and (if (entry.native_sql_writes) !entry.tenant_keys else (!entry.sql_writes or !entry.durable_changes or entry.replica_source != null))) return error.InvalidConfig;
             if (entry.sql_set_writes and !entry.sql_writes) return error.InvalidConfig;
             if (entry.native_sql_writes and (self.grants_table_id == null or entry.document_api or entry.shared_reference or entry.audience_scoped)) return error.InvalidConfig;
             if (entry.allow_global_conflicts and (!entry.native_sql_writes or entry.tenant_keys)) return error.InvalidConfig;

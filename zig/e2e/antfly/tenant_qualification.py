@@ -193,7 +193,10 @@ def verify(
         "min_offline_seconds",
         "max_peer_gap_seconds",
     }
-    require(set(policy) == required, "missing or unknown release requirements")
+    require(
+        set(policy) - {"inventory"} == required,
+        "missing or unknown release requirements",
+    )
     for key in required - {"deployment", "revision"}:
         number(
             policy[key],
@@ -239,6 +242,11 @@ def verify(
         local_processes=local_processes,
     )
     require(key != controller.key, "controller and measurement keys must be distinct")
+    if "inventory" in policy:
+        require(
+            not local_processes and policy["inventory"] == controller.inventory,
+            "deployment inventory differs from release policy",
+        )
     endpoints = report["endpoints"]
     count = len(endpoints)
     require(
@@ -282,6 +290,7 @@ def verify(
         "report_sha256": digest,
         ("process_pairs" if local_processes else "hosts"): len(targets),
         "passes": len(report["passes"]),
+        **({"zones": expected["zones"]} if "zones" in expected else {}),
     }
 
 

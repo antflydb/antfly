@@ -757,10 +757,10 @@ const GrantCampaign = struct {
             .angular = [_]u32{},
             .terms = [_]u32{},
         }, .{}));
-        const policy: live.Policy = .{ .catalog_table = liveCatalog, .source_table = liveInput, .catalog_table_id = (try fixture.waitServingSchema(ctx, liveCatalog, 0)).table_id, .source_table_id = (try fixture.waitServingSchema(ctx, liveInput, 0)).table_id, .promote = true, .fuzzy = false, .curated = true, .similarity_milli = 980, .namespace = liveNs };
+        const policy: live.Policy = .{ .catalog_table = liveCatalog, .source_table = liveInput, .catalog_table_id = (try fixture.waitServingSchema(ctx, liveCatalog, 0)).table_id, .source_table_id = (try fixture.waitServingSchema(ctx, liveInput, 0)).table_id, .promote = true, .fuzzy = false, .curated = true, .similarity_milli = 980, .score_program = "cosine 800 mul prefix 200 mul add", .namespace = liveNs };
         const root = try stagePage(ctx, a, try std.json.Stringify.valueAlloc(a, .{
             .authority = policy,
-            .version = 6,
+            .version = 7,
             .tenant_id = "alpha",
             .audience_id = "red",
             .collection = "handbook",

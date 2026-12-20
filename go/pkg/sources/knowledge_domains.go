@@ -41,10 +41,12 @@ const (
 // AuthorityID requires a matching node-local live ACL provider.
 // Curated enables explicit evidence redirects. SimilarityMilli enables
 // reader-local semantic resolution. NameWeightMilli blends in name similarity.
+// ScoreProgram replaces this blend with a bounded v7 postfix expression.
 type KnowledgeDomain struct {
 	Curated         bool   `json:"curated,omitempty"`
 	SimilarityMilli uint16 `json:"similarity_milli,omitempty"`
 	NameWeightMilli uint16 `json:"name_weight_milli,omitempty"`
+	ScoreProgram    string `json:"score_program,omitempty"`
 	ContributionACL bool   `json:"contribution_acl,omitempty"`
 	MaxEdits        uint8  `json:"max_edits,omitempty"`
 	AuthorityID     uint32 `json:"authority_id,omitempty"`
@@ -57,8 +59,46 @@ type KnowledgeDomain struct {
 	BindingDigest   string `json:"binding_digest"`
 }
 
+// validScoreProgram checks the v7 postfix wire format before publication.
+// Keep its limits in sync with tenant_resolution.ScoreProgram in the reader.
+func validScoreProgram(program string, threshold, weight uint16) bool {
+	if program == "" {
+		return true
+	}
+	if len(program) > 256 || threshold == 0 || weight != 0 {
+		return false
+	}
+	words := strings.Split(program, " ")
+	if len(words) > 64 {
+		return false
+	}
+	depth := 0
+	for _, word := range words {
+		arity := 0
+		switch word {
+		case "cosine", "prefix", "length", "support":
+		case "add", "sub", "mul", "min", "max", "ge":
+			arity = 2
+		case "choose":
+			arity = 3
+		default:
+			if word == "" || len(word) > 4 || len(word) > 1 && word[0] == '0' || len(word) == 4 && word != "1000" || strings.Trim(word, "0123456789") != "" {
+				return false
+			}
+		}
+		if depth < arity {
+			return false
+		}
+		depth += 1 - arity
+		if depth > 16 {
+			return false
+		}
+	}
+	return depth == 1
+}
+
 func (d KnowledgeDomain) identity() (string, error) {
-	if d.SimilarityMilli > 1000 || d.NameWeightMilli > 1000 || (d.NameWeightMilli != 0 && d.SimilarityMilli == 0) {
+	if !validScoreProgram(d.ScoreProgram, d.SimilarityMilli, d.NameWeightMilli) || d.SimilarityMilli > 1000 || d.NameWeightMilli > 1000 || (d.NameWeightMilli != 0 && d.SimilarityMilli == 0) {
 		return "", errors.New("invalid semantic matching policy")
 	}
 	if (d.Fuzzy || d.AuthorityID != 0 || d.Curated || d.SimilarityMilli != 0) && !d.ContributionACL || d.MaxEdits > 4 || (d.MaxEdits != 0 && !d.Fuzzy) {
@@ -83,6 +123,9 @@ func (d KnowledgeDomain) identity() (string, error) {
 			// primary or entity namespaces, even with an unchanged group.
 			if d.Curated || d.SimilarityMilli != 0 {
 				scope := fmt.Sprintf("v3/%d/%d/%t/%d/%d/", d.MaxEdits, d.AuthorityID, d.Curated, d.SimilarityMilli, d.NameWeightMilli)
+				if d.ScoreProgram != "" {
+					scope = fmt.Sprintf("v4/%x/%s", sha256.Sum256([]byte(d.ScoreProgram)), scope)
+				}
 				name, tag = scope+name, scope+tag
 			} else if d.MaxEdits != 0 || d.AuthorityID != 0 {
 				scope := fmt.Sprintf("v2/%d/%d/", d.MaxEdits, d.AuthorityID)

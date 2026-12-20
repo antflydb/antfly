@@ -1691,12 +1691,46 @@ pub const AntflyApiHandler = struct {
         return ctx.response.build();
     }
 
+    fn serveTenantTools(self: *AntflyApiHandler, ctx: *httpx.Context, identity: *?AuthenticatedIdentity) !httpx.Response {
+        const tools = @import("tenant_tools.zig");
+        try ctx.setHeader("cache-control", "no-store");
+        if (ctx.request.method != .POST) return jsonErrorResponse(ctx, 405, "POST required");
+        if (ctx.header("origin") != null or ctx.header(mcp.session_id_header) != null or
+            ctx.header("Idempotency-Key") != null or ctx.application_deadline_invalid or ctx.request.uri.query != null)
+            return jsonErrorResponse(ctx, 400, "invalid tenant tool request");
+        if (ctx.header(mcp.protocol_version_header)) |v| {
+            if (!std.mem.eql(u8, v, tools.version)) return jsonErrorResponse(ctx, 400, "unsupported MCP version");
+        }
+        const body = (try ctx.body()) orelse "";
+        if (body.len > 2 << 20) return jsonErrorResponse(ctx, 413, "tenant tool request too large");
+        var budget: SQLMemoryBudget = .{ .backing = std.heap.page_allocator, .limit = 128 << 20 };
+        var region = std.heap.ArenaAllocator.init(budget.allocator());
+        defer region.deinit();
+        const reply = tools.execute(region.allocator(), self.api_server, identity, tableReadContext(ctx, identity), tableMutationContext(ctx, identity), body) catch |err| {
+            if (budget.exhausted) return jsonErrorResponse(ctx, 413, "tenant tool request too large");
+            return switch (err) {
+                error.Forbidden => jsonErrorResponse(ctx, 403, "tenant tools unavailable"),
+                error.TenantOverloaded => jsonErrorResponse(ctx, 429, "tenant concurrency limit reached"),
+                else => jsonErrorResponse(ctx, 503, "tenant tools unavailable"),
+            };
+        };
+        const payload = reply orelse return ctx.status(202).text("");
+        try ctx.setHeader("content-type", "application/json");
+        _ = ctx.status(200);
+        _ = ctx.response.bodyOwned(ctx.allocator, try ctx.allocator.dupe(u8, payload));
+        return ctx.response.build();
+    }
+
     /// Both linked and direct routes pass this gate. The document handler
     /// terminates dispatch here, including every error and unsupported shape.
     fn tenantIngressRejection(self: *AntflyApiHandler, ctx: *httpx.Context) !?httpx.Response {
         const server = self.api_server;
-        if (server.tenantProfile() == null) return null;
         const path = ctx.request.uri.path;
+        const tools = std.mem.eql(u8, path, routes.mcp_v1_prefix ++ "tenant");
+        if (server.tenantProfile() == null) {
+            if (tools) return try jsonErrorResponse(ctx, 404, "tenant tools unavailable");
+            return null;
+        }
         if (std.mem.eql(u8, path, routes.healthz) or std.mem.eql(u8, path, routes.readyz)) return null;
         if (!server.cfg.auth_enabled or server.cfg.trusted_principal_secret == null or server.cfg.trusted_principal_secret.?.len < 32 or server.cfg.trusted_principal_issuer == null or server.cfg.trusted_principal_issuer.?.len == 0)
             return try jsonErrorResponse(ctx, 503, "tenant isolation requires authentication and owner signing");
@@ -1708,6 +1742,10 @@ pub const AntflyApiHandler = struct {
             .trusted_principal = ctx.header(http_server_mod.trusted_principal_header),
         }) catch return try unauthorizedResponse(ctx);
         defer if (identity) |*value| value.deinit(server.alloc);
+        if (tools) {
+            if (!server.tenantProfile().?.tenant_tools or ApiHttpServer.tenantOperator(identity.?)) return try jsonErrorResponse(ctx, 403, "tenant tools unavailable");
+            return try self.serveTenantTools(ctx, &identity);
+        }
         if (!ApiHttpServer.tenantOperator(identity.?)) {
             if (ctx.request.method == .GET or ctx.request.method == .POST) {
                 if (tenant_docs.route(http_server_mod.stripApiPrefix(path), ctx.request.method == .POST)) |request| {

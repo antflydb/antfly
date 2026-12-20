@@ -121,6 +121,24 @@ def test_offline_check_matches_rotating_load_driver(monkeypatch):
         verify_passes(passes, policy, len(ROOTS))
 
 
+def test_zone_quorum_checked_before_load():
+    zones = dict(zip("abcde", "abcde", strict=True))
+    for bad in (
+        {"a": "z"},
+        {**zones, "b": " A "},
+        {**zones, "e": "D"},
+        {**zones, "d": ""},
+    ):
+        with pytest.raises(ValueError, match="zone"):
+            runner.outage_plan(
+                ROOTS, {**INVENTORY, "zones": bad}, [], [], complete=True
+            )
+    placement, _ = runner.outage_plan(
+        ROOTS, {**INVENTORY, "zones": {**zones, "e": "C"}}, [], [], complete=True
+    )
+    assert placement["zones"] == 4
+
+
 def test_complete_outage_plan():
     _, plan = runner.outage_plan(ROOTS, INVENTORY, [], [], complete=True)
     assert [h for h, _, _ in plan] == list("abcde")
@@ -309,7 +327,15 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
     from tenant_qualification import verify
 
     public, placement, events, sign = controller
-    sign(placement, {**json.loads(placement.read_bytes()), "revision": "rev1"})
+    pinned_inventory = {**INVENTORY, "zones": dict(zip("abcde", "abcde", strict=True))}
+    sign(
+        placement,
+        {
+            **json.loads(placement.read_bytes()),
+            "revision": "rev1",
+            "inventory": pinned_inventory,
+        },
+    )
     key = Ed25519PrivateKey.generate()
     private = tmp_path / "measure.pem"
     private.write_bytes(
@@ -481,6 +507,9 @@ def test_deployment_gate(controller, tmp_path, monkeypatch, capsys):
         return verify(report, pinned, public, placement, events, {**policy, **limits})
 
     assert check()["hosts"] == 5
+    assert check(inventory=pinned_inventory)["zones"] == 5
+    with pytest.raises(ValueError, match="deployment inventory"):
+        check(inventory=INVENTORY)
     # The inventory has to cover the run. A release reviewer can verify
     # it later as long as the independent freshness requirement still holds.
     with monkeypatch.context() as later:

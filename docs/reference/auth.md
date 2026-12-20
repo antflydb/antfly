@@ -406,9 +406,8 @@ replication, advisory locks and sequences off this listener.
 Set `"pgwire_writes": true` alongside `"pgwire_reads": true` and the
 pinned `grants_table_id`. Enable `sql_set_writes` on the target document
 stream or `native_sql_writes` on the target permanent table. The client
-needs read and write permissions and an active grant. Use autocommit,
-including with prepared statements and `RETURNING`. Explicit blocks
-remain read-only. The server rejects writes with credential row filters.
+needs read and write permissions and an active grant. Autocommit supports
+prepared statements and `RETURNING`. Plain `BEGIN` remains read-only. The server rejects writes with credential row filters.
 Provision local accounts on each listener that authenticates the client.
 For example, a data listener and a separate metadata HTTP ingress can have
 independent user stores. A single shared live grant still governs the same
@@ -417,6 +416,68 @@ tenant and credential principal across those ingresses.
 ```sql
 UPDATE documents SET label = $1 WHERE _id = $2 RETURNING label;
 ```
+
+### Tenant pgwire transactions
+
+For a writable block, enable `pgwire_reads`, `pgwire_sessions`,
+`pgwire_writes` and `pgwire_transactions` in `tenant_isolation`. Set
+`sql_transactions` on the live grant and on each target. Each target
+needs `tenant_keys` and either `native_sql_writes` or managed document
+`sql_set_writes` with a durable change stream. Only READ COMMITTED is
+supported. Open the block explicitly on an autocommit connection.
+
+```sql
+BEGIN READ WRITE;
+UPDATE documents SET label = 'approved' WHERE _id = $1;
+SELECT label FROM documents WHERE _id = $1;
+COMMIT;
+```
+
+Send the statements separately and bind the scoped key in each command.
+Staged writes are visible on that connection. A replaced grant, changed
+policy or conflicting stream head blocks publication. Roll back an
+interrupted block. On SQLSTATE `40003`, reconcile the transaction ID
+before issuing any new write. See the [commit protocol](../design/tenant-isolation.md#explicit-tenant-write-transactions)
+for limits and recovery.
+
+### Tenant MCP tools
+
+Enable `tenant_tools` in the profile and on the caller's live grant,
+pin `grants_table_id` and enable the document API on the intended tables.
+Use POST on `/mcp/v1/tenant` on a data or standalone listener with the
+caller's credential, TLS and MCP protocol version `2025-06-18`. Each request is stateless.
+Initialize, send `notifications/initialized` and discover capabilities
+using `tools/list`. For example, a document query uses this call.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "tenant_query",
+    "arguments": {"table": "documents", "data": {"fields": ["label"]}}
+  }
+}
+```
+
+`tenant_lookup` takes `table` and the scoped `key`. `tenant_query` and
+`tenant_batch` take `table` and the corresponding HTTP request object
+under `data`. Batches need `tenant_tool_writes` on the grant, table write
+permission and `document_writes` on the table. Use a local credential for
+batch writes. The result's first text item contains JSON on success.
+Check HTTP status, JSON-RPC errors and `result.isError` before consuming
+it. Tool calls cannot select a tenant, execute SQL or open a session.
+Do not automatically retry a write after losing its response.
+
+For a serverless caller bind the [Worker](../../examples/cloudflare-serverless/tenant-tools.mjs)
+to the native service as `ANTFLY`. The Worker forwards only the individual
+caller's authorization and fixes the upstream path. A server-side agent
+can use `tenantAgentTools(request, env, "documents")` for lookup and query.
+Pass `{allowWrites: true}` as the fourth argument to expose batch as well.
+Construct these functions for each request and discard them afterward.
+Use a server-side client. Browser origins, redirects, session IDs and
+operator credentials are excluded from this endpoint.
 
 ### Gateway SQL writes
 
@@ -1561,7 +1622,9 @@ across all participating shards.
 Version 4 covers changes committed to Antfly. Version 5 adds a configurable
 edit radius and optional direct upstream checks. Version 6 also supports
 [reader-specific semantic resolution and curation](../design/source-knowledge.md#reader-specific-resolution).
-Both newer versions support the upstream check described below.
+Version 7 adds [custom matching scores](../design/source-knowledge.md#custom-matching-scores)
+over visible names, vectors and support counts. Versions 5 through 7
+support the upstream check described below.
 
 Optional fuzzy matching and alias promotion run after these checks.
 Only visible evidence can select a representative name, support a score
@@ -1748,8 +1811,8 @@ Shared index statistics and timing isolation remain unqualified.
 | Verified gateway | Ordinary read proofs require the configured issuer and secret, `aud=antfly:tenant`, `principal_kind=user`, positive integer `auth_revision`, `iat`, `exp`, a lifetime of at most 300 seconds and `metadata.tenant_id`. An optional `tenant` must agree. The proof expires with the token or earlier. The policy principal is `trusted:<issuer>:<subject>` with no local roles. A [gateway SQL write](#gateway-sql-writes) also requires a signed physical table ID and separate deployment and grant permissions. Strip untrusted principal and internal headers at ingress. |
 | Search and graph | Document policy publication rejects unsupported indexes, graph artifacts and external sources. Use exact SQL scoring, scoped document postings, per-request retrieval or verified collection indexes with bounded traversal. The opt-in document query uses authorized primary images. General persistent search and graph routes stay closed. |
 | Remote and forwarded requests | Participating owners need the signed proof and current generation. Forwarded document reads also require internal service authentication and a policy acknowledgement before consuming a successful response. The quota test transfers leadership and stops a data leader among three local voters. Local tests cover one rolling upgrade and fresh-cluster recovery. Qualify your upgrade path, remote fallbacks, recovery procedure and independent host failure on the intended deployment. Upgrade every participant before creating these policies. Older readers can reject the new proof, policy program or protected document catalog. |
-| pgwire | Opt-in SELECT, read-only transactions, buffered cursors and [autocommit DML](#tenant-pgwire-writes) with grant and policy rechecks. Use a protected listener. |
-| MCP, agents and serverless | No end-to-end tenant qualification. Keep these paths inaccessible to untrusted tenants until the applicable credential, query and mutation cases are tested. |
+| pgwire | Opt-in SELECT, buffered cursors, [autocommit DML](#tenant-pgwire-writes) and [explicit transactions](#tenant-pgwire-transactions) with grant and policy rechecks. Use a protected listener. |
+| MCP, agents and serverless | Use the stateless [tenant document tools](#tenant-mcp-tools) and the request-scoped Worker adapter. General MCP, agent memory and the standalone object-backed engine are outside this scope. |
 | Embedded and Lite | The host owns the files, configuration and signing material. Only trusted application code may access that boundary. |
 | Cursor and change delivery | Document pages, change polls and the private logical log recheck permission per request. General CDC and unrestricted retained cursors remain closed. |
 | Exports, backup and jobs | Opt in to tenant snapshots, incremental backups, staged restores, worker transforms and SQL, index, Wasm or replica jobs. Keep cluster backups, physical replication and executable selection operator-only. |
@@ -2133,6 +2196,10 @@ placement is marked `unverified`.
     "documents-1": ["host-d", "host-e", "host-f"],
     "grants-1": ["host-d", "host-e", "host-f"]
   },
+  "zones": {
+    "host-a": "west", "host-b": "central", "host-c": "east",
+    "host-d": "west", "host-e": "central", "host-f": "east"
+  },
   "data_probes": {
     "host-d": "https://store1.example.com/db/v1",
     "host-e": "https://store2.example.com/db/v1",
@@ -2140,6 +2207,14 @@ placement is marked `unverified`.
   }
 }
 ```
+
+The optional `zones` map needs one entry for each physical host, using
+lowercase host IDs. Supplying it checks that losing any one zone leaves
+a majority of ingress voters and of every data group. To require a
+particular topology, include the entire expected placement object under
+`inventory` in the independent release policy. The verifier rejects
+a different mapping, a missing group and local process evidence. This
+check evaluates placement and does not measure a zone-wide outage.
 
 For a monitored outage, supply at least three endpoints, the placement
 file and `--observe-outage https://node1.example.com/db/v1`. Set

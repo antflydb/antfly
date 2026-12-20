@@ -131,6 +131,89 @@ pub fn queryBits(vector: []const f64) u32 {
     return bits;
 }
 
+// Stack program over four dimensionless features. Compile a published
+// program once per request. No lookup, jump, allocation or host callbacks
+// can be requested by an instruction.
+pub const ScoreProgram = struct {
+    const Op = enum { cosine, prefix, length, support, literal, add, sub, mul, min, max, ge, choose };
+    const Instruction = struct { op: Op, value: u16 = 0 };
+    code: [64]Instruction = undefined,
+    len: usize = 0,
+
+    pub fn compile(source: S) !ScoreProgram {
+        if (source.len > 256) return error.Forbidden;
+        var result: ScoreProgram = .{};
+        if (source.len == 0) return result;
+        var stack: usize = 0;
+        var parts = std.mem.splitScalar(u8, source, ' ');
+        while (parts.next()) |part| {
+            if (part.len == 0 or result.len == result.code.len) return error.Forbidden;
+            var inst: Instruction = undefined;
+            if (std.ascii.isDigit(part[0])) {
+                if (part.len > 4 or (part.len > 1 and part[0] == '0')) return error.Forbidden;
+                for (part) |digit| if (!std.ascii.isDigit(digit)) return error.Forbidden;
+                inst = .{ .op = .literal, .value = std.fmt.parseInt(u16, part, 10) catch return error.Forbidden };
+                if (inst.value > 1000) return error.Forbidden;
+            } else {
+                const op = std.meta.stringToEnum(Op, part) orelse return error.Forbidden;
+                if (op == .literal) return error.Forbidden;
+                inst = .{ .op = op };
+            }
+            const arity: usize = switch (inst.op) {
+                .cosine, .prefix, .length, .support, .literal => 0,
+                .choose => 3,
+                else => 2,
+            };
+            if (stack < arity) return error.Forbidden;
+            stack = stack - arity + 1;
+            if (stack > 16) return error.Forbidden;
+            result.code[result.len] = inst;
+            result.len += 1;
+        }
+        if (stack != 1) return error.Forbidden;
+        return result;
+    }
+
+    fn ratio(x: usize, y: usize) f64 {
+        return @as(f64, @floatFromInt(@min(x, y))) / @as(f64, @floatFromInt(@max(x, y)));
+    }
+
+    fn run(self: *const ScoreProgram, cosine: f64, prefix: f64, length: f64, support: f64) f64 {
+        var values: [16]f64 = undefined;
+        var n: usize = 0;
+        for (self.code[0..self.len]) |inst| {
+            const value: f64 = switch (inst.op) {
+                .cosine => cosine,
+                .prefix => prefix,
+                .length => length,
+                .support => support,
+                .literal => @as(f64, @floatFromInt(inst.value)) / 1000,
+                .choose => blk: {
+                    n -= 3;
+                    break :blk if (values[n] > 0) values[n + 1] else values[n + 2];
+                },
+                else => blk: {
+                    n -= 2;
+                    const x = values[n];
+                    const y = values[n + 1];
+                    break :blk switch (inst.op) {
+                        .add => x + y,
+                        .sub => x - y,
+                        .mul => x * y,
+                        .min => @min(x, y),
+                        .max => @max(x, y),
+                        .ge => if (x >= y) @as(f64, 1) else 0,
+                        else => unreachable,
+                    };
+                },
+            };
+            values[n] = std.math.clamp(value, -1.0, 1.0);
+            n += 1;
+        }
+        return values[0] * 1000;
+    }
+};
+
 // Four 8-bit locality-sensitive hash bands per type. Keep the first
 // 32 elected names in each band, ordered by visible support then key.
 // Buckets and representatives exist only for the duration of this read.
@@ -141,6 +224,7 @@ const CandidateIndex = struct {
     bands: std.AutoHashMapUnmanaged(Band, Bucket) = .empty,
     nodes: std.ArrayList(Node) = .empty,
     remaining: usize = 256 * 1024 * 1024,
+    program: *const ScoreProgram,
 
     fn elect(self: *CandidateIndex, a: A, names: []const Name, i: usize, encoded: S, d: usize, minimum: u16, weight: u16) !usize {
         const key = names[i].key;
@@ -175,14 +259,15 @@ const CandidateIndex = struct {
                 if (stem(node.key) != p or !std.mem.eql(u8, key[0..p], node.key[0..p]) or std.mem.indexOfScalar(usize, seen[0..count], node.index) != null) continue;
                 seen[count] = node.index;
                 count += 1;
-                if (self.remaining < d) return error.SqlProgramLimitExceeded;
-                self.remaining -= d;
+                const cost = d + self.program.len;
+                if (self.remaining < cost) return error.SqlProgramLimitExceeded;
+                self.remaining -= cost;
                 var dot: f64 = 0;
                 for (values[0..d], node.codes) |x, y| dot += x * (@as(f64, @floatFromInt(y)) - 128);
                 const cosine = dot / @sqrt(norm * node.norm);
                 const prefix = std.mem.indexOfDiff(u8, key[p..], node.key[p..]) orelse key.len - p;
                 const lexical = @as(f64, @floatFromInt(prefix)) / @as(f64, @floatFromInt(@max(key.len, node.key.len) - p));
-                const score = @as(f64, @floatFromInt(1000 - weight)) * cosine + @as(f64, @floatFromInt(weight)) * lexical;
+                const score = if (self.program.len != 0) self.program.run(cosine, lexical, ScoreProgram.ratio(key.len - p, node.key.len - p), ScoreProgram.ratio(names[i].support, names[node.index].support)) else @as(f64, @floatFromInt(1000 - weight)) * cosine + @as(f64, @floatFromInt(weight)) * lexical;
                 if (score > high or (score == high and node.index < best)) {
                     best = node.index;
                     high = score;
@@ -212,6 +297,12 @@ pub const Resolution = struct {
     /// Resolve only the active slice, after both local and external ACLs.
     /// A directive names evidence on each side, never just an entity.
     pub fn refine(self: Resolution, scratch: A, rows: []const []const Json, links: []const S, dimensions: usize, minimum: u16, weight: u16, ctx: anytype) !void {
+        return self.refineWith(scratch, rows, links, dimensions, minimum, weight, "", ctx);
+    }
+
+    pub fn refineWith(self: Resolution, scratch: A, rows: []const []const Json, links: []const S, dimensions: usize, minimum: u16, weight: u16, source: S, ctx: anytype) !void {
+        const program = try ScoreProgram.compile(source);
+        if (program.len != 0 and (weight != 0 or minimum == 0)) return error.Forbidden;
         if (rows.len != links.len or minimum > 1000 or weight > 1000 or (minimum == 0 and weight != 0)) return error.Forbidden;
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
@@ -243,7 +334,7 @@ pub const Resolution = struct {
         }
         if (minimum != 0) {
             if (dimensions == 0 or dimensions > 1024) return error.Forbidden;
-            var index: CandidateIndex = .{};
+            var index: CandidateIndex = .{ .program = &program };
             for (self.names, 0..) |name, i| {
                 if (decisions[i] != null or name.canonical != i) continue;
                 try ctx.ensureActive();
@@ -526,9 +617,19 @@ test "curation needs both specific visible contributions and semantic candidates
     try t.expectEqualStrings("p/bob", denied.key("p/bob"));
     try t.expectEqualStrings("p/bob", denied.key("p/robert"));
     try t.expectEqualStrings("org/bob", denied.key("org/bob"));
+    const custom = try resolveWithin(a, t.allocator, rows, 0, Ctx{});
+    try custom.refineWith(t.allocator, rows, &.{ "", "", "", "", "" }, 2, 950, 0, "cosine 990 ge support 0 choose", Ctx{});
+    try t.expectEqualStrings("p/bob", custom.key("p/robert"));
     const weighted = try resolveWithin(a, t.allocator, rows, 0, Ctx{});
     try weighted.refine(t.allocator, rows, &.{ "", "", "", "", "" }, 2, 990, 250, Ctx{});
     try t.expectEqualStrings("p/robert", weighted.key("p/robert"));
     try t.expectError(error.Forbidden, weighted.refine(t.allocator, rows, &.{ "b", "a", "", "", "" }, 2, 0, 0, Ctx{}));
     try t.expectError(error.Forbidden, weighted.refine(t.allocator, rows, &.{ "e", "", "", "", "" }, 2, 0, 0, Ctx{}));
+}
+
+test "score program rejects invalid instructions and charges bounded stack" {
+    const t = std.testing;
+    const score = try ScoreProgram.compile("cosine 800 mul prefix 200 mul add");
+    try t.expectEqual(@as(f64, 900), score.run(1, 0.5, 0, 0));
+    for ([_]S{ " ", "add", "literal", "cosine prefix", "1001", "01", "support 0 choose", "1  2 add", "cosine io", "1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 add add add add add add add add add add add add add add add add", "1 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add 1 add", "11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111" }) |invalid| try t.expectError(error.Forbidden, ScoreProgram.compile(invalid));
 }

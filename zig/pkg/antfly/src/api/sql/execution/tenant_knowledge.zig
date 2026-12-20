@@ -37,6 +37,7 @@ pub const Policy = struct {
     fuzzy: bool,
     max_edits: u8 = 0,
     curated: bool = false,
+    score_program: S = "",
     similarity_milli: u16 = 0,
     name_weight_milli: u16 = 0,
     authority_id: u32 = 0,

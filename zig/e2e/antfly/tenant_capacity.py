@@ -22,6 +22,7 @@ import json
 import math
 import os
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -287,7 +288,7 @@ def validate_root(endpoint, *, local_processes=False):
 
 def placement_report(endpoints, inventory):
     """Validate an operator's physical host inventory before generating load."""
-    if not isinstance(inventory, dict) or set(inventory) - {"data_probes"} != {
+    if not isinstance(inventory, dict) or set(inventory) - {"data_probes", "zones"} != {
         "ingress",
         "replicas",
     }:
@@ -327,12 +328,29 @@ def placement_report(endpoints, inventory):
         names = {validate_root(url) for url in [*endpoints, *probes.values()]}
         if len(names) != len(endpoints) + len(probes):
             raise ValueError("expected distinct hostnames for all data probes")
-    return {
+    placement = {
         "source": "operator_inventory",
         "ingress_hosts": len(ingress_hosts),
         "data_hosts": len(replica_hosts),
         "replica_groups": len(groups),
     }
+    if "zones" in inventory:
+        # The operator supplies stable physical host and zone IDs. Recompute
+        # the effect of losing each zone for every independent voting group.
+        zones = inventory["zones"]
+        if not isinstance(zones, dict) or set(zones) != ingress_hosts | replica_hosts:
+            raise ValueError("zone placement must cover exactly the declared hosts")
+        if any(
+            not isinstance(zone, str) or not zone.strip() for zone in zones.values()
+        ):
+            raise ValueError("missing zone ID")
+        normalized = {h: z.strip().casefold() for h, z in zones.items()}
+        for group, nodes in [("ingress", list(ingress.values())), *groups.items()]:
+            counts = Counter(normalized[node.strip().casefold()] for node in nodes)
+            if len(nodes) - max(counts.values()) <= len(nodes) // 2:
+                raise ValueError(f"zone loss would remove quorum in {group}")
+        placement["zones"] = len(set(normalized.values()))
+    return placement
 
 
 def check_host_quorum(inventory, host):

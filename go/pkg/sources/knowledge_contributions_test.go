@@ -194,6 +194,19 @@ func TestTenantAuthorityPin(t *testing.T) {
 	d := pins[0]
 	initial, err := d.RecordNamespace()
 	require.NoError(t, err)
+	scored := d
+	scored.SimilarityMilli = 900
+	scored.ScoreProgram = "cosine 800 mul prefix 200 mul add"
+	first, err := scored.RecordNamespace()
+	require.NoError(t, err)
+	require.NotEqual(t, initial, first)
+	scored.ScoreProgram = "cosine"
+	second, err := scored.RecordNamespace()
+	require.NoError(t, err)
+	require.NotEqual(t, first, second)
+	scored.ScoreProgram = "cosine add"
+	_, err = scored.RecordNamespace()
+	require.Error(t, err)
 	for _, kind := range []string{"authority", "distance", "curated", "semantic", "weight", "threshold", "missing", "excess", "mixed"} {
 		changed := d
 		switch kind {

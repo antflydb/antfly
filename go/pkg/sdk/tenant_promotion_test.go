@@ -36,6 +36,7 @@ const liveNamespace = "knowledge/v1/facts/" + liveDomain + "/"
 const liveKey = "source://job/" + liveSource + "/records/k1/" + liveDomain + "/" + liveDomain
 
 type projectionFixture struct {
+	scoreProgram       string
 	curated            bool
 	authorityID        uint32
 	maxEdits           uint8
@@ -49,6 +50,10 @@ type projectionFixture struct {
 
 func (p *projectionFixture) TenantAuthority(context.Context, string, string, string) ([]byte, error) {
 	a := tenantAuthority{Policy: tenantLivePolicy{AuthorityID: p.authorityID, MaxEdits: p.maxEdits, SourceTable: liveTable, CatalogTable: liveCatalog, SourceTableID: p.inputID, CatalogTableID: p.catalogID, Namespace: liveNamespace, Promote: true, Fuzzy: true}, Owners: map[string]tenantLiveOwner{}}
+	if p.scoreProgram != "" {
+		a.Policy.ScoreProgram = p.scoreProgram
+		a.Policy.SimilarityMilli = 1000
+	}
 	if p.curated {
 		a.Policy.Curated = true
 		a.Policy.Fuzzy = false
@@ -124,6 +129,17 @@ func TestTenantAuthorityRejectsCrossedBindings(t *testing.T) {
 		t.Fatal("accepted invalid weight")
 	}
 	authority.Policy.NameWeightMilli = 0
+	authority.Policy.ScoreProgram = "cosine 500 ge prefix length max support choose"
+	if err := authority.validate(rows); err != nil || authority.Policy.version() != 7 {
+		t.Fatal("invalid v7 publication", err)
+	}
+	for _, bad := range []string{"cosine  add", "prefix support", "cosine add", "00", "-1", "1001", "other", strings.Repeat("0 ", 17) + strings.Repeat("min ", 15) + "min", "0" + strings.Repeat(" 0 add", 32)} {
+		authority.Policy.ScoreProgram = bad
+		if authority.validate(rows) == nil {
+			t.Fatal("accepted invalid program", bad)
+		}
+	}
+	authority.Policy.ScoreProgram = ""
 	for _, mutation := range []string{"missing", "record", "domain", "mention", "expiry", "edge", "namespace"} {
 		target := original
 		switch mutation {

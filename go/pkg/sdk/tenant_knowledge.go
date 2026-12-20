@@ -32,6 +32,7 @@ type tenantLivePolicy struct {
 	Curated         bool   `json:"curated,omitempty"`
 	SimilarityMilli uint16 `json:"similarity_milli,omitempty"`
 	NameWeightMilli uint16 `json:"name_weight_milli,omitempty"`
+	ScoreProgram    string `json:"score_program,omitempty"`
 	AuthorityID     uint32 `json:"authority_id,omitempty"`
 	MaxEdits        uint8  `json:"max_edits,omitempty"`
 	SourceTable     string `json:"source_table"`
@@ -64,7 +65,48 @@ var (
 	liveSourcePattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
+// validScoreProgram checks the v7 postfix wire format before publication.
+// Keep its limits in sync with tenant_resolution.ScoreProgram in the reader.
+func validScoreProgram(program string, threshold, weight uint16) bool {
+	if program == "" {
+		return true
+	}
+	if len(program) > 256 || threshold == 0 || weight != 0 {
+		return false
+	}
+	words := strings.Split(program, " ")
+	if len(words) > 64 {
+		return false
+	}
+	depth := 0
+	for _, word := range words {
+		arity := 0
+		switch word {
+		case "cosine", "prefix", "length", "support":
+		case "add", "sub", "mul", "min", "max", "ge":
+			arity = 2
+		case "choose":
+			arity = 3
+		default:
+			if word == "" || len(word) > 4 || len(word) > 1 && word[0] == '0' || len(word) == 4 && word != "1000" || strings.Trim(word, "0123456789") != "" {
+				return false
+			}
+		}
+		if depth < arity {
+			return false
+		}
+		depth += 1 - arity
+		if depth > 16 {
+			return false
+		}
+	}
+	return depth == 1
+}
+
 func (p tenantLivePolicy) version() int {
+	if p.ScoreProgram != "" {
+		return 7
+	}
 	if p.Curated || p.SimilarityMilli != 0 {
 		return 6
 	}
@@ -75,7 +117,7 @@ func (p tenantLivePolicy) version() int {
 }
 
 func (p tenantLivePolicy) validMatching() bool {
-	return p.MaxEdits <= 4 && (p.MaxEdits == 0 || p.Fuzzy) && p.SimilarityMilli <= 1000 && p.NameWeightMilli <= 1000 &&
+	return validScoreProgram(p.ScoreProgram, p.SimilarityMilli, p.NameWeightMilli) && p.MaxEdits <= 4 && (p.MaxEdits == 0 || p.Fuzzy) && p.SimilarityMilli <= 1000 && p.NameWeightMilli <= 1000 &&
 		(p.NameWeightMilli == 0 || p.SimilarityMilli != 0)
 }
 
