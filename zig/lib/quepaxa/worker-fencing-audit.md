@@ -86,6 +86,12 @@ Raft expiry captures the catalog assignment under the runtime lock before scanni
 
 The [shared HTTP regression](../../e2e/antfly/test_changefeed_cluster.py) submits a quota report against a healthy feed with the correct revision, epoch and consumer identity. Both engines accepted this request on `cc8dd214be`. A fresh observation establishes that pressure existed at the grant read. The data read and catalog proposal are separate operations, so pressure can change again between them.
 
+## Follow-up on relational pages
+
+The [scheduler](../../pkg/antfly/src/api/http_server.zig) passes its original shard assignment to activation and retirement page commits, including failure records and smaller retries. Before BEGIN, the [coordinator](../../pkg/antfly/src/api/distributed_txn.zig) requires a participant for the scheduled table and group carrying the right command and range key. A row predicate alone cannot satisfy that check. The [data server](../../pkg/antfly/src/data/runtime.zig) routes that participant’s PREPARE through the existing local Raft or QuePaxa owned writer. A successor may resolve a transaction already prepared.
+
+The shard token does not authorize a separate catalog change. Witness cleanup, job failure and final definition replacement still rely on the catalog’s conditional transition. Test those transitions against replaced jobs and changed definitions separately. Temporary relations retain their native owner path.
+
 ## Regression evidence and remaining release checks
 
 The following are existing scenarios located in source. Their names identify the scope of the assertions. They are not results of a test run.

@@ -3176,6 +3176,14 @@ fn executeMultiTableCommitOnce(
                 participant.route_fence.?.table_id == scope.table_id) break participant;
         } else return error.TopologyChanged;
         switch (scope.requirement) {
+            .activation => {
+                const page = root.relational_activation orelse return error.TopologyChanged;
+                if (!std.mem.eql(u8, page.routing_key, scope.key)) return error.TopologyChanged;
+            },
+            .retirement => {
+                const page = root.relational_retirement orelse return error.TopologyChanged;
+                if (!std.mem.eql(u8, page.routing_key, scope.key)) return error.TopologyChanged;
+            },
             .delete => for (root.deletes.items) |key| {
                 if (std.mem.eql(u8, key, scope.key)) break;
             } else return error.TopologyChanged,
@@ -9146,6 +9154,16 @@ fn consumerTests() type {
                 try std.testing.expectEqual(begins, owned_worker.begins.items.len);
 
                 compact.checks = 0;
+                // A control predicate or row write on the same shard cannot
+                // stand in for the captured maintenance page.
+                inline for (.{ .activation, .retirement }) |kind| {
+                    scope.requirement = kind;
+                    compact.checks = 0;
+                    try std.testing.expectError(error.TopologyChanged, executeMultiTableCommitWithOptions(std.testing.allocator, compact_source, worker, @splat(39), 10, 11, &expiry, .write, null, .{}));
+                    try std.testing.expectEqual(begins, owned_worker.begins.items.len);
+                }
+                compact.checks = 0;
+                scope.requirement = .compare;
                 owner_writer.compare = true;
                 const fenced = [_]TableCommitRequest{
                     .{ .table_name = "docs", .predicates = &.{.{ .key = "doc:a", .expected_version = 1 }} },

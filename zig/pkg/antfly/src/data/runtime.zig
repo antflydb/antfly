@@ -19167,7 +19167,7 @@ pub const DataServer = struct {
             .ptr = self,
             .vtable = &.{
                 .replicated_work = captureReplicatedWork,
-                .commit_control_update = commitOwnedControlUpdate,
+                .commit_owned_transaction = commitOwnedTransaction,
                 .publish_generation_gc = publishOwnedGenerationGc,
                 .is_local_leader = struct {
                     fn isLocalLeader(ptr: *anyopaque, group_id: u64) bool {
@@ -19203,7 +19203,7 @@ pub const DataServer = struct {
         return if (token) |owned| .{ .owned = owned } else .fallback;
     }
 
-    fn commitOwnedControlUpdate(
+    fn commitOwnedTransaction(
         ptr: *anyopaque,
         a: std.mem.Allocator,
         owner: @import("../api/group_work_ownership.zig").OwnedTransaction,
@@ -19223,8 +19223,15 @@ pub const DataServer = struct {
         return self.write_source.commitWithOwnedPrepare(a, tables, sync_level, &.{
             .group = owner.group_id,
             .table_id = owner.table_id,
-            .key = "control",
-            .requirement = .compare,
+            .key = switch (owner.root) {
+                .control => "control",
+                .activation, .retirement => |key| key,
+            },
+            .requirement = switch (owner.root) {
+                .control => .compare,
+                .activation => .activation,
+                .retirement => .retirement,
+            },
             .writer = sender.writer(),
             .context = context,
         });

@@ -7197,7 +7197,7 @@ pub const ApiHttpServer = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try self.checkAt(platform_time.monotonicNs());
             const source = self.server.cfg.relational_maintenance_leadership orelse return error.NotLeader;
-            const publish = source.vtable.commit_control_update orelse return error.NotLeader;
+            const publish = source.vtable.commit_owned_transaction orelse return error.NotLeader;
             return publish(source.ptr, a, self.authority orelse return error.NotLeader, tables, sync_level, context);
         }
         fn beginProcessing(self: *@This(), now: u64) u64 {
@@ -7346,6 +7346,27 @@ pub const ApiHttpServer = struct {
         }
     };
 
+    // The worker borrows this adapter for one synchronous page, including
+    // progress, failure and reduced-size retries. Never reacquire its token.
+    const RelationalPageWriter = struct {
+        source: @import("group_work_ownership.zig").Source,
+        owner: @import("group_work_ownership.zig").OwnedTransaction,
+
+        fn writer(self: *@This()) table_writes.TableWriteSource {
+            return .{ .ptr = self, .vtable = &.{ .batch = rejectBatch, .commit_batch_with_cancellation = commit } };
+        }
+
+        fn rejectBatch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) !?void {
+            return error.ShardWorkChanged;
+        }
+
+        fn commit(ptr: *anyopaque, a: std.mem.Allocator, tables: []const distributed_txn.TableCommitRequest, sync_level: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?distributed_txn.CommitOutcome {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const publish = self.source.vtable.commit_owned_transaction orelse return error.ShardWorkChanged;
+            return publish(self.source.ptr, a, self.owner, tables, sync_level, .{ .cancellation = cancellation });
+        }
+    };
+
     fn advanceRelationalActivationOnce(self: *ApiHttpServer) !void {
         const reader = self.table_reads orelse return;
         const writer = self.table_writes orelse return;
@@ -7358,8 +7379,8 @@ pub const ApiHttpServer = struct {
         const owner = snapshot.ranges[next];
         // All data nodes see the full catalog. Only its current scheduling
         // owner should spend RPC/transaction capacity on this restartable page.
-        // Recheck on every pass: an election transfers scheduling immediately,
-        // while the existing progress CAS rejects any old in-flight attempt.
+        // Replicated pages also bind the original assignment at PREPARE.
+        // Progress comparisons alone cannot detect a handoff and return.
         const table = for (snapshot.tables) |candidate| {
             if (candidate.table_id == owner.table_id) break candidate;
         } else return;
@@ -7404,6 +7425,19 @@ pub const ApiHttpServer = struct {
                 .invalid => error.ConstraintActivationNotReady,
             };
         };
+        var owned_page: RelationalPageWriter = undefined;
+        const page_writer = if (authority) |token| owned: {
+            owned_page = .{
+                .source = scheduler orelse return error.ShardWorkChanged,
+                .owner = .{
+                    .token = token,
+                    .table_id = table.table_id,
+                    .group_id = owner.group_id,
+                    .root = if (table.relational_retirement_json.len != 0) .{ .retirement = owner.start_key } else .{ .activation = owner.start_key },
+                },
+            };
+            break :owned owned_page.writer();
+        } else writer;
         if (try @import("relational_witness_ddl.zig").cleanup(self.alloc, snapshot.tables, table)) |replacement| {
             defer metadata_table_manager.freeTable(self.alloc, replacement);
             // An unpublished initial child is deliberately absent from
@@ -7437,7 +7471,7 @@ pub const ApiHttpServer = struct {
                 try self.source.replaceTableDefinition(table, finalized.table);
                 return;
             }
-            if (try @import("relational_retirement_worker.zig").runPage(self.alloc, reader, writer, snapshot.tables, table, owner.start_key)) |result| {
+            if (try @import("relational_retirement_worker.zig").runPage(self.alloc, reader, page_writer, snapshot.tables, table, owner.start_key)) |result| {
                 var replacement = result;
                 defer replacement.deinit();
                 try self.source.replaceTableDefinition(table, replacement.table);
@@ -7451,7 +7485,7 @@ pub const ApiHttpServer = struct {
         const mode = try std.json.parseFromSlice(struct { storage_mode: ?@FieldType(schema_mod.ParsedTableSchema, "storage_mode") = null }, self.alloc, table.schema_json, .{ .ignore_unknown_fields = true });
         defer mode.deinit();
         if ((mode.value.storage_mode orelse .document) != .relational) return;
-        _ = try @import("relational_activation_worker.zig").runPage(self.alloc, reader, writer, snapshot.tables, snapshot.ranges, snapshot.ranges[next]);
+        _ = try @import("relational_activation_worker.zig").runPage(self.alloc, reader, page_writer, snapshot.tables, snapshot.ranges, snapshot.ranges[next]);
         // This read only proposes a GC page. Owner apply rechecks namespace,
         // progress and scanned values before deleting anything. A stale empty
         // response simply leaves discovery to the next scheduled pass.

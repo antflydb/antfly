@@ -45,6 +45,11 @@ pub const OwnedTransaction = struct {
     table_id: u64,
     group_id: u64,
     token: WorkToken,
+    root: union(enum) {
+        control,
+        activation: []const u8,
+        retirement: []const u8,
+    } = .control,
 };
 
 pub const Source = struct {
@@ -57,7 +62,7 @@ pub const Source = struct {
         /// metadata proposal path checks this authority under its runtime lock.
         capture_metadata: ?*const fn (*anyopaque, u64, RequestContext) anyerror!@import("antfly_local_sources").api_operation.GroupWorkToken = null,
         native_local: ?*const fn (*anyopaque, std.mem.Allocator, NativeSelection, RequestContext) anyerror!bool = null,
-        commit_control_update: ?*const fn (*anyopaque, std.mem.Allocator, OwnedTransaction, []const transaction.TableCommitRequest, SyncLevel, RequestContext) anyerror!?transaction.CommitOutcome = null,
+        commit_owned_transaction: ?*const fn (*anyopaque, std.mem.Allocator, OwnedTransaction, []const transaction.TableCommitRequest, SyncLevel, RequestContext) anyerror!?transaction.CommitOutcome = null,
         /// Capture before reading a page or transaction control row. The
         /// publishing callback must validate this same token at admission.
         replicated_work: ?*const fn (*anyopaque, u64, RequestContext) anyerror!ReplicatedWork = null,
