@@ -996,8 +996,39 @@ A second 512 MiB run set `ANTFLY_LITE_RESTORE_LOW_MEMORY=1` and
 the same checks. Across the four encrypted imports, peak RSS was about
 49 MiB after generation preparation and 433–436 MiB after primary
 staging, before index activation. Median peak RSS for the full imports
-was 440 MiB for AES and 438 MiB for XChaCha. Primary staging remains
-the main memory cost for this fixture.
+was 440 MiB for AES and 438 MiB for XChaCha. Primary staging accounted for
+most of the memory on that build.
+
+Lite now uses physical page writes for isolated, synchronous restore
+batches of at least one MiB in an unpublished generation. This avoids
+buffering the same pages in the redo overlay and immediately folding
+them into the file. Page encryption, durability, and publication checks
+still apply. Ordinary writes and smaller batches keep their usual path.
+
+The same benchmark on stripped ReleaseFast library `1226cbf47ac7` added
+a 1 GiB case. All 24 recoveries passed row comparison and a separate
+Lite integrity check after reopening without the archive. These medians
+include two runs per method at each size. The table omits the buffered
+export control because its restore uses the same AFB reader.
+
+| Payload MiB | Method | Export RSS MiB | Restore MiB/s | Restore RSS MiB | Destination MiB |
+|---:|---|---:|---:|---:|---:|
+| 128 | AFB streaming | 111.8 | 261.9 | 133.7 | 139.2 |
+| 128 | AFE AES-256-GCM | 111.7 | 112.2 | 136.0 | 141.0 |
+| 128 | AFE XChaCha20-Poly1305 | 112.5 | 86.7 | 136.6 | 141.0 |
+| 512 | AFB streaming | 111.3 | 231.4 | 181.9 | 556.2 |
+| 512 | AFE AES-256-GCM | 112.2 | 98.8 | 184.5 | 562.5 |
+| 512 | AFE XChaCha20-Poly1305 | 112.2 | 89.2 | 176.8 | 562.6 |
+| 1024 | AFB streaming | 112.1 | 319.6 | 252.3 | 1126.9 |
+| 1024 | AFE AES-256-GCM | 112.2 | 106.3 | 255.5 | 1135.7 |
+| 1024 | AFE XChaCha20-Poly1305 | 112.0 | 94.8 | 246.5 | 1135.7 |
+
+At 512 MiB, median AES restore peak RSS fell from 465 to 185 MiB and
+XChaCha from 465 to 177 MiB. The larger file is a tradeoff. The
+encrypted destinations occupied about 563 MiB, compared with about
+541 MiB at the close of staging in the earlier profiled run. Restore
+RSS still grows with the file. The trials were local, with a warm OS
+cache possible and no secondary indexes.
 
 The Go and Python import and restore bindings borrow the input for the
 synchronous call. In a local
