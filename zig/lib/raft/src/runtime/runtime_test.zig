@@ -729,6 +729,49 @@ fn drainGroup(host: *runtime.MultiRaft, group_id: core.types.GroupId) !usize {
     return passes;
 }
 
+test "multi raft slow async persistence lets a different group certify a read" {
+    const alloc = std.testing.allocator;
+    var slow = core.MemoryStorage.init(alloc);
+    defer slow.deinit();
+    var healthy = core.MemoryStorage.init(alloc);
+    defer healthy.deinit();
+    var storage = StorageRecorder{ .alloc = alloc, .async_begin = true };
+    defer storage.deinit();
+    var apply = ApplyRecorder{ .alloc = alloc };
+    var host = runtime.MultiRaft.init(alloc, .{ .max_pending_persistence_tasks = 1 }, .{
+        .group_storage = storage.iface(),
+        .state_machine = apply.iface(),
+    });
+    defer host.deinit();
+    for ([_]*core.MemoryStorage{ &slow, &healthy }, 1..) |store, id| {
+        try storage.registerStore(id, store);
+        try addSingleNodeGroup(&host, id, store, true);
+        try host.campaignGroup(id);
+        _ = try drainGroup(&host, id);
+    }
+
+    const before = apply.applied_entries;
+    const reads = apply.applied_read_states;
+    storage.release_persistence = false;
+    try host.propose(1, "pending");
+    _ = try host.processReady(1);
+    try std.testing.expect(host.pending_persistence.contains(1));
+
+    // Saturate the persistence queue. No durable change is needed for
+    // the established second leader to answer its own ReadIndex.
+    try host.readIndex(2, "independent-read");
+    _ = try drainGroup(&host, 2);
+    try std.testing.expectEqual(reads + 1, apply.applied_read_states);
+    try std.testing.expectEqual(before, apply.applied_entries);
+    try std.testing.expect(host.pending_persistence.contains(1));
+    try std.testing.expectEqual(@as(u64, 1), try slow.storage().lastIndex());
+
+    storage.release_persistence = true;
+    _ = try drainGroup(&host, 1);
+    try std.testing.expectEqual(before + 1, apply.applied_entries);
+    try std.testing.expectEqual(@as(usize, 0), host.pending_persistence.count());
+}
+
 test "multi raft slow async persistence keeps heartbeats live without releasing durability acknowledgements" {
     var store = core.MemoryStorage.init(std.testing.allocator);
     defer store.deinit();
