@@ -1216,6 +1216,20 @@ const DataDescriptorFactory = struct {
     }
 };
 
+// Collect the most expensive entry inline. The driver reports it only
+// after releasing data_raft_mutex, with no row keys or transaction ids.
+const ApplyTiming = struct {
+    group: u64 = 0,
+    bytes: usize = 0,
+    total: u64 = 0,
+    projection: u64 = 0,
+    statement: u64 = 0,
+    committed_participant: bool = false,
+};
+
+threadlocal var slowest_apply: ApplyTiming = .{};
+threadlocal var timing_commit: bool = false;
+
 pub const RaftTableApplyStateMachine = struct {
     const RetryApplyCheckpoint = struct {
         native_snapshot_installed: u64 = 0,
@@ -2228,6 +2242,7 @@ pub const RaftTableApplyStateMachine = struct {
             return;
         }
         if (decoded.rows) |rows| self.write_source.publishStorageOwnerDataChange(target.table, rows.req);
+        if (DataServer.trace_statement_rounds) timing_commit = decoded.committed_participant;
         if (decoded.committed_participant) self.write_source.publishStorageOwnerDataChange(target.table, .{});
     }
 
@@ -2971,7 +2986,24 @@ pub const RaftTableApplyStateMachine = struct {
                     continue;
                 }
             }
+            const trace = DataServer.trace_statement_rounds;
+            const started = if (trace) platform_time.monotonicNs() else 0;
+            if (trace) timing_commit = false;
+            var projected: u64 = started;
+            var statement_ns: u64 = 0;
+            defer if (trace) {
+                const elapsed = platform_time.monotonicNs() -| started;
+                if (elapsed > slowest_apply.total) slowest_apply = .{
+                    .group = group_id,
+                    .bytes = entry.data.len,
+                    .total = elapsed,
+                    .projection = projected -| started,
+                    .statement = statement_ns,
+                    .committed_participant = timing_commit,
+                };
+            };
             if (own_projection) try self.projectOrdinaryEntry(group_id, entry);
+            if (trace) projected = platform_time.monotonicNs();
             if (entry.entry_type == .normal and @import("schema_control_log.zig").looksLikeEnvelope(entry.data)) {
                 const schema_protocol = @import("../common/data_raft_protocol.zig");
                 // Preparation/dispatch alone is not all-member activation.
@@ -2998,6 +3030,9 @@ pub const RaftTableApplyStateMachine = struct {
                 continue;
             }
             if (entry.entry_type == .normal and (@import("statement_entry.zig").looksLikeEntry(entry.data) or @import("statement_route.zig").changesRoute(entry.data))) {
+                defer if (trace) {
+                    statement_ns = platform_time.monotonicNs() -| projected;
+                };
                 self.applyStatementEntry(group_id, entry) catch |err| switch (@as(anyerror, err)) {
                     error.ArtifactCatalogDrift, error.HistoryFull, error.RowPolicyReadersActive, error.OnlineSourcePinPending => return error.RaftApplyWriterUnavailable,
                     error.SplitSourceProjectionNotReady,
@@ -13372,6 +13407,7 @@ pub const DataServer = struct {
         const queued = if (trace_statement_rounds) platform_time.monotonicNs() else 0;
         lockAtomic(&self.data_raft_mutex);
         const acquired = if (trace_statement_rounds) platform_time.monotonicNs() else 0;
+        if (trace_statement_rounds) slowest_apply = .{};
         const result = if (progress_only) raft.runRaftProgressOnly() else raft.runRound();
         if (!trace_statement_rounds) {
             self.data_raft_mutex.unlock();
@@ -13386,6 +13422,10 @@ pub const DataServer = struct {
         if (slow) {
             if (round) |r| {
                 const ready = r.slowest_ready_group;
+                const entry = slowest_apply;
+                if (entry.total >= 100 * ms) std.log.warn("slow data apply group={d} bytes={d} total_ms={d} projection_ms={d} statement_ms={d} participant_commit={}", .{
+                    entry.group, entry.bytes, entry.total / ms, entry.projection / ms, entry.statement / ms, entry.committed_participant,
+                });
                 std.log.warn("slow data raft turn progress={} wait_ms={d} hold_ms={d} round_ms={d} steps={d} drain_ms={d} apply_ms={d} slow_group={d} group_ms={d} persist_ms={d} inline_apply_ms={d} batch_flush_ms={d} scan_ms={d} transport_ms={d} inbound_ms={d}", .{
                     progress_only,                            waited / ms,                            held / ms,                          r.elapsed_ns / ms,                 r.processed_ready_steps,
                     r.drain_ready_elapsed_ns / ms,            r.apply_flush_elapsed_ns / ms,          ready.group_id,                     ready.elapsed_ns / ms,             ready.persist_ready_elapsed_ns / ms,
