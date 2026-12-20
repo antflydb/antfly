@@ -731,6 +731,10 @@ From `zig/`, run `zig build raft-mounted-batch-writer-test quepaxa-shard-http-te
 
 ## Work ownership
 
+The [background publication audit](worker-fencing-audit.md) traces worker
+claims to their destinations. It distinguishes rejection of a former owner
+from safe retries of a durable intent and lists unresolved handoff tests.
+
 Both engines deliver ordered commands to Antfly's existing state machine. The data and metadata namespaces each expose `ApplyStore` and `ApplyStoreConfig`, with the previous Raft-prefixed spellings available to callers. Reads can use Antfly's `ReadSafetyBarrier` contract.
 
 Research and retrieval jobs capture a `GroupWorkAuthority` token when claiming an attempt. Every result chunk and the final job row carry that original token to the publication destination. The token binds the consensus engine, group ID, metadata incarnation, node and assignment. Raft compares the term and identity under its proposal lock. QuePaxa compares the committed owner and identity at the prefix on which it conditions the next slot. Restoring a rolled-back history requires provisioning a fresh incarnation before workers resume. [Worker claims and publication](../../pkg/antfly/src/api/research_jobs.zig)
