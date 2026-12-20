@@ -10462,8 +10462,16 @@ pub const DB = struct {
         // storage is busy. No receipt or frontier is written on contention.
         if (!self.core.tryLockApplyExclusive()) return error.RaftApplyWriterUnavailable;
         defer self.core.unlockApply();
+        // Correlate the probe, writer admission, WAL and flush phases
+        // without logging a document key or changing receipt identity.
+        const trace = types.write_stall_trace;
+        const previous = trace.enter(if (trace.enabled()) trace.nextId() else null);
+        defer _ = trace.enter(previous);
+        trace.sourcePhase("timeline_close_probe");
+        defer trace.sourcePhase("timeline_close_end");
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
         const markers = (try metadata.prepareAt(self.core.store, identity, .{ .close = .{ .owner = owner, .through = through } }, self.statementBinding())) orelse return;
+        trace.sourcePhase("timeline_close_write");
         try self.core.store.putBatch(markers, &.{});
     }
 
