@@ -250,6 +250,40 @@ REQUEST_DISPATCH_UNAVAILABLE = (
 )
 
 
+def definite_write_rejection(status, body):
+    """Only retry a mutation when the public API excludes a later commit."""
+    if status == 429 and body == b"write capacity exhausted":
+        return "admission"
+    if status not in (429, 503):
+        return None
+    if status == 503 and body == REQUEST_DISPATCH_UNAVAILABLE:
+        return "dispatch"
+    try:
+        problem = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(problem, dict) or problem.get("retryable") is not True:
+        return None
+    if problem.get("transaction_id") is not None:
+        return None
+    code = problem.get("code")
+    if status == 429:
+        if problem.get("status") is None and code in (
+            "table_backpressured",
+            "dense_repair_backpressure",
+        ):
+            return "admission"
+        return None
+    if problem.get("status") is None and code in (
+        "transaction_precommit_read_unavailable",
+        "constraint_activation_pending",
+    ):
+        return "precommit"
+    if code == "transaction_precommit_aborted" and problem.get("status") == "aborted":
+        return "precommit"
+    return None
+
+
 def check_counter_history(histories):
     """Find a linearization of alternating increments and strong reads.
 
@@ -977,12 +1011,7 @@ def measure_public_voter_crash(
                         if len(acknowledgements) >= crash_after:
                             ready_to_crash.set()
                     return True, retries
-                # These responses prove the request did not reach durable application.
-                if (status, body) in (
-                    (429, b"write capacity exhausted"),
-                    (503, REQUEST_DISPATCH_UNAVAILABLE),
-                    (503, b"write unavailable"),
-                ):
+                if definite_write_rejection(status, body) is not None:
                     retries += 1
                 else:
                     with lock:
@@ -1140,20 +1169,14 @@ def measure_public_mixed_rows(
             status, body, headers = json_response(
                 batch_url, "POST", {"sync_level": "write", **payload}, timeout=remaining
             )
-            # This response comes from the write admission gate before dispatch.
             # Retrying an ambiguous error could increment the document twice.
-            if status == 429 and body == b"write capacity exhausted":
-                assert headers.get("Retry-After") == "1", (status, body, headers)
-                retries["admission"] += 1
-                time.sleep(min(1, max(0, deadline - time.monotonic())))
-                continue
-            if status == 503 and body == REQUEST_DISPATCH_UNAVAILABLE:
-                retries["dispatch"] += 1
-                time.sleep(min(0.01, max(0, deadline - time.monotonic())))
-                continue
-            if status == 503 and body == b"write unavailable":
-                retries["precommit"] += 1
-                time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+            reason = definite_write_rejection(status, body)
+            if reason is not None:
+                delay = 0.01 if reason == "dispatch" else 1
+                if reason != "dispatch":
+                    assert headers.get("Retry-After") == "1", (status, body, headers)
+                retries[reason] += 1
+                time.sleep(min(delay, max(0, deadline - time.monotonic())))
                 continue
             assert status == 201, (status, body)
             result = json.loads(body)
@@ -4695,17 +4718,20 @@ def check_register_history(operations):
     assert len(set(writes)) == len(writes), "a write value was reused"
     for op in operations:
         assert op["kind"] in ("read", "write"), op
-        assert op.get("outcome") in (None, "unknown"), op
-        assert op.get("outcome") != "unknown" or op["kind"] == "write", op
+        assert op.get("outcome") in (None, "unknown", "rejected"), op
+        assert op.get("outcome") is None or op["kind"] == "write", op
         assert op["start"] <= op["end"] and op["version"] in writes, op
 
     # Complete an unknown write if a read observed it. Unobserved pending
     # writes can be discarded: removing them leaves every read unchanged.
     observed = {op["version"] for op in operations if op["kind"] == "read"}
+    for op in operations:
+        if op.get("outcome") == "rejected":
+            assert op["version"] not in observed, ("read of rejected write", op)
     operations = [
         op
         for op in operations
-        if op.get("outcome") != "unknown" or op["version"] in observed
+        if op.get("outcome") is None or op["version"] in observed
     ]
     predecessors = {op["version"]: set() for op in operations if op["kind"] == "write"}
 
@@ -5352,7 +5378,7 @@ def assert_initial_placement(
 
         lost_replies = {}
         lost_reply_recovered_value = None
-        isolated_write_not_dispatched = False
+        isolated_rejection = None
 
         def drop_reply(pool, voter, version, release, *, marker=False):
             payload = write_payload(version)
@@ -5402,10 +5428,7 @@ def assert_initial_placement(
                     )
                     dropped.append(task)
                     assert status in (409, 503, 504), (status, body[:300])
-                    isolated_write_not_dispatched = status == 503 and body in (
-                        REQUEST_DISPATCH_UNAVAILABLE,
-                        b"write unavailable",
-                    )
+                    isolated_rejection = definite_write_rejection(status, body)
                 blocked_read_statuses = list(
                     pool.map(lambda voter: observe(voter, unavailable=True), ids)
                 )
@@ -5425,7 +5448,11 @@ def assert_initial_placement(
                         version=version,
                         start=start,
                         end=end,
-                        outcome="unknown",
+                        outcome=(
+                            "rejected"
+                            if version == 27 and isolated_rejection
+                            else "unknown"
+                        ),
                     )
                 )
         consensus_link_cut.cut.clear()
@@ -5440,7 +5467,7 @@ def assert_initial_placement(
             )
             recovered = [observe(voter) for voter in survivors]
             lost_reply_recovered_value = recovered[0]
-            possible_values = (26,) if isolated_write_not_dispatched else (26, 27)
+            possible_values = (26,) if isolated_rejection else (26, 27)
             assert lost_reply_recovered_value in possible_values, recovered
             assert all(
                 version == lost_reply_recovered_value for version in recovered
@@ -5476,7 +5503,7 @@ def assert_initial_placement(
         writes = [
             op
             for op in operations
-            if op["kind"] == "write" and op.get("outcome") != "unknown"
+            if op["kind"] == "write" and op.get("outcome") is None
         ]
         reads = [op for op in operations if op["kind"] == "read"]
         overlapping_reads = sum(
@@ -5502,7 +5529,8 @@ def assert_initial_placement(
                     "dropped_upstream_statuses": lost_replies,
                     "lost_reply_recovered_value": lost_reply_recovered_value,
                     "lost_reply_marker_value": 26 if lost_replies else None,
-                    "isolated_write_not_dispatched": isolated_write_not_dispatched,
+                    "isolated_write_not_dispatched": isolated_rejection == "dispatch",
+                    "isolated_write_rejection": isolated_rejection,
                     "before_cold_restart": before_restart,
                     "final_version": final_version,
                     "reads": len(reads),

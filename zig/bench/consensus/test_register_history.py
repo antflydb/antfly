@@ -1,9 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the real-time constraints used by the hosted register fixture."""
 
+import json
 import unittest
 
-from hosted_catalog_recovery import check_register_history
+from hosted_catalog_recovery import (
+    REQUEST_DISPATCH_UNAVAILABLE,
+    check_register_history,
+    definite_write_rejection,
+)
 
 
 def write(version, start, end):
@@ -43,6 +48,60 @@ class RegisterHistoryTest(unittest.TestCase):
     def test_read_cannot_return_a_value_no_writer_submitted(self):
         with self.assertRaises(AssertionError):
             check_register_history([write(1, 0, 1), read(2, 2, 3)])
+
+    def test_no_retry_on_ambiguous_write_errors(self):
+        for body in (
+            b"write unavailable",
+            b"write outcome unknown",
+            b'{"retryable":true,"code":"constraint_activation_pending","transaction_id":"invalid"}',
+            b'{"retryable":true,"code":"transaction_precommit_read_unavailable","status":"committed"}',
+            b'{"retryable":true,"code":"transaction_precommit_aborted"}',
+            b'{"retryable":true,"code":"transaction_outcome_unknown"}',
+            b"null",
+        ):
+            self.assertIsNone(definite_write_rejection(503, body))
+        self.assertIsNone(definite_write_rejection(504, REQUEST_DISPATCH_UNAVAILABLE))
+
+    def test_storage_admission_rejections_are_status_scoped(self):
+        for code in ("table_backpressured", "dense_repair_backpressure"):
+            problem = {"code": code, "retryable": True}
+            body = json.dumps(problem).encode()
+            self.assertEqual(definite_write_rejection(429, body), "admission")
+            self.assertIsNone(definite_write_rejection(503, body))
+            problem["status"] = "committed_pending"
+            self.assertIsNone(
+                definite_write_rejection(429, json.dumps(problem).encode())
+            )
+
+    def test_explicit_nonadmission_and_abort_allow_retry(self):
+        self.assertEqual(
+            definite_write_rejection(429, b"write capacity exhausted"), "admission"
+        )
+        self.assertEqual(
+            definite_write_rejection(503, REQUEST_DISPATCH_UNAVAILABLE), "dispatch"
+        )
+        for code in (
+            "constraint_activation_pending",
+            "transaction_precommit_read_unavailable",
+            "transaction_precommit_aborted",
+        ):
+            data = {"code": code, "retryable": True}
+            if code == "transaction_precommit_aborted":
+                data["status"] = "aborted"
+            self.assertEqual(
+                definite_write_rejection(503, json.dumps(data).encode()), "precommit"
+            )
+
+    def test_rejected_write_cannot_appear_even_after_another_commit(self):
+        history = [
+            write(1, 0, 1),
+            {**write(2, 2, 3), "outcome": "rejected"},
+            write(3, 4, 5),
+            read(3, 6, 7),
+        ]
+        self.assertEqual(check_register_history(history), [1, 3])
+        with self.assertRaisesRegex(AssertionError, "read of rejected write"):
+            check_register_history(history + [read(2, 8, 9)])
 
     def test_lost_reply_does_not_end_the_write(self):
         history = [

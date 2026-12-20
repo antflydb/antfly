@@ -285,6 +285,10 @@ reads and read deadline responses within eight seconds. It honors `Retry-After`
 for writes rejected by the public admission gate within a 35-second write budget.
 It also retries HTTP/1 `REQUEST_DISPATCH_UNAVAILABLE` within the same budget. This
 response identifies transport rejection before the application handler ran.
+The harness can also retry explicit precommit read or constraint activation
+rejections and confirmed transaction aborts. A generic HTTP 503, transaction
+ID, or conflicting commit status leaves the outcome uncertain. The client
+never resubmits a counter increment in that case.
 For concurrent catalog creates, the harness verifies one warm-up receipt before
 timing and checks it again after the cold restart. It retries SQL execution
 capacity rejections when the server explicitly reports that the one-shot statement
