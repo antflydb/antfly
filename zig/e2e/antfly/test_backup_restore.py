@@ -7259,19 +7259,28 @@ def test_quepaxa_native_archive_multi_roster_retirement(
         assert [item["row_count"] for item in expected] == [11, middle_rows, 11]
         _seed_cluster_docs_when_writable(cluster, session, table, documents)
         _verify_voter_ranges(cluster, topology, documents, source)
-        backup = _check_response(
-            session.post(
-                f"{cluster.backup_url(timeout_s=30)}/backup",
-                json={
-                    "backup_id": "multi",
-                    "connection": BACKUP_CONNECTION,
-                    "location": _file_location(repository),
-                    "format": "native",
-                    "table_names": [table],
-                },
-                timeout=60,
+        try:
+            backup = _check_response(
+                session.post(
+                    f"{cluster.backup_url(timeout_s=30)}/backup",
+                    json={
+                        "backup_id": "multi",
+                        "connection": BACKUP_CONNECTION,
+                        "location": _file_location(repository),
+                        "format": "native",
+                        "table_names": [table],
+                    },
+                    timeout=60,
+                )
             )
-        )
+        except AssertionError as exc:
+            # The public error is intentionally generic. Preserve the internal
+            # phase and error class before teardown removes the encrypted disk.
+            for log in (*cluster.metadata_log_paths, *cluster.data_log_paths):
+                for line in log.read_text(errors="replace").splitlines():
+                    if "backup failed phase=" in line:
+                        exc.add_note(f"{log.name}: {line[:200]}")
+            raise
         assert backup["status"] == "completed", backup
     ring = Path(cluster.process_env["ANTFLY_QUEPAXA_PRIMARY_KEYRING"])
     retiring = json.loads(ring.read_text())["active"]

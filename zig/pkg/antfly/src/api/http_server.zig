@@ -28282,7 +28282,9 @@ pub const ApiHttpServer = struct {
             // Routing gaps also occur during global validation and cutover,
             // after the rewrite driver has handed off. Their durable owner
             // progress is still resumable within this same attempt.
-            error.GroupLeaderUnavailable => error.RestoreStagingWait,
+            // An explicit validation wait can poll the pinned plan again.
+            // Unknown write outcomes still fall through to reconciliation.
+            error.GroupLeaderUnavailable, error.RestoreValidationPending => error.RestoreStagingWait,
             // A lost metadata prefix race is known to have no effect. Re-read
             // progress in the same attempt without another job-state write.
             error.MetadataMutationNotApplied => error.RestoreStagingWait,
@@ -34757,6 +34759,9 @@ test "busy staged restore owner retains its pinned attempt" {
     try std.testing.expectEqual(restore_staging_wait_ns, restoreRetryDelayNs(routed_wait, 42, 8));
     try std.testing.expectEqual(error.RestoreStagingWait, ApiHttpServer.stagedRestoreError(error.MetadataMutationNotApplied));
     try std.testing.expectEqual(error.NotLeader, ApiHttpServer.stagedRestoreError(error.MetadataMutationOutcomeUnknown));
+    const validation_wait = ApiHttpServer.stagedRestoreError(error.RestoreValidationPending);
+    try std.testing.expectEqual(error.RestoreStagingWait, validation_wait);
+    try std.testing.expectEqual(restore_staging_wait_ns, restoreRetryDelayNs(validation_wait, 42, 8));
     // Ambiguous owner writes retain the receipt-reconciliation retry path.
     try std.testing.expectEqual(error.RestoreValidationPending, ApiHttpServer.stagedRestoreError(error.RaftBatchWriteOutcomeUnknown));
     try std.testing.expectEqual(
