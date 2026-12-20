@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | At 0cf4cf8fe6 all 1,903 reads in the completed 600-rotation run were exact. Tagged four- and 16-shard checks passed. | Repeat on the final candidate, including failover and provider revocation. |
-| No avoidable search failures | One complete run at 0cf4cf8fe6 had zero errors. The previous run hit local address exhaustion. Split acknowledgment verification failed once in the combined suite. | Explain both intermittent failures, repeat the suite and investigate the release-branch timeout. |
-| Bounded readers with writer progress | At 0cf4cf8fe6 ten commits overlapped a scan, all 624 decisions retired and combined RSS peaked at 1,958,544 KiB. Earlier 958e54407f exceeded 3 GiB. | Repeat under cancellation and replacement and verify long-run page, compaction and disk bounds. |
+| No mixed revisions | At 9c883d1d73 all 2,627 reads in the 600-rotation run had exact buckets. The combined 30-case suite passed. | Repeat under sustained replacement and verify provider revocation. |
+| No avoidable search failures | No public errors in run 820. Four previously failing split cases passed in isolation and in the combined suite. | Resolve internal seed deadline overrun and repeat under pressure. |
+| Bounded readers with writer progress | Up to ten commits during a scan, all 624 decisions retired, peak combined RSS 1,936,304 KiB. | Attribute long Raft hold and measure cancellation, page, file and compaction bounds through replacement. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -52,6 +52,43 @@ and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
 
+- **Candidate 9c883d1d73.** The stripped serial server build with
+  statement timeline migration and terminal tracing passed 30/30 cases
+  (819), including joins, split, lost replies, participant loss, restore
+  and rerank capacity. Run 820 seeded 120,000 rows across 16 shards and
+  completed 600 rotations with four concurrent readers in 657.354 s of
+  measured workload. All 2,627 reads were exact (2,525 materialized,
+  95 forced scans and seven natural fallbacks). No public request failed.
+  Read p99 was 7.499 s overall and 1.760 s materialized, forced scan max
+  10.356 s, batch p99 2.419 s. Up to ten commits overlapped a scan.
+  All 624 decisions retired with none pending. Combined RSS peaked at
+  1,936,304 KiB and finished at 1,616,720 KiB. During seed, commit apply
+  at index 221 took 9.651 s during a 9.652 s Raft turn with no
+  measured persistence delay. The apply wait timed out before commit
+  completed. This remains a tail latency failure despite successful
+  recovery. The trace does not establish its underlying storage cause.
+- **Post-split admission at 03f74de355 and 9c883d1d73.** At 606c9fc340
+  four of 30 cases failed the first post-split query. A rejected positive
+  route could be reused on every attempt. Retry against authoritative
+  routing and let a receiver confirm a newer fence against the same
+  authority, without changing the submitted fence. The lost successor
+  reply case still failed twice. Trace 815 located the remaining mismatch
+  in the physical range digest at requireRankedRanges. Check all readers
+  during bounded admission, release the cohort and joined snapshot on
+  mismatch, and reacquire before evaluation. Missing proofs and wrong
+  group IDs remain terminal. All four split cases passed together on
+  the next build, along with 11 focused availability tests.
+- **Runtime qualification at 606c9fc340.** The serial stripped data
+  runtime and distributed query availability targets passed 326 tests.
+  Startup failed 15/20 times when the test inspected speculative opens
+  after recovery. Check zero speculative owners before recovery, then
+  count the first lookup relative to status refresh and require fresh
+  two-document promotion. The revised test passed 20/20. The storage
+  route test also checks owned decoding against the linked wire record.
+  The split gate ignores prior transactions' acknowledgments and still
+  rejects replayed or replacement BEGINs. Query callbacks classify local
+  address failures before crossing the runtime boundary. Longer private
+  connection reuse remains an experiment pending sustained verification.
 - **Repeat at 0cf4cf8fe6.** Trace the coordinator in the distributed
   server after successful return from the linked storage owner. Keep
   the trace out of production admission and deduplicate events by ID.
