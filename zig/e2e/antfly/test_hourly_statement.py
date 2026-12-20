@@ -326,6 +326,7 @@ def print_admission_failure(logs):
         r"(?: phase=\w+ group=\d+ last_busy_group=\d+ busy_by_phase=[{0-9, }]+"
         r"(?:failed_by_phase=[{0-9, }]+installing=\d+)?"
         r"(?: capture_failures=[{0-9, }]+alignment_repins=\d+)?"
+        r"(?: fence_misses=\d+ unavailable=\d+)?"
         r"(?: *waiting_group=\d+ lower=\d+ upper=\d+ lag=\d+)?)?",
         logs,
     )

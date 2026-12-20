@@ -82,8 +82,16 @@ pub const Read = struct {
         background: ?*const fn (*anyopaque, Allocator, ?[]const u8) anyerror![]u8 = null,
         authorize_graph_keys: ?*const fn (*anyopaque, Allocator, []const []const u8) anyerror![]bool = null,
         bind_scope: ?*const fn (*anyopaque, types.SearchRequest) anyerror!void = null,
+        /// The retained reader owns a certifiable completed prefix. Call
+        /// only after releasing the capture fence, within admission's budget.
+        validate_admission: ?*const fn (*anyopaque, u64) anyerror!void = null,
     };
     const Abi = callbacks.Boundary(VTable);
+
+    pub fn validateAdmission(self: Read, deadline: u64) !void {
+        const check = self.vtable.validate_admission orelse return error.SqlStatementSnapshotRequired;
+        return Abi.call("validate_admission", self.boundary_dispatch, check, .{ self.ptr, deadline });
+    }
 
     pub fn authorizeGraphKeys(self: Read, a: Allocator, keys: []const []const u8) ![]bool {
         const check = self.vtable.authorize_graph_keys orelse return error.UnsupportedQueryRequest;

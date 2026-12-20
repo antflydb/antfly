@@ -3851,7 +3851,7 @@ pub const ProvisionedTableReadSource = struct {
         var installing_attempts: usize = 0;
         errdefer {
             if (platform_time.monotonicNs() >= deadline)
-                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} failed_by_phase={any} installing={d} capture_failures={any} alignment_repins={d} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, failed_phases, installing_attempts, turn.capture_failures, turn.alignment_repins, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
+                std.log.warn("statement admission expired err={s} local={} shards={d} attempts={d} busy_captures={d} window_retries={d} projection_retries={d} elapsed_ms={d} queued_polls={d} shared={} offers={d} phase={s} group={d} last_busy_group={d} busy_by_phase={any} failed_by_phase={any} installing={d} capture_failures={any} alignment_repins={d} fence_misses={d} unavailable={d} waiting_group={d} lower={d} upper={d} lag={d}", .{ @errorName(last_retry orelse error.Timeout), local, prepared.group_ids.len, attempts, busy_captures, turn.window_retries, projection_retries, (platform_time.monotonicNs() -| start) / std.time.ns_per_ms, queued_polls, turn.queue != null, turn.offers, @tagName(turn.phase), turn.group, turn.last_busy_group, turn.conflicts, failed_phases, installing_attempts, turn.capture_failures, turn.alignment_repins, turn.fence_misses, turn.prefix_misses, turn.waiting_group, turn.waiting_lower, turn.waiting_upper, turn.waiting_lag });
         }
         defer turn.leave();
         var jitter = std.Random.DefaultPrng.init(start ^ @intFromPtr(prepared));
@@ -11965,6 +11965,14 @@ const RoutedRankedPin = struct {
             .local => |read| read.retainedPlacement(),
             .remote => |*read| read.retainedPlacement(),
         };
+    }
+
+    pub fn supportsRetainedAdmission(self: *const @This()) bool {
+        return self.graph == null and self.owner == .local and self.owner.local.vtable.validate_admission != null;
+    }
+
+    pub fn validateRetainedAdmission(self: *@This(), deadline: u64) !void {
+        try self.owner.local.validateAdmission(deadline);
     }
 
     fn validateCurrent(self: *@This()) !void {

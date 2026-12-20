@@ -396,6 +396,8 @@ pub const CaptureQueue = struct {
         // from failures while obtaining any one immutable reader.
         capture_failures: [@typeInfo(Phase).@"enum".field_names.len]usize = @splat(0),
         alignment_repins: usize = 0,
+        fence_misses: usize = 0,
+        prefix_misses: usize = 0,
         last_busy_group: u64 = 0,
 
         pub fn enter(self: *Turn, phase: Phase, group: u64) void {
@@ -1032,13 +1034,17 @@ fn acquireChecked(comptime Pin: type, alloc: std.mem.Allocator, participants: []
                 try opts.check();
                 if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
                 const acquired = part.capture(part.ctx, alloc) catch |err| switch (err) {
-                    error.ReadUnavailable => if (recapture) null else return err,
+                    error.ReadUnavailable => if (recapture) blk: {
+                        if (opts.capture_turn) |turn| turn.prefix_misses +|= 1;
+                        break :blk null;
+                    } else return err,
                     else => return err,
                 };
                 if (acquired) |fence| {
                     batch.append(fence);
                     continue;
                 }
+                if (opts.capture_turn) |turn| turn.fence_misses +|= 1;
                 if (!recapture or retries == 8) return error.Backpressured;
                 batch.release();
                 try opts.check();
@@ -1333,13 +1339,30 @@ fn repin(comptime Pin: type, alloc: std.mem.Allocator, part: Participant(Pin), o
     errdefer if (pinned) |*entry| entry.value.deinit();
     if (opts.capture_turn) |turn| turn.enter(.fence, part.group_id);
     const fence = (try part.capture(part.ctx, alloc)) orelse return error.Backpressured;
-    defer fence.release_fn(fence.ptr);
+    var held = true;
+    defer if (held) fence.release_fn(fence.ptr);
     try opts.check();
     if (opts.capture_turn) |turn| turn.enter(.pin, part.group_id);
     pinned = try part.pin(part.ctx, alloc, fence);
     pinned.?.remote = fence.remote;
     try pinned.?.proof.check(opts, part.group_id);
     if (opts.capture_turn) |turn| turn.enter(.validate, part.group_id);
+    // A bound logical interval needs proof of its immutable completed
+    // prefix, not equality with the current commit tip. Do not wait for
+    // quorum while holding a mutation fence. Physical cuts, companions
+    // and owners lacking retained proof still require frozen validation.
+    if (comptime @hasDecl(Pin, "supportsRetainedAdmission")) {
+        if (opts.required_lineage != null and opts.companion == null and opts.deadline_ns != null and
+            part.recapturable and !fence.remote and pinned.?.proof.visibility_window != null and
+            pinned.?.value.supportsRetainedAdmission())
+        {
+            fence.release_fn(fence.ptr);
+            held = false;
+            try pinned.?.value.validateRetainedAdmission(opts.deadline_ns.?);
+            try opts.check();
+            return pinned.?;
+        }
+    }
     try fence.validate_fn(fence.ptr);
     try opts.check();
     return pinned.?;
@@ -1362,6 +1385,7 @@ const Fixture = struct {
     displaced: usize = 0,
     busy_pin: bool = false,
     miss_one_fence: bool = false,
+    retained_check: bool = false,
     signal: std.atomic.Value(bool) = .init(false),
     alignment: enum { none, recover, overtake, replace, cancel, lost } = .none,
     fault: enum { none, busy, stale, split, lost, cancel, ahead, fail_pin } = .none,
@@ -1370,6 +1394,17 @@ const Fixture = struct {
     const Pin = struct {
         state: *Fixture,
         revision: u64,
+
+        pub fn supportsRetainedAdmission(self: *const @This()) bool {
+            return self.state.retained_check;
+        }
+        pub fn validateRetainedAdmission(self: *@This(), deadline: u64) !void {
+            try std.testing.expectEqual(std.math.maxInt(u64), deadline);
+            try std.testing.expectEqual(0, self.state.held);
+            try std.testing.expectEqual(self.state.validated + 1, self.state.pinned);
+            self.state.validated += 1;
+            if (self.state.fault == .lost and self.state.validated == 2) return error.NotLeader;
+        }
 
         pub fn retainedPlacement(self: *@This()) !?Placement {
             try std.testing.expectEqual(0, self.state.held);
@@ -1614,6 +1649,34 @@ test "retained read client search cohort keeps a hot pin while an idle range clo
             try std.testing.expectEqual(0, state.pinned);
             try std.testing.expectEqual(0, state.held);
         }
+    }
+}
+
+test "retained read client search cohort certifies a bound prefix outside the fence and unwinds lost leadership" {
+    const T = visibility_clock.Time;
+    for ([_]bool{ false, true }) |lost| {
+        var state = Fixture{ .independent = true, .retained_check = true, .fault = if (lost) .lost else .none, .windows = .{
+            visibility_clock.Window.init(@splat(1), @splat(10), .{ .since = T.tick(2), .upper = T.tick(8) }, 5, 6),
+            visibility_clock.Window.init(@splat(1), @splat(4), .{ .since = T.tick(5), .upper = T.tick(10) }, 40, 41),
+        } };
+        var left = Fixture.Owner{ .state = &state, .id = 10 };
+        var right = Fixture.Owner{ .state = &state, .id = 4 };
+        var parts = [_]Participant(Fixture.Pin){ left.participant("", "m"), right.participant("m", null) };
+        for (&parts) |*part| part.recapturable = true;
+        var opts = Fixture.options;
+        opts.required_lineage = @splat(1);
+        opts.deadline_ns = std.math.maxInt(u64);
+        const result = acquire(Fixture.Pin, std.testing.allocator, &parts, opts);
+        if (lost) {
+            try std.testing.expectError(error.NotLeader, result);
+        } else {
+            var cohort = try result;
+            defer cohort.deinit();
+            try std.testing.expectEqual(@backingInt(T.tick(8)) - 1, @backingInt(cohort.read_time.?));
+        }
+        try std.testing.expectEqual(2, state.validated);
+        try std.testing.expectEqual(0, state.pinned);
+        try std.testing.expectEqual(0, state.held);
     }
 }
 

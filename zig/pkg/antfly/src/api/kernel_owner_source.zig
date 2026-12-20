@@ -12192,7 +12192,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             route.admission_deadline_io = null;
             const retained = try alloc.create(RoutedRankedRead);
             retained.* = .{ .alloc = alloc, .source = self.source, .owner = owner, .native = native, .route = route, .group = self.group, .table = name, .cancellation = input.request.cancellation, .deadline_ns = input.request.execution_deadline_ns, .authority = authority };
-            return native.wrapLocal(retained, &.{ .authorize_graph_keys = RoutedRankedRead.authorize, .bind_scope = RoutedRankedRead.bind, .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
+            return native.wrapLocal(retained, &.{ .authorize_graph_keys = RoutedRankedRead.authorize, .bind_scope = RoutedRankedRead.bind, .retained_placement = RoutedRankedRead.retainedPlacement, .align_reserved = RoutedRankedRead.advance, .validate = RoutedRankedRead.validate, .validate_admission = RoutedRankedRead.validateAdmission, .field = RoutedRankedRead.field, .stats = RoutedRankedRead.stats, .search = RoutedRankedRead.search, .temporal = RoutedRankedRead.temporal, .background = RoutedRankedRead.background, .release = RoutedRankedRead.close });
         }
 
         fn snapshotAuthority(self: *@This()) !RoutedStatementSnapshot.Authority {
@@ -12349,6 +12349,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             const advanced = try self.native.alignReserved();
             try validate(raw);
             return if (advanced) self.native.identity_generation else null;
+        }
+        fn validateAdmission(raw: *anyopaque, deadline: u64) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.authority != .certified) return error.SqlStatementSnapshotRequired;
+            try RoutedStatementSnapshot.checkAuthority(self, .{ .execution_deadline_ns = deadline, .cancellation = self.cancellation });
+            try self.native.validate();
         }
         fn validate(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
