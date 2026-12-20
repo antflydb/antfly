@@ -6,6 +6,8 @@ and [PR #2191](https://github.com/antflydb/antfly/pull/2191). See the
 and [source knowledge](source-knowledge.md#contribution-access-on-shared-entities)
 for the requirements on shared evidence.
 
+See the [gateway contract](tenant-gateway.md) for issuer and rollout responsibilities.
+
 ## Security contract
 
 An application selects one tenant through a verified credential. Antfly owns

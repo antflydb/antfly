@@ -3307,3 +3307,47 @@ def test_tenant_cluster_capacity(tenant_cluster):
         assert sum(run["per_endpoint"]) == run["reads"]
         assert len(run["per_endpoint_p99_ms"]) == len(endpoints)
     c.assert_processes_alive()
+
+
+def test_tenant_gateway_sdk(tenant_cluster):
+    """Exercise the Go issuer, operator grant CAS and Zig verifier together."""
+    c = tenant_cluster
+    bases = _install_document_cluster(c, 2, documents=True)
+    leader = c.metadata_stable_leader_id(timeout_s=30)
+    assert leader
+    headers = {
+        **_headers("t0", "tenant_docs"),
+        "X-Antfly-SQL-Probe": "12",
+        "X-Antfly-SQL-Fence": "capability-probe-v12",
+    }
+    url = bases[leader - 1] + "/sql"
+    probe = requests.post(url, headers=headers, timeout=10)
+    assert probe.status_code == 204, probe.text[:160]
+    assert probe.headers["X-Antfly-SQL-Capability"] == "12"
+    assert probe.headers["X-Antfly-SQL-Completion"]
+    for extra, body in [
+        ({"X-Antfly-SQL-Settlement": "12"}, None),
+        (_headers("ungranted", "tenant_docs"), None),
+        ({}, b'{"statement":"SELECT 1"}'),
+    ]:
+        rejected = requests.post(
+            url, headers={**headers, **extra}, data=body, timeout=10
+        )
+        assert rejected.status_code == 403
+    subprocess.run(
+        [
+            "go",
+            "test",
+            ".",
+            "-run",
+            "^TestTenantGatewayNative$",
+            "-count=1",
+            "-args",
+            "tenant-gateway",
+            bases[leader - 1],
+        ],
+        cwd=Path(__file__).resolve().parents[3] / "go/pkg/sdk",
+        env={**os.environ, "GOWORK": "off", "GOEXPERIMENT": "simd"},
+        check=True,
+        timeout=180,
+    )
