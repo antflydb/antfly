@@ -13,9 +13,9 @@ Keep the existing statement transaction as the single owner of readers.
 
 | Required property | Latest main evidence | Still required |
 |---|---|---|
-| No mixed revisions | At experimental e1461ce010 all 1,517 returned histograms were exact. Earlier combined coverage included tagged reads, pinned joins, Lake replacement and failover. | Repeat on the final candidate and verify provider revocation separately. |
-| No avoidable search failures | At e1461ce010 three reads failed at rotation 543. Earlier 958e54407f returned all 1,568 reads. | Identify the admission failure, rerun the full suite and investigate the release-branch timeout. |
-| Bounded readers with writer progress | At e1461ce010 ten commits overlapped a scan, all 624 decisions retired and combined RSS peaked at 2,193,360 KiB. Earlier 958e54407f exceeded 3 GiB. | Repeat under cancellation and replacement and verify long-run page, compaction and disk bounds. |
+| No mixed revisions | At 0cf4cf8fe6 all 1,903 reads in the completed 600-rotation run were exact. Tagged four- and 16-shard checks passed. | Repeat on the final candidate, including failover and provider revocation. |
+| No avoidable search failures | One complete run at 0cf4cf8fe6 had zero errors. The previous run hit local address exhaustion. Split acknowledgment verification failed once in the combined suite. | Explain both intermittent failures, repeat the suite and investigate the release-branch timeout. |
+| Bounded readers with writer progress | At 0cf4cf8fe6 ten commits overlapped a scan, all 624 decisions retired and combined RSS peaked at 1,958,544 KiB. Earlier 958e54407f exceeded 3 GiB. | Repeat under cancellation and replacement and verify long-run page, compaction and disk bounds. |
 
 - [ ] **Distributed visibility (#2172).** Persist one timeline in Raft
   metadata. Order ordinary writes, prepares, decisions and idle closes.
@@ -51,6 +51,95 @@ abort and restart. Exercise the metadata check on an admitted transition
 and the actual leader path. Keep the gate open until both pass.
 
 ### December 20 admission and reader budgets on main
+
+- **Repeat at 0cf4cf8fe6.** Trace the coordinator in the distributed
+  server after successful return from the linked storage owner. Keep
+  the trace out of production admission and deduplicate events by ID.
+  On 120,000 rows and 16 shards the 600 rotations took 500.959 s.
+  All 1,812 materialized, 88 forced and three automatic fallback reads
+  were exact. Read p99 was 1.724 s materialized and 6.056 s overall,
+  forced scan maximum 9.437 s, batch p99 1.567 s. All 624 decisions
+  retired with zero pending. RSS fell from 1,958,544 KiB peak to
+  1,423,888 KiB after retirement. Ten commits overlapped one scan.
+  The previous attempt failed near rotation 350 with 11 failed queries
+  and a lookup failure. AddressUnavailable crossed the compiled read
+  boundary as RuntimeBoundaryFailure. During the passing repeat all
+  four metadata sockets changed between 20 s samples while the five
+  workload sockets persisted. Socket turnover alone cannot prove the
+  cause of local address exhaustion.
+- **Combined suite at 0cf4cf8fe6.** 28 of 29 cases passed. In split_ack
+  the intercepted BEGIN identity or roster differed from the failed ACK.
+  All three replicas logged the same four completed transactions. Five
+  isolated repeats with request ordering diagnostics each saw one ID
+  and only the failed roster ACK repeated. This does not explain the
+  combined failure. Keep the original identity and fan-out assertions.
+- **Ordered writer admission at be820ec2bc.** BEGIN, timeline votes,
+  decisions, retirement and purge use the existing writer gate. Only
+  contention before staging can defer opening the batch. The existing
+  durability wait and receipt remain mandatory. The synthetic gate tests
+  exercise refused BEGIN, commit and retirement with subsequent delivery.
+  All eight transaction and 28 admission tests passed with zero reported
+  leaks using `zig build antfly-statement-apply-test statement-admission-test -Dstrip=true -j1`.
+  At eaacd5e475 the optional trace was moved to the storage owner,
+  whose separate build lacked the trace flag. The 600-rotation run
+  therefore failed with zero terminal events. All 1,648 reads were exact
+  (1,560 materialized, 81 forced scans, seven automatic fallbacks).
+  Materialized p99 was 1.669 s, overall p99 5.744 s and write p99
+  1.268 s. Nine commits overlapped a scan and RSS peaked at 2,378,272
+  KiB. The longest recorded statement apply was 551 ms. These numbers
+  do not establish retirement or quantify the effect of admission alone.
+- **Retirement evidence failed at e238069dbf.** The repeat completed
+  600 rotations over 16 shards in 385.363 s. All 1,343 materialized
+  reads and 72 forced scans were exact. No request failed. Materialized
+  p99 was 1.529 s, overall p99 5.734 s and batch p99 909 ms. Up to 13
+  commits overlapped a scan. Combined RSS peaked at 2,624,752 KiB and
+  ended at 1,416,944 KiB. The terminal check failed after 90 s with
+  620 unique commit events. All 624 IDs had prepare, seal and retirement
+  events. The four missing commits occurred during seed writes reporting
+  EnrichmentRetryInProgress at the visibility barrier. The response-ready
+  trace skipped those requests. Require an independent run tracing the
+  applied coordinator entry with the original exact-count assertion.
+  A seed commit held Raft for 6.391 s. Its underlying wait is unconfirmed.
+- **Capacity refusal at e238069dbf.** The first materialized query after
+  the 120,000-row seed returned HTTP 503 with `capacity_unavailable`.
+  The host reported about 14 GiB free on a 927 GiB volume, below the
+  default 16 GiB safety floor. The run failed before rotation zero.
+  Removing superseded benchmark executables restored 20 GiB free.
+  The same binary then passed initial admission with unchanged limits.
+  This is separate from the earlier read-index timeouts.
+- **Primary writer admission at e238069dbf.** With only the storage
+  writer gate held, ordered close and conflict publication now return
+  RaftApplyWriterUnavailable before recording anything. The same entry
+  can be redelivered. The receipt and durability checks are unchanged.
+  All 28 admission tests passed. Repeat sustained qualification.
+- **Phase evidence at 21715afef8.** A 120,000-row trace with
+  ANTFLY_BENCH_WRITE_STALL_TRACE=1 recorded 7,960 ms from
+  primary_batch_open to primary_batch_stage in a 7,971 ms idle close.
+  This localizes the delay to opening the primary batch. It does not
+  distinguish all nested mutexes. The subsequent 20 rotations had 52
+  exact reads with 11 commits overlapping one scan.
+- **Election recovery at 21715afef8.** All 29 cases passed together,
+  including 209 tagged reads, 40 fallback reads, 97 Lake hybrid reads,
+  joins, freeze election, rollback and participant loss. At b4061188dd
+  the same suite passed 28 cases and failed the second post-election
+  write with AddressUnavailable at BEGIN. f982189738 allows bounded
+  retries only while establishing a fresh POSIX socket. The HTTPX
+  target uses Zig's native runner for its corpus tests at 1698fe3f13.
+  671 passed and eight skipped. All 79 targeted checks passed.
+
+- **First complete repeat after participant admission changes, b4061188dd.**
+  Trace build with migration enabled, 120,000 rows, 16 shards, 600
+  rotations and four readers. All 1,418 materialized queries, 77 forced
+  scans and three automatic fallbacks were exact in 404.888 s (3.70
+  reads/s). Read p99 was 1.624 s materialized and 5.626 s overall.
+  Write p99 was 1.086 s. Ten commits overlapped a scan. All 624 decisions
+  retired. Peak combined RSS was 1,996,848 KiB and disk 533,060 KiB.
+  Metadata WAL peaked at 32,792 KiB and shrank four times. Extended
+  runs request connection reuse and still check every pending primary.
+  Another build was active during setup. The slowest observed seed
+  apply was an 8.556 s idle close. Do not infer that transaction admission
+  alone fixed the timeouts. The transport and workload timing also changed.
+
 - **Availability still failed at 9ce7164914.** The 16-shard run had
   three HTTP 504s at rotation 514 after a 4.142 s Raft hold (4.126 s in
   statement apply). Another 8.747 s hold occurred during seeding.

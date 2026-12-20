@@ -308,11 +308,32 @@ class CompletionGate:
         self.lock = threading.Lock()
         self.calls = []
         self.begins = []
+        self.events = []
+        self.transactions = {}
+        self.observe_original = fault.observe_response
+        fault.observe_response = self.observe
         fault.block = self.block
+
+    def record(self, index, body, status):
+        path = body.get("_fault_path", "")
+        identity = recovery.OwnerLinkFault.transaction_identity(body)
+        if "/txn-" not in path or identity is None:
+            return
+        # Report ordering across retries without printing IDs or row payloads.
+        key, group = identity
+        txn = self.transactions.setdefault(key, len(self.transactions))
+        roster = tuple(p.rsplit(":", 1)[-1] for p in body.get("participants") or ())
+        self.events.append((txn, path.rsplit("/", 1)[-1], index, group, roster, status))
+
+    def observe(self, index, body, response):
+        self.observe_original(index, body, response)
+        with self.lock:
+            self.record(index, body, response.status_code)
 
     def block(self, index, body):
         path = body.get("_fault_path", "")
         with self.lock:
+            self.record(index, body, "sent")
             if path.endswith("/txn-begin"):
                 self.begins.append((path, body["txn_id"], tuple(body["participants"])))
             if not path.endswith("/txn-acknowledge-many"):
@@ -323,6 +344,7 @@ class CompletionGate:
 
     def verify(self):
         with self.lock:
+            print("split completion sequence", self.events, flush=True)
             first, failed, repeated, *tail = self.calls
             # BEGIN fans out once per participant. A second BEGIN on any
             # group, even with the same transaction ID, is a write replay.
