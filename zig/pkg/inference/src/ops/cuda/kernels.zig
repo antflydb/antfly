@@ -2762,6 +2762,10 @@ pub const KernelModule = struct {
     moe_combine_rows_f32: driver_mod.CUfunction = null,
     route_select_softmax: driver_mod.CUfunction = null,
     route_select_biased_sigmoid: driver_mod.CUfunction = null,
+    stream_rms_norm_weighted_f32: driver_mod.CUfunction = null,
+    stream_gate_silu_f32: driver_mod.CUfunction = null,
+    stream_gated_reduce_f32: driver_mod.CUfunction = null,
+    stream_residual_gate_f32: driver_mod.CUfunction = null,
     route_reduce: driver_mod.CUfunction = null,
     route_group_count: driver_mod.CUfunction = null,
     route_group_layout: driver_mod.CUfunction = null,
@@ -4462,6 +4466,18 @@ pub const KernelModule = struct {
     pub fn hasGemma4A4BNormFusionPrimitives(self: *const KernelModule) bool {
         return self.gemma4_a4b_rms_norm_triple_f32 != null and
             self.gemma4_a4b_parallel_ffn_post_residual_f32 != null;
+    }
+
+    /// The three fused kernels the multi-stream hyper-connection read uses
+    /// around its two unchanged linear projections.
+    pub fn hasStreamHyperConnectionReadPrimitives(self: *const KernelModule) bool {
+        return self.stream_rms_norm_weighted_f32 != null and
+            self.stream_gate_silu_f32 != null and
+            self.stream_gated_reduce_f32 != null;
+    }
+
+    pub fn hasStreamHyperConnectionWritePrimitive(self: *const KernelModule) bool {
+        return self.stream_residual_gate_f32 != null;
     }
 
     pub fn hasGemma4A4BExactLmHeadPrimitive(self: *const KernelModule) bool {
@@ -7539,6 +7555,139 @@ pub const KernelModule = struct {
         var eps_value = eps;
         var params = launch_abi.addresses(.{ &dst_ptr, &shared_ptr, &shared_weight_ptr, &routed_ptr, &routed_weight_ptr, &combined_weight_ptr, &residual_ptr, &rows_u32, &dim_u32, &eps_value });
         try launchRows(function, ctx, total_rows, &params);
+    }
+
+    /// Multi-stream hyper-connection read, stage (a): RMS-normalize each of
+    /// `streams` `hidden`-wide sub-rows of every one of `rows` physical rows
+    /// independently (one block per `(row, stream)` pair, the existing
+    /// 256-thread tree), then multiply by the matching slice of the
+    /// full-width `weight` row. `lib/tile` `stream_hyperconn`.
+    pub fn launchStreamRmsNormWeightedF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        weight: buffer_mod.DeviceBuffer,
+        rows: usize,
+        streams: usize,
+        hidden: usize,
+        eps: f32,
+    ) driver_mod.Error!void {
+        const total_rows = try checkedTensorElements(rows, streams);
+        const count = try checkedTensorElements(total_rows, hidden);
+        try checkBytes(dst, count);
+        try checkBytes(input, count);
+        try checkBytes(weight, try checkedTensorElements(streams, hidden));
+        if (count == 0) return;
+        const function = self.stream_rms_norm_weighted_f32 orelse return error.CudaKernelUnavailable;
+        var dst_ptr = dst.ptr;
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var streams_u32 = try toU32(streams);
+        var hidden_u32 = try toU32(hidden);
+        var eps_value = eps;
+        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &weight_ptr, &streams_u32, &hidden_u32, &eps_value });
+        try launchRows(function, ctx, total_rows, &params);
+    }
+
+    /// Multi-stream hyper-connection read, stage (b): scale the down
+    /// projection's raw `[rows, low_width]` output, SiLU its first
+    /// `gate_width` columns into `gate_input`, and copy any remaining
+    /// columns unactivated into the separate `inject` output (skipped when
+    /// `inject_width` is 0). `lib/tile` `stream_hyperconn`.
+    pub fn launchStreamGateSiluF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        gate_input: buffer_mod.DeviceBuffer,
+        inject: buffer_mod.DeviceBuffer,
+        raw_low: buffer_mod.DeviceBuffer,
+        rows: usize,
+        low_width: usize,
+        gate_width: usize,
+        inject_width: usize,
+        scale: f32,
+    ) driver_mod.Error!void {
+        const total = try checkedTensorElements(rows, low_width);
+        try checkBytes(raw_low, total);
+        try checkBytes(gate_input, try checkedTensorElements(rows, gate_width));
+        if (inject_width != 0) try checkBytes(inject, try checkedTensorElements(rows, inject_width));
+        if (total == 0) return;
+        const function = self.stream_gate_silu_f32 orelse return error.CudaKernelUnavailable;
+        var gate_input_ptr = gate_input.ptr;
+        var inject_ptr = inject.ptr;
+        var raw_low_ptr = raw_low.ptr;
+        var rows_u32 = try toU32(rows);
+        var low_width_u32 = try toU32(low_width);
+        var gate_width_u32 = try toU32(gate_width);
+        var inject_width_u32 = try toU32(inject_width);
+        var scale_value = scale;
+        var params = launch_abi.addresses(.{ &gate_input_ptr, &inject_ptr, &raw_low_ptr, &rows_u32, &low_width_u32, &gate_width_u32, &inject_width_u32, &scale_value });
+        try launch1d(function, ctx, total, &params);
+    }
+
+    /// Multi-stream hyper-connection read, stage (c): sigmoid the up
+    /// projection's `[rows, streams * hidden]` output, multiply it
+    /// elementwise by the stage-(a) normalized streams, sum the `streams`
+    /// resulting `hidden`-wide rows left to right, and scale by
+    /// `1 / streams`. `lib/tile` `stream_hyperconn`.
+    pub fn launchStreamGatedReduceF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        mixed: buffer_mod.DeviceBuffer,
+        normed: buffer_mod.DeviceBuffer,
+        gate: buffer_mod.DeviceBuffer,
+        rows: usize,
+        streams: usize,
+        hidden: usize,
+    ) driver_mod.Error!void {
+        const total = try checkedTensorElements(rows, hidden);
+        const full = try checkedTensorElements(total, streams);
+        try checkBytes(mixed, total);
+        try checkBytes(normed, full);
+        try checkBytes(gate, full);
+        if (total == 0) return;
+        const function = self.stream_gated_reduce_f32 orelse return error.CudaKernelUnavailable;
+        var mixed_ptr = mixed.ptr;
+        var normed_ptr = normed.ptr;
+        var gate_ptr = gate.ptr;
+        var rows_u32 = try toU32(rows);
+        var streams_u32 = try toU32(streams);
+        var hidden_u32 = try toU32(hidden);
+        var params = launch_abi.addresses(.{ &mixed_ptr, &normed_ptr, &gate_ptr, &rows_u32, &streams_u32, &hidden_u32 });
+        try launch1d(function, ctx, total, &params);
+    }
+
+    /// Multi-stream hyper-connection write: `res + update[col % hidden] *
+    /// (2 * sigmoid(inject[col / hidden]))` over every one of the
+    /// `rows * streams * hidden` residual columns. `lib/tile`
+    /// `stream_hyperconn`.
+    pub fn launchStreamResidualGateF32(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        out: buffer_mod.DeviceBuffer,
+        res: buffer_mod.DeviceBuffer,
+        update: buffer_mod.DeviceBuffer,
+        inject: buffer_mod.DeviceBuffer,
+        rows: usize,
+        streams: usize,
+        hidden: usize,
+    ) driver_mod.Error!void {
+        const full = try checkedTensorElements(try checkedTensorElements(rows, streams), hidden);
+        try checkBytes(out, full);
+        try checkBytes(res, full);
+        try checkBytes(update, try checkedTensorElements(rows, hidden));
+        try checkBytes(inject, try checkedTensorElements(rows, streams));
+        if (full == 0) return;
+        const function = self.stream_residual_gate_f32 orelse return error.CudaKernelUnavailable;
+        var out_ptr = out.ptr;
+        var res_ptr = res.ptr;
+        var update_ptr = update.ptr;
+        var inject_ptr = inject.ptr;
+        var rows_u32 = try toU32(rows);
+        var streams_u32 = try toU32(streams);
+        var hidden_u32 = try toU32(hidden);
+        var params = launch_abi.addresses(.{ &out_ptr, &res_ptr, &update_ptr, &inject_ptr, &rows_u32, &streams_u32, &hidden_u32 });
+        try launch1d(function, ctx, full, &params);
     }
 
     pub fn launchElementwiseF32(

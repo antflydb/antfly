@@ -29410,6 +29410,108 @@ fn parallelFfnPostResidualOp(
     self.stats.launch_norm += 1;
     return output.intoTensor();
 }
+
+/// Multi-stream hyper-connection read (`lib/tile` `stream_hyperconn`):
+/// stage (a) fuses the per-stream RMS norm and stream-weight multiply,
+/// stage (b) fuses the down projection's output scale, SiLU and inject
+/// slice, and stage (c) fuses the up projection's sigmoid, the per-stream
+/// multiply, the four-stream sum and the final scale. The two linear
+/// projections between them are the ordinary unchanged `linearNoBias`.
+fn multiStreamGatedReadOp(ctx: *anyopaque, request: *const ops.MultiStreamGatedReadRequest) anyerror!?ops.MultiStreamGatedReadResult {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.kernels.hasStreamHyperConnectionReadPrimitives()) return null;
+    if (request.rows == 0 or request.streams == 0 or request.hidden == 0 or request.gate_width == 0) return null;
+    const residual_width = request.streams * request.hidden;
+    if (request.low_width < request.gate_width or request.low_width != request.gate_width + request.inject_width) return null;
+
+    const res_t = tensorFromCt(request.res);
+    const weight_t = tensorFromCt(request.stream_weight);
+    try ensureF32(res_t);
+    try ensureF32(weight_t);
+    try ensureCount(res_t, request.rows * residual_width);
+    try ensureCount(weight_t, residual_width);
+
+    // Stage (a): per-stream RMS norm times the matching weight slice.
+    var normed_out = try OwnedF32Output.alloc(self, res_t.shape, res_t.elem_count);
+    errdefer normed_out.deinit();
+    try self.kernels.launchStreamRmsNormWeightedF32(&self.ctx, normed_out.buffer, res_t.buffer, weight_t.buffer, request.rows, request.streams, request.hidden, request.eps);
+    self.stats.launch_norm += 1;
+    const normed = normed_out.intoTensor();
+    defer freeTensor(ctx, normed);
+    const normed_t = tensorFromCt(normed);
+
+    // Unchanged linear call: down projection to `low_width`.
+    const raw_low = try linearNoBias(ctx, normed, request.down_weight, request.rows, residual_width, request.low_width);
+    defer freeTensor(ctx, raw_low);
+    const raw_low_t = tensorFromCt(raw_low);
+    try ensureF32(raw_low_t);
+    try ensureCount(raw_low_t, request.rows * request.low_width);
+
+    // Stage (b): scale, SiLU the gate columns, copy the inject columns.
+    var gate_input: CT = undefined;
+    var inject: ?CT = null;
+    if (request.inject_width != 0) {
+        var outs = try OwnedF32Outputs(2).alloc2(self, request.rows, .{ request.gate_width, request.inject_width }, .{ request.rows * request.gate_width, request.rows * request.inject_width });
+        errdefer outs.discard();
+        try self.kernels.launchStreamGateSiluF32(&self.ctx, outs.buffers[0], outs.buffers[1], raw_low_t.buffer, request.rows, request.low_width, request.gate_width, request.inject_width, request.scale);
+        self.stats.launch_elementwise += 1;
+        gate_input = outs.intoTensor(0);
+        inject = outs.intoTensor(1);
+    } else {
+        var out = try OwnedF32Output.alloc2(self, request.rows, request.gate_width, request.rows * request.gate_width);
+        errdefer out.deinit();
+        try self.kernels.launchStreamGateSiluF32(&self.ctx, out.buffer, out.buffer, raw_low_t.buffer, request.rows, request.low_width, request.gate_width, 0, request.scale);
+        self.stats.launch_elementwise += 1;
+        gate_input = out.intoTensor();
+    }
+    defer freeTensor(ctx, gate_input);
+    errdefer if (inject) |tensor| freeTensor(ctx, tensor);
+
+    // Unchanged linear call: up projection back to the full residual width.
+    const gate = try linearNoBias(ctx, gate_input, request.up_weight, request.rows, request.gate_width, residual_width);
+    defer freeTensor(ctx, gate);
+    const gate_t = tensorFromCt(gate);
+    try ensureF32(gate_t);
+    try ensureCount(gate_t, request.rows * residual_width);
+
+    // Stage (c): sigmoid, multiply by the normalized streams, sum the
+    // streams left to right, and scale by 1 / streams.
+    var mixed_out = try OwnedF32Output.alloc2(self, request.rows, request.hidden, request.rows * request.hidden);
+    errdefer mixed_out.deinit();
+    try self.kernels.launchStreamGatedReduceF32(&self.ctx, mixed_out.buffer, normed_t.buffer, gate_t.buffer, request.rows, request.streams, request.hidden);
+    self.stats.launch_elementwise += 1;
+    const mixed = mixed_out.intoTensor();
+
+    return .{ .mixed = mixed, .inject = inject };
+}
+
+/// Multi-stream hyper-connection write (`lib/tile` `stream_hyperconn`):
+/// fuses the inject sigmoid, the doubling, the stream-to-residual-width
+/// expand, the update broadcast, the multiply and the residual add into
+/// one launch.
+fn multiStreamGatedWriteOp(ctx: *anyopaque, request: *const ops.MultiStreamGatedWriteRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (!self.kernels.hasStreamHyperConnectionWritePrimitive()) return null;
+    if (request.rows == 0 or request.streams == 0 or request.hidden == 0) return null;
+    const residual_width = request.streams * request.hidden;
+
+    const res_t = tensorFromCt(request.res);
+    const update_t = tensorFromCt(request.update);
+    const inject_t = tensorFromCt(request.inject);
+    try ensureF32(res_t);
+    try ensureF32(update_t);
+    try ensureF32(inject_t);
+    try ensureCount(res_t, request.rows * residual_width);
+    try ensureCount(update_t, request.rows * request.hidden);
+    try ensureCount(inject_t, request.rows * request.streams);
+
+    var out = try OwnedF32Output.alloc(self, res_t.shape, res_t.elem_count);
+    errdefer out.deinit();
+    try self.kernels.launchStreamResidualGateF32(&self.ctx, out.buffer, res_t.buffer, update_t.buffer, inject_t.buffer, request.rows, request.streams, request.hidden);
+    self.stats.launch_elementwise += 1;
+    return out.intoTensor();
+}
+
 const UnaryOp = enum { gelu, relu, quick_gelu, sigmoid, tanh };
 
 fn unaryHost(ctx: *anyopaque, input: CT, op: UnaryOp) anyerror!CT {
@@ -37419,6 +37521,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .rmsNormBare = &rmsNormBare,
     .rmsNormTriple = &rmsNormTripleOp,
     .parallelFfnPostResidual = &parallelFfnPostResidualOp,
+    .multiStreamGatedRead = &multiStreamGatedReadOp,
+    .multiStreamGatedWrite = &multiStreamGatedWriteOp,
     .gelu = &gelu,
     .geluExact = &geluExact,
     .relu = &relu,

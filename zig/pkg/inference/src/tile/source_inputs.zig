@@ -56,6 +56,7 @@ pub const paths = [_][]const u8{
     "../../lib/tile/src/rows.zig",
     "../../lib/tile/src/scoring.zig",
     "../../lib/tile/src/source_template.zig",
+    "../../lib/tile/src/stream_hyperconn.zig",
     "../../lib/tile/src/tests.zig",
     "../../lib/tile/src/tile.zig",
     "../../lib/tile/src/vmath.zig",

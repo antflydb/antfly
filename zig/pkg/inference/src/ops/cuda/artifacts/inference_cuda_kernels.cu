@@ -10898,6 +10898,90 @@ __device__ __forceinline__ void antfly_q4_0_q8_1_rows_impl(
 }
 
 // tile-codegen:end projection.q4q8.rows family
+
+// tile-codegen:begin residual.stream_hyperconn.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_rms_norm_weighted_f32(
+    float* dst, const float* input, const float* weight,
+    unsigned int streams, unsigned int hidden, float eps
+) {
+    const unsigned int block = blockIdx.x;
+    const unsigned int stream = block % streams;
+    const size_t base = (size_t)block * hidden;
+    const size_t weight_base = (size_t)stream * hidden;
+    __shared__ float partial[256];
+    const float scale = antfly_row_rms_tree_inverse(hidden, eps, partial,
+        [&](unsigned i) { return input[base + i]; });
+    for (unsigned int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const size_t idx = base + i;
+        dst[idx] = (input[idx] * scale) * weight[weight_base + i];
+    }
+}
+
+// tile-codegen:end residual.stream_hyperconn.0 family
+
+// tile-codegen:begin residual.stream_hyperconn.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_gate_silu_f32(
+    float* gate_input, float* inject, const float* raw_low,
+    unsigned int rows, unsigned int low_width, unsigned int gate_width,
+    unsigned int inject_width, float scale
+) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)rows * low_width;
+    if (i >= total) return;
+    const unsigned int row = (unsigned int)(i / low_width);
+    const unsigned int col = (unsigned int)(i - (size_t)row * low_width);
+    const float value = raw_low[i] * scale;
+    if (col < gate_width) {
+        gate_input[(size_t)row * gate_width + col] = antfly_decoder_activation_precise_f32(value, 2u);
+        return;
+    }
+    const unsigned int inject_col = col - gate_width;
+    if (inject_col < inject_width) inject[(size_t)row * inject_width + inject_col] = value;
+}
+
+// tile-codegen:end residual.stream_hyperconn.1 family
+
+// tile-codegen:begin residual.stream_hyperconn.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_gated_reduce_f32(
+    float* mixed, const float* normed, const float* gate,
+    unsigned int rows, unsigned int streams, unsigned int hidden
+) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t total = (size_t)rows * hidden;
+    if (idx >= total) return;
+    const unsigned int row = (unsigned int)(idx / hidden);
+    const unsigned int col = (unsigned int)(idx - (size_t)row * hidden);
+    const size_t row_base = (size_t)row * streams * hidden;
+    float sum = 0.0f;
+    for (unsigned int s = 0; s < streams; ++s) {
+        const size_t off = row_base + (size_t)s * hidden + col;
+        const float gated_sigmoid = 1.0f / (1.0f + expf(-gate[off]));
+        sum = sum + normed[off] * gated_sigmoid;
+    }
+    mixed[idx] = sum * (1.0f / (float)streams);
+}
+
+// tile-codegen:end residual.stream_hyperconn.2 family
+
+// tile-codegen:begin residual.stream_hyperconn.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_stream_residual_gate_f32(
+    float* out, const float* res, const float* update, const float* inject,
+    unsigned int rows, unsigned int streams, unsigned int hidden
+) {
+    const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int stream_width = streams * hidden;
+    const size_t total = (size_t)rows * stream_width;
+    if (idx >= total) return;
+    const unsigned int row = (unsigned int)(idx / stream_width);
+    const unsigned int rem = (unsigned int)(idx - (size_t)row * stream_width);
+    const unsigned int stream = rem / hidden;
+    const unsigned int col = rem - stream * hidden;
+    const float gate_sigmoid = 1.0f / (1.0f + expf(-inject[(size_t)row * streams + stream]));
+    const float doubled = gate_sigmoid * 2.0f;
+    out[idx] = res[idx] + update[(size_t)row * hidden + col] * doubled;
+}
+// tile-codegen:end residual.stream_hyperconn.3 family
+
 // Named two-row operand staging retains SM100 register usage (32 versus 40).
 // tile-codegen:begin projection.direct.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_rows2(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {

@@ -451,13 +451,36 @@ const Step = struct {
     const Mix = struct { mixed: CT, inject: ?CT };
 
     /// The hyper-connection read: one 2048-wide input from the four streams.
+    /// Tries the fused `multiStreamGatedRead` op first; a backend without it
+    /// falls back to the same primitive composition this always used.
     fn mix(self: *Step, layer: ?usize, comptime which: []const u8, res: CT, stream_weight: CT) !Mix {
         errdefer std.log.err("qwen4 ops: {s} mix failed", .{which});
         const head = comptime std.mem.eql(u8, which, "output_hc");
         const low_width: usize = if (head) 256 else 260;
+        const inject_width: usize = if (head) 0 else streams;
+        const down_weight = try self.weight(layer, which ++ (if (head) "_down.weight" else "_down_inject.weight"));
+        defer self.cb.free(down_weight);
+        const up_weight = try self.weight(layer, which ++ "_up.weight");
+        defer self.cb.free(up_weight);
+
+        if (try self.cb.multiStreamGatedRead(&.{
+            .res = res,
+            .stream_weight = stream_weight,
+            .down_weight = down_weight,
+            .up_weight = up_weight,
+            .rows = self.rows,
+            .streams = streams,
+            .hidden = hidden,
+            .low_width = low_width,
+            .gate_width = 256,
+            .inject_width = inject_width,
+            .scale = 0.25,
+            .eps = eps,
+        })) |fast| return .{ .mixed = fast.mixed, .inject = fast.inject };
+
         const normed = try self.streamNorm(res, stream_weight);
         defer self.cb.free(normed);
-        const raw_low = try self.project(normed, layer, which ++ (if (head) "_down.weight" else "_down_inject.weight"), residual_width, low_width);
+        const raw_low = try self.cb.linearNoBias(normed, down_weight, self.rows, residual_width, low_width);
         defer self.cb.free(raw_low);
         const low = try self.scale(raw_low, 0.25, low_width);
         defer self.cb.free(low);
@@ -467,7 +490,7 @@ const Step = struct {
             break :blk try self.cb.silu(front);
         };
         defer self.cb.free(gate_input);
-        const gate = try self.project(gate_input, layer, which ++ "_up.weight", 256, residual_width);
+        const gate = try self.cb.linearNoBias(gate_input, up_weight, self.rows, 256, residual_width);
         defer self.cb.free(gate);
         const gate_sigmoid = try self.cb.sigmoid(gate);
         defer self.cb.free(gate_sigmoid);
@@ -487,8 +510,19 @@ const Step = struct {
         return .{ .mixed = mixed, .inject = if (head) null else try self.cb.sliceLastDim(low, 256, 260) };
     }
 
-    /// `res[s] += update * 2 * sigmoid(inject[s])`.
+    /// `res[s] += update * 2 * sigmoid(inject[s])`. Tries the fused
+    /// `multiStreamGatedWrite` op first; a backend without it falls back to
+    /// the same primitive composition this always used.
     fn addStreams(self: *Step, res: CT, update: CT, inject: CT) !CT {
+        if (try self.cb.multiStreamGatedWrite(&.{
+            .res = res,
+            .update = update,
+            .inject = inject,
+            .rows = self.rows,
+            .streams = streams,
+            .hidden = hidden,
+        })) |fast| return fast;
+
         const gate = try self.cb.sigmoid(inject);
         defer self.cb.free(gate);
         const doubled = try self.scale(gate, 2.0, streams);
