@@ -119,19 +119,19 @@ const Controller = struct {
 
 const Layer = struct {
     local: bool,
-    q: CT,
-    r: CT,
-    gate: CT,
-    sink: CT,
-    k: CT,
-    v: CT,
+    /// Every input projection as one output-major matrix, in the order
+    /// q, r, gate, sink, k, k_dynamic, v, v_dynamic (the dynamic taps on
+    /// global layers only). The three groups below are views of it, one per
+    /// input, so a step issues one projection per distinct input.
+    projections: CT,
+    query: CT,
+    key: CT,
+    value: CT,
     out: CT,
     q_scale: CT,
     r_scale: CT,
     k_taps: CT,
     v_taps: CT,
-    k_dynamic: ?CT = null,
-    v_dynamic: ?CT = null,
     /// `[rel_extent, d_rel]`, output-major.
     relative_basis: CT,
     /// The query, key and value input norms (one, shared, on local layers).
@@ -247,9 +247,29 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     }.of;
     var layer: Layer = undefined;
     layer.local = local;
-    inline for (.{ "q", "r", "gate", "sink", "k", "v" }) |name| {
-        const key = @field(weights.Weight, name);
-        @field(layer, name) = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, key, local), width(text, key), hidden));
+    {
+        const global = [_]weights.Weight{ .q, .r, .gate, .sink, .k, .k_dynamic, .v, .v_dynamic };
+        const keys: []const weights.Weight = if (local) &weights.projection_weights else &global;
+        var rows: usize = 0;
+        for (keys) |key| rows += width(text, key);
+        const stacked = try allocator.alloc(u8, rows * hidden * 2);
+        defer allocator.free(stacked);
+        var offset: usize = 0;
+        for (keys) |key| {
+            const bytes = try attn.bytes(source, index, key, local);
+            if (bytes.len != width(text, key) * hidden * 2) return error.InvalidInkling2Layer;
+            @memcpy(stacked[offset..][0..bytes.len], bytes);
+            offset += bytes.len;
+        }
+        layer.projections = try S.keep(&owned, allocator, try uploadBf16(cb, stacked, rows, hidden));
+        var query_rows: usize = 0;
+        for (weights.query_weights) |key| query_rows += width(text, key);
+        const group_rows = (rows - query_rows) / 2;
+        var first: usize = 0;
+        inline for (.{ "query", "key", "value" }, .{ query_rows, group_rows, group_rows }) |name, count| {
+            @field(layer, name) = try S.keep(&owned, allocator, (try cb.elementView(&.{ .tensor = layer.projections, .first = first * hidden, .rows = @intCast(count), .cols = @intCast(hidden) })) orelse return error.UnsupportedOperation);
+            first += count;
+        }
     }
     const q_width = width(text, .q);
     const kv_width = width(text, .k);
@@ -260,12 +280,6 @@ fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *c
     // tap-major `[4][channel]`; both are the same element count.
     layer.k_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_taps, local), kv_width, 4));
     layer.v_taps = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_taps, local), kv_width, 4));
-    layer.k_dynamic = null;
-    layer.v_dynamic = null;
-    if (!local) {
-        layer.k_dynamic = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .k_dynamic, local), width(text, .k_dynamic), hidden));
-        layer.v_dynamic = try S.keep(&owned, allocator, try uploadBf16(cb, try attn.bytes(source, index, .v_dynamic, local), width(text, .v_dynamic), hidden));
-    }
     const basis = try weights.transposeRelative(allocator, try attn.bytes(source, index, .relative_basis, local), text.d_rel, text.rel_extent);
     defer allocator.free(basis);
     layer.relative_basis = try S.keep(&owned, allocator, try uploadBf16(cb, basis, text.rel_extent, text.d_rel));
@@ -534,6 +548,20 @@ const Step = struct {
         }));
     }
 
+    /// One projection of `input` by a stack of matrices; `parts[i]` views
+    /// the `widths[i]` outputs of the i-th, or stays null at width zero.
+    fn project(self: *Step, input: CT, weight: CT, in_width: u32, widths: []const u32, parts: []?CT) !void {
+        var total: u32 = 0;
+        for (widths) |cols| total += cols;
+        const projected = try self.linear(input, weight, in_width, total, false);
+        var first: usize = 0;
+        for (parts, widths) |*part, cols| {
+            if (cols == 0) continue;
+            part.* = try self.need(try self.cb.elementView(&.{ .tensor = projected, .first = first, .rows = 1, .cols = cols }));
+            first += cols;
+        }
+    }
+
     fn linear(self: *Step, input: CT, weight: CT, in_width: u32, out_width: u32, f32_output: bool) !CT {
         return self.need(try self.cb.bf16Linear(&.{ .input = input, .weight = weight, .rows = 1, .in_width = in_width, .out_width = out_width, .f32_output = f32_output }));
     }
@@ -669,19 +697,31 @@ const Step = struct {
         const q_width = heads * @as(u32, text.head_dim);
         const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;
         const r_width = heads * @as(u32, text.d_rel);
-        const q = try self.linear(inputs[0], layer.q, hidden_width, q_width, false);
-        const r = try self.linear(inputs[0], layer.r, hidden_width, r_width, false);
-        const gate = try self.linear(inputs[0], layer.gate, hidden_width, q_width, false);
-        const sink = try self.linear(inputs[0], layer.sink, hidden_width, heads, false);
-        const k = try self.linear(inputs[1], layer.k, hidden_width, kv_width, false);
-        const v = try self.linear(inputs[2], layer.v, hidden_width, kv_width, false);
+        // Output rows of one projection are independent, so the slices of
+        // a stacked projection equal separate projections of the same input.
+        const dynamic_width: u32 = if (layer.local) 0 else kv_width / text.head_dim * text.sconv_kernel_size;
+        const widths = [_]u32{ q_width, r_width, q_width, heads, kv_width, dynamic_width, kv_width, dynamic_width };
+        var parts: [widths.len]?CT = @splat(null);
+        if (inputs[1] == inputs[0] and inputs[2] == inputs[0]) {
+            try self.project(inputs[0], layer.projections, hidden_width, &widths, &parts);
+        } else {
+            try self.project(inputs[0], layer.query, hidden_width, widths[0..4], parts[0..4]);
+            try self.project(inputs[1], layer.key, hidden_width, widths[4..6], parts[4..6]);
+            try self.project(inputs[2], layer.value, hidden_width, widths[6..8], parts[6..8]);
+        }
+        const q = parts[0].?;
+        const r = parts[1].?;
+        const gate = parts[2].?;
+        const sink = parts[3].?;
+        const k = parts[4].?;
+        const k_dynamic = parts[5];
+        const v = parts[6].?;
+        const v_dynamic = parts[7];
         const log_floor: u32 = if (layer.local) 0 else text.log_scaling_n_floor;
         const q_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = q, .gamma = layer.q_scale, .rows = 1, .heads = heads, .dim = text.head_dim, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.qk_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_norm = try self.need(try self.cb.logScaledHeadNorm(&.{ .input = r, .gamma = layer.r_scale, .rows = 1, .heads = heads, .dim = text.d_rel, .position = self.position, .log_floor = log_floor, .log_alpha = text.log_scaling_alpha, .clip = text.rel_l2_clip_threshold, .epsilon = text.rms_norm_eps }));
         const r_heads = try self.need(try self.cb.elementView(&.{ .tensor = r_norm, .first = 0, .rows = heads, .cols = text.d_rel }));
         const relative = try self.need(try self.cb.bf16Linear(&.{ .input = r_heads, .weight = layer.relative_basis, .rows = heads, .in_width = text.d_rel, .out_width = text.rel_extent }));
-        const k_dynamic = if (layer.k_dynamic) |w| try self.linear(inputs[1], w, hidden_width, kv_width / text.head_dim * text.sconv_kernel_size, false) else null;
-        const v_dynamic = if (layer.v_dynamic) |w| try self.linear(inputs[2], w, hidden_width, kv_width / text.head_dim * text.sconv_kernel_size, false) else null;
 
         const group_index: usize = @intFromBool(visit.group == .sliding);
         const pair = self.seq.planes[group_index][visit.slot];
